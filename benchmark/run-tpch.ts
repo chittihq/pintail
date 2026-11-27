@@ -338,8 +338,21 @@ async function main() {
     // twice - once into the binlog nothing will read, once into the snapshot
     // that actually populates the replica. At sf1 that is six million
     // lineitems of pure waste.
+    //
+    // The seeder spreads its INSERTs over several connections, and every one
+    // of them is opened here, with the binlog off in its session too.
     await mysqlConn!.query('SET SESSION sql_log_bin=0')
-    const counts = await seedTpch(mysqlConn!, scale, manifest.seed, log)
+    const seedStarted = performance.now()
+    const counts = await seedTpch(mysqlConn!, scale, manifest.seed, log, {
+      connect: async () => {
+        const conn = await mysql.createConnection({
+          host, port, user: 'root', password: 'pintail-root', database: 'tpch',
+        })
+        await conn.query('SET SESSION sql_log_bin=0')
+        return conn
+      },
+    })
+    log(`seeded in ${Math.round(performance.now() - seedStarted)}ms`)
     await mysqlConn!.query('SET SESSION sql_log_bin=1')
 
     pintailDataDir = mkdtempSync(join(tmpdir(), 'pintail-tpch-'))
