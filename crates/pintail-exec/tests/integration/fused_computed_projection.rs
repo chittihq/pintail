@@ -51,6 +51,7 @@ fn schema() -> TableSchema {
             ),
             Column::new(6, "qty", DataType::Int64, false),
             Column::new(7, "divisor", DataType::Int64, false),
+            Column::new(8, "shipped", DataType::Date32, false),
         ],
     )
     .expect("schema")
@@ -98,6 +99,14 @@ impl Fixture {
                             Value::Utf8(format!("0.{:02}", id % 11)),
                             Value::Int64(i64::try_from(id % 50).expect("small") + 1),
                             Value::Int64(divisor),
+                            // Five years, every year in every segment: few enough groups
+                            // for the small-group fold to take a 400-row batch.
+                            Value::Utf8(format!(
+                                "{}-{:02}-{:02}",
+                                1992 + id % 5,
+                                id % 12 + 1,
+                                id % 28 + 1
+                            )),
                         ],
                         1,
                         false,
@@ -186,7 +195,7 @@ impl Fixture {
 
 /// Grouped and ungrouped aggregates over computed arguments, each with the
 /// select list the pulled reference appends an aggregate to.
-const CASES: [(&str, &str); 4] = [
+const CASES: [(&str, &str); 6] = [
     (
         "SELECT flag, status, SUM(price), SUM(price * (1 - rate)), SUM(price * (1 - rate) * (1 + rate)), AVG(qty * 2), COUNT(*)",
         "FROM items GROUP BY flag, status ORDER BY flag, status",
@@ -200,6 +209,16 @@ const CASES: [(&str, &str); 4] = [
         "FROM items GROUP BY flag, status ORDER BY flag, status",
     ),
     ("SELECT SUM(qty / divisor), MAX(price - rate)", "FROM items"),
+    // A date-part key: the small-group column fold, whose windows read
+    // their batches in fused rounds.
+    (
+        "SELECT YEAR(shipped), SUM(price * (1 - rate)), AVG(qty * 2), COUNT(*)",
+        "FROM items GROUP BY YEAR(shipped) ORDER BY 1",
+    ),
+    (
+        "SELECT YEAR(shipped), SUM(qty / divisor), MIN(price - rate)",
+        "FROM items GROUP BY YEAR(shipped) ORDER BY 1",
+    ),
 ];
 
 #[test]
@@ -231,6 +250,13 @@ fn computed_projections_fold_on_workers_with_the_pulled_answers() {
             fixture.segments - declined,
             "{fused}\n{fused_counters:?}\n{profile}"
         );
+        if rest.contains("YEAR") {
+            assert!(
+                profile.contains("small-group column fold:")
+                    && !profile.contains(" 0 read-ahead rounds"),
+                "{fused}: not read ahead by the small-group fold\n{profile}"
+            );
+        }
         assert_eq!(
             pulled_counters.projected_batches_on_workers, 0,
             "{pulled}: RAND() was projected on a worker"

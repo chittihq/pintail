@@ -4630,7 +4630,7 @@ fn aggregate_round_batches() -> usize {
 /// refused there, or an operator below handed back, is queued with none,
 /// and the caller reserves it as it reserves a pulled batch, spilling
 /// groups to make room. `drained` is set once the input has nothing left.
-fn read_ahead_round(
+pub(super) fn read_ahead_round(
     input: &mut PullOperator,
     memory: &MemoryTracker,
     max_batches: usize,

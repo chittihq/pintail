@@ -506,6 +506,8 @@ struct Parallelism {
     windows: usize,
     ranges: usize,
     serial_windows: usize,
+    /// Fused rounds that read the windows' batches ahead on the workers.
+    read_ahead_rounds: usize,
 }
 
 /// How far a window got.
@@ -784,14 +786,40 @@ pub(super) fn build_small_group_fold(
     // Set when the fold stops: why, the batches it pulled and did not fold,
     // and the partial groups that never reached the query's groups.
     let mut handover: Option<(&'static str, Vec<RecordBatch>, Vec<Groups>)> = None;
+    // Batches a fused round read ahead, in the input's order, each with the
+    // bytes already reserved for it. Pulled one at a time, the window's
+    // batches had the scan's decoding, its filters and the projection of
+    // computed arguments - `SUM(price * (1 - rate))` - run on this thread
+    // while the pool waited for the window; a fused round runs them on the
+    // workers. Only a parallel fold reads ahead: a serial one takes one
+    // batch at a time and holds none.
+    let mut read_ahead = VecDeque::<(RecordBatch, usize)>::new();
+    let mut fuse = parallel && !super::switches::fused_fold_disabled();
+    let mut input_drained = false;
     while handover.is_none() && !drained {
         // The next step's batches: a full window, the window cut short by
         // the ceiling or the end of the input, or one batch alone.
         let mut alone = None;
         loop {
-            let batch = match next.take() {
-                Some(batch) => Some(batch),
-                None => input.next_batch(memory)?,
+            if next.is_none() && read_ahead.is_empty() && fuse && !input_drained {
+                fuse = super::aggregate::read_ahead_round(
+                    input,
+                    memory,
+                    window_cap.saturating_sub(window.len()).max(1),
+                    &mut read_ahead,
+                    &mut input_drained,
+                )?;
+                if fuse {
+                    parallelism.read_ahead_rounds += 1;
+                }
+            }
+            let (batch, reserved) = match next.take() {
+                Some(batch) => (Some(batch), 0),
+                None => match read_ahead.pop_front() {
+                    Some((batch, reserved)) => (Some(batch), reserved),
+                    None if input_drained => (None, 0),
+                    None => (input.next_batch(memory)?, 0),
+                },
             };
             let Some(batch) = batch else {
                 drained = true;
@@ -799,6 +827,16 @@ pub(super) fn build_small_group_fold(
             };
             memory.check_interruption()?;
             if batch.visible_row_count() == 0 {
+                memory.release(reserved);
+                continue;
+            }
+            if reserved > 0 {
+                // Charged by the round that read it, until its window folds.
+                window_reserved = window_reserved.saturating_add(reserved);
+                window.push(batch);
+                if window.len() >= window_cap {
+                    break;
+                }
                 continue;
             }
             if !parallel {
@@ -891,8 +929,12 @@ pub(super) fn build_small_group_fold(
     }
     let mode = if parallel {
         format!(
-            "{} parallel windows over {} row ranges, {} serial windows",
-            parallelism.windows, parallelism.ranges, parallelism.serial_windows
+            "{} parallel windows over {} row ranges, {} serial windows, \
+             {} read-ahead rounds",
+            parallelism.windows,
+            parallelism.ranges,
+            parallelism.serial_windows,
+            parallelism.read_ahead_rounds
         )
     } else {
         "serial: an aggregate whose partials do not merge exactly".to_owned()
@@ -908,6 +950,12 @@ pub(super) fn build_small_group_fold(
         }
         let mut pending = VecDeque::from(unfolded);
         pending.extend(next);
+        // What a round read ahead and no window took yet follows, in order,
+        // as batches the path that takes over reserves for itself.
+        pending.extend(read_ahead.into_iter().map(|(batch, reserved)| {
+            memory.release(reserved);
+            batch
+        }));
         super::ProfileNote::of(input).set(&format!(
             "small-group column fold handed over after {folded_batches} batches: {reason}; \
              {held} groups in {} runs, {mode}",
