@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- The dashboard runs on `nuxt` 4.6.4, for the advisories published
+  against 4.6.2 (path checks bypassed by dot segments and encoded
+  slashes, unhandled server-rendering errors exposed, island path
+  collisions, and quadratic payload URL generation).
+
 ## [0.1.8-rc5] - 2026-11-27
 
 The metadata schema stays at version 26, so this release and 0.1.8-rc4
