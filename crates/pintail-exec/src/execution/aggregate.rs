@@ -5926,8 +5926,10 @@ fn build_buffered_hash_aggregate(
             let partials = match build_partials(&scratch) {
                 Ok(partials) => partials,
                 Err(ExecError::MemoryLimitExceeded { .. }) if !groups.is_empty() => {
-                    // The failed build's partials are gone, and a fresh
-                    // scratch hands their charge back.
+                    // The failed build's partials are gone; their scratch
+                    // goes too, before the spill, so the run being written
+                    // has the room their charge held.
+                    drop(scratch);
                     spill_runs.push(write_aggregate_spill_run(&mut groups, memory)?);
                     memory.release(groups_reserved);
                     groups_reserved = 0;
