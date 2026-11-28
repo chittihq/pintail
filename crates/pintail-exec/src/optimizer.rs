@@ -2385,6 +2385,23 @@ fn push_predicates(plan: LogicalPlan) -> LogicalPlan {
                     }
                 }
             }
+            // An inner join keeps only the pairs its condition holds for, so
+            // what the condition implies of one side alone filters that side
+            // first. An outer or semi join is left as it is.
+            if kind == BoundJoinKind::Inner
+                && let Some(condition) = &condition
+            {
+                let conjuncts = conjuncts_of(condition)
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for implied in conjuncts.iter().flat_map(implied_conditions) {
+                    if !holds_condition(&left, &implied) && !holds_condition(&right, &implied) {
+                        let _ = push_conjunct(&mut left, &implied)
+                            || push_conjunct(&mut right, &implied);
+                    }
+                }
+            }
             LogicalPlan::Join {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -2407,6 +2424,7 @@ fn push_predicates(plan: LogicalPlan) -> LogicalPlan {
                     residual.push(conjunct);
                 }
             }
+            push_implied_conditions(&mut input, &residual);
             match residual.into_iter().reduce(and_expr) {
                 None => input,
                 Some(predicate) => LogicalPlan::Filter {
@@ -2737,6 +2755,173 @@ fn factor_disjunction(expr: BoundExpr) -> Vec<BoundExpr> {
         });
     shared_once.extend(rest);
     shared_once
+}
+
+/// Pushes below `plan` what each of `conjuncts` implies of one relation
+/// alone, leaving the conjuncts themselves to the caller.
+fn push_implied_conditions(plan: &mut LogicalPlan, conjuncts: &[BoundExpr]) {
+    for implied in conjuncts.iter().flat_map(implied_conditions) {
+        if !holds_condition(plan, &implied) {
+            push_conjunct(plan, &implied);
+        }
+    }
+}
+
+/// The condition on one relation that an OR spanning several implies, one
+/// per relation every branch constrains.
+///
+/// `(a.x = 1 AND b.y = 2) OR (a.x = 3 AND b.y = 4)` reads two relations and
+/// so stays above the join of `a` and `b`, tested on every pair the join
+/// forms. Yet a pair passes only when one branch holds, which takes that
+/// branch's `a` conditions holding, so no pair passes unless
+/// `a.x = 1 OR a.x = 3` does: that condition reads `a` alone and can drop
+/// `a`'s other rows before the join pairs them. Likewise `b.y = 2 OR
+/// b.y = 4` for `b`. The OR stays where it was, since the two weaker
+/// conditions together still admit `a.x = 1 AND b.y = 4`.
+///
+/// This holds in three-valued logic: a branch is true only when each of its
+/// parts is, so the implied condition is true wherever the OR is. Where the
+/// OR is false or NULL nothing is promised, and nothing needs to be, since
+/// the filter above drops those rows either way.
+///
+/// The implied condition is evaluated on rows the OR would never have been
+/// tried on, so only parts that cannot raise an error or a warning are
+/// taken: comparisons of a column with a constant of its own type, `IS
+/// [NOT] NULL` of a column, and AND or OR of those. Anything else in a
+/// branch is left out of its share, which only weakens the implied
+/// condition; a branch that keeps nothing on a relation implies nothing on
+/// it.
+fn implied_conditions(disjunction: &BoundExpr) -> Vec<BoundExpr> {
+    if !matches!(
+        disjunction.kind,
+        BoundExprKind::Binary {
+            op: BinaryOp::Or,
+            ..
+        }
+    ) || expression_contains_subquery(disjunction)
+        || is_volatile(disjunction)
+    {
+        return Vec::new();
+    }
+    let mut branches = Vec::new();
+    or_branches(disjunction, &mut branches);
+    let branches = branches
+        .into_iter()
+        .map(|branch| {
+            let mut parts = Vec::new();
+            and_parts(branch, &mut parts);
+            parts
+                .into_iter()
+                .filter_map(|part| one_relation(&part).map(|table| (table, part)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut tables: Vec<&TableKey> = Vec::new();
+    for (table, _) in &branches[0] {
+        if !tables.contains(&table) {
+            tables.push(table);
+        }
+    }
+    let mut implied = Vec::new();
+    'tables: for table in tables {
+        let mut shares = Vec::with_capacity(branches.len());
+        for branch in &branches {
+            let Some(share) = branch
+                .iter()
+                .filter(|(owner, _)| owner == table)
+                .map(|(_, part)| part.clone())
+                .reduce(and_expr)
+            else {
+                continue 'tables;
+            };
+            shares.push(share);
+        }
+        implied.extend(shares.into_iter().reduce(or_expr));
+    }
+    implied
+}
+
+/// The one relation a part reads, when it is a part [`implied_conditions`]
+/// may evaluate anywhere.
+fn one_relation(part: &BoundExpr) -> Option<TableKey> {
+    if !raises_nothing(part) {
+        return None;
+    }
+    let mut tables = referenced_tables(part);
+    if tables.len() == 1 {
+        tables.pop_first()
+    } else {
+        None
+    }
+}
+
+/// Whether evaluating `expr` on any row can neither fail nor warn.
+fn raises_nothing(expr: &BoundExpr) -> bool {
+    match &expr.kind {
+        BoundExprKind::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            left,
+            right,
+        } => raises_nothing(left) && raises_nothing(right),
+        BoundExprKind::Binary {
+            op:
+                BinaryOp::Equal
+                | BinaryOp::NotEqual
+                | BinaryOp::Less
+                | BinaryOp::LessOrEqual
+                | BinaryOp::Greater
+                | BinaryOp::GreaterOrEqual,
+            left,
+            right,
+        } => match (&left.kind, &right.kind) {
+            (BoundExprKind::Column(column), BoundExprKind::Literal(value))
+            | (BoundExprKind::Literal(value), BoundExprKind::Column(column)) => {
+                !matches!(value, Value::Null)
+                    && left.data_type.is_some()
+                    && left.data_type == right.data_type
+                    && column.enum_labels.is_none()
+            }
+            _ => false,
+        },
+        BoundExprKind::IsNull { expr, .. } => matches!(expr.kind, BoundExprKind::Column(_)),
+        _ => false,
+    }
+}
+
+/// Whether a scan or filter in `plan` already tests `condition`, so that a
+/// second pass over the same plan does not push it twice.
+fn holds_condition(plan: &LogicalPlan, condition: &BoundExpr) -> bool {
+    match plan {
+        LogicalPlan::Scan(scan) => scan.predicates.iter().any(|held| held == condition),
+        LogicalPlan::Filter { input, predicate } => {
+            conjuncts_of(predicate)
+                .into_iter()
+                .any(|held| held == condition)
+                || holds_condition(input, condition)
+        }
+        LogicalPlan::Join { left, right, .. } => {
+            holds_condition(left, condition) || holds_condition(right, condition)
+        }
+        LogicalPlan::CrossJoin { inputs } => {
+            inputs.iter().any(|input| holds_condition(input, condition))
+        }
+        LogicalPlan::Lateral { input, .. } | LogicalPlan::JsonTable { input, .. } => {
+            holds_condition(input, condition)
+        }
+        _ => false,
+    }
+}
+
+fn or_expr(left: BoundExpr, right: BoundExpr) -> BoundExpr {
+    BoundExpr {
+        nullable: left.nullable || right.nullable,
+        data_type: Some(DataType::Boolean),
+        kind: BoundExprKind::Binary {
+            op: BinaryOp::Or,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+    }
 }
 
 fn or_branches(expr: &BoundExpr, out: &mut Vec<BoundExpr>) {
@@ -5308,5 +5493,118 @@ mod tests {
         };
         assert_eq!(name(&right), "users", "the smaller side is hashed");
         assert_eq!(name(&left), "events", "the larger side probes");
+    }
+
+    /// Filters left above the scans whose predicate holds an OR.
+    fn or_filters(plan: &LogicalPlan) -> usize {
+        let own = match plan {
+            LogicalPlan::Filter { predicate, .. } => {
+                usize::from(super::conjuncts_of(predicate).iter().any(|conjunct| {
+                    matches!(
+                        conjunct.kind,
+                        BoundExprKind::Binary {
+                            op: pintail_sql::BinaryOp::Or,
+                            ..
+                        }
+                    )
+                }))
+            }
+            LogicalPlan::Join {
+                condition: Some(condition),
+                ..
+            } => usize::from(super::conjuncts_of(condition).iter().any(|conjunct| {
+                matches!(
+                    conjunct.kind,
+                    BoundExprKind::Binary {
+                        op: pintail_sql::BinaryOp::Or,
+                        ..
+                    }
+                )
+            })),
+            _ => 0,
+        };
+        own + match plan {
+            LogicalPlan::Join { left, right, .. } => or_filters(left) + or_filters(right),
+            LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
+                or_filters(input)
+            }
+            LogicalPlan::CrossJoin { inputs } => inputs.iter().map(or_filters).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn an_or_over_two_relations_hands_each_the_condition_it_implies() {
+        // Each branch constrains both aliases, so `e` keeps only names `a`
+        // or `b` and so does `u`; the pairing itself stays above the join.
+        let plan = optimized(
+            "SELECT e.id FROM events e, users u WHERE e.id = u.id \
+             AND ((e.name = 'a' AND u.name = 'b') OR (e.name = 'b' AND u.name = 'a'))",
+        );
+        assert_eq!(predicates_on(&plan, "events"), 1);
+        assert_eq!(predicates_on(&plan, "users"), 1);
+        assert_eq!(or_filters(&plan), 1, "the OR itself is still tested");
+
+        // The same through an explicit inner join's ON clause.
+        let plan = optimized(
+            "SELECT e.id FROM events e JOIN users u ON e.id = u.id \
+             AND ((e.name = 'a' AND u.name = 'b') OR (e.name = 'b' AND u.name = 'a'))",
+        );
+        assert_eq!(predicates_on(&plan, "events"), 1);
+        assert_eq!(predicates_on(&plan, "users"), 1);
+        assert_eq!(or_filters(&plan), 1);
+    }
+
+    #[test]
+    fn a_branch_silent_on_a_relation_implies_nothing_for_it() {
+        // The second branch says nothing of `e`, so any `e` row may pass.
+        let plan = optimized(
+            "SELECT e.id FROM events e, users u WHERE e.id = u.id \
+             AND ((e.name = 'a' AND u.name = 'b') OR u.name = 'c')",
+        );
+        assert_eq!(predicates_on(&plan, "events"), 0);
+        assert_eq!(predicates_on(&plan, "users"), 1);
+    }
+
+    #[test]
+    fn an_implied_condition_never_enters_the_null_supplying_side() {
+        // `u.name IS NULL` holds on a null-extended row, so the join stays
+        // LEFT, and a condition on `u` below it would turn rows `u` filtered
+        // out into null-extended ones the OR then accepts. The preserved
+        // side takes its share: a WHERE on it filters before the join too.
+        let plan = optimized(
+            "SELECT e.id FROM events e LEFT JOIN users u ON u.id = e.id \
+             WHERE (e.name = 'a' AND u.name = 'b') OR (e.name = 'b' AND u.name IS NULL)",
+        );
+        assert_eq!(predicates_on(&plan, "events"), 1);
+        assert_eq!(predicates_on(&plan, "users"), 0);
+        assert_eq!(or_filters(&plan), 1);
+
+        // Nor does a LEFT JOIN's ON clause hand anything down.
+        let plan = optimized(
+            "SELECT e.id FROM events e LEFT JOIN users u ON u.id = e.id \
+             AND ((e.name = 'a' AND u.name = 'b') OR (e.name = 'b' AND u.name = 'a'))",
+        );
+        assert_eq!(predicates_on(&plan, "events"), 0);
+        assert_eq!(predicates_on(&plan, "users"), 0);
+    }
+
+    #[test]
+    fn only_parts_that_cannot_warn_or_vary_are_implied() {
+        // A volatile branch keeps the whole OR to itself.
+        let plan = optimized(
+            "SELECT e.id FROM events e, users u WHERE e.id = u.id \
+             AND ((e.name = 'a' AND u.name = 'b') OR (e.name = 'b' AND RAND() < 0.5))",
+        );
+        assert_eq!(predicates_on(&plan, "events"), 0);
+        assert_eq!(predicates_on(&plan, "users"), 0);
+        // A computed comparison is left out of its branch's share, and the
+        // branch then implies nothing of `e`.
+        let plan = optimized(
+            "SELECT e.id FROM events e, users u WHERE e.id = u.id \
+             AND ((e.id + 1 = 5 AND u.name = 'b') OR (e.name = 'b' AND u.name = 'a'))",
+        );
+        assert_eq!(predicates_on(&plan, "events"), 0);
+        assert_eq!(predicates_on(&plan, "users"), 1);
     }
 }
