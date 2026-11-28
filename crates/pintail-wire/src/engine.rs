@@ -1551,6 +1551,16 @@ impl ReplicaEngine {
             // preparing it must not write: an INSERT prepared with NULL
             // for each placeholder stored that row.
             if max_rows == DESCRIBE_ONLY {
+                // Refused at prepare where executing it would be refused: a
+                // replicated or missing database takes no writes.
+                let local = MetaStore::open(&self.metadata_path)
+                    .and_then(|metadata| metadata.is_local_database(database_id))
+                    .map_err(|error| QueryError::Internal(error.to_string()))?;
+                if !local {
+                    return Err(QueryError::Invalid(
+                        "Pintail's query surfaces are read-only".to_owned(),
+                    ));
+                }
                 return Ok(Attempt::Answered(Answer::Whole(QueryOutput {
                     fields: Vec::new(),
                     rows: ResultRows::default(),
@@ -1683,6 +1693,20 @@ impl ReplicaEngine {
                 }
                 let key = SharedQueryKey::for_current_session(replica.load_id, sql, max_rows);
                 run_shared(&key, deadline, started, run)
+            }
+            // A plain EXPLAIN being prepared is planned, so a statement that
+            // names a missing table or column is refused at prepare as the
+            // source refuses it; nothing it plans runs.
+            Statement::Explain { analyze: false, .. } if max_rows == DESCRIBE_ONLY => {
+                explain_statement(&statement, catalog, Some(&replica.database.name))
+                    .map_err(query_explain_error)?;
+                Ok(Answer::Whole(QueryOutput {
+                    fields: vec![plan_field()],
+                    rows: ResultRows::default(),
+                    stats: QueryStats::default(),
+                    truncated: false,
+                    affected: None,
+                }))
             }
             // An EXPLAIN ANALYZE being prepared would run the query it
             // explains; its one column is all a describe needs.
@@ -3660,6 +3684,17 @@ mod inline_tests {
             .unwrap();
         let count = engine.execute("db", "SELECT COUNT(*) FROM a", 10).unwrap();
         assert_eq!(count.rows.into_values(), vec![vec![Value::UInt64(10)]]);
+        // A plain EXPLAIN is planned when described: what it names must
+        // exist.
+        let explained = engine
+            .execute("db", "EXPLAIN SELECT id FROM a", DESCRIBE_ONLY)
+            .unwrap();
+        assert_eq!(explained.fields.len(), 1);
+        assert!(
+            engine
+                .execute("db", "EXPLAIN SELECT nope FROM a", DESCRIBE_ONLY)
+                .is_err()
+        );
     }
 
     /// A query that only mentions `information_schema` in a string literal
