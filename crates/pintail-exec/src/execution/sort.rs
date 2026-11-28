@@ -56,7 +56,18 @@ impl SortedRows {
     /// Every row a limited sort kept, in order, when it holds them in
     /// memory; `Err(self)` hands back a result it cannot give up as rows
     /// without reading it.
-    pub(super) fn into_kept_rows(self) -> Result<Vec<Vec<Value>>, Box<Self>> {
+    /// Hands back what a columnar result's kept batches hold of the query's
+    /// ceiling, for a consumer that stops reading before the end.
+    pub(super) fn release(&mut self, memory: &MemoryTracker) {
+        if let Self::Columnar(sorted) = self {
+            sorted.release(memory);
+        }
+    }
+
+    pub(super) fn into_kept_rows(
+        self,
+        memory: &MemoryTracker,
+    ) -> Result<Vec<Vec<Value>>, Box<Self>> {
         match self {
             Self::Memory(rows) if rows.spilled.is_none() && rows.ready.is_none() => {
                 let mut kept = rows.rows;
@@ -68,6 +79,7 @@ impl SortedRows {
                 while let Some(row) = sorted.next_row() {
                     kept.push(row);
                 }
+                sorted.release(memory);
                 Ok(kept)
             }
             other => Err(Box::new(other)),
@@ -572,7 +584,7 @@ pub(super) fn keep_settled_top_k(
     sorted: SortedRows,
     memory: &MemoryTracker,
 ) -> SortedRows {
-    match sorted.into_kept_rows() {
+    match sorted.into_kept_rows(memory) {
         Ok(rows) => {
             super::aggregate::store_settled(key, &rows, memory);
             SortedRows::Memory(MaterializedRows {

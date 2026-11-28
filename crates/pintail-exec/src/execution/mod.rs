@@ -5789,6 +5789,12 @@ impl PullOperator {
                     input.release_reservations(memory);
                 }
             }
+            Self::Sort { input, state, .. } => {
+                if let Some(state) = state {
+                    state.release(memory);
+                }
+                input.release_reservations(memory);
+            }
             Self::Filter { input, .. }
             | Self::Profiled { input, .. }
             | Self::KeyFilter { input, .. }
@@ -5796,7 +5802,6 @@ impl PullOperator {
             | Self::Project { input, .. }
             | Self::Distinct { input, .. }
             | Self::KeyRuns { input, .. }
-            | Self::Sort { input, .. }
             | Self::Window { input, .. }
             | Self::Limit { input, .. } => input.release_reservations(memory),
         }
@@ -6837,6 +6842,7 @@ impl PullOperator {
                     if let Some(mut narrowed) = fallback.take()
                         && top_k.is_some_and(|k| !narrowed.proves(&sorted, k))
                     {
+                        sorted.release(memory);
                         drop(sorted);
                         sorted = build_sort(
                             &mut narrowed.unnarrowed,

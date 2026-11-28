@@ -216,12 +216,7 @@ impl ColumnarSorted {
         memory: &MemoryTracker,
     ) -> Result<Option<RecordBatch>, ExecError> {
         if self.position >= self.order.len() {
-            // Every row is out: the kept batches go, and their charge with
-            // them, so an operator above that keeps working has the room.
-            if self.reserved > 0 {
-                self.batches = Vec::new();
-                memory.release(std::mem::take(&mut self.reserved));
-            }
+            self.release(memory);
             return Ok(None);
         }
         let end = self
@@ -236,9 +231,26 @@ impl ColumnarSorted {
             .map(|(column, data_type)| gather(&self.batches, picks, column, *data_type))
             .collect::<Result<Vec<_>, _>>()?;
         let batch = RecordBatch::new(picks.len(), columns)?;
-        memory.ensure_transient(batch.estimated_bytes())?;
         self.position = end;
+        // The last rows are out: a consumer that stops here, such as an
+        // exact LIMIT over this top-k, never asks again.
+        if self.position >= self.order.len() {
+            self.release(memory);
+        }
+        memory.ensure_transient(batch.estimated_bytes())?;
         Ok(Some(batch))
+    }
+
+    /// Drops the kept batches and hands back what they were reserved at,
+    /// so an operator above that keeps working has the room. Called once
+    /// every row is out, or when the consumer stops reading early.
+    pub(super) fn release(&mut self, memory: &MemoryTracker) {
+        if self.reserved > 0 {
+            self.batches = Vec::new();
+            self.order = Vec::new();
+            self.position = 0;
+            memory.release(std::mem::take(&mut self.reserved));
+        }
     }
 }
 
