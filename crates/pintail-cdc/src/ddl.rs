@@ -420,7 +420,14 @@ fn alter_table_target(statement: &str) -> Option<(Option<String>, String)> {
 fn alter_table_parts(statement: &str) -> Option<(Option<String>, String, &str)> {
     const HEAD: &str = "ALTER TABLE";
     let trimmed = statement.trim_start();
-    if !trimmed.get(..HEAD.len())?.eq_ignore_ascii_case(HEAD) {
+    // A whole keyword: `ALTER TABLESPACE` is not an `ALTER TABLE`, while a
+    // quoted name may follow with no space.
+    if !trimmed.get(..HEAD.len())?.eq_ignore_ascii_case(HEAD)
+        || !trimmed
+            .as_bytes()
+            .get(HEAD.len())
+            .is_some_and(|next| next.is_ascii_whitespace() || *next == b'`')
+    {
         return None;
     }
     let rest = trimmed[HEAD.len()..].trim_start();
@@ -1197,6 +1204,9 @@ mod convert_charset_tests {
         assert!(!super::converts_charset(
             "CREATE TABLE t (a TEXT) CONVERT TO CHARACTER SET utf8mb4"
         ));
+        // Nor is a statement that only begins with the same letters.
+        assert!(super::alter_table_parts("ALTER TABLESPACE ts ADD DATAFILE 'f.ibd'").is_none());
+        assert!(super::alter_table_parts("ALTER TABLE`orders` ADD COLUMN c INT").is_some());
         // A conversion beside rebuild-only clauses is still metadata.
         assert_eq!(
             parse_ddl(
