@@ -26,7 +26,7 @@ note reads "small-group column fold: 8 groups ... 4 parallel windows over
 91 row ranges, 0 serial windows". With the change the scan line reads
 "folded in place" and the statement is 132 ms.
 
-Lane C's evidence (`fused-computed-projection.md`) put x4 at 1,180 ms on
+The earlier evidence in `fused-computed-projection.md` put x4 at 1,180 ms on
 an older base; the phase 1 work since then (decimal unit chains, shared
 subtrees) had already brought it to about 330 ms before this change.
 

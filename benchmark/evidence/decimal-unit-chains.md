@@ -88,7 +88,7 @@ packed-key fold with 0 batches folded row by row.
 
 | arm | median per round (ms) | fastest | process CPU, median per run |
 |---|---|---:|---:|
-| dev before this lane | 643 / 564 / 589 / 659 / 597 / 670 | 526 | 3,620-4,130 ms |
+| dev before this change | 643 / 564 / 589 / 659 / 597 / 670 | 526 | 3,620-4,130 ms |
 | units + sharing | 133 / 115 / 120 / 130 / 111 / 141 | 89 | 720-840 ms |
 
 Q1 is about 5x faster in wall clock and CPU. The share of sharing alone,
