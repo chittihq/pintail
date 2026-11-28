@@ -1,8 +1,8 @@
 # MySQL's regression suite against Pintail
 
-Measured 2026-11-28T12:07:29.331Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
+Measured 2026-11-28T19:15:58.253Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
 
-Replay mode: local. Source commit: 276bd4c53a203a33e49faa8522e85a9431a9c54c; source dirty: false. Binary SHA-256: 82640831b9addd1e3dc4a8d5bcbcf0859afeedc65c09eeed603814540679ebe3.
+Replay mode: local. Source commit: d2825de666ec06434a36395be41dda1a42c357cd; source dirty: false. Binary SHA-256: 4a3c3199f101c422446a54a64c8c89e21780efcb2ff07be9dedc74251eefbdbb.
 
 **10,573 of 10,665 compared SELECTs match MySQL byte-for-byte** (99.1%; the 496 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.7%), **out of 23,119 SELECTs replayed** - 12,454 never reached a comparison, so this is a share of what could be compared and not of the suite. 92 differ in rows, 0 in column names only. 3,363 SELECTs Pintail could not run, 6,093 were not compared because their tables were changed by statements a local database cannot follow, 525 failed on MySQL itself, 1,977 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 0 read unsettled replica tables. 496 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 20,224 accepted, 1,173 rejected by Pintail, 18,050 outside the replayed subset.
 
@@ -676,4 +676,4 @@ Column names are compared with rows. Row order is compared when the outer query 
 | 43 | INSERT: Error: Column _ cannot be null |
 | 43 | DDL: Error: character set utf32 is not supported on a local table |
 
-Per-file diffs for mismatches are written to `validate-out/mtr/runs/mx0d4315-59610/diffs/` (not committed).
+Per-file diffs for mismatches are written to `validate-out/mtr/runs/mx0sf0p4-174877/diffs/` (not committed).

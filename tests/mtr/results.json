@@ -5,12 +5,12 @@
   "ref": "99960bf74fa919347e4f4e3ca47672f333d6e91f",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "276bd4c53a203a33e49faa8522e85a9431a9c54c",
+    "sourceCommit": "d2825de666ec06434a36395be41dda1a42c357cd",
     "sourceDirty": false,
-    "binarySha256": "82640831b9addd1e3dc4a8d5bcbcf0859afeedc65c09eeed603814540679ebe3"
+    "binarySha256": "4a3c3199f101c422446a54a64c8c89e21780efcb2ff07be9dedc74251eefbdbb"
   },
-  "artifacts": "validate-out/mtr/runs/mx0d4315-59610",
-  "measuredAt": "2026-11-28T12:07:29.342Z",
+  "artifacts": "validate-out/mtr/runs/mx0sf0p4-174877",
+  "measuredAt": "2026-11-28T19:15:58.266Z",
   "totals": {
     "exact": 10573,
     "compared": 10665,

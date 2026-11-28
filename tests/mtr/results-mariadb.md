@@ -1,8 +1,8 @@
 # MariaDB's regression suite against Pintail
 
-Measured 2026-11-28T12:15:09.446Z: `mysql-test/main` from MariaDB/server at `170b1d70737b`, oracle MySQL 8.4.11, 704 files.
+Measured 2026-11-28T19:25:05.978Z: `mysql-test/main` from MariaDB/server at `170b1d70737b`, oracle MySQL 8.4.11, 704 files.
 
-Replay mode: local. Source commit: 276bd4c53a203a33e49faa8522e85a9431a9c54c; source dirty: false. Binary SHA-256: 82640831b9addd1e3dc4a8d5bcbcf0859afeedc65c09eeed603814540679ebe3.
+Replay mode: local. Source commit: d2825de666ec06434a36395be41dda1a42c357cd; source dirty: false. Binary SHA-256: 4a3c3199f101c422446a54a64c8c89e21780efcb2ff07be9dedc74251eefbdbb.
 
 **9,874 of 10,027 compared SELECTs match MySQL byte-for-byte** (98.5%; the 429 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.4%), **out of 30,174 SELECTs replayed** - 20,147 never reached a comparison, so this is a share of what could be compared and not of the suite. 153 differ in rows, 0 in column names only. 3,038 SELECTs Pintail could not run, 10,510 were not compared because their tables were changed by statements a local database cannot follow, 2,496 failed on MySQL itself, 3,674 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 0 read unsettled replica tables. 429 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 25,847 accepted, 1,076 rejected by Pintail, 25,244 outside the replayed subset.
 
@@ -747,4 +747,4 @@ Column names are compared with rows. Row order is compared when the outer query 
 | 40 | DDL: Error: character set ucs2 is not supported on a local table |
 | 39 | DDL: Error: character set utf16 is not supported on a local table |
 
-Per-file diffs for mismatches are written to `validate-out/mtr/runs/mx0d4312-59611/diffs/` (not committed).
+Per-file diffs for mismatches are written to `validate-out/mtr/runs/mx0sf0p4-174878/diffs/` (not committed).
