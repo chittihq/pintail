@@ -15,6 +15,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- An OR whose branches constrain several joined tables gives each table the
+  condition it implies, pushed below the join, with the OR still applied
+  above (TPC-H SF1 Q7: 314 to 43 ms on an 8-vCPU box, on top of the packed
+  filters below).
+- An inner or semi hash join whose build side is empty no longer reads its
+  probe side (a TPC-H SF1 Q9 shape matching no part: 811 to 444 ms).
 - Filters answer `AND`/`OR`/`NOT` predicates over comparisons as packed
   three-valued bitmasks, evaluating a connective's second side only for rows
   its first side left undecided, and compare text with a constant once per
