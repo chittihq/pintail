@@ -15,6 +15,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- An inner join on one integer key hands its build's exact keys to the scan
+  on its probe side, even one beneath other inner joins, so rows no build
+  row can match are dropped before their other columns are decoded or
+  joined. TPC-H SF1 Q8 runs in 54 ms instead of 198 ms on an 8-vCPU box,
+  and Q7 in 28 ms instead of 35.
 - An OR whose branches constrain several joined tables gives each table the
   condition it implies, pushed below the join, with the OR still applied
   above (TPC-H SF1 Q7: 314 to 43 ms on an 8-vCPU box, on top of the packed
