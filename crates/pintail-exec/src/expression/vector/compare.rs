@@ -417,13 +417,19 @@ pub(super) fn logic_column(
     };
     let mut answers = Vec::with_capacity(batch.row_count());
     for row in 0..batch.row_count() {
-        let answer = evaluate_logic(op, &value(&left, row)?, &value(&right, row)?);
-        answers.push(match answer {
-            Ok(Value::Boolean(answer)) => Some(answer),
-            Ok(Value::Null) => None,
-            _ if batch.selection().is_selected(row) => return None,
-            _ => None,
-        });
+        // A row the selection drops is never evaluated: its text operand
+        // would record a conversion warning for a row nobody reads.
+        if !batch.selection().is_selected(row) {
+            answers.push(None);
+            continue;
+        }
+        answers.push(
+            match evaluate_logic(op, &value(&left, row)?, &value(&right, row)?) {
+                Ok(Value::Boolean(answer)) => Some(answer),
+                Ok(Value::Null) => None,
+                _ => return None,
+            },
+        );
     }
     truth_column(answers.into_iter())
 }

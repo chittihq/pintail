@@ -16,7 +16,7 @@ use pintail_catalog::{
 use pintail_exec::collation::Collation;
 use pintail_exec::{
     Execution, LogicalPlanner, Optimizer, PhysicalPlanner, SnapshotScanProvider,
-    take_exec_counters, take_session_division_warnings,
+    take_exec_counters, take_session_conversion_warnings, take_session_division_warnings,
 };
 use pintail_sql::{Binder, parse_statement};
 use pintail_store::{StoreOptions, TableStore};
@@ -265,5 +265,42 @@ fn computed_projections_fold_on_workers_with_the_pulled_answers() {
         if select.contains("divisor") {
             assert_eq!(fused_warnings, fixture.zero_divisors, "{fused}");
         }
+    }
+}
+
+/// A computed argument whose scalar helper records a conversion warning on
+/// the thread it runs on: text read as a truth value. Each worker batch must
+/// decline to the query thread and report it there, so the fused answer
+/// carries the pulled answer's warnings and no pool thread keeps any.
+#[test]
+fn a_computed_argument_that_warns_through_a_helper_reports_on_the_query_thread() {
+    if std::env::var_os("PINTAIL_DISABLE_FUSED_FOLD").is_some() {
+        return;
+    }
+    let fixture = Fixture::new();
+    for (select, rest) in [
+        ("SELECT SUM(IF(flag, 1, 0)), SUM(qty * 2)", "FROM items"),
+        ("SELECT SUM((flag OR qty > 3) + 0), COUNT(*)", "FROM items"),
+    ] {
+        let fused = format!("{select} {rest}");
+        let pulled = format!("{select}, MAX(RAND() < 2) {rest}");
+        let _ = take_session_conversion_warnings();
+        let (fused_rows, _, _, _) = fixture.run(&fused);
+        let (_, fused_warnings) = take_session_conversion_warnings();
+        let (pulled_rows, _, _, _) = fixture.run(&pulled);
+        let (_, pulled_warnings) = take_session_conversion_warnings();
+        let pulled_rows = pulled_rows
+            .into_iter()
+            .map(|mut row| {
+                row.pop();
+                row
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fused_rows, pulled_rows, "{fused}");
+        assert!(
+            pulled_warnings > 0,
+            "{pulled}: raised no conversion warning"
+        );
+        assert_eq!(fused_warnings, pulled_warnings, "{fused}");
     }
 }

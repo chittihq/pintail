@@ -235,7 +235,13 @@ impl CompiledExpr {
             adapter: false,
             ..Effects::default()
         };
-        let column = kernel(self, batch, data_type, &mut effects)?;
+        // A kernel that reads rows through a scalar helper records that
+        // helper's warnings on this thread, not in `effects`; holding them
+        // apart keeps a pool thread's diagnostics clean and declines the
+        // batch the same way.
+        let column = crate::execution::without_new_warnings(|| {
+            kernel(self, batch, data_type, &mut effects)
+        })??;
         // A row this pass skips is a row the operator above never reads, so
         // a warning raised here would never be reported at all. A batch
         // that raised one is left to that operator whole.
@@ -260,11 +266,12 @@ impl CompiledExpr {
             shared: Some(std::mem::take(shared)),
             ..Effects::default()
         };
-        let column = kernel(self, batch, data_type, &mut effects);
+        let column =
+            crate::execution::without_new_warnings(|| kernel(self, batch, data_type, &mut effects));
         if let Some(lanes) = effects.shared.take() {
             *shared = lanes;
         }
-        let column = column?;
+        let column = column??;
         effects.quiet().then_some(column)
     }
 }
