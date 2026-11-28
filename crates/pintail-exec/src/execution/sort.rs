@@ -53,9 +53,6 @@ impl SortedRows {
         }
     }
 
-    /// Every row a limited sort kept, in order, when it holds them in
-    /// memory; `Err(self)` hands back a result it cannot give up as rows
-    /// without reading it.
     /// Hands back what a columnar result's kept batches hold of the query's
     /// ceiling, for a consumer that stops reading before the end.
     pub(super) fn release(&mut self, memory: &MemoryTracker) {
@@ -64,6 +61,9 @@ impl SortedRows {
         }
     }
 
+    /// Every row a limited sort kept, in order, when it holds them in
+    /// memory; `Err(self)` hands back a result it cannot give up as rows
+    /// without reading it.
     pub(super) fn into_kept_rows(
         self,
         memory: &MemoryTracker,
