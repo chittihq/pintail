@@ -414,12 +414,16 @@ fn alter_table_target(statement: &str) -> Option<(Option<String>, String)> {
     alter_table_parts(statement).map(|(schema, name, _)| (schema, name))
 }
 
-/// The schema, table and the clause text that follows the table name.
+/// The schema, table and the clause text that follows the table name, for a
+/// statement that begins `ALTER TABLE` (see [`readable_ddl`] for one a tool
+/// tagged with a comment or wrote with `ONLINE`/`IGNORE`).
 fn alter_table_parts(statement: &str) -> Option<(Option<String>, String, &str)> {
-    let rest = statement
-        .trim_start()
-        .get("ALTER TABLE".len()..)?
-        .trim_start();
+    const HEAD: &str = "ALTER TABLE";
+    let trimmed = statement.trim_start();
+    if !trimmed.get(..HEAD.len())?.eq_ignore_ascii_case(HEAD) {
+        return None;
+    }
+    let rest = trimmed[HEAD.len()..].trim_start();
     let rest = rest
         .strip_prefix("IF EXISTS")
         .or_else(|| rest.strip_prefix("if exists"))
@@ -577,7 +581,8 @@ const CONVERSION_CLAUSES: &[&str] = &["CONVERT TO CHARACTER SET", "CONVERT TO CH
 /// collation it sets. `None` when the statement has no conversion, or
 /// nothing but conversions and rebuild-only clauses.
 fn without_conversion(statement: &str) -> Option<String> {
-    let (_, _, clauses) = alter_table_parts(statement)?;
+    let statement = readable_ddl(statement);
+    let (_, _, clauses) = alter_table_parts(&statement)?;
     let head = &statement[..statement.len() - clauses.len()];
     let clauses = clauses.trim().trim_end_matches(';').trim();
     let parts = top_level_clauses(clauses);
@@ -594,7 +599,7 @@ fn without_conversion(statement: &str) -> Option<String> {
 /// statement re-describes every text column, so what it says of the
 /// columns it names is not the table's whole new shape: the re-probe is.
 pub(crate) fn converts_charset(statement: &str) -> bool {
-    alter_table_parts(statement).is_some_and(|(_, _, clauses)| {
+    alter_table_parts(&readable_ddl(statement)).is_some_and(|(_, _, clauses)| {
         top_level_clauses(clauses.trim().trim_end_matches(';'))
             .iter()
             .any(|part| starts_with_clause(&clause_words(part), CONVERSION_CLAUSES))
@@ -1174,6 +1179,23 @@ mod convert_charset_tests {
         assert_eq!(added.len(), 1);
         assert!(!super::renames_columns_only(
             "ALTER TABLE orders RENAME COLUMN a TO b, CONVERT TO CHARSET utf8mb4"
+        ));
+        // A tool's leading comment, or ONLINE, does not hide the conversion
+        // or the column clause beside it.
+        for statement in [
+            "/* step 4 */ ALTER TABLE orders CONVERT TO CHARACTER SET utf8mb4, ADD COLUMN c INT",
+            "alter online table orders ADD COLUMN c INT, CONVERT TO CHARACTER SET utf8mb4",
+        ] {
+            assert!(super::converts_charset(statement), "{statement}");
+            assert_eq!(
+                super::added_columns(statement).map(|added| added.len()),
+                Some(1),
+                "{statement}"
+            );
+        }
+        // Text that is not an ALTER TABLE is never sliced as one.
+        assert!(!super::converts_charset(
+            "CREATE TABLE t (a TEXT) CONVERT TO CHARACTER SET utf8mb4"
         ));
         // A conversion beside rebuild-only clauses is still metadata.
         assert_eq!(
