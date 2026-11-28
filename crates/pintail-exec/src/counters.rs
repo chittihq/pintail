@@ -139,6 +139,9 @@ pub struct ExecCounters {
     /// Inner and semi joins whose build side finished empty, so their
     /// probe side was never read.
     pub probes_skipped_empty_build: u64,
+    /// Joins that handed their probe scan the build's exact integer keys as
+    /// a membership test, so rows no build key matches stay in storage.
+    pub probe_memberships: u64,
 }
 
 thread_local! {
@@ -190,6 +193,7 @@ thread_local! {
             filter_truth_batches: 0,
             filter_truth_rows_skipped: 0,
             probes_skipped_empty_build: 0,
+            probe_memberships: 0,
         })
     };
 }

@@ -118,6 +118,7 @@ mod pinned_join_order;
 mod point_scan_memo;
 mod pre_aggregated_join;
 mod prefiltered_scan;
+mod probe_membership;
 mod probe_peek;
 mod profile;
 mod projection_error_order;

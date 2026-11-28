@@ -109,6 +109,20 @@ impl SparseKeyTable {
         }
     }
 
+    /// Every key the table holds, in no particular order.
+    pub(super) fn keys(&self) -> impl Iterator<Item = i128> + '_ {
+        self.slots
+            .iter()
+            .filter(|slot| slot.entry != 0)
+            .map(|slot| {
+                if self.signed {
+                    i128::from(slot.key.cast_signed())
+                } else {
+                    i128::from(slot.key)
+                }
+            })
+    }
+
     /// The same keys, each resolving to `entry(its entry here)`.
     pub(super) fn remapped<E>(
         &self,

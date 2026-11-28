@@ -1072,10 +1072,10 @@ struct PrewhereSpec {
     /// applied beside the predicates. It is not a scan predicate: rows it
     /// drops could match nothing above, so it never makes a chunk exact.
     runtime_range: Option<RuntimeRange>,
-    /// A join's probe keys, tested against the integer predicate column at
-    /// this index: rows it rejects are not decoded. The join's own key
-    /// filter still tests every row, so this only narrows the decode.
-    membership: Option<(usize, crate::execution::IntegerMembership)>,
+    /// Joins' keys, each tested against the integer predicate column at
+    /// its index: rows any test rejects are not decoded. Each join still
+    /// tests every row it is handed, so these only narrow the decode.
+    memberships: Vec<(usize, crate::execution::IntegerMembership)>,
     /// Whether the scan projects nothing beyond these predicate columns and
     /// the spec exists only for the rows the store can leave unread: those
     /// the side index does not name, and blocks holding no value a text
@@ -1443,7 +1443,7 @@ impl SnapshotStream {
                 collation,
                 complete: true,
                 runtime_range: None,
-                membership: None,
+                memberships: Vec::new(),
                 filter_only: false,
             });
         }
@@ -1487,7 +1487,7 @@ impl SnapshotStream {
             collation: Collation::default(),
             complete: true,
             runtime_range: None,
-            membership: None,
+            memberships: Vec::new(),
             filter_only: false,
         });
         spec.filter_only = false;
@@ -2292,7 +2292,20 @@ impl BatchStream for SnapshotStream {
             return;
         }
         if let Some((spec, index)) = self.filter_first_column(position) {
-            spec.membership = Some((index, Arc::clone(member)));
+            // Several joins can each hand the same scan a test, on one
+            // column or on several: a row any of them rejects can reach
+            // none of their outputs, so a row must pass them all.
+            if let Some((_, earlier)) = spec
+                .memberships
+                .iter_mut()
+                .find(|(existing, _)| *existing == index)
+            {
+                let first = Arc::clone(earlier);
+                let later = Arc::clone(member);
+                *earlier = Arc::new(move |value| first(value) && later(value));
+            } else {
+                spec.memberships.push((index, Arc::clone(member)));
+            }
         }
     }
 
@@ -2934,7 +2947,7 @@ fn build_prewhere_spec(
         collation,
         complete,
         runtime_range: None,
-        membership: None,
+        memberships: Vec::new(),
         filter_only,
     })
 }
@@ -3275,22 +3288,20 @@ fn prewhere_integer_mask(
     Some(mask)
 }
 
-/// Narrows the predicates' mask by the scan's key membership, when it has
-/// one its column can answer.
+/// Narrows the predicates' mask by the scan's key memberships, each one
+/// its column can answer.
 fn with_membership(
     spec: &PrewhereSpec,
     columns: &[DecodedColumn],
     row_count: usize,
-    combined: Option<crate::batch::SelectionMask>,
+    mut combined: Option<crate::batch::SelectionMask>,
 ) -> Result<Option<crate::batch::SelectionMask>, String> {
-    let Some(mask) = spec
-        .membership
-        .as_ref()
-        .and_then(|(index, member)| membership_mask(member, columns.get(*index), row_count))
-    else {
-        return Ok(combined);
-    };
-    intersect_masks(combined, mask).map(Some)
+    for (index, member) in &spec.memberships {
+        if let Some(mask) = membership_mask(member, columns.get(*index), row_count) {
+            combined = intersect_masks(combined, mask).map(Some)?;
+        }
+    }
+    Ok(combined)
 }
 
 /// The rows of a decoded integer column whose value `member` accepts;

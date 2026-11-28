@@ -1039,6 +1039,60 @@ impl HashJoinState {
         Some(Arc::new(keys))
     }
 
+    /// The resident build's single integer keys as a test the probe scan
+    /// applies to its key column before decoding the others, so probe rows
+    /// whose key no build row carries never leave storage. `None` when the
+    /// build spilled, holds a non-integer key, is too large to copy for
+    /// this, or fills nearly all of its span: the scan already prunes by
+    /// the span, and such a set would drop little more.
+    ///
+    /// Exact, never approximate: a key the test accepts is one the build
+    /// holds, so the join still decides every match and the test only
+    /// removes rows it would have rejected.
+    pub(super) fn probe_membership(&mut self, memory: &MemoryTracker) -> Option<IntegerKeySet> {
+        if self.spilled() {
+            return None;
+        }
+        let set = if let Some((minimum, slots)) = self.build.dense_layout() {
+            let set = IntegerKeySet::from_direct(minimum, slots);
+            if set.fills_span() {
+                return None;
+            }
+            set
+        } else if self.build.len() > PROBE_MEMBERSHIP_KEYS {
+            return None;
+        } else {
+            // The keys are gathered once to size the set; that list is
+            // charged while it lives.
+            let gathered = self.build.len().saturating_mul(size_of::<i128>());
+            memory.reserve(gathered).ok()?;
+            let values = if let Some(table) = self.build.sparse_layout() {
+                Some(table.keys().collect::<Vec<i128>>())
+            } else {
+                self.build
+                    .keys()
+                    .map(integer_key)
+                    .collect::<Option<Vec<i128>>>()
+            };
+            let set = values.and_then(IntegerKeySet::from_values);
+            memory.release(gathered);
+            let set = set?;
+            if set.fills_span()
+                || matches!(&set, IntegerKeySet::Sparse(values) if values.len() > PROBE_MEMBERSHIP_SPARSE_KEYS)
+            {
+                return None;
+            }
+            set
+        };
+        let bytes = set.heap_bytes();
+        if bytes > memory.remaining() / 4 {
+            return None;
+        }
+        memory.reserve(bytes).ok()?;
+        self.filter_reserved = self.filter_reserved.saturating_add(bytes);
+        Some(set)
+    }
+
     /// The resident build's text keys (a composite key's first part) as
     /// collation weight bytes, when it holds at most `limit` of them: the
     /// only values a probe row's key can match.
@@ -1807,6 +1861,16 @@ pub(super) const BUILD_KEYS_BELOW_JOIN: usize = 4_096;
 /// Distinct probe keys the build-side filter will hold.
 const PROBE_FILTER_KEYS: usize = 65_536;
 
+/// Distinct build keys copied into a membership test for the probe scan.
+/// A narrow span is a bitmap whatever the count; this caps the keys
+/// gathered from a hashed build before the span is known.
+const PROBE_MEMBERSHIP_KEYS: usize = 1 << 20;
+
+/// Keys a probe membership test may hold as a hashed set, when the build's
+/// keys spread too widely for a bitmap: past this the lookup per probe row
+/// costs about what the join's own probe does.
+const PROBE_MEMBERSHIP_SPARSE_KEYS: usize = 65_536;
+
 /// The build side must be estimated at least this many times the probe's
 /// rows before the probe is read ahead to filter it. Reading ahead costs a
 /// key per probe row and a test per build row; a probe near the build's
@@ -2046,14 +2110,70 @@ impl IntegerKeySet {
     /// Builds the set from the probe's keys; `None` when any key is not an
     /// integer, since the packed test has nothing to compare then.
     pub(super) fn from_keys(keys: &HashSet<JoinHashKey>) -> Option<Self> {
-        let mut values = Vec::with_capacity(keys.len());
-        for key in keys {
-            match key {
-                JoinHashKey::NegativeInteger(value) => values.push(i128::from(*value)),
-                JoinHashKey::NonNegativeInteger(value) => values.push(i128::from(*value)),
-                _ => return None,
+        let values = keys
+            .iter()
+            .map(integer_key)
+            .collect::<Option<Vec<i128>>>()?;
+        Self::from_values(values)
+    }
+
+    /// The set of a flat build's keys, from its direct slots: one bit per
+    /// offset whose slot names a bucket.
+    pub(super) fn from_direct(minimum: i128, slots: &[u32]) -> Self {
+        let mut words = vec![0_u64; slots.len().div_ceil(64)];
+        for (offset, slot) in slots.iter().enumerate() {
+            if *slot != 0 {
+                words[offset / 64] |= 1 << (offset % 64);
             }
         }
+        Self::Bitmap {
+            low: minimum,
+            words,
+        }
+    }
+
+    /// Whether the keys fill at least seven eighths of the span from the
+    /// smallest to the largest, or there are none. A scan restricted by a
+    /// join already narrows to that span; a test that could drop at most an
+    /// eighth more of it is not worth a lookup a row.
+    pub(super) fn fills_span(&self) -> bool {
+        let (keys, span) = match self {
+            Self::Bitmap { words, .. } => {
+                let keys = words
+                    .iter()
+                    .map(|word| word.count_ones() as usize)
+                    .sum::<usize>();
+                let span = words
+                    .iter()
+                    .rposition(|word| *word != 0)
+                    .map_or(0, |index| {
+                        index * 64 + (64 - words[index].leading_zeros() as usize)
+                    });
+                (keys, span)
+            }
+            Self::Sparse(values) => {
+                let (Some(low), Some(high)) = (values.iter().min(), values.iter().max()) else {
+                    return true;
+                };
+                let span =
+                    usize::try_from(high - low).map_or(usize::MAX, |span| span.saturating_add(1));
+                (values.len(), span)
+            }
+        };
+        keys == 0 || keys.saturating_mul(8) >= span.saturating_mul(7)
+    }
+
+    /// Bytes the set holds.
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Bitmap { words, .. } => words.len() * size_of::<u64>(),
+            Self::Sparse(values) => values.capacity() * (size_of::<i128>() + 8),
+        }
+    }
+
+    /// Builds the set from integer values; `None` only when a bitmap span
+    /// does not fit the address space.
+    pub(super) fn from_values(values: Vec<i128>) -> Option<Self> {
         let (Some(low), Some(high)) = (values.iter().min().copied(), values.iter().max().copied())
         else {
             return Some(Self::Sparse(HashSet::new()));
@@ -6091,6 +6211,41 @@ mod integer_key_set_tests {
         ] {
             assert!(!set.contains(value), "{value}");
         }
+    }
+
+    #[test]
+    fn a_set_fills_its_span_only_when_few_values_between_its_ends_are_missing() {
+        let full: Vec<i64> = (10..=73).collect();
+        assert!(
+            IntegerKeySet::from_keys(&keys(&full))
+                .expect("integers")
+                .fills_span()
+        );
+        let mut gapped = full.clone();
+        gapped.retain(|value| value % 4 != 0);
+        assert!(
+            !IntegerKeySet::from_keys(&keys(&gapped))
+                .expect("integers")
+                .fills_span()
+        );
+        let mut one_missing = full;
+        one_missing.retain(|value| *value != 40);
+        assert!(
+            IntegerKeySet::from_keys(&keys(&one_missing))
+                .expect("integers")
+                .fills_span()
+        );
+        let direct = IntegerKeySet::from_direct(-5, &[1, 0, 0, 0, 2, 0, 0, 3]);
+        assert!(!direct.fills_span());
+        assert!(direct.contains(-5) && direct.contains(-1) && direct.contains(2));
+        assert!(!direct.contains(-4) && !direct.contains(3) && !direct.contains(-6));
+        assert!(
+            IntegerKeySet::from_keys(&keys(&[]))
+                .expect("empty")
+                .fills_span()
+        );
+        let sparse = IntegerKeySet::from_keys(&keys(&[0, i64::MAX])).expect("integers");
+        assert!(!sparse.fills_span());
     }
 
     #[test]

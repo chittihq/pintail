@@ -6437,7 +6437,13 @@ impl PullOperator {
                     } else if matches!(kind, BoundJoinKind::Left | BoundJoinKind::Anti)
                         || (matches!(kind, BoundJoinKind::Inner | BoundJoinKind::Semi)
                             && extra_keys.is_empty()
-                            && !left.probe_range_restrictable())
+                            && !left.probe_range_restrictable()
+                            && !keeps_probe_for_membership(
+                                left,
+                                left_key,
+                                *key_mode,
+                                *build_estimate,
+                            ))
                     {
                         // A probe side too large by estimate to read ahead
                         // is still looked at. Estimates of a join chain
@@ -6525,6 +6531,14 @@ impl PullOperator {
                         && let Some(weights) = built.text_key_weights(INDEX_KEY_SET_VALUES)
                     {
                         left.restrict_probe_text_set(position, key_collation, &weights);
+                    }
+                    if matches!(kind, BoundJoinKind::Inner | BoundJoinKind::Semi)
+                        && !key_mode.null_safe
+                        && extra_keys.is_empty()
+                        && matches!(key_mode.form, KeyForm::Integer)
+                        && let Some(position) = left_key.column_index()
+                    {
+                        restrict_probe_membership(left, position, &mut built, memory);
                     }
                     built.adopt_prefetch(prefetch);
                     if matches!(kind, BoundJoinKind::Inner | BoundJoinKind::Semi)
@@ -6906,6 +6920,72 @@ impl PullOperator {
             }
         }
     }
+}
+
+/// Build rows by estimate up to which an inner or semi join leaves its probe
+/// side unread until the build is done, so the build's keys can still reach
+/// a scan beneath the probe's own joins. Peeking at the probe starts those
+/// joins and their scans, which can then no longer be narrowed; what the
+/// peek buys is a filtered build, worth little when the whole build is this
+/// small.
+const MEMBERSHIP_BUILD_ROWS: u64 = 1 << 20;
+
+/// Whether a join should not peek at its probe side, because the build's
+/// keys can go to a scan beneath it (see [`restrict_probe_membership`]) and
+/// the build is small enough by estimate to take whole.
+fn keeps_probe_for_membership(
+    probe: &mut PullOperator,
+    probe_key: &CompiledExpr,
+    key_mode: JoinKeyMode,
+    build_estimate: Option<u64>,
+) -> bool {
+    !key_mode.null_safe
+        && matches!(key_mode.form, KeyForm::Integer)
+        && build_estimate.is_some_and(|rows| rows <= MEMBERSHIP_BUILD_ROWS)
+        && probe_key
+            .column_index()
+            .is_some_and(|position| probe.nested_probe_scan(position, false).is_some())
+}
+
+/// Hands the probe scan of an inner or semi join on one integer key the
+/// build's exact keys, once the build is complete, so the scan tests the
+/// key column first and decodes the rest of a row only when some build row
+/// can match it. The scan is the probe input itself, through filters, or
+/// one reached through unstarted inner joins beneath it, which also gets
+/// the key span the direct scan already has: a row of that scan whose key
+/// no build row holds can reach no output row of the chain.
+///
+/// The test accepts exactly the build's keys, compared as the join
+/// compares them - integers, NULL never - so it removes only rows the join
+/// would reject. The caller has ruled out every other kind and key form:
+/// a left or anti join keeps unmatched probe rows, and a null-safe key
+/// matches NULL.
+fn restrict_probe_membership(
+    probe: &mut PullOperator,
+    position: usize,
+    built: &mut HashJoinState,
+    memory: &MemoryTracker,
+) {
+    let direct = probe.probe_range_restrictable();
+    if !direct && probe.nested_probe_scan(position, false).is_none() {
+        return;
+    }
+    let Some(set) = built.probe_membership(memory) else {
+        return;
+    };
+    let set = std::sync::Arc::new(set);
+    let member: IntegerMembership = std::sync::Arc::new(move |value| set.contains(value));
+    if direct {
+        probe.restrict_scan_membership(position, &member);
+    } else if let Some((scan, inner)) = probe.nested_probe_scan(position, false) {
+        if let Some((minimum, maximum)) = &built.key_bounds {
+            scan.restrict_probe_range(inner, minimum, maximum);
+        }
+        scan.restrict_scan_membership(inner, &member);
+    }
+    crate::counters::count(|counters| {
+        counters.probe_memberships = counters.probe_memberships.saturating_add(1);
+    });
 }
 
 /// The column a precomputed dependent aggregate argument is read back as.
