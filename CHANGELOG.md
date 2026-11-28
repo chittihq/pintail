@@ -15,6 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The TPC-H benchmark seeder spreads its inserts over eight connections and
+  builds secondary indexes after the load instead of row by row; scale 1
+  now seeds in under a minute on an 8-vCPU box instead of more than half an
+  hour, and the seeded data is byte-identical.
 - A one-key aggregate with few groups over computed arguments, such as
   `GROUP BY YEAR(d)` with `SUM(price * (1 - rate))`, decodes, filters and
   projects its input on the worker pool instead of the query thread.
