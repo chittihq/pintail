@@ -6490,6 +6490,19 @@ impl PullOperator {
                         memory,
                         *collation,
                     )?;
+                    // An inner or semi join pairs each probe row with a
+                    // build row, so with no build row it answers nothing
+                    // whatever the probe side holds: that side is never
+                    // read, the scan of a large table beneath it included.
+                    if matches!(kind, BoundJoinKind::Inner | BoundJoinKind::Semi)
+                        && !built.spilled()
+                        && built.build.is_empty()
+                    {
+                        **left = PullOperator::Empty;
+                        crate::counters::count(|counters| {
+                            counters.probes_skipped_empty_build += 1;
+                        });
+                    }
                     // Inner and semi joins cannot match probe rows outside
                     // the build side's key range, so the probe scan can prune
                     // storage before decoding anything. Left/anti joins need

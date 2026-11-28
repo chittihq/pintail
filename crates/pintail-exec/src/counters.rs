@@ -136,6 +136,9 @@ pub struct ExecCounters {
     /// Rows such a connective decided from its first side alone, without
     /// asking its second side about them.
     pub filter_truth_rows_skipped: u64,
+    /// Inner and semi joins whose build side finished empty, so their
+    /// probe side was never read.
+    pub probes_skipped_empty_build: u64,
 }
 
 thread_local! {
@@ -186,6 +189,7 @@ thread_local! {
             decimal_lanes_shared: 0,
             filter_truth_batches: 0,
             filter_truth_rows_skipped: 0,
+            probes_skipped_empty_build: 0,
         })
     };
 }

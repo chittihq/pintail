@@ -41,6 +41,7 @@ mod dictionary_text;
 mod distinct_grouping;
 mod distinct_unit_keys;
 mod distinct_units_spill;
+mod empty_build_probe;
 mod enum_empty_member;
 mod enum_ordinal;
 mod fanout_join_aggregates;
