@@ -83,3 +83,20 @@ rounds): one row 74 / 71 / 94, 64 rows 992 / 2,010 / 4,290, 1,024 rows
 16,770 / 20,710 / 25,115. Smaller chunks copy less per touched chunk but a
 longer head list per pin, and `pin-once` at 128 rows rose to 490 us per
 64-row batch. 256 was kept.
+
+## Unpinned scattered updates, measured in isolation
+
+A follow-up on an 8-vCPU box ran the unpinned phases alone and an
+in-process A/B (a plain map against the chunked memtable in one test
+binary, interleaved, 128k scattered updates to a 254k-row memtable). The
+chunked memtable stays 12-17% slower per scattered update, steadily across
+phases; the probe's own runs swung about 2x between rounds on that box,
+which is why the earlier states disagreed. The gap follows chunk size (6-7%
+at 4,096 rows, about what the memtable costs over a bare map) rather than
+the chunk search (lookups are 10-12% slower) or the per-chunk reference
+count (a cold copy check per row in the plain-map arm cost nothing);
+instruction counts match the single map and cache misses are lower, so it
+reads as dependent loads across many small trees. Closing it by growing
+chunks would give back the pinned-write win, so 256 rows stays. A dense
+key prefix per chunk head and a stale-replay check before any copy were
+tried and dropped: neither moved unpinned updates outside the noise.
