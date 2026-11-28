@@ -292,6 +292,26 @@ impl StrView {
         }
     }
 
+    /// Whether the view holds all of the string's bytes itself, so that two
+    /// inline views are equal exactly when their strings are.
+    #[must_use]
+    pub(crate) const fn is_inline(&self) -> bool {
+        self.len as usize <= INLINE_LEN
+    }
+
+    /// The bytes of a string longer than a view holds, in `heap`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the view is inline or its heap offset exceeds the platform
+    /// pointer width.
+    #[must_use]
+    pub(crate) fn long_bytes<'heap>(&self, heap: &'heap [u8]) -> &'heap [u8] {
+        assert!(!self.is_inline(), "an inline view has no heap bytes");
+        let offset = usize::try_from(u64::from_le_bytes(self.tail)).expect("heap offset");
+        &heap[offset..offset + self.len as usize]
+    }
+
     /// Runs `f` over the string's bytes without allocating, copying at most
     /// 12 inline bytes to the stack.
     ///

@@ -3401,8 +3401,10 @@ fn projection_memory(
 
 /// Narrows `batch`'s selection to the rows `predicate` accepts.
 ///
-/// Typed batch kernel first: comparison predicates over packed columns
-/// resolve in one pass. Anything else the kernel tree answers - a function
+/// Packed three-valued answers first: an `AND`/`OR`/`NOT` tree over
+/// comparisons of packed columns with constants resolves as bitmasks, each
+/// connective asking its second side only about the rows its first side
+/// left open. Anything else the kernel tree answers - a function
 /// of a column, arithmetic, a decimal comparison - resolves as a Boolean
 /// column, which is the same answer a batch at a time. Only an expression
 /// no kernel answers is evaluated a row at a time.
@@ -3411,7 +3413,7 @@ fn filter_batch(
     batch: &mut RecordBatch,
     memory: &MemoryTracker,
 ) -> Result<(), ExecError> {
-    let mask = match predicate.evaluate_filter_mask(batch)? {
+    let mask = match predicate.evaluate_truth_mask(batch)? {
         Some(mask) => Some(mask),
         None => predicate.evaluate_mask(batch),
     };

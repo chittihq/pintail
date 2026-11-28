@@ -109,6 +109,7 @@ mod overlay_filter_model;
 mod packed_group_keys;
 mod packed_lane_folds;
 mod packed_predicate_kernels;
+mod packed_truth_filters;
 mod pairs_fixture;
 mod partition_rewrites;
 mod per_row_lanes;

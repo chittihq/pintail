@@ -8,6 +8,7 @@ mod sql_backtrack;
 mod sql_regex;
 mod str_to_date;
 mod temporal;
+mod truth;
 pub(crate) mod tuple_key;
 mod vector;
 pub(crate) use vector::SharedLanes;

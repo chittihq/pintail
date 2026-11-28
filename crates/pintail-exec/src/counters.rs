@@ -129,6 +129,13 @@ pub struct ExecCounters {
     /// Decimal subtrees an expression took from another one evaluated over
     /// the same batch, without computing them again.
     pub decimal_lanes_shared: u64,
+    /// Filter batches whose predicate was answered as packed three-valued
+    /// masks, a connective's second side asked only about the rows its
+    /// first side left open.
+    pub filter_truth_batches: u64,
+    /// Rows such a connective decided from its first side alone, without
+    /// asking its second side about them.
+    pub filter_truth_rows_skipped: u64,
 }
 
 thread_local! {
@@ -177,6 +184,8 @@ thread_local! {
             window_spill_rows_batched: 0,
             decimal_unit_batches: 0,
             decimal_lanes_shared: 0,
+            filter_truth_batches: 0,
+            filter_truth_rows_skipped: 0,
         })
     };
 }
