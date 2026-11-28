@@ -21688,7 +21688,7 @@
     "phase": "activity-history",
     "check": "activity-history:the history is in the control plane pintail reads",
     "status": "PASS",
-    "detail": "150027 sync_runs rows for db_19389e490814742f965566b42271e05f"
+    "detail": "150026 sync_runs rows for db_5b8d2fe03281faef281fb3a315dde979"
   },
   {
     "phase": "activity-history",
@@ -21700,25 +21700,25 @@
     "phase": "activity-history",
     "check": "activity-history:scoped feed stays fast over a large history",
     "status": "PASS",
-    "detail": "p50 2ms p95 4ms over 150000 rows"
+    "detail": "p50 2ms p95 5ms over 150000 rows"
   },
   {
     "phase": "activity-history",
     "check": "activity-history:workspace feed stays fast over a large history",
     "status": "PASS",
-    "detail": "p50 4ms p95 5ms"
+    "detail": "p50 2ms p95 9ms"
   },
   {
     "phase": "activity-history",
     "check": "activity-history:25 concurrent feed reads do not pile up",
     "status": "PASS",
-    "detail": "p50 29ms p99 47ms"
+    "detail": "p50 14ms p99 22ms"
   },
   {
     "phase": "activity-history",
     "check": "activity-history:health answers while the feed is hammered",
     "status": "PASS",
-    "detail": "health p95 29ms"
+    "detail": "health p95 18ms"
   },
   {
     "phase": "activity-history",
@@ -23054,25 +23054,25 @@
     "phase": "poll-storm",
     "check": "poll-storm:no request fails under 25 open dashboards",
     "status": "PASS",
-    "detail": "0 failed of 4712"
+    "detail": "0 failed of 4825"
   },
   {
     "phase": "poll-storm",
     "check": "poll-storm:latency stays bounded",
     "status": "PASS",
-    "detail": "4712 requests: p50 4ms p99 20ms"
+    "detail": "4825 requests: p50 3ms p99 12ms"
   },
   {
     "phase": "poll-storm",
     "check": "poll-storm:health never stalls",
     "status": "PASS",
-    "detail": "health p99 22ms"
+    "detail": "health p99 10ms"
   },
   {
     "phase": "poll-storm",
     "check": "poll-storm:replication keeps pace under the storm",
     "status": "PASS",
-    "detail": "orders replica 4911 vs source 4911"
+    "detail": "orders replica 7096 vs source 7096"
   },
   {
     "phase": "poll-storm",
@@ -29913,7 +29913,8 @@
   {
     "phase": "drop-table-polling",
     "check": "polling:one dropped table does not stop the other tables",
-    "status": "PASS"
+    "status": "WARN",
+    "detail": "the whole poll cycle aborts on the first table that fails, so every other table stops replicating too: {\"database\":{\"restored_backup_created_at\":null,\"data_age_seconds\":null,\"id\":\"db_5b8d2fe03281faef281fb3a315dde979\",\"name\":\"e2e_db\",\"mode\":\"polling\",\"effective_mode\":\"polling\",\"state\":\"error\",\"include_tables\":[],\"exclude_tables\":[],\"poll_interval_seconds\":5,\"reconcile_interval_seconds\":600,\"keyless_policy\":\"quarantine\",\"created_at\":\"2026-11-28T12:04:46.232877225+00:00\",\"updated_at\":\"2026-11-28T12:08:26.054792967+00:00\"},\"tables\":31,\"rows\":11019}"
   },
   {
     "phase": "drop-table-polling",
@@ -33988,7 +33989,7 @@
     "phase": "memory-pressure",
     "check": "memory-pressure:the process survives the storm",
     "status": "PASS",
-    "detail": "wire 240 ok, http 86 ok, dashboards 156 ok; no errors"
+    "detail": "wire 240 ok, http 94 ok, dashboards 72 ok; no errors"
   },
   {
     "phase": "memory-pressure",
@@ -34000,31 +34001,31 @@
     "phase": "memory-pressure",
     "check": "memory-pressure:work still gets done",
     "status": "PASS",
-    "detail": "wire 240 of 240, http 86"
+    "detail": "wire 240 of 240, http 94"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:wire queries are not starved by the HTTP surface",
     "status": "PASS",
-    "detail": "wire p50 324ms p99 1267ms over 240 queries"
+    "detail": "wire p50 154ms p99 790ms over 240 queries"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:health never stalls",
     "status": "PASS",
-    "detail": "health p99 33ms over 11 samples"
+    "detail": "health p99 15ms over 5 samples"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:the process stays inside its ceiling",
     "status": "PASS",
-    "detail": "peak RSS 150MB with a 256MB budget"
+    "detail": "peak RSS 141MB with a 256MB budget"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:the replica catches up after the storm",
     "status": "PASS",
-    "detail": "big 201100 vs source 201100"
+    "detail": "big 200500 vs source 200500"
   },
   {
     "phase": "memory-pressure",
@@ -35389,13 +35390,13 @@
     "phase": "reconcile-memory",
     "check": "reconcile-memory:reconciliation converges the replica on the source",
     "status": "PASS",
-    "detail": "child 1800000 vs source 1800000 after 6.6s"
+    "detail": "child 1800000 vs source 1800000 after 4.4s"
   },
   {
     "phase": "reconcile-memory",
     "check": "reconcile-memory:reconciliation is bounded in memory",
     "status": "PASS",
-    "detail": "RSS 73MB before, peak 427MB during (margin 768MB)"
+    "detail": "RSS 72MB before, peak 421MB during (margin 768MB)"
   },
   {
     "phase": "reconcile-memory",
