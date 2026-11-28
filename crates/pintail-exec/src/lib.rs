@@ -60,8 +60,9 @@ pub use execution::{
     dependent_subquery_executions, take_dependent_declines,
 };
 pub use explain::{
-    ExplainError, explain_analyze_statement, explain_analyze_statement_with_deadline,
-    explain_statement, format_physical_plan, format_physical_plan_with_stats,
+    ExplainError, check_explain_analyze, explain_analyze_statement,
+    explain_analyze_statement_with_deadline, explain_statement, format_physical_plan,
+    format_physical_plan_with_stats,
 };
 pub use logical::{JsonTableApply, LogicalPlan, LogicalPlanner, Scan};
 pub use optimizer::{

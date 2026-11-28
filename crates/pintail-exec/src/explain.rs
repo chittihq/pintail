@@ -69,20 +69,30 @@ pub fn explain_analyze_statement(
     )
 }
 
-/// Executes `EXPLAIN ANALYZE` with an optional monotonic statement deadline.
+/// Checks an `EXPLAIN ANALYZE` as far as executing it would before it runs
+/// anything: its options, and binding and planning the statement it
+/// explains. A prepared statement is refused here exactly as executing it
+/// would be refused, and nothing is read.
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`explain_analyze_statement`], including an
-/// interrupted execution when the deadline elapses.
-pub fn explain_analyze_statement_with_deadline(
+/// Returns the error [`explain_analyze_statement`] would return before it
+/// starts the query.
+pub fn check_explain_analyze(
     statement: &Statement,
     catalog: &CatalogSnapshot,
     current_database: Option<&str>,
-    provider: &SnapshotScanProvider<'_>,
-    memory_limit: usize,
-    deadline: Option<Instant>,
-) -> Result<String, ExplainError> {
+) -> Result<(), ExplainError> {
+    plan_analyzed(statement, catalog, current_database).map(|_| ())
+}
+
+/// The plan an `EXPLAIN ANALYZE` runs, and the collation it compares text
+/// with; only the plain form is supported.
+fn plan_analyzed(
+    statement: &Statement,
+    catalog: &CatalogSnapshot,
+    current_database: Option<&str>,
+) -> Result<(PhysicalPlan, Collation), ExplainError> {
     let Statement::Explain {
         analyze: true,
         verbose: false,
@@ -101,7 +111,24 @@ pub fn explain_analyze_statement_with_deadline(
     // from here on, so every operator compares text the same way.
     let collation = Collation::from_mysql_name(bound.text_collation).unwrap_or_default();
     let logical = Optimizer::optimize(LogicalPlanner::plan(bound));
-    let physical = PhysicalPlanner::plan(logical, collation)?;
+    Ok((PhysicalPlanner::plan(logical, collation)?, collation))
+}
+
+/// Executes `EXPLAIN ANALYZE` with an optional monotonic statement deadline.
+///
+/// # Errors
+///
+/// Returns the same errors as [`explain_analyze_statement`], including an
+/// interrupted execution when the deadline elapses.
+pub fn explain_analyze_statement_with_deadline(
+    statement: &Statement,
+    catalog: &CatalogSnapshot,
+    current_database: Option<&str>,
+    provider: &SnapshotScanProvider<'_>,
+    memory_limit: usize,
+    deadline: Option<Instant>,
+) -> Result<String, ExplainError> {
+    let (physical, collation) = plan_analyzed(statement, catalog, current_database)?;
     let mut execution = Execution::start_profiled(
         physical.clone(),
         provider,

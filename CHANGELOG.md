@@ -35,8 +35,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A top-k sort hands back its memory when its reader stops early, so an
   exact `LIMIT` over it no longer holds the charge for the rest of the
   query.
-- Preparing a write against a replicated or missing database, or a plain
-  `EXPLAIN` that names a missing table or column, is refused at prepare.
+- Preparing a write against a replicated or missing database, or an
+  `EXPLAIN` or `EXPLAIN ANALYZE` that names a missing table or column or
+  asks for an option it does not support, is refused at prepare; an
+  `EXPLAIN ANALYZE` is bound and planned there but never run.
 - A parallel aggregate wave that runs out of memory frees its scratch
   before spilling, so the spill has the room.
 

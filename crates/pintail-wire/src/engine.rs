@@ -10,7 +10,8 @@ use pintail_catalog::{
 };
 use pintail_exec::{
     ExecError, Execution, ExplainError, LogicalPlanner, Optimizer, PhysicalPlanner,
-    SnapshotScanProvider, explain_analyze_statement_with_deadline, explain_statement,
+    SnapshotScanProvider, check_explain_analyze, explain_analyze_statement_with_deadline,
+    explain_statement,
 };
 use pintail_meta::{DatabaseRecord, MetaStore, TableRecord};
 
@@ -1694,23 +1695,17 @@ impl ReplicaEngine {
                 let key = SharedQueryKey::for_current_session(replica.load_id, sql, max_rows);
                 run_shared(&key, deadline, started, run)
             }
-            // A plain EXPLAIN being prepared is planned, so a statement that
-            // names a missing table or column is refused at prepare as the
-            // source refuses it; nothing it plans runs.
-            Statement::Explain { analyze: false, .. } if max_rows == DESCRIBE_ONLY => {
-                explain_statement(&statement, catalog, Some(&replica.database.name))
-                    .map_err(query_explain_error)?;
-                Ok(Answer::Whole(QueryOutput {
-                    fields: vec![plan_field()],
-                    rows: ResultRows::default(),
-                    stats: QueryStats::default(),
-                    truncated: false,
-                    affected: None,
-                }))
-            }
-            // An EXPLAIN ANALYZE being prepared would run the query it
-            // explains; its one column is all a describe needs.
+            // An EXPLAIN being prepared is checked the way executing it
+            // checks it, so a statement that names a missing table or column,
+            // or an option it does not support, is refused at prepare as the
+            // source refuses it. An EXPLAIN ANALYZE is bound and planned but
+            // never started: nothing it explains runs.
             Statement::Explain { .. } if max_rows == DESCRIBE_ONLY => {
+                let database = Some(replica.database.name.as_str());
+                explain_statement(&statement, catalog, database)
+                    .map(drop)
+                    .or_else(|_| check_explain_analyze(&statement, catalog, database))
+                    .map_err(query_explain_error)?;
                 Ok(Answer::Whole(QueryOutput {
                     fields: vec![plan_field()],
                     rows: ResultRows::default(),
@@ -3695,6 +3690,27 @@ mod inline_tests {
                 .execute("db", "EXPLAIN SELECT nope FROM a", DESCRIBE_ONLY)
                 .is_err()
         );
+        // An EXPLAIN ANALYZE is bound and planned when described, and refused
+        // as executing it would be, without running the query.
+        let analyzed = engine
+            .execute("db", "EXPLAIN ANALYZE SELECT id FROM a", DESCRIBE_ONLY)
+            .unwrap();
+        assert_eq!(analyzed.fields.len(), 1);
+        assert!(analyzed.rows.into_values().is_empty());
+        for refused in [
+            "EXPLAIN ANALYZE SELECT nope FROM a",
+            "EXPLAIN ANALYZE SELECT id FROM missing_table",
+            "EXPLAIN ANALYZE FORMAT=JSON SELECT id FROM a",
+        ] {
+            let described = engine.execute("db", refused, DESCRIBE_ONLY).map(drop);
+            let executed = engine.execute("db", refused, 10).map(drop);
+            assert!(described.is_err(), "{refused}");
+            assert_eq!(
+                described.unwrap_err().to_string(),
+                executed.unwrap_err().to_string(),
+                "{refused}"
+            );
+        }
     }
 
     /// A query that only mentions `information_schema` in a string literal
