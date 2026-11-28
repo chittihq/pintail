@@ -21,6 +21,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A replicated `ALTER TABLESPACE` (or any statement that merely begins with
+  the letters `ALTER TABLE`) is no longer read as an `ALTER TABLE` of a
+  table named by the rest of the word.
 - A computed argument whose evaluation raises a conversion warning through
   a scalar helper (text read as a truth value in `IF`, `COALESCE`,
   `NULLIF`, unary and logic operators) reports it on the statement when the
