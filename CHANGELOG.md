@@ -15,6 +15,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Filters answer `AND`/`OR`/`NOT` predicates over comparisons as packed
+  three-valued bitmasks, evaluating a connective's second side only for rows
+  its first side left undecided, and compare text with a constant once per
+  distinct text under its collation, with no limit on distinct values.
+  TPC-H SF1 Q7 runs 3.1x faster (853 ms to 278 ms on an 8-vCPU box).
 - The TPC-H benchmark seeder spreads its inserts over eight connections and
   builds secondary indexes after the load instead of row by row; scale 1
   now seeds in under a minute on an 8-vCPU box instead of more than half an
