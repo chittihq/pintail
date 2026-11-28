@@ -13,6 +13,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   slashes, unhandled server-rendering errors exposed, island path
   collisions, and quadratic payload URL generation).
 
+### Changed
+
+- A one-key aggregate with few groups over computed arguments, such as
+  `GROUP BY YEAR(d)` with `SUM(price * (1 - rate))`, decodes, filters and
+  projects its input on the worker pool instead of the query thread.
+
+### Fixed
+
+- A computed argument whose evaluation raises a conversion warning through
+  a scalar helper (text read as a truth value in `IF`, `COALESCE`,
+  `NULLIF`, unary and logic operators) reports it on the statement when the
+  scan runs on worker threads; it was dropped. A logic operator no longer
+  records warnings for rows a filter already removed.
+- An `ALTER TABLE` that a tool opened with a comment, or wrote with
+  `ONLINE`, has its character-set conversion and the column clauses beside
+  it read.
+- A top-k sort hands back its memory when its reader stops early, so an
+  exact `LIMIT` over it no longer holds the charge for the rest of the
+  query.
+- Preparing a write against a replicated or missing database, or a plain
+  `EXPLAIN` that names a missing table or column, is refused at prepare.
+- A parallel aggregate wave that runs out of memory frees its scratch
+  before spilling, so the spill has the room.
+
 ## [0.1.8-rc5] - 2026-11-27
 
 The metadata schema stays at version 26, so this release and 0.1.8-rc4
