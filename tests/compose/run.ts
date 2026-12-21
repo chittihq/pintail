@@ -281,7 +281,15 @@ async function main() {
   )
   mysqlStarted = true
   const mysqlPort = await publishedPort(MYSQL_NAME, 3306)
-  mysqlConnection = await waitForMysql(host, mysqlPort, 'root', 'pintail-root')
+  mysqlConnection = await waitForMysql(host, mysqlPort, 'root', 'pintail-root').catch(async (error) => {
+    // The container is removed on the way out, and with it the only record
+    // of why the server never answered: keep its state and log tail here.
+    const state = await docker('inspect', '--format', '{{json .State}}', MYSQL_NAME).catch(() => undefined)
+    const logs = await command(['docker', 'logs', '--tail', '80', MYSQL_NAME], { quiet: true }).catch(() => undefined)
+    log(`source container state: ${state?.stdout ?? 'unavailable'}`)
+    log(`source container log tail:\n${[logs?.stdout, logs?.stderr].filter(Boolean).join('\n') || 'unavailable'}`)
+    throw error
+  })
   log(`seeding ${ROWS.toLocaleString()} rows`)
   await seed(mysqlConnection)
 
