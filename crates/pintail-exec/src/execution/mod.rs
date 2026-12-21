@@ -2409,6 +2409,20 @@ impl ProfileSink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    /// What the operators recorded so far, for a caller that kept the sink
+    /// of an execution it no longer has. `total` is the wall time the
+    /// caller measured; the spill counters and subquery lines lived on the
+    /// execution and are not here.
+    #[must_use]
+    pub fn snapshot(&self, total: Duration) -> ExecutionProfile {
+        ExecutionProfile {
+            operators: self.operators(),
+            total,
+            spill: spill::QuerySpillMetrics::default(),
+            subqueries: Vec::new(),
+        }
+    }
 }
 
 /// What a profiled execution did, operator by operator.
@@ -2581,7 +2595,8 @@ impl ExecutionProfile {
 /// Whether `PINTAIL_PROFILE` asks for every execution to be profiled. A
 /// development switch: the server logs each query's profile, which is
 /// far too much for production and is not forwarded by the compose file.
-fn profiling_requested() -> bool {
+#[must_use]
+pub fn profiling_requested() -> bool {
     static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *REQUESTED.get_or_init(|| {
         std::env::var_os("PINTAIL_PROFILE").is_some_and(|value| !value.is_empty() && value != "0")
@@ -3710,7 +3725,7 @@ impl Execution {
             memory_limit,
             deadline,
             collation,
-            profiling_requested(),
+            profiling_requested().then(std::sync::Arc::default),
         )
     }
 
@@ -3727,7 +3742,44 @@ impl Execution {
         deadline: Option<Instant>,
         collation: Collation,
     ) -> Result<Self, ExecError> {
-        Self::start_inner(plan, provider, memory_limit, deadline, collation, true)
+        Self::start_inner(
+            plan,
+            provider,
+            memory_limit,
+            deadline,
+            collation,
+            Some(std::sync::Arc::default()),
+        )
+    }
+
+    /// Starts an execution that records its per-operator profile into
+    /// `sink`, which the caller keeps.
+    ///
+    /// An execution interrupted while it is being built - its subqueries
+    /// resolving, or a join that runs when it is built - leaves no
+    /// execution to ask for a profile. The caller's sink still holds what
+    /// the operators built so far did, which is what a report of the
+    /// interruption needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::start_with_deadline`].
+    pub fn start_recording(
+        plan: PhysicalPlan,
+        provider: &dyn ScanProvider,
+        memory_limit: usize,
+        deadline: Option<Instant>,
+        collation: Collation,
+        sink: std::sync::Arc<ProfileSink>,
+    ) -> Result<Self, ExecError> {
+        Self::start_inner(
+            plan,
+            provider,
+            memory_limit,
+            deadline,
+            collation,
+            Some(sink),
+        )
     }
 
     fn start_inner(
@@ -3736,7 +3788,7 @@ impl Execution {
         memory_limit: usize,
         deadline: Option<Instant>,
         collation: Collation,
-        profiled: bool,
+        profile: Option<std::sync::Arc<ProfileSink>>,
     ) -> Result<Self, ExecError> {
         let started = Instant::now();
         // Every scan this execution opens, its subqueries' and the ones an
@@ -3765,9 +3817,7 @@ impl Execution {
         let output_fields = plan.output_fields();
         let mut memory = MemoryTracker::with_deadline(memory_limit, deadline);
         memory.spill = query_spill;
-        if profiled {
-            memory.profile = Some(std::sync::Arc::new(ProfileSink::default()));
-        }
+        memory.profile = profile;
         memory.check_interruption()?;
         memory.reserve(subquery_bytes.saturating_add(plan_regex_memory_upper_bound(&plan)))?;
         let (root, _) = build_operator(plan, provider, &memory, collation)?;

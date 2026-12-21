@@ -73,7 +73,7 @@ pub use optimizer::{
 pub use storage::{PhysicalScanStats, SnapshotScanProvider};
 
 pub use execution::cancel_query_under_memory_pressure;
-pub use execution::{ExecutionProfile, OperatorProfile};
+pub use execution::{ExecutionProfile, OperatorProfile, ProfileSink, profiling_requested};
 
 /// Writes one line of a trace an operator asked for through the
 /// environment. The only place this crate prints.

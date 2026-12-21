@@ -9,6 +9,7 @@
 )]
 mod admission;
 mod engine;
+mod interruption;
 mod limits;
 mod observe;
 mod plan_cache;
@@ -31,6 +32,10 @@ pub use engine::{
     STREAM_AFTER_ROWS, SqlRejection, table_directory, take_small_read_seen,
 };
 pub mod managed_tls;
+
+pub use interruption::{
+    InterruptCause, InterruptDiagnostics, OperatorRows, OperatorTimes, TableState,
+};
 
 pub use limits::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PREPARED_STATEMENT_BYTES, DEFAULT_MAX_PREPARED_STATEMENTS,

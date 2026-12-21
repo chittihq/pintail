@@ -109,6 +109,17 @@ impl Trace {
         })
     }
 
+    /// A trace that writes nothing, for a statement whose phases are kept
+    /// in case it is interrupted ([`crate::interruption`]): it costs a few
+    /// clock reads, and only statements with a deadline carry one.
+    pub(crate) fn quiet(received: Instant) -> Self {
+        Self {
+            received,
+            marks: Vec::with_capacity(16),
+            labels: Vec::new(),
+        }
+    }
+
     /// Records that `phase` ended now.
     pub(crate) fn mark(&mut self, phase: &'static str) {
         self.marks
@@ -224,6 +235,27 @@ pub(crate) fn mark(phase: &'static str) {
             trace.mark(phase);
         }
     });
+}
+
+/// How long each phase of this thread's trace took so far, in order: a
+/// mark records when a phase ended, so a phase runs from the previous mark.
+pub(crate) fn phase_durations() -> Vec<(&'static str, u64)> {
+    CURRENT.with(|current| {
+        let current = current.borrow();
+        let Some(trace) = current.as_ref() else {
+            return Vec::new();
+        };
+        let mut previous = 0_u128;
+        trace
+            .marks
+            .iter()
+            .map(|(phase, micros)| {
+                let took = micros.saturating_sub(previous);
+                previous = (*micros).max(previous);
+                (*phase, u64::try_from(took).unwrap_or(u64::MAX))
+            })
+            .collect()
+    })
 }
 
 /// Labels this thread's trace, if there is one.

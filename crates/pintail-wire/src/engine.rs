@@ -518,9 +518,37 @@ struct LoadedReplica {
     /// every query the load serves rather than rebuilt per query.
     catalog: OnceLock<CatalogSnapshot>,
     facts: OnceLock<SourceFacts>,
+    /// When this load was built. Every applied change batch and schema
+    /// change builds a new one, so its age bounds how old the newest change
+    /// a statement reading it can see is.
+    loaded: Instant,
 }
 
 impl LoadedReplica {
+    /// Records, for an interrupted statement, the replica state of the
+    /// tables it read: those its provider opened a scan of.
+    fn note_interrupted(&self, provider: &SnapshotScanProvider<'_>) {
+        let tables = self
+            .targets
+            .iter()
+            .enumerate()
+            .filter_map(|(index, target)| {
+                let stats = provider.scan_stats(DatabaseId::new(1), table_id(index).ok()?)?;
+                Some(crate::interruption::TableState {
+                    table: crate::interruption::table_hash(&target.source.name),
+                    rows: target.snapshot.physical_row_upper_bound(),
+                    memtable_rows: u64::try_from(target.snapshot.memtable_len())
+                        .unwrap_or(u64::MAX),
+                    segments_read: u64::try_from(stats.segments_read).unwrap_or(u64::MAX),
+                    segments_pruned: u64::try_from(stats.segments_pruned).unwrap_or(u64::MAX),
+                    blocks_read: u64::try_from(stats.blocks_read).unwrap_or(u64::MAX),
+                    blocks_pruned: u64::try_from(stats.blocks_pruned).unwrap_or(u64::MAX),
+                })
+            })
+            .collect();
+        crate::interruption::note_tables(tables, self.loaded);
+    }
+
     /// Whether everything this load holds is small enough that a statement
     /// of bounded shape over it is a short query whatever it reads.
     fn is_tiny(&self) -> bool {
@@ -1688,6 +1716,11 @@ impl ReplicaEngine {
                         deadline,
                         sink.take(),
                     )
+                    .inspect_err(|error| {
+                        if matches!(error, QueryError::Interrupted) {
+                            replica.note_interrupted(&provider);
+                        }
+                    })
                 };
                 if lane == Lane::Inline || !repeatable {
                     return run().map(Attempt::Answered);
@@ -1850,6 +1883,11 @@ impl ReplicaEngine {
                 deadline,
                 sink.take(),
             )
+            .inspect_err(|error| {
+                if matches!(error, QueryError::Interrupted) {
+                    replica.note_interrupted(&provider);
+                }
+            })
         };
         if lane == Lane::Inline {
             if let (false, Some(in_place)) = (table_less, in_place) {
@@ -1990,6 +2028,7 @@ impl ReplicaEngine {
                 .bind(statement)
         })
         .map_err(|error| query_bind_error(&error))?;
+        crate::trace::mark("bound");
         let result_nullability = source_result_nullability(&bound, catalog, facts);
         let wire_columns = crate::presentation::columns(&bound, catalog, facts);
         let result_collations = bound
@@ -2041,6 +2080,7 @@ impl ReplicaEngine {
         } else {
             logical
         };
+        crate::trace::mark("optimized");
         let physical = PhysicalPlanner::plan(logical, collation)
             .map_err(|error| QueryError::Invalid(error.to_string()))?;
         Ok(PreparedSelect {
@@ -2051,6 +2091,47 @@ impl ReplicaEngine {
             result_collations,
             group_concat,
             wire_hints,
+        })
+    }
+
+    /// Starts an execution. A statement with a deadline records its
+    /// operator profile, so an interruption can say where the time went
+    /// (`crate::interruption`). The sink is kept here: a statement stopped
+    /// while its execution is being built leaves no execution to ask.
+    fn start_execution(
+        &self,
+        physical: pintail_exec::PhysicalPlan,
+        provider: &impl pintail_exec::ScanProvider,
+        deadline: Option<Instant>,
+        collation: pintail_exec::collation::Collation,
+    ) -> Result<Execution, QueryError> {
+        let recording = deadline.map(|_| Arc::new(pintail_exec::ProfileSink::default()));
+        let started = Instant::now();
+        let execution = match &recording {
+            Some(sink) => Execution::start_recording(
+                physical,
+                provider,
+                self.memory_limit,
+                deadline,
+                collation,
+                Arc::clone(sink),
+            ),
+            None => Execution::start_with_deadline(
+                physical,
+                provider,
+                self.memory_limit,
+                deadline,
+                collation,
+            ),
+        };
+        execution.map_err(|error| {
+            let error = query_execution_error(error);
+            if matches!(error, QueryError::Interrupted)
+                && let Some(sink) = &recording
+            {
+                crate::interruption::note_execution(&sink.snapshot(started.elapsed()), false, None);
+            }
+            error
         })
     }
 
@@ -2111,23 +2192,27 @@ impl ReplicaEngine {
                 affected: None,
             }));
         }
-        let mut execution = Execution::start_with_deadline(
-            physical,
-            provider,
-            self.memory_limit,
-            deadline,
-            collation,
-        )
-        .map_err(query_execution_error)?;
+        let mut execution = self.start_execution(physical, provider, deadline, collation)?;
         crate::trace::mark("started");
         let fields = describe(execution.output_fields());
         let collected = match collect_rows(&mut execution, max_rows, &fields, sink) {
             Ok(collected) => collected,
             Err(error) => {
+                if matches!(error, QueryError::Interrupted)
+                    && let Some(profile) = execution.profile()
+                {
+                    crate::interruption::note_execution(
+                        &profile,
+                        true,
+                        Some(execution.memory().peak()),
+                    );
+                }
                 // The failed query is the one whose operator tree matters
                 // most: a memory ceiling hit names only the operator that
                 // asked last, and the peaks below name the ones holding it.
-                if let Some(profile) = execution.profile() {
+                if pintail_exec::profiling_requested()
+                    && let Some(profile) = execution.profile()
+                {
                     let shown: String = sql.trim().chars().take(160).collect();
                     pintail_log::log_info!(
                         "pintail profile db={database_name} failed=\"{error}\" sql={shown:?}\n{}",
@@ -2145,7 +2230,9 @@ impl ReplicaEngine {
         crate::trace::label("rows", row_count);
         // Development profiling (PINTAIL_PROFILE): one block per query with
         // every operator's time, rows and peak reservation.
-        if let Some(profile) = execution.profile() {
+        if pintail_exec::profiling_requested()
+            && let Some(profile) = execution.profile()
+        {
             let statement = sql.trim();
             let shown: String = statement.chars().take(160).collect();
             pintail_log::log_info!(
@@ -2305,6 +2392,7 @@ impl ReplicaEngine {
                 targets,
                 catalog: OnceLock::new(),
                 facts: OnceLock::new(),
+                loaded: Instant::now(),
             },
             opened,
         ))
@@ -3129,6 +3217,10 @@ fn followed_output(shared: &QueryOutput, started: Instant) -> QueryOutput {
 #[cfg(test)]
 #[path = "engine_plan_cache_tests.rs"]
 mod plan_cache_tests;
+
+#[cfg(test)]
+#[path = "engine_interruption_tests.rs"]
+mod interruption_tests;
 
 #[cfg(test)]
 mod admission_tests {

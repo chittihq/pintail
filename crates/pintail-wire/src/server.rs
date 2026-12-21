@@ -1111,6 +1111,8 @@ struct Settled {
     conditions: (Vec<Condition>, u64),
     rows: Result<usize, QueryError>,
     trace: Option<crate::trace::Trace>,
+    /// What the statement was doing when it was interrupted, when it was.
+    interrupted: Option<Box<crate::interruption::InterruptDiagnostics>>,
     /// Whether a worker ran the statement from a kept plan as a small read:
     /// the next one of its shape is offered to the connection's own thread.
     small_read: bool,
@@ -1391,6 +1393,8 @@ struct StatementRun<F> {
     deadline: Option<Instant>,
     sink: Option<WireSink>,
     trace: Option<crate::trace::Trace>,
+    /// When the statement arrived.
+    received: Instant,
     /// Makes the caller's answer of the result, on the thread that
     /// executed it; taken when the statement completes.
     finish: Option<F>,
@@ -1417,6 +1421,7 @@ impl<F> StatementRun<F> {
             Lane::Worker => "worker",
         });
         let _ = pintail_exec::take_exec_counters();
+        crate::interruption::clear();
         let Self {
             engine,
             database_id,
@@ -1427,8 +1432,10 @@ impl<F> StatementRun<F> {
             deadline,
             sink,
             trace,
+            received,
             finish,
         } = self;
+        let received = *received;
         let (engine, database_id, sql, session, deadline) = (
             &*engine,
             database_id.as_str(),
@@ -1502,6 +1509,22 @@ impl<F> StatementRun<F> {
                     Err(error) => Err(error),
                 };
                 crate::trace::label_exec_counters();
+                let interrupted = matches!(answer, Err(QueryError::Interrupted)).then(|| {
+                    let timed_out = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                    Box::new(crate::interruption::take(&crate::interruption::Statement {
+                        sql,
+                        cause: if !timed_out && cancellation.is_cancelled() {
+                            crate::interruption::InterruptCause::Cancelled
+                        } else {
+                            crate::interruption::InterruptCause::Timeout
+                        },
+                        received,
+                        limit_ms: (session.max_execution_time_ms > 0)
+                            .then_some(session.max_execution_time_ms),
+                        concurrent_statements: STATEMENTS_IN_FLIGHT
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    }))
+                });
                 // Division by zero is a warning only under
                 // ERROR_FOR_DIVISION_BY_ZERO. No statement of this
                 // connection can change the mode while this one runs.
@@ -1570,6 +1593,7 @@ impl<F> StatementRun<F> {
                     conditions,
                     rows,
                     trace: crate::trace::take(),
+                    interrupted,
                     small_read,
                 };
                 Ran::Done(finished, settled)
@@ -1989,7 +2013,10 @@ impl Backend {
         let statement_text = sql.to_owned();
         let parse_mode =
             mode.unwrap_or_else(|| pintail_sql::ParseMode::from_sql_mode(&session.sql_mode));
-        let mut trace = crate::trace::Trace::start(started);
+        // A statement with a deadline keeps its phases even when tracing is
+        // off, so an interruption can say which one it was in.
+        let mut trace = crate::trace::Trace::start(started)
+            .or_else(|| deadline.map(|_| crate::trace::Trace::quiet(started)));
         if let Some(trace) = &mut trace {
             trace.mark("dispatched");
         }
@@ -2003,6 +2030,7 @@ impl Backend {
             deadline,
             sink,
             trace,
+            received: started,
             finish: Some(finish),
         };
         // A statement whose work is bounded runs here, on the connection's
@@ -2073,6 +2101,7 @@ impl Backend {
                         "a worker declined a statement".to_owned(),
                     )),
                     trace: None,
+                    interrupted: None,
                     small_read: false,
                 },
             ),
@@ -2199,6 +2228,9 @@ impl Backend {
                     variables.insert(name, user_variable_literal(value, data_type));
                 }
             }
+        }
+        if let Some(interrupted) = &settled.interrupted {
+            self.record_interruption(interrupted);
         }
         // Recorded on both outcomes: a query that failed is the one an
         // operator most wants to find, and logging only successes would hide
