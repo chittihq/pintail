@@ -432,7 +432,7 @@ pub(crate) fn authenticate_jwt(state: &ApiState, token: &str) -> Result<AuthPrin
     validation.set_required_spec_claims(&["exp", "iat", "iss", "sub"]);
     let token = decode::<Claims>(
         token,
-        &DecodingKey::from_secret(state.jwt_secret()?),
+        &DecodingKey::from_secret(state.jwt_secret()?).map_err(ApiError::internal)?,
         &validation,
     )
     .map_err(|_| ApiError::unauthorized("session token is invalid or expired"))?;
@@ -583,7 +583,7 @@ pub(crate) fn issue_token(
     encode(
         &Header::new(JwtAlgorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(state.jwt_secret()?),
+        &EncodingKey::from_secret(state.jwt_secret()?).map_err(ApiError::internal)?,
     )
     .map_err(ApiError::internal)
 }

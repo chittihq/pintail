@@ -275,7 +275,7 @@ fn sign_state(
     let token = encode(
         &Header::new(JwtAlgorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(state.jwt_secret()?),
+        &EncodingKey::from_secret(state.jwt_secret()?).map_err(ApiError::internal)?,
     )
     .map_err(ApiError::internal)?;
     Ok((token, nonce))
@@ -291,7 +291,7 @@ fn verify_state(
     validation.set_required_spec_claims(&["exp", "iat", "iss", "intent"]);
     let token = decode::<StateClaims>(
         token,
-        &DecodingKey::from_secret(state.jwt_secret()?),
+        &DecodingKey::from_secret(state.jwt_secret()?).map_err(ApiError::internal)?,
         &validation,
     )
     .map_err(|_| ApiError::bad_request("the sign-in attempt expired; try again"))?;
