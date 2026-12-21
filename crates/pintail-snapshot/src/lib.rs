@@ -351,6 +351,15 @@ pub enum SnapshotError {
     },
 }
 
+impl SnapshotError {
+    /// Whether the copy failed because the source could not be reached, so
+    /// running it again once the source is back is the whole repair.
+    #[must_use]
+    pub fn source_unavailable(&self) -> bool {
+        matches!(self, Self::Mysql(error) if pintail_probe::source_unavailable(error))
+    }
+}
+
 type ProgressListener = Arc<dyn Fn(SnapshotProgress) + Send + Sync>;
 
 /// Runs a snapshot without progress callbacks.

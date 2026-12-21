@@ -393,6 +393,66 @@ pub enum ProbeError {
     InvalidMetadata(String),
 }
 
+impl ProbeError {
+    /// Whether the probe failed because the source could not be reached, not
+    /// because of anything it answered. See [`source_unavailable`].
+    #[must_use]
+    pub fn source_unavailable(&self) -> bool {
+        matches!(self, Self::Mysql(error) if source_unavailable(error))
+    }
+}
+
+/// Whether `error` says the source server went away or is not accepting
+/// connections yet: refused, reset or closed connections, and the server
+/// errors a restarting or overloaded server answers with. Such a failure says
+/// nothing about the data and passes by itself when the server is back, so a
+/// caller retries it from where it stood instead of treating it as a fault of
+/// the work. Every other error, including every server error about a query,
+/// is not one.
+#[must_use]
+pub fn source_unavailable(error: &mysql_async::Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        mysql_async::Error::Io(mysql_async::IoError::Io(io)) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::TimedOut
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::AddrNotAvailable
+        ),
+        mysql_async::Error::Driver(
+            mysql_async::DriverError::ConnectionClosed | mysql_async::DriverError::PoolDisconnected,
+        ) => true,
+        // 1040 too many connections, 1053 server shutdown in progress,
+        // 1077-1080 the server is shutting down or closing this thread,
+        // 1152/1158-1161 the connection was aborted or broke mid-packet,
+        // 1927 connection killed, 3169 session killed.
+        mysql_async::Error::Server(server) => matches!(
+            server.code,
+            1040 | 1053
+                | 1077
+                | 1078
+                | 1079
+                | 1080
+                | 1152
+                | 1158
+                | 1159
+                | 1160
+                | 1161
+                | 1927
+                | 3169
+        ),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RawColumn {
     ordinal: u32,
@@ -2375,5 +2435,53 @@ mod stabilization_tests {
         let schema = source.table_schema().expect("binary schema");
         assert_eq!(schema.columns()[0].binary_width(), None);
         assert_eq!(schema.columns()[1].binary_width(), Some(6));
+    }
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::source_unavailable;
+    use mysql_async::{DriverError, Error, IoError, ServerError};
+    use std::io::{Error as IoErr, ErrorKind};
+
+    fn server(code: u16) -> Error {
+        Error::Server(ServerError {
+            code,
+            message: "server said so".to_owned(),
+            state: "HY000".to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_restarting_or_unreachable_source_is_unavailable() {
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+        ] {
+            let error = Error::Io(IoError::Io(IoErr::new(kind, "connection closed")));
+            assert!(source_unavailable(&error), "{kind:?}");
+        }
+        assert!(source_unavailable(&Error::Driver(
+            DriverError::ConnectionClosed
+        )));
+        // Server shutdown in progress, connection killed, too many connections.
+        for code in [1053, 1927, 1040] {
+            assert!(source_unavailable(&server(code)), "{code}");
+        }
+    }
+
+    #[test]
+    fn an_answer_about_the_query_is_not_an_outage() {
+        // Unknown table, access denied, a purged binlog position, a lock wait.
+        for code in [1146, 1045, 1236, 1205] {
+            assert!(!source_unavailable(&server(code)), "{code}");
+        }
+        let corrupt = Error::Io(IoError::Io(IoErr::new(
+            ErrorKind::InvalidData,
+            "bad packet",
+        )));
+        assert!(!source_unavailable(&corrupt));
     }
 }

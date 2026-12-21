@@ -260,6 +260,18 @@ pub enum PollError {
     Decode(String),
 }
 
+impl PollError {
+    /// Whether the cycle failed because the source could not be reached.
+    #[must_use]
+    pub fn source_unavailable(&self) -> bool {
+        match self {
+            Self::Mysql(error) => pintail_probe::source_unavailable(error),
+            Self::Snapshot(error) => error.source_unavailable(),
+            _ => false,
+        }
+    }
+}
+
 /// Runs one cheap-probe, sync, and optional reconciliation cycle.
 ///
 /// Every changed table WAL is synchronized before its cursor/version is

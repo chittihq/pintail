@@ -429,6 +429,22 @@ impl CdcError {
         }
     }
 
+    /// Whether this failure is the source being unreachable - stopped,
+    /// restarting, refusing or dropping connections - rather than anything
+    /// about the stream or the data. The stream resumes from its durable
+    /// checkpoint once the source is back, so such a failure is retried, and
+    /// reported as an interruption rather than a fault.
+    #[must_use]
+    pub fn source_unavailable(&self) -> bool {
+        match self {
+            Self::Mysql(error) => pintail_probe::source_unavailable(error),
+            Self::Probe(error) => error.source_unavailable(),
+            Self::Snapshot(error) => error.source_unavailable(),
+            Self::Table { source, .. } => source.source_unavailable(),
+            _ => false,
+        }
+    }
+
     /// The one table this failure is confined to, when it is.
     #[must_use]
     pub fn failing_table(&self) -> Option<&str> {
@@ -1398,7 +1414,7 @@ async fn run_cdc_inner(
                                 &mut metadata,
                                 table_map,
                             )
-                            .await;
+                            .await?;
                         }
                         // Re-ask whether or not the probe ran. The two are
                         // independent: the probe refreshes the schema, while
@@ -3828,6 +3844,12 @@ impl PendingTransaction {
 /// is the common case - and when it does not, the caller's existing path
 /// quarantines for resync as before. Healing is therefore strictly a
 /// shortcut around work that would otherwise happen anyway.
+///
+/// Except when the re-probe never reached the source: a source that is
+/// restarting says nothing about the table, and declining then quarantined a
+/// table - a full recopy - for an outage of seconds. That failure ends the
+/// catch-up instead, and the next one reads the same event again from the
+/// checkpoint and heals it then.
 async fn heal_schema_drift(
     pool: &Pool,
     database: &str,
@@ -3835,11 +3857,22 @@ async fn heal_schema_drift(
     target: &mut CdcTarget,
     metadata: &mut MetaStore,
     table_map: &mysql_async::binlog::events::TableMapEvent<'_>,
-) {
+) -> Result<(), CdcError> {
     let table = target.source.name.clone();
     let previous = target.source.columns.len();
     let row_columns = usize::try_from(table_map.columns_count()).unwrap_or(usize::MAX);
-    match adopt_drifted_schema(pool, database, database_id, target, metadata, table_map).await {
+    // The shape is what drift healing reads; counting rows would scan every
+    // table on the source.
+    let refreshed = match probe_with(pool, database, RowCounts::Estimated).await {
+        Ok(refreshed) => Ok(refreshed),
+        Err(error) if error.source_unavailable() => return Err(error.into()),
+        Err(error) => Err(format!("re-probe failed: {error}")),
+    };
+    let adopted = match refreshed {
+        Ok(refreshed) => adopt_drifted_schema(&refreshed, database_id, target, metadata, table_map),
+        Err(reason) => Err(reason),
+    };
+    match adopted {
         Ok(()) => {
             pintail_log::log_info!(
                 "cdc drift healed db={database_id} table={table} schema={previous}->{} for a \
@@ -3857,6 +3890,7 @@ async fn heal_schema_drift(
             );
         }
     }
+    Ok(())
 }
 
 /// A `VIRTUAL` generated column joining a schema cannot evolve in place: the
@@ -3901,20 +3935,14 @@ fn renumber_readded_columns(
     Ok(source)
 }
 
-async fn adopt_drifted_schema(
-    pool: &Pool,
-    database: &str,
+fn adopt_drifted_schema(
+    refreshed: &ProbeReport,
     database_id: &str,
     target: &mut CdcTarget,
     metadata: &mut MetaStore,
     table_map: &mysql_async::binlog::events::TableMapEvent<'_>,
 ) -> Result<(), String> {
-    // The shape is what drift healing reads; counting rows would scan every
-    // table on the source.
-    let refreshed = probe_with(pool, database, RowCounts::Estimated)
-        .await
-        .map_err(|error| format!("re-probe failed: {error}"))?;
-    let source = find_source_table(&refreshed, &target.source.name)
+    let source = find_source_table(refreshed, &target.source.name)
         .cloned()
         .ok_or_else(|| "table is absent from the refreshed probe".to_owned())?;
     let source = pintail_probe::stabilize_source_table(&target.source, source)?;
