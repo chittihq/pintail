@@ -50,7 +50,7 @@ const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 const FUZZ_MYSQL_BATCH_CASES: usize = 1_000;
 /// Generated parametric loops + hand-written edges + typed multi-table diversify cases.
 /// Prefer `bun run scripts/oracle-coverage.ts` over this count when judging diversity.
-const EXPECTED_CASES: usize = 4428;
+const EXPECTED_CASES: usize = 4438;
 /// orders.status declaration order - deliberately disagrees with the
 /// alphabetical order at every adjacent pair.
 const ENUM_LABELS: [&str; 5] = ["pending", "processing", "shipped", "delivered", "cancelled"];
@@ -2137,6 +2137,51 @@ fn hand_written_cases() -> Vec<OracleCase> {
             "json comparison",
             "SELECT id FROM events \
              ORDER BY JSON_EXTRACT(CONCAT('{\"n\":', id * 7 % 5, '}'), '$.n'), id",
+        ),
+        // JSON compared with a truth value: TRUE, FALSE and every predicate
+        // are JSON booleans, a BOOLEAN column and IF/COALESCE over truth
+        // values are integers. BETWEEN and a simple CASE do not use the
+        // ladder: numbers make the JSON value a double, text compares its
+        // JSON text byte for byte.
+        ordered(
+            "json comparison",
+            "SELECT status, SUM(JSON_EXTRACT(doc, '$.f') = TRUE), SUM(JSON_EXTRACT(doc, '$.f') = FALSE), COUNT(*) FROM (SELECT id, status, meta, CASE id % 7 WHEN 0 THEN CAST('{\\\"f\\\":true}' AS JSON) WHEN 1 THEN CAST('{\\\"f\\\":false}' AS JSON) WHEN 2 THEN CAST('{\\\"f\\\":1}' AS JSON) WHEN 3 THEN CAST('{\\\"f\\\":0}' AS JSON) WHEN 4 THEN CAST('{\\\"f\\\":null}' AS JSON) WHEN 5 THEN CAST('{\\\"f\\\":\\\"true\\\"}' AS JSON) ELSE CAST('{}' AS JSON) END AS doc FROM orders) w GROUP BY status ORDER BY status",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, doc->'$.f' = TRUE, doc->'$.f' = FALSE, doc->'$.f' <> TRUE, doc->'$.f' <=> TRUE, TRUE = doc->'$.f', doc->'$.f' < TRUE, doc->'$.f' >= FALSE, doc->'$.f' = 1 FROM (SELECT id, status, meta, CASE id % 7 WHEN 0 THEN CAST('{\\\"f\\\":true}' AS JSON) WHEN 1 THEN CAST('{\\\"f\\\":false}' AS JSON) WHEN 2 THEN CAST('{\\\"f\\\":1}' AS JSON) WHEN 3 THEN CAST('{\\\"f\\\":0}' AS JSON) WHEN 4 THEN CAST('{\\\"f\\\":null}' AS JSON) WHEN 5 THEN CAST('{\\\"f\\\":\\\"true\\\"}' AS JSON) ELSE CAST('{}' AS JSON) END AS doc FROM orders) w ORDER BY id",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, doc->'$.f' IN (TRUE, FALSE), doc->'$.f' NOT IN (TRUE, FALSE), doc->'$.f' IN (TRUE, 1), doc->'$.f' IN (TRUE, 'true'), doc->'$.f' IN (NULL, 0) FROM (SELECT id, status, meta, CASE id % 7 WHEN 0 THEN CAST('{\\\"f\\\":true}' AS JSON) WHEN 1 THEN CAST('{\\\"f\\\":false}' AS JSON) WHEN 2 THEN CAST('{\\\"f\\\":1}' AS JSON) WHEN 3 THEN CAST('{\\\"f\\\":0}' AS JSON) WHEN 4 THEN CAST('{\\\"f\\\":null}' AS JSON) WHEN 5 THEN CAST('{\\\"f\\\":\\\"true\\\"}' AS JSON) ELSE CAST('{}' AS JSON) END AS doc FROM orders) w ORDER BY id",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, doc->'$.f' = (id > 6), doc->'$.f' = (id <=> 7), doc->'$.f' = (id IN (7, 8)), doc->'$.f' = (status LIKE 's%'), doc->'$.f' = (meta IS NULL), doc->'$.f' = (SELECT TRUE), doc->'$.f' = IF(id > 6, TRUE, FALSE), doc->'$.f' = COALESCE(id > 6, FALSE) FROM (SELECT id, status, meta, CASE id % 7 WHEN 0 THEN CAST('{\\\"f\\\":true}' AS JSON) WHEN 1 THEN CAST('{\\\"f\\\":false}' AS JSON) WHEN 2 THEN CAST('{\\\"f\\\":1}' AS JSON) WHEN 3 THEN CAST('{\\\"f\\\":0}' AS JSON) WHEN 4 THEN CAST('{\\\"f\\\":null}' AS JSON) WHEN 5 THEN CAST('{\\\"f\\\":\\\"true\\\"}' AS JSON) ELSE CAST('{}' AS JSON) END AS doc FROM orders) w ORDER BY id",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, doc->'$.f' BETWEEN FALSE AND TRUE, CASE doc->'$.f' WHEN TRUE THEN 't' WHEN FALSE THEN 'f' ELSE 'o' END, CASE WHEN doc->'$.f' = TRUE THEN 1 ELSE 0 END, NOT (doc->'$.f' = TRUE) FROM (SELECT id, status, meta, CASE id % 7 WHEN 0 THEN CAST('{\\\"f\\\":true}' AS JSON) WHEN 1 THEN CAST('{\\\"f\\\":false}' AS JSON) WHEN 2 THEN CAST('{\\\"f\\\":1}' AS JSON) WHEN 3 THEN CAST('{\\\"f\\\":0}' AS JSON) WHEN 4 THEN CAST('{\\\"f\\\":null}' AS JSON) WHEN 5 THEN CAST('{\\\"f\\\":\\\"true\\\"}' AS JSON) ELSE CAST('{}' AS JSON) END AS doc FROM orders) w ORDER BY id",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id FROM (SELECT id, status, meta, CASE id % 7 WHEN 0 THEN CAST('{\\\"f\\\":true}' AS JSON) WHEN 1 THEN CAST('{\\\"f\\\":false}' AS JSON) WHEN 2 THEN CAST('{\\\"f\\\":1}' AS JSON) WHEN 3 THEN CAST('{\\\"f\\\":0}' AS JSON) WHEN 4 THEN CAST('{\\\"f\\\":null}' AS JSON) WHEN 5 THEN CAST('{\\\"f\\\":\\\"true\\\"}' AS JSON) ELSE CAST('{}' AS JSON) END AS doc FROM orders) w WHERE doc->'$.f' = TRUE OR doc->'$.f' IN (FALSE) ORDER BY id",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', id % 2), '}'), '$.f') = active, JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', id % 2), '}'), '$.f') = (active = 1) FROM events ORDER BY id",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT JSON_EXTRACT('true', '$') = 1, JSON_EXTRACT('1', '$') = TRUE, JSON_EXTRACT('true', '$') = TRUE, JSON_EXTRACT('false', '$') = 0, CAST('true' AS JSON) = TRUE, JSON_EXTRACT('true', '$') = (2 > 1), JSON_EXTRACT('null', '$') = FALSE, JSON_EXTRACT('true', '$') > 'z', JSON_EXTRACT('[1]', '$') > TRUE, JSON_EXTRACT('null', '$') < FALSE",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, meta->'$.items[0]' BETWEEN '0' AND '2', meta->'$.items[0]' BETWEEN 0 AND '2', meta->'$.tags[0]' BETWEEN 'a' AND 'q', meta->'$.tags[0]' BETWEEN '\"a' AND '\"q' FROM orders ORDER BY id",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, CASE meta->'$.tags[0]' WHEN 'premium' THEN 1 WHEN '\"premium\"' THEN 2 ELSE 0 END, CASE meta->'$.items[0]' WHEN 1 THEN 'one' WHEN '7' THEN 'seven' WHEN '9' THEN 'nine' ELSE 'other' END, CASE meta->'$.tags[0]' WHEN meta->'$.tags[0]' THEN 'same' ELSE 'differs' END FROM orders ORDER BY id",
         ),
         unordered(
             "json comparison",
