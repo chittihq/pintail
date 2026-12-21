@@ -59,18 +59,20 @@ bank() {
   git_retry git add "$@"
   git diff --cached --quiet || git_retry git commit -m "$message$label"
 }
-bank "test(e2e): bank the differential gate" tests/e2e/results.json tests/e2e/results.md
-bank "test(e2e): bank the mysql80 leg" tests/e2e/results-mysql80.json tests/e2e/results-mysql80.md
-bank "test(oracle): bank the fixed MySQL corpus" tests/sqllogic/results-oracle.json
-bank "test(recovery): bank the recovery suite" tests/e2e/results-recovery.md
-bank "test(mtr): bank the MySQL and MariaDB suites" tests/mtr/results.json tests/mtr/results.md tests/mtr/results-mariadb.json tests/mtr/results-mariadb.md
+# What to bank comes from the release manifest, the same list the boat
+# fan-out collects: a stage whose evidence is not listed there is a manifest
+# error, not something this script decides. The leftover check below then
+# catches any ledger a stage wrote that the manifest forgot.
+bun run scripts/release-manifest.ts bank-groups stable > validate-out/bank-groups.tsv
+while IFS='	' read -r subject files; do
+  # shellcheck disable=SC2086 # the file list is space separated by design
+  bank "$subject" $files
+done < validate-out/bank-groups.tsv
 bun run scripts/refresh-differential-evidence.ts
 bun run scripts/mysql-source-ledger.ts
 bank "docs(parity): refresh differential coverage after validation" docs/mysql-parity/differential-evidence.json docs/mysql-parity/ledger.json docs/mysql-parity/functions.md docs/mysql-parity/features.md
 bun run scripts/mysql-source-ledger.ts --check
-bank "perf(bench): bank the analytical benchmark and README table" benchmark/results.json benchmark/results.md benchmark/mysql-baseline.json README.md
-bank "perf(bench): bank the TPC-H workload" benchmark/workloads/tpch-v1/results
-bank "perf(bench): bank the production workload" benchmark/workloads/commerce-production-v1/results
+bank "docs(readme): render the benchmark table" README.md
 if [ -n "$(git status --porcelain)" ]; then
   echo "unexpected changes left after banking:"
   git status --porcelain

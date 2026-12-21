@@ -15,6 +15,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- One release definition, `scripts/release-manifest.ts`, now names each
+  gate profile's stages, how the parallel gate splits them into shards, and
+  the evidence each stage must bank. The validation script, the release
+  chain and the shard driver all read it, and it refuses to load if a
+  profile stage has no shard or is missing from a larger profile. Its
+  `collect` command fails a gate run whose shards did not all pass or whose
+  evidence is incomplete. It also merges the sharded replicated-suite
+  ledgers into one; these had never been banked since the stage was
+  sharded. The stable profile gains the schema migrations stage it had
+  dropped, and the release chain now banks the migrations and replicated-suite
+  evidence too.
 - An inner join on one integer key hands its build's exact keys to the scan
   on its probe side, even one beneath other inner joins, so rows no build
   row can match are dropped before their other columns are decoded or

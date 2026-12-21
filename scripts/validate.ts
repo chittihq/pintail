@@ -30,6 +30,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { check as checkManifest, PROFILES, UNPROFILED } from './release-manifest.ts'
 
 const repository = resolve(import.meta.dir, '..')
 const reportDir = join(repository, 'validate-out')
@@ -437,78 +438,12 @@ const STAGES: Stage[] = [
   },
 ]
 
-interface Profile {
-  /// Stages this profile runs, in declared order.
-  stages: string[]
-  /// What passing it entitles the runner to claim.
-  claim: string
-  /// Anything a reader of the report must know that the stage list does not
-  /// say - notably which gates are deliberately absent.
-  caveats: string[]
-}
-
-/// The owner's release policy, written down. A run says which of these it
-/// is claiming; anything else is a subset and reports itself as one.
-///
-/// The lists are cumulative on purpose: rc is development plus the
-/// differential gates, stable adds recovery faults and the measured gates. A profile that
-/// dropped a cheaper check would let a heavier gate pass over something the
-/// fast loop had already caught.
-const PROFILES: Record<string, Profile> = {
-  /// The end-of-todo local gate: everything that needs no Docker host, so
-  /// it can run beside other work and on a laptop with no link up.
-  development: {
-    stages: ['fmt', 'typecheck', 'unit', 'parser-corpus'],
-    claim: 'the code compiles, lints, typechecks and passes its unit tests',
-    caveats: [
-      'No differential gate: nothing here compares Pintail against MySQL.',
-      'No measured evidence: benchmark and acceptance numbers are untouched.',
-    ],
-  },
-  /// The release-candidate gate. Bench evidence deliberately stays at the
-  /// previous stable's bank, so the freshness gate is absent by design
-  /// rather than by omission.
-  rc: {
-    stages: [
-      'fmt', 'typecheck', 'unit', 'parser-corpus', 'oracle', 'parity-replay', 'mtr', 'mtr-replica',
-      'e2e', 'e2e-mysql80', 'migrations', 'browser', 'compose', 'bi-clients',
-    ],
-    claim: 'rc correctness gates passed, on both MySQL majors the release claims to cover, schema migrations included',
-    caveats: [
-      'Benchmark evidence is NOT regenerated: an rc ships the previous',
-      'stable release\'s numbers, so the freshness gate is not part of this',
-      'profile. Bank tests/e2e/results.md, results-mysql80.md,',
-      'results-migrations.md and tests/mtr/results-replica.{md,json} on PASS.',
-      'The additional recovery fault matrix runs in the stable profile only.',
-    ],
-  },
-  /// The full release gate. Run by scripts/release-chain.sh, which banks
-  /// the evidence this profile produces and then proves freshness and
-  /// acceptance on the banked tree - the one order in which the freshness
-  /// gate can pass.
-  stable: {
-    stages: [
-      'fmt', 'typecheck', 'unit', 'parser-corpus', 'oracle', 'parity-replay', 'mtr', 'mtr-replica',
-      'e2e', 'e2e-mysql80', 'recovery', 'browser', 'compose', 'bi-clients', 'bench', 'accept',
-    ],
-    claim: 'every correctness gate passed and the measured evidence was regenerated',
-    caveats: [
-      'This profile PRODUCES the evidence; it does not date it. The banked',
-      'evidence is proven current by the closing pass',
-      '`--stages=fmt,freshness,accept`, which scripts/release-chain.sh runs',
-      'after committing the artifacts. A stable release is not gated until',
-      'that pass is green too.',
-    ],
-  },
-}
-
-/// Stages that belong to no profile, and why - so a report can say
-/// "absent by design" instead of leaving a reader to wonder whether the
-/// gate forgot them.
-const UNPROFILED: Record<string, string> = {
-  freshness: 'runs after banking, in the release chain\'s closing pass',
-  soak: 'opt-in: hours, by design',
-  memsoak: 'opt-in: hours, by design',
+// The profiles, their fan-out shards and their evidence live in
+// scripts/release-manifest.ts. A manifest naming a stage this file does not
+// define, or a profile no shard fully covers, refuses to run at all.
+{
+  const problems = checkManifest(STAGES.map((stage) => stage.name))
+  if (problems.length) throw new Error(`release manifest is inconsistent:\n  ${problems.join('\n  ')}`)
 }
 
 /// The active run's own directory. Set once main() has resolved which

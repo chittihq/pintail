@@ -1458,7 +1458,7 @@ function publish(results: FileResult[], mysqlVersion: string) {
   writeFileSync(
     join(ledgerDir, `results${suffix}.json`),
     JSON.stringify(
-      { suite: SUITE_NAME, mode: MODE, repo: SUITE.repo, ref: REF, mysqlVersion, provenance, artifacts: relative(repository, runDir), measuredAt: new Date().toISOString(), totals: { exact: total('exact'), compared, queries, replayed: compared + notCompared, notCompared }, results: results.map(({ exact: _, oracleRefused: __, ...r }) => r) },
+      { suite: SUITE_NAME, mode: MODE, repo: SUITE.repo, ref: REF, mysqlVersion, provenance, artifacts: relative(repository, runDir), measuredAt: new Date().toISOString(), shard: SHARD ? `${SHARD.index}/${SHARD.count}` : undefined, stalls, totals: { exact: total('exact'), compared, queries, replayed: compared + notCompared, notCompared }, results: results.map(({ exact: _, oracleRefused: __, ...r }) => r) },
       null,
       2,
     ) + '\n',
@@ -1525,7 +1525,62 @@ function loadBaseline(): Baseline {
   return baseline
 }
 
+/// `MTR_MERGE=a.json,b.json,...`: the ledgers the n shards of one sharded run
+/// wrote, combined into the ledger one whole run would have written. Each
+/// shard's own ledger covers only its files, so banking any one of them
+/// would publish a fraction of the suite as the whole. Refuses anything that
+/// is not exactly shards 1..n of one suite, mode, ref, oracle and commit.
+interface ShardLedger {
+  suite: string
+  mode: string
+  ref: string
+  mysqlVersion: string
+  provenance?: NonNullable<typeof provenance>
+  shard?: string
+  stalls?: string[]
+  results: Omit<FileResult, 'exact' | 'oracleRefused'>[]
+}
+
+function mergeShards(paths: string[]) {
+  const ledgers = paths.map((path) => JSON.parse(readFileSync(path, 'utf8')) as ShardLedger)
+  const first = ledgers[0]
+  if (!first) throw new Error('MTR_MERGE names no ledgers')
+  for (const [i, l] of ledgers.entries()) {
+    const where = paths[i]
+    if (l.suite !== SUITE_NAME || l.mode !== MODE || l.ref !== REF) {
+      throw new Error(`${where}: ${l.suite}/${l.mode} at ${l.ref.slice(0, 12)}, expected ${SUITE_NAME}/${MODE} at ${REF.slice(0, 12)}`)
+    }
+    if (l.mysqlVersion !== first.mysqlVersion) throw new Error(`${where}: oracle ${l.mysqlVersion}, first shard ${first.mysqlVersion}`)
+    if (!l.provenance?.sourceCommit || l.provenance.sourceDirty !== false) throw new Error(`${where}: no clean source commit recorded`)
+    if (l.provenance.sourceCommit !== first.provenance?.sourceCommit) {
+      throw new Error(`${where}: commit ${l.provenance.sourceCommit}, first shard ${first.provenance?.sourceCommit}`)
+    }
+  }
+  const count = Number(first.shard?.split('/')[1])
+  if (!count) throw new Error(`${paths[0]}: not a shard ledger (no shard recorded)`)
+  const shards = new Set(ledgers.map((l) => l.shard))
+  const missing = Array.from({ length: count }, (_, i) => `${i + 1}/${count}`).filter((s) => !shards.has(s))
+  if (missing.length || ledgers.length !== count) {
+    throw new Error(`need shards 1..${count} exactly once; missing ${missing.join(', ') || 'none'}, given ${ledgers.length}`)
+  }
+  const results = ledgers
+    .flatMap((l) => l.results)
+    .map((r) => ({ ...r, exact: [], oracleRefused: [] }))
+    .sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0))
+  const duplicated = results.filter((r, i) => i > 0 && results[i - 1].file === r.file).map((r) => r.file)
+  if (duplicated.length) throw new Error(`files in more than one shard: ${duplicated.join(', ')}`)
+  // Every shard builds its own binary from the same commit; say so rather
+  // than print one shard's hash as if it described all of them.
+  const hashes = new Set(ledgers.map((l) => l.provenance!.binarySha256))
+  provenance = { ...first.provenance!, binarySha256: hashes.size === 1 ? [...hashes][0] : `${count} shard builds of the same commit` }
+  stalls.push(...ledgers.flatMap((l) => l.stalls ?? []))
+  mkdirSync(runDir, { recursive: true })
+  publish(results, first.mysqlVersion)
+  log(`merged ${count} shards: ${results.length} files into results${suffix}.{md,json}`)
+}
+
 async function main() {
+  if (process.env.MTR_MERGE) return mergeShards(process.env.MTR_MERGE.split(',').filter(Boolean))
   const host = await dockerHost()
   const all = await listTestFiles()
   let selected: string[]
