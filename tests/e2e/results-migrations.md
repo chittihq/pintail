@@ -1,8 +1,8 @@
 # Pintail schema-migration differential gate
 
-Measured 2026-11-28T19:12:53.161Z against `mysql:8.4`.
+Measured 2026-12-21T17:00:16.346Z against `mysql:8.4`.
 
-**403 passed, 0 failed.**
+**458 passed, 0 failed.**
 
 | Family | Check | Status | Detail |
 |---|---|---|---|
@@ -228,6 +228,34 @@ Measured 2026-11-28T19:12:53.161Z against `mysql:8.4`.
 | unique key made composite beside the primary key | rows the migration never wrote to are not stale | PASS |  |
 | primary key made composite | the whole table matches the source after the migration | PASS |  |
 | primary key made composite | rows the migration never wrote to are not stale | PASS |  |
+| column renamed by CHANGE restating its definition | the whole table matches the source after the migration | PASS |  |
+| column renamed by CHANGE restating its definition | rows the migration never wrote to are not stale | PASS |  |
+| column renamed by CHANGE on a schema-qualified table | the whole table matches the source after the migration | PASS |  |
+| column renamed by CHANGE on a schema-qualified table | rows the migration never wrote to are not stale | PASS |  |
+| column renamed by CHANGE and widened | the whole table matches the source after the migration | PASS |  |
+| column renamed by CHANGE and widened | rows the migration never wrote to are not stale | PASS |  |
+| column renamed by CHANGE and narrowed around values that fit | the whole table matches the source after the migration | PASS |  |
+| column renamed by CHANGE and narrowed around values that fit | rows the migration never wrote to are not stale | PASS |  |
+| column renamed by CHANGE and narrowed around a value too long | the whole table matches the source after the migration | PASS |  |
+| column renamed by CHANGE and narrowed around a value too long | rows the migration never wrote to are not stale | PASS |  |
+| column renamed beside another redeclared | the whole table matches the source after the migration | PASS |  |
+| column renamed beside another redeclared | rows the migration never wrote to are not stale | PASS |  |
+| varchar widened and given a NULL default on a schema-qualified table | the whole table matches the source after the migration | PASS |  |
+| varchar widened and given a NULL default on a schema-qualified table | rows the migration never wrote to are not stale | PASS |  |
+| varchar narrowed to a NULL default around values that fit | the whole table matches the source after the migration | PASS |  |
+| varchar narrowed to a NULL default around values that fit | rows the migration never wrote to are not stale | PASS |  |
+| char becomes varchar with a NULL default | the whole table matches the source after the migration | PASS |  |
+| char becomes varchar with a NULL default | rows the migration never wrote to are not stale | PASS |  |
+| text becomes varchar with a NULL default around values that fit | the whole table matches the source after the migration | PASS |  |
+| text becomes varchar with a NULL default around values that fit | rows the migration never wrote to are not stale | PASS |  |
+| enum becomes varchar with a NULL default | the whole table matches the source after the migration | PASS |  |
+| enum becomes varchar with a NULL default | rows the migration never wrote to are not stale | PASS |  |
+| integer becomes varchar with a NULL default | the whole table matches the source after the migration | PASS |  |
+| integer becomes varchar with a NULL default | rows the migration never wrote to are not stale | PASS |  |
+| boolean becomes varchar with a NULL default | the whole table matches the source after the migration | PASS |  |
+| boolean becomes varchar with a NULL default | rows the migration never wrote to are not stale | PASS |  |
+| default changed and comment added | the whole table matches the source after the migration | PASS |  |
+| default changed and comment added | rows the migration never wrote to are not stale | PASS |  |
 | an alter with no clause | the whole table matches the source after the migration | PASS |  |
 | an alter with no clause | rows the migration never wrote to are not stale | PASS |  |
 | a text column added, widened and renamed while the mirror was down | the whole table matches the source after the migration | PASS |  |
@@ -317,6 +345,19 @@ Measured 2026-11-28T19:12:53.161Z against `mysql:8.4`.
 | one-column index made composite | taken without a quarantine | PASS |  |
 | unique key made composite beside the primary key | taken without a quarantine | PASS |  |
 | primary key made composite | recopied, with the reason given | PASS |  |
+| column renamed by CHANGE restating its definition | taken without a quarantine | PASS |  |
+| column renamed by CHANGE on a schema-qualified table | taken without a quarantine | PASS |  |
+| column renamed by CHANGE and widened | taken without a quarantine | PASS |  |
+| column renamed by CHANGE and narrowed around values that fit | adopted in place on the evidence of its rows, never quarantined | PASS |  |
+| column renamed by CHANGE and narrowed around a value too long | recopied, with the reason given | PASS |  |
+| column renamed beside another redeclared | taken without a quarantine | PASS |  |
+| varchar widened and given a NULL default on a schema-qualified table | taken without a quarantine | PASS |  |
+| varchar narrowed to a NULL default around values that fit | adopted in place on the evidence of its rows, never quarantined | PASS |  |
+| char becomes varchar with a NULL default | taken without a quarantine | PASS |  |
+| text becomes varchar with a NULL default around values that fit | adopted in place on the evidence of its rows, never quarantined | PASS |  |
+| integer becomes varchar with a NULL default | recopied, with the reason given | PASS |  |
+| boolean becomes varchar with a NULL default | recopied, with the reason given | PASS |  |
+| default changed and comment added | taken without a quarantine | PASS |  |
 | an alter with no clause | taken without a quarantine | PASS |  |
 | a text column added, widened and renamed while the mirror was down | taken by recopying the table | PASS |  |
 | a column added, dropped and added again under another type while the mirror was down | taken without a quarantine | PASS |  |
@@ -403,6 +444,20 @@ Measured 2026-11-28T19:12:53.161Z against `mysql:8.4`.
 | one-column index made composite | the table still matches the source after a restart | PASS |  |
 | unique key made composite beside the primary key | the table still matches the source after a restart | PASS |  |
 | primary key made composite | the table still matches the source after a restart | PASS |  |
+| column renamed by CHANGE restating its definition | the table still matches the source after a restart | PASS |  |
+| column renamed by CHANGE on a schema-qualified table | the table still matches the source after a restart | PASS |  |
+| column renamed by CHANGE and widened | the table still matches the source after a restart | PASS |  |
+| column renamed by CHANGE and narrowed around values that fit | the table still matches the source after a restart | PASS |  |
+| column renamed by CHANGE and narrowed around a value too long | the table still matches the source after a restart | PASS |  |
+| column renamed beside another redeclared | the table still matches the source after a restart | PASS |  |
+| varchar widened and given a NULL default on a schema-qualified table | the table still matches the source after a restart | PASS |  |
+| varchar narrowed to a NULL default around values that fit | the table still matches the source after a restart | PASS |  |
+| char becomes varchar with a NULL default | the table still matches the source after a restart | PASS |  |
+| text becomes varchar with a NULL default around values that fit | the table still matches the source after a restart | PASS |  |
+| enum becomes varchar with a NULL default | the table still matches the source after a restart | PASS |  |
+| integer becomes varchar with a NULL default | the table still matches the source after a restart | PASS |  |
+| boolean becomes varchar with a NULL default | the table still matches the source after a restart | PASS |  |
+| default changed and comment added | the table still matches the source after a restart | PASS |  |
 | an alter with no clause | the table still matches the source after a restart | PASS |  |
 | a text column added, widened and renamed while the mirror was down | the table still matches the source after a restart | PASS |  |
 | a column added, dropped and added again under another type while the mirror was down | the table still matches the source after a restart | PASS |  |

@@ -5,18 +5,19 @@
   "ref": "170b1d70737be6f134448f51713cdc1ae215b420",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "d2825de666ec06434a36395be41dda1a42c357cd",
+    "sourceCommit": "98e9c074efce2e8a672f4d2ddb8afe4407ac9bd8",
     "sourceDirty": false,
-    "binarySha256": "4a3c3199f101c422446a54a64c8c89e21780efcb2ff07be9dedc74251eefbdbb"
+    "binarySha256": "73c7583ddd86a04188355f542f93c46e445da3ce688ab87c004f9b79539c7b1d"
   },
-  "artifacts": "validate-out/mtr/runs/mx0sf0p4-174878",
-  "measuredAt": "2026-11-28T19:25:05.981Z",
+  "artifacts": "validate-out/mtr/runs/mxxilmbt-125234",
+  "measuredAt": "2026-12-21T17:08:59.884Z",
+  "stalls": [],
   "totals": {
-    "exact": 9874,
-    "compared": 10027,
+    "exact": 9876,
+    "compared": 10029,
     "queries": 24004,
     "replayed": 30174,
-    "notCompared": 20147
+    "notCompared": 20145
   },
   "results": [
     {
@@ -6297,10 +6298,10 @@
       "file": "func_json",
       "statements": 1422,
       "counts": {
-        "exact": 377,
+        "exact": 379,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 249,
+        "pintail-error": 247,
         "mysql-error": 191,
         "tainted": 62,
         "setup": 97,
@@ -6316,7 +6317,6 @@
       "errorClasses": {
         "Error: Incorrect parameter count in the call to native function _": 9,
         "SESSION: Error: unknown column @@net_buffer_length": 1,
-        "Error: operator = does not accept Some(Json) and Some(Boolean)": 2,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 1,
         "INSERT: Error: only literal values are supported in INSERT, got _": 2,
         "Error: unsupported literal: @json__1": 1,

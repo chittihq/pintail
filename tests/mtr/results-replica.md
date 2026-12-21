@@ -1,648 +1,648 @@
 # MySQL's regression suite against Pintail
 
-Measured 2026-09-25T09:07:28.977Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
+Measured 2026-12-21T17:32:57.444Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
 
-Replay mode: replica. Source commit: unavailable; source dirty: unknown. Binary SHA-256: 95c5384ea4288ff76f8a0b965fd45ae8e83b2b88f454fdb0ba55a33099d2ff75.
+Replay mode: replica. Source commit: 98e9c074efce2e8a672f4d2ddb8afe4407ac9bd8; source dirty: false. Binary SHA-256: 6 shard builds of the same commit.
 
-**12,279 of 12,670 compared SELECTs match MySQL byte-for-byte** (96.9%), **out of 23,119 SELECTs replayed** - 10,449 never reached a comparison, so this is a share of what could be compared and not of the suite. 381 differ in rows, 10 in column names only. 7,102 SELECTs Pintail could not run, 629 were not compared because their tables were changed by statements a local database cannot follow, 711 failed on MySQL itself, 1,977 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 30 read unsettled replica tables. Fixtures: 40,950 accepted, 0 rejected by Pintail, 2,415 outside the replayed subset.
+**14,491 of 14,790 compared SELECTs match MySQL byte-for-byte** (98.0%; the 514 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.7%), **out of 23,119 SELECTs replayed** - 8,329 never reached a comparison, so this is a share of what could be compared and not of the suite. 288 differ in rows, 11 in column names only. 4,468 SELECTs Pintail could not run, 629 were not compared because their tables were changed by statements a local database cannot follow, 712 failed on MySQL itself, 1,977 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 29 read unsettled replica tables. 514 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 40,945 accepted, 0 rejected by Pintail, 2,419 outside the replayed subset.
 
 Column names are compared with rows. Row order is compared when the outer query has ORDER BY and the test did not ask for sorted results; otherwise rows are compared as multisets.
 
-| File | Statements | Exact | Mismatch | Names | Pintail error | Tainted | MySQL error | Setup ok | Setup rejected | Unsupported | Session | Skipped |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1st | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| admin_interface | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 5 |
-| admin_interface_ipv4_mapped | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 3 |
-| alias | 80 | 18 | 0 | 0 | 0 | 0 | 0 | 33 | 0 | 0 | 2 | 27 |
-| almost_full | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 1 |
-| alter_table | 60 | 7 | 0 | 0 | 0 | 0 | 2 | 40 | 0 | 2 | 2 | 5 |
-| alter_table-big | 136 | 1 | 0 | 0 | 5 | 3 | 5 | 61 | 0 | 10 | 32 | 19 |
-| analyze | 37 | 0 | 0 | 0 | 0 | 0 | 0 | 25 | 0 | 0 | 0 | 12 |
-| analyze_histogram | 21 | 2 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 9 | 6 |
-| ansi | 9 | 2 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 2 | 1 |
-| auto_increment | 249 | 29 | 0 | 0 | 1 | 0 | 3 | 161 | 0 | 16 | 12 | 14 |
-| basedir | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| bench_count_distinct | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 0 |
-| big_packets | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| big_packets_async | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| big_packets_boundary | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| big_packets_boundary_async | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| bigint | 171 | 85 | 0 | 0 | 6 | 0 | 0 | 72 | 0 | 0 | 2 | 5 |
-| binary | 82 | 34 | 2 | 0 | 3 | 0 | 0 | 38 | 0 | 0 | 0 | 3 |
-| binary_to_hex | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 5 |
-| bind_address_1_not_windows | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 |
-| bind_address_2_not_windows | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 |
-| bind_address_3 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 |
-| bool | 30 | 20 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 3 | 0 |
-| bulk_replace | 6 | 1 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 1 |
-| case | 140 | 42 | 0 | 0 | 5 | 0 | 1 | 62 | 0 | 3 | 7 | 20 |
-| cast | 564 | 188 | 5 | 0 | 18 | 0 | 0 | 131 | 0 | 0 | 33 | 188 |
-| change_user | 37 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 9 |
-| character_set_deprecation | 100 | 10 | 0 | 0 | 24 | 0 | 0 | 34 | 0 | 26 | 3 | 0 |
-| charset | 77 | 1 | 0 | 0 | 6 | 0 | 0 | 26 | 0 | 1 | 11 | 31 |
-| check | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 1 | 0 | 0 |
-| check_auto_permission | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
-| check_basedir | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| check_constraints | 991 | 47 | 0 | 0 | 2 | 0 | 1 | 471 | 0 | 10 | 11 | 427 |
-| clear_diag_area | 135 | 2 | 2 | 0 | 0 | 0 | 2 | 83 | 0 | 4 | 13 | 24 |
-| comment_column | 74 | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 6 | 13 |
-| comment_column2 | 33 | 0 | 0 | 0 | 0 | 0 | 0 | 18 | 0 | 0 | 0 | 0 |
-| comment_index | 57 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 0 | 0 | 4 | 12 |
-| comment_table | 30 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 0 | 0 | 3 | 4 |
-| comments | 38 | 15 | 0 | 0 | 3 | 0 | 0 | 12 | 0 | 0 | 0 | 8 |
-| commit | 307 | 19 | 0 | 0 | 0 | 11 | 2 | 163 | 0 | 8 | 52 | 40 |
-| commit_1innodb | 243 | 28 | 27 | 0 | 0 | 2 | 0 | 143 | 0 | 4 | 9 | 30 |
-| comp_err | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| compare | 78 | 25 | 3 | 0 | 3 | 0 | 0 | 33 | 0 | 0 | 7 | 7 |
-| component | 98 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 2 | 89 |
-| component_set | 110 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 7 | 1 | 76 |
-| component_string_service | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| component_string_service_charset | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 2 |
-| component_string_service_long | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| condition_filter | 32 | 3 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 5 | 6 |
-| consistent_snapshot | 15 | 0 | 0 | 0 | 0 | 2 | 1 | 11 | 0 | 1 | 0 | 0 |
-| const_folding | 881 | 31 | 0 | 0 | 4 | 0 | 6 | 224 | 0 | 421 | 8 | 187 |
-| constraints | 176 | 0 | 0 | 0 | 0 | 0 | 0 | 111 | 0 | 0 | 2 | 63 |
-| count_distinct | 118 | 26 | 0 | 0 | 4 | 0 | 0 | 77 | 0 | 0 | 11 | 0 |
-| count_distinct2 | 27 | 20 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 1 | 1 | 0 |
-| count_distinct3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 0 |
-| create | 988 | 15 | 0 | 0 | 4 | 65 | 1 | 517 | 0 | 26 | 35 | 290 |
-| create-big | 112 | 4 | 0 | 0 | 0 | 0 | 2 | 8 | 0 | 18 | 71 | 9 |
-| create_if_not_exists | 25 | 0 | 0 | 0 | 0 | 0 | 0 | 18 | 0 | 3 | 0 | 4 |
-| create_not_windows | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 1 |
-| create_select_atomic | 43 | 0 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 1 | 5 | 20 |
-| create_select_foreign_key | 46 | 0 | 0 | 0 | 0 | 0 | 3 | 8 | 0 | 15 | 1 | 19 |
-| create_select_tmp | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 1 | 0 | 4 |
-| create_w_max_indexes_64 | 17 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 10 |
-| ctype_ascii | 18 | 3 | 0 | 0 | 6 | 0 | 0 | 7 | 0 | 0 | 2 | 0 |
-| ctype_big5 | 292 | 15 | 0 | 0 | 138 | 0 | 0 | 96 | 0 | 2 | 26 | 8 |
-| ctype_binary | 862 | 155 | 8 | 0 | 39 | 0 | 0 | 452 | 0 | 0 | 7 | 192 |
-| ctype_collate | 187 | 22 | 0 | 0 | 22 | 0 | 4 | 83 | 0 | 10 | 8 | 38 |
-| ctype_cp1250_ch | 236 | 24 | 0 | 0 | 113 | 0 | 0 | 49 | 0 | 0 | 31 | 16 |
-| ctype_cp1251 | 922 | 160 | 8 | 0 | 46 | 0 | 0 | 496 | 0 | 0 | 7 | 193 |
-| ctype_cp932 | 19 | 0 | 0 | 0 | 6 | 0 | 0 | 4 | 0 | 0 | 9 | 0 |
-| ctype_create | 40 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 4 | 1 | 29 |
-| ctype_errors | 20 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 6 | 12 |
-| ctype_eucjpms | 336 | 2 | 1 | 0 | 239 | 0 | 8 | 58 | 0 | 12 | 11 | 2 |
-| ctype_euckr | 148 | 12 | 0 | 0 | 21 | 0 | 0 | 82 | 0 | 0 | 21 | 7 |
-| ctype_filename | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 0 | 0 |
-| ctype_filesystem | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 3 |
-| ctype_gb18030 | 395 | 12 | 0 | 0 | 263 | 0 | 0 | 79 | 0 | 0 | 22 | 12 |
-| ctype_gb18030_conversion | 41 | 1 | 0 | 0 | 6 | 0 | 0 | 23 | 0 | 0 | 5 | 0 |
-| ctype_gb18030_encoding_cn | 335 | 12 | 0 | 0 | 101 | 0 | 1 | 184 | 0 | 8 | 5 | 23 |
-| ctype_gb18030_encoding_utf8 | 335 | 112 | 0 | 0 | 2 | 0 | 0 | 188 | 0 | 4 | 5 | 23 |
-| ctype_gb18030_ligatures | 185 | 3 | 0 | 0 | 9 | 0 | 0 | 53 | 0 | 0 | 2 | 118 |
-| ctype_gb2312 | 270 | 12 | 0 | 0 | 135 | 0 | 0 | 84 | 0 | 0 | 24 | 8 |
-| ctype_gbk | 396 | 12 | 0 | 0 | 252 | 0 | 0 | 92 | 0 | 0 | 24 | 9 |
-| ctype_hebrew | 7 | 1 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 1 | 0 |
-| ctype_latin1 | 304 | 11 | 1 | 0 | 204 | 0 | 0 | 67 | 0 | 0 | 11 | 0 |
-| ctype_latin1_de | 157 | 16 | 0 | 0 | 91 | 0 | 0 | 41 | 0 | 0 | 3 | 3 |
-| ctype_latin2 | 92 | 1 | 0 | 0 | 54 | 0 | 0 | 31 | 0 | 0 | 4 | 0 |
-| ctype_latin2_ch | 181 | 15 | 0 | 0 | 93 | 0 | 0 | 62 | 0 | 0 | 9 | 0 |
-| ctype_ldml † | 204 | 0 | 0 | 0 | 7 | 0 | 41 | 59 | 0 | 69 | 12 | 15 |
-| ctype_like_range | 67 | 0 | 0 | 0 | 0 | 0 | 25 | 40 | 0 | 2 | 0 | 0 |
-| ctype_many | 223 | 12 | 1 | 0 | 16 | 0 | 0 | 174 | 0 | 0 | 8 | 12 |
-| ctype_mb | 22 | 1 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 0 | 11 |
-| ctype_recoding | 130 | 25 | 0 | 0 | 7 | 0 | 0 | 37 | 0 | 4 | 29 | 28 |
-| ctype_sjis | 267 | 5 | 7 | 0 | 140 | 0 | 2 | 84 | 0 | 0 | 20 | 2 |
-| ctype_tis620 | 177 | 43 | 0 | 0 | 60 | 0 | 0 | 45 | 0 | 0 | 25 | 0 |
-| ctype_uca | 845 | 31 | 4 | 0 | 280 | 0 | 0 | 480 | 0 | 1 | 28 | 10 |
-| ctype_ucs | 1347 | 293 | 9 | 0 | 76 | 0 | 0 | 674 | 0 | 5 | 59 | 216 |
-| ctype_ucs2_def | 13 | 1 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 0 | 3 |
-| ctype_ujis | 1443 | 17 | 4 | 0 | 273 | 0 | 0 | 1118 | 0 | 0 | 21 | 3 |
-| ctype_ujis_ucs2 | 1174 | 1 | 1 | 0 | 2 | 0 | 0 | 1168 | 0 | 0 | 2 | 0 |
-| ctype_unicode900 | 168 | 39 | 0 | 0 | 56 | 0 | 0 | 41 | 0 | 0 | 16 | 12 |
-| ctype_unicode900_as_ci | 139 | 12 | 0 | 0 | 59 | 0 | 0 | 41 | 0 | 0 | 15 | 8 |
-| ctype_unicode900_as_cs | 168 | 39 | 0 | 0 | 56 | 0 | 0 | 41 | 0 | 0 | 16 | 12 |
-| ctype_unicode900_casetable | 19 | 0 | 1 | 0 | 0 | 0 | 0 | 16 | 0 | 0 | 2 | 0 |
-| ctype_utf16 | 522 | 129 | 2 | 1 | 112 | 0 | 2 | 197 | 0 | 1 | 46 | 23 |
-| ctype_utf16_def | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| ctype_utf16_uca | 447 | 30 | 3 | 0 | 130 | 0 | 0 | 242 | 0 | 0 | 26 | 10 |
-| ctype_utf16le | 566 | 116 | 3 | 1 | 111 | 0 | 3 | 259 | 0 | 2 | 35 | 24 |
-| ctype_utf32 | 551 | 125 | 3 | 1 | 113 | 0 | 2 | 221 | 0 | 1 | 49 | 28 |
-| ctype_utf32_uca | 455 | 30 | 3 | 0 | 132 | 0 | 0 | 247 | 0 | 0 | 27 | 10 |
-| ctype_utf8 | 1816 | 371 | 10 | 0 | 88 | 8 | 0 | 947 | 0 | 1 | 68 | 311 |
-| ctype_utf8mb4 | 1034 | 206 | 2 | 0 | 106 | 16 | 0 | 513 | 0 | 1 | 82 | 97 |
-| ctype_utf8mb4_uca | 217 | 1 | 1 | 0 | 32 | 0 | 0 | 175 | 0 | 0 | 6 | 0 |
-| datadir_permission | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| date_formats | 120 | 40 | 1 | 0 | 27 | 0 | 0 | 32 | 0 | 0 | 15 | 5 |
-| ddl_i18n_koi8r | 365 | 3 | 0 | 0 | 18 | 0 | 18 | 13 | 0 | 64 | 57 | 147 |
-| ddl_i18n_utf8 | 365 | 3 | 0 | 0 | 27 | 0 | 9 | 31 | 0 | 46 | 57 | 147 |
-| default | 70 | 7 | 2 | 0 | 0 | 0 | 1 | 39 | 0 | 2 | 5 | 11 |
-| default_as_expr | 663 | 93 | 0 | 0 | 2 | 4 | 0 | 456 | 0 | 14 | 2 | 90 |
-| delete | 419 | 46 | 2 | 0 | 0 | 0 | 0 | 244 | 0 | 22 | 10 | 91 |
-| delete_all_rows | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 1 |
-| deprecate_eof | 48 | 0 | 1 | 0 | 0 | 0 | 5 | 26 | 0 | 6 | 4 | 6 |
-| deprecate_user_defined_collations | 12 | 0 | 0 | 0 | 0 | 0 | 2 | 4 | 0 | 6 | 0 | 0 |
-| deprecated_features | 90 | 7 | 0 | 0 | 5 | 0 | 0 | 29 | 0 | 2 | 8 | 35 |
-| deprecation_56 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| derived | 40 | 15 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 1 | 0 | 10 |
-| derived_ci | 10 | 2 | 0 | 0 | 0 | 0 | 5 | 3 | 0 | 0 | 0 | 0 |
-| derived_condition_pushdown | 256 | 20 | 0 | 0 | 7 | 0 | 0 | 148 | 0 | 6 | 57 | 15 |
-| derived_correlated | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 2 | 1 |
-| derived_correlated_hypergraph | 8 | 0 | 0 | 0 | 1 | 0 | 0 | 5 | 0 | 0 | 0 | 2 |
-| derived_cs | 10 | 2 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
-| derived_limit | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 1 |
-| dictionary_timestamp | 52 | 0 | 0 | 0 | 0 | 0 | 0 | 26 | 0 | 0 | 18 | 0 |
-| dirty_close | 9 | 1 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 2 | 0 | 0 |
-| disable_drop_rename_user | 170 | 0 | 0 | 0 | 0 | 0 | 0 | 33 | 0 | 6 | 0 | 131 |
-| disabled_replication | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 27 |
-| disabled_storage_engines | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 4 | 0 | 1 |
-| distinct | 69 | 24 | 0 | 0 | 0 | 0 | 0 | 37 | 0 | 0 | 0 | 8 |
-| dollar_identifier | 42 | 6 | 0 | 0 | 4 | 0 | 2 | 19 | 0 | 2 | 5 | 4 |
-| drop | 103 | 1 | 0 | 0 | 0 | 1 | 1 | 46 | 0 | 3 | 0 | 49 |
-| ds_mrr-big | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 1 | 0 |
-| empty_table | 6 | 2 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 0 |
-| endspace | 76 | 39 | 0 | 0 | 3 | 0 | 0 | 22 | 0 | 0 | 2 | 10 |
-| engine_attribute | 123 | 0 | 0 | 0 | 0 | 0 | 0 | 37 | 0 | 21 | 0 | 43 |
-| eq_range_idx_stat | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 0 |
-| error_logging_verbosity | 37 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 3 | 24 |
-| error_simulation | 41 | 2 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 1 | 13 | 2 |
-| errors | 112 | 5 | 0 | 0 | 0 | 0 | 0 | 40 | 0 | 6 | 21 | 40 |
-| examined_rows | 61 | 0 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 0 | 10 | 12 |
-| execution_constants | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 2 | 0 | 0 |
-| explain | 79 | 2 | 0 | 0 | 0 | 0 | 0 | 41 | 0 | 5 | 5 | 26 |
-| explain_dml | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 0 | 17 |
-| explain_for_schema | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| explain_for_schema_hypergraph | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| explain_into | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| explain_into_hypergraph | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| explain_json_all | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| explain_json_hypergraph | 118 | 1 | 0 | 0 | 9 | 0 | 0 | 52 | 0 | 0 | 13 | 43 |
-| explain_json_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| explain_other | 73 | 0 | 0 | 0 | 2 | 0 | 0 | 40 | 0 | 0 | 15 | 16 |
-| explain_tree | 394 | 2 | 0 | 0 | 0 | 0 | 0 | 229 | 0 | 0 | 22 | 141 |
-| explain_tree_hypergraph | 59 | 0 | 0 | 0 | 0 | 0 | 0 | 22 | 0 | 0 | 0 | 37 |
-| filesort | 81 | 10 | 0 | 0 | 0 | 0 | 0 | 56 | 0 | 0 | 8 | 7 |
-| filesort_json | 15 | 0 | 0 | 0 | 1 | 0 | 0 | 11 | 0 | 0 | 2 | 1 |
-| filesort_pack | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
-| filter_single_col_idx_big | 28 | 0 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 0 | 3 | 2 |
-| filter_single_col_idx_small | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 7 |
-| fix_priv_tables | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| flush2 | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 2 | 0 | 8 |
-| foreign_key | 1927 | 12 | 1 | 0 | 1 | 55 | 4 | 868 | 0 | 122 | 205 | 557 |
-| fulltext2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
-| fulltext3 | 15 | 0 | 0 | 0 | 1 | 0 | 0 | 10 | 0 | 0 | 2 | 2 |
-| func_aes | 104 | 2 | 0 | 0 | 71 | 0 | 0 | 13 | 0 | 0 | 13 | 4 |
-| func_aes_cfb1 | 25 | 0 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 8 | 3 |
-| func_aes_cfb128 | 25 | 0 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 8 | 3 |
-| func_aes_cfb8 | 25 | 0 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 8 | 3 |
-| func_aes_kdf_hkdf | 19 | 0 | 0 | 0 | 15 | 0 | 0 | 1 | 0 | 0 | 2 | 1 |
-| func_aes_kdf_pbkdf2_hmac | 28 | 0 | 0 | 0 | 18 | 0 | 0 | 1 | 0 | 0 | 2 | 7 |
-| func_aes_misc | 79 | 0 | 0 | 0 | 27 | 0 | 0 | 23 | 0 | 0 | 21 | 2 |
-| func_aes_ofb | 25 | 0 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 8 | 3 |
-| func_at_time_zone | 22 | 1 | 0 | 0 | 5 | 0 | 0 | 7 | 0 | 0 | 3 | 6 |
-| func_bitwise_ops | 387 | 269 | 0 | 0 | 8 | 0 | 0 | 65 | 0 | 2 | 0 | 43 |
-| func_comparison | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
-| func_concat | 48 | 10 | 1 | 0 | 3 | 0 | 0 | 26 | 0 | 0 | 0 | 4 |
-| func_date_add | 62 | 12 | 0 | 0 | 14 | 0 | 0 | 29 | 0 | 0 | 5 | 2 |
-| func_default | 13 | 0 | 0 | 0 | 2 | 0 | 0 | 7 | 0 | 0 | 0 | 4 |
-| func_digest | 566 | 473 | 0 | 0 | 8 | 0 | 1 | 25 | 0 | 7 | 22 | 7 |
-| func_digest_small_buffer | 12 | 0 | 0 | 0 | 1 | 0 | 0 | 10 | 0 | 0 | 0 | 1 |
-| func_equal | 29 | 13 | 0 | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 0 | 3 |
-| func_gconcat | 261 | 62 | 18 | 0 | 29 | 0 | 0 | 126 | 0 | 0 | 10 | 14 |
-| func_group | 725 | 233 | 2 | 0 | 8 | 0 | 4 | 350 | 0 | 4 | 21 | 94 |
-| func_if | 99 | 32 | 0 | 0 | 6 | 0 | 0 | 55 | 0 | 0 | 1 | 4 |
-| func_in_all | 297 | 82 | 6 | 0 | 12 | 0 | 0 | 128 | 0 | 0 | 10 | 58 |
-| func_in_icp | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| func_in_icp_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| func_in_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| func_in_mrr_cost | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| func_in_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| func_isnull | 35 | 2 | 0 | 0 | 3 | 0 | 0 | 24 | 0 | 0 | 0 | 3 |
-| func_like | 175 | 69 | 0 | 0 | 16 | 0 | 0 | 61 | 0 | 0 | 14 | 15 |
-| func_math | 568 | 196 | 3 | 0 | 35 | 0 | 1 | 196 | 0 | 3 | 26 | 100 |
-| func_md5 | 14 | 7 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 2 |
-| func_md5_fail | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| func_misc | 35 | 17 | 0 | 0 | 3 | 0 | 0 | 6 | 0 | 0 | 6 | 2 |
-| func_op | 18 | 10 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 2 |
-| func_prefix_key | 193 | 10 | 0 | 0 | 2 | 0 | 0 | 34 | 0 | 0 | 0 | 147 |
-| func_rand | 22 | 6 | 0 | 0 | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 6 |
-| func_regexp | 110 | 18 | 0 | 0 | 18 | 0 | 0 | 56 | 0 | 0 | 7 | 11 |
-| func_rollback | 150 | 0 | 0 | 0 | 0 | 3 | 67 | 42 | 0 | 10 | 6 | 22 |
-| func_sapdb | 88 | 53 | 0 | 0 | 27 | 0 | 0 | 5 | 0 | 0 | 2 | 1 |
-| func_set | 77 | 21 | 0 | 0 | 17 | 0 | 2 | 30 | 0 | 0 | 2 | 1 |
-| func_str | 834 | 372 | 0 | 0 | 171 | 0 | 0 | 171 | 0 | 0 | 18 | 88 |
-| func_test | 221 | 110 | 1 | 0 | 19 | 0 | 1 | 53 | 0 | 4 | 11 | 22 |
-| func_time | 599 | 303 | 0 | 0 | 71 | 0 | 1 | 127 | 0 | 4 | 40 | 31 |
-| func_timestamp | 7 | 1 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 2 | 0 |
-| func_unixtime | 96 | 52 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 23 | 4 |
-| func_uuid | 99 | 4 | 0 | 0 | 34 | 0 | 0 | 28 | 0 | 1 | 3 | 29 |
-| func_weight_string | 84 | 1 | 0 | 0 | 24 | 0 | 0 | 37 | 0 | 0 | 5 | 17 |
-| function_defaults | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| functional_index | 227 | 1 | 0 | 0 | 0 | 9 | 0 | 142 | 0 | 0 | 2 | 67 |
-| gcc296 | 8 | 1 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 |
-| generated_invisible_primary_key | 122 | 0 | 0 | 0 | 0 | 0 | 0 | 62 | 0 | 0 | 9 | 51 |
-| get_diagnostics | 225 | 16 | 7 | 0 | 2 | 0 | 1 | 99 | 0 | 4 | 68 | 28 |
-| get_table_share | 116 | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 1 | 78 | 18 |
-| global_status_gr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| gr_member_actions | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
-| grant2 | 464 | 1 | 1 | 0 | 0 | 12 | 6 | 121 | 0 | 51 | 10 | 241 |
-| grant3 | 117 | 0 | 0 | 0 | 0 | 0 | 2 | 11 | 0 | 5 | 5 | 70 |
-| grant4 | 83 | 0 | 0 | 0 | 0 | 0 | 0 | 22 | 0 | 7 | 0 | 51 |
-| greedy_optimizer | 147 | 0 | 0 | 0 | 0 | 0 | 5 | 103 | 0 | 10 | 10 | 9 |
-| greedy_search | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
-| group_by | 1235 | 199 | 15 | 0 | 77 | 0 | 13 | 610 | 0 | 4 | 54 | 238 |
-| group_by_fd_no_prot | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 4 | 0 |
-| group_by_hypergraph | 76 | 3 | 0 | 0 | 6 | 0 | 0 | 17 | 0 | 0 | 0 | 50 |
-| group_skip_scan | 767 | 239 | 0 | 0 | 10 | 0 | 0 | 217 | 0 | 0 | 10 | 271 |
-| group_skip_scan_ext | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
-| group_skip_scan_ext_hypergraph | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
-| group_skip_scan_hypergraph | 769 | 236 | 0 | 0 | 10 | 0 | 0 | 224 | 0 | 0 | 10 | 269 |
-| gtids_anonymous_trxs_violations | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 1 | 8 |
-| hash_join | 150 | 22 | 0 | 0 | 0 | 0 | 0 | 85 | 0 | 1 | 6 | 36 |
-| hash_join_hypergraph | 150 | 22 | 0 | 0 | 0 | 0 | 0 | 85 | 0 | 1 | 6 | 36 |
-| having | 324 | 79 | 0 | 0 | 16 | 0 | 5 | 178 | 0 | 7 | 8 | 29 |
-| help | 64 | 11 | 0 | 0 | 0 | 0 | 0 | 35 | 0 | 0 | 2 | 16 |
-| help_verbose | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| histogram_auto_update | 73 | 4 | 0 | 0 | 0 | 0 | 0 | 30 | 0 | 0 | 2 | 24 |
-| histogram_background_error | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 1 | 3 |
-| histogram_background_error_throttling | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 3 |
-| histogram_equi_height | 334 | 0 | 0 | 0 | 0 | 0 | 0 | 67 | 0 | 0 | 0 | 264 |
-| histogram_singleton | 265 | 0 | 0 | 0 | 0 | 0 | 0 | 27 | 0 | 0 | 0 | 238 |
-| histogram_update_using_data | 231 | 0 | 0 | 0 | 0 | 0 | 0 | 60 | 0 | 0 | 0 | 171 |
-| histograms | 929 | 187 | 0 | 0 | 2 | 0 | 0 | 225 | 0 | 13 | 11 | 414 |
-| host_cache_size_functionality | 21 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 7 |
-| hostname_length | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| hostname_length_ipv4 | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 10 |
-| hostname_length_ipv6 | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 10 |
-| hypergraph_bugs | 345 | 3 | 0 | 0 | 6 | 0 | 0 | 155 | 0 | 2 | 16 | 157 |
-| hypergraph_cost_constants | 32 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 8 | 14 |
-| hypergraph_oom | 22 | 1 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 1 | 1 |
-| ignore_strict | 345 | 42 | 0 | 0 | 3 | 0 | 0 | 234 | 0 | 1 | 23 | 42 |
-| implicit_char_to_num_conversion | 99 | 0 | 0 | 0 | 0 | 0 | 78 | 1 | 0 | 20 | 0 | 0 |
-| implicit_commit | 34 | 0 | 0 | 0 | 0 | 1 | 0 | 17 | 0 | 5 | 1 | 10 |
-| import | 163 | 6 | 0 | 0 | 1 | 0 | 13 | 48 | 0 | 33 | 3 | 59 |
-| import_schema_mismatch | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 2 |
-| import_symlink | 5 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 4 | 0 | 0 |
-| inconsistent_scan | 17 | 6 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 1 | 3 | 1 |
-| index_skip_scan_end_range | 16 | 0 | 0 | 0 | 0 | 2 | 0 | 10 | 0 | 0 | 4 | 0 |
-| information_schema_ci | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| information_schema_cs | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| information_schema_inno | 36 | 0 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 0 | 4 | 4 |
-| information_schema_keywords | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| information_schema_parameters | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| information_schema_parameters_ci | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| information_schema_part | 49 | 0 | 0 | 0 | 0 | 0 | 0 | 29 | 0 | 0 | 1 | 6 |
-| information_schema_routines | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| information_schema_routines_ci | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| information_schema_statistics | 96 | 0 | 0 | 0 | 0 | 2 | 0 | 57 | 0 | 3 | 19 | 9 |
-| initialize | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
-| initialize-errors | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| initialize-sha256 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
-| initialize_plugins | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| insert | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| insert_select | 170 | 25 | 1 | 0 | 4 | 0 | 0 | 115 | 0 | 5 | 2 | 18 |
-| insert_update | 452 | 77 | 0 | 0 | 3 | 0 | 0 | 319 | 0 | 6 | 12 | 33 |
-| internal_tmp_disk_storage_engine | 82 | 14 | 1 | 0 | 3 | 0 | 0 | 30 | 0 | 0 | 11 | 23 |
-| invalid_collation | 26 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 11 | 1 | 11 |
-| invalid_comment | 34 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 2 | 22 |
-| invalid_text_sort | 6 | 1 | 0 | 0 | 1 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
-| invisible_columns | 333 | 34 | 13 | 6 | 3 | 8 | 0 | 157 | 0 | 2 | 2 | 105 |
-| invisible_indexes | 113 | 1 | 0 | 0 | 0 | 0 | 0 | 62 | 0 | 0 | 1 | 49 |
-| ipv4_as_ipv6 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 |
-| ipv6 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 |
-| join | 684 | 128 | 0 | 0 | 30 | 0 | 0 | 449 | 0 | 0 | 10 | 64 |
-| join_cache_bka | 520 | 43 | 0 | 0 | 7 | 0 | 0 | 351 | 0 | 3 | 25 | 90 |
-| join_cache_bka_nobnl | 520 | 43 | 0 | 0 | 7 | 0 | 0 | 351 | 0 | 3 | 25 | 90 |
-| join_cache_bnl | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| join_cache_nojb | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| join_nested | 334 | 66 | 0 | 0 | 35 | 0 | 0 | 187 | 0 | 0 | 0 | 46 |
-| join_nested_bka | 30 | 0 | 0 | 0 | 4 | 0 | 0 | 18 | 0 | 0 | 2 | 6 |
-| join_nested_bka_nobnl | 30 | 0 | 0 | 0 | 4 | 0 | 0 | 18 | 0 | 0 | 2 | 6 |
-| join_outer | 868 | 128 | 1 | 0 | 29 | 0 | 9 | 563 | 0 | 38 | 11 | 86 |
-| join_outer_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| join_outer_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| join_outer_bugs | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 3 | 1 |
-| key | 236 | 15 | 0 | 0 | 0 | 0 | 0 | 145 | 0 | 1 | 2 | 56 |
-| key_cache | 168 | 17 | 0 | 0 | 0 | 0 | 0 | 57 | 0 | 8 | 4 | 53 |
-| key_diff | 9 | 3 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 2 |
-| key_primary | 11 | 3 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 2 |
-| keywords | 76 | 19 | 0 | 0 | 0 | 0 | 0 | 54 | 0 | 0 | 0 | 3 |
-| lead_lag | 269 | 90 | 4 | 0 | 74 | 0 | 0 | 78 | 0 | 0 | 10 | 12 |
-| lead_lag_explain | 140 | 0 | 0 | 0 | 0 | 0 | 0 | 20 | 0 | 0 | 1 | 119 |
-| limit | 177 | 25 | 0 | 0 | 0 | 0 | 0 | 82 | 0 | 1 | 13 | 14 |
-| loaddata | 315 | 56 | 0 | 0 | 4 | 0 | 1 | 141 | 0 | 47 | 38 | 24 |
-| loaddata_special | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 6 |
-| loadxml | 67 | 11 | 0 | 0 | 0 | 0 | 0 | 45 | 0 | 8 | 0 | 3 |
-| locale | 62 | 34 | 0 | 0 | 3 | 0 | 0 | 7 | 0 | 0 | 14 | 3 |
-| long_table_name | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| long_tmpdir | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
-| loose_scan | 47 | 1 | 0 | 0 | 2 | 0 | 0 | 35 | 0 | 0 | 0 | 9 |
-| lowercase_fs_off † | 62 | 0 | 0 | 0 | 1 | 0 | 1 | 10 | 0 | 12 | 3 | 33 |
-| lowercase_fs_on | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| lowercase_mixed_tmpdir | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 0 |
-| lowercase_table | 75 | 1 | 0 | 0 | 0 | 0 | 12 | 29 | 0 | 7 | 2 | 19 |
-| lowercase_table2 | 168 | 7 | 0 | 0 | 0 | 3 | 4 | 55 | 0 | 30 | 0 | 54 |
-| lowercase_table4 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| lowercase_table5 | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 9 |
-| lowercase_utf8 | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 1 | 2 |
-| lowercase_view | 90 | 1 | 0 | 0 | 1 | 0 | 3 | 13 | 0 | 12 | 0 | 58 |
-| lpad | 25 | 20 | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| materialize_cost | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 6 |
-| materialize_cost_hypergraph | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 6 |
-| max_statement_time | 122 | 12 | 2 | 0 | 0 | 0 | 1 | 64 | 0 | 6 | 15 | 8 |
-| mem_cnt_common | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mem_cnt_sql_keys | 77 | 0 | 0 | 0 | 0 | 0 | 0 | 71 | 0 | 1 | 0 | 5 |
-| metadata | 87 | 24 | 0 | 0 | 15 | 0 | 1 | 36 | 0 | 4 | 5 | 0 |
-| mtr_unit_tests | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| multi_statement | 11 | 3 | 0 | 0 | 0 | 0 | 3 | 1 | 0 | 2 | 0 | 2 |
-| multi_update | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 4 | 0 | 3 |
-| multi_update2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| multi_update_tiny_hash | 22 | 3 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0 | 0 |
-| multiaddress_bind | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| myisampack | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 24 | 0 | 0 | 0 | 3 |
-| mysql | 58 | 5 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 4 | 0 | 26 |
-| mysql_batch_mode | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysql_binary_mode | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| mysql_commands | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysql_comments | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 |
-| mysql_config_editor | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 11 |
-| mysql_cp932 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysql_locale_posix | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 12 |
-| mysql_max_packet | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 2 |
-| mysql_os_user | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysql_os_user_unix | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysql_pager | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysql_protocols | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysql_tzinfo_to_sql | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 3 |
-| mysql_tzinfo_to_sql_errors | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysql_wait | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysqld--help-notwin † | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 |
-| mysqld--help-win † | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 |
-| mysqld--validate-config | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysqld_cmdline_warnings | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysqld_daemon | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| mysqld_safe | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 1 |
-| mysqldumpslow | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 2 |
-| mysqlimport | 14 | 0 | 0 | 0 | 0 | 0 | 1 | 2 | 0 | 4 | 0 | 7 |
-| named_pipe | 1444 | 83 | 31 | 0 | 4 | 0 | 0 | 1259 | 0 | 0 | 7 | 45 |
-| negation_elimination | 70 | 35 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 30 |
-| no-login-paths | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| no-threads | 5 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| no_engine_substitution | 90 | 1 | 0 | 0 | 0 | 0 | 0 | 40 | 0 | 3 | 22 | 20 |
-| non_table_atomic_ddl | 161 | 0 | 0 | 0 | 0 | 0 | 0 | 40 | 0 | 21 | 40 | 60 |
-| nth | 97 | 0 | 0 | 0 | 65 | 0 | 0 | 13 | 0 | 0 | 8 | 10 |
-| nth_explain | 47 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 1 | 43 |
-| null | 133 | 23 | 0 | 0 | 5 | 0 | 0 | 65 | 0 | 0 | 6 | 34 |
-| odbc | 33 | 4 | 5 | 0 | 1 | 0 | 0 | 15 | 0 | 1 | 2 | 2 |
-| offline_mode_privileges | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 28 |
-| olap | 223 | 8 | 0 | 0 | 83 | 0 | 0 | 100 | 0 | 0 | 6 | 21 |
-| openssl_1 | 37 | 5 | 0 | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 2 | 14 |
-| opt_costmodel | 32 | 0 | 0 | 0 | 0 | 0 | 0 | 22 | 0 | 0 | 0 | 6 |
-| opt_costmodel_pfs | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| opt_costmodel_tables | 42 | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0 | 8 |
-| opt_costmodel_warnings | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 16 | 0 | 8 | 0 | 0 |
-| opt_hint_timeout | 35 | 2 | 0 | 0 | 0 | 0 | 0 | 24 | 0 | 2 | 0 | 7 |
-| opt_hints | 459 | 20 | 0 | 0 | 70 | 0 | 0 | 127 | 0 | 2 | 33 | 202 |
-| opt_hints_index | 46 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 | 34 |
-| opt_hints_join_order | 121 | 0 | 0 | 0 | 0 | 0 | 0 | 88 | 0 | 0 | 0 | 33 |
-| opt_hints_lowercase | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 4 |
-| opt_hints_pfs | 15 | 7 | 0 | 0 | 5 | 0 | 0 | 3 | 0 | 0 | 0 | 0 |
-| opt_hints_set_var | 266 | 3 | 0 | 0 | 16 | 16 | 0 | 163 | 0 | 0 | 10 | 49 |
-| opt_hints_subquery | 200 | 0 | 0 | 0 | 0 | 0 | 0 | 24 | 0 | 0 | 14 | 162 |
-| optimize_table | 28 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 0 | 2 | 0 | 12 |
-| optimizer_switch | 155 | 0 | 0 | 0 | 0 | 0 | 0 | 77 | 0 | 10 | 55 | 4 |
-| order_by_all | 160 | 41 | 0 | 0 | 2 | 0 | 0 | 87 | 0 | 1 | 2 | 26 |
-| order_by_icp_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| order_by_limit | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 0 |
-| order_by_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| order_by_sortkey | 36 | 2 | 0 | 0 | 0 | 0 | 0 | 27 | 0 | 0 | 2 | 5 |
-| order_fill_sortbuf | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 1 | 0 |
-| outfile | 36 | 0 | 0 | 0 | 5 | 0 | 0 | 8 | 0 | 12 | 0 | 11 |
-| outfile_loaddata | 57 | 16 | 0 | 0 | 0 | 0 | 0 | 32 | 0 | 5 | 4 | 0 |
-| overflow | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| packet | 49 | 8 | 0 | 0 | 0 | 0 | 0 | 26 | 0 | 0 | 6 | 7 |
-| packet_big_test | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| parser | 1143 | 37 | 4 | 0 | 23 | 140 | 8 | 415 | 0 | 23 | 37 | 435 |
-| parser-big-64bit | 11 | 1 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 2 | 0 | 2 |
-| parser_57 | 14 | 4 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 0 |
-| parser_precedence | 137 | 125 | 0 | 0 | 2 | 0 | 0 | 4 | 0 | 0 | 0 | 6 |
-| perror | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| perror-win | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
-| point_select_hypergraph | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 2 | 1 |
-| populate_charsets | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 6 |
-| populate_collations_read_only | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| preload | 62 | 8 | 0 | 0 | 0 | 0 | 0 | 28 | 0 | 0 | 2 | 21 |
-| print_stacktrace | 3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| qualify | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 5 |
-| qualify_hypergraph | 101 | 0 | 0 | 0 | 0 | 0 | 44 | 25 | 0 | 0 | 12 | 20 |
-| query_attributes | 17 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 6 | 0 | 2 |
-| query_expression | 632 | 127 | 0 | 0 | 2 | 0 | 22 | 214 | 0 | 10 | 44 | 205 |
-| query_expression-bugs | 62 | 3 | 0 | 0 | 0 | 0 | 0 | 35 | 0 | 1 | 14 | 1 |
-| range_all | 906 | 171 | 0 | 0 | 23 | 0 | 3 | 485 | 0 | 12 | 26 | 184 |
-| range_icp | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| range_icp_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| range_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| range_mrr_cost | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| range_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| read_only | 176 | 0 | 0 | 0 | 0 | 0 | 0 | 95 | 0 | 5 | 7 | 62 |
-| read_only_ddl | 50 | 1 | 0 | 0 | 0 | 0 | 1 | 14 | 0 | 5 | 2 | 20 |
-| regular_expressions_func | 802 | 634 | 0 | 0 | 90 | 0 | 0 | 0 | 0 | 0 | 0 | 78 |
-| regular_expressions_func_icu_54 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| regular_expressions_utf-8 | 109 | 41 | 0 | 0 | 40 | 0 | 1 | 2 | 0 | 2 | 6 | 17 |
-| regular_expressions_utf-8_icu_58 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| regular_expressions_utf-8_icu_59 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| regular_expressions_utf-8_icu_67 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| removed_features | 33 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 27 |
-| rename | 206 | 3 | 5 | 0 | 3 | 0 | 6 | 98 | 0 | 23 | 21 | 42 |
-| rename_roles | 88 | 0 | 0 | 0 | 0 | 0 | 1 | 4 | 0 | 8 | 4 | 66 |
-| renamedb | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| repair | 56 | 0 | 0 | 0 | 0 | 0 | 0 | 42 | 0 | 1 | 6 | 7 |
-| replace | 23 | 1 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 2 | 3 |
-| revoke_if_exists | 162 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 | 0 | 154 |
-| roles | 570 | 0 | 0 | 0 | 12 | 0 | 3 | 136 | 0 | 29 | 48 | 266 |
-| roles-admin | 140 | 0 | 0 | 0 | 2 | 0 | 3 | 18 | 0 | 8 | 13 | 89 |
-| roles-ddl | 30 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 4 | 1 | 22 |
-| roles-view | 124 | 0 | 0 | 0 | 0 | 0 | 11 | 30 | 0 | 9 | 7 | 67 |
-| roles2 | 272 | 0 | 0 | 0 | 0 | 0 | 31 | 12 | 0 | 23 | 33 | 173 |
-| roles_bugs | 147 | 0 | 0 | 0 | 0 | 0 | 3 | 19 | 0 | 14 | 13 | 88 |
-| roles_bugs_wildcard | 25 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 2 | 19 |
-| rollback | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 |
-| round | 133 | 10 | 0 | 0 | 0 | 0 | 0 | 121 | 0 | 0 | 2 | 0 |
-| row | 189 | 47 | 0 | 0 | 50 | 0 | 0 | 50 | 0 | 0 | 1 | 40 |
-| rpad | 25 | 20 | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| schema | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| schema_read_only_ci | 68 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 59 |
-| schema_read_only_cs | 68 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 59 |
-| sdi_utf8 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
-| select_all | 2201 | 225 | 33 | 0 | 55 | 0 | 0 | 1690 | 0 | 0 | 15 | 159 |
-| select_all_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| select_all_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| select_count | 74 | 8 | 0 | 0 | 1 | 0 | 0 | 21 | 0 | 0 | 3 | 40 |
-| select_for_update | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 0 |
-| select_found | 32 | 0 | 0 | 0 | 5 | 0 | 0 | 9 | 0 | 1 | 0 | 2 |
-| select_icp_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| select_icp_mrr_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| select_icp_mrr_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| select_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| select_none_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| select_none_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| select_safe | 150 | 6 | 4 | 0 | 10 | 0 | 0 | 57 | 0 | 0 | 37 | 24 |
-| session_tracker | 217 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 41 | 100 | 25 |
-| session_tracker_trx_state | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| shm | 1450 | 83 | 31 | 0 | 4 | 0 | 0 | 1259 | 0 | 0 | 9 | 49 |
-| show_check_ci | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| show_check_cs | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| show_parse_tree | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 29 |
-| show_processlist_state | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| show_profile | 6 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 3 |
-| sigusr1 | 17 | 6 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 9 |
-| single_delete_update | 267 | 44 | 0 | 0 | 0 | 0 | 0 | 93 | 0 | 0 | 0 | 130 |
-| skip_grants | 49 | 0 | 0 | 0 | 0 | 0 | 0 | 30 | 0 | 6 | 0 | 9 |
-| skip_name_resolve | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 8 |
-| skip_records_in_range | 47 | 0 | 8 | 0 | 0 | 0 | 1 | 18 | 0 | 0 | 18 | 2 |
-| skip_scan | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
-| skip_scan_hypergraph | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
-| sort_buffer_size_functionality | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| sql_mode | 297 | 14 | 1 | 0 | 0 | 0 | 19 | 84 | 0 | 10 | 69 | 87 |
-| status | 36 | 3 | 0 | 0 | 0 | 0 | 0 | 11 | 0 | 1 | 3 | 14 |
-| status2 | 25 | 2 | 0 | 0 | 0 | 0 | 1 | 12 | 0 | 2 | 0 | 8 |
-| strict | 729 | 54 | 3 | 0 | 2 | 0 | 0 | 279 | 0 | 0 | 64 | 322 |
-| strict_autoinc_1myisam | 13 | 0 | 0 | 0 | 0 | 0 | 3 | 1 | 0 | 2 | 5 | 2 |
-| strict_autoinc_2innodb | 13 | 0 | 0 | 0 | 0 | 0 | 3 | 1 | 0 | 2 | 5 | 2 |
-| strict_autoinc_3heap | 13 | 0 | 0 | 0 | 0 | 0 | 3 | 1 | 0 | 2 | 5 | 2 |
-| subplan_tokens | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 4 | 6 |
-| subquery_all | 2246 | 522 | 3 | 0 | 181 | 0 | 0 | 1127 | 0 | 10 | 31 | 348 |
-| subquery_all_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_all_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_antijoin | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 1 |
-| subquery_bugs | 442 | 16 | 0 | 0 | 10 | 0 | 0 | 332 | 0 | 2 | 32 | 49 |
-| subquery_exists | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 1 |
-| subquery_hypergraph | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| subquery_mat | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| subquery_mat_all | 451 | 35 | 0 | 0 | 31 | 0 | 0 | 263 | 0 | 2 | 6 | 112 |
-| subquery_mat_mixed_types | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 25 | 0 | 1 | 1 | 0 |
-| subquery_mat_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| subquery_nomat_nosj | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 1 | 0 |
-| subquery_nomat_nosj_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_nomat_nosj_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_none | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
-| subquery_none_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_none_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_scalar_to_derived | 108 | 4 | 0 | 0 | 2 | 0 | 0 | 71 | 0 | 0 | 10 | 21 |
-| subquery_scalar_to_derived_correlated | 201 | 5 | 0 | 0 | 8 | 0 | 0 | 150 | 0 | 0 | 15 | 23 |
-| subquery_sj_all | 82 | 15 | 0 | 0 | 0 | 0 | 0 | 38 | 0 | 0 | 5 | 24 |
-| subquery_sj_all_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_all_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_dupsweed | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| subquery_sj_dupsweed_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_dupsweed_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_firstmatch | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| subquery_sj_firstmatch_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_firstmatch_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_loosescan | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| subquery_sj_loosescan_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_loosescan_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_mat | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| subquery_sj_mat_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_mat_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_mat_nosj | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| subquery_sj_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| subquery_sj_none_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_sj_none_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| subquery_table_to_derived | 99 | 3 | 0 | 0 | 5 | 6 | 1 | 52 | 0 | 1 | 10 | 16 |
-| subselect | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 2 |
-| sum_distinct | 30 | 10 | 1 | 0 | 2 | 0 | 0 | 16 | 0 | 0 | 1 | 0 |
-| sum_distinct-big | 31 | 8 | 0 | 0 | 0 | 0 | 0 | 20 | 0 | 1 | 1 | 1 |
-| symlink | 88 | 3 | 0 | 0 | 0 | 0 | 2 | 38 | 0 | 16 | 4 | 25 |
-| synchronization | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
-| sysdate_is_now | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| table_definition_cache_functionality | 25 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 2 | 10 |
-| table_open_cache_functionality | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 2 | 9 |
-| table_value_constructor | 238 | 5 | 0 | 0 | 98 | 0 | 1 | 108 | 0 | 3 | 2 | 16 |
-| table_value_constructor_hypergraph | 242 | 5 | 0 | 0 | 101 | 0 | 1 | 109 | 0 | 3 | 2 | 16 |
-| tablelock | 64 | 0 | 0 | 0 | 0 | 0 | 0 | 52 | 0 | 2 | 0 | 10 |
-| tablesample | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 1 | 3 |
-| temp_table | 196 | 0 | 0 | 0 | 1 | 26 | 0 | 127 | 0 | 15 | 1 | 26 |
-| temporal_literal | 178 | 84 | 0 | 0 | 0 | 0 | 0 | 54 | 0 | 0 | 7 | 33 |
-| test_mysql_thd_store_service | 4 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 3 |
-| test_security_context | 16 | 6 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 7 | 1 |
-| time_truncate_fractional | 288 | 51 | 1 | 0 | 5 | 0 | 0 | 224 | 0 | 0 | 5 | 2 |
-| time_truncate_fractional_strict | 288 | 51 | 1 | 0 | 5 | 0 | 0 | 220 | 0 | 0 | 5 | 6 |
-| time_zone | 264 | 86 | 7 | 0 | 6 | 0 | 0 | 106 | 0 | 0 | 32 | 27 |
-| time_zone2 | 137 | 40 | 3 | 0 | 0 | 0 | 2 | 52 | 0 | 4 | 24 | 4 |
-| time_zone3 | 15 | 3 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 | 0 |
-| time_zone4 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| time_zone_dst | 12 | 3 | 0 | 0 | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 0 |
-| time_zone_with_dst | 27 | 8 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 2 | 0 |
-| timestamps_in_priv_tables | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 2 | 0 | 8 |
-| tls_certificate_validation_ca_path | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 |
-| tls_certificate_validation_crl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
-| tmpdir | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| trans_read_only | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 4 | 2 |
-| truncate | 102 | 3 | 0 | 0 | 6 | 7 | 0 | 64 | 0 | 3 | 0 | 19 |
-| truncate_coverage | 26 | 0 | 0 | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 7 | 4 |
-| truth_value_transform | 18 | 7 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 8 |
-| type_binary | 109 | 41 | 1 | 0 | 1 | 0 | 1 | 51 | 0 | 2 | 2 | 6 |
-| type_blob | 410 | 110 | 2 | 0 | 6 | 0 | 2 | 144 | 0 | 5 | 16 | 124 |
-| type_date | 88 | 24 | 0 | 0 | 0 | 0 | 0 | 62 | 0 | 0 | 2 | 0 |
-| type_datetime | 76 | 12 | 5 | 0 | 2 | 0 | 0 | 45 | 0 | 0 | 7 | 5 |
-| type_decimal | 370 | 54 | 0 | 0 | 5 | 0 | 0 | 296 | 0 | 0 | 6 | 9 |
-| type_enum | 151 | 14 | 4 | 0 | 6 | 0 | 0 | 94 | 0 | 0 | 10 | 22 |
-| type_float | 262 | 44 | 4 | 0 | 3 | 0 | 0 | 171 | 0 | 13 | 2 | 25 |
-| type_nchar | 22 | 0 | 0 | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 0 | 7 |
-| type_newdecimal | 349 | 187 | 1 | 0 | 9 | 0 | 0 | 119 | 0 | 0 | 11 | 22 |
-| type_newdecimal-big | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
-| type_ranges | 76 | 12 | 0 | 0 | 0 | 0 | 4 | 39 | 0 | 9 | 3 | 8 |
-| type_set | 44 | 4 | 0 | 0 | 2 | 0 | 1 | 26 | 0 | 3 | 3 | 5 |
-| type_string | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| type_temporal_fractional | 1195 | 223 | 3 | 0 | 21 | 0 | 2 | 830 | 0 | 1 | 25 | 76 |
-| type_time | 134 | 59 | 0 | 0 | 2 | 0 | 0 | 65 | 0 | 0 | 6 | 2 |
-| type_timestamp | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 3 | 0 |
-| type_timestamp_explicit | 71 | 4 | 0 | 0 | 0 | 0 | 0 | 47 | 0 | 0 | 6 | 14 |
-| type_uint | 8 | 1 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 1 | 0 |
-| type_varchar | 39 | 4 | 0 | 0 | 0 | 0 | 0 | 32 | 0 | 1 | 0 | 2 |
-| type_year | 151 | 39 | 6 | 0 | 3 | 0 | 0 | 70 | 0 | 4 | 2 | 18 |
-| udf | 209 | 3 | 0 | 0 | 0 | 0 | 50 | 61 | 0 | 45 | 3 | 43 |
-| udf_services | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 2 |
-| udf_skip_grants | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| unary_query_term | 40 | 0 | 0 | 0 | 1 | 0 | 0 | 16 | 0 | 15 | 2 | 6 |
-| union | 931 | 45 | 1 | 0 | 3 | 90 | 0 | 481 | 0 | 19 | 15 | 202 |
-| unique_option_prefixes | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| unix_wait_timeout | 6 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 2 | 0 |
-| upd_del_single_to_multi | 76 | 6 | 0 | 0 | 0 | 0 | 0 | 33 | 0 | 0 | 4 | 33 |
-| update | 329 | 31 | 0 | 0 | 0 | 0 | 0 | 230 | 0 | 10 | 16 | 40 |
-| use_database_fail | 13 | 0 | 0 | 0 | 0 | 1 | 0 | 6 | 0 | 1 | 0 | 5 |
-| user_comment | 89 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 63 |
-| user_if_exists | 92 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 2 | 0 | 61 |
-| user_limits | 58 | 13 | 0 | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 3 | 23 |
-| user_var | 374 | 56 | 8 | 1 | 14 | 18 | 3 | 183 | 0 | 5 | 56 | 20 |
-| using_hypergraph_optimizer | 91 | 11 | 1 | 0 | 0 | 0 | 0 | 42 | 0 | 0 | 14 | 0 |
-| utf8_hugeid_ci | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 |
-| utility_warnings | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| varbinary | 159 | 66 | 3 | 0 | 16 | 0 | 0 | 53 | 0 | 0 | 5 | 8 |
-| version_token | 77 | 3 | 0 | 0 | 0 | 0 | 23 | 4 | 0 | 6 | 12 | 27 |
-| version_token_errors | 17 | 0 | 0 | 0 | 0 | 0 | 8 | 0 | 0 | 7 | 0 | 2 |
-| view | 2611 | 14 | 0 | 0 | 184 | 107 | 12 | 1521 | 0 | 247 | 46 | 462 |
-| view_alias | 48 | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 22 | 0 | 2 |
-| wait_for_disk_space | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 2 | 0 | 0 |
-| wait_timeout | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| warnings | 53 | 0 | 0 | 0 | 0 | 0 | 0 | 28 | 0 | 2 | 8 | 13 |
-| warnings_engine_disabled | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| window_bitwise_ops | 75 | 15 | 0 | 0 | 0 | 0 | 7 | 32 | 0 | 7 | 2 | 12 |
-| window_functions | 1821 | 378 | 3 | 0 | 321 | 11 | 2 | 797 | 0 | 9 | 64 | 209 |
-| window_functions_big | 35 | 2 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 13 | 0 |
-| window_functions_bugs | 217 | 27 | 0 | 0 | 24 | 0 | 4 | 132 | 0 | 1 | 11 | 17 |
-| window_functions_explain | 502 | 2 | 0 | 0 | 1 | 0 | 0 | 163 | 0 | 2 | 11 | 322 |
-| window_functions_in2exists | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 |
-| window_functions_in2exists_hypergraph | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 |
-| window_functions_interesting_orders | 31 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 | 19 |
-| window_jsonaggs | 93 | 4 | 0 | 0 | 44 | 0 | 0 | 42 | 0 | 0 | 0 | 3 |
-| window_min_max | 295 | 89 | 1 | 0 | 30 | 0 | 3 | 161 | 0 | 1 | 1 | 6 |
-| window_std_var | 277 | 72 | 1 | 0 | 25 | 0 | 2 | 157 | 0 | 1 | 2 | 14 |
-| window_std_var_optimized | 277 | 72 | 1 | 0 | 25 | 0 | 2 | 157 | 0 | 1 | 2 | 14 |
-| windows | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 6 | 0 | 13 |
-| with_explain | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 0 |
-| with_non_recursive | 23 | 11 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 8 |
-| with_non_recursive_bugs | 113 | 12 | 0 | 0 | 2 | 0 | 0 | 77 | 0 | 0 | 2 | 17 |
-| with_recursive | 38 | 10 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 2 | 19 |
-| with_recursive_bugs | 32 | 6 | 0 | 0 | 4 | 0 | 0 | 18 | 0 | 0 | 2 | 2 |
-| with_recursive_closure | 19 | 2 | 0 | 0 | 3 | 0 | 0 | 4 | 0 | 0 | 7 | 3 |
-| with_recursive_solver | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 3 | 0 |
-| wl14965 | 17 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 17 |
-| xml | 394 | 0 | 1 | 0 | 313 | 0 | 0 | 22 | 0 | 0 | 41 | 17 |
-| xml_report_invalid_chars | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| File | Statements | Exact | Mismatch | Names | Pintail error | Tainted | MySQL error | Setup ok | Setup rejected | Unsupported | Session | Skipped | Session diverged |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1st | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| admin_interface | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 5 | 0 |
+| admin_interface_ipv4_mapped | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 3 | 0 |
+| alias | 80 | 18 | 0 | 0 | 0 | 0 | 0 | 33 | 0 | 0 | 2 | 27 | 0 |
+| almost_full | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 1 | 0 |
+| alter_table | 60 | 7 | 0 | 0 | 0 | 0 | 2 | 40 | 0 | 2 | 2 | 5 | 0 |
+| alter_table-big | 136 | 1 | 0 | 0 | 5 | 3 | 5 | 61 | 0 | 10 | 32 | 19 | 0 |
+| analyze | 37 | 0 | 0 | 0 | 0 | 0 | 0 | 25 | 0 | 0 | 0 | 12 | 0 |
+| analyze_histogram | 21 | 2 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 9 | 6 | 0 |
+| ansi | 9 | 2 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 2 | 1 | 0 |
+| auto_increment | 249 | 29 | 0 | 0 | 1 | 0 | 3 | 161 | 0 | 16 | 12 | 14 | 0 |
+| basedir | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| bench_count_distinct | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 0 | 0 |
+| big_packets | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| big_packets_async | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| big_packets_boundary | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| big_packets_boundary_async | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| bigint | 171 | 91 | 0 | 0 | 0 | 0 | 0 | 72 | 0 | 0 | 2 | 5 | 0 |
+| binary | 82 | 34 | 2 | 0 | 3 | 0 | 0 | 38 | 0 | 0 | 0 | 3 | 0 |
+| binary_to_hex | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 5 | 0 |
+| bind_address_1_not_windows | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 | 0 |
+| bind_address_2_not_windows | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 | 0 |
+| bind_address_3 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 | 0 |
+| bool | 30 | 20 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 3 | 0 | 0 |
+| bulk_replace | 6 | 1 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 1 | 0 |
+| case | 140 | 42 | 0 | 0 | 5 | 0 | 1 | 62 | 0 | 3 | 7 | 20 | 0 |
+| cast | 564 | 206 | 2 | 0 | 3 | 0 | 0 | 131 | 0 | 0 | 33 | 188 | 0 |
+| change_user | 37 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 9 | 0 |
+| character_set_deprecation | 100 | 14 | 0 | 0 | 20 | 0 | 0 | 34 | 0 | 26 | 3 | 0 | 0 |
+| charset | 77 | 1 | 0 | 0 | 6 | 0 | 0 | 26 | 0 | 1 | 11 | 31 | 0 |
+| check | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 1 | 0 | 0 | 0 |
+| check_auto_permission | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| check_basedir | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| check_constraints | 991 | 47 | 0 | 0 | 2 | 0 | 1 | 471 | 0 | 10 | 11 | 427 | 0 |
+| clear_diag_area | 135 | 2 | 2 | 0 | 0 | 0 | 2 | 83 | 0 | 4 | 13 | 24 | 0 |
+| comment_column | 74 | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 6 | 13 | 0 |
+| comment_column2 | 33 | 0 | 0 | 0 | 0 | 0 | 0 | 18 | 0 | 0 | 0 | 0 | 0 |
+| comment_index | 57 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 0 | 0 | 4 | 12 | 0 |
+| comment_table | 30 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 0 | 0 | 3 | 4 | 0 |
+| comments | 38 | 15 | 0 | 0 | 3 | 0 | 0 | 12 | 0 | 0 | 0 | 8 | 0 |
+| commit | 307 | 19 | 0 | 0 | 0 | 11 | 2 | 163 | 0 | 8 | 52 | 40 | 0 |
+| commit_1innodb | 243 | 28 | 27 | 0 | 0 | 2 | 0 | 143 | 0 | 4 | 9 | 30 | 0 |
+| comp_err | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| compare | 78 | 28 | 3 | 0 | 0 | 0 | 0 | 33 | 0 | 0 | 7 | 7 | 0 |
+| component | 98 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 2 | 89 | 0 |
+| component_set | 110 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 7 | 1 | 76 | 0 |
+| component_string_service | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
+| component_string_service_charset | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 2 | 0 |
+| component_string_service_long | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
+| condition_filter | 32 | 3 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 5 | 6 | 0 |
+| consistent_snapshot | 15 | 0 | 0 | 0 | 0 | 2 | 1 | 11 | 0 | 1 | 0 | 0 | 0 |
+| const_folding | 881 | 35 | 0 | 0 | 0 | 0 | 6 | 224 | 0 | 421 | 8 | 187 | 0 |
+| constraints | 176 | 0 | 0 | 0 | 0 | 0 | 0 | 111 | 0 | 0 | 2 | 63 | 0 |
+| count_distinct | 118 | 28 | 0 | 0 | 2 | 0 | 0 | 77 | 0 | 0 | 11 | 0 | 0 |
+| count_distinct2 | 27 | 20 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 1 | 1 | 0 | 0 |
+| count_distinct3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 0 | 0 |
+| create | 988 | 15 | 0 | 0 | 4 | 65 | 1 | 517 | 0 | 26 | 35 | 290 | 0 |
+| create-big | 112 | 4 | 0 | 0 | 0 | 0 | 2 | 8 | 0 | 18 | 71 | 9 | 0 |
+| create_if_not_exists | 25 | 0 | 0 | 0 | 0 | 0 | 0 | 18 | 0 | 3 | 0 | 4 | 0 |
+| create_not_windows | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 1 | 0 |
+| create_select_atomic | 43 | 0 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 1 | 5 | 20 | 0 |
+| create_select_foreign_key | 46 | 0 | 0 | 0 | 0 | 0 | 3 | 8 | 0 | 15 | 1 | 19 | 0 |
+| create_select_tmp | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 1 | 0 | 4 | 0 |
+| create_w_max_indexes_64 | 17 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 10 | 0 |
+| ctype_ascii | 18 | 8 | 0 | 0 | 1 | 0 | 0 | 7 | 0 | 0 | 2 | 0 | 0 |
+| ctype_big5 | 292 | 21 | 0 | 0 | 80 | 0 | 0 | 96 | 0 | 2 | 26 | 8 | 52 |
+| ctype_binary | 862 | 191 | 8 | 0 | 3 | 0 | 0 | 452 | 0 | 0 | 7 | 192 | 0 |
+| ctype_collate | 187 | 23 | 0 | 0 | 21 | 0 | 4 | 83 | 0 | 10 | 8 | 38 | 0 |
+| ctype_cp1250_ch | 236 | 32 | 0 | 0 | 72 | 0 | 0 | 49 | 0 | 0 | 31 | 16 | 33 |
+| ctype_cp1251 | 922 | 195 | 0 | 0 | 10 | 0 | 0 | 496 | 0 | 0 | 7 | 193 | 9 |
+| ctype_cp932 | 19 | 0 | 0 | 0 | 6 | 0 | 0 | 4 | 0 | 0 | 9 | 0 | 0 |
+| ctype_create | 40 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 4 | 1 | 29 | 0 |
+| ctype_errors | 20 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 6 | 12 | 0 |
+| ctype_eucjpms | 336 | 5 | 0 | 0 | 178 | 0 | 8 | 58 | 0 | 12 | 11 | 2 | 59 |
+| ctype_euckr | 148 | 13 | 0 | 0 | 20 | 0 | 0 | 82 | 0 | 0 | 21 | 7 | 0 |
+| ctype_filename | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 0 | 0 | 0 |
+| ctype_filesystem | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 3 | 0 |
+| ctype_gb18030 | 395 | 18 | 0 | 0 | 197 | 0 | 0 | 79 | 0 | 0 | 22 | 12 | 60 |
+| ctype_gb18030_conversion | 41 | 1 | 0 | 0 | 6 | 0 | 0 | 23 | 0 | 0 | 5 | 0 | 0 |
+| ctype_gb18030_encoding_cn | 335 | 12 | 0 | 0 | 101 | 0 | 1 | 184 | 0 | 8 | 5 | 23 | 0 |
+| ctype_gb18030_encoding_utf8 | 335 | 112 | 0 | 0 | 2 | 0 | 0 | 188 | 0 | 4 | 5 | 23 | 0 |
+| ctype_gb18030_ligatures | 185 | 3 | 0 | 0 | 9 | 0 | 0 | 53 | 0 | 0 | 2 | 118 | 0 |
+| ctype_gb2312 | 270 | 18 | 0 | 0 | 77 | 0 | 0 | 84 | 0 | 0 | 24 | 8 | 52 |
+| ctype_gbk | 396 | 18 | 0 | 0 | 186 | 0 | 0 | 92 | 0 | 0 | 24 | 9 | 60 |
+| ctype_hebrew | 7 | 1 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 1 | 0 | 0 |
+| ctype_latin1 | 304 | 19 | 1 | 0 | 196 | 0 | 0 | 67 | 0 | 0 | 11 | 0 | 0 |
+| ctype_latin1_de | 157 | 26 | 0 | 0 | 81 | 0 | 0 | 41 | 0 | 0 | 3 | 3 | 0 |
+| ctype_latin2 | 92 | 6 | 0 | 0 | 49 | 0 | 0 | 31 | 0 | 0 | 4 | 0 | 0 |
+| ctype_latin2_ch | 181 | 17 | 0 | 0 | 83 | 0 | 0 | 62 | 0 | 0 | 9 | 0 | 8 |
+| ctype_ldml † | 204 | 3 | 0 | 0 | 4 | 0 | 41 | 59 | 0 | 69 | 12 | 15 | 0 |
+| ctype_like_range | 67 | 0 | 0 | 0 | 0 | 0 | 25 | 40 | 0 | 2 | 0 | 0 | 0 |
+| ctype_many | 223 | 14 | 1 | 0 | 14 | 0 | 0 | 174 | 0 | 0 | 8 | 12 | 0 |
+| ctype_mb | 22 | 1 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 0 | 11 | 0 |
+| ctype_recoding | 130 | 26 | 0 | 0 | 6 | 0 | 0 | 37 | 0 | 4 | 29 | 28 | 0 |
+| ctype_sjis | 267 | 10 | 0 | 0 | 83 | 0 | 2 | 84 | 0 | 0 | 20 | 2 | 59 |
+| ctype_tis620 | 177 | 51 | 0 | 0 | 52 | 0 | 0 | 45 | 0 | 0 | 25 | 0 | 0 |
+| ctype_uca | 845 | 69 | 3 | 0 | 241 | 0 | 0 | 480 | 0 | 1 | 28 | 10 | 2 |
+| ctype_ucs | 1347 | 350 | 9 | 0 | 19 | 0 | 0 | 674 | 0 | 5 | 59 | 216 | 0 |
+| ctype_ucs2_def | 13 | 1 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 0 | 3 | 0 |
+| ctype_ujis | 1443 | 22 | 0 | 0 | 208 | 0 | 0 | 1118 | 0 | 0 | 21 | 3 | 64 |
+| ctype_ujis_ucs2 | 1174 | 1 | 1 | 0 | 2 | 0 | 0 | 1168 | 0 | 0 | 2 | 0 | 0 |
+| ctype_unicode900 | 168 | 70 | 0 | 0 | 25 | 0 | 0 | 41 | 0 | 0 | 16 | 12 | 0 |
+| ctype_unicode900_as_ci | 139 | 13 | 0 | 0 | 33 | 0 | 0 | 41 | 0 | 0 | 15 | 8 | 25 |
+| ctype_unicode900_as_cs | 168 | 45 | 0 | 0 | 50 | 0 | 0 | 41 | 0 | 0 | 16 | 12 | 0 |
+| ctype_unicode900_casetable | 19 | 0 | 1 | 0 | 0 | 0 | 0 | 16 | 0 | 0 | 2 | 0 | 0 |
+| ctype_utf16 | 522 | 144 | 2 | 1 | 97 | 0 | 2 | 197 | 0 | 1 | 46 | 23 | 0 |
+| ctype_utf16_def | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 |
+| ctype_utf16_uca | 447 | 35 | 2 | 0 | 126 | 0 | 0 | 242 | 0 | 0 | 26 | 10 | 0 |
+| ctype_utf16le | 566 | 130 | 3 | 1 | 97 | 0 | 3 | 259 | 0 | 2 | 35 | 24 | 0 |
+| ctype_utf32 | 551 | 141 | 3 | 1 | 97 | 0 | 2 | 221 | 0 | 1 | 49 | 28 | 0 |
+| ctype_utf32_uca | 455 | 35 | 2 | 0 | 128 | 0 | 0 | 247 | 0 | 0 | 27 | 10 | 0 |
+| ctype_utf8 | 1816 | 440 | 8 | 0 | 21 | 8 | 0 | 947 | 0 | 1 | 68 | 311 | 0 |
+| ctype_utf8mb4 | 1034 | 245 | 0 | 0 | 45 | 16 | 0 | 513 | 0 | 1 | 82 | 97 | 24 |
+| ctype_utf8mb4_uca | 217 | 8 | 1 | 0 | 25 | 0 | 0 | 175 | 0 | 0 | 6 | 0 | 0 |
+| datadir_permission | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| date_formats | 120 | 68 | 0 | 0 | 0 | 0 | 0 | 32 | 0 | 0 | 15 | 5 | 0 |
+| ddl_i18n_koi8r | 365 | 3 | 0 | 0 | 18 | 0 | 18 | 13 | 0 | 64 | 57 | 147 | 0 |
+| ddl_i18n_utf8 | 365 | 3 | 0 | 0 | 27 | 0 | 9 | 31 | 0 | 46 | 57 | 147 | 0 |
+| default | 70 | 7 | 2 | 0 | 0 | 0 | 1 | 39 | 0 | 2 | 5 | 11 | 0 |
+| default_as_expr | 663 | 95 | 0 | 0 | 0 | 4 | 0 | 456 | 0 | 14 | 2 | 90 | 0 |
+| delete | 419 | 46 | 2 | 0 | 0 | 0 | 0 | 244 | 0 | 22 | 10 | 91 | 0 |
+| delete_all_rows | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 0 |
+| deprecate_eof | 48 | 0 | 1 | 0 | 0 | 0 | 5 | 26 | 0 | 6 | 4 | 6 | 0 |
+| deprecate_user_defined_collations | 12 | 0 | 0 | 0 | 0 | 0 | 2 | 4 | 0 | 6 | 0 | 0 | 0 |
+| deprecated_features | 90 | 11 | 0 | 0 | 1 | 0 | 0 | 29 | 0 | 2 | 8 | 35 | 0 |
+| deprecation_56 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| derived | 40 | 15 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 1 | 0 | 10 | 0 |
+| derived_ci | 10 | 2 | 0 | 0 | 0 | 0 | 5 | 3 | 0 | 0 | 0 | 0 | 0 |
+| derived_condition_pushdown | 256 | 22 | 0 | 0 | 5 | 0 | 0 | 148 | 0 | 6 | 57 | 15 | 0 |
+| derived_correlated | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 2 | 1 | 0 |
+| derived_correlated_hypergraph | 8 | 1 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 2 | 0 |
+| derived_cs | 10 | 2 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 |
+| derived_limit | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 1 | 0 |
+| dictionary_timestamp | 52 | 0 | 0 | 0 | 0 | 0 | 0 | 26 | 0 | 0 | 18 | 0 | 0 |
+| dirty_close | 9 | 1 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 2 | 0 | 0 | 0 |
+| disable_drop_rename_user | 170 | 0 | 0 | 0 | 0 | 0 | 0 | 33 | 0 | 6 | 0 | 131 | 0 |
+| disabled_replication | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 27 | 0 |
+| disabled_storage_engines | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 4 | 0 | 1 | 0 |
+| distinct | 69 | 24 | 0 | 0 | 0 | 0 | 0 | 37 | 0 | 0 | 0 | 8 | 0 |
+| dollar_identifier | 42 | 6 | 0 | 0 | 4 | 0 | 2 | 19 | 0 | 2 | 5 | 4 | 0 |
+| drop | 103 | 1 | 0 | 0 | 0 | 1 | 1 | 46 | 0 | 3 | 0 | 49 | 0 |
+| ds_mrr-big | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 1 | 0 | 0 |
+| empty_table | 6 | 2 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| endspace | 76 | 39 | 0 | 0 | 3 | 0 | 0 | 22 | 0 | 0 | 2 | 10 | 0 |
+| engine_attribute | 123 | 0 | 0 | 0 | 0 | 0 | 0 | 37 | 0 | 21 | 0 | 43 | 0 |
+| eq_range_idx_stat | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 0 | 0 |
+| error_logging_verbosity | 37 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 3 | 24 | 0 |
+| error_simulation | 41 | 2 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 1 | 13 | 2 | 0 |
+| errors | 112 | 5 | 0 | 0 | 0 | 0 | 0 | 40 | 0 | 6 | 21 | 40 | 0 |
+| examined_rows | 61 | 0 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 0 | 10 | 12 | 0 |
+| execution_constants | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
+| explain | 79 | 2 | 0 | 0 | 0 | 0 | 0 | 41 | 0 | 5 | 5 | 26 | 0 |
+| explain_dml | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 0 | 17 | 0 |
+| explain_for_schema | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| explain_for_schema_hypergraph | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| explain_into | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| explain_into_hypergraph | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| explain_json_all | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| explain_json_hypergraph | 118 | 10 | 0 | 0 | 0 | 0 | 0 | 52 | 0 | 0 | 13 | 43 | 0 |
+| explain_json_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| explain_other | 73 | 0 | 0 | 0 | 2 | 0 | 0 | 40 | 0 | 0 | 15 | 16 | 0 |
+| explain_tree | 394 | 2 | 0 | 0 | 0 | 0 | 0 | 229 | 0 | 0 | 22 | 141 | 0 |
+| explain_tree_hypergraph | 59 | 0 | 0 | 0 | 0 | 0 | 0 | 22 | 0 | 0 | 0 | 37 | 0 |
+| filesort | 81 | 10 | 0 | 0 | 0 | 0 | 0 | 56 | 0 | 0 | 8 | 7 | 0 |
+| filesort_json | 15 | 1 | 0 | 0 | 0 | 0 | 0 | 11 | 0 | 0 | 2 | 1 | 0 |
+| filesort_pack | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| filter_single_col_idx_big | 28 | 0 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 0 | 3 | 2 | 0 |
+| filter_single_col_idx_small | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 7 | 0 |
+| fix_priv_tables | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| flush2 | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 2 | 0 | 8 | 0 |
+| foreign_key | 1927 | 13 | 1 | 0 | 0 | 55 | 4 | 868 | 0 | 122 | 205 | 557 | 0 |
+| fulltext2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| fulltext3 | 15 | 0 | 0 | 0 | 1 | 0 | 0 | 10 | 0 | 0 | 2 | 2 | 0 |
+| func_aes | 104 | 2 | 0 | 0 | 71 | 0 | 0 | 13 | 0 | 0 | 13 | 4 | 0 |
+| func_aes_cfb1 | 25 | 0 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 8 | 3 | 0 |
+| func_aes_cfb128 | 25 | 0 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 8 | 3 | 0 |
+| func_aes_cfb8 | 25 | 0 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 8 | 3 | 0 |
+| func_aes_kdf_hkdf | 19 | 0 | 0 | 0 | 15 | 0 | 0 | 1 | 0 | 0 | 2 | 1 | 0 |
+| func_aes_kdf_pbkdf2_hmac | 28 | 0 | 0 | 0 | 18 | 0 | 0 | 1 | 0 | 0 | 2 | 7 | 0 |
+| func_aes_misc | 79 | 0 | 0 | 0 | 27 | 0 | 0 | 23 | 0 | 0 | 21 | 2 | 0 |
+| func_aes_ofb | 25 | 0 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 8 | 3 | 0 |
+| func_at_time_zone | 22 | 1 | 0 | 0 | 5 | 0 | 0 | 7 | 0 | 0 | 3 | 6 | 0 |
+| func_bitwise_ops | 387 | 277 | 0 | 0 | 0 | 0 | 0 | 65 | 0 | 2 | 0 | 43 | 0 |
+| func_comparison | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| func_concat | 48 | 13 | 1 | 0 | 0 | 0 | 0 | 26 | 0 | 0 | 0 | 4 | 0 |
+| func_date_add | 62 | 26 | 0 | 0 | 0 | 0 | 0 | 29 | 0 | 0 | 5 | 2 | 0 |
+| func_default | 13 | 0 | 0 | 0 | 2 | 0 | 0 | 7 | 0 | 0 | 0 | 4 | 0 |
+| func_digest | 566 | 473 | 0 | 0 | 8 | 0 | 1 | 25 | 0 | 7 | 22 | 7 | 0 |
+| func_digest_small_buffer | 12 | 0 | 0 | 0 | 1 | 0 | 0 | 10 | 0 | 0 | 0 | 1 | 0 |
+| func_equal | 29 | 13 | 0 | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 0 | 3 | 0 |
+| func_gconcat | 261 | 94 | 1 | 0 | 14 | 0 | 0 | 126 | 0 | 0 | 10 | 14 | 0 |
+| func_group | 725 | 237 | 2 | 0 | 4 | 0 | 4 | 350 | 0 | 4 | 21 | 94 | 0 |
+| func_if | 99 | 36 | 0 | 0 | 2 | 0 | 0 | 55 | 0 | 0 | 1 | 4 | 0 |
+| func_in_all | 297 | 92 | 1 | 0 | 7 | 0 | 0 | 128 | 0 | 0 | 10 | 58 | 0 |
+| func_in_icp | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| func_in_icp_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| func_in_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| func_in_mrr_cost | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| func_in_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| func_isnull | 35 | 5 | 0 | 0 | 0 | 0 | 0 | 24 | 0 | 0 | 0 | 3 | 0 |
+| func_like | 175 | 69 | 0 | 0 | 16 | 0 | 0 | 61 | 0 | 0 | 14 | 15 | 0 |
+| func_math | 568 | 227 | 3 | 0 | 4 | 0 | 1 | 196 | 0 | 3 | 26 | 100 | 0 |
+| func_md5 | 14 | 7 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 2 | 0 |
+| func_md5_fail | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| func_misc | 35 | 20 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 6 | 2 | 0 |
+| func_op | 18 | 10 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 2 | 0 |
+| func_prefix_key | 193 | 10 | 0 | 0 | 2 | 0 | 0 | 34 | 0 | 0 | 0 | 147 | 0 |
+| func_rand | 22 | 6 | 0 | 0 | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 6 | 0 |
+| func_regexp | 110 | 24 | 0 | 0 | 12 | 0 | 0 | 56 | 0 | 0 | 7 | 11 | 0 |
+| func_rollback | 150 | 0 | 0 | 0 | 0 | 3 | 67 | 42 | 0 | 10 | 6 | 22 | 0 |
+| func_sapdb | 88 | 79 | 0 | 0 | 1 | 0 | 0 | 5 | 0 | 0 | 2 | 1 | 0 |
+| func_set | 77 | 38 | 0 | 0 | 0 | 0 | 2 | 30 | 0 | 0 | 2 | 1 | 0 |
+| func_str | 834 | 482 | 0 | 0 | 61 | 0 | 0 | 171 | 0 | 0 | 18 | 88 | 0 |
+| func_test | 221 | 130 | 0 | 0 | 0 | 0 | 1 | 53 | 0 | 4 | 11 | 22 | 0 |
+| func_time | 599 | 363 | 0 | 0 | 11 | 0 | 1 | 127 | 0 | 4 | 40 | 31 | 0 |
+| func_timestamp | 7 | 1 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 2 | 0 | 0 |
+| func_unixtime | 96 | 52 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 23 | 4 | 0 |
+| func_uuid | 99 | 38 | 0 | 0 | 0 | 0 | 0 | 28 | 0 | 1 | 3 | 29 | 0 |
+| func_weight_string | 84 | 9 | 0 | 0 | 16 | 0 | 0 | 37 | 0 | 0 | 5 | 17 | 0 |
+| function_defaults | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| functional_index | 227 | 1 | 0 | 0 | 0 | 9 | 0 | 142 | 0 | 0 | 2 | 67 | 0 |
+| gcc296 | 8 | 1 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
+| generated_invisible_primary_key | 122 | 0 | 0 | 0 | 0 | 0 | 0 | 62 | 0 | 0 | 9 | 51 | 0 |
+| get_diagnostics | 225 | 16 | 7 | 0 | 2 | 0 | 1 | 99 | 0 | 4 | 68 | 28 | 0 |
+| get_table_share | 116 | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 1 | 78 | 18 | 0 |
+| global_status_gr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| gr_member_actions | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 |
+| grant2 | 464 | 1 | 1 | 0 | 0 | 12 | 6 | 121 | 0 | 51 | 10 | 241 | 0 |
+| grant3 | 117 | 0 | 0 | 0 | 0 | 0 | 2 | 11 | 0 | 5 | 5 | 70 | 0 |
+| grant4 | 83 | 0 | 0 | 0 | 0 | 0 | 0 | 22 | 0 | 7 | 0 | 51 | 0 |
+| greedy_optimizer | 147 | 0 | 0 | 0 | 0 | 0 | 5 | 103 | 0 | 10 | 10 | 9 | 0 |
+| greedy_search | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| group_by | 1235 | 236 | 6 | 0 | 49 | 0 | 13 | 610 | 0 | 4 | 54 | 238 | 0 |
+| group_by_fd_no_prot | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 4 | 0 | 0 |
+| group_by_hypergraph | 76 | 9 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 50 | 0 |
+| group_skip_scan | 767 | 242 | 0 | 0 | 7 | 0 | 0 | 217 | 0 | 0 | 10 | 271 | 0 |
+| group_skip_scan_ext | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| group_skip_scan_ext_hypergraph | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| group_skip_scan_hypergraph | 769 | 239 | 0 | 0 | 7 | 0 | 0 | 224 | 0 | 0 | 10 | 269 | 0 |
+| gtids_anonymous_trxs_violations | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 1 | 8 | 0 |
+| hash_join | 150 | 22 | 0 | 0 | 0 | 0 | 0 | 85 | 0 | 1 | 6 | 36 | 0 |
+| hash_join_hypergraph | 150 | 22 | 0 | 0 | 0 | 0 | 0 | 85 | 0 | 1 | 6 | 36 | 0 |
+| having | 324 | 88 | 0 | 0 | 7 | 0 | 5 | 178 | 0 | 7 | 8 | 29 | 0 |
+| help | 64 | 11 | 0 | 0 | 0 | 0 | 0 | 35 | 0 | 0 | 2 | 16 | 0 |
+| help_verbose | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| histogram_auto_update | 73 | 4 | 0 | 0 | 0 | 0 | 0 | 30 | 0 | 0 | 2 | 24 | 0 |
+| histogram_background_error | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 1 | 3 | 0 |
+| histogram_background_error_throttling | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 3 | 0 |
+| histogram_equi_height | 334 | 0 | 0 | 0 | 0 | 0 | 0 | 67 | 0 | 0 | 0 | 264 | 0 |
+| histogram_singleton | 265 | 0 | 0 | 0 | 0 | 0 | 0 | 27 | 0 | 0 | 0 | 238 | 0 |
+| histogram_update_using_data | 231 | 0 | 0 | 0 | 0 | 0 | 0 | 60 | 0 | 0 | 0 | 171 | 0 |
+| histograms | 929 | 187 | 0 | 0 | 2 | 0 | 0 | 225 | 0 | 13 | 11 | 414 | 0 |
+| host_cache_size_functionality | 21 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 7 | 0 |
+| hostname_length | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| hostname_length_ipv4 | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 10 | 0 |
+| hostname_length_ipv6 | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 10 | 0 |
+| hypergraph_bugs | 345 | 4 | 0 | 0 | 5 | 0 | 0 | 155 | 0 | 2 | 16 | 157 | 0 |
+| hypergraph_cost_constants | 32 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 8 | 14 | 0 |
+| hypergraph_oom | 22 | 1 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 1 | 1 | 0 |
+| ignore_strict | 345 | 42 | 0 | 0 | 3 | 0 | 0 | 234 | 0 | 1 | 23 | 42 | 0 |
+| implicit_char_to_num_conversion | 99 | 0 | 0 | 0 | 0 | 0 | 78 | 1 | 0 | 20 | 0 | 0 | 0 |
+| implicit_commit | 34 | 0 | 0 | 0 | 0 | 1 | 0 | 17 | 0 | 5 | 1 | 10 | 0 |
+| import | 163 | 6 | 0 | 0 | 1 | 0 | 13 | 48 | 0 | 33 | 3 | 59 | 0 |
+| import_schema_mismatch | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 2 | 0 |
+| import_symlink | 5 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 4 | 0 | 0 | 0 |
+| inconsistent_scan | 17 | 6 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 1 | 3 | 1 | 0 |
+| index_skip_scan_end_range | 16 | 0 | 0 | 0 | 0 | 2 | 0 | 10 | 0 | 0 | 4 | 0 | 0 |
+| information_schema_ci | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| information_schema_cs | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| information_schema_inno | 36 | 0 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 0 | 4 | 4 | 0 |
+| information_schema_keywords | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| information_schema_parameters | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| information_schema_parameters_ci | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| information_schema_part | 49 | 0 | 0 | 0 | 0 | 0 | 0 | 29 | 0 | 0 | 1 | 6 | 0 |
+| information_schema_routines | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| information_schema_routines_ci | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| information_schema_statistics | 96 | 0 | 0 | 0 | 0 | 2 | 0 | 57 | 0 | 3 | 19 | 9 | 0 |
+| initialize | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| initialize-errors | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
+| initialize-sha256 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| initialize_plugins | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| insert | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| insert_select | 170 | 25 | 1 | 0 | 4 | 0 | 0 | 115 | 0 | 5 | 2 | 18 | 0 |
+| insert_update | 452 | 77 | 0 | 0 | 3 | 0 | 0 | 319 | 0 | 6 | 12 | 33 | 0 |
+| internal_tmp_disk_storage_engine | 82 | 15 | 1 | 0 | 2 | 0 | 0 | 30 | 0 | 0 | 11 | 23 | 0 |
+| invalid_collation | 26 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 11 | 1 | 11 | 0 |
+| invalid_comment | 34 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 2 | 22 | 0 |
+| invalid_text_sort | 6 | 2 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| invisible_columns | 333 | 34 | 13 | 6 | 3 | 8 | 0 | 157 | 0 | 2 | 2 | 105 | 0 |
+| invisible_indexes | 113 | 1 | 0 | 0 | 0 | 0 | 0 | 62 | 0 | 0 | 1 | 49 | 0 |
+| ipv4_as_ipv6 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 | 0 |
+| ipv6 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 | 0 |
+| join | 684 | 134 | 0 | 0 | 24 | 0 | 0 | 449 | 0 | 0 | 10 | 64 | 0 |
+| join_cache_bka | 520 | 48 | 0 | 0 | 2 | 0 | 0 | 351 | 0 | 3 | 25 | 90 | 0 |
+| join_cache_bka_nobnl | 520 | 48 | 0 | 0 | 2 | 0 | 0 | 351 | 0 | 3 | 25 | 90 | 0 |
+| join_cache_bnl | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| join_cache_nojb | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| join_nested | 334 | 95 | 0 | 0 | 6 | 0 | 0 | 187 | 0 | 0 | 0 | 46 | 0 |
+| join_nested_bka | 30 | 4 | 0 | 0 | 0 | 0 | 0 | 18 | 0 | 0 | 2 | 6 | 0 |
+| join_nested_bka_nobnl | 30 | 4 | 0 | 0 | 0 | 0 | 0 | 18 | 0 | 0 | 2 | 6 | 0 |
+| join_outer | 868 | 143 | 0 | 0 | 15 | 0 | 9 | 563 | 0 | 38 | 11 | 86 | 0 |
+| join_outer_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| join_outer_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| join_outer_bugs | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 3 | 1 | 0 |
+| key | 236 | 15 | 0 | 0 | 0 | 0 | 0 | 145 | 0 | 1 | 2 | 56 | 0 |
+| key_cache | 168 | 17 | 0 | 0 | 0 | 0 | 0 | 57 | 0 | 8 | 4 | 53 | 0 |
+| key_diff | 9 | 3 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 2 | 0 |
+| key_primary | 11 | 3 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 2 | 0 |
+| keywords | 76 | 19 | 0 | 0 | 0 | 0 | 0 | 54 | 0 | 0 | 0 | 3 | 0 |
+| lead_lag | 269 | 166 | 0 | 0 | 2 | 0 | 0 | 78 | 0 | 0 | 10 | 12 | 0 |
+| lead_lag_explain | 140 | 0 | 0 | 0 | 0 | 0 | 0 | 20 | 0 | 0 | 1 | 119 | 0 |
+| limit | 177 | 25 | 0 | 0 | 0 | 0 | 0 | 82 | 0 | 1 | 13 | 14 | 0 |
+| loaddata | 315 | 57 | 0 | 0 | 3 | 0 | 1 | 141 | 0 | 47 | 38 | 24 | 0 |
+| loaddata_special | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 6 | 0 |
+| loadxml | 67 | 11 | 0 | 0 | 0 | 0 | 0 | 45 | 0 | 8 | 0 | 3 | 0 |
+| locale | 62 | 37 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 14 | 3 | 0 |
+| long_table_name | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| long_tmpdir | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| loose_scan | 47 | 1 | 0 | 0 | 2 | 0 | 0 | 35 | 0 | 0 | 0 | 9 | 0 |
+| lowercase_fs_off † | 62 | 0 | 0 | 0 | 1 | 0 | 1 | 10 | 0 | 12 | 3 | 33 | 0 |
+| lowercase_fs_on | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| lowercase_mixed_tmpdir | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| lowercase_table | 75 | 1 | 0 | 0 | 0 | 0 | 12 | 29 | 0 | 7 | 2 | 19 | 0 |
+| lowercase_table2 | 168 | 7 | 0 | 0 | 0 | 3 | 4 | 55 | 0 | 30 | 0 | 54 | 0 |
+| lowercase_table4 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
+| lowercase_table5 | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 9 | 0 |
+| lowercase_utf8 | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 1 | 2 | 0 |
+| lowercase_view | 90 | 1 | 0 | 0 | 1 | 0 | 3 | 13 | 0 | 12 | 0 | 58 | 0 |
+| lpad | 25 | 25 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| materialize_cost | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 6 | 0 |
+| materialize_cost_hypergraph | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 6 | 0 |
+| max_statement_time | 122 | 12 | 2 | 0 | 0 | 0 | 1 | 64 | 0 | 6 | 15 | 8 | 0 |
+| mem_cnt_common | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mem_cnt_sql_keys | 77 | 0 | 0 | 0 | 0 | 0 | 0 | 71 | 0 | 1 | 0 | 5 | 0 |
+| metadata | 87 | 24 | 0 | 0 | 15 | 0 | 1 | 36 | 0 | 4 | 5 | 0 | 0 |
+| mtr_unit_tests | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| multi_statement | 11 | 3 | 0 | 0 | 0 | 0 | 3 | 1 | 0 | 2 | 0 | 2 | 0 |
+| multi_update | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 4 | 0 | 3 | 0 |
+| multi_update2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| multi_update_tiny_hash | 22 | 3 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0 | 0 | 0 |
+| multiaddress_bind | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| myisampack | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 24 | 0 | 0 | 0 | 3 | 0 |
+| mysql | 58 | 5 | 0 | 0 | 0 | 0 | 0 | 23 | 0 | 4 | 0 | 26 | 0 |
+| mysql_batch_mode | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysql_binary_mode | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 |
+| mysql_commands | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysql_comments | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
+| mysql_config_editor | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 0 |
+| mysql_cp932 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysql_locale_posix | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 12 | 0 |
+| mysql_max_packet | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 2 | 0 |
+| mysql_os_user | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysql_os_user_unix | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysql_pager | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysql_protocols | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysql_tzinfo_to_sql | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 3 | 0 |
+| mysql_tzinfo_to_sql_errors | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysql_wait | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysqld--help-notwin † | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 0 |
+| mysqld--help-win † | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 0 |
+| mysqld--validate-config | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysqld_cmdline_warnings | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysqld_daemon | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mysqld_safe | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 1 | 0 |
+| mysqldumpslow | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 2 | 0 |
+| mysqlimport | 14 | 0 | 0 | 0 | 0 | 0 | 1 | 2 | 0 | 4 | 0 | 7 | 0 |
+| named_pipe | 1444 | 84 | 32 | 0 | 2 | 0 | 0 | 1259 | 0 | 0 | 7 | 45 | 0 |
+| negation_elimination | 70 | 35 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 30 | 0 |
+| no-login-paths | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
+| no-threads | 5 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 |
+| no_engine_substitution | 90 | 1 | 0 | 0 | 0 | 0 | 0 | 40 | 0 | 3 | 22 | 20 | 0 |
+| non_table_atomic_ddl | 161 | 0 | 0 | 0 | 0 | 0 | 0 | 40 | 0 | 21 | 40 | 60 | 0 |
+| nth | 97 | 62 | 0 | 0 | 3 | 0 | 0 | 13 | 0 | 0 | 8 | 10 | 0 |
+| nth_explain | 47 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 1 | 43 | 0 |
+| null | 133 | 28 | 0 | 0 | 0 | 0 | 0 | 65 | 0 | 0 | 6 | 34 | 0 |
+| odbc | 33 | 4 | 5 | 0 | 1 | 0 | 0 | 15 | 0 | 1 | 2 | 2 | 0 |
+| offline_mode_privileges | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 28 | 0 |
+| olap | 223 | 72 | 0 | 0 | 19 | 0 | 0 | 100 | 0 | 0 | 6 | 21 | 0 |
+| openssl_1 | 37 | 5 | 0 | 0 | 0 | 0 | 0 | 14 | 0 | 1 | 2 | 14 | 0 |
+| opt_costmodel | 32 | 0 | 0 | 0 | 0 | 0 | 0 | 22 | 0 | 0 | 0 | 6 | 0 |
+| opt_costmodel_pfs | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opt_costmodel_tables | 42 | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0 | 8 | 0 |
+| opt_costmodel_warnings | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 16 | 0 | 8 | 0 | 0 | 0 |
+| opt_hint_timeout | 35 | 2 | 0 | 0 | 0 | 0 | 0 | 24 | 0 | 2 | 0 | 7 | 0 |
+| opt_hints | 459 | 20 | 0 | 0 | 70 | 0 | 0 | 127 | 0 | 2 | 33 | 202 | 0 |
+| opt_hints_index | 46 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 | 34 | 0 |
+| opt_hints_join_order | 121 | 0 | 0 | 0 | 0 | 0 | 0 | 88 | 0 | 0 | 0 | 33 | 0 |
+| opt_hints_lowercase | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 4 | 0 |
+| opt_hints_pfs | 15 | 7 | 0 | 0 | 5 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| opt_hints_set_var | 266 | 3 | 0 | 0 | 16 | 16 | 0 | 163 | 0 | 0 | 10 | 49 | 0 |
+| opt_hints_subquery | 200 | 0 | 0 | 0 | 0 | 0 | 0 | 24 | 0 | 0 | 14 | 162 | 0 |
+| optimize_table | 28 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 0 | 2 | 0 | 12 | 0 |
+| optimizer_switch | 155 | 0 | 0 | 0 | 0 | 0 | 0 | 77 | 0 | 10 | 55 | 4 | 0 |
+| order_by_all | 160 | 41 | 0 | 0 | 2 | 0 | 0 | 87 | 0 | 1 | 2 | 26 | 0 |
+| order_by_icp_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| order_by_limit | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 0 | 0 |
+| order_by_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| order_by_sortkey | 36 | 2 | 0 | 0 | 0 | 0 | 0 | 27 | 0 | 0 | 2 | 5 | 0 |
+| order_fill_sortbuf | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 1 | 0 | 0 |
+| outfile | 36 | 0 | 0 | 0 | 5 | 0 | 0 | 8 | 0 | 12 | 0 | 11 | 0 |
+| outfile_loaddata | 57 | 16 | 0 | 0 | 0 | 0 | 0 | 32 | 0 | 5 | 4 | 0 | 0 |
+| overflow | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| packet | 49 | 8 | 0 | 0 | 0 | 0 | 0 | 26 | 0 | 0 | 6 | 7 | 0 |
+| packet_big_test | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| parser | 1143 | 47 | 0 | 0 | 13 | 140 | 8 | 415 | 0 | 23 | 37 | 435 | 4 |
+| parser-big-64bit | 11 | 1 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 2 | 0 | 2 | 0 |
+| parser_57 | 14 | 4 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| parser_precedence | 137 | 127 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 6 | 0 |
+| perror | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| perror-win | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| point_select_hypergraph | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 2 | 1 | 0 |
+| populate_charsets | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 6 | 0 |
+| populate_collations_read_only | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| preload | 62 | 8 | 0 | 0 | 0 | 0 | 0 | 28 | 0 | 0 | 2 | 21 | 0 |
+| print_stacktrace | 3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
+| qualify | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 5 | 0 |
+| qualify_hypergraph | 101 | 0 | 0 | 0 | 0 | 0 | 44 | 25 | 0 | 0 | 12 | 20 | 0 |
+| query_attributes | 17 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 6 | 0 | 2 | 0 |
+| query_expression | 632 | 129 | 0 | 0 | 0 | 0 | 22 | 214 | 0 | 10 | 44 | 205 | 0 |
+| query_expression-bugs | 62 | 3 | 0 | 0 | 0 | 0 | 0 | 35 | 0 | 1 | 14 | 1 | 0 |
+| range_all | 906 | 172 | 0 | 0 | 22 | 0 | 3 | 485 | 0 | 12 | 26 | 184 | 0 |
+| range_icp | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| range_icp_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| range_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| range_mrr_cost | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| range_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| read_only | 176 | 0 | 0 | 0 | 0 | 0 | 0 | 95 | 0 | 5 | 7 | 62 | 0 |
+| read_only_ddl | 50 | 1 | 0 | 0 | 0 | 0 | 1 | 14 | 0 | 5 | 2 | 20 | 0 |
+| regular_expressions_func | 802 | 724 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 78 | 0 |
+| regular_expressions_func_icu_54 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| regular_expressions_utf-8 | 109 | 81 | 0 | 0 | 0 | 0 | 1 | 2 | 0 | 2 | 6 | 17 | 0 |
+| regular_expressions_utf-8_icu_58 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| regular_expressions_utf-8_icu_59 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| regular_expressions_utf-8_icu_67 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| removed_features | 33 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 27 | 0 |
+| rename | 206 | 3 | 5 | 0 | 3 | 0 | 6 | 98 | 0 | 23 | 21 | 42 | 0 |
+| rename_roles | 88 | 0 | 0 | 0 | 0 | 0 | 1 | 6 | 0 | 6 | 4 | 66 | 0 |
+| renamedb | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| repair | 56 | 0 | 0 | 0 | 0 | 0 | 0 | 42 | 0 | 1 | 6 | 7 | 0 |
+| replace | 23 | 1 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 2 | 3 | 0 |
+| revoke_if_exists | 162 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 2 | 0 | 154 | 0 |
+| roles | 570 | 0 | 0 | 0 | 12 | 0 | 3 | 136 | 0 | 29 | 48 | 266 | 0 |
+| roles-admin | 140 | 0 | 0 | 0 | 2 | 0 | 3 | 14 | 0 | 12 | 13 | 89 | 0 |
+| roles-ddl | 30 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 4 | 1 | 22 | 0 |
+| roles-view | 124 | 0 | 0 | 0 | 0 | 0 | 11 | 30 | 0 | 9 | 7 | 67 | 0 |
+| roles2 | 272 | 0 | 0 | 0 | 0 | 0 | 31 | 10 | 0 | 25 | 33 | 173 | 0 |
+| roles_bugs | 147 | 0 | 0 | 0 | 0 | 0 | 3 | 20 | 0 | 13 | 13 | 88 | 0 |
+| roles_bugs_wildcard | 25 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 1 | 2 | 19 | 0 |
+| rollback | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
+| round | 133 | 10 | 0 | 0 | 0 | 0 | 0 | 121 | 0 | 0 | 2 | 0 | 0 |
+| row | 189 | 95 | 0 | 0 | 2 | 0 | 0 | 50 | 0 | 0 | 1 | 40 | 0 |
+| rpad | 25 | 25 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| schema | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| schema_read_only_ci | 68 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 59 | 0 |
+| schema_read_only_cs | 68 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 59 | 0 |
+| sdi_utf8 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| select_all | 2201 | 238 | 33 | 0 | 42 | 0 | 0 | 1690 | 0 | 0 | 15 | 159 | 0 |
+| select_all_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| select_all_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| select_count | 74 | 8 | 0 | 0 | 1 | 0 | 0 | 21 | 0 | 0 | 3 | 40 | 0 |
+| select_for_update | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| select_found | 32 | 0 | 0 | 0 | 5 | 0 | 0 | 9 | 0 | 1 | 0 | 2 | 0 |
+| select_icp_mrr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| select_icp_mrr_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| select_icp_mrr_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| select_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| select_none_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| select_none_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| select_safe | 150 | 7 | 4 | 0 | 8 | 0 | 1 | 56 | 0 | 0 | 37 | 25 | 0 |
+| session_tracker | 217 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 41 | 100 | 25 | 0 |
+| session_tracker_trx_state | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| shm | 1450 | 84 | 32 | 0 | 2 | 0 | 0 | 1259 | 0 | 0 | 9 | 49 | 0 |
+| show_check_ci | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| show_check_cs | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| show_parse_tree | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 29 | 0 |
+| show_processlist_state | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| show_profile | 6 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 3 | 0 |
+| sigusr1 | 17 | 6 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 9 | 0 |
+| single_delete_update | 267 | 44 | 0 | 0 | 0 | 0 | 0 | 93 | 0 | 0 | 0 | 130 | 0 |
+| skip_grants | 49 | 0 | 0 | 0 | 0 | 0 | 0 | 30 | 0 | 6 | 0 | 9 | 0 |
+| skip_name_resolve | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 8 | 0 |
+| skip_records_in_range | 47 | 0 | 8 | 0 | 0 | 0 | 1 | 18 | 0 | 0 | 18 | 2 | 0 |
+| skip_scan | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| skip_scan_hypergraph | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| sort_buffer_size_functionality | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sql_mode | 297 | 14 | 1 | 0 | 0 | 0 | 19 | 84 | 0 | 10 | 69 | 87 | 0 |
+| status | 36 | 3 | 0 | 0 | 0 | 0 | 0 | 11 | 0 | 1 | 3 | 14 | 0 |
+| status2 | 25 | 2 | 0 | 0 | 0 | 0 | 1 | 12 | 0 | 2 | 0 | 8 | 0 |
+| strict | 729 | 59 | 0 | 0 | 0 | 0 | 0 | 279 | 0 | 0 | 64 | 322 | 0 |
+| strict_autoinc_1myisam | 13 | 0 | 0 | 0 | 0 | 0 | 3 | 1 | 0 | 2 | 5 | 2 | 0 |
+| strict_autoinc_2innodb | 13 | 0 | 0 | 0 | 0 | 0 | 3 | 1 | 0 | 2 | 5 | 2 | 0 |
+| strict_autoinc_3heap | 13 | 0 | 0 | 0 | 0 | 0 | 3 | 1 | 0 | 2 | 5 | 2 | 0 |
+| subplan_tokens | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 4 | 6 | 0 |
+| subquery_all | 2246 | 616 | 2 | 0 | 88 | 0 | 0 | 1127 | 0 | 10 | 31 | 348 | 0 |
+| subquery_all_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_all_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_antijoin | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 1 | 0 |
+| subquery_bugs | 442 | 20 | 0 | 0 | 6 | 0 | 0 | 332 | 0 | 2 | 32 | 49 | 0 |
+| subquery_exists | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 1 | 0 |
+| subquery_hypergraph | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 | 0 |
+| subquery_mat | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| subquery_mat_all | 451 | 57 | 0 | 0 | 9 | 0 | 0 | 263 | 0 | 2 | 6 | 112 | 0 |
+| subquery_mat_mixed_types | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 25 | 0 | 1 | 1 | 0 | 0 |
+| subquery_mat_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| subquery_nomat_nosj | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 1 | 0 | 0 |
+| subquery_nomat_nosj_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_nomat_nosj_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_none | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| subquery_none_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_none_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_scalar_to_derived | 108 | 6 | 0 | 0 | 0 | 0 | 0 | 71 | 0 | 0 | 10 | 21 | 0 |
+| subquery_scalar_to_derived_correlated | 201 | 8 | 0 | 0 | 5 | 0 | 0 | 150 | 0 | 0 | 15 | 23 | 0 |
+| subquery_sj_all | 82 | 15 | 0 | 0 | 0 | 0 | 0 | 38 | 0 | 0 | 5 | 24 | 0 |
+| subquery_sj_all_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_all_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_dupsweed | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| subquery_sj_dupsweed_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_dupsweed_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_firstmatch | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| subquery_sj_firstmatch_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_firstmatch_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_loosescan | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| subquery_sj_loosescan_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_loosescan_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_mat | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| subquery_sj_mat_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_mat_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_mat_nosj | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| subquery_sj_none | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| subquery_sj_none_bka | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_sj_none_bka_nobnl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| subquery_table_to_derived | 99 | 8 | 0 | 0 | 0 | 6 | 1 | 52 | 0 | 1 | 10 | 16 | 0 |
+| subselect | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 2 | 0 |
+| sum_distinct | 30 | 13 | 0 | 0 | 0 | 0 | 0 | 16 | 0 | 0 | 1 | 0 | 0 |
+| sum_distinct-big | 31 | 8 | 0 | 0 | 0 | 0 | 0 | 20 | 0 | 1 | 1 | 1 | 0 |
+| symlink | 88 | 3 | 0 | 0 | 0 | 0 | 2 | 38 | 0 | 16 | 4 | 25 | 0 |
+| synchronization | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| sysdate_is_now | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| table_definition_cache_functionality | 25 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 2 | 10 | 0 |
+| table_open_cache_functionality | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 2 | 9 | 0 |
+| table_value_constructor | 238 | 80 | 1 | 0 | 22 | 0 | 1 | 108 | 0 | 3 | 2 | 16 | 0 |
+| table_value_constructor_hypergraph | 242 | 83 | 1 | 0 | 22 | 0 | 1 | 109 | 0 | 3 | 2 | 16 | 0 |
+| tablelock | 64 | 0 | 0 | 0 | 0 | 0 | 0 | 52 | 0 | 2 | 0 | 10 | 0 |
+| tablesample | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 1 | 3 | 0 |
+| temp_table | 196 | 0 | 0 | 0 | 1 | 26 | 0 | 127 | 0 | 15 | 1 | 26 | 0 |
+| temporal_literal | 178 | 84 | 0 | 0 | 0 | 0 | 0 | 54 | 0 | 0 | 7 | 33 | 0 |
+| test_mysql_thd_store_service | 4 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 3 | 0 |
+| test_security_context | 16 | 6 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 7 | 1 | 0 |
+| time_truncate_fractional | 288 | 55 | 2 | 0 | 0 | 0 | 0 | 224 | 0 | 0 | 5 | 2 | 0 |
+| time_truncate_fractional_strict | 288 | 55 | 2 | 0 | 0 | 0 | 0 | 220 | 0 | 0 | 5 | 6 | 0 |
+| time_zone | 264 | 94 | 5 | 0 | 0 | 0 | 0 | 106 | 0 | 0 | 32 | 27 | 0 |
+| time_zone2 | 137 | 43 | 0 | 0 | 0 | 0 | 2 | 52 | 0 | 4 | 24 | 4 | 0 |
+| time_zone3 | 15 | 3 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 | 0 | 0 |
+| time_zone4 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| time_zone_dst | 12 | 3 | 0 | 0 | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 0 | 0 |
+| time_zone_with_dst | 27 | 8 | 0 | 0 | 0 | 0 | 0 | 17 | 0 | 0 | 2 | 0 | 0 |
+| timestamps_in_priv_tables | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 2 | 0 | 8 | 0 |
+| tls_certificate_validation_ca_path | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 |
+| tls_certificate_validation_crl | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| tmpdir | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| trans_read_only | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 4 | 2 | 0 |
+| truncate | 102 | 3 | 0 | 0 | 6 | 7 | 0 | 64 | 0 | 3 | 0 | 19 | 0 |
+| truncate_coverage | 26 | 0 | 0 | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 7 | 4 | 0 |
+| truth_value_transform | 18 | 7 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 8 | 0 |
+| type_binary | 109 | 43 | 0 | 0 | 0 | 0 | 1 | 51 | 0 | 2 | 2 | 6 | 0 |
+| type_blob | 410 | 118 | 0 | 0 | 0 | 0 | 2 | 144 | 0 | 5 | 16 | 124 | 0 |
+| type_date | 88 | 24 | 0 | 0 | 0 | 0 | 0 | 62 | 0 | 0 | 2 | 0 | 0 |
+| type_datetime | 76 | 16 | 2 | 0 | 1 | 0 | 0 | 45 | 0 | 0 | 7 | 5 | 0 |
+| type_decimal | 370 | 55 | 0 | 0 | 4 | 0 | 0 | 296 | 0 | 0 | 6 | 9 | 0 |
+| type_enum | 151 | 14 | 4 | 0 | 6 | 0 | 0 | 94 | 0 | 0 | 10 | 22 | 0 |
+| type_float | 262 | 46 | 4 | 0 | 1 | 0 | 0 | 171 | 0 | 13 | 2 | 25 | 0 |
+| type_nchar | 22 | 0 | 0 | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 0 | 7 | 0 |
+| type_newdecimal | 349 | 194 | 0 | 0 | 3 | 0 | 0 | 119 | 0 | 0 | 11 | 22 | 0 |
+| type_newdecimal-big | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| type_ranges | 76 | 12 | 0 | 0 | 0 | 0 | 4 | 39 | 0 | 9 | 3 | 8 | 0 |
+| type_set | 44 | 4 | 0 | 0 | 2 | 0 | 1 | 26 | 0 | 3 | 3 | 5 | 0 |
+| type_string | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| type_temporal_fractional | 1195 | 229 | 1 | 0 | 17 | 0 | 2 | 830 | 0 | 1 | 25 | 76 | 0 |
+| type_time | 134 | 60 | 0 | 0 | 1 | 0 | 0 | 65 | 0 | 0 | 6 | 2 | 0 |
+| type_timestamp | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| type_timestamp_explicit | 71 | 4 | 0 | 0 | 0 | 0 | 0 | 47 | 0 | 0 | 6 | 14 | 0 |
+| type_uint | 8 | 1 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 1 | 0 | 0 |
+| type_varchar | 39 | 4 | 0 | 0 | 0 | 0 | 0 | 32 | 0 | 1 | 0 | 2 | 0 |
+| type_year | 151 | 45 | 2 | 0 | 1 | 0 | 0 | 70 | 0 | 4 | 2 | 18 | 0 |
+| udf | 209 | 3 | 0 | 0 | 0 | 0 | 50 | 61 | 0 | 45 | 3 | 43 | 0 |
+| udf_services | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 2 | 0 |
+| udf_skip_grants | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
+| unary_query_term | 40 | 1 | 0 | 0 | 0 | 0 | 0 | 16 | 0 | 15 | 2 | 6 | 0 |
+| union | 931 | 46 | 1 | 0 | 2 | 90 | 0 | 481 | 0 | 19 | 15 | 202 | 0 |
+| unique_option_prefixes | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| unix_wait_timeout | 6 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 2 | 0 | 0 |
+| upd_del_single_to_multi | 76 | 6 | 0 | 0 | 0 | 0 | 0 | 33 | 0 | 0 | 4 | 33 | 0 |
+| update | 329 | 31 | 0 | 0 | 0 | 0 | 0 | 230 | 0 | 10 | 16 | 40 | 0 |
+| use_database_fail | 13 | 0 | 0 | 0 | 0 | 1 | 0 | 6 | 0 | 1 | 0 | 5 | 0 |
+| user_comment | 89 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 63 | 0 |
+| user_if_exists | 92 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 2 | 0 | 61 | 0 |
+| user_limits | 58 | 13 | 0 | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 3 | 23 | 0 |
+| user_var | 374 | 56 | 6 | 2 | 14 | 18 | 3 | 183 | 0 | 5 | 56 | 20 | 1 |
+| using_hypergraph_optimizer | 91 | 11 | 0 | 0 | 0 | 0 | 0 | 42 | 0 | 0 | 14 | 0 | 1 |
+| utf8_hugeid_ci | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 0 |
+| utility_warnings | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 | 0 |
+| varbinary | 159 | 75 | 3 | 0 | 7 | 0 | 0 | 53 | 0 | 0 | 5 | 8 | 0 |
+| version_token | 77 | 3 | 0 | 0 | 0 | 0 | 23 | 4 | 0 | 6 | 12 | 27 | 0 |
+| version_token_errors | 17 | 0 | 0 | 0 | 0 | 0 | 8 | 0 | 0 | 7 | 0 | 2 | 0 |
+| view | 2611 | 14 | 0 | 0 | 184 | 107 | 12 | 1521 | 0 | 247 | 46 | 462 | 0 |
+| view_alias | 48 | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 22 | 0 | 2 | 0 |
+| wait_for_disk_space | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 2 | 0 | 0 | 0 |
+| wait_timeout | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| warnings | 53 | 0 | 0 | 0 | 0 | 0 | 0 | 28 | 0 | 2 | 8 | 13 | 0 |
+| warnings_engine_disabled | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 |
+| window_bitwise_ops | 75 | 15 | 0 | 0 | 0 | 0 | 7 | 32 | 0 | 7 | 2 | 12 | 0 |
+| window_functions | 1821 | 642 | 2 | 0 | 57 | 11 | 2 | 797 | 0 | 9 | 64 | 209 | 1 |
+| window_functions_big | 35 | 2 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 13 | 0 | 0 |
+| window_functions_bugs | 217 | 40 | 0 | 0 | 12 | 0 | 4 | 132 | 0 | 1 | 11 | 17 | 0 |
+| window_functions_explain | 502 | 2 | 0 | 0 | 1 | 0 | 0 | 163 | 0 | 2 | 11 | 322 | 0 |
+| window_functions_in2exists | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 | 0 |
+| window_functions_in2exists_hypergraph | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 | 0 |
+| window_functions_interesting_orders | 31 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 | 19 | 0 |
+| window_jsonaggs | 93 | 15 | 0 | 0 | 33 | 0 | 0 | 42 | 0 | 0 | 0 | 3 | 0 |
+| window_min_max | 295 | 113 | 1 | 0 | 6 | 0 | 3 | 161 | 0 | 1 | 1 | 6 | 0 |
+| window_std_var | 277 | 91 | 1 | 0 | 6 | 0 | 2 | 157 | 0 | 1 | 2 | 14 | 0 |
+| window_std_var_optimized | 277 | 91 | 1 | 0 | 6 | 0 | 2 | 157 | 0 | 1 | 2 | 14 | 0 |
+| windows | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 6 | 0 | 13 | 0 |
+| with_explain | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| with_non_recursive | 23 | 11 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 8 | 0 |
+| with_non_recursive_bugs | 113 | 12 | 0 | 0 | 2 | 0 | 0 | 77 | 0 | 0 | 2 | 17 | 0 |
+| with_recursive | 38 | 10 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 2 | 19 | 0 |
+| with_recursive_bugs | 32 | 8 | 0 | 0 | 2 | 0 | 0 | 18 | 0 | 0 | 2 | 2 | 0 |
+| with_recursive_closure | 19 | 2 | 0 | 0 | 3 | 0 | 0 | 4 | 0 | 0 | 7 | 3 | 0 |
+| with_recursive_solver | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 3 | 0 | 0 |
+| wl14965 | 17 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 17 | 0 |
+| xml | 394 | 0 | 1 | 0 | 313 | 0 | 0 | 22 | 0 | 0 | 41 | 17 | 0 |
+| xml_report_invalid_chars | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 † the parser dropped trailing lines it could not delimit.
 
@@ -654,30 +654,30 @@ None: the mirror followed the source through every file.
 
 | Count | Message |
 |---:|---|
-| 702 | Error: unsupported expression: weight_string(_, _, _, X_) |
-| 540 | Error: unsupported expression: weight_string(CAST(_latin1 X_ AS CHAR), _, _, X_) |
-| 504 | Error: unsupported expression: weight_string(CAST(X_ AS CHAR), _, _, X_) |
-| 469 | Error: sql parser error: Expected: ), found: as at Line: _, Column: _ |
-| 156 | Error: unsupported expression: weight_string(_) |
+| 837 | Error: query engine failed: binary value is not valid UTF-_ for numeric coercion |
+| 712 | Error: unsupported expression: WEIGHT_STRING(_latin1 X_): the collation of this expression |
+| 226 | Error: unsupported expression: WEIGHT_STRING(_): the collation of this connection is carri |
 | 136 | Error: unknown table mtr_view.v1 |
-| 134 | Error: sql parser error: Expected: end of statement, found: WITH at Line: _, Column: _ |
 | 125 | Error: unsupported expression: extractValue(@xml, _) |
-| 101 | Error: query engine failed: bound expression has an invalid physical type |
+| 91 | SESSION: Error: Unknown character set: _ |
+| 80 | SESSION: Error: Unknown collation: _ |
 | 77 | Error: unknown table mtr_ctype_gb18030_encoding_cn.��һ |
-| 74 | Error: numeric expression overflow |
+| 72 | Error: unsupported expression: WEIGHT_STRING: weights under latin1_bin are not implemented |
+| 71 | Error: unsupported expression: WEIGHT_STRING: weights under latin1_swedish_ci are not impl |
 | 70 | Error: unsupported expression: AES_ENCRYPT(_, @KEY1, @IVA) |
 | 59 | Error: unsupported expression: extractValue(_, _) |
-| 58 | Error: unsupported expression: weight_string(CAST(X_ AS CHAR)) |
-| 58 | Error: unsupported expression: weight_string(CAST(_latin1 X_ AS CHAR)) |
-| 53 | Error: sql parser error: Expected: joined table, found: , at Line: _, Column: _ |
-| 49 | Error: unsupported expression: ST_GeomFromText(_) |
+| 53 | Error: unsupported expression: WEIGHT_STRING: weights under latin2_general_ci are not impl |
 | 44 | Error: unsupported expression: ExtractValue(_, _) |
-| 42 | Error: unsupported expression: collation(a) |
-| 41 | Error: unsupported query body: VALUES ROW(_, _), ROW(_, _) |
-| 36 | Error: unsupported expression: WEIGHT_STRING(CAST(X_ AS CHAR), _, _, X_) |
-| 36 | Error: unsupported query body: VALUES ROW(_), ROW(_) |
-| 34 | Error: unsupported expression: AES_ENCRYPT(_, _) |
-| 34 | Error: aggregate Sum does not accept Some(Json) |
-| 32 | Error: sql parser error: Expected: ), found: using at Line: _, Column: _ |
+| 32 | Error: unsupported expression: AES_ENCRYPT(_, _) |
+| 30 | Error: unsupported expression: text collation gb18030_chinese_ci is unsupported; supported |
+| 28 | Error: unknown table mtr_view.v2 |
+| 26 | SESSION: Error: unknown column @@optimizer_switch |
+| 26 | Error: unsupported expression: WEIGHT_STRING: weights under tis620_thai_ci are not impleme |
+| 26 | Error: unsupported expression: WEIGHT_STRING: weights under tis620_bin are not implemented |
+| 26 | Error: unsupported expression: ExtractValue(@xml, _) |
+| 25 | Error: unsupported expression: WEIGHT_STRING: weights under utf8mb4_0900_as_cs are not imp |
+| 24 | Error: unsupported expression: WEIGHT_STRING: weights under latin2_bin are not implemented |
+| 24 | Error: unsupported expression: COLLATION(@a): the collation of a variable is not modelled |
+| 23 | Error: unsupported expression: COLLATION(_latin2 _): the collation of this expression is n |
 
-Per-file diffs for mismatches are written to `validate-out/mtr/runs/mugowr2a-1298693/diffs/` (not committed).
+Per-file diffs for mismatches are written to `validate-out/mtr/runs/mxxjzfzz-75175/diffs/` (not committed).

@@ -5,14 +5,15 @@
   "ref": "99960bf74fa919347e4f4e3ca47672f333d6e91f",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "d2825de666ec06434a36395be41dda1a42c357cd",
+    "sourceCommit": "98e9c074efce2e8a672f4d2ddb8afe4407ac9bd8",
     "sourceDirty": false,
-    "binarySha256": "4a3c3199f101c422446a54a64c8c89e21780efcb2ff07be9dedc74251eefbdbb"
+    "binarySha256": "73c7583ddd86a04188355f542f93c46e445da3ce688ab87c004f9b79539c7b1d"
   },
-  "artifacts": "validate-out/mtr/runs/mx0sf0p4-174877",
-  "measuredAt": "2026-11-28T19:15:58.266Z",
+  "artifacts": "validate-out/mtr/runs/mxxilmbt-125233",
+  "measuredAt": "2026-12-21T16:58:35.619Z",
+  "stalls": [],
   "totals": {
-    "exact": 10573,
+    "exact": 10574,
     "compared": 10665,
     "queries": 20617,
     "replayed": 23119,
@@ -8383,6 +8384,7 @@
         "session-diverged": 0
       },
       "errorClasses": {
+        "PREPARED: Error: query execution was interrupted after max_execution_time elapsed": 1,
         "Error: unsupported expression: f2()": 1,
         "SESSION: Error: unknown column @@global.event_scheduler": 1
       }
@@ -15295,8 +15297,8 @@
       "file": "window_jsonaggs",
       "statements": 93,
       "counts": {
-        "exact": 14,
-        "mismatch": 1,
+        "exact": 15,
+        "mismatch": 0,
         "name-mismatch": 0,
         "pintail-error": 31,
         "mysql-error": 0,

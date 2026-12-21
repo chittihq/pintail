@@ -1,10 +1,10 @@
 # MariaDB's regression suite against Pintail
 
-Measured 2026-11-28T19:25:05.978Z: `mysql-test/main` from MariaDB/server at `170b1d70737b`, oracle MySQL 8.4.11, 704 files.
+Measured 2026-12-21T17:08:59.878Z: `mysql-test/main` from MariaDB/server at `170b1d70737b`, oracle MySQL 8.4.11, 704 files.
 
-Replay mode: local. Source commit: d2825de666ec06434a36395be41dda1a42c357cd; source dirty: false. Binary SHA-256: 4a3c3199f101c422446a54a64c8c89e21780efcb2ff07be9dedc74251eefbdbb.
+Replay mode: local. Source commit: 98e9c074efce2e8a672f4d2ddb8afe4407ac9bd8; source dirty: false. Binary SHA-256: 73c7583ddd86a04188355f542f93c46e445da3ce688ab87c004f9b79539c7b1d.
 
-**9,874 of 10,027 compared SELECTs match MySQL byte-for-byte** (98.5%; the 429 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.4%), **out of 30,174 SELECTs replayed** - 20,147 never reached a comparison, so this is a share of what could be compared and not of the suite. 153 differ in rows, 0 in column names only. 3,038 SELECTs Pintail could not run, 10,510 were not compared because their tables were changed by statements a local database cannot follow, 2,496 failed on MySQL itself, 3,674 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 0 read unsettled replica tables. 429 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 25,847 accepted, 1,076 rejected by Pintail, 25,244 outside the replayed subset.
+**9,876 of 10,029 compared SELECTs match MySQL byte-for-byte** (98.5%; the 429 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.4%), **out of 30,174 SELECTs replayed** - 20,145 never reached a comparison, so this is a share of what could be compared and not of the suite. 153 differ in rows, 0 in column names only. 3,036 SELECTs Pintail could not run, 10,510 were not compared because their tables were changed by statements a local database cannot follow, 2,496 failed on MySQL itself, 3,674 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 0 read unsettled replica tables. 429 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 25,847 accepted, 1,076 rejected by Pintail, 25,244 outside the replayed subset.
 
 Column names are compared with rows. Row order is compared when the outer query has ORDER BY and the test did not ask for sorted results; otherwise rows are compared as multisets.
 
@@ -259,7 +259,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | func_in | 427 | 103 | 4 | 0 | 7 | 11 | 3 | 134 | 2 | 26 | 34 | 103 | 0 |
 | func_int | 61 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 61 | 0 |
 | func_isnull | 47 | 0 | 0 | 0 | 0 | 12 | 0 | 14 | 4 | 2 | 4 | 9 | 0 |
-| func_json | 1422 | 377 | 0 | 0 | 249 | 62 | 191 | 97 | 4 | 50 | 318 | 67 | 0 |
+| func_json | 1422 | 379 | 0 | 0 | 247 | 62 | 191 | 97 | 4 | 50 | 318 | 67 | 0 |
 | func_json_notembedded | 38 | 18 | 0 | 0 | 1 | 0 | 8 | 0 | 0 | 2 | 7 | 2 | 0 |
 | func_kdf | 42 | 0 | 0 | 0 | 2 | 0 | 37 | 0 | 0 | 0 | 2 | 1 | 0 |
 | func_like | 154 | 32 | 0 | 0 | 4 | 11 | 20 | 49 | 3 | 12 | 9 | 14 | 0 |
@@ -747,4 +747,4 @@ Column names are compared with rows. Row order is compared when the outer query 
 | 40 | DDL: Error: character set ucs2 is not supported on a local table |
 | 39 | DDL: Error: character set utf16 is not supported on a local table |
 
-Per-file diffs for mismatches are written to `validate-out/mtr/runs/mx0sf0p4-174878/diffs/` (not committed).
+Per-file diffs for mismatches are written to `validate-out/mtr/runs/mxxilmbt-125234/diffs/` (not committed).
