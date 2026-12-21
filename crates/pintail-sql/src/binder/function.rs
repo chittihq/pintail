@@ -2648,17 +2648,7 @@ pub(super) fn bind_between(
     let low = super::canonical_literal_operand(&subject, low)?;
     let high = super::canonical_literal_operand(&subject, high)?;
     let args = super::choice_among_numbers(vec![subject, low, high]);
-    // Between numbers a JSON value is the DOUBLE it converts to, where a
-    // comparison with one number follows the JSON ladder.
-    let args = if args[0].data_type == Some(DataType::Json)
-        && args[1..].iter().all(super::compares_as_number)
-    {
-        let mut args = args;
-        args[0] = super::json_as_number(args[0].clone());
-        args
-    } else {
-        args
-    };
+    let args = super::json_between_operands(args);
     let args = super::numeric_list_as_double(args);
     let args = super::rewrite_json_comparison_list(args);
     if !comparable(args[0].data_type, args[1].data_type)
@@ -2779,6 +2769,7 @@ pub(super) fn bind_case(
             // 2^53 makes neighbouring ids equal - MySQL answers the FIRST
             // branch for all three of them. Both are MySQL's, measured.
             let (operand, condition) = super::number_and_text_as_double(operand.clone(), condition);
+            let (operand, condition) = super::json_case_operands(operand, condition);
             equality_expr(operand, condition)?
         } else {
             if !is_truth_value(condition.data_type) {

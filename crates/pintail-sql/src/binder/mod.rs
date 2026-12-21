@@ -8732,14 +8732,12 @@ fn has_json_projection(query: &BoundQuery) -> bool {
 
 fn rewrite_json_comparison(left: BoundExpr, right: BoundExpr) -> (BoundExpr, BoundExpr) {
     let json = |data_type| data_type == Some(DataType::Json);
-    let joins_json =
-        |data_type| json(data_type) || is_json_number(data_type) || is_json_text(data_type);
     if json(left.data_type) && joins_json(right.data_type)
         || json(right.data_type) && joins_json(left.data_type)
     {
         (
-            json_sort_key_expr(as_json(json_text_operand(left))),
-            json_sort_key_expr(as_json(json_text_operand(right))),
+            json_sort_key_expr(json_comparand(left)),
+            json_sort_key_expr(json_comparand(right)),
         )
     } else if json(left.data_type) && right.data_type.is_none() {
         // Beside an untyped NULL only the JSON value's own NULL-ness
@@ -8753,24 +8751,219 @@ fn rewrite_json_comparison(left: BoundExpr, right: BoundExpr) -> (BoundExpr, Bou
 }
 
 /// The list form of [`rewrite_json_comparison`]: IN and BETWEEN wrap every
-/// operand when the list holds JSON and nothing but JSON and numbers.
+/// operand when the list holds JSON and nothing but values that compare
+/// with JSON (numbers, truth values, text and untyped NULLs).
 fn rewrite_json_comparison_list(args: Vec<BoundExpr>) -> Vec<BoundExpr> {
     if args.len() > 1
         && args
             .iter()
             .any(|argument| argument.data_type == Some(DataType::Json))
-        && args.iter().all(|argument| {
-            argument.data_type == Some(DataType::Json)
-                || is_json_number(argument.data_type)
-                || is_json_text(argument.data_type)
-        })
+        && args
+            .iter()
+            .all(|argument| argument.data_type.is_none() || joins_json(argument.data_type))
     {
         args.into_iter()
-            .map(|argument| json_sort_key_expr(as_json(json_text_operand(argument))))
+            .map(|argument| {
+                if argument.data_type.is_none() {
+                    // An untyped NULL item is NULL against any value.
+                    argument
+                } else {
+                    json_sort_key_expr(json_comparand(argument))
+                }
+            })
             .collect()
     } else {
         args
     }
+}
+
+/// The bounds of `json BETWEEN low AND high` decide how `MySQL` compares,
+/// not the JSON ladder: between numbers or truth values - or a mix of
+/// numbers and text - the JSON value is the DOUBLE it converts to and text
+/// bounds are read as doubles too; between text bounds only, it is its own
+/// JSON text compared byte for byte (`"b"` with its quotes is below `'a'`).
+/// JSON bounds keep the ladder.
+fn json_between_operands(args: Vec<BoundExpr>) -> Vec<BoundExpr> {
+    let numeric =
+        |expr: &BoundExpr| compares_as_number(expr) || expr.data_type == Some(DataType::Boolean);
+    if args[0].data_type != Some(DataType::Json)
+        || !args[1..]
+            .iter()
+            .all(|bound| numeric(bound) || is_plain_text(bound))
+    {
+        return args;
+    }
+    let mut args = args;
+    if args[1..].iter().all(is_plain_text) {
+        args[0] = json_raw_text(args[0].clone());
+        return args;
+    }
+    args[0] = json_as_number(args[0].clone());
+    for bound in &mut args[1..] {
+        if !compares_as_number(bound) {
+            *bound = cast_to(bound.clone(), DataType::Float64);
+        }
+    }
+    args
+}
+
+/// A simple `CASE json WHEN v` compares each pair by the WHEN value's type,
+/// never by the JSON ladder: against a number or truth value the JSON
+/// value is the DOUBLE it converts to (`"1"` matches `WHEN 1`), and against
+/// text or another JSON value it is its JSON text compared byte for byte
+/// (`"x"` matches `WHEN '"x"'`, not `WHEN 'x'`).
+fn json_case_operands(operand: BoundExpr, value: BoundExpr) -> (BoundExpr, BoundExpr) {
+    if operand.data_type != Some(DataType::Json) {
+        return (operand, value);
+    }
+    if compares_as_number(&value) || value.data_type == Some(DataType::Boolean) {
+        let value = if compares_as_number(&value) {
+            value
+        } else {
+            cast_to(value, DataType::Int64)
+        };
+        (json_as_number(operand), value)
+    } else if is_plain_text(&value) {
+        (json_raw_text(operand), value)
+    } else if value.data_type == Some(DataType::Json) {
+        (json_raw_text(operand), json_raw_text(value))
+    } else {
+        (operand, value)
+    }
+}
+
+/// A JSON value as the bytes of its JSON text.
+fn json_raw_text(expr: BoundExpr) -> BoundExpr {
+    cast_to(expr, DataType::Binary)
+}
+
+/// Whether a value of this type compares with a JSON value by the JSON
+/// ladder: JSON itself, numbers, truth values and text.
+fn joins_json(data_type: Option<DataType>) -> bool {
+    data_type == Some(DataType::Json)
+        || data_type == Some(DataType::Boolean)
+        || is_json_number(data_type)
+        || is_json_text(data_type)
+}
+
+/// The JSON value `MySQL` compares a scalar operand of a JSON comparison
+/// as. A truth value written as one - `TRUE`, a comparison, `IS NULL`,
+/// `LIKE`, `IN`, `EXISTS` - is the JSON boolean, so `doc->'$.f' = TRUE`
+/// holds for `true` and not for `1`. A BOOLEAN column is a TINYINT(1) and
+/// stays the JSON number it holds, as do `IF`, `CASE` and `COALESCE` over
+/// truth values and aggregates of them.
+fn json_comparand(expr: BoundExpr) -> BoundExpr {
+    if expr.data_type == Some(DataType::Boolean) {
+        return if is_truth_function(&expr) {
+            json_boolean(expr)
+        } else {
+            as_json(cast_to(expr, DataType::Int64))
+        };
+    }
+    as_json(json_text_operand(expr))
+}
+
+/// Whether an expression is one `MySQL` types as a truth value of its own,
+/// rather than an integer that happens to be 0 or 1.
+fn is_truth_function(expr: &BoundExpr) -> bool {
+    match &expr.kind {
+        BoundExprKind::Literal(Value::Boolean(_))
+        | BoundExprKind::IsNull { .. }
+        | BoundExprKind::ExistsSubquery { .. }
+        | BoundExprKind::InSubquery { .. }
+        | BoundExprKind::PreparedIn { .. }
+        | BoundExprKind::Unary {
+            op: UnaryOp::Not, ..
+        } => true,
+        BoundExprKind::Binary { op, .. } => matches!(
+            op,
+            BinaryOp::Equal
+                | BinaryOp::NotEqual
+                | BinaryOp::Less
+                | BinaryOp::LessOrEqual
+                | BinaryOp::Greater
+                | BinaryOp::GreaterOrEqual
+                | BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::Xor
+        ),
+        BoundExprKind::ScalarSubquery(query) => {
+            query.projection.len() == 1 && is_truth_function(&query.projection[0].expr)
+        }
+        BoundExprKind::Scalar { function, args } => match function {
+            ScalarFunction::Like { .. }
+            | ScalarFunction::InList { .. }
+            | ScalarFunction::Between { .. }
+            | ScalarFunction::RegexpLike { .. }
+            | ScalarFunction::DecimalComparison { .. }
+            | ScalarFunction::FixedFloatComparison { .. } => true,
+            // `a <=> b` is bound as `COALESCE((a IS NULL AND b IS NULL) OR
+            // a = b, FALSE)`; a COALESCE the query wrote is an integer.
+            ScalarFunction::Coalesce => matches!(
+                args.as_slice(),
+                [
+                    BoundExpr {
+                        kind: BoundExprKind::Binary {
+                            op: BinaryOp::Or,
+                            left,
+                            ..
+                        },
+                        ..
+                    },
+                    BoundExpr {
+                        kind: BoundExprKind::Literal(Value::Boolean(false)),
+                        ..
+                    },
+                ] if matches!(
+                    &left.kind,
+                    BoundExprKind::Binary { op: BinaryOp::And, left, right }
+                        if matches!(left.kind, BoundExprKind::IsNull { negated: false, .. })
+                            && matches!(right.kind, BoundExprKind::IsNull { negated: false, .. })
+                )
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A truth value as the JSON boolean it converts to, NULL staying NULL.
+fn json_boolean(expr: BoundExpr) -> BoundExpr {
+    let document = |text: &str| BoundExpr {
+        kind: BoundExprKind::Literal(Value::Utf8(text.to_owned())),
+        data_type: Some(DataType::Json),
+        nullable: false,
+    };
+    if let BoundExprKind::Literal(Value::Boolean(value)) = expr.kind {
+        return document(if value { "true" } else { "false" });
+    }
+    let nullable = expr.nullable;
+    let choice = |condition: BoundExpr, then: BoundExpr, otherwise: BoundExpr| BoundExpr {
+        kind: BoundExprKind::Scalar {
+            function: ScalarFunction::If,
+            args: vec![condition, then, otherwise],
+        },
+        data_type: Some(DataType::Json),
+        nullable,
+    };
+    let truth = choice(expr.clone(), document("true"), document("false"));
+    if !nullable {
+        return truth;
+    }
+    let is_null = BoundExpr {
+        kind: BoundExprKind::IsNull {
+            expr: Box::new(expr),
+            negated: false,
+        },
+        data_type: Some(DataType::Boolean),
+        nullable: false,
+    };
+    let null = BoundExpr {
+        kind: BoundExprKind::Literal(Value::Null),
+        data_type: Some(DataType::Json),
+        nullable: true,
+    };
+    choice(is_null, null, truth)
 }
 
 /// A number compared with a JSON value compares as JSON in `MySQL`: the
