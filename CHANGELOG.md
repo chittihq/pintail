@@ -15,6 +15,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Sentry reports no longer carry statement text or database, table,
+  column or key names. Each failure class sends a stable code
+  (`wire.timeout`, `tls.handshake`, `schema.quarantine`, ...) as its
+  fingerprint, so one cause is one issue, with statement and database sent
+  as hashes; repeats of one cause are held back and counted. Client
+  mistakes (unknown table, database or column, syntax errors) are no longer
+  reported, and a client's TLS mismatch is info. The environment comes from
+  `PINTAIL_ENVIRONMENT` or `[telemetry] environment` and defaults to
+  `production` instead of `unknown`.
 - One release definition, `scripts/release-manifest.ts`, now names each
   gate profile's stages, how the parallel gate splits them into shards, and
   the evidence each stage must bank. The validation script, the release
