@@ -142,8 +142,10 @@ services:
       # no behaviour change. Put the real values in a .env file beside this
       # one, never in the repository - the DSN and the token are credentials.
       #
-      # Sentry receives errors and panics only. A panic carries its stack
-      # trace, parsed into frames, and is flushed before the process exits.
+      # Sentry receives coded reports and panics only. A report carries a
+      # stable code, a fixed summary and hashes - never a statement, database,
+      # table or column name, which stay in the local log. A panic carries its
+      # stack trace, parsed into frames, and is flushed before the process exits.
       # The dashboard uses the public part of this DSN for browser errors too.
       PINTAIL_SENTRY_DSN: ${PINTAIL_SENTRY_DSN:-}
       # Better Stack (Logtail) receives every line at the PINTAIL_LOG level.
@@ -151,7 +153,9 @@ services:
       # with a message rather than half-configured.
       PINTAIL_LOGTAIL_ENDPOINT: ${PINTAIL_LOGTAIL_ENDPOINT:-}
       PINTAIL_LOGTAIL_TOKEN: ${PINTAIL_LOGTAIL_TOKEN:-}
-      # Tags every event, so one Sentry project can hold several deployments.
+      # The Sentry environment of every event, so one project can hold several
+      # deployments. Also `[telemetry] environment` in pintail.toml. Unset
+      # means `production`.
       PINTAIL_ENVIRONMENT: ${PINTAIL_ENVIRONMENT:-}
       PINTAIL_RELEASE: ${PINTAIL_RELEASE:-}
     volumes:

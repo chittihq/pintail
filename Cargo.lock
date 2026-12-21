@@ -2487,6 +2487,7 @@ dependencies = [
  "pintail-snapshot",
  "pintail-sql",
  "pintail-store",
+ "pintail-telemetry",
  "pintail-types",
  "pintail-wire",
  "pintail-write",

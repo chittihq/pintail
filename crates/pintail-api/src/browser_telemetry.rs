@@ -18,7 +18,9 @@ pub(crate) async fn config() -> (
 ) {
     let config = from_values(
         std::env::var("PINTAIL_SENTRY_DSN").ok().as_deref(),
-        std::env::var("PINTAIL_ENVIRONMENT").ok().as_deref(),
+        // The server's own events' environment, so the dashboard's errors
+        // file beside them: the variable, the config file, or the default.
+        Some(&pintail_telemetry::environment()),
         std::env::var("PINTAIL_RELEASE").ok().as_deref(),
         std::env::var("PINTAIL_BUILD_VERSION").ok().as_deref(),
     );
@@ -37,7 +39,9 @@ fn from_values(
 ) -> BrowserTelemetry {
     BrowserTelemetry {
         dsn: nonempty(dsn).and_then(public_dsn),
-        environment: nonempty(environment).unwrap_or("unknown").to_owned(),
+        environment: nonempty(environment)
+            .unwrap_or(pintail_telemetry::default_environment())
+            .to_owned(),
         release: nonempty(release)
             .or_else(|| nonempty(build_version))
             .unwrap_or(env!("CARGO_PKG_VERSION"))
@@ -97,6 +101,11 @@ mod tests {
         let config = from_values(None, Some(" test "), Some("release"), Some("build"));
         assert_eq!(config.release, "release");
         assert_eq!(config.environment, "test");
+        assert_ne!(
+            from_values(None, None, None, None).environment,
+            "unknown",
+            "an unconfigured node names an environment"
+        );
         assert_eq!(
             from_values(None, None, Some(" "), Some("build")).release,
             "build"

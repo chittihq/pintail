@@ -21,3 +21,8 @@ max_prepared_statements = 1024
 memory_limit_bytes = 67108864
 # Hard spill-disk ceiling for one query (1 GiB).
 spill_limit_bytes = 1073741824
+
+[telemetry]
+# The environment error reports are filed under (PINTAIL_ENVIRONMENT wins
+# over this). Defaults to "production", or "development" in a debug build.
+environment = "production"

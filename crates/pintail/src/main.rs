@@ -73,6 +73,9 @@ async fn run() -> Result<()> {
     pintail_log::log_info!("{}", pintail_telemetry::init());
     let cli = Cli::parse();
     let config = AppConfig::load(&cli)?;
+    if let Some(environment) = config.environment() {
+        pintail_telemetry::set_environment(environment);
+    }
 
     // Before anything reads or writes the directory: a second server on the
     // same volume must never get as far as opening the metadata.

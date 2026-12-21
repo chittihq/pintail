@@ -255,6 +255,7 @@ pub struct AppConfig {
     wire_tls_certificate: Option<PathBuf>,
     wire_tls_key: Option<PathBuf>,
     wire_require_tls: bool,
+    environment: Option<String>,
 }
 
 impl AppConfig {
@@ -580,6 +581,17 @@ impl AppConfig {
         // manages one when none is supplied, so requiring TLS is now a
         // standalone choice rather than something only reachable by operators
         // who had already obtained a certificate elsewhere.
+        let telemetry_environment = environment
+            .get(&OsString::from("PINTAIL_ENVIRONMENT"))
+            .map(|value| {
+                value
+                    .to_str()
+                    .context("PINTAIL_ENVIRONMENT must be valid UTF-8")
+                    .map(|value| value.trim().to_owned())
+            })
+            .transpose()?
+            .or(file.telemetry.environment)
+            .filter(|name| !name.trim().is_empty());
 
         Ok(Self {
             data_dir,
@@ -599,7 +611,17 @@ impl AppConfig {
             wire_tls_certificate,
             wire_tls_key,
             wire_require_tls,
+            environment: telemetry_environment,
         })
+    }
+
+    /// The error-tracking environment named by `PINTAIL_ENVIRONMENT` or the
+    /// file's `[telemetry] environment`, when either names one. Unset, the
+    /// telemetry default applies (`production`, or `development` in a debug
+    /// build).
+    #[must_use]
+    pub fn environment(&self) -> Option<&str> {
+        self.environment.as_deref()
     }
 
     /// Directory containing all durable Pintail state.
@@ -716,6 +738,14 @@ struct FileConfig {
     http: FileHttpConfig,
     wire: FileWireConfig,
     query: FileQueryConfig,
+    telemetry: FileTelemetryConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileTelemetryConfig {
+    /// The environment events are filed under in the error tracker.
+    environment: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1015,6 +1045,30 @@ mod tests {
         .expect("environment config");
         assert_eq!(configured.query_spill_limit_bytes(), 2048);
         assert_eq!(configured.global_spill_limit_bytes(), 4096);
+    }
+
+    #[test]
+    fn the_telemetry_environment_comes_from_the_environment_over_the_file() {
+        assert_eq!(
+            AppConfig::load_from(&cli(), [])
+                .expect("default")
+                .environment(),
+            None,
+            "unset leaves the telemetry default in charge"
+        );
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("pintail.toml");
+        std::fs::write(&path, "[telemetry]\nenvironment = \"staging\"\n").expect("write config");
+        let mut with_file = cli();
+        with_file.config = Some(path);
+        let from_file = AppConfig::load_from(&with_file, []).expect("file config");
+        assert_eq!(from_file.environment(), Some("staging"));
+        let overridden = AppConfig::load_from(
+            &with_file,
+            [("PINTAIL_ENVIRONMENT".into(), "eu-west".into())],
+        )
+        .expect("environment config");
+        assert_eq!(overridden.environment(), Some("eu-west"));
     }
 
     #[test]

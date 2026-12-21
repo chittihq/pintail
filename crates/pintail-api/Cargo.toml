@@ -13,6 +13,7 @@ failpoints = ["pintail-failpoint/failpoints"]
 [dependencies]
 pintail-failpoint.workspace = true
 pintail-log.workspace = true
+pintail-telemetry.workspace = true
 anyhow.workspace = true
 argon2.workspace = true
 axum.workspace = true
