@@ -5,7 +5,10 @@
 //! codebase does not use - while its cost is a dependency tree in the process
 //! that has to stay running when everything else is failing.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap, hash_map::Entry},
+    time::{Duration, Instant},
+};
 
 use crate::Event;
 
@@ -130,11 +133,104 @@ fn parse_backtrace(rendered: &str) -> Vec<Frame> {
     frames
 }
 
+/// Whether Sentry receives this event at all: a panic, anything that
+/// carries a report, and an error line that somehow carries none.
+pub(crate) fn forwarded(event: &Event) -> bool {
+    event.fatal || event.report.is_some() || event.level == pintail_log::ERROR
+}
+
+/// How often one cause may send an error event. Repeats in between are
+/// counted, and the next event that is sent carries the count.
+const ERROR_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The same for warnings and info: these are counted rather than paged on,
+/// so a client stuck retrying a bad handshake costs one event in ten
+/// minutes, not one per attempt.
+const NOTICE_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Holds back repeats of one cause, keyed by its grouping. A panic is never
+/// held back.
+#[derive(Default)]
+pub(crate) struct Limiter {
+    last: HashMap<Vec<String>, (Instant, u64)>,
+}
+
+impl Limiter {
+    /// Whether `event` is sent now; if so, how many repeats of its cause
+    /// were held back since the last one sent.
+    pub(crate) fn admit(&mut self, event: &Event, now: Instant) -> Option<u64> {
+        let Some(report) = event.report.as_ref().filter(|_| !event.fatal) else {
+            return Some(0);
+        };
+        let interval = if report.level() == pintail_log::ERROR {
+            ERROR_INTERVAL
+        } else {
+            NOTICE_INTERVAL
+        };
+        match self.last.entry(report.grouping()) {
+            Entry::Vacant(entry) => {
+                entry.insert((now, 0));
+                Some(0)
+            }
+            Entry::Occupied(mut entry) => {
+                let (sent, held) = entry.get_mut();
+                if now.duration_since(*sent) < interval {
+                    *held += 1;
+                    None
+                } else {
+                    let suppressed = *held;
+                    *entry.get_mut() = (now, 0);
+                    Some(suppressed)
+                }
+            }
+        }
+    }
+}
+
+/// What an error line without a report is filed as. Its text is the local
+/// log's, so it is withheld rather than guessed safe.
+const WITHHELD: &str = "an error was logged without a report; its text stays in the node's log";
+
 /// Builds the JSON body of a Sentry envelope for one event.
-pub(crate) fn envelope(event: &Event, context: &BTreeMap<String, String>) -> String {
+///
+/// A panic carries its message and stack. Anything else carries only its
+/// [`pintail_log::Report`]: the line itself never leaves through here.
+pub(crate) fn envelope(
+    event: &Event,
+    context: &BTreeMap<String, String>,
+    environment: &str,
+    suppressed: u64,
+) -> String {
     let event_id = event.id.clone();
     let timestamp = event.at.to_rfc3339();
-    let level = if event.fatal { "fatal" } else { "error" };
+    let level = match (&event.report, event.fatal) {
+        (_, true) => "fatal",
+        (Some(report), false) => match report.level() {
+            pintail_log::ERROR => "error",
+            pintail_log::WARN => "warning",
+            _ => "info",
+        },
+        (None, false) => "error",
+    };
+    let mut tags = context.clone();
+    tags.insert("environment".to_owned(), environment.to_owned());
+    let (message, fingerprint) = match (&event.report, event.fatal) {
+        (_, true) => (event.message.clone(), None),
+        (Some(report), false) => {
+            tags.insert("code".to_owned(), report.code().to_owned());
+            if let Some(kind) = report.kind_name() {
+                tags.insert("kind".to_owned(), kind.to_owned());
+            }
+            if !report.module_name().is_empty() {
+                tags.insert("module".to_owned(), report.module_name().to_owned());
+            }
+            (report.summary().to_owned(), Some(report.grouping()))
+        }
+        (None, false) => (
+            WITHHELD.to_owned(),
+            Some(vec!["unclassified".to_owned(), "withheld".to_owned()]),
+        ),
+    };
 
     let mut payload = serde_json::json!({
         "event_id": event_id,
@@ -143,11 +239,36 @@ pub(crate) fn envelope(event: &Event, context: &BTreeMap<String, String>) -> Str
         "level": level,
         "logger": "pintail",
         "release": context.get("release"),
-        "environment": context.get("environment"),
+        "environment": environment,
         "server_name": context.get("server_name"),
-        "message": { "formatted": event.message },
-        "tags": context,
+        "message": { "formatted": message },
+        "tags": tags,
     });
+    if let Some(fingerprint) = fingerprint {
+        payload["fingerprint"] = serde_json::json!(fingerprint);
+    }
+    if let Some(report) = &event.report
+        && !report.fields().is_empty()
+    {
+        let fields = report
+            .fields()
+            .iter()
+            .map(|(name, value)| {
+                let value = match value {
+                    pintail_log::Value::U64(number) => serde_json::json!(number),
+                    pintail_log::Value::I64(number) => serde_json::json!(number),
+                    pintail_log::Value::F64(number) => serde_json::json!(number),
+                    pintail_log::Value::Bool(flag) => serde_json::json!(flag),
+                    other => serde_json::json!(other.to_string()),
+                };
+                ((*name).to_owned(), value)
+            })
+            .collect::<serde_json::Map<_, _>>();
+        payload["extra"] = serde_json::Value::Object(fields);
+    }
+    if suppressed > 0 {
+        payload["extra"]["suppressed"] = serde_json::json!(suppressed);
+    }
 
     if let Some(backtrace) = &event.backtrace {
         // Sentry renders frames oldest-first; a Rust backtrace is
@@ -188,7 +309,171 @@ pub(crate) fn envelope(event: &Event, context: &BTreeMap<String, String>) -> Str
 
 #[cfg(test)]
 mod tests {
-    use super::{Dsn, parse_backtrace};
+    use super::{Dsn, Limiter, envelope, forwarded, parse_backtrace};
+    use crate::Event;
+    use pintail_log::Report;
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, Instant},
+    };
+
+    /// Names an invented deployment would hold: none may reach Sentry.
+    const IDENTIFIERS: [&str; 7] = [
+        "shop_prod",
+        "orders",
+        "customer_email",
+        "db_7f3a9c",
+        "reporting-key",
+        "SELECT customer_email FROM orders",
+        "NoKxGroupsInCommon",
+    ];
+
+    fn event(level: u8, report: Option<Report>) -> Event {
+        Event {
+            id: "0".repeat(32),
+            at: chrono::Utc::now(),
+            level,
+            // The local line, naming everything.
+            message: "wire query failed db=shop_prod key=reporting-key db_7f3a9c table=orders \
+                      Unknown column 'customer_email': SELECT customer_email FROM orders \
+                      peer is incompatible: NoKxGroupsInCommon"
+                .to_owned(),
+            backtrace: None,
+            fatal: false,
+            report,
+            delivered: None,
+        }
+    }
+
+    fn payload(event: &Event) -> serde_json::Value {
+        let mut context = BTreeMap::new();
+        context.insert("release".to_owned(), "0.1.8".to_owned());
+        context.insert("server_name".to_owned(), "node".to_owned());
+        let body = envelope(event, &context, "staging", 0);
+        serde_json::from_str(body.lines().nth(2).expect("an event item")).expect("json")
+    }
+
+    #[test]
+    fn a_payload_carries_no_identifier_from_its_line() {
+        let reports = [
+            Report::new(
+                pintail_log::ERROR,
+                "wire.query_failed",
+                "a statement failed",
+            )
+            .kind("internal")
+            .hashed("statement", "SELECT customer_email FROM orders")
+            .hashed("database", "db_7f3a9c"),
+            Report::new(pintail_log::WARN, "wire.timeout", "a statement timed out")
+                .field("elapsed_ms", Duration::from_secs(30)),
+            Report::new(pintail_log::INFO, "tls.handshake", "a TLS handshake failed")
+                .kind("peer_incompatible"),
+            Report::new(
+                pintail_log::ERROR,
+                "schema.quarantine",
+                "table quarantined db={} table={}: {reason}",
+            ),
+            Report::recovered("cdc.reconnect", Duration::from_secs(9)),
+            Report::unclassified(
+                "cdc reconnect db={database_id} reason={error}",
+                "pintail_cdc",
+            ),
+        ];
+        for report in reports {
+            let code = report.code().to_owned();
+            let grouping = report.grouping();
+            let sent = payload(&event(report.level(), Some(report)));
+            let text = sent.to_string();
+            for identifier in IDENTIFIERS {
+                assert!(
+                    !text.contains(identifier),
+                    "{code} sent {identifier}: {text}"
+                );
+            }
+            assert_eq!(sent["environment"], "staging");
+            assert_eq!(sent["tags"]["code"], code.as_str());
+            assert_eq!(sent["fingerprint"], serde_json::json!(grouping));
+        }
+    }
+
+    #[test]
+    fn repeats_of_one_cause_are_held_back_and_counted() {
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        let timeout = || {
+            event(
+                pintail_log::WARN,
+                Some(Report::new(pintail_log::WARN, "wire.timeout", "timed out")),
+            )
+        };
+        assert_eq!(limiter.admit(&timeout(), start), Some(0));
+        assert_eq!(
+            limiter.admit(&timeout(), start + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            limiter.admit(&timeout(), start + Duration::from_secs(2)),
+            None
+        );
+        // Another cause is not held back by the first.
+        let failed = event(
+            pintail_log::ERROR,
+            Some(Report::new(
+                pintail_log::ERROR,
+                "wire.query_failed",
+                "failed",
+            )),
+        );
+        assert_eq!(
+            limiter.admit(&failed, start + Duration::from_secs(2)),
+            Some(0)
+        );
+        assert_eq!(
+            limiter.admit(&failed, start + Duration::from_secs(13)),
+            Some(0)
+        );
+        // Past the interval the next one goes, carrying the count.
+        assert_eq!(
+            limiter.admit(&timeout(), start + Duration::from_secs(601)),
+            Some(2)
+        );
+        // Errors without a report and panics are never held back.
+        let uncoded = event(pintail_log::ERROR, None);
+        assert_eq!(limiter.admit(&uncoded, start), Some(0));
+        assert_eq!(limiter.admit(&uncoded, start), Some(0));
+    }
+
+    #[test]
+    fn levels_follow_the_report_and_an_uncoded_error_is_withheld() {
+        let warning = payload(&event(
+            pintail_log::WARN,
+            Some(Report::new(
+                pintail_log::WARN,
+                "wire.timeout",
+                "a statement timed out",
+            )),
+        ));
+        assert_eq!(warning["level"], "warning");
+        let recovered = payload(&event(
+            pintail_log::INFO,
+            Some(Report::recovered("cdc.reconnect", Duration::from_secs(3))),
+        ));
+        assert_eq!(recovered["level"], "info");
+        assert_eq!(recovered["extra"]["after_ms"], 3000);
+
+        let uncoded = event(pintail_log::ERROR, None);
+        assert!(forwarded(&uncoded));
+        let sent = payload(&uncoded).to_string();
+        for identifier in IDENTIFIERS {
+            assert!(
+                !sent.contains(identifier),
+                "withheld line sent {identifier}"
+            );
+        }
+        // A plain info or warn line is the local log's business only.
+        assert!(!forwarded(&event(pintail_log::WARN, None)));
+        assert!(!forwarded(&event(pintail_log::INFO, None)));
+    }
 
     #[test]
     fn a_dsn_becomes_an_envelope_url() {

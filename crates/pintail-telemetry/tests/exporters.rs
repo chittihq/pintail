@@ -113,7 +113,8 @@ fn errors_and_panics_reach_both_exporters_with_a_stack_trace() {
         "both exporters should be enabled: {summary}",
     );
 
-    pintail_log::log_error!("replication stalled on table orders");
+    let table = "orders";
+    pintail_log::log_error!("replication stalled on table {table}");
 
     // Logtail receives every level, as a batched JSON array.
     let batch = logtail_rx
@@ -145,11 +146,21 @@ fn errors_and_panics_reach_both_exporters_with_a_stack_trace() {
         "sentry request must carry its auth header: {:?}",
         envelope.headers,
     );
+    // Sentry gets the call site's template, never the line's values: the
+    // table name stays in the node's own log (and in Logtail, above).
     assert!(
         envelope
             .body
-            .contains("replication stalled on table orders")
+            .contains("replication stalled on table {table}"),
+        "sentry is told the template: {}",
+        envelope.body,
     );
+    assert!(
+        !envelope.body.contains("orders"),
+        "sentry must not receive the table name: {}",
+        envelope.body,
+    );
+    assert!(envelope.body.contains("\"environment\":\"test-suite\""));
 
     // The crash path. A panic on another thread must produce a fatal event
     // carrying real frames, and must be delivered before the panic returns.

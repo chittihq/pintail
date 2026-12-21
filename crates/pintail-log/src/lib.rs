@@ -39,13 +39,30 @@
 )]
 use std::sync::OnceLock;
 
+mod report;
+
+pub use report::{Context, Report, Value, fingerprint};
+
+/// One line on its way to the sink.
+#[derive(Clone, Copy, Debug)]
+pub struct Line<'a> {
+    /// The line's level.
+    pub level: u8,
+    /// The full line, as written to stderr. For the local log and for log
+    /// shipping the operator configured; never for an error tracker.
+    pub message: &'a str,
+    /// What an error tracker may receive about it: present on every line
+    /// written by `log_error!`, `report!` or [`Report::emit`].
+    pub report: Option<&'a Report>,
+}
+
 /// A destination for log lines beyond stderr.
 ///
 /// Registered once at startup by the binary. Kept as a plain function pointer
 /// so this crate keeps its zero-dependency property: shipping lines to Sentry
 /// or Logtail needs an HTTP client and a runtime, and neither belongs in the
 /// crate every engine crate depends on.
-pub type Sink = fn(level: u8, message: &str);
+pub type Sink = fn(line: &Line<'_>);
 
 static SINK: OnceLock<Sink> = OnceLock::new();
 
@@ -116,6 +133,11 @@ pub fn emit(message: &str) {
 /// stderr that cannot be written to is ignored: a log line must never be
 /// what stops the work it describes.
 pub fn emit_at(level: u8, message: &str) {
+    emit_line(level, message, None);
+}
+
+/// [`emit_at`], with the report that describes the line to the sink.
+pub fn emit_line(level: u8, message: &str, report: Option<&Report>) {
     use std::io::Write as _;
     // Lines queued before this one are written before it: a line written
     // at once never overtakes a deferred line that was logged first.
@@ -126,7 +148,11 @@ pub fn emit_at(level: u8, message: &str) {
     line.push('\n');
     let _ = std::io::stderr().lock().write_all(line.as_bytes());
     if let Some(sink) = SINK.get() {
-        sink(level, message);
+        sink(&Line {
+            level,
+            message,
+            report,
+        });
     }
 }
 
@@ -279,7 +305,11 @@ pub fn flush_deferred() {
     if let Some(sink) = SINK.get() {
         IN_FLUSH.with(|in_flush| in_flush.set(true));
         for (level, line) in &lines {
-            sink(*level, line);
+            sink(&Line {
+                level: *level,
+                message: line,
+                report: None,
+            });
         }
         IN_FLUSH.with(|in_flush| in_flush.set(false));
     }
@@ -292,11 +322,19 @@ std::thread_local! {
 }
 
 /// Logs a failure. Always emitted.
+///
+/// The sink receives an unclassified [`Report`] beside the line: the format
+/// string and the module, never the values. A failure worth its own code
+/// uses [`report!`] instead.
 #[macro_export]
 macro_rules! log_error {
-    ($($arg:tt)*) => {
+    ($template:literal $($rest:tt)*) => {
         if $crate::enabled($crate::ERROR) {
-            $crate::emit_at($crate::ERROR, &format!($($arg)*));
+            $crate::emit_line(
+                $crate::ERROR,
+                &format!($template $($rest)*),
+                Some(&$crate::Report::unclassified($template, module_path!())),
+            );
         }
     };
 }
@@ -356,9 +394,15 @@ mod tests {
     /// by prefix.
     static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    fn record(_level: u8, message: &str) {
-        SEEN.lock().unwrap().push(message.to_owned());
+    fn record(line: &super::Line<'_>) {
+        SEEN.lock().unwrap().push(line.message.to_owned());
+        if let Some(report) = line.report {
+            REPORTS.lock().unwrap().push(report.clone());
+        }
     }
+
+    /// Every report any test emitted, as the sink received it.
+    static REPORTS: Mutex<Vec<super::Report>> = Mutex::new(Vec::new());
 
     /// Installs [`record`]. Every test installs the same function, so
     /// whichever test runs first in the process wins and the rest find it in
@@ -384,6 +428,26 @@ mod tests {
             assert!(waited.elapsed() < Duration::from_secs(10), "{what}");
             std::thread::sleep(Duration::from_micros(100));
         }
+    }
+
+    #[test]
+    fn an_error_line_hands_the_sink_its_template_not_its_values() {
+        install_sink();
+        let table = "orders_secret";
+        crate::log_error!("report probe table={table} failed: {}", "boom");
+        assert!(
+            seen_with("report probe ")
+                .contains(&"report probe table=orders_secret failed: boom".to_owned())
+        );
+        let reports = REPORTS.lock().unwrap();
+        let report = reports
+            .iter()
+            .find(|report| report.summary().starts_with("report probe "))
+            .expect("the sink received the report");
+        assert_eq!(report.summary(), "report probe table={table} failed: {}");
+        assert_eq!(report.code(), "unclassified");
+        assert!(!report.forwarded_text().contains("orders_secret"));
+        assert!(!report.forwarded_text().contains("boom"));
     }
 
     #[test]

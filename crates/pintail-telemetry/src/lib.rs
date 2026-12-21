@@ -21,10 +21,10 @@
 //!
 //! | Variable | Effect |
 //! |---|---|
-//! | `PINTAIL_SENTRY_DSN` | Enables Sentry. Errors and panics only. |
+//! | `PINTAIL_SENTRY_DSN` | Enables Sentry. Reports and panics only. |
 //! | `PINTAIL_LOGTAIL_ENDPOINT` | Better Stack ingest URL. |
 //! | `PINTAIL_LOGTAIL_TOKEN` | Better Stack source token. |
-//! | `PINTAIL_ENVIRONMENT` | Tag on every event. Defaults to `unknown`. |
+//! | `PINTAIL_ENVIRONMENT` | Sentry environment and tag on every event; `[telemetry] environment` in the config file. Defaults to `production` (`development` in a debug build). |
 //! | `PINTAIL_RELEASE` | Tag on every event. Defaults to the crate version. |
 //!
 //! # What is never sent
@@ -33,13 +33,21 @@
 //! rules carry identifiers and counts rather than DSNs, key secrets, invite
 //! tokens, OAuth codes, JWTs or row values. The credentials configured here
 //! are never logged, and a malformed one is reported without echoing it.
+//!
+//! Sentry receives less than that: never a log line, only the
+//! [`pintail_log::Report`] beside it - a code, a fixed summary, and numbers,
+//! words and hashes. No statement text, database, table or column name, or
+//! key reaches it; those stay in the local log. The code (and a coarse kind)
+//! is the event's fingerprint, so one cause is one issue however many
+//! tables or statements it strikes. Logtail, the operator's own log
+//! shipping, receives the full lines.
 
 mod sentry;
 
 use std::{
     collections::BTreeMap,
     sync::{
-        OnceLock,
+        OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
@@ -81,6 +89,9 @@ pub(crate) struct Event {
     pub(crate) message: String,
     pub(crate) backtrace: Option<String>,
     pub(crate) fatal: bool,
+    /// What Sentry may receive about this line. A line without one reaches
+    /// Sentry only if it is an error, and then with its text withheld.
+    pub(crate) report: Option<pintail_log::Report>,
     /// Signalled once this event has been through the exporters. Only a panic
     /// sets it: everything else is fire-and-forget.
     pub(crate) delivered: Option<SyncSender<()>>,
@@ -111,18 +122,63 @@ fn identifier() -> String {
         })
 }
 
+/// The environment every event is filed under.
+static ENVIRONMENT: RwLock<String> = RwLock::new(String::new());
+
+/// The environment a node reports when nothing names one: explicit, so an
+/// unconfigured deployment is never filed under `unknown`.
+#[must_use]
+pub const fn default_environment() -> &'static str {
+    if cfg!(debug_assertions) {
+        "development"
+    } else {
+        "production"
+    }
+}
+
+/// The environment events are filed under: the last
+/// [`set_environment`], else `PINTAIL_ENVIRONMENT`, else
+/// [`default_environment`].
+#[must_use]
+pub fn environment() -> String {
+    let configured = ENVIRONMENT
+        .read()
+        .map(|name| name.clone())
+        .unwrap_or_default();
+    if configured.is_empty() {
+        variable("PINTAIL_ENVIRONMENT").unwrap_or_else(|| default_environment().to_owned())
+    } else {
+        configured
+    }
+}
+
+/// Sets the environment, once the configuration has been read. Telemetry
+/// starts before the configuration so a failing boot is still reported;
+/// the events before this call carry the environment variable's value or
+/// the default. An empty name is ignored.
+pub fn set_environment(name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    if let Ok(mut environment) = ENVIRONMENT.write() {
+        name.clone_into(&mut environment);
+    }
+}
+
 /// The sink handed to [`pintail_log`]. Never blocks.
-fn sink(level: u8, message: &str) {
+fn sink(line: &pintail_log::Line<'_>) {
     let Some(sender) = SENDER.get() else {
         return;
     };
     let event = Event {
         id: identifier(),
         at: Utc::now(),
-        level,
-        message: message.to_owned(),
+        level: line.level,
+        message: line.message.to_owned(),
         backtrace: None,
         fatal: false,
+        report: line.report.cloned(),
         delivered: None,
     };
     match sender.try_send(event) {
@@ -182,11 +238,9 @@ pub fn init() -> String {
         return "telemetry off".to_owned();
     }
 
+    // The environment is not here: the configuration file can set it after
+    // this point, so it is read per event ([`environment`]).
     let mut context = BTreeMap::new();
-    context.insert(
-        "environment".to_owned(),
-        variable("PINTAIL_ENVIRONMENT").unwrap_or_else(|| "unknown".to_owned()),
-    );
     // PINTAIL_BUILD_VERSION is what a deployment already sets to the tag it
     // pulled, so a release that never set PINTAIL_RELEASE still says which
     // build it is. The crate version is the last resort and the least
@@ -285,6 +339,7 @@ fn report_panic(message: &str, backtrace: String) {
         message: message.to_owned(),
         backtrace: Some(backtrace),
         fatal: true,
+        report: None,
         delivered: Some(acknowledged),
     };
     // A full queue must not swallow the crash: this is the one event worth
@@ -311,6 +366,7 @@ fn export_forever(config: &Config, receiver: &Receiver<Event>) {
     };
 
     let mut batch: Vec<Event> = Vec::with_capacity(BATCH_SIZE);
+    let mut limiter = crate::sentry::Limiter::default();
     loop {
         // A fatal event short-circuits the batch: its sender is blocked
         // waiting, and the process may not survive to the next tick.
@@ -319,16 +375,16 @@ fn export_forever(config: &Config, receiver: &Receiver<Event>) {
                 let urgent = event.fatal || event.delivered.is_some();
                 batch.push(event);
                 if urgent || batch.len() >= BATCH_SIZE {
-                    runtime.block_on(flush(config, &client, &mut batch));
+                    runtime.block_on(flush(config, &client, &mut batch, &mut limiter));
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if !batch.is_empty() {
-                    runtime.block_on(flush(config, &client, &mut batch));
+                    runtime.block_on(flush(config, &client, &mut batch, &mut limiter));
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                runtime.block_on(flush(config, &client, &mut batch));
+                runtime.block_on(flush(config, &client, &mut batch, &mut limiter));
                 return;
             }
         }
@@ -336,10 +392,16 @@ fn export_forever(config: &Config, receiver: &Receiver<Event>) {
 }
 
 /// Sends one batch to whichever exporters are configured.
-async fn flush(config: &Config, client: &reqwest::Client, batch: &mut Vec<Event>) {
+async fn flush(
+    config: &Config,
+    client: &reqwest::Client,
+    batch: &mut Vec<Event>,
+    limiter: &mut crate::sentry::Limiter,
+) {
     if batch.is_empty() {
         return;
     }
+    let environment = environment();
     if let (Some(endpoint), Some(token)) = (&config.logtail_endpoint, &config.logtail_token) {
         let lines = batch
             .iter()
@@ -353,7 +415,7 @@ async fn flush(config: &Config, client: &reqwest::Client, batch: &mut Vec<Event>
                         _ => "info",
                     },
                     "message": event.message,
-                    "environment": config.context.get("environment"),
+                    "environment": environment,
                     "release": config.context.get("release"),
                 })
             })
@@ -372,11 +434,11 @@ async fn flush(config: &Config, client: &reqwest::Client, batch: &mut Vec<Event>
     }
 
     if let Some(dsn) = &config.dsn {
-        for event in batch
-            .iter()
-            .filter(|event| event.level == pintail_log::ERROR)
-        {
-            let body = crate::sentry::envelope(event, &config.context);
+        for event in batch.iter().filter(|event| crate::sentry::forwarded(event)) {
+            let Some(suppressed) = limiter.admit(event, std::time::Instant::now()) else {
+                continue;
+            };
+            let body = crate::sentry::envelope(event, &config.context, &environment, suppressed);
             let sent = client
                 .post(dsn.envelope_url())
                 .header("X-Sentry-Auth", dsn.auth_header())
