@@ -3871,6 +3871,32 @@ impl Execution {
     }
 }
 
+/// A filter straight over a scan, whose subqueries have just become
+/// literals, gives the scan what it can now apply itself
+/// ([`crate::optimizer::sink_resolved_conjuncts`]); the filter goes when
+/// nothing is left of it.
+fn sink_filter_into_scan(plan: &mut PhysicalPlan) {
+    let PhysicalPlan::Filter { input, predicate } = std::mem::replace(plan, PhysicalPlan::Empty)
+    else {
+        return;
+    };
+    *plan = match *input {
+        PhysicalPlan::Scan(mut scan) => {
+            match crate::optimizer::sink_resolved_conjuncts(&mut scan, predicate) {
+                None => PhysicalPlan::Scan(scan),
+                Some(predicate) => PhysicalPlan::Filter {
+                    input: Box::new(PhysicalPlan::Scan(scan)),
+                    predicate,
+                },
+            }
+        }
+        input => PhysicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        },
+    };
+}
+
 #[allow(clippy::too_many_lines)]
 fn resolve_plan_subqueries(
     plan: &mut PhysicalPlan,
@@ -4157,6 +4183,7 @@ fn resolve_plan_subqueries(
                 collation,
                 query_spill,
             )?;
+            let held_subquery = crate::optimizer::expression_contains_subquery(predicate);
             resolve_expr_subqueries(
                 predicate,
                 provider,
@@ -4166,6 +4193,9 @@ fn resolve_plan_subqueries(
                 collation,
                 query_spill,
             )?;
+            if held_subquery && matches!(**input, PhysicalPlan::Scan(_)) {
+                sink_filter_into_scan(plan);
+            }
         }
         PhysicalPlan::JsonTable { input, apply } => {
             resolve_plan_subqueries(

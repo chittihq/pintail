@@ -3003,6 +3003,41 @@ fn and_expr(left: BoundExpr, right: BoundExpr) -> BoundExpr {
     }
 }
 
+/// Hands a scan the conjuncts of the filter above it that its uncorrelated
+/// subqueries kept out of it, once execution has made those subqueries
+/// literals, and gives back what is left for the filter.
+///
+/// The optimizer pushes `col = 'x'` into the scan, where storage applies
+/// it and skips what it cannot match, but leaves `col = (SELECT ...)` above
+/// as a filter over every row: the subquery's value is not known until the
+/// execution runs it. When it has run, the conjunct is the literal
+/// comparison the optimizer would have pushed, and the same rule pushes it
+/// now: free of subqueries and reading this scan's table alone. Anything
+/// else, a dependent subquery among it, stays in the filter.
+pub(crate) fn sink_resolved_conjuncts(scan: &mut Scan, predicate: BoundExpr) -> Option<BoundExpr> {
+    // Recursive working tables replay in-memory deltas that never see
+    // storage predicates, as `push_conjunct` says.
+    if scan.table.database_id == pintail_catalog::DatabaseId::new(u64::MAX)
+        && scan.table.input.is_none()
+    {
+        return Some(predicate);
+    }
+    let table = table_key(&scan.table);
+    let mut residual = Vec::new();
+    for conjunct in split_conjunction(predicate) {
+        let tables = referenced_tables(&conjunct);
+        if !expression_contains_subquery(&conjunct) && tables.len() == 1 && tables.contains(&table)
+        {
+            if !scan.predicates.contains(&conjunct) {
+                scan.predicates.push(conjunct);
+            }
+        } else {
+            residual.push(conjunct);
+        }
+    }
+    residual.into_iter().reduce(and_expr)
+}
+
 fn push_conjunct(plan: &mut LogicalPlan, predicate: &BoundExpr) -> bool {
     // A subquery surviving to this point is dependent (uncorrelated ones
     // were materialized during logical planning), and dependent resolution
@@ -4251,7 +4286,7 @@ fn collect_expr_columns(expr: &BoundExpr, columns: &mut BTreeSet<ColumnKey>) {
     }
 }
 
-fn expression_contains_subquery(expr: &BoundExpr) -> bool {
+pub(crate) fn expression_contains_subquery(expr: &BoundExpr) -> bool {
     match &expr.kind {
         BoundExprKind::ScalarSubquery(_)
         | BoundExprKind::ExistsSubquery { .. }
