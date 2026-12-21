@@ -113,6 +113,9 @@ async function publishedPort(container: string, port: number): Promise<number> {
 }
 
 async function waitForMysql(host: string, port: number, user: string, password: string, database?: string) {
+  // The last refusal is the only clue to why a server that says it is ready
+  // never answered: keep it for the timeout message.
+  let last = 'no attempt finished'
   for (let attempt = 0; attempt < 240; attempt += 1) {
     try {
       const connection = await mysql.createConnection({
@@ -128,11 +131,12 @@ async function waitForMysql(host: string, port: number, user: string, password: 
       })
       await connection.query('SELECT 1')
       return connection
-    } catch {
+    } catch (error) {
+      last = error instanceof Error ? `${(error as { code?: string }).code ?? error.name}: ${error.message}` : String(error)
       await Bun.sleep(500)
     }
   }
-  throw new Error(`${host}:${port} did not answer as MySQL in time`)
+  throw new Error(`${host}:${port} did not answer as MySQL in time; last error: ${last}`)
 }
 
 async function api<T>(
@@ -286,7 +290,9 @@ async function main() {
     // of why the server never answered: keep its state and log tail here.
     const state = await docker('inspect', '--format', '{{json .State}}', MYSQL_NAME).catch(() => undefined)
     const logs = await command(['docker', 'logs', '--tail', '80', MYSQL_NAME], { quiet: true }).catch(() => undefined)
+    const ports = await docker('port', MYSQL_NAME).catch(() => undefined)
     log(`source container state: ${state?.stdout ?? 'unavailable'}`)
+    log(`source container ports: ${ports?.stdout.replace(/\n/g, '; ') ?? 'unavailable'}`)
     log(`source container log tail:\n${[logs?.stdout, logs?.stderr].filter(Boolean).join('\n') || 'unavailable'}`)
     throw error
   })
