@@ -1861,6 +1861,7 @@ impl Backend {
         recorded: Option<RecordedStatement>,
         started: std::time::Instant,
         outcome: Result<usize, &QueryError>,
+        interrupted: Option<&crate::interruption::InterruptDiagnostics>,
     ) {
         let Some(recorded) = recorded else {
             return;
@@ -1904,10 +1905,18 @@ impl Backend {
                     recorded.shape
                 );
                 match crate::reporting::query_failure(error) {
-                    Some(report) => report
-                        .hashed("statement", &recorded.shape)
-                        .hashed("database", &database_id)
-                        .emit(&line),
+                    Some(report) => {
+                        let report = report
+                            .hashed("statement", &recorded.shape)
+                            .hashed("database", &database_id);
+                        // What an interrupted statement was doing, as
+                        // numbers, flags, words and hashes.
+                        match interrupted {
+                            Some(interrupted) => report.context(interrupted),
+                            None => report,
+                        }
+                        .emit(&line);
+                    }
                     None => pintail_log::log_info!("{line}"),
                 }
             }
@@ -2254,7 +2263,12 @@ impl Backend {
         // Recorded on both outcomes: a query that failed is the one an
         // operator most wants to find, and logging only successes would hide
         // exactly the sessions worth investigating.
-        self.record_query(recorded, started, settled.rows.as_ref().copied());
+        self.record_query(
+            recorded,
+            started,
+            settled.rows.as_ref().copied(),
+            settled.interrupted.as_deref(),
+        );
     }
 
     /// Writes the pending statement trace, once its response is encoded.

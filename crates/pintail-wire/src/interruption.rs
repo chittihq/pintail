@@ -302,6 +302,110 @@ impl InterruptDiagnostics {
     }
 }
 
+/// The report's fields: numbers, flags, fixed words and hashes only. The
+/// per-table and per-operator lists are folded into totals and the
+/// largest entry, since a field's name is fixed.
+impl pintail_log::Context for InterruptDiagnostics {
+    fn fields(&self) -> Vec<(&'static str, pintail_log::Value)> {
+        use pintail_log::Value;
+        let times = &self.operators;
+        let mut fields = vec![
+            ("cause", Value::Word(self.cause.as_str())),
+            (
+                "statement_fingerprint",
+                Value::Hash(self.statement_fingerprint),
+            ),
+            ("plan_complete", Value::Bool(self.plan_complete)),
+            ("elapsed_us", Value::U64(self.elapsed_us)),
+            ("scan_us", Value::U64(times.scan_us)),
+            ("filter_us", Value::U64(times.filter_us)),
+            ("join_us", Value::U64(times.join_us)),
+            ("aggregate_us", Value::U64(times.aggregate_us)),
+            ("sort_us", Value::U64(times.sort_us)),
+            ("other_us", Value::U64(times.other_us)),
+            ("construction_us", Value::U64(self.construction_us)),
+            ("rows_scanned", Value::U64(self.rows_scanned)),
+            ("peak_reserved_bytes", Value::U64(self.peak_reserved_bytes)),
+            ("spill_files", Value::U64(self.spill_files)),
+            ("spill_bytes", Value::U64(self.spill_bytes)),
+            ("concurrent_statements", self.concurrent_statements.into()),
+            ("tables", self.tables.len().into()),
+            (
+                "memtable_rows",
+                Value::U64(self.tables.iter().map(|table| table.memtable_rows).sum()),
+            ),
+            (
+                "blocks_read",
+                Value::U64(self.tables.iter().map(|table| table.blocks_read).sum()),
+            ),
+            (
+                "blocks_skipped",
+                Value::U64(self.tables.iter().map(|table| table.blocks_pruned).sum()),
+            ),
+            (
+                "largest_table_rows",
+                Value::U64(
+                    self.tables
+                        .iter()
+                        .map(|table| table.rows)
+                        .max()
+                        .unwrap_or(0),
+                ),
+            ),
+        ];
+        if let Some(plan) = self.plan_fingerprint {
+            fields.push(("plan_fingerprint", Value::Hash(plan)));
+        }
+        if let Some(limit) = self.limit_ms {
+            fields.push(("limit_ms", Value::U64(limit)));
+        }
+        if let Some(age) = self.replica_age_ms {
+            fields.push(("replica_age_ms", Value::U64(age)));
+        }
+        if let Some((phase, micros)) = self.phases_us.last() {
+            fields.push(("last_phase", Value::Word(phase)));
+            fields.push(("last_phase_us", Value::U64(*micros)));
+        }
+        if let Some(largest) = self.largest.first() {
+            fields.push(("largest_operator", Value::Word(fixed_kind(&largest.kind))));
+            fields.push(("largest_operator_rows", Value::U64(largest.rows)));
+        }
+        fields
+    }
+}
+
+/// An operator kind as a word from the plan's fixed vocabulary.
+fn fixed_kind(kind: &str) -> &'static str {
+    const KINDS: [&str; 21] = [
+        "CrossJoin",
+        "Derived",
+        "Distinct",
+        "Empty",
+        "Filter",
+        "HashAggregate",
+        "HashJoin",
+        "JsonTable",
+        "KeyLookupJoin",
+        "KeyRuns",
+        "Lateral",
+        "Limit",
+        "NestedLoopJoin",
+        "OneRow",
+        "Project",
+        "Recursive",
+        "Scan",
+        "SetOp",
+        "Sort",
+        "UnionAll",
+        "Window",
+    ];
+    KINDS
+        .iter()
+        .find(|known| **known == kind)
+        .copied()
+        .unwrap_or("other")
+}
+
 impl fmt::Display for InterruptDiagnostics {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.line())
@@ -456,6 +560,23 @@ mod tests {
         ] {
             assert!(line.contains(part), "{part} missing from {line}");
         }
+        let fields = pintail_log::Context::fields(&diagnostics);
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value)
+        };
+        assert_eq!(field("cause"), Some(pintail_log::Value::Word("timeout")));
+        assert_eq!(field("memtable_rows"), Some(pintail_log::Value::U64(5)));
+        assert_eq!(
+            field("last_phase"),
+            Some(pintail_log::Value::Word("started"))
+        );
+        assert_eq!(
+            field("largest_operator"),
+            Some(pintail_log::Value::Word("Scan"))
+        );
         let context = diagnostics.context();
         assert_eq!(context["cause"], "timeout");
         assert_eq!(context["tables"][0]["memtable_rows"], 5);
