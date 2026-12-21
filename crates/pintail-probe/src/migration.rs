@@ -179,6 +179,14 @@ pub(crate) fn judge_column_change(
         );
         return change;
     }
+    // An ENUM stores its label here, which is the text MySQL converts it to:
+    // a VARCHAR or TEXT that holds every label leaves every row as it was.
+    if before.family == Family::Enumeration && after.family == Family::Text && !after.fixed_width {
+        if let Some((detail, check)) = enumeration_to_text(previous, refreshed, &after) {
+            change.refuse(reason(detail), check);
+        }
+        return change;
+    }
     if before.family != after.family {
         change.refuse(
             reason(format!(
@@ -202,6 +210,46 @@ pub(crate) fn judge_column_change(
         change.refuse(detail.0, detail.1);
     }
     change
+}
+
+/// Why an ENUM redeclared as variable-width text may have rewritten stored
+/// values, and the condition that rules it out; `None` when every member
+/// fits the new declaration, so no stored label can have changed.
+///
+/// MySQL converts each row to its label, and the empty label of an invalid
+/// value to the empty string. The mirror already stores those labels, so
+/// the only rewrite is a label longer than the text now holds - truncated
+/// at the source, left whole here.
+fn enumeration_to_text(
+    previous: &SourceColumn,
+    refreshed: &SourceColumn,
+    after: &Declaration,
+) -> Option<(String, Option<StoredValueCheck>)> {
+    let converted = || {
+        format!(
+            "changed from {} to {}, which converts every stored value",
+            previous.mysql_column_type, refreshed.mysql_column_type
+        )
+    };
+    let Some(members) = pintail_types::declaration_labels(&previous.mysql_column_type, "enum")
+    else {
+        return Some((converted(), None));
+    };
+    // The same reading of a text's capacity a narrowing gets: the same
+    // character set, one whose encoding is never longer than UTF-8.
+    let Some(check) = fits_check(previous, refreshed, after) else {
+        return Some((converted(), None));
+    };
+    let longer = members
+        .into_iter()
+        .find(|member| !check.admits(&pintail_types::Value::Utf8(member.clone())))?;
+    Some((
+        format!(
+            "changed from {} to {}, which truncates the member {longer}",
+            previous.mysql_column_type, refreshed.mysql_column_type
+        ),
+        Some(check),
+    ))
 }
 
 /// The condition under which a narrower declaration of the same family
@@ -923,6 +971,36 @@ mod tests {
             &column("enum", "enum('draft','sent')"),
             &column("enum", "enum('pending','sent')"),
         ));
+    }
+
+    #[test]
+    fn enum_becomes_text_that_holds_every_member() {
+        // ENUM('pending','active','closed') -> VARCHAR(50) left every row's
+        // label as it was; -> VARCHAR(4) truncated 'pending' to 'pend'.
+        let status = text("enum", "enum('pending','active','closed')", "utf8mb4");
+        assert!(adopts(&status, &text("varchar", "varchar(50)", "utf8mb4")));
+        assert!(adopts(&status, &text("text", "text", "utf8mb4")));
+        let narrow = judge_column_change(&status, &text("varchar", "varchar(4)", "utf8mb4"));
+        assert!(
+            narrow
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("truncates the member pending")),
+            "{:?}",
+            narrow.reason
+        );
+        assert_eq!(
+            narrow.checks,
+            Some(vec![StoredValueCheck::TextFits {
+                characters: Some(4),
+                bytes: u64::MAX,
+            }])
+        );
+        // Fixed width pads, another character set re-encodes, and a number
+        // is a conversion: none of them is read as the label.
+        assert!(!adopts(&status, &text("char", "char(50)", "utf8mb4")));
+        assert!(!adopts(&status, &text("varchar", "varchar(50)", "utf16")));
+        assert!(!adopts(&status, &column("int", "int")));
     }
 
     #[test]
