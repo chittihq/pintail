@@ -16,6 +16,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Wire `caching_sha2_password` full authentication decrypts the client's
+  RSA-encrypted password with constant-time, blinded arithmetic (rsa 0.10,
+  RUSTSEC-2023-0071). Older builds ran that decryption with timing that
+  depended on the private key, on input any client could send before
+  logging in. jsonwebtoken moves to 12.0, which removes the last rsa 0.9
+  copy; it was only ever used for HS256.
 - The dashboard runs on `nuxt` 4.6.4, for the advisories published
   against 4.6.2 (path checks bypassed by dot segments and encoded
   slashes, unhandled server-rendering errors exposed, island path
@@ -69,6 +75,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A MySQL client set to `caching_sha2_password` (for example
+  `mysql --default-auth=caching_sha2_password`) can log in: the server
+  switches it to that plugin instead of failing the handshake with client
+  error 2000, and over plaintext it completes full authentication with
+  `--get-server-public-key`.
 - A source restart, stop or crash is reported as one interrupted warning
   and one recovered event (codes `cdc.reconnect`, `cdc.reprobe` or
   `cdc.resnapshot`, with down time, failed cycles, peak lag and whether the
