@@ -16,6 +16,7 @@ mod metadata_health;
 mod metrics;
 mod oauth;
 mod optimizations;
+mod outage;
 mod vitals;
 mod wire_certificate;
 

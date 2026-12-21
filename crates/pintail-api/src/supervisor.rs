@@ -23,6 +23,49 @@ use crate::{
 
 const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Open source outages, one per database at most.
+static OUTAGES: LazyLock<crate::outage::Outages> = LazyLock::new(crate::outage::Outages::default);
+
+/// Why a cycle failed, and whether the cause was only that the source could
+/// not be reached - which the next cycle retries from the checkpoint, and
+/// which is reported as one outage rather than an error per cycle.
+struct CycleError {
+    message: String,
+    /// The report code when the source was unreachable: what the cycle was
+    /// doing when it lost the source (`cdc.reconnect`, `cdc.reprobe` or
+    /// `cdc.resnapshot`). `None` for every other failure.
+    unavailable: Option<&'static str>,
+}
+
+impl From<String> for CycleError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unavailable: None,
+        }
+    }
+}
+
+impl CycleError {
+    fn source(message: String, source_unavailable: bool) -> Self {
+        Self {
+            message,
+            unavailable: source_unavailable.then_some("cdc.reconnect"),
+        }
+    }
+
+    fn cdc(error: &pintail_cdc::CdcError) -> Self {
+        Self {
+            message: display(error),
+            unavailable: error.source_unavailable().then_some(match error {
+                pintail_cdc::CdcError::Probe(_) => "cdc.reprobe",
+                pintail_cdc::CdcError::Snapshot(_) => "cdc.resnapshot",
+                _ => "cdc.reconnect",
+            }),
+        }
+    }
+}
+
 /// How long one replication cycle may run before it returns at its next
 /// commit. A source written faster than it is applied has no end of binlog
 /// to reach, so an unbounded cycle ran for as long as the backlog lasted:
@@ -450,6 +493,18 @@ async fn supervise_database(
                 let _ = metadata.set_database_replication_state(&database.id, kind, &now);
             }
             state.record_replication_cycle(rows, true);
+            // A cycle that returned before its budget ran out stopped because
+            // the stream had nothing more to give it: it read to the source's
+            // end of log, or, polling, it finished its pass.
+            let caught_up = cycle_started.elapsed() < CYCLE_BUDGET;
+            if let Some(report) =
+                OUTAGES.succeeded(&database.id, std::time::Instant::now(), caught_up)
+            {
+                state.publish_reported(
+                    ApiEvent::database(report.kind, &database.id, report.message),
+                    Some(report.report.hashed("database", &database.id)),
+                );
+            }
             if rows > 0 {
                 state.publish(ApiEvent::database(
                     "replication.progress",
@@ -458,7 +513,10 @@ async fn supervise_database(
                 ));
             }
         }
-        Some(Err(error)) => {
+        Some(Err(CycleError {
+            message: error,
+            unavailable,
+        })) => {
             if let Ok(metadata) = state.metadata() {
                 let now = Utc::now().to_rfc3339();
                 let _ = metadata.finish_sync_run(
@@ -472,10 +530,39 @@ async fn supervise_database(
                 let _ = metadata.fail_database_job(&database.id, &error, &now);
             }
             state.record_replication_cycle(0, false);
-            state.publish(ApiEvent::database("replication.error", &database.id, error));
+            report_failed_cycle(state, &database.id, error, unavailable);
         }
     }
     followed
+}
+
+/// A failure the source caused by being unreachable belongs to its outage,
+/// which reports itself once; any other failure is an error every time.
+fn report_failed_cycle(
+    state: &ApiState,
+    database_id: &str,
+    error: String,
+    unavailable: Option<&'static str>,
+) {
+    let Some(code) = unavailable else {
+        state.publish(ApiEvent::database("replication.error", database_id, error));
+        return;
+    };
+    match OUTAGES.source_unavailable(
+        database_id,
+        code,
+        &error,
+        std::time::Instant::now(),
+        crate::outage::escalate_after(),
+    ) {
+        Some(notice) => state.publish_reported(
+            ApiEvent::database(notice.kind, database_id, notice.message),
+            Some(notice.report.hashed("database", database_id)),
+        ),
+        None => pintail_log::log_debug!(
+            "replication.retry db={database_id} source still unavailable: {error}"
+        ),
+    }
 }
 
 /// What follows every cycle once its job slot is free again.
@@ -506,7 +593,7 @@ async fn run_cycle(
     state: &ApiState,
     database: &DatabaseRecord,
     signal: &JobSignal,
-) -> Result<u64, String> {
+) -> Result<u64, CycleError> {
     let phase = std::time::Instant::now();
     let report: ProbeReport = serde_json::from_str(
         database
@@ -624,7 +711,7 @@ async fn run_cycle(
                         );
                         Ok(0)
                     }
-                    None => Err(display(error)),
+                    None => Err(CycleError::cdc(&error)),
                 },
             };
 
@@ -672,7 +759,7 @@ async fn run_cycle(
                     pintail_probe::RowCounts::Estimated,
                 )
                 .await
-                .map_err(display)?;
+                .map_err(|error| CycleError::source(display(&error), error.source_unavailable()))?;
                 let changed = targets
                     .iter()
                     .filter(|target| {
@@ -738,7 +825,9 @@ async fn run_cycle(
             // to poll, and the poller refuses an empty target list as a
             // configuration error, which this is not.
             if poll_targets.is_empty() {
-                return pool.disconnect().await.map(|()| 0).map_err(display);
+                return pool.disconnect().await.map(|()| 0).map_err(|error| {
+                    CycleError::source(display(&error), pintail_probe::source_unavailable(&error))
+                });
             }
             let cursor_overrides = records
                 .iter()
@@ -781,11 +870,15 @@ async fn run_cycle(
                         total.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX))
                     })
             })
-            .map_err(display)
+            .map_err(|error| CycleError::source(display(&error), error.source_unavailable()))
         }
-        _ => Err("database has no active replication mode".to_owned()),
+        _ => Err(CycleError::from(
+            "database has no active replication mode".to_owned(),
+        )),
     };
-    let disconnect = pool.disconnect().await.map_err(display);
+    let disconnect = pool.disconnect().await.map_err(|error| {
+        CycleError::source(display(&error), pintail_probe::source_unavailable(&error))
+    });
     match (result, disconnect) {
         (Ok(rows), Ok(())) => Ok(rows),
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),

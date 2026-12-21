@@ -656,6 +656,12 @@ impl ApiState {
     }
 
     pub(crate) fn publish(&self, event: ApiEvent) {
+        self.publish_reported(event, None);
+    }
+
+    /// [`Self::publish`], with the coded report the exporters get for its line
+    /// given by the caller, at that report's level.
+    pub(crate) fn publish_reported(&self, event: ApiEvent, given: Option<pintail_log::Report>) {
         // Every event is logged here rather than at each call site, so an
         // event kind added later is logged without anyone remembering to.
         //
@@ -665,7 +671,9 @@ impl ApiState {
         // errors used to exist solely as an SSE frame nobody received plus a
         // control-plane row written with `let _ =`, so `docker logs` showed
         // the two startup lines and nothing else.
-        let level = if event.kind.contains("error") || event.kind.contains("failed") {
+        let level = if let Some(given) = &given {
+            given.level()
+        } else if event.kind.contains("error") || event.kind.contains("failed") {
             pintail_log::ERROR
         } else if event.kind.ends_with(".progress") {
             // Emitted per replication cycle, which is every poll interval on
@@ -697,14 +705,16 @@ impl ApiState {
             // message names tables and carries the source's own error text,
             // which stay in this line. The kind is the fingerprint, so one
             // failing source is one issue, not one per table it names.
-            let report = (level == pintail_log::ERROR).then(|| {
-                pintail_log::Report::with_code(
-                    level,
-                    event.kind.clone(),
-                    "a control-plane operation failed",
-                )
-                .module(module_path!())
-                .hashed("database", scope)
+            let report = given.or_else(|| {
+                (level == pintail_log::ERROR).then(|| {
+                    pintail_log::Report::with_code(
+                        level,
+                        event.kind.clone(),
+                        "a control-plane operation failed",
+                    )
+                    .module(module_path!())
+                    .hashed("database", scope)
+                })
             });
             pintail_log::emit_line(
                 level,
