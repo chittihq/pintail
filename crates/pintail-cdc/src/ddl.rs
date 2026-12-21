@@ -25,6 +25,14 @@ pub(crate) enum AlterKind {
     /// The handler evolves in place only when every change is
     /// storage-compatible; anything else quarantines for resync.
     ModifyColumns(Vec<String>),
+    /// Column renames with redeclarations beside them: a `CHANGE` that
+    /// gives a column a new name, alone or with `MODIFY`, `RENAME COLUMN`
+    /// or a new default in the same statement, as `(old name, new name)`
+    /// pairs. The stable column IDs follow the renames, and the
+    /// redeclarations are then judged exactly as `ModifyColumns` judges
+    /// them: a `CHANGE` that restates the column's definition under a new
+    /// name stores nothing differently.
+    RenameAndModifyColumns(Vec<(String, String)>),
     /// Index/constraint-only changes with no storage impact. The handler
     /// adopts the refreshed key metadata; a changed key strategy still
     /// quarantines.
@@ -219,7 +227,8 @@ pub(crate) fn added_columns(statement: &str) -> Option<Vec<AddedColumn>> {
     Some(added)
 }
 
-/// A column an `ALTER TABLE` redeclares under its own name, as written.
+/// A column an `ALTER TABLE` redeclares, under the name it leaves the
+/// column with, as written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ModifiedColumn {
     pub(crate) name: String,
@@ -229,8 +238,8 @@ pub(crate) struct ModifiedColumn {
     pub(crate) not_null: bool,
 }
 
-/// The columns `statement` redeclares with `MODIFY` or a `CHANGE` that keeps
-/// the name, read from its own text.
+/// The columns `statement` redeclares with `MODIFY` or `CHANGE`, read from
+/// its own text, each under the name the statement leaves it with.
 ///
 /// `None` when the statement cannot be parsed or a redeclaration carries
 /// anything that decides stored values beyond its type and nullability - a
@@ -251,15 +260,14 @@ pub(crate) fn modified_columns(statement: &str) -> Option<Vec<ModifiedColumn>> {
                     options,
                     ..
                 } => (col_name, data_type, options),
+                // A `CHANGE` that renames redeclares the column under its
+                // new name; the caller has renamed the tracked column first.
                 AlterTableOperation::ChangeColumn {
-                    old_name,
                     new_name,
                     data_type,
                     options,
                     ..
-                } if old_name.value.eq_ignore_ascii_case(&new_name.value) => {
-                    (new_name, data_type, options)
-                }
+                } => (new_name, data_type, options),
                 _ => continue,
             };
             if !options.iter().all(|option| {
@@ -807,6 +815,58 @@ fn index_only(operation: &AlterTableOperation) -> bool {
     )
 }
 
+/// A clause that redeclares a column in place, gives it a new default, or
+/// renames it: everything a `ModifyColumns` or `RenameAndModifyColumns`
+/// statement is made of.
+fn redeclares_or_renames(operation: &AlterTableOperation) -> bool {
+    matches!(
+        operation,
+        AlterTableOperation::ModifyColumn { .. }
+            | AlterTableOperation::ChangeColumn { .. }
+            | AlterTableOperation::RenameColumn { .. }
+            // A new default changes no stored row: the source keeps every
+            // value it holds, and so does the mirror.
+            | AlterTableOperation::AlterColumn {
+                op: AlterColumnOperation::SetDefault { .. } | AlterColumnOperation::DropDefault,
+                ..
+            }
+    )
+}
+
+/// The `(old name, new name)` a clause renames a column by, if it does.
+fn column_rename(operation: &AlterTableOperation) -> Option<(String, String)> {
+    let (old_name, new_name) = match operation {
+        AlterTableOperation::ChangeColumn {
+            old_name, new_name, ..
+        } => (old_name, new_name),
+        AlterTableOperation::RenameColumn {
+            old_column_name,
+            new_column_name,
+        } => (old_column_name, new_column_name),
+        _ => return None,
+    };
+    (!old_name.value.eq_ignore_ascii_case(&new_name.value))
+        .then(|| (old_name.value.clone(), new_name.value.clone()))
+}
+
+/// A clause that redeclares a column under its own name or gives it a new
+/// default: everything a `ModifyColumns` statement is made of.
+fn redeclares_in_place(operation: &AlterTableOperation) -> bool {
+    redeclares_or_renames(operation)
+        && !renames_column(operation)
+        && !matches!(operation, AlterTableOperation::RenameColumn { .. })
+}
+
+/// Whether a clause gives a column a new name.
+fn renames_column(operation: &AlterTableOperation) -> bool {
+    column_rename(operation).is_some()
+}
+
+/// Every rename the clauses make, in statement order.
+fn column_renames(operations: &[AlterTableOperation]) -> Vec<(String, String)> {
+    operations.iter().filter_map(column_rename).collect()
+}
+
 #[allow(clippy::too_many_lines)] // linear DDL-statement classification table
 pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, CdcError> {
     let statement = readable_ddl(statement);
@@ -946,27 +1006,11 @@ pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, Cd
                             })
                             .collect(),
                     )
-                } else if alter.operations.iter().all(|operation| {
-                    matches!(operation, AlterTableOperation::ModifyColumn { .. })
-                        // A new default changes no stored row: the source
-                        // keeps every value it holds, and so does the mirror.
-                        || matches!(
-                            operation,
-                            AlterTableOperation::AlterColumn {
-                                op: AlterColumnOperation::SetDefault { .. }
-                                    | AlterColumnOperation::DropDefault,
-                                ..
-                            }
-                        )
-                        || matches!(
-                            operation,
-                            AlterTableOperation::ChangeColumn {
-                                old_name,
-                                new_name,
-                                ..
-                            } if old_name.value.eq_ignore_ascii_case(&new_name.value)
-                        )
-                }) {
+                } else if alter.operations.iter().all(redeclares_or_renames)
+                    && alter.operations.iter().any(renames_column)
+                {
+                    AlterKind::RenameAndModifyColumns(column_renames(&alter.operations))
+                } else if alter.operations.iter().all(redeclares_in_place) {
                     AlterKind::ModifyColumns(
                         alter
                             .operations
@@ -1470,7 +1514,7 @@ mod tests {
             );
         }
         for ddl in [
-            "ALTER TABLE events CHANGE COLUMN note memo TEXT",
+            "ALTER TABLE events CHANGE note memo TEXT, ADD COLUMN extra INT",
             "ALTER TABLE events ADD PRIMARY KEY (id)",
             "ALTER TABLE events MODIFY COLUMN note BIGINT, ADD COLUMN extra INT",
         ] {
@@ -1480,6 +1524,31 @@ mod tests {
                     table: "events".to_owned(),
                     kind: AlterKind::RequiresResnapshot,
                 }]
+            );
+        }
+    }
+
+    /// A CHANGE that renames is a rename and a redeclaration, whether it
+    /// restates the definition or changes it.
+    #[test]
+    fn a_renaming_change_is_a_rename_and_a_redeclaration() {
+        for ddl in [
+            "ALTER TABLE events CHANGE COLUMN note memo TEXT",
+            "ALTER TABLE events CHANGE note memo TINYINT(1) NOT NULL DEFAULT '0'",
+            "ALTER TABLE app.events CHANGE `note` `memo` TEXT",
+            "ALTER TABLE events CHANGE note memo TEXT, MODIFY other INT, ALGORITHM=INPLACE",
+            "ALTER TABLE events RENAME COLUMN note TO memo, MODIFY other INT",
+        ] {
+            assert_eq!(
+                parse_ddl(ddl, "app").unwrap().actions,
+                vec![DdlAction::Alter {
+                    table: "events".to_owned(),
+                    kind: AlterKind::RenameAndModifyColumns(vec![(
+                        "note".to_owned(),
+                        "memo".to_owned()
+                    )]),
+                }],
+                "{ddl}"
             );
         }
     }

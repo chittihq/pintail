@@ -2134,19 +2134,7 @@ async fn apply_ddl_actions(
                 // Apply the renames to the tracked source first so
                 // name-matching carries each stable column ID to its new
                 // spelling instead of treating the rename as drop-and-add.
-                let mut previous = targets[index].source.clone();
-                for (old_name, new_name) in &renames {
-                    for column in &mut previous.columns {
-                        if column.name.eq_ignore_ascii_case(old_name) {
-                            column.name.clone_from(new_name);
-                        }
-                    }
-                    for key in &mut previous.key.columns {
-                        if key.eq_ignore_ascii_case(old_name) {
-                            key.clone_from(new_name);
-                        }
-                    }
-                }
+                let mut previous = with_renamed_columns(&targets[index].source, &renames);
                 // The probe shows the source as it is now, which may no
                 // longer be what this statement left: the new name already
                 // renamed again or dropped, another column already added.
@@ -2156,15 +2144,7 @@ async fn apply_ddl_actions(
                 // a renamed column before its DROP arrived, and the rows
                 // written in between then had one column more than the
                 // schema and could not be placed.
-                let named = |name: &str| {
-                    source
-                        .columns
-                        .iter()
-                        .any(|column| column.name.eq_ignore_ascii_case(name))
-                };
-                let moved_past = renames
-                    .iter()
-                    .any(|(old_name, new_name)| !named(new_name) || named(old_name));
+                let moved_past = renames_moved_past(&source, &renames);
                 let source = if every_column_tracked
                     && ddl::renames_columns_only(statement)
                     && place_columns_in_order(&mut previous).is_ok()
@@ -2222,7 +2202,7 @@ async fn apply_ddl_actions(
             }
             DdlAction::Alter {
                 table,
-                kind: AlterKind::ModifyColumns(_),
+                kind: kind @ (AlterKind::ModifyColumns(_) | AlterKind::RenameAndModifyColumns(_)),
             } => {
                 let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) else {
                     continue;
@@ -2239,29 +2219,53 @@ async fn apply_ddl_actions(
                     )?;
                     continue;
                 };
+                let renames = match kind {
+                    AlterKind::RenameAndModifyColumns(renames) => renames,
+                    _ => Vec::new(),
+                };
+                // A `CHANGE` that renames a column keeps its stable ID: the
+                // tracked table takes the new names first, so the probe's
+                // columns match it by name and every redeclaration below is
+                // judged against the column it really redeclares. Read as a
+                // drop and an add, an ordinary rename recopied the table.
+                if renames_moved_past(&source, &renames) {
+                    quarantine_schema_change(
+                        metadata,
+                        database_id,
+                        &targets[index],
+                        index,
+                        blocked_targets,
+                        &format!(
+                            "{statement}; {}: the source has renamed or dropped a column this \
+                             statement renames again since, so the columns cannot be matched",
+                            pintail_probe::IN_PLACE_REFUSAL
+                        ),
+                        None,
+                    )?;
+                    continue;
+                }
+                let tracked = with_renamed_columns(&targets[index].source, &renames);
                 // Storage-compatible type changes evolve in place; anything
                 // else fails stabilization (or the store's segment re-read)
                 // and quarantines for resync exactly like before. A change
                 // that rewrites only the values meeting a condition comes
                 // back with the condition, for the rows to answer.
-                let (mut source, proofs) = match pintail_probe::stabilize_source_table_given_rows(
-                    &targets[index].source,
-                    source,
-                ) {
-                    Ok(stabilized) => stabilized,
-                    Err(reason) => {
-                        quarantine_schema_change(
-                            metadata,
-                            database_id,
-                            &targets[index],
-                            index,
-                            blocked_targets,
-                            &format!("{statement}; {reason}"),
-                            None,
-                        )?;
-                        continue;
-                    }
-                };
+                let (mut source, proofs) =
+                    match pintail_probe::stabilize_source_table_given_rows(&tracked, source) {
+                        Ok(stabilized) => stabilized,
+                        Err(reason) => {
+                            quarantine_schema_change(
+                                metadata,
+                                database_id,
+                                &targets[index],
+                                index,
+                                blocked_targets,
+                                &format!("{statement}; {reason}"),
+                                None,
+                            )?;
+                            continue;
+                        }
+                    };
                 // The statement's text is the catalogue's spelling only on
                 // a source whose every column the mirror holds.
                 let declared = every_column_tracked
@@ -2272,7 +2276,7 @@ async fn apply_ddl_actions(
                 let rows_as_of_statement =
                     !blocked_targets.contains(&index) && !snapshot_fences.contains_key(&index);
                 if let Err(reason) = narrowing::decide(
-                    &targets[index].source,
+                    &tracked,
                     &targets[index].store,
                     &source,
                     &proofs,
@@ -2294,7 +2298,7 @@ async fn apply_ddl_actions(
                 // statement still ahead in the stream; its rows need the same
                 // fill that statement would have given them.
                 if let Err(reason) = added_fill::resolve_added_fills(
-                    &targets[index].source,
+                    &tracked,
                     &mut source,
                     &added_fill::FillContext {
                         mysql_catalogue: every_column_tracked,
@@ -2406,7 +2410,11 @@ async fn apply_ddl_actions(
                         &targets[index],
                         index,
                         blocked_targets,
-                        statement,
+                        &format!(
+                            "{statement}; {}: the statement combines changes that are not \
+                             adopted one by one",
+                            pintail_probe::IN_PLACE_REFUSAL
+                        ),
                         source,
                     )?;
                 }
@@ -2700,6 +2708,40 @@ fn statement_names_table(statement: &str, table: &str) -> bool {
             |ch: Option<char>| ch.is_none_or(|ch| !ch.is_alphanumeric() && ch != '_' && ch != '$');
         boundary(before) && boundary(after)
     })
+}
+
+/// The tracked table with each `(old name, new name)` pair applied to its
+/// columns and its key: the schema as a rename statement left it.
+fn with_renamed_columns(source: &SourceTable, renames: &[(String, String)]) -> SourceTable {
+    let mut table = source.clone();
+    for (old_name, new_name) in renames {
+        for column in &mut table.columns {
+            if column.name.eq_ignore_ascii_case(old_name) {
+                column.name.clone_from(new_name);
+            }
+        }
+        for key in &mut table.key.columns {
+            if key.eq_ignore_ascii_case(old_name) {
+                key.clone_from(new_name);
+            }
+        }
+    }
+    table
+}
+
+/// Whether the source as probed no longer shows what `renames` left: a new
+/// name gone, or an old name back. The probe reads the source as it is now,
+/// which can be several statements past the one being applied.
+fn renames_moved_past(probed: &SourceTable, renames: &[(String, String)]) -> bool {
+    let named = |name: &str| {
+        probed
+            .columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(name))
+    };
+    renames
+        .iter()
+        .any(|(old_name, new_name)| !named(new_name) || named(old_name))
 }
 
 fn quarantine_schema_change(
