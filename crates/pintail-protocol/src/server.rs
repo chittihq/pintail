@@ -361,9 +361,28 @@ impl<R: AsyncRead + Unpin + Send, W: AsyncWrite + Unpin + Send> Connection<R, W>
     pub async fn complete_authentication(
         &mut self,
         handler: &mut dyn Handler,
-        response: HandshakeResponse,
+        mut response: HandshakeResponse,
         scramble: &[u8],
     ) -> std::io::Result<HandshakeResponse> {
+        // A client set to caching_sha2_password answers a greeting that
+        // advertised another plugin with no auth data at all and waits to
+        // be switched to its plugin, as MySQL does. Switch it, with the same
+        // scramble, and verify what it sends then.
+        if response.auth_plugin.as_deref() == Some(b"caching_sha2_password")
+            && response.auth_response.is_empty()
+        {
+            self.writer.set_sequence(self.reader.sequence());
+            let mut switch = Vec::with_capacity(scramble.len() + 23);
+            switch.push(0xfe);
+            switch.extend_from_slice(b"caching_sha2_password\0");
+            switch.extend_from_slice(scramble);
+            switch.push(0);
+            self.writer.write_payload(&switch).await?;
+            self.writer.flush().await?;
+            response.auth_response = self.reader.next_payload().await?.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no switched response")
+            })?;
+        }
         if handler.authenticate(&response, scramble).await {
             self.writer.set_sequence(self.reader.sequence());
             let ok = encode_ok(OkPacket::default(), "");
@@ -1081,6 +1100,10 @@ mod tests {
     }
 
     fn caching_sha2_response() -> Vec<u8> {
+        caching_sha2_response_with(&[0_u8; 32])
+    }
+
+    fn caching_sha2_response_with(auth: &[u8]) -> Vec<u8> {
         let capabilities =
             CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_PLUGIN_AUTH;
         let mut payload = Vec::new();
@@ -1089,10 +1112,45 @@ mod tests {
         payload.push(255);
         payload.extend_from_slice(&[0_u8; 23]);
         payload.extend_from_slice(b"analytics\0");
-        payload.push(32);
-        payload.extend_from_slice(&[0_u8; 32]);
+        payload.push(u8::try_from(auth.len()).expect("short auth data"));
+        payload.extend_from_slice(auth);
         payload.extend_from_slice(b"caching_sha2_password\0");
         payload
+    }
+
+    #[tokio::test]
+    async fn an_empty_caching_sha2_response_is_switched_to_its_plugin() {
+        let scramble = [7_u8; SCRAMBLE_SIZE];
+        // No auth data: the client waits to be switched to its plugin, then
+        // answers the switch; the fixture refuses that fast path, so full
+        // authentication follows with a cleartext password.
+        let mut input = packet(1, &caching_sha2_response_with(&[]));
+        input.extend_from_slice(&packet(3, &[0_u8; 32]));
+        input.extend_from_slice(&packet(5, b"pw-secret\0"));
+        let mut output = Vec::new();
+        let mut handler = FullAuthFixture {
+            expected_password: b"pw-secret".to_vec(),
+            rsa: None,
+            accepted: false,
+        };
+        let mut connection = Connection::new(input.as_slice(), &mut output);
+        connection
+            .handshake(&mut handler, scramble)
+            .await
+            .expect("switched login succeeds");
+        assert!(handler.accepted);
+        let mut reader = PacketReader::new(output.as_slice());
+        let _greeting = reader.next_payload().await.expect("io").expect("greeting");
+        let switch = reader.next_payload().await.expect("io").expect("switch");
+        let mut expected = vec![0xfe];
+        expected.extend_from_slice(b"caching_sha2_password\0");
+        expected.extend_from_slice(&scramble);
+        expected.push(0);
+        assert_eq!(switch, expected);
+        let more = reader.next_payload().await.expect("io").expect("more data");
+        assert_eq!(more, vec![0x01, 0x04]);
+        let ok = reader.next_payload().await.expect("io").expect("ok");
+        assert_eq!(ok[0], 0x00);
     }
 
     #[tokio::test]
