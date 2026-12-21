@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A statement interrupted by `max_execution_time` or `KILL QUERY` logs at
+  warn what it was doing (statement and plan fingerprints, phase times,
+  executor time by kind, rows scanned, peak memory, spill, statements
+  running at the same time, and per table its memtable rows and blocks read
+  and skipped), and attaches the same facts to its error report.
+
 ### Security
 
 - The dashboard runs on `nuxt` 4.6.4, for the advisories published
@@ -61,6 +69,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A comparison with an uncorrelated scalar subquery (`col = (SELECT ...)`)
+  is applied by the scan once the subquery has run, so it skips segments and
+  blocks as the same comparison with a literal does. On a 3M-row table such
+  a lookup fell from about 190 ms to about 2 ms on an 8-vCPU box.
+- A prepared statement whose LIMIT or OFFSET parameter is bound as text
+  holding an integer pages as in MySQL instead of failing with "invalid
+  LIMIT value".
 - A column renamed with `CHANGE old new <definition>`, alone or beside
   other column changes, is adopted in place instead of recopying the table;
   an ENUM redeclared as VARCHAR or TEXT that holds every member is adopted
