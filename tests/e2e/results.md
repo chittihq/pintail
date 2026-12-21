@@ -1,8 +1,8 @@
 # Pintail end-to-end differential gate
 
-Measured 2026-12-21T17:01:30.640Z.
+Measured 2026-12-21T19:25:29.601Z.
 
-Source: `mysql:8.4` (server 8.4.13), `binlog_row_metadata=MINIMAL`, fresh container.
+Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh container.
 
 **7830 passed, 0 failed, 4 documented-gap warnings, 49 skipped.**
 
@@ -4347,12 +4347,12 @@ Source: `mysql:8.4` (server 8.4.13), `binlog_row_metadata=MINIMAL`, fresh contai
 | restart | query:row compared with a correlated aggregating subquery | PASS |  |
 | restart | query:the session database beside a table | PASS |  |
 | restart | service:restart:no table left service unexpectedly | PASS |  |
-| activity-history | activity-history:the history is in the control plane pintail reads | PASS | 150021 sync_runs rows for db_ca4d51195fe1a63670959871356ce514 |
+| activity-history | activity-history:the history is in the control plane pintail reads | PASS | 150022 sync_runs rows for db_4b06a85413bbd2bdf9e6f4fb4301e002 |
 | activity-history | activity-history:the feed pages the full history | PASS | limit=200 returned 200 |
-| activity-history | activity-history:scoped feed stays fast over a large history | PASS | p50 2ms p95 2ms over 150000 rows |
-| activity-history | activity-history:workspace feed stays fast over a large history | PASS | p50 2ms p95 4ms |
-| activity-history | activity-history:25 concurrent feed reads do not pile up | PASS | p50 15ms p99 27ms |
-| activity-history | activity-history:health answers while the feed is hammered | PASS | health p95 26ms |
+| activity-history | activity-history:scoped feed stays fast over a large history | PASS | p50 2ms p95 25ms over 150000 rows |
+| activity-history | activity-history:workspace feed stays fast over a large history | PASS | p50 1ms p95 4ms |
+| activity-history | activity-history:25 concurrent feed reads do not pile up | PASS | p50 11ms p99 19ms |
+| activity-history | activity-history:health answers while the feed is hammered | PASS | health p95 11ms |
 | activity-history | converge:Dim | PASS |  |
 | activity-history | converge:Event | PASS |  |
 | activity-history | converge:Fact | PASS |  |
@@ -4619,10 +4619,10 @@ Source: `mysql:8.4` (server 8.4.13), `binlog_row_metadata=MINIMAL`, fresh contai
 | activity-history | query:row compared with a correlated aggregating subquery | PASS |  |
 | activity-history | query:the session database beside a table | PASS |  |
 | activity-history | service:activity-history:no table left service unexpectedly | PASS |  |
-| poll-storm | poll-storm:no request fails under 25 open dashboards | PASS | 0 failed of 4860 |
-| poll-storm | poll-storm:latency stays bounded | PASS | 4860 requests: p50 2ms p99 10ms |
-| poll-storm | poll-storm:health never stalls | PASS | health p99 3ms |
-| poll-storm | poll-storm:replication keeps pace under the storm | PASS | orders replica 8712 vs source 8712 |
+| poll-storm | poll-storm:no request fails under 25 open dashboards | PASS | 0 failed of 4808 |
+| poll-storm | poll-storm:latency stays bounded | PASS | 4808 requests: p50 3ms p99 16ms |
+| poll-storm | poll-storm:health never stalls | PASS | health p99 7ms |
+| poll-storm | poll-storm:replication keeps pace under the storm | PASS | orders replica 7158 vs source 7158 |
 | poll-storm | converge:Dim | PASS |  |
 | poll-storm | converge:Event | PASS |  |
 | poll-storm | converge:Fact | PASS |  |
@@ -6804,13 +6804,13 @@ Source: `mysql:8.4` (server 8.4.13), `binlog_row_metadata=MINIMAL`, fresh contai
 | restart-during-resync | query:the session database beside a table | PASS |  |
 | restart-during-resync | service:restart-during-resync:no table left service unexpectedly | PASS |  |
 | memory-pressure | memory-pressure:a CDC table with a secondary UNIQUE key streams under the ceiling | PASS | pintail 40, source 40 |
-| memory-pressure | memory-pressure:the process survives the storm | PASS | wire 240 ok, http 121 ok, dashboards 78 ok; no errors |
+| memory-pressure | memory-pressure:the process survives the storm | PASS | wire 240 ok, http 109 ok, dashboards 108 ok; no errors |
 | memory-pressure | memory-pressure:every failure is a designed refusal | PASS | only refusals; 0 dashboard requests failed |
-| memory-pressure | memory-pressure:work still gets done | PASS | wire 240 of 240, http 121 |
-| memory-pressure | memory-pressure:wire queries are not starved by the HTTP surface | PASS | wire p50 144ms p99 574ms over 240 queries |
-| memory-pressure | memory-pressure:health never stalls | PASS | health p99 10ms over 6 samples |
-| memory-pressure | memory-pressure:the process stays inside its ceiling | PASS | peak RSS 156MB with a 256MB budget |
-| memory-pressure | memory-pressure:the replica catches up after the storm | PASS | big 200500 vs source 200500 |
+| memory-pressure | memory-pressure:work still gets done | PASS | wire 240 of 240, http 109 |
+| memory-pressure | memory-pressure:wire queries are not starved by the HTTP surface | PASS | wire p50 204ms p99 1052ms over 240 queries |
+| memory-pressure | memory-pressure:health never stalls | PASS | health p99 10ms over 8 samples |
+| memory-pressure | memory-pressure:the process stays inside its ceiling | PASS | peak RSS 153MB with a 256MB budget |
+| memory-pressure | memory-pressure:the replica catches up after the storm | PASS | big 200800 vs source 200800 |
 | memory-pressure | memory-pressure:queries recover once the storm passes | PASS | 3 of 3 sequential queries succeeded |
 | memory-pressure | converge:Dim | PASS |  |
 | memory-pressure | converge:Event | PASS |  |
@@ -7082,8 +7082,8 @@ Source: `mysql:8.4` (server 8.4.13), `binlog_row_metadata=MINIMAL`, fresh contai
 | reconcile-memory | reconcile-memory:the source holds the large child table | PASS | 2000000 rows |
 | reconcile-memory | reconcile-memory:every child row arrives | PASS | 2000000 of 2000000 |
 | reconcile-memory | reconcile-memory:the cascade removed the deleted parents' children | PASS | 1800000 remain |
-| reconcile-memory | reconcile-memory:reconciliation converges the replica on the source | PASS | child 1800000 vs source 1800000 after 4.3s |
-| reconcile-memory | reconcile-memory:reconciliation is bounded in memory | PASS | RSS 69MB before, peak 304MB during (margin 768MB) |
+| reconcile-memory | reconcile-memory:reconciliation converges the replica on the source | PASS | child 1800000 vs source 1800000 after 4.4s |
+| reconcile-memory | reconcile-memory:reconciliation is bounded in memory | PASS | RSS 83MB before, peak 312MB during (margin 768MB) |
 | reconcile-memory | converge:Dim | PASS |  |
 | reconcile-memory | converge:Event | PASS |  |
 | reconcile-memory | converge:Fact | PASS |  |
@@ -7898,33 +7898,33 @@ Source: `mysql:8.4` (server 8.4.13), `binlog_row_metadata=MINIMAL`, fresh contai
 
 | Phase | run s | converge s | corpus s |
 |---|---|---|---|
-| snapshot | 0.0 | 0.1 | 0.7 |
-| orm-compat | 2.0 | 0.0 | 0.6 |
-| crud | 0.0 | 0.1 | 0.6 |
-| composite-keys | 0.0 | 0.0 | 0.6 |
-| type-edges | 0.0 | 0.0 | 0.6 |
-| ddl | 5.9 | 0.6 | 0.4 |
-| schema-drift-minimal | 0.0 | 0.1 | 0.4 |
-| schema-drift-unseen | 0.0 | 0.8 | 0.4 |
-| churn | 0.1 | 1.8 | 0.4 |
-| contention | 16.4 | 0.1 | 0.8 |
-| execution-budget | 0.0 | 0.1 | 0.9 |
-| connection-collation | 0.2 | 0.1 | 0.7 |
-| spill | 6.7 | 0.7 | 0.8 |
-| pooling | 0.0 | 0.1 | 0.8 |
-| local-database | 0.0 | 0.1 | 0.8 |
-| restart | 0.5 | 1.4 | 0.9 |
-| activity-history | 1.2 | 0.8 | 0.9 |
-| poll-storm | 21.2 | 0.1 | 0.7 |
-| control-plane | 21.3 | 0.1 | 0.6 |
-| snapshot-ddl-window | 5.1 | 0.1 | 0.7 |
-| drop-table-cdc | 5.4 | 0.1 | 0.7 |
-| drop-table-recreate | 5.6 | 0.2 | 0.7 |
-| drop-table-polling | 10.7 | 0.1 | 0.6 |
-| restart-during-snapshot | 1.6 | 0.1 | 0.6 |
-| restart-during-resync | 3.5 | 0.1 | 0.6 |
-| memory-pressure | 5.9 | 0.1 | 0.5 |
-| reconcile-memory | 16.7 | 0.1 | 0.6 |
-| drop-database | 9.1 | 0.1 | 0.6 |
-| ddl-documented-gaps | 0.0 | 0.1 | 0.5 |
-| total | 139.2 | 8.2 | 18.6 |
+| snapshot | 0.0 | 0.2 | 1.0 |
+| orm-compat | 2.4 | 0.1 | 0.8 |
+| crud | 0.0 | 0.0 | 0.7 |
+| composite-keys | 0.0 | 0.0 | 0.7 |
+| type-edges | 0.0 | 0.0 | 0.8 |
+| ddl | 6.4 | 0.4 | 0.6 |
+| schema-drift-minimal | 0.0 | 0.1 | 0.6 |
+| schema-drift-unseen | 0.0 | 0.4 | 0.6 |
+| churn | 0.2 | 1.9 | 0.6 |
+| contention | 14.5 | 0.1 | 1.0 |
+| execution-budget | 0.0 | 0.1 | 1.1 |
+| connection-collation | 0.2 | 0.1 | 0.9 |
+| spill | 6.3 | 0.6 | 1.0 |
+| pooling | 0.0 | 0.1 | 1.0 |
+| local-database | 0.0 | 0.1 | 1.0 |
+| restart | 0.5 | 1.1 | 1.0 |
+| activity-history | 1.4 | 0.6 | 1.0 |
+| poll-storm | 21.2 | 0.1 | 1.0 |
+| control-plane | 21.3 | 0.1 | 0.8 |
+| snapshot-ddl-window | 5.1 | 0.1 | 0.8 |
+| drop-table-cdc | 5.4 | 0.2 | 0.9 |
+| drop-table-recreate | 5.9 | 0.2 | 0.8 |
+| drop-table-polling | 35.7 | 0.1 | 0.9 |
+| restart-during-snapshot | 1.8 | 0.2 | 0.9 |
+| restart-during-resync | 4.0 | 0.1 | 0.8 |
+| memory-pressure | 6.7 | 0.2 | 0.9 |
+| reconcile-memory | 20.5 | 0.2 | 0.7 |
+| drop-database | 9.7 | 0.1 | 0.8 |
+| ddl-documented-gaps | 0.0 | 0.1 | 0.8 |
+| total | 169.3 | 7.5 | 24.4 |

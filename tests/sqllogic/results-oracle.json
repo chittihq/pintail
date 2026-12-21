@@ -26630,12 +26630,12 @@
     }
   ],
   "cleanTree": true,
-  "commit": "98e9c074efce2e8a672f4d2ddb8afe4407ac9bd8",
+  "commit": "49e496478069d6d738657db42cf778f81f7a3b53",
   "comparator": "typed NULL and bytes; approximate types on both sides only: tolerance 16 * f64::EPSILON * max(1, abs(actual), abs(expected)); ordered rows compared in order, otherwise as bags",
   "corpusSha256": "52532e3dec4ab46ab9de603e1355dfe742a960c402486ae8ede8ed6508976db6",
   "expectedCases": 4438,
-  "measuredAt": "2026-12-21T16:58:49.240708422+00:00",
+  "measuredAt": "2026-12-21T19:21:51.638107979+00:00",
   "schemaVersion": 1,
-  "source": "MySQL 8.4.11 (mysql@sha256:0f51e63e537a1f176423fa03ef559aabe6fa4372a53160a44bc7e75da7d15364)",
+  "source": "MySQL 8.4.13 (mysql@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac)",
   "verdict": "PASS"
 }

@@ -1,6 +1,6 @@
 # Pintail schema-migration differential gate
 
-Measured 2026-12-21T17:00:16.346Z against `mysql:8.4`.
+Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
 
 **458 passed, 0 failed.**
 

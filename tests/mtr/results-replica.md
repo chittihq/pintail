@@ -1,10 +1,10 @@
 # MySQL's regression suite against Pintail
 
-Measured 2026-12-21T17:32:57.444Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
+Measured 2026-12-21T20:02:57.835Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
 
-Replay mode: replica. Source commit: 98e9c074efce2e8a672f4d2ddb8afe4407ac9bd8; source dirty: false. Binary SHA-256: 6 shard builds of the same commit.
+Replay mode: replica. Source commit: 49e496478069d6d738657db42cf778f81f7a3b53; source dirty: false. Binary SHA-256: 6 shard builds of the same commit.
 
-**14,491 of 14,790 compared SELECTs match MySQL byte-for-byte** (98.0%; the 514 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.7%), **out of 23,119 SELECTs replayed** - 8,329 never reached a comparison, so this is a share of what could be compared and not of the suite. 288 differ in rows, 11 in column names only. 4,468 SELECTs Pintail could not run, 629 were not compared because their tables were changed by statements a local database cannot follow, 712 failed on MySQL itself, 1,977 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 29 read unsettled replica tables. 514 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 40,945 accepted, 0 rejected by Pintail, 2,419 outside the replayed subset.
+**14,490 of 14,790 compared SELECTs match MySQL byte-for-byte** (98.0%; the 514 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.7%), **out of 23,119 SELECTs replayed** - 8,329 never reached a comparison, so this is a share of what could be compared and not of the suite. 289 differ in rows, 11 in column names only. 4,468 SELECTs Pintail could not run, 629 were not compared because their tables were changed by statements a local database cannot follow, 712 failed on MySQL itself, 1,977 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 29 read unsettled replica tables. 514 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 40,945 accepted, 0 rejected by Pintail, 2,419 outside the replayed subset.
 
 Column names are compared with rows. Row order is compared when the outer query has ORDER BY and the test did not ask for sorted results; otherwise rows are compared as multisets.
 
@@ -628,7 +628,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | window_functions_in2exists | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 | 0 |
 | window_functions_in2exists_hypergraph | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 | 0 |
 | window_functions_interesting_orders | 31 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 | 19 | 0 |
-| window_jsonaggs | 93 | 15 | 0 | 0 | 33 | 0 | 0 | 42 | 0 | 0 | 0 | 3 | 0 |
+| window_jsonaggs | 93 | 14 | 1 | 0 | 33 | 0 | 0 | 42 | 0 | 0 | 0 | 3 | 0 |
 | window_min_max | 295 | 113 | 1 | 0 | 6 | 0 | 3 | 161 | 0 | 1 | 1 | 6 | 0 |
 | window_std_var | 277 | 91 | 1 | 0 | 6 | 0 | 2 | 157 | 0 | 1 | 2 | 14 | 0 |
 | window_std_var_optimized | 277 | 91 | 1 | 0 | 6 | 0 | 2 | 157 | 0 | 1 | 2 | 14 | 0 |
@@ -680,4 +680,4 @@ None: the mirror followed the source through every file.
 | 24 | Error: unsupported expression: COLLATION(@a): the collation of a variable is not modelled |
 | 23 | Error: unsupported expression: COLLATION(_latin2 _): the collation of this expression is n |
 
-Per-file diffs for mismatches are written to `validate-out/mtr/runs/mxxjzfzz-75175/diffs/` (not committed).
+Per-file diffs for mismatches are written to `validate-out/mtr/runs/mxxpccrm-79036/diffs/` (not committed).
