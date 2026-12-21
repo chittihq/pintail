@@ -52,6 +52,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A JSON value compared with `TRUE`, `FALSE` or a predicate (`=`, `<>`,
+  `<=>`, ordering, `IN`) is compared as a JSON boolean, as in MySQL, instead
+  of being refused. A BOOLEAN column stays a JSON number. `BETWEEN` and a
+  simple `CASE` over a JSON value follow MySQL's own conversion (a double
+  beside numbers, the JSON text beside text) rather than the JSON type
+  order. `JSON IN (NULL, ...)` and `JSON IN (?, ...)` are no longer refused.
 - A replicated `ALTER TABLESPACE` (or any statement that merely begins with
   the letters `ALTER TABLE`) is no longer read as an `ALTER TABLE` of a
   table named by the rest of the word.

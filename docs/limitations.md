@@ -152,7 +152,7 @@ stays readable as a list of things to fix.
   zeros, and so does one written into a document by `JSON_SET`,
   `JSON_INSERT`, `JSON_REPLACE`, `JSON_ARRAY_APPEND` or `JSON_ARRAY_INSERT`
   (`12.50` is written as `12.5`); only construction is exact (#8).
-- JSON-to-JSON comparison, `IN`/`BETWEEN`, ordering, grouping, and
+- JSON-to-JSON comparison, `IN` (and `BETWEEN` with JSON bounds), ordering, grouping, and
   DISTINCT/set duplicate handling follow MySQL's JSON type-precedence ladder
   (numbers compare numerically across integer/double spellings; objects are
   equal regardless of member order), and so do text compared with JSON (as a
@@ -164,6 +164,10 @@ stays readable as a list of things to fix.
   reproduce), and the recursive-CTE `UNION DISTINCT` fixpoint over JSON
   rows. The relative
   order of unequal objects is deterministic but unspecified, as in MySQL (#8).
+- A string parameter of a prepared statement compared with a JSON value
+  (`json_col = ?`, `json_col IN (?, ...)`) compares as a JSON string; MySQL
+  reads the string as a number there, so `'true'` matches nothing in MySQL
+  and matches the JSON string `"true"` in Pintail.
 - JSON paths support member steps, numeric and `last`-relative indexes,
   ranges (`[M to N]`), wildcards (`.*`, `[*]`) and recursive descent (`**`)
   in the multi-target functions (`JSON_EXTRACT`, `JSON_CONTAINS_PATH`), with
