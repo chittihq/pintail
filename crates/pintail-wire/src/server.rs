@@ -1837,6 +1837,25 @@ impl Backend {
     /// running at `error` pays one atomic load per query: the digest walks the
     /// statement, and that walk must not sit on the hot path when nobody is
     /// reading the result.
+    /// Logs what an interrupted statement was doing, as one structured
+    /// line at warn: hashes and counts, never the statement's text.
+    fn record_interruption(&self, interrupted: &crate::interruption::InterruptDiagnostics) {
+        if !pintail_log::enabled(pintail_log::WARN) {
+            return;
+        }
+        let (database, key) = self
+            .authentication
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|auth| (auth.database_name.clone(), auth.key_name.clone()))
+            })
+            .unwrap_or_else(|| ("-".to_owned(), "-".to_owned()));
+        pintail_log::log_warn!("wire query interrupted db={database} key={key} {interrupted}");
+    }
+
     fn record_query(
         &self,
         recorded: Option<RecordedStatement>,
@@ -5425,12 +5444,22 @@ fn substitute_parameters(sql: &str, parameters: &[String]) -> Result<String, Str
     if offsets.len() != parameters.len() {
         return Err("prepared statement parameter count does not match".to_owned());
     }
+    // MySQL reads a text parameter bound to LIMIT or OFFSET that holds an
+    // unsigned integer as that integer. Substituted as the quoted literal
+    // it would be a syntax error, and a client that binds every parameter
+    // as text could not page at all.
+    let counts = placeholder_preview_literals(sql);
     let mut output =
         String::with_capacity(sql.len() + parameters.iter().map(String::len).sum::<usize>());
     let mut start = 0;
-    for (offset, value) in offsets.into_iter().zip(parameters) {
+    for (index, (offset, value)) in offsets.into_iter().zip(parameters).enumerate() {
         output.push_str(&sql[start..offset]);
-        output.push_str(value);
+        let count = value
+            .strip_prefix('\'')
+            .and_then(|value| value.strip_suffix('\''))
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .filter(|_| counts.get(index).is_some_and(|preview| preview == "0"));
+        output.push_str(count.unwrap_or(value));
         start = offset + 1;
     }
     output.push_str(&sql[start..]);
@@ -6600,6 +6629,27 @@ mod tests {
         assert_eq!(
             substitute_parameters(sql, &["7".to_owned(), "'launch'".to_owned()]).unwrap(),
             "SELECT '?', `?`, value FROM events WHERE id = 7 AND name = 'launch'"
+        );
+    }
+
+    #[test]
+    fn a_text_parameter_holding_a_count_is_a_count_in_limit_and_offset() {
+        let sql = "SELECT id FROM events WHERE name = ? ORDER BY id LIMIT ? OFFSET ?";
+        let text = |value: &str| format!("'{value}'");
+        assert_eq!(
+            substitute_parameters(sql, &[text("12"), text("20"), text("10")]).unwrap(),
+            "SELECT id FROM events WHERE name = '12' ORDER BY id LIMIT 20 OFFSET 10"
+        );
+        // Only a plain unsigned count: anything else stays the literal it
+        // was, for the statement to refuse as before.
+        assert_eq!(
+            substitute_parameters(sql, &[text("a"), text("-1"), text("1e2")]).unwrap(),
+            "SELECT id FROM events WHERE name = 'a' ORDER BY id LIMIT '-1' OFFSET '1e2'"
+        );
+        assert_eq!(
+            substitute_parameters("SELECT ? LIMIT ?, ?", &[text("5"), text("3"), text("4")])
+                .unwrap(),
+            "SELECT '5' LIMIT 3, 4"
         );
     }
 
