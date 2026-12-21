@@ -616,7 +616,9 @@ async fn run_cycle(
                                 metadata.mark_table_needs_resync(&database.id, &table, &reason)
                             })
                             .map_err(display)?;
-                        pintail_log::log_error!(
+                        pintail_log::report!(
+                            pintail_log::ERROR,
+                            "schema.quarantine",
                             "table quarantined db={} table={table}: {reason}",
                             database.id
                         );
@@ -843,7 +845,9 @@ fn open_targets(
                 )
                 .map_err(display)?;
         }
-        pintail_log::log_error!(
+        pintail_log::report!(
+            pintail_log::ERROR,
+            "schema.quarantine",
             "table quarantined db={database_id} tables={}: another source table's name differs \
              only in case",
             ambiguous.join(", ")
@@ -876,7 +880,9 @@ fn open_targets(
                         metadata.mark_table_needs_resync(database_id, &source.name, &reason)
                     })
                     .map_err(display)?;
-                pintail_log::log_error!(
+                pintail_log::report!(
+                    pintail_log::ERROR,
+                    "schema.quarantine",
                     "table quarantined db={database_id} table={}: {reason}",
                     source.name
                 );

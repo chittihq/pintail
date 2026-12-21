@@ -692,9 +692,24 @@ impl ApiState {
             // exporter forwards errors only, so no replication error ever
             // reached it - a source that forced a full recopy left no trace
             // outside the container log.
-            pintail_log::emit_at(
+            //
+            // An error goes to the error tracker as its kind alone: the
+            // message names tables and carries the source's own error text,
+            // which stay in this line. The kind is the fingerprint, so one
+            // failing source is one issue, not one per table it names.
+            let report = (level == pintail_log::ERROR).then(|| {
+                pintail_log::Report::with_code(
+                    level,
+                    event.kind.clone(),
+                    "a control-plane operation failed",
+                )
+                .module(module_path!())
+                .hashed("database", scope)
+            });
+            pintail_log::emit_line(
                 level,
                 &format!("{} db={scope}{table}{counts} {}", event.kind, event.message),
+                report.as_ref(),
             );
         }
         self.retain_progress(&event);

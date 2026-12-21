@@ -1826,7 +1826,9 @@ impl AutoResnapshotContext<'_> {
         // An error, not a lifecycle note: the stream lost its place and every
         // table is about to be copied again. That is what an operator
         // needs paged about, whatever the source did to cause it.
-        pintail_log::log_error!(
+        pintail_log::report!(
+            pintail_log::ERROR,
+            "cdc.resnapshot",
             "cdc.resnapshot db={} rebuilding after unavailable source position: {error}",
             self.database_id
         );
@@ -2551,7 +2553,9 @@ async fn apply_ddl_actions(
                             &probe_json,
                             &Utc::now().to_rfc3339(),
                         )?;
-                        pintail_log::log_error!(
+                        pintail_log::report!(
+                            pintail_log::ERROR,
+                            "schema.quarantine",
                             "table quarantined db={database_id} table={}: {reason}",
                             source.name
                         );
@@ -2767,7 +2771,9 @@ fn quarantine_schema_change(
     )?;
     metadata.mark_table_needs_resync(database_id, &target.source.name, statement)?;
     // The only line that says why this table is about to be copied again.
-    pintail_log::log_error!(
+    pintail_log::report!(
+        pintail_log::ERROR,
+        "schema.quarantine",
         "table quarantined db={database_id} table={}: schema change needs a recopy: {statement}",
         target.source.name
     );
