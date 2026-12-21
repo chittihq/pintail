@@ -393,7 +393,7 @@ fn complete_table_resnapshot_job(
 ) {
     let started = Instant::now();
     let result = runtime
-        .block_on(signal.until_cancelled(run_table_resnapshot_job(state, database_id, table_name)))
+        .block_on(signal.until_cancelled(resnapshot_through_outage(state, database_id, table_name)))
         .unwrap_or_else(|| Err("cancelled: a reset took this database's job slot".to_owned()));
     // Whatever the copy left running ends with its runtime, before the slot
     // passes to the next job.
@@ -408,19 +408,155 @@ fn complete_table_resnapshot_job(
     );
 }
 
+/// Seconds to wait before each new attempt of a table copy the source
+/// interrupted by going away: about a minute in all, which covers a restart
+/// or a crash recovery.
+const COPY_RETRY_DELAYS: [u64; 6] = [1, 2, 4, 8, 15, 30];
+
+/// A table copy's failure, and whether the source being unreachable was all
+/// that went wrong.
+struct CopyFailure {
+    message: String,
+    source_unavailable: bool,
+}
+
+impl From<String> for CopyFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            source_unavailable: false,
+        }
+    }
+}
+
+impl From<CopyFailure> for String {
+    fn from(failure: CopyFailure) -> Self {
+        failure.message
+    }
+}
+
+impl std::fmt::Display for CopyFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+/// Runs a table copy, and runs it again from the start while the source is
+/// unreachable. The copy empties the table before it fills it, so a copy
+/// that failed part-way has nothing to resume; it starts over, exactly as
+/// the automatic repair of the table would on a later cycle - but without
+/// reporting an error for a source that was only restarting, and without
+/// waiting for the cycle to notice. Every other failure ends the attempt.
+///
+/// Reported as the supervisor reports a source outage: the first failure as
+/// one `resnapshot.retry` warning, later ones at debug, and a copy that then
+/// finishes as one `resnapshot.recovered` event saying how long the source
+/// held it up.
+async fn resnapshot_through_outage(
+    state: &ApiState,
+    database_id: &str,
+    table_name: &str,
+) -> Result<u64, String> {
+    let event = |kind: &str, message: String| ApiEvent {
+        kind: kind.to_owned(),
+        database_id: Some(database_id.to_owned()),
+        table: Some(table_name.to_owned()),
+        message,
+        rows: None,
+        bytes: None,
+        eta_seconds: None,
+        at: Utc::now().to_rfc3339(),
+    };
+    let mut interrupted: Option<Instant> = None;
+    let mut failed_attempts = 0_usize;
+    loop {
+        match run_table_resnapshot_job(state, database_id, table_name).await {
+            Err(failure)
+                if failure.source_unavailable && failed_attempts < COPY_RETRY_DELAYS.len() =>
+            {
+                let delay = COPY_RETRY_DELAYS[failed_attempts];
+                failed_attempts += 1;
+                if interrupted.is_none() {
+                    interrupted = Some(Instant::now());
+                    state.publish_reported(
+                        event(
+                            "resnapshot.retry",
+                            format!(
+                                "source unavailable; copying {table_name} again from the start \
+                             while it is back within a minute: {failure}"
+                            ),
+                        ),
+                        Some(
+                            pintail_log::Report::new(
+                                pintail_log::WARN,
+                                "cdc.resnapshot",
+                                "source unavailable; the table copy starts over",
+                            )
+                            .module(module_path!())
+                            .hashed("database", database_id),
+                        ),
+                    );
+                } else {
+                    pintail_log::log_debug!(
+                        "resnapshot.retry db={database_id} table={table_name} attempt={} \
+                         delay={delay}s: {failure}",
+                        failed_attempts + 1
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                // Exactly as a fresh attempt starts: the chunk journal is how
+                // a copy resumes, and the next attempt empties the store
+                // again. Kept, it skipped the chunks the cut-short attempt
+                // had finished and left the table missing their rows while
+                // reporting the full count.
+                state
+                    .metadata()
+                    .map_err(display)?
+                    .begin_table_resnapshot(database_id, table_name)
+                    .map_err(display)?;
+            }
+            Ok(rows) => {
+                if let Some(since) = interrupted {
+                    let down_for = since.elapsed();
+                    let down = down_for.as_secs_f64();
+                    state.publish_reported(
+                        event(
+                            "resnapshot.recovered",
+                            format!(
+                                "copy of {table_name} recovered after {down:.1}s \
+                                 down_seconds={down:.1} failed_attempts={failed_attempts}"
+                            ),
+                        ),
+                        Some(
+                            pintail_log::Report::recovered("cdc.resnapshot", down_for)
+                                .module(module_path!())
+                                .hashed("database", database_id)
+                                .field("failed_attempts", failed_attempts),
+                        ),
+                    );
+                }
+                return Ok(rows);
+            }
+            Err(failure) => return Err(failure.into()),
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)] // linear copy-and-restore sequence
 async fn run_table_resnapshot_job(
     state: &ApiState,
     database_id: &str,
     table_name: &str,
-) -> Result<u64, String> {
+) -> Result<u64, CopyFailure> {
     let metadata = state.metadata().map_err(display)?;
     let database = metadata
         .database(database_id)
         .map_err(display)?
         .ok_or_else(|| "database does not exist".to_owned())?;
     if database.mode == "paused" {
-        return Err("resume the database before resnapshotting a table".to_owned());
+        return Err("resume the database before resnapshotting a table"
+            .to_owned()
+            .into());
     }
     // The metadata handle cannot be held across the probe's await, so it is
     // released here and reopened once the fresh report is in hand.
@@ -483,8 +619,14 @@ async fn run_table_resnapshot_job(
         },
     )
     .await
-    .map_err(display);
-    pool.disconnect().await.map_err(display)?;
+    .map_err(|error| CopyFailure {
+        message: display(&error),
+        source_unavailable: error.source_unavailable(),
+    });
+    pool.disconnect().await.map_err(|error| CopyFailure {
+        message: display(&error),
+        source_unavailable: pintail_probe::source_unavailable(&error),
+    })?;
     let snapshot = snapshot?;
 
     let rows = snapshot
@@ -1115,10 +1257,13 @@ async fn refreshed_probe(
     database_id: &str,
     pool: &Pool,
     database_name: &str,
-) -> Result<ProbeReport, String> {
+) -> Result<ProbeReport, CopyFailure> {
     let refreshed = pintail_probe::probe(pool, database_name)
         .await
-        .map_err(display)?;
+        .map_err(|error| CopyFailure {
+            message: display(&error),
+            source_unavailable: error.source_unavailable(),
+        })?;
     let encoded = serde_json::to_string(&refreshed).map_err(display)?;
     state
         .metadata()
