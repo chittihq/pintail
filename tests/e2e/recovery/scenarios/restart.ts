@@ -160,7 +160,12 @@ async function tableDigest(ctx: Context, replica: boolean) {
 
 type Fault = (ctx: Context, measure: Measure, load: Load) => Promise<void>
 
-async function lifecycle(ctx: Context, fault: string, inject: Fault) {
+/**
+ * `promptMs`: the longest the other tables may wait, after the source is
+ * back, for a write committed then - a copy the outage cut short must not
+ * hold the database's stream while it waits to start over.
+ */
+async function lifecycle(ctx: Context, fault: string, inject: Fault, promptMs?: number) {
   // The suite's own churn holds one source connection that does not
   // survive a server restart; this scenario's load reconnects instead.
   await ctx.stopChurn()
@@ -194,13 +199,13 @@ async function lifecycle(ctx: Context, fault: string, inject: Fault) {
   // lines while debug logging keeps it busy, so the recovery line reaches
   // the collector some time after the process wrote it. Read the reports
   // once it has, or once the wait proves it never will.
-  const recovery = /^(replication|resnapshot)\.recovered /
+  const recovery = /^replication\.recovered /
   await until('the recovery report is delivered', async () => ctx.reports.slice(reportsBefore).some(r => recovery.test(r.message)), 30_000).catch(() => {})
   const reports = ctx.reports.slice(reportsBefore)
   measure.exportedErrors = reports.filter(r => r.level === 'error').map(r => r.message)
   measure.exportedWarnings = reports.filter(r => r.level === 'warn').map(r => r.message)
-  // The stream's recovery, or a table copy's when the copy held the
-  // database through the outage and no stream ran to fail.
+  // The stream's recovery: a copy the outage cut short releases the
+  // database, so the stream fails with the source and reports its return.
   measure.recoveryEvents = reports.filter(r => recovery.test(r.message)).map(r => r.message)
   await ctx.converge(`${fault}-recovered`)
   const [source, replica] = [await tableDigest(ctx, false), await tableDigest(ctx, true)]
@@ -216,6 +221,10 @@ async function lifecycle(ctx: Context, fault: string, inject: Fault) {
     + `peak lag ${seconds(measure.peakLagMs)}; error runs ${measure.errorRuns}; exported errors ${measure.exportedErrors.length}; `
     + `exported warnings ${measure.exportedWarnings.length}; recovery events ${measure.recoveryEvents.length}; states ${measure.unhealthyStates.join(' ') || '-'}`
   ctx.check(`lifecycle:${fault}:recovered-without-action`, measure.recoveredAt !== undefined, summary)
+  if (promptMs !== undefined) {
+    const waited = measure.recoveredAt! - (measure.sourceBackAt ?? measure.faultAt)
+    ctx.check(`lifecycle:${fault}:stream-not-held`, waited <= promptMs, `${(waited / 1000).toFixed(1)}s after the source returned; limit ${(promptMs / 1000).toFixed(1)}s`)
+  }
   const mismatched = Object.entries(measure.tables).filter(([, t]) => t.rows !== t.replicaRows || t.sha256 !== t.replicaSha256)
   ctx.check(`lifecycle:${fault}:counts-and-checksums`, mismatched.length === 0,
     Object.entries(measure.tables).map(([name, t]) => `${name} ${t.rows}/${t.replicaRows} ${t.sha256}${t.sha256 === t.replicaSha256 ? '' : `!=${t.replicaSha256}`}`).join('; '))
@@ -290,7 +299,7 @@ export const restartScenarios: Scenario[] = [
       await until('table copy in progress', async () => (await ctx.status()).tables.some(t => t.name === 'big' && /snapshot|resync|copy/.test(t.state)), 30_000)
       await Bun.sleep(300)
       await ctx.source.restartServer()
-    }) },
+    }, 2_000) },
   { slug: 'source-restart-during-reprobe', area: 'outage', ownSource: true, proxy: true, collectReports: true, seed: seedLifecycle,
     promise: 'crates/pintail-cdc/src/lib.rs: a reprobe the source shut down under is retried',
     run: ctx => lifecycle(ctx, 'restart-during-reprobe', restartAfterDdl) },
