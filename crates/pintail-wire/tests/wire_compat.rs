@@ -23,7 +23,7 @@ use pintail_probe::{
 use pintail_store::{StoreOptions, TableStore};
 use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, StoredRow, Value};
 use sha1::{Digest as _, Sha1};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 use tokio::{net::TcpListener, sync::oneshot};
 
 /// Serializes the tests in this binary.

@@ -1048,7 +1048,7 @@ mod tests {
     /// `caching_sha2_password` full-authentication continuation.
     struct FullAuthFixture {
         expected_password: Vec<u8>,
-        rsa: Option<rsa::RsaPrivateKey>,
+        rsa: Option<rsa::PrivateKey>,
         accepted: bool,
     }
 
@@ -1071,7 +1071,7 @@ mod tests {
         fn decrypt_full_auth_password(&self, encrypted: &[u8]) -> Option<Vec<u8>> {
             self.rsa
                 .as_ref()?
-                .decrypt(rsa::Oaep::new::<sha1::Sha1>(), encrypted)
+                .oaep_decrypt::<sha1::Sha1>(encrypted)
                 .ok()
         }
 
@@ -1180,8 +1180,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_authentication_serves_the_rsa_leg() {
-        let mut rng = rand_core06::OsRng;
-        let private = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("test keypair");
+        let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("test keypair");
         let public = private.to_public_key();
         let scramble = [7_u8; SCRAMBLE_SIZE];
         // The client XORs the NUL-terminated password with the scramble
@@ -1191,7 +1190,7 @@ mod tests {
             *byte ^= scramble[index % scramble.len()];
         }
         let encrypted = public
-            .encrypt(&mut rng, rsa::Oaep::new::<sha1::Sha1>(), &plaintext)
+            .oaep_encrypt::<sha1::Sha1>(&plaintext)
             .expect("encrypt");
         let mut input = packet(1, &caching_sha2_response());
         input.extend_from_slice(&packet(3, &[0x02]));

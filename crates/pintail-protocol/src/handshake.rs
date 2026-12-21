@@ -7,7 +7,7 @@
 //! hash rather than comparing secrets.
 
 use sha1::{Digest as _, Sha1};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 use crate::packet::{length_encoded_bytes, put_length_encoded_bytes};
 
@@ -275,7 +275,7 @@ mod tests {
         verify_native_password,
     };
     use sha1::{Digest as _, Sha1};
-    use sha2::{Digest as _, Sha256};
+    use sha2::Sha256;
 
     fn scramble() -> [u8; SCRAMBLE_SIZE] {
         let mut value = [0_u8; SCRAMBLE_SIZE];

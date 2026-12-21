@@ -19,5 +19,5 @@ workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util"] }
 rsa.workspace = true
-rand_core06.workspace = true
+getrandom.workspace = true
 sha1.workspace = true

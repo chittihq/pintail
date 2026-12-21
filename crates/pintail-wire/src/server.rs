@@ -31,7 +31,7 @@ use pintail_sql::DEFAULT_TEXT_COLLATION;
 use pintail_types::{DataType, Value};
 use rand::RngCore as _;
 use sha1::{Digest as _, Sha1};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::engine::{AUTOCOMMIT_REQUIRED, TRANSACTION_CONTROL_UNSUPPORTED};
@@ -51,10 +51,9 @@ static NEXT_CONNECTION_ID: AtomicU32 = AtomicU32::new(1);
 /// The process-wide RSA keypair `caching_sha2_password` full
 /// authentication encrypts toward. Generated once; a failure disables the
 /// RSA leg (cleartext-over-TLS still works) rather than the server.
-static FULL_AUTH_RSA: std::sync::LazyLock<Option<(rsa::RsaPrivateKey, Vec<u8>)>> =
+static FULL_AUTH_RSA: std::sync::LazyLock<Option<(rsa::PrivateKey, Vec<u8>)>> =
     std::sync::LazyLock::new(|| {
-        let mut rng = rand_core06::OsRng;
-        let private = rsa::RsaPrivateKey::new(&mut rng, 2048).ok()?;
+        let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).ok()?;
         let pem = rsa::pkcs8::EncodePublicKey::to_public_key_pem(
             &private.to_public_key(),
             rsa::pkcs8::LineEnding::LF,
@@ -3072,7 +3071,9 @@ impl Handler for Backend {
 
     fn decrypt_full_auth_password(&self, encrypted: &[u8]) -> Option<Vec<u8>> {
         let (private, _) = FULL_AUTH_RSA.as_ref()?;
-        private.decrypt(rsa::Oaep::new::<Sha1>(), encrypted).ok()
+        // OAEP with SHA-1, as MySQL's clients pad toward the key; blinded
+        // with fresh randomness on every call.
+        private.oaep_decrypt::<Sha1>(encrypted).ok()
     }
 
     fn authenticate_cleartext(&mut self, username: &[u8], password: &[u8]) -> bool {
@@ -6186,7 +6187,6 @@ mod tests {
     use pintail_sql::DEFAULT_TEXT_COLLATION;
     use pintail_types::DataType;
     use sha1::{Digest as _, Sha1};
-    use sha2::Digest as _;
 
     use super::{
         LOGIN_TIMEOUT, RunningQueryGuard, Session, Sha256, compatibility_query, kill_query,

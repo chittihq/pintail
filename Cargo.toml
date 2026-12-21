@@ -98,8 +98,11 @@ pintail-wire = { path = "crates/pintail-wire" }
 # feature adds the AVX-512 copy (stable since Rust 1.89).
 pulp = { version = "0.22.3", default-features = false, features = ["std", "x86-v3", "x86-v4"] }
 rand = "0.9.1"
-rand_core06 = { package = "rand_core", version = "0.6.4", features = ["getrandom"] }
-rsa = "0.9.8"
+# The operating system RNG the RSA keypair is generated from; the same
+# release rsa itself draws its blinding factors from.
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+# 0.10 is constant-time in its private-key arithmetic (RUSTSEC-2023-0071).
+rsa = "0.10.0"
 rayon = "1.10.0"
 rusqlite = { version = "0.37.0", features = ["bundled", "hooks"] }
 rust-embed = { version = "8.7.2", features = ["compression"] }
@@ -111,7 +114,7 @@ regex-syntax = "0.8.11"
 # exactly, and the default parser may read it one unit off.
 serde_json = { version = "1.0.140", features = ["float_roundtrip"] }
 sha2 = "0.11.0"
-sha1 = "0.10.6"
+sha1 = "0.11.0"
 sqlparser = { version = "0.62.0", features = ["visitor"] }
 tempfile = "3.20.0"
 rustix = { version = "1.1.4", features = ["process"] }

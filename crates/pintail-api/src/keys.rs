@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use pintail_meta::{ApiKeyRecord, NewApiKey};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 use crate::{ApiState, audit, auth::AuthPrincipal, error::ApiError, state::random_identifier};
 
