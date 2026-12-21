@@ -308,6 +308,7 @@ async fn mysql_client_auth_metadata_prepared_query_and_read_only_error() {
     let data = tempfile::tempdir().expect("wire data directory");
     let metadata_path = data.path().join("pintail-meta.db");
     seed_replica(data.path(), &metadata_path);
+    seed_key_without_caching_sha2_verifier(&metadata_path);
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1603,6 +1604,53 @@ fn external_client_gate(address: std::net::SocketAddr) {
     assert!(cli_output.contains("1\tlaunch\n2\tland"), "{cli_output}");
     assert!(cli_output.contains("PRIMARY"), "{cli_output}");
 
+    // caching_sha2_password full authentication over plaintext: the key
+    // has no caching_sha2 verifier, so the scrambled fast path fails and the
+    // server asks for the password itself. Without TLS the client may only
+    // send it RSA-encrypted toward the server's public key, which it must
+    // be allowed to request; refused that, it cannot log in at all.
+    let full_auth = |extra: &[&str]| {
+        Command::new(&mysql_cli)
+            .args([
+                "--protocol=tcp",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+                "--user",
+                "analytics",
+                "--database",
+                "analytics",
+                "--ssl-mode=DISABLED",
+                "--default-auth=caching_sha2_password",
+                "--batch",
+                "--skip-column-names",
+                "--execute",
+                "SELECT id, name FROM events ORDER BY id",
+            ])
+            .args(extra)
+            .env("MYSQL_PWD", LEGACY_KEY_SECRET)
+            .output()
+            .unwrap_or_else(|error| panic!("run mysql CLI {}: {error}", mysql_cli.display()))
+    };
+    // 2061: the client reached full authentication and declined to send
+    // the password without TLS or the server's key.
+    let without_key = full_auth(&[]);
+    assert!(
+        !without_key.status.success()
+            && String::from_utf8_lossy(&without_key.stderr).contains("2061"),
+        "full authentication over plaintext must need the server's RSA key: {}",
+        String::from_utf8_lossy(&without_key.stderr)
+    );
+    let rsa_leg = full_auth(&["--get-server-public-key"]);
+    assert!(
+        rsa_leg.status.success(),
+        "mysql CLI RSA full authentication failed: {}",
+        String::from_utf8_lossy(&rsa_leg.stderr)
+    );
+    let rsa_output = String::from_utf8_lossy(&rsa_leg.stdout);
+    assert!(rsa_output.contains("1\tlaunch\n2\tland"), "{rsa_output}");
+
     let clients = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/integration/wire-clients");
     let mysql2 = Command::new("bun")
@@ -1681,6 +1729,32 @@ fn external_client_gate(address: std::net::SocketAddr) {
         String::from_utf8_lossy(&jdbc.stderr)
     );
     assert!(String::from_utf8_lossy(&jdbc.stdout).contains("JDBC-PASS"));
+}
+
+/// The password of a key minted before `caching_sha2` verifiers were stored.
+const LEGACY_KEY_SECRET: &str = "pk_legacy_secret";
+
+/// Adds a query key to `analytics` that carries only the
+/// `mysql_native_password` verifier, so a `caching_sha2_password` login
+/// with it can only succeed through full authentication.
+fn seed_key_without_caching_sha2_verifier(metadata_path: &std::path::Path) {
+    let secret = LEGACY_KEY_SECRET.as_bytes();
+    let sha256 = Sha256::digest(secret);
+    let native = Sha1::digest(Sha1::digest(secret));
+    MetaStore::open(metadata_path)
+        .expect("metadata")
+        .create_api_key(&NewApiKey {
+            id: "key-legacy",
+            database_id: "db-1",
+            name: "legacy verifier",
+            sha256: &sha256,
+            mysql_native_password_hash: Some(&native),
+            caching_sha2_password_hash: None,
+            scopes_json: r#"["query","read"]"#,
+            expires_at: None,
+            now: "2026-07-30T00:00:04Z",
+        })
+        .expect("legacy key");
 }
 
 #[allow(clippy::too_many_lines)]
