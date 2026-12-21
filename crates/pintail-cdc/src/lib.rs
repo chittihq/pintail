@@ -640,6 +640,9 @@ async fn run_cdc_inner(
     let mut mutations = 0_usize;
     let mut events_read = 0_usize;
     let mut reconnect_attempts = 0_usize;
+    // When the stream first lost its source, while it is reconnecting: the
+    // reopened stream reports how long that took.
+    let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
     let resnapshot_context = AutoResnapshotContext {
         pool,
@@ -763,7 +766,17 @@ async fn run_cdc_inner(
             ))
         });
         let mut stream = match opened {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                if let Some(since) = reconnecting_since.take() {
+                    pintail_log::Report::recovered("cdc.reconnect", since.elapsed())
+                        .field("attempts", reconnect_attempts)
+                        .emit(&format!(
+                            "cdc reconnect db={database_id} recovered after {}ms",
+                            since.elapsed().as_millis()
+                        ));
+                }
+                stream
+            }
             Err(error @ CdcError::NeedsResync { .. }) => {
                 position = resnapshot_context
                     .recover(
@@ -779,6 +792,7 @@ async fn run_cdc_inner(
                 continue;
             }
             Err(CdcError::Mysql(error)) => {
+                reconnecting_since.get_or_insert_with(std::time::Instant::now);
                 let reconnect = reconnect_from_checkpoint(
                     &metadata,
                     database_id,
@@ -3666,12 +3680,28 @@ async fn reconnect_from_checkpoint(
         .min(Duration::from_secs(5));
     *attempts += 1;
     // Logged before the sleep, so a mirror stuck in backoff shows why while
-    // it is still happening rather than only after it gives up.
-    pintail_log::log_error!(
-        "cdc reconnect db={database_id} attempt={attempts} delay={}ms reason={error}",
-        delay.as_millis(),
-        attempts = *attempts
-    );
+    // it is still happening rather than only after it gives up. A source
+    // that is only restarting is a warning, once; the reopened stream
+    // reports the recovery. Anything else is an error on every attempt.
+    if !pintail_probe::source_unavailable(&error) {
+        pintail_log::log_error!(
+            "cdc reconnect db={database_id} attempt={attempts} delay={}ms reason={error}",
+            delay.as_millis(),
+            attempts = *attempts
+        );
+    } else if *attempts == 1 {
+        pintail_log::report!(
+            pintail_log::WARN,
+            "cdc.reconnect",
+            "cdc reconnect db={database_id} source unavailable, retrying with backoff: {error}"
+        );
+    } else {
+        pintail_log::log_debug!(
+            "cdc reconnect db={database_id} attempt={attempts} delay={}ms reason={error}",
+            delay.as_millis(),
+            attempts = *attempts
+        );
+    }
     tokio::time::sleep(delay).await;
     let checkpoint = metadata
         .snapshot_checkpoint(database_id)?
