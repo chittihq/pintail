@@ -75,9 +75,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   replica caught up) instead of an error on every replication cycle. An
   outage longer than five minutes (`PINTAIL_SOURCE_OUTAGE_ERROR_SECONDS`) is
   still reported once as an error. A table copy cut short by a source
-  restart starts over by itself after a backoff, and a drift re-probe cut
-  short by one is retried instead of quarantining the table for a full
-  recopy. The recovery suite covers source restart, stop, crash and
+  restart releases the database's other tables at once and is copied again
+  from the start on a later cycle, reported as one notice, and a drift
+  re-probe cut short by one is retried instead of quarantining the table for
+  a full recopy. The recovery suite covers source restart, stop, crash and
   restarts during a copy and a re-probe.
 - A comparison with an uncorrelated scalar subquery (`col = (SELECT ...)`)
   is applied by the scan once the subquery has run, so it skips segments and
