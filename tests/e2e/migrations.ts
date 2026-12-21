@@ -45,6 +45,9 @@ const SUPERVISOR_MS = process.env.PINTAIL_E2E_SUPERVISOR_MS ?? '2500'
 /// A refused migration quarantines the table and the supervisor resyncs it;
 /// the copies here are a handful of rows, so the wait is for the cadence.
 const CONVERGE_MS = Number(process.env.PINTAIL_MIGRATIONS_CONVERGE_MS ?? 90_000)
+/// The source's `binlog_row_metadata`. MINIMAL is what deployed sources run
+/// and the gate's default; FULL puts column names in every row event.
+const ROW_METADATA = process.env.PINTAIL_MIGRATIONS_ROW_METADATA ?? 'MINIMAL'
 
 /// One migration family, as an operator would run it.
 ///
@@ -911,6 +914,142 @@ const narrowedCases: NarrowedCase[] = [
     writes: ['INSERT INTO {t} (id, v) VALUES (1, 9)', 'UPDATE {t} SET v = 8 WHERE id = 2'],
     path: 'recopy',
   },
+  // What an application's own migrations do to a column most days: give it
+  // a new name, a new default, a longer string, a NULL. None of these changes
+  // a stored value, and each was once read as a reason to copy the table
+  // again. Each one streams a row just before the statement, so the rows the
+  // change finds are still in memory.
+  {
+    name: 'column renamed by CHANGE restating its definition',
+    before: "v TINYINT(1) NOT NULL DEFAULT '0'",
+    rows: ['(1, 1)', '(2, 0)'],
+    streamed: ['INSERT INTO {t} (id, v) VALUES (50, 1)'],
+    alters: ["CHANGE v w TINYINT(1) NOT NULL DEFAULT '0'"],
+    writes: ['INSERT INTO {t} (id, w) VALUES (90, 1)', 'UPDATE {t} SET w = 1 WHERE id = 2'],
+    path: 'not quarantined',
+    projection: 'id, w',
+  },
+  {
+    name: 'column renamed by CHANGE on a schema-qualified table',
+    before: 'v INT NOT NULL DEFAULT 3',
+    rows: ['(1, 5)', '(2, 6)'],
+    streamed: ['INSERT INTO {t} (id, v) VALUES (50, 7)'],
+    alters: ['ALTER TABLE {db}.{t} CHANGE COLUMN `v` `w` INT NOT NULL DEFAULT 3'],
+    writes: ['INSERT INTO {t} (id) VALUES (90)', 'UPDATE {t} SET w = 8 WHERE id = 2'],
+    path: 'not quarantined',
+    projection: 'id, w',
+  },
+  {
+    name: 'column renamed by CHANGE and widened',
+    before: 'v VARCHAR(16) NULL',
+    rows: ["(1, 'abc')", "(2, 'de')"],
+    streamed: ["INSERT INTO {t} (id, v) VALUES (50, 'streamed')"],
+    alters: ['CHANGE v w VARCHAR(64) NULL'],
+    writes: ["INSERT INTO {t} (id, w) VALUES (90, REPEAT('x', 40))", "UPDATE {t} SET w = 'changed' WHERE id = 2"],
+    path: 'not quarantined',
+    projection: 'id, w',
+  },
+  {
+    name: 'column renamed by CHANGE and narrowed around values that fit',
+    before: 'v VARCHAR(64) NULL',
+    rows: ["(1, 'abc')", "(2, 'de')"],
+    streamed: ["INSERT INTO {t} (id, v) VALUES (50, 'fits')"],
+    alters: ['CHANGE v w VARCHAR(8) NULL'],
+    writes: ["INSERT INTO {t} (id, w) VALUES (90, 'newvalue')", "UPDATE {t} SET w = 'tiny' WHERE id = 2"],
+    path: 'in place',
+    projection: 'id, w',
+  },
+  {
+    name: 'column renamed by CHANGE and narrowed around a value too long',
+    before: 'v VARCHAR(64) NULL',
+    rows: ["(1, 'abcdefghi')", "(2, 'de')"],
+    alters: ['CHANGE v w VARCHAR(8) NULL'],
+    writes: ["INSERT INTO {t} (id, w) VALUES (90, 'newvalue')", "UPDATE {t} SET w = 'tiny' WHERE id = 2"],
+    path: 'recopy',
+    projection: 'id, w',
+  },
+  {
+    name: 'column renamed beside another redeclared',
+    before: 'v INT NULL, w VARCHAR(10) NULL',
+    rows: ["(1, 5, 'a')", "(2, 6, 'b')"],
+    streamed: ["INSERT INTO {t} (id, v, w) VALUES (50, 7, 'c')"],
+    alters: ['RENAME COLUMN v TO renamed, MODIFY w VARCHAR(40) NULL'],
+    writes: ["INSERT INTO {t} (id, renamed, w) VALUES (90, 9, REPEAT('y', 30))", 'UPDATE {t} SET renamed = 8 WHERE id = 2'],
+    path: 'not quarantined',
+    projection: 'id, renamed, w',
+  },
+  {
+    name: 'varchar widened and given a NULL default on a schema-qualified table',
+    before: 'v VARCHAR(20) NOT NULL',
+    rows: ["(1, 'abc')", "(2, 'de')"],
+    streamed: ["INSERT INTO {t} (id, v) VALUES (50, 'streamed')"],
+    alters: ['ALTER TABLE {db}.{t} MODIFY COLUMN v varchar(50) DEFAULT NULL'],
+    writes: ['INSERT INTO {t} (id) VALUES (90)', "UPDATE {t} SET v = REPEAT('z', 45) WHERE id = 2"],
+    path: 'not quarantined',
+  },
+  {
+    name: 'varchar narrowed to a NULL default around values that fit',
+    before: 'v VARCHAR(100) NULL',
+    rows: ["(1, 'abc')", "(2, 'de')"],
+    streamed: ["INSERT INTO {t} (id, v) VALUES (50, 'streamed')"],
+    alters: ['ALTER TABLE {db}.{t} MODIFY COLUMN v varchar(50) DEFAULT NULL'],
+    writes: ['INSERT INTO {t} (id) VALUES (90)', "UPDATE {t} SET v = 'changed' WHERE id = 2"],
+    path: 'in place',
+  },
+  {
+    name: 'char becomes varchar with a NULL default',
+    before: 'v CHAR(10) NULL',
+    rows: ["(1, 'abc')", "(2, 'de')"],
+    streamed: ["INSERT INTO {t} (id, v) VALUES (50, 'streamed')"],
+    alters: ['ALTER TABLE {db}.{t} MODIFY COLUMN v varchar(50) DEFAULT NULL'],
+    writes: ['INSERT INTO {t} (id) VALUES (90)', "UPDATE {t} SET v = 'changed' WHERE id = 2"],
+    path: 'not quarantined',
+  },
+  {
+    name: 'text becomes varchar with a NULL default around values that fit',
+    before: 'v TEXT NULL',
+    rows: ["(1, 'abc')", "(2, 'de')"],
+    streamed: ["INSERT INTO {t} (id, v) VALUES (50, 'streamed')"],
+    alters: ['ALTER TABLE {db}.{t} MODIFY COLUMN v varchar(50) DEFAULT NULL'],
+    writes: ['INSERT INTO {t} (id) VALUES (90)', "UPDATE {t} SET v = 'changed' WHERE id = 2"],
+    path: 'in place',
+  },
+  {
+    name: 'enum becomes varchar with a NULL default',
+    before: "v ENUM('pending','active','closed') NOT NULL DEFAULT 'pending'",
+    rows: ["(1, 'active')", "(2, 'closed')"],
+    streamed: ["INSERT INTO {t} (id, v) VALUES (50, 'pending')"],
+    alters: ['ALTER TABLE {db}.{t} MODIFY COLUMN v varchar(50) DEFAULT NULL'],
+    writes: ['INSERT INTO {t} (id) VALUES (90)', "UPDATE {t} SET v = 'reopened' WHERE id = 2"],
+  },
+  {
+    name: 'integer becomes varchar with a NULL default',
+    before: 'v INT NOT NULL',
+    rows: ['(1, 42)', '(2, -7)'],
+    streamed: ['INSERT INTO {t} (id, v) VALUES (50, 9)'],
+    alters: ['ALTER TABLE {db}.{t} MODIFY COLUMN v varchar(50) DEFAULT NULL'],
+    writes: ['INSERT INTO {t} (id) VALUES (90)', "UPDATE {t} SET v = 'text now' WHERE id = 2"],
+    // The stored integers become their text: copied again, by itself.
+    path: 'recopy',
+  },
+  {
+    name: 'boolean becomes varchar with a NULL default',
+    before: "v TINYINT(1) NOT NULL DEFAULT '0'",
+    rows: ['(1, 1)', '(2, 0)'],
+    streamed: ['INSERT INTO {t} (id, v) VALUES (50, 1)'],
+    alters: ['ALTER TABLE {db}.{t} MODIFY COLUMN v varchar(50) DEFAULT NULL'],
+    writes: ['INSERT INTO {t} (id) VALUES (90)', "UPDATE {t} SET v = 'yes' WHERE id = 2"],
+    path: 'recopy',
+  },
+  {
+    name: 'default changed and comment added',
+    before: 'v INT NULL DEFAULT 1',
+    rows: ['(1, 5)', '(2, 6)'],
+    streamed: ['INSERT INTO {t} (id, v) VALUES (50, 7)'],
+    alters: ["MODIFY v INT NULL DEFAULT 2 COMMENT 'how many'", 'ALTER COLUMN v SET DEFAULT 4'],
+    writes: ['INSERT INTO {t} (id) VALUES (90)', 'UPDATE {t} SET v = 8 WHERE id = 2'],
+    path: 'not quarantined',
+  },
   {
     name: 'an alter with no clause',
     before: 'v INT NULL',
@@ -1270,7 +1409,7 @@ async function main() {
     '--log-bin=mysql-bin',
     '--binlog-format=ROW',
     '--binlog-row-image=FULL',
-    '--binlog-row-metadata=MINIMAL',
+    `--binlog-row-metadata=${ROW_METADATA}`,
     '--gtid-mode=ON',
     '--enforce-gtid-consistency=ON',
     '--default-time-zone=+00:00',
@@ -1450,7 +1589,16 @@ async function main() {
     const table = narrowedTable(index)
     untouched.set(table, [1])
     for (const write of narrowed.streamed ?? []) await sql(write.replaceAll('{t}', table))
-    for (const alter of narrowed.alters) await sql(`ALTER TABLE ${table} ${alter}`)
+    // An entry that is a whole statement names the table itself, so the
+    // schema-qualified spelling an application's migration uses is run as
+    // written.
+    for (const alter of narrowed.alters) {
+      await sql(
+        /^ALTER\s+TABLE\s/i.test(alter)
+          ? alter.replaceAll('{db}', DATABASE).replaceAll('{t}', table)
+          : `ALTER TABLE ${table} ${alter}`,
+      )
+    }
     for (const write of narrowed.writes) await sql(write.replaceAll('{t}', table))
   }
 
