@@ -52,6 +52,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A column renamed with `CHANGE old new <definition>`, alone or beside
+  other column changes, is adopted in place instead of recopying the table;
+  an ENUM redeclared as VARCHAR or TEXT that holds every member is adopted
+  in place too. A schema change that still needs a recopy states its reason
+  in the quarantine. The migrations gate covers fourteen more column-change
+  shapes and can run under either row-metadata setting.
 - A JSON value compared with `TRUE`, `FALSE` or a predicate (`=`, `<>`,
   `<=>`, ordering, `IN`) is compared as a JSON boolean, as in MySQL, instead
   of being refused. A BOOLEAN column stays a JSON number. `BETWEEN` and a
