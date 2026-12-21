@@ -14,6 +14,7 @@ mod observe;
 mod plan_cache;
 mod presentation;
 mod replica_cache;
+mod reporting;
 mod result_rows;
 mod server;
 mod shared_query;

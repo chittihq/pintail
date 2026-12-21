@@ -570,9 +570,9 @@ fn log_connection_close(end: ConnectionEnd) {
 /// Reports why a wire connection ended in an I/O failure.
 ///
 /// A peer hanging up is normal and logs only at debug: every pooled client
-/// disconnect would otherwise read as a server fault. Anything else is a real
-/// failure and logs at error, with the kind, since the kind is what says
-/// whether the peer left or something here broke.
+/// disconnect would otherwise read as a server fault. Anything else is filed
+/// by [`crate::reporting::connection_failure`], with the kind, since the kind
+/// is what says whether the peer left or something here broke.
 fn log_connection_end(error: &io::Error) {
     let benign = matches!(
         error.kind(),
@@ -584,7 +584,7 @@ fn log_connection_end(error: &io::Error) {
     if benign {
         pintail_log::log_debug!("wire connection closed by peer: {error}");
     } else {
-        pintail_log::log_error!("wire connection failed ({:?}): {error}", error.kind());
+        crate::reporting::connection_failure(error);
     }
 }
 
@@ -1823,16 +1823,20 @@ impl Backend {
             return;
         };
         let millis = started.elapsed().as_millis();
-        let (database, key) = self
+        let (database, key, database_id) = self
             .authentication
             .lock()
             .ok()
             .and_then(|guard| {
-                guard
-                    .as_ref()
-                    .map(|auth| (auth.database_name.clone(), auth.key_name.clone()))
+                guard.as_ref().map(|auth| {
+                    (
+                        auth.database_name.clone(),
+                        auth.key_name.clone(),
+                        auth.database_id.clone(),
+                    )
+                })
             })
-            .unwrap_or_else(|| ("-".to_owned(), "-".to_owned()));
+            .unwrap_or_else(|| ("-".to_owned(), "-".to_owned(), "-".to_owned()));
         match outcome {
             // Through the background writer: this line is written for every
             // statement, and written here it is a system call on the
@@ -1843,18 +1847,27 @@ impl Backend {
             ),
             // Why a query failed reached nobody: the client is told and the
             // connection moves on, so an operator reading the log had the
-            // word "error" and a statement shape to work from. Error is also
-            // the level telemetry forwards, so a failure nobody was watching
-            // for is now one somebody hears about.
+            // word "error" and a statement shape to work from.
             //
-            // Without the elapsed time, which the success line carries and
-            // this one deliberately drops: telemetry groups by the message
-            // it is given, so a duration in here would file every repeat of
-            // one broken query as a new issue instead of one that recurs.
-            Err(error) => pintail_log::log_error!(
-                "wire query failed db={database} key={key} {error}: {}",
-                recorded.shape,
-            ),
+            // The line names the database, the key and the statement shape,
+            // for the operator's own log. The error tracker gets the
+            // failure's code with the statement and database as hashes
+            // (`reporting::query_failure`), and nothing for a client's own
+            // mistake - an unknown table, a syntax error - which is that
+            // client's to see and logged here at info.
+            Err(error) => {
+                let line = format!(
+                    "wire query failed db={database} key={key} {error}: {}",
+                    recorded.shape
+                );
+                match crate::reporting::query_failure(error) {
+                    Some(report) => report
+                        .hashed("statement", &recorded.shape)
+                        .hashed("database", &database_id)
+                        .emit(&line),
+                    None => pintail_log::log_info!("{line}"),
+                }
+            }
         }
         if let Some(full) = recorded.full {
             pintail_log::log_debug!("wire query db={database} key={key} statement={full}");
