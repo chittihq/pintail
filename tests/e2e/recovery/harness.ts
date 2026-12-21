@@ -18,6 +18,10 @@ export interface Scenario {
   promise: string
   mode?: Mode
   proxy?: boolean
+  /** Runs against its own persistent source, which the scenario may restart, stop or kill. */
+  ownSource?: boolean
+  /** Receive the process's log exporter output, with levels, in `Context.reports`. */
+  collectReports?: boolean
   seed?: (ctx: Context) => Promise<void>
   run: (ctx: Context) => Promise<void>
 }
@@ -50,22 +54,44 @@ export class Source {
   port = 0
   root!: mysql.Connection
   created = false
+  /**
+   * A persistent source keeps its data on the container's own volume and a
+   * fixed published port, so the server can be restarted, stopped or killed
+   * and come back as the same source at the same address. The default keeps
+   * everything in memory, which a restart would wipe.
+   */
+  constructor(readonly persistent = false) {}
   /** `disk` sizes the in-memory volume that holds the tables and the binary logs. */
   async start(disk = '2g') {
     this.host = await dockerHost()
-    await docker('run', '--detach', '--name', this.name, '--publish', '0:3306', '--tmpfs', `/var/lib/mysql:rw,size=${disk}`,
+    const publish = this.persistent ? `${await freePort()}:3306` : '0:3306'
+    const storage = this.persistent ? [] : ['--tmpfs', `/var/lib/mysql:rw,size=${disk}`]
+    await docker('run', '--detach', '--name', this.name, '--publish', publish, ...storage,
       '--env', 'MYSQL_ROOT_PASSWORD=pintail-root', 'mysql:8.4', '--server-id=953', '--log-bin=mysql-bin',
       '--binlog-format=ROW', '--binlog-row-image=FULL', '--binlog-row-metadata=MINIMAL', '--gtid-mode=ON',
       '--enforce-gtid-consistency=ON', '--default-time-zone=+00:00', '--sql-mode=NO_ENGINE_SUBSTITUTION')
     this.created = true
     this.port = await publishedPort(this.name, 3306)
+    await this.ready()
+    await this.root.query({sql:"CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'pintail'@'%'",timeout:15_000})
+  }
+  /** Waits until the server answers again and reopens the fixture's root connection. */
+  async ready() {
+    this.root?.destroy()
     await until('MySQL fixture ready', async () => {
       const connection = await this.connectOnce()
       try { await connection.query({sql:'SELECT 1',timeout:2_000}); this.root=connection; return true }
       catch(error) { connection.destroy(); throw error }
     }, 120_000)
-    await this.root.query({sql:"CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'pintail'@'%'",timeout:15_000})
   }
+  private requirePersistent() { if (!this.persistent) throw new Error('only a persistent source survives a server lifecycle fault') }
+  /** `docker restart`: a clean shutdown (SIGTERM, then the server's own shutdown) and a start. */
+  async restartServer() { this.requirePersistent(); await docker('restart', this.name); await this.ready() }
+  /** A clean shutdown that stays down until `startServer`. */
+  async stopServer() { this.requirePersistent(); this.root?.destroy(); await docker('stop', this.name) }
+  async startServer() { this.requirePersistent(); await docker('start', this.name); await this.ready() }
+  /** SIGKILL: no shutdown at all; InnoDB and the binary log recover on the next start. */
+  async killServer() { this.requirePersistent(); this.root?.destroy(); await docker('kill', '--signal', 'KILL', this.name) }
   /** Megabytes left on the source's data volume: a full one blocks every commit without an error. */
   async freeMegabytes(): Promise<number> {
     const lines = (await docker('exec', this.name, 'df', '-Pm', '/var/lib/mysql')).stdout.trim().split('\n')
@@ -89,7 +115,8 @@ export class Source {
     this.root?.destroy()
     if (this.created) {
       await docker('unpause', this.name).catch(() => {})
-      await docker('rm', '-f', this.name)
+      // -v: a persistent source's data volume goes with its container.
+      await docker('rm', '-f', '-v', this.name)
     }
   }
 }
@@ -123,6 +150,9 @@ export class Context {
   rollbacks = 0
   attempts = 0
   events: string[] = []
+  /** What the process exported, in arrival order, when the scenario collects reports. */
+  reports: Array<{ dt: string; level: string; message: string }> = []
+  private collector?: ReturnType<typeof Bun.serve>
   checks: Check[] = []
   restartCount = 0
   /** A named stale state only; rows, metadata and DLQ still compare fully. */
@@ -186,7 +216,8 @@ export class Context {
     this.stderr = ''
     this.startIndex++
     const env = { ...process.env, PINTAIL_FAILPOINT: failpoint, PINTAIL_SUPERVISOR_INTERVAL_MS: '250',
-      PINTAIL_SNAPSHOT_WORKERS: '1', PINTAIL_LOG: 'debug' }
+      PINTAIL_SNAPSHOT_WORKERS: '1', PINTAIL_LOG: 'debug',
+      ...(this.collector ? { PINTAIL_LOGTAIL_ENDPOINT: `http://127.0.0.1:${this.collector.port}/`, PINTAIL_LOGTAIL_TOKEN: 'recovery-suite' } : {}) }
     this.process = Bun.spawn([this.binary, '--data-dir', this.dataDir, '--http-bind', `127.0.0.1:${this.httpPort}`,
       '--wire-bind', `127.0.0.1:${this.wirePort}`], { cwd: repository, stdout: 'pipe', stderr: 'pipe', env })
     const capture = async (stream: ReadableStream<Uint8Array>, kind: string) => {
@@ -242,6 +273,11 @@ export class Context {
   async restart(failpoint = '') { await this.stop(); this.restartCount++; await this.start(failpoint) }
   async setup() {
     this.httpPort = await freePort(); this.wirePort = await freePort()
+    if (this.scenario.collectReports) this.collector = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async request => {
+      const body = await request.json().catch(() => [])
+      if (Array.isArray(body)) this.reports.push(...body.map((line: any) => ({ dt: String(line.dt), level: String(line.level), message: String(line.message) })))
+      return new Response('', { status: 202 })
+    } })
     await this.source.root.query({sql:`CREATE DATABASE ${identifier(this.schema)}`,timeout:15_000})
     this.sourceConnection = await this.source.connect(this.schema)
     await (this.scenario.seed ?? seedStandard)(this)
@@ -266,6 +302,8 @@ export class Context {
     await until(`diagnostic ${pattern}`, async () => pattern.test(this.stderr))
     this.check(`diagnostic:${pattern.source}`, true, this.stderr.split('\n').find(line => pattern.test(line)))
   }
+  /** Lines this process has written to stderr since its last start that match. */
+  logLines(pattern: RegExp): string[] { return this.stderr.split('\n').filter(line => pattern.test(line)) }
   /** Since the last start: a recovery that must not have happened left no line. */
   noDiagnostic(pattern: RegExp) {
     const line = this.stderr.split('\n').find(line => pattern.test(line))
@@ -439,6 +477,8 @@ export class Context {
     await attempt(() => this.stop())
     this.sourceConnection?.destroy()
     await attempt(async () => { await this.proxy?.close() })
+    await attempt(() => this.collector?.stop(true))
+    if (this.collector) await attempt(() => writeFileSync(join(this.artifactDir, 'reports.json'), JSON.stringify(this.reports, null, 2)))
     await attempt(() => writeFileSync(join(this.artifactDir, 'events.json'), JSON.stringify(this.events, null, 2)))
     for (const schema of [...this.additionalSchemas, this.schema]) {
       await attempt(() => this.source.root.query({sql:`DROP DATABASE IF EXISTS ${identifier(schema)}`,timeout:15_000}))
@@ -451,9 +491,11 @@ export class Context {
   }
 }
 
-export async function runScenario(source: Source, binary: string, scenario: Scenario, runDir: string): Promise<Check[]> {
+export async function runScenario(shared: Source, binary: string, scenario: Scenario, runDir: string): Promise<Check[]> {
+  const source = scenario.ownSource ? new Source(true) : shared
   const ctx = new Context(source, binary, scenario, runDir)
   try {
+    if (scenario.ownSource) await source.start()
     await ctx.setup()
     await ctx.startChurn()
     const before = ctx.commits
@@ -465,6 +507,7 @@ export async function runScenario(source: Source, binary: string, scenario: Scen
     ctx.checks.push({ scenario: scenario.slug, area: scenario.area, check: 'scenario', status: 'FAIL', detail: String(error) })
   } finally {
     await ctx.close().catch(error => ctx.checks.push({ scenario: scenario.slug, area: scenario.area, check: 'teardown', status: 'FAIL', detail: String(error) }))
+    if (source !== shared) await source.close().catch(error => ctx.checks.push({ scenario: scenario.slug, area: scenario.area, check: 'teardown:own-source', status: 'FAIL', detail: String(error) }))
   }
   return ctx.checks
 }
