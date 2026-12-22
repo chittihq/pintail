@@ -634,11 +634,16 @@ impl ScanProvider for SnapshotScanProvider<'_> {
                         .map(|lookup| lookup.column_id)
                 )
             });
-            if prewhere.is_some()
-                && pintail_store::side_index_enabled()
-                && let Some(lookup) = predicate_index_lookup(scan, snapshot, collation)
-            {
-                stream.set_index_lookup(lookup);
+            if prewhere.is_some() && pintail_store::side_index_enabled() {
+                if let Some(lookup) = predicate_index_lookup(scan, snapshot, collation) {
+                    stream.set_index_lookup(lookup);
+                } else {
+                    // Only a scan no single test names the rows of: an OR
+                    // needs the postings of every column it tests.
+                    for lookups in predicate_index_unions(scan, snapshot, collation) {
+                        stream.add_index_union(lookups);
+                    }
+                }
             }
             let limit = scan
                 .limit
@@ -1781,9 +1786,7 @@ impl BatchStream for SnapshotStream {
                             .iter()
                             .any(|chunk| chunk.stats().blocks_value_skipped() > 0);
                         stream.sample_prewhere(
-                            dense + unanswered == judged
-                                && !skipped
-                                && stream.index_lookup().is_none(),
+                            dense + unanswered == judged && !skipped && !stream.has_index_request(),
                         );
                     }
                     // A lookup of exact values chose the rows the selector
@@ -2226,7 +2229,7 @@ impl BatchStream for SnapshotStream {
                         .any(|(stats, _, _)| stats.blocks_value_skipped() > 0)
                 });
                 stream.sample_prewhere(
-                    dense + unanswered == judged && !skipped && stream.index_lookup().is_none(),
+                    dense + unanswered == judged && !skipped && !stream.has_index_request(),
                 );
             }
             (
@@ -2928,7 +2931,8 @@ fn build_prewhere_spec(
     if predicate_ids.len() >= scan.projected_column_ids.len()
         && !reads_selectively
         && !(pintail_store::side_index_enabled()
-            && predicate_index_lookup(scan, snapshot, collation).is_some())
+            && (predicate_index_lookup(scan, snapshot, collation).is_some()
+                || !predicate_index_unions(scan, snapshot, collation).is_empty()))
     {
         return None;
     }
@@ -2955,18 +2959,11 @@ fn build_prewhere_spec(
 /// Most values an IN list or a join key set may hand the side index.
 pub(crate) const INDEX_LOOKUP_VALUES: usize = 4_096;
 
-/// The side-index lookup a scan's own predicates imply: a top-level
-/// equality or IN list of literals, integer literals on an integer column
-/// other than the table's key (whose range the key bounds already prune)
-/// or text literals on a text column, the table's key included. A text lookup names
-/// its values by their key under the collation the comparison itself uses,
-/// so every row that compares equal to a literal - whatever its case,
-/// accents or trailing spaces where the collation ignores them - is a
-/// candidate. Among several, an integer one before a text one (an
-/// identifier names fewer rows than a label as a rule, and costs no
-/// collation key per row still in the memtable), then the one naming the
-/// fewest values.
-fn predicate_index_lookup(
+/// The side-index lookup one test implies: an equality or IN list of
+/// literals on a column the index covers (see [`predicate_index_lookup`]).
+/// A NULL literal equals nothing, so it adds no value to look up.
+fn literal_index_lookup(
+    expr: &BoundExpr,
     scan: &Scan,
     snapshot: &TableSnapshot,
     collation: Collation,
@@ -2994,9 +2991,10 @@ fn predicate_index_lookup(
     };
     let literal =
         |expr: &BoundExpr, keyer: Option<&pintail_store::TextKeyer>| match (&expr.kind, keyer) {
-            (BoundExprKind::Literal(value), None) => integer_bound(value),
+            (BoundExprKind::Literal(Value::Null), _) => Some(None),
+            (BoundExprKind::Literal(value), None) => integer_bound(value).map(Some),
             (BoundExprKind::Literal(Value::Utf8(text)), Some(keyer)) => {
-                Some(i128::from(keyer.value(text)))
+                Some(Some(i128::from(keyer.value(text))))
             }
             _ => None,
         };
@@ -3012,56 +3010,75 @@ fn predicate_index_lookup(
             .unwrap_or(collation);
         text_keyer(compared).map(Some)
     };
-    let lookup = |expr: &BoundExpr| -> Option<pintail_store::IndexLookup> {
-        let (column_id, keyer, values) = match &expr.kind {
-            BoundExprKind::Binary {
-                op: BinaryOp::Equal,
-                left,
-                right,
-            } => {
-                let (column, value) = if let Some(column) = indexed_column(left) {
-                    (column, right)
-                } else {
-                    (indexed_column(right)?, left)
-                };
-                let keyer = keyer_for(expr, column.1)?;
-                let value = literal(value, keyer.as_ref())?;
-                (column.0, keyer, vec![value])
+    let (column_id, keyer, values) = match &expr.kind {
+        BoundExprKind::Binary {
+            op: BinaryOp::Equal,
+            left,
+            right,
+        } => {
+            let (column, value) = if let Some(column) = indexed_column(left) {
+                (column, right)
+            } else {
+                (indexed_column(right)?, left)
+            };
+            let keyer = keyer_for(expr, column.1)?;
+            let value = literal(value, keyer.as_ref())?;
+            (column.0, keyer, value.into_iter().collect())
+        }
+        BoundExprKind::Scalar {
+            function: ScalarFunction::InList { negated: false },
+            args,
+        } => {
+            let (subject, list) = args.split_first()?;
+            let (column_id, text) = indexed_column(subject)?;
+            let keyer = keyer_for(expr, text)?;
+            let values = list
+                .iter()
+                .map(|item| literal(item, keyer.as_ref()))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            if values.len() > INDEX_LOOKUP_VALUES {
+                return None;
             }
-            BoundExprKind::Scalar {
-                function: ScalarFunction::InList { negated: false },
-                args,
-            } => {
-                let (subject, list) = args.split_first()?;
-                let (column_id, text) = indexed_column(subject)?;
-                let keyer = keyer_for(expr, text)?;
-                let values = list
-                    .iter()
-                    .map(|item| literal(item, keyer.as_ref()))
-                    .collect::<Option<Vec<_>>>()?;
-                if values.len() > INDEX_LOOKUP_VALUES {
-                    return None;
-                }
-                (column_id, keyer, values)
-            }
-            _ => return None,
-        };
-        Some(pintail_store::IndexLookup {
-            column_id,
-            key: keyer.map_or(
-                pintail_store::IndexKey::Integer,
-                pintail_store::IndexKey::Text,
-            ),
-            probe: pintail_store::IndexProbe::Values(values),
-        })
+            (column_id, keyer, values)
+        }
+        _ => return None,
     };
+    Some(pintail_store::IndexLookup {
+        column_id,
+        key: keyer.map_or(
+            pintail_store::IndexKey::Integer,
+            pintail_store::IndexKey::Text,
+        ),
+        probe: pintail_store::IndexProbe::Values(values),
+    })
+}
+
+/// The side-index lookup a scan's own predicates imply: a top-level
+/// equality or IN list of literals, integer literals on an integer column
+/// other than the table's key (whose range the key bounds already prune)
+/// or text literals on a text column, the table's key included. A text lookup names
+/// its values by their key under the collation the comparison itself uses,
+/// so every row that compares equal to a literal - whatever its case,
+/// accents or trailing spaces where the collation ignores them - is a
+/// candidate. Among several, an integer one before a text one (an
+/// identifier names fewer rows than a label as a rule, and costs no
+/// collation key per row still in the memtable), then the one naming the
+/// fewest values.
+fn predicate_index_lookup(
+    scan: &Scan,
+    snapshot: &TableSnapshot,
+    collation: Collation,
+) -> Option<pintail_store::IndexLookup> {
     let mut conjuncts = Vec::new();
     for predicate in &scan.predicates {
         flatten_and(predicate, &mut conjuncts);
     }
     let mut chosen = conjuncts
         .into_iter()
-        .filter_map(lookup)
+        .filter_map(|conjunct| literal_index_lookup(conjunct, scan, snapshot, collation))
         .min_by_key(|lookup| {
             (
                 matches!(lookup.key, pintail_store::IndexKey::Text(_)),
@@ -3076,6 +3093,54 @@ fn predicate_index_lookup(
         values.dedup();
     }
     Some(chosen)
+}
+
+/// The side-index lookups that answer a scan's OR conjuncts: for each one
+/// whose every branch is a test [`literal_index_lookup`] answers, the
+/// lookups naming between them every row the OR can accept, branches on one
+/// column merged. The OR itself still judges the rows they name.
+fn predicate_index_unions(
+    scan: &Scan,
+    snapshot: &TableSnapshot,
+    collation: Collation,
+) -> Vec<Vec<pintail_store::IndexLookup>> {
+    let mut conjuncts = Vec::new();
+    for predicate in &scan.predicates {
+        flatten_and(predicate, &mut conjuncts);
+    }
+    conjuncts
+        .into_iter()
+        .filter_map(|conjunct| {
+            let mut branches = Vec::new();
+            flatten_or(conjunct, &mut branches);
+            if branches.len() < 2 {
+                return None;
+            }
+            let mut lookups: Vec<pintail_store::IndexLookup> = Vec::new();
+            for branch in branches {
+                let lookup = literal_index_lookup(branch, scan, snapshot, collation)?;
+                let same = lookups
+                    .iter_mut()
+                    .find(|known| known.column_id == lookup.column_id && known.key == lookup.key);
+                match (same.map(|known| &mut known.probe), &lookup.probe) {
+                    (
+                        Some(pintail_store::IndexProbe::Values(known)),
+                        pintail_store::IndexProbe::Values(values),
+                    ) => known.extend(values),
+                    _ => lookups.push(lookup),
+                }
+            }
+            let mut total = 0;
+            for lookup in &mut lookups {
+                if let pintail_store::IndexProbe::Values(values) = &mut lookup.probe {
+                    values.sort_unstable();
+                    values.dedup();
+                    total += values.len();
+                }
+            }
+            (total <= INDEX_LOOKUP_VALUES).then_some(lookups)
+        })
+        .collect()
 }
 
 /// The side index's view of a collation: its identity and key function.
@@ -3095,6 +3160,20 @@ fn text_keyer(collation: Collation) -> Option<pintail_store::TextKeyer> {
             crate::execution::append_collation_key(text, collation, out);
         }),
     ))
+}
+
+fn flatten_or<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+    match &expr.kind {
+        BoundExprKind::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } => {
+            flatten_or(left, out);
+            flatten_or(right, out);
+        }
+        _ => out.push(expr),
+    }
 }
 
 fn flatten_and<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {

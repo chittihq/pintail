@@ -189,6 +189,13 @@ pub struct IndexLookup {
 }
 
 impl IndexLookup {
+    /// Whether the probe is empty, as a test against NULL alone leaves it:
+    /// it names no row of any segment, and needs no postings to say so.
+    #[must_use]
+    pub fn names_nothing(&self) -> bool {
+        matches!(&self.probe, IndexProbe::Values(values) if values.is_empty())
+    }
+
     /// Whether a row holding `value` in the lookup's column can be one the
     /// scan wants. The probe names every value a wanted row can hold, so a
     /// row it rejects - NULL included, which no probe names - is one the
@@ -714,6 +721,26 @@ pub(crate) fn order_bound(
         *edge.select_nth_unstable(k - 1).1
     };
     Ok(Some((i128::from(bound), nulls)))
+}
+
+/// Whether the postings `lookups` need over `rows` segment rows can be held
+/// by the cache together. A request answered by several columns' postings at
+/// once is worth building only then: otherwise each statement would evict
+/// what the one before built, and build it again.
+pub(crate) fn union_fits_cache(lookups: &[IndexLookup], rows: u64) -> bool {
+    union_fits(lookups, rows, cache_limit())
+}
+
+fn union_fits(lookups: &[IndexLookup], rows: u64, limit: usize) -> bool {
+    let entry_bytes = lookups
+        .iter()
+        .filter(|lookup| !lookup.names_nothing())
+        .count()
+        * (size_of::<i64>() + size_of::<u32>());
+    usize::try_from(rows)
+        .ok()
+        .and_then(|rows| rows.checked_mul(entry_bytes))
+        .is_some_and(|bytes| bytes <= limit)
 }
 
 /// Columns, per table directory, whose index a scan found selective enough
@@ -1256,6 +1283,20 @@ fn text_pairs(column: &DecodedColumn, keyer: &TextKeyer) -> Option<Vec<(i64, u32
     Some(pairs)
 }
 
+/// The rows any of `sets` names, as ascending disjoint ranges.
+pub(crate) fn union_ranges(sets: Vec<Vec<Range<usize>>>) -> Vec<Range<usize>> {
+    let mut all = sets.into_iter().flatten().collect::<Vec<_>>();
+    all.sort_unstable_by_key(|range| range.start);
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(all.len());
+    for range in all {
+        match out.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => out.push(range),
+        }
+    }
+    out
+}
+
 /// Maps ranges over the concatenated candidate rows back to segment rows.
 pub(crate) fn absolute_ranges(
     candidates: &[Range<usize>],
@@ -1621,6 +1662,38 @@ mod tests {
         }
         assert!(!expected.is_empty());
         override_side_index(None);
+    }
+
+    #[test]
+    fn a_union_is_asked_only_when_its_postings_fit_the_cache() {
+        let keyer = TextKeyer::new(1, Arc::new(|_, _| {}));
+        let lookup = |key: IndexKey, values: Vec<i128>| IndexLookup {
+            column_id: 1,
+            key,
+            probe: IndexProbe::Values(values),
+        };
+        let texts = [
+            lookup(IndexKey::Text(keyer.clone()), vec![1]),
+            lookup(IndexKey::Text(keyer.clone()), vec![2]),
+        ];
+        assert!(union_fits(&texts, 1_000, 24_000));
+        assert!(!union_fits(&texts, 1_001, 24_000));
+        let mixed = [
+            lookup(IndexKey::Integer, vec![1]),
+            lookup(IndexKey::Text(keyer), vec![]),
+        ];
+        assert!(union_fits(&mixed, 1_000, 12_000));
+        assert!(!union_fits(&mixed, 1_001, 12_000));
+        assert!(!union_fits(&mixed, u64::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn union_ranges_merge_overlapping_and_adjacent_rows() {
+        assert_eq!(
+            union_ranges(vec![vec![1..2, 8..12, 20..21], vec![], vec![2..3, 9..10, 11..15]]),
+            vec![1..3, 8..15, 20..21]
+        );
+        assert!(union_ranges(vec![vec![], vec![]]).is_empty());
     }
 
     #[test]

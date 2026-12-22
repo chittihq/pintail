@@ -115,15 +115,16 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::holding((1..=ROWS).map(|id| (id, initial(id))).collect())
+    }
+
+    fn holding(model: BTreeMap<u64, Item>) -> Self {
         let options = StoreOptions {
             background_compaction: false,
             ..StoreOptions::default()
         };
         let dir = tempfile::tempdir().expect("dir");
         let mut store = TableStore::open(dir.path(), schema(1, false), options).expect("open");
-        let model = (1..=ROWS)
-            .map(|id| (id, initial(id)))
-            .collect::<BTreeMap<_, _>>();
         store
             .bulk_ingest_snapshot(
                 model
@@ -184,6 +185,12 @@ impl Fixture {
     }
 
     fn run(&self, sql: &str, index: bool) -> Vec<Vec<Value>> {
+        self.run_counted(sql, index).0
+    }
+
+    /// The rows, and how many slices of segments the scan read through the
+    /// side index.
+    fn run_counted(&self, sql: &str, index: bool) -> (Vec<Vec<Value>>, usize) {
         override_side_index(Some(index));
         let snapshot = self.store.snapshot();
         let provider =
@@ -213,7 +220,11 @@ impl Fixture {
             }
         }
         override_side_index(None);
-        rows
+        let slices = provider
+            .scan_stats(DATABASE_ID, TABLE_ID)
+            .unwrap_or_default()
+            .index_slices;
+        (rows, slices)
     }
 
     fn expect(&self, pick: Pick, literals: &[&str], collation: Collation) -> Vec<u64> {
@@ -286,6 +297,7 @@ impl Fixture {
                 );
             }
         }
+        self.check_or(stage);
         // An explicit COLLATE decides the comparison, whatever the column's.
         let sql =
             "SELECT id, code FROM items WHERE label = 'name17' COLLATE utf8mb4_bin ORDER BY id";
@@ -304,6 +316,142 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// An OR of tests on several columns answers what the tests answer
+    /// together, each under its own column's collation, and is read by the
+    /// rows the columns' indexes name instead of by the whole table.
+    #[allow(clippy::too_many_lines)] // one entry per form of the OR
+    fn check_or(&self, stage: &str) {
+        type Wanted = fn(&Item) -> bool;
+        fn is(value: Option<&String>, literal: &str, collation: Collation) -> bool {
+            value.is_some_and(|value| {
+                compare_collated_text(value, literal, collation) == std::cmp::Ordering::Equal
+            })
+        }
+        const GENERAL: Collation = Collation::Utf8mb4GeneralCi;
+        const AI: Collation = Collation::Utf8mb40900AiCi;
+        const BIN: Collation = Collation::Utf8mb4Bin;
+        // The statement, the rows it wants, and whether the indexes answer it.
+        let cases: [(&str, Wanted, bool); 9] = [
+            // A literal under a collation of its own is not looked up.
+            (
+                "SELECT id, tag FROM items WHERE label = 'name17' COLLATE utf8mb4_bin \
+                 OR label = 'NAME18' ORDER BY id",
+                |item| {
+                    is(item.label.as_ref(), "name17", BIN)
+                        || is(item.label.as_ref(), "NAME18", GENERAL)
+                },
+                false,
+            ),
+            (
+                "SELECT id, tag FROM items WHERE label = 'NAME17' OR code = 'n\u{e1}me5' ORDER BY id",
+                |item| {
+                    is(item.label.as_ref(), "NAME17", GENERAL)
+                        || is(item.code.as_ref(), "n\u{e1}me5", AI)
+                },
+                true,
+            ),
+            (
+                "SELECT id FROM items WHERE label = 'name300' OR 'name17' = tag ORDER BY id",
+                |item| {
+                    is(item.label.as_ref(), "name300", GENERAL)
+                        || is(item.tag.as_ref(), "name17", BIN)
+                },
+                true,
+            ),
+            (
+                "SELECT id, label, code FROM items WHERE label IN ('name18', NULL) OR code = 'name5' \
+                 OR tag = 'name9' OR code = 'NAME40' ORDER BY id",
+                |item| {
+                    is(item.label.as_ref(), "name18", GENERAL)
+                        || is(item.code.as_ref(), "name5", AI)
+                        || is(item.code.as_ref(), "NAME40", AI)
+                        || is(item.tag.as_ref(), "name9", BIN)
+                },
+                true,
+            ),
+            (
+                "SELECT id, tag FROM items WHERE (label = 'name17' OR code = 'name5') \
+                 AND (tag = 'name17' OR tag IS NULL) ORDER BY id",
+                |item| {
+                    (is(item.label.as_ref(), "name17", GENERAL)
+                        || is(item.code.as_ref(), "name5", AI))
+                        && (item.tag.is_none() || is(item.tag.as_ref(), "name17", BIN))
+                },
+                true,
+            ),
+            // An equality beside the OR names the rows by itself.
+            (
+                "SELECT id, code FROM items WHERE tag = 'name17' \
+                 AND (label = 'NAME15' OR code = 'name5') ORDER BY id",
+                |item| {
+                    is(item.tag.as_ref(), "name17", BIN)
+                        && (is(item.label.as_ref(), "NAME15", GENERAL)
+                            || is(item.code.as_ref(), "name5", AI))
+                },
+                true,
+            ),
+            // One branch no index answers: every row has to be looked at.
+            (
+                "SELECT id, code FROM items WHERE label = 'name17' OR tag IS NULL ORDER BY id",
+                |item| is(item.label.as_ref(), "name17", GENERAL) || item.tag.is_none(),
+                false,
+            ),
+            // The branches resolve only once their subqueries have run.
+            (
+                "SELECT id, tag FROM items \
+                 WHERE label = (SELECT CONCAT('NAME', '17') FROM items WHERE id = 11) \
+                 OR code = (SELECT CONCAT('NAME', '5') FROM items WHERE id = 11) ORDER BY id",
+                |item| {
+                    is(item.label.as_ref(), "NAME17", GENERAL)
+                        || is(item.code.as_ref(), "NAME5", AI)
+                },
+                true,
+            ),
+            // A subquery with no row is NULL, which equals nothing.
+            (
+                "SELECT id, tag FROM items \
+                 WHERE label = (SELECT label FROM items WHERE id = 999999999) \
+                 OR code = 'NAME5' ORDER BY id",
+                |item| is(item.code.as_ref(), "NAME5", AI),
+                true,
+            ),
+        ];
+        for (sql, wanted, indexed) in cases {
+            let expected = self
+                .model
+                .iter()
+                .filter(|(_, item)| wanted(item))
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            assert!(!expected.is_empty(), "{stage}: {sql} matches nothing");
+            // The model is the oracle; the read without the index is
+            // checked against it once.
+            let settings: &[bool] = if stage == "snapshot" {
+                &[false, true]
+            } else {
+                &[true]
+            };
+            for &index in settings {
+                let (rows, slices) = self.run_counted(sql, index);
+                let found = rows
+                    .iter()
+                    .map(|row| match &row[0] {
+                        Value::UInt64(id) => *id,
+                        other => panic!("not an id: {other:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(found, expected, "{stage}, index {index}: {sql}");
+                assert_eq!(
+                    slices > 0,
+                    index && indexed,
+                    "{stage}, index {index}: {slices} slices read through the index: {sql}"
+                );
+            }
+        }
+    }
+}
+
 fn catalog(schema: TableSchema) -> CatalogSnapshot {
     let entry = TableEntry::new(
         TABLE_ID,
@@ -316,6 +464,50 @@ fn catalog(schema: TableSchema) -> CatalogSnapshot {
     .expect("key");
     let database = DatabaseEntry::new(DATABASE_ID, "app", [entry]).expect("database");
     CatalogSnapshot::new([database]).expect("catalog")
+}
+
+/// An OR one side of which the index declines, because it names more rows
+/// than are worth reading apart: what the other side names is then not all
+/// the scan wants, and the segment is read as if there were no index.
+#[test]
+fn an_or_with_a_common_value_on_one_side_reads_the_segment() {
+    let common = |id: u64| id.is_multiple_of(2).then(|| "common".to_owned());
+    let fixture = Fixture::holding(
+        (1..=4_000)
+            .map(|id| {
+                let item = Item {
+                    label: Some(format!("name{}", id % 500)),
+                    code: common(id),
+                    tag: Some(format!("name{}", id % 400)),
+                };
+                (id, item)
+            })
+            .collect(),
+    );
+    for (sql, wanted, by_index) in [
+        (
+            "SELECT id, tag FROM items WHERE label = 'name7' OR code = 'common' ORDER BY id",
+            (|id| id % 2 == 0 || id % 500 == 7) as fn(u64) -> bool,
+            false,
+        ),
+        (
+            "SELECT id, code FROM items WHERE label = 'name7' OR tag = 'name9' ORDER BY id",
+            |id| id % 500 == 7 || id % 400 == 9,
+            true,
+        ),
+    ] {
+        let (rows, slices) = fixture.run_counted(sql, true);
+        let found = rows
+            .into_iter()
+            .map(|mut row| row.swap_remove(0))
+            .collect::<Vec<_>>();
+        let expected = (1..=4_000)
+            .filter(|id| wanted(*id))
+            .map(Value::UInt64)
+            .collect::<Vec<_>>();
+        assert_eq!(found, expected, "{sql}");
+        assert_eq!(slices > 0, by_index, "{slices} slices by the index: {sql}");
+    }
 }
 
 #[test]

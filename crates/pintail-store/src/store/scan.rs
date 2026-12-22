@@ -1370,6 +1370,9 @@ pub struct ProjectedScanStream {
     /// Further lookups, each naming every row the scan wants by another
     /// column: per segment the one naming the fewest rows is read.
     pub(super) index_alternates: Vec<super::side_index::IndexLookup>,
+    /// Groups of lookups no one of which names every wanted row, but whose
+    /// rows together do: what an OR of tests on several columns gives.
+    pub(super) index_unions: Vec<Vec<super::side_index::IndexLookup>>,
     /// Whether the scan decodes nothing beyond the columns its filter
     /// reads and selects first only to leave rows unread: the side index
     /// is then held to a smaller share of rows, and a slice where no row
@@ -4268,6 +4271,7 @@ impl ProjectedScanStream {
         self.index_lookup
             .iter()
             .chain(&self.index_alternates)
+            .chain(self.index_unions.iter().flatten())
             .any(|lookup| matches!(lookup.probe, super::side_index::IndexProbe::Values(_)))
     }
 
@@ -4280,6 +4284,33 @@ impl ProjectedScanStream {
         } else {
             self.index_alternates.push(lookup);
         }
+    }
+
+    /// Adds a request answered by several lookups together: every row the
+    /// scan wants is named by at least one of `lookups`. A segment is read
+    /// by it only when each of them answers for the segment. Left out when
+    /// the postings cache could not hold what the request needs.
+    pub fn add_index_union(&mut self, lookups: Vec<super::side_index::IndexLookup>) {
+        let rows = self
+            .snapshot
+            .manifest
+            .segments
+            .iter()
+            .map(|segment| segment.row_count)
+            .sum::<u64>();
+        if super::side_index::union_fits_cache(&lookups, rows) {
+            self.index_unions.push(lookups);
+        } else {
+            super::side_index::side_index_note(|| {
+                format!("union left out: the cache cannot hold {rows} rows of its columns")
+            });
+        }
+    }
+
+    /// Whether the scan carries any side-index request.
+    #[must_use]
+    pub const fn has_index_request(&self) -> bool {
+        self.index_lookup.is_some() || !self.index_unions.is_empty()
     }
 
     /// The side-index lookup as a test of whole rows (the memtable's, or a
@@ -4476,6 +4507,65 @@ impl ProjectedScanStream {
         self.index_lookup.as_ref()
     }
 
+    /// The rows of `rows` in one segment that a request's lookups name
+    /// between them, as ascending ranges. `None` when any lookup declines
+    /// the segment: the rows it would have named are then unknown.
+    fn request_candidates(
+        &self,
+        segment: &segment::SegmentMeta,
+        request: &[super::side_index::IndexLookup],
+        rows: std::ops::Range<usize>,
+        share: usize,
+    ) -> Result<Option<Vec<std::ops::Range<usize>>>, StoreError> {
+        let mut named = Vec::new();
+        for lookup in request {
+            let declined = |reason: &str| {
+                if super::side_index::side_index_trace() {
+                    pintail_log::log_info!(
+                        "side index declined file={} column={} rows={}..{}: {reason}",
+                        segment.file_name,
+                        lookup.column_id,
+                        rows.start,
+                        rows.end
+                    );
+                }
+            };
+            // A test against NULL alone: it names no row of any segment.
+            if lookup.names_nothing() {
+                named.push(Vec::new());
+                continue;
+            }
+            let Some(postings) = super::side_index::postings(
+                &self.snapshot.directory,
+                segment,
+                &self.snapshot.schema,
+                lookup.column_id,
+                &lookup.key,
+            )?
+            else {
+                declined("no postings for the column");
+                return Ok(None);
+            };
+            let Some(candidates) =
+                postings.candidate_ranges_within(&lookup.probe, rows.start, rows.end, share)
+            else {
+                declined("the lookup names too many rows");
+                return Ok(None);
+            };
+            named.push(candidates);
+        }
+        if named.len() == 1 {
+            return Ok(named.pop());
+        }
+        // Each lookup is worth the detour alone; together they must be too.
+        let named = super::side_index::union_ranges(named);
+        let total = named
+            .iter()
+            .map(std::iter::ExactSizeIterator::len)
+            .sum::<usize>();
+        Ok((total.saturating_mul(share) <= rows.len()).then_some(named))
+    }
+
     /// The filter-first decode over only the rows the side index names for
     /// the scan's lookup: the predicate columns decode for those rows, the
     /// selector judges them, and the projection decodes for the survivors.
@@ -4491,7 +4581,7 @@ impl ProjectedScanStream {
         predicate_ids: &[u32],
         select: PrewhereSelect<'_>,
     ) -> Result<Option<ProjectedColumnChunk>, StoreError> {
-        let Some(first) = self.index_lookup.as_ref() else {
+        if !self.has_index_request() {
             if super::side_index::side_index_trace() {
                 pintail_log::log_info!(
                     "side index unasked file={}: the scan has no lookup",
@@ -4499,7 +4589,7 @@ impl ProjectedScanStream {
                 );
             }
             return Ok(None);
-        };
+        }
         let (Ok(start), Ok(end)) = (usize::try_from(start_row), usize::try_from(end_row)) else {
             return Ok(None);
         };
@@ -4508,37 +4598,18 @@ impl ProjectedScanStream {
         } else {
             super::side_index::MAX_CANDIDATE_SHARE
         };
-        // Every lookup names a superset of the wanted rows, so the one
+        // Every request names a superset of the wanted rows, so the one
         // naming the fewest of this slice's rows is the one to read by.
-        let mut chosen: Option<(usize, u32, Vec<std::ops::Range<usize>>)> = None;
-        for lookup in std::iter::once(first).chain(&self.index_alternates) {
-            let Some(postings) = super::side_index::postings(
-                &self.snapshot.directory,
-                segment,
-                &self.snapshot.schema,
-                lookup.column_id,
-                &lookup.key,
-            )?
+        let mut chosen: Option<(usize, &[super::side_index::IndexLookup], Vec<_>)> = None;
+        let requests = self
+            .index_lookup
+            .iter()
+            .chain(&self.index_alternates)
+            .map(std::slice::from_ref)
+            .chain(self.index_unions.iter().map(Vec::as_slice));
+        for request in requests {
+            let Some(candidates) = self.request_candidates(segment, request, start..end, share)?
             else {
-                if super::side_index::side_index_trace() {
-                    pintail_log::log_info!(
-                        "side index declined file={} column={}: no postings for the column",
-                        segment.file_name,
-                        lookup.column_id
-                    );
-                }
-                continue;
-            };
-            let Some(candidates) =
-                postings.candidate_ranges_within(&lookup.probe, start, end, share)
-            else {
-                if super::side_index::side_index_trace() {
-                    pintail_log::log_info!(
-                        "side index declined file={} column={} rows={start}..{end}: the lookup names too many rows",
-                        segment.file_name,
-                        lookup.column_id
-                    );
-                }
                 continue;
             };
             let rows = candidates
@@ -4546,19 +4617,24 @@ impl ProjectedScanStream {
                 .map(std::iter::ExactSizeIterator::len)
                 .sum::<usize>();
             if chosen.as_ref().is_none_or(|(fewest, _, _)| rows < *fewest) {
-                chosen = Some((rows, lookup.column_id, candidates));
+                chosen = Some((rows, request, candidates));
             }
         }
-        let Some((rows, column_id, candidates)) = chosen else {
+        let Some((rows, request, candidates)) = chosen else {
             return Ok(None);
         };
-        if super::side_index::side_index_trace() {
-            pintail_log::log_info!(
-                "side index used file={} column={column_id} rows={start}..{end}: {rows} candidates",
-                segment.file_name
-            );
+        for lookup in request {
+            if super::side_index::side_index_trace() {
+                pintail_log::log_info!(
+                    "side index used file={} column={} rows={start}..{end}: {rows} candidates",
+                    segment.file_name,
+                    lookup.column_id
+                );
+            }
+            if !lookup.names_nothing() {
+                super::side_index::note_useful(&self.snapshot.directory, lookup.column_id);
+            }
         }
-        super::side_index::note_useful(&self.snapshot.directory, column_id);
         let map_projection = |ids: &[u32]| -> Result<Vec<usize>, StoreError> {
             ids.iter()
                 .map(|id| {
