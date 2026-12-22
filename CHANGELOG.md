@@ -163,8 +163,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   otherwise. On MariaDB a DECIMAL narrowed and widened back is noticed too.
 - A source that requires TLS (`require_ssl=true`) can be mirrored. The first
   encrypted connection panicked, in every release so far.
-- Rows a cascade deleted at the source are removed after their parent table
-  is recopied; they could stay for good.
+- Rows a cascade deleted or moved at the source are put right after their
+  parent table is copied again, at every level below it, and only once the
+  stream has passed that copy. They could stay for good, or come back.
+- A crash, a stop or a panic during a copy or a replication cycle no longer
+  stops a database for good or leaves a half-copied table to be read as
+  whole. An unfinished copy is started again and never gone on with, a panic
+  gives the database's job back, and one table whose copy keeps failing does
+  not hold up the others.
+- With change capture, a table dropped at the source stops being served once
+  its `DROP` is read, also if a copy of another table had looked at the source
+  in between. It could stay live, and one made again under the name could mix
+  old and new rows.
+- Under polling, a table dropped at the source is retired by itself and the
+  others are polled on in the same cycle; those behind it in name order got no
+  more changes. If it is made again it is copied at the next look at the
+  source. That look has a clock of its own now, so an added column arrives
+  also where every table changes all the time.
+- A recovery from a purged binary log goes on without tables that are gone at
+  the source, and empties no table before the copy that refills it has begun.
+- After an outage of the source, the changes that waited are applied before
+  any table is copied, so a large copy does not hold up all other tables.
 - Renaming a key or indexed column copies the table again instead of failing
   its reads, and swapping two names in one `RENAME COLUMN` no longer stops
   the database's stream.
