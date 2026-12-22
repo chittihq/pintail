@@ -869,22 +869,14 @@ async fn run_cycle(
                 },
             )
             .await;
-            match &streamed {
-                // Planned over what the copies replaced. They came with
-                // everything a first pass would look for.
-                Ok(outcome) if outcome.recopied => {
-                    drop_cascade_plan(&database.id);
-                    let mut schedule = cascade_schedule();
-                    for table in &report.tables {
-                        let key = (database.id.clone(), table.name.to_ascii_lowercase());
-                        schedule.swept.insert(key);
-                    }
-                }
-                Ok(_) => {}
-                // What it would have repaired stays queued; it may have been
-                // planned before a recovery that did not finish.
-                Err(_) => drop_cascade_plan(&database.id),
-            }
+            settle_plan(
+                &database.id,
+                &report,
+                streamed
+                    .as_ref()
+                    .ok()
+                    .map(|outcome| (outcome.recopied, outcome.names_changed)),
+            );
             let result = match streamed {
                 Ok(mut outcome) => {
                     let metadata = MetaStore::open(&metadata_path).map_err(display)?;
@@ -1396,6 +1388,29 @@ fn cascade_schedule() -> std::sync::MutexGuard<'static, CascadeSchedule> {
 /// being copied anew. What it would have consumed stays queued, or was cleared.
 pub(crate) fn drop_cascade_plan(database_id: &str) {
     cascade_schedule().in_flight.remove(database_id);
+}
+
+/// Drops a planned cascade pass that the stream has overtaken. `streamed` says
+/// whether every table was copied anew and whether a name changed hands, or
+/// nothing where the stream failed.
+fn settle_plan(database_id: &str, report: &ProbeReport, streamed: Option<(bool, bool)>) {
+    match streamed {
+        // Planned over what the copies replaced. They came with everything a
+        // first pass would look for.
+        Some((true, _)) => {
+            drop_cascade_plan(database_id);
+            let mut schedule = cascade_schedule();
+            for table in &report.tables {
+                let key = (database_id.to_owned(), table.name.to_ascii_lowercase());
+                schedule.swept.insert(key);
+            }
+        }
+        Some((false, false)) => {}
+        // Planned by names that are other tables' now, or nobody's; or, where
+        // the stream failed, before a recovery that did not finish. What it
+        // would have repaired stays queued, under the names the tables have.
+        Some((false, true)) | None => drop_cascade_plan(database_id),
+    }
 }
 
 /// Forgets what cycles have learnt of a database that was deleted, or that
@@ -2065,6 +2080,31 @@ mod tests {
         metadata
             .set_database_replication_state(id, "cdc", NOW)
             .expect("streaming");
+    }
+
+    /// A pass planned before the stream gave a name to another table would
+    /// repair that one, and consume what was queued for it.
+    #[tokio::test]
+    async fn a_plan_does_not_outlive_the_names_it_was_made_by() {
+        let id = "db-planned-by-name";
+        for (streamed, kept) in [
+            (Some((false, false)), true),
+            (Some((false, true)), false),
+            (Some((true, false)), false),
+            (None, false),
+        ] {
+            super::cascade_schedule().in_flight.insert(
+                id.to_owned(),
+                super::CascadeInFlight {
+                    handle: tokio::spawn(std::future::pending()),
+                    sweep: std::collections::BTreeSet::new(),
+                    started: std::time::Instant::now(),
+                },
+            );
+            super::settle_plan(id, &baskets("CASCADE"), streamed);
+            let planned = super::cascade_schedule().in_flight.remove(id);
+            assert_eq!(planned.is_some(), kept, "{streamed:?}");
+        }
     }
 
     /// A parent recopied between two cycles leaves its children owed a sweep.

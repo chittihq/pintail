@@ -745,6 +745,16 @@ async fn a_child_probed_after_its_parents_were_swapped_watches_the_right_one() {
     mirror.source("RENAME TABLE live TO between_names, spare TO live, between_names TO spare;");
     let after = mirror.probe().await;
     mirror.store_probe(&after);
+    // The rename asks for a full compare of such a child, and a queue that
+    // holds one takes no keys. Which parent is watched shows in the keys.
+    Connection::open(&mirror.metadata_path)
+        .expect("control plane")
+        .execute_batch(
+            "CREATE TRIGGER keys_only AFTER INSERT ON cascade_pending \
+             WHEN NEW.key_json IS NULL \
+             BEGIN DELETE FROM cascade_pending WHERE rowid = NEW.rowid; END",
+        )
+        .expect("keep the keys");
     mirror.source("DELETE FROM spare WHERE id = 1;");
     mirror.cycle().await;
     let queued = mirror
@@ -1400,4 +1410,71 @@ async fn a_followed_table_replaced_in_one_statement_stays_followed() {
     mirror.try_cycle_with(false).await.expect("catch-up");
     mirror.assert_exact("live");
     assert!(!mirror.states().contains_key("other"));
+}
+
+/// What a cycle did to the names of its tables, for whoever planned over them
+/// before it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_cycle_says_whether_a_name_changed_hands() {
+    let mirror = Mirror::of(TWO_TABLES).await;
+    for (sql, changed) in [
+        (
+            "INSERT INTO live VALUES (8,'x'); TRUNCATE TABLE spare; ALTER TABLE spare ADD n INT;",
+            false,
+        ),
+        (
+            "RENAME TABLE live TO between_names, spare TO live, between_names TO spare;",
+            true,
+        ),
+        ("DROP TABLE spare;", true),
+        ("CREATE TABLE spare (id INT PRIMARY KEY);", true),
+        ("RENAME TABLE spare TO last_one;", true),
+        ("INSERT INTO last_one VALUES (1);", false),
+    ] {
+        mirror.source(sql);
+        let result = mirror.try_cycle_with(true).await.expect("catch-up");
+        assert_eq!(result.names_changed, changed, "{sql}");
+    }
+}
+
+/// A probe from after a parent's rename names it as it is called now, so
+/// until the rename is read no change of it queues a key for its children.
+/// They are compared in full then: a child whose own key moved with its
+/// parent's is no orphan a sweep would find. Read in order, every change was
+/// seen, and a sweep is enough.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_parent_renamed_before_the_probe_has_its_children_compared_in_full() {
+    for probed_after in [false, true] {
+        let mirror = Mirror::of(
+            "CREATE TABLE basket (id INT PRIMARY KEY); INSERT INTO basket VALUES (1),(5);\
+             CREATE TABLE line (basket_id INT, seq INT, PRIMARY KEY (basket_id, seq),\
+               CONSTRAINT line_basket FOREIGN KEY (basket_id) REFERENCES basket (id) \
+                 ON UPDATE CASCADE ON DELETE CASCADE);\
+             INSERT INTO line VALUES (1,10),(5,50);",
+        )
+        .await;
+        mirror.source("UPDATE basket SET id = 2 WHERE id = 1; RENAME TABLE basket TO cart;");
+        if probed_after {
+            let (stored, _) = mirror.open();
+            let mut after = mirror.probe().await;
+            // As it is stored for a live database: the old name stays until
+            // the stream has read what became of it.
+            after.tables.extend(
+                stored
+                    .tables
+                    .into_iter()
+                    .filter(|table| table.name == "basket"),
+            );
+            mirror.store_probe(&after);
+        }
+        mirror.cycle().await;
+        let queued = mirror
+            .metadata()
+            .cascade_pending(DATABASE_ID, "line")
+            .expect("queue");
+        assert_eq!(queued.full, probed_after, "{queued:?}");
+        assert!(queued.full || !queued.keys.is_empty(), "{queued:?}");
+    }
 }

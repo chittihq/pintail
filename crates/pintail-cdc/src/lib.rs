@@ -369,6 +369,9 @@ pub struct CdcResult {
     pub stream: StreamOutcome,
     /// Every table was copied anew: the source no longer had the position.
     pub recopied: bool,
+    /// A rename, a DROP or a CREATE gave a name to another table, or to none:
+    /// what was planned by name before this invocation does not hold.
+    pub names_changed: bool,
     /// Populated stores in deterministic source-name order.
     pub targets: Vec<CdcTarget>,
 }
@@ -710,6 +713,7 @@ async fn run_cdc_inner(
     let mut stream_server_id: Option<u32>;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
+    let mut names_changed = false;
     let resnapshot_context = AutoResnapshotContext {
         pool,
         metadata_path,
@@ -974,7 +978,7 @@ async fn run_cdc_inner(
                     // hold more.
                     false,
                     &blocked_targets,
-                    resnapshot_attempted,
+                    (resnapshot_attempted, names_changed),
                 );
             };
         }
@@ -1402,7 +1406,7 @@ async fn run_cdc_inner(
                         options.stop.as_ref(),
                         true,
                         &blocked_targets,
-                        resnapshot_attempted,
+                        (resnapshot_attempted, names_changed),
                     );
                 };
                 next
@@ -1819,6 +1823,7 @@ async fn run_cdc_inner(
                         );
                         // Boxed: a statement's handling holds a probe and a
                         // catalogue read, more than the stream's own state.
+                        let names = target_indexes.clone();
                         Box::pin(apply_ddl_actions(
                             pool,
                             metadata_path,
@@ -1844,6 +1849,7 @@ async fn run_cdc_inner(
                             &mut batch.settings,
                         ))
                         .await?;
+                        names_changed |= names != target_indexes;
                         recovery_point("cdc.ddl.before_checkpoint")?;
                     }
                     position.pos = event_position;
@@ -2004,7 +2010,7 @@ async fn run_cdc_inner(
             options.stop.as_ref(),
             true,
             &blocked_targets,
-            resnapshot_attempted,
+            (resnapshot_attempted, names_changed),
         );
     }
 }
@@ -2374,6 +2380,10 @@ async fn apply_ddl_actions(
                 // they were typed, and the files are found by the spelling.
                 let new_name = find_source_table(&refreshed, &new_name)
                     .map_or(new_name, |source| source.name.clone());
+                // Children that knew the parent by its new name already: their
+                // probe is from after this statement, and no change of the
+                // parent before it was seen to concern them.
+                let unseen = children_of(targets, &new_name);
                 watch_renamed_parent(targets, &table, &new_name);
                 // Read by name after the source had renamed it, though the
                 // copy is of a moment before: the rows are those of whatever
@@ -2393,7 +2403,10 @@ async fn apply_ddl_actions(
                          that took its name",
                     )?;
                 }
-                sweep_children(metadata, database_id, targets, &new_name)?;
+                let mut seen = children_of(targets, &new_name);
+                seen.retain(|child| !unseen.contains(child));
+                metadata.queue_cascade_sweep(database_id, &new_name, seen)?;
+                metadata.queue_cascade_compare(database_id, &new_name, unseen)?;
                 match (old_moves, new) {
                     // The new name's copy was made after this statement, so
                     // it is the renamed table already. What the old name
@@ -3067,7 +3080,8 @@ async fn apply_ddl_actions(
                 )?;
                 // Parents the source deleted before the copy are not in it,
                 // and their deletes lie behind its fence.
-                sweep_children(metadata, database_id, targets, &table)?;
+                let children = children_of(targets, &table);
+                metadata.queue_cascade_sweep(database_id, &table, children)?;
             }
         }
     }
@@ -3368,22 +3382,14 @@ fn watch_renamed_parent(targets: &mut [CdcTarget], table: &str, new_name: &str) 
     }
 }
 
-/// Leaves the tables whose rows cascade from `parent` owing a sweep. The
-/// stored probe can name a parent as the source calls it now, before the
-/// stream has reached the rename: a delete read until then queued no key.
-fn sweep_children(
-    metadata: &mut MetaStore,
-    database_id: &str,
-    targets: &[CdcTarget],
-    parent: &str,
-) -> Result<(), CdcError> {
-    let children = targets
+/// The other tables whose rows cascade from `parent`, as far as is known.
+fn children_of(targets: &[CdcTarget], parent: &str) -> Vec<String> {
+    targets
         .iter()
         .map(|target| &target.source)
         .filter(|child| !child.name.eq_ignore_ascii_case(parent) && cascades_from(child, parent))
         .map(|child| child.name.clone())
-        .collect();
-    Ok(metadata.queue_cascade_sweep(database_id, parent, children)?)
+        .collect()
 }
 
 /// Sets a table aside until it is copied again, and answers nobody from it
@@ -6564,7 +6570,7 @@ fn finish_result(
     stop: Option<&CycleStop>,
     caught_up: bool,
     blocked: &BTreeSet<usize>,
-    recopied: bool,
+    (recopied, names_changed): (bool, bool),
 ) -> Result<CdcResult, CdcError> {
     maintain_targets(&mut targets, stop, caught_up, blocked);
     targets.sort_by(|left, right| left.source.name.cmp(&right.source.name));
@@ -6574,6 +6580,7 @@ fn finish_result(
         checkpoint: position.checkpoint()?,
         stream,
         recopied,
+        names_changed,
         targets,
     })
 }

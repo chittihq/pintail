@@ -875,6 +875,13 @@ stays readable as a list of things to fix.
   this does not resolve until reconciliation, and reads high, so the two
   cannot be told apart by direction alone
   (`benchmark/evidence/fk-cascade-drift.md`).
+- A cascade repair reads the child at the source by its name as it is now. If
+  the child was renamed there, or swapped with another table of the same
+  columns, while the mirror was behind, and a repair of it falls into that
+  time, it takes the other table's rows, removes rows that one lacks, and the
+  table goes on under its new name with them and reads as healthy. This
+  concerns children of cascading foreign keys only; copying the renamed table
+  again (resync) puts it right.
 - The cascade pass learns of parent changes from the parent's own row
   events. A parent change the stream did not follow - while the parent
   table was quarantined, paused or being copied, or before the stream
