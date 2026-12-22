@@ -18,7 +18,8 @@ async function interrupted(ctx: Context, fault: string) {
   await ctx.fired(fault.split('@')[0])
   const state = ctx.durable('poll-interrupted')
   ctx.check('poll:retains-durable-poll-state', state.poll_states.length === 3 && state.checkpoints[0]?.kind === 'polling')
-  const table = fault.startsWith('poll.append') ? 'audit' : 'ledger'
+  // The log is synchronized for the first table with changes, before anything is recorded of it.
+  const table = fault.startsWith('poll.append') ? 'audit' : fault === 'store.wal.sync' ? 'accounts' : 'ledger'
   const previous = before.poll_states.find(r => r.table_name === table)
   const current = state.poll_states.find(r => r.table_name === table)
   ctx.check('poll:interrupted-table-state-is-old', JSON.stringify(current) === JSON.stringify(previous), table)
@@ -70,6 +71,7 @@ export const pollScenarios: Scenario[] = [
   ...[
     ['poll-after-ingest', 'poll.after_ingest@3'],
     ['poll-before-state-commit', 'poll.before_state_commit@3'],
+    ['poll-wal-sync-before-state', 'store.wal.sync'],
     ['poll-append-after-reset', 'poll.append.after_reset'],
     ['poll-checksum-before-chunk-commit', 'poll.checksum.before_chunk_commit'],
   ].map(([slug, fault]) => ({ slug, area: 'poll' as const, mode: 'polling' as const,

@@ -8,11 +8,14 @@ use std::{
 
 use mysql_async::{Opts, Pool};
 use pintail_meta::MetaStore;
-use pintail_poll::{PollOptions, PollStrategy, PollTarget, run_poll_cycle};
+use pintail_poll::{
+    CdcReconcileScope, PollOptions, PollStrategy, PollTarget, run_cdc_reconciliation,
+    run_poll_cycle,
+};
 use pintail_probe::probe;
 use pintail_snapshot::{SnapshotOptions, SnapshotTarget, run_snapshot};
 use pintail_store::{StoreOptions, TableStore};
-use pintail_types::Value;
+use pintail_types::{KeyPart, PrimaryKey, StoredRow, Value};
 
 const DATABASE_ID: &str = "m5-poll-source";
 
@@ -426,6 +429,131 @@ async fn polling_crud_delete_repair_unique_reuse_cascade_and_noop_storage() {
     .expect("idle cycle after a restart");
     assert_eq!(left(&synced.targets), 0);
     pool.disconnect().await.expect("disconnect polling source");
+}
+
+/// Both ways a table's rows are repaired outside its change stream, over
+/// rows from a binlog numbered 32768 and left unsynchronized by the process
+/// that wrote them: the rows are right and on disk, and the repair is
+/// recorded although its version does not fit the control plane.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn repairs_above_the_recordable_versions_are_stored_synchronized_and_recorded() {
+    const NEWEST: u64 = 32_768 << 48;
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(SOURCE_SCHEMA)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("poll DSN"));
+    let report = probe(&pool, "app").await.expect("probe source");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    MetaStore::open(&metadata_path)
+        .expect("metadata")
+        .upsert_database(
+            DATABASE_ID,
+            "app",
+            mysql.dsn().as_bytes(),
+            "2026-07-30T00:00:00Z",
+        )
+        .expect("register database");
+    let names = ["cascade_child", "cascade_parent"];
+    let snapshot = run_snapshot(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        report
+            .tables
+            .iter()
+            .filter(|table| names.contains(&table.name.as_str()))
+            .map(|source| snapshot_target(source, &workspace.path().join(&source.name)))
+            .collect(),
+        SnapshotOptions::default(),
+    )
+    .await
+    .expect("initial snapshot");
+    let mut targets = snapshot
+        .targets
+        .into_iter()
+        .map(|target| {
+            let source = target.source().clone();
+            PollTarget::new(source, target.into_store()).expect("target")
+        })
+        .collect::<Vec<_>>();
+    let due = ["cascade_child".to_owned()];
+    // The source holds (10, 1) and (11, 2). A comparison corrects the first
+    // of these; a cascade pass removes the second, whose parent is gone.
+    for (scope, wrong, version) in [
+        (CdcReconcileScope::Full, (10, 2), NEWEST),
+        (CdcReconcileScope::Cascade(&due), (12, 99), NEWEST + 10),
+    ] {
+        targets = targets
+            .into_iter()
+            .map(|target| with_child_row(target, wrong, version))
+            .collect();
+        let repaired = run_cdc_reconciliation(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            scope,
+            10,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{scope:?}: {error}"));
+        for table in &repaired.tables {
+            assert!(table.error.is_none(), "{scope:?}: {:?}", table.error);
+        }
+        targets = repaired.targets;
+        let child = table(&targets, "cascade_child").store();
+        let rows = child
+            .snapshot()
+            .scan()
+            .expect("scan child")
+            .into_iter()
+            .map(|row| row.values().to_vec())
+            .collect::<Vec<_>>();
+        let expected =
+            [(10, 1), (11, 2)].map(|(id, parent)| vec![Value::UInt64(id), Value::UInt64(parent)]);
+        assert_eq!(rows, expected, "{scope:?}");
+        assert!(
+            child.snapshot().max_row_version() > Some(version),
+            "{scope:?}"
+        );
+        assert!(!child.has_unsynced_rows(), "{scope:?} left rows in the log");
+        let state = MetaStore::open(&metadata_path)
+            .unwrap()
+            .poll_state(DATABASE_ID, "cascade_child")
+            .unwrap()
+            .expect("the repair is recorded");
+        assert_eq!(state.version, 0, "{scope:?}");
+        assert!(state.last_reconcile_at.is_some(), "{scope:?}");
+    }
+    pool.disconnect().await.expect("disconnect source");
+}
+
+/// The child table with one more row in its log, opened again by a process
+/// that does not know whether the row is on disk; any other table as it is.
+fn with_child_row(target: PollTarget, (id, parent): (u64, u64), version: u64) -> PollTarget {
+    if target.source().name != "cascade_child" {
+        return target;
+    }
+    let source = target.source().clone();
+    let mut store = target.into_store();
+    store
+        .ingest_cdc(vec![StoredRow::new(
+            PrimaryKey::new(vec![KeyPart::UInt64(id)]).expect("key"),
+            vec![Value::UInt64(id), Value::UInt64(parent)],
+            version,
+            false,
+        )])
+        .expect("child row");
+    let (directory, schema) = (store.directory().to_path_buf(), store.schema().clone());
+    drop(store);
+    let store = TableStore::open(directory, schema, StoreOptions::default()).expect("reopen");
+    assert!(store.has_unsynced_rows());
+    PollTarget::new(source, store).expect("target")
 }
 
 fn options(reconcile: bool) -> PollOptions {

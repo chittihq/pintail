@@ -332,6 +332,7 @@ setup FAIL, not a silent pass.
 | Slug | Failpoint | Assert |
 |---|---|---|
 | `poll-after-ingest` | `poll.after_ingest@3` | page rows may or may not be in the WAL; cursor is old; the next cycle re-reads the inclusive boundary; exact, no duplicate keyed rows |
+| `poll-wal-sync-before-state` | `store.wal.sync` | rows in the log and not known to be on disk, cursor of that table old; the next cycle reads the rows again; exact |
 | `poll-before-state-commit` | `poll.before_state_commit@3` | WAL synced, cursor old (meta.db shows the previous `version`); re-read is idempotent; exact |
 | `poll-append-after-reset` | `poll.append.after_reset@2` | the keyless table is EMPTY on disk with a completed-looking state? Assert that it is not: the state must still be the old version, and the next cycle rebuilds; exact multiplicity of duplicates |
 | `poll-checksum-before-chunk-commit` | `poll.checksum.before_chunk_commit@2` | no chunk row describes a chunk whose rows are absent; next cycle re-dumps; exact |

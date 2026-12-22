@@ -234,6 +234,100 @@ fn a_merge_asked_to_yield_publishes_nothing_and_loses_nothing() {
     assert_eq!(visible_ids(&settled.snapshot()), expected_ids());
 }
 
+/// An input is opened when the merge reaches it, so one that cannot be
+/// opened fails a merge that has written output already. Nothing of that is
+/// published, the inputs go on answering, and once the file can be read the
+/// next merge takes them all.
+#[test]
+fn a_merge_whose_later_input_cannot_be_opened_publishes_nothing() {
+    for background in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            block_rows: 16,
+            background_compaction: false,
+            compaction_fan_in: 1_000,
+            max_compaction_rows: 50,
+            ..StoreOptions::default()
+        };
+        let mut table = TableStore::open(directory.path(), keyed_schema(), options).unwrap();
+        // Two bases side by side and changes over both.
+        for (ids, step, version) in [(0..400, 1, 1), (400..800, 1, 1), (0..800, 5, 2)] {
+            let rows = ids.step_by(step).map(|id| keyed_row(id, version, false));
+            table.ingest(rows.collect()).unwrap();
+            table.flush().unwrap();
+        }
+        table.options.background_compaction = background;
+        let published = |table: &TableStore| {
+            let segments = &table.manifest.segments;
+            segments
+                .iter()
+                .map(|meta| meta.file_name.clone())
+                .collect::<Vec<_>>()
+        };
+        let on_disk = || {
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().ends_with(".ptseg")
+                })
+                .count()
+        };
+        let inputs = published(&table);
+        let all = (0..800).collect::<Vec<_>>();
+        assert_eq!(visible_ids(&table.snapshot()), all);
+
+        // The second base's first byte, its times as they were: what the
+        // process has checked before passes, and opening it does not.
+        let damaged = directory.path().join(&inputs[1]);
+        let flip_first_byte = || {
+            use std::os::unix::fs::FileExt;
+            let modified = std::fs::metadata(&damaged).unwrap().modified().unwrap();
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&damaged)
+                .unwrap();
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, 0).unwrap();
+            file.write_all_at(&[byte[0] ^ 0xff], 0).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        flip_first_byte();
+        if background {
+            assert!(table.maintain().unwrap());
+            table.settle_background_merge();
+            assert!(table.last_background_error.is_some());
+        } else {
+            assert!(table.compact().is_err());
+        }
+        assert!(
+            on_disk() > inputs.len(),
+            "the merge failed before it wrote anything"
+        );
+        assert_eq!(published(&table), inputs, "background {background}");
+        let first_base = table
+            .snapshot()
+            .get(&PrimaryKey::new(vec![KeyPart::UInt64(7)]).unwrap())
+            .unwrap();
+        assert!(first_base.is_some());
+
+        // What the failed merge wrote goes with the next open.
+        drop(table);
+        flip_first_byte();
+        let mut table = TableStore::open(directory.path(), keyed_schema(), options).unwrap();
+        assert_eq!(on_disk(), inputs.len());
+        assert_eq!(visible_ids(&table.snapshot()), all);
+        assert_eq!(table.compact().unwrap().input_segments(), 3);
+        assert_eq!(visible_ids(&table.snapshot()), all);
+        assert!(
+            inputs
+                .iter()
+                .all(|input| !published(&table).contains(input))
+        );
+    }
+}
+
 #[test]
 fn a_replayed_insert_does_not_bring_back_a_row_whose_delete_was_merged_away() {
     let directory = tempfile::tempdir().unwrap();
