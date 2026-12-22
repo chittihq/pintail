@@ -1015,6 +1015,15 @@ async fn run_cycle(
                     ));
                     targets.retain(|target| !changed.contains(&target.source().name));
                 }
+                let metadata = state.metadata().map_err(display)?;
+                let back = take_tables_back(&metadata, database, &refreshed)?.join(", ");
+                if !back.is_empty() {
+                    state.publish(ApiEvent::database(
+                        "replication.table-back",
+                        &database.id,
+                        format!("the source has these again; they are copied anew: {back}"),
+                    ));
+                }
             }
             // A tracked table can vanish from the source between probes (DROP
             // or RENAME that CDC has no handler for). Polling validates every
@@ -1097,7 +1106,21 @@ async fn run_cycle(
                 },
             )
             .await
-            .map(|result| polled(&result.tables, reconcile, unread))
+            .map(|result| {
+                if !result.gone.is_empty() {
+                    let names = result.gone.join(", ");
+                    pintail_log::log_info!(
+                        "poll db={} retired what the source no longer has: {names}",
+                        database.id
+                    );
+                    state.publish(ApiEvent::database(
+                        "replication.skip",
+                        &database.id,
+                        format!("the source no longer has {names}; the rows are kept as they were"),
+                    ));
+                }
+                polled(&result.tables, reconcile, unread)
+            })
             .map_err(|error| CycleError::source(display(&error), error.source_unavailable()))
         }
         _ => Err(CycleError::from(
@@ -1731,22 +1754,55 @@ async fn finish_cascade_pass(
     }
 }
 
+/// Follows the tables again that were retired because the source did not have
+/// them, and that `refreshed` lists: a job that drops a table and makes it
+/// again lets a poll in between find it gone. Only what the configuration
+/// includes. The copy they are owed starts after this cycle. Returns them.
+fn take_tables_back(
+    metadata: &MetaStore,
+    database: &DatabaseRecord,
+    refreshed: &ProbeReport,
+) -> Result<Vec<String>, String> {
+    let includes = decode_names(database.include_tables.as_deref())?;
+    let excludes = decode_names(database.exclude_tables.as_deref())?;
+    let mut back = Vec::new();
+    for table in &refreshed.tables {
+        let name = table.name.to_ascii_lowercase();
+        let selected =
+            (includes.is_empty() || includes.contains(&name)) && !excludes.contains(&name);
+        if selected
+            && metadata
+                .take_table_back(&database.id, &table.name)
+                .map_err(display)?
+        {
+            back.push(table.name.clone());
+        }
+    }
+    Ok(back)
+}
+
 fn reconciliation_due(database: &DatabaseRecord, records: &[TableRecord]) -> bool {
-    records
+    let mut followed = records
         .iter()
-        .filter(|table| table.state != "needs_resync")
-        .any(|table| {
-            table
-                .last_reconcile_at
-                .as_deref()
-                .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
-                .is_none_or(|last| {
-                    Utc::now()
-                        .signed_duration_since(last.with_timezone(&Utc))
-                        .num_seconds()
-                        >= i64::try_from(database.reconcile_interval_seconds).unwrap_or(i64::MAX)
-                })
-        })
+        .filter(|table| table.state != "needs_resync" && table.orphaned_at.is_none())
+        .peekable();
+    // A retired table is not reconciled, so its last time says nothing. With
+    // no other left, only this asks whether the source has it again.
+    if followed.peek().is_none() {
+        return records.iter().any(|table| table.orphaned_at.is_some());
+    }
+    followed.any(|table| {
+        table
+            .last_reconcile_at
+            .as_deref()
+            .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
+            .is_none_or(|last| {
+                Utc::now()
+                    .signed_duration_since(last.with_timezone(&Utc))
+                    .num_seconds()
+                    >= i64::try_from(database.reconcile_interval_seconds).unwrap_or(i64::MAX)
+            })
+    })
 }
 
 fn decode_names(encoded: Option<&str>) -> Result<BTreeSet<String>, String> {
@@ -2053,6 +2109,63 @@ mod tests {
         copied(&mut metadata, &report, &["baskets"]);
         let pending = metadata.cascade_pending("db-owed", "basket_lines").unwrap();
         assert!(pending.full, "{pending:?}");
+    }
+
+    /// Followed again is what was retired because the source did not have it,
+    /// and nothing an operator, the configuration or a DROP took out.
+    #[test]
+    fn only_a_table_the_source_lacked_is_taken_back() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let metadata = MetaStore::open(&directory.path().join("pintail-meta.db")).expect("open");
+        metadata
+            .upsert_database("db-back", "shop", b"secret", NOW)
+            .expect("database");
+        let mut report = baskets("CASCADE");
+        let table = report.tables[0].clone();
+        let names = [
+            "back", "dropped", "paused", "left_out", "followed", "removed",
+        ];
+        report.tables = names
+            .iter()
+            .map(|name| {
+                let mut table = table.clone();
+                (*name).clone_into(&mut table.name);
+                table
+            })
+            .collect();
+        for name in names.into_iter().filter(|name| *name != "removed") {
+            metadata
+                .upsert_snapshot_table("db-back", name, Some("[\"id\"]"), Some("[\"id\"]"))
+                .expect("register");
+            metadata
+                .complete_snapshot_table("db-back", name)
+                .expect("copy");
+            let reason = match name {
+                "followed" => continue,
+                "dropped" => "DROP TABLE dropped",
+                _ => pintail_meta::SOURCE_LACKS_TABLE,
+            };
+            metadata
+                .mark_table_orphaned("db-back", name, reason, NOW)
+                .expect("retire");
+        }
+        metadata.pause_table("db-back", "paused").expect("pause");
+        let mut database = metadata.database("db-back").unwrap().unwrap();
+        database.exclude_tables = Some("[\"Left_Out\"]".to_owned());
+        let back = super::take_tables_back(&metadata, &database, &report).expect("back");
+        assert_eq!(back, ["back"]);
+        let owed = metadata.tables_needing_auto_resync_under("db-back", false);
+        assert!(owed.expect("owed").into_iter().eq(["back"]));
+        let again = super::take_tables_back(&metadata, &database, &report).expect("back");
+        assert!(again.is_empty(), "once");
+        // The configuration leaves out whatever it does not name.
+        database.exclude_tables = None;
+        database.include_tables = Some("[\"followed\"]".to_owned());
+        let back = super::take_tables_back(&metadata, &database, &report).expect("back");
+        assert!(back.is_empty(), "{back:?}");
+        database.include_tables = None;
+        let back = super::take_tables_back(&metadata, &database, &report).expect("back");
+        assert_eq!(back, ["left_out"], "once it is included again");
     }
 
     /// A pass over the children of a copied parent waits for the stream to

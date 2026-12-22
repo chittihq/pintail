@@ -1,4 +1,4 @@
-import { until, type Context, type Scenario } from '../harness'
+import { operatorApi, until, type Context, type Scenario } from '../harness'
 import { metadataError } from './cdc'
 
 async function strategies(ctx: Context) {
@@ -66,6 +66,76 @@ async function deleteBeforeReconcile(ctx: Context) {
   await ctx.startChurn()
 }
 
+/**
+ * A nightly job drops a table and makes it again. The poll in between finds
+ * it gone: the others go on, and it is followed again once it is back.
+ */
+async function droppedAndMadeAgain(ctx: Context) {
+  const standing = async (name: string) => (await ctx.status()).tables.find(table => table.name === name)?.state
+  // Polled before every other table.
+  await ctx.sql(`CREATE TABLE a_report(id BIGINT PRIMARY KEY, total INT); INSERT INTO a_report VALUES(1,10),(2,20)`)
+  await ctx.api(`${ctx.path}/probe`)
+  await ctx.stopChurn()
+  await ctx.converge('report')
+  await ctx.sql(`DROP TABLE a_report; INSERT INTO ledger(id,account_id,amount,note) VALUES(910000,1,1.00,'after the drop')`)
+  const reached = async (id: number) => (await ctx.replicaRows(`SELECT id FROM ledger WHERE id=${id}`)).length === 1
+  await until('the other tables go on', () => reached(910000), 20_000)
+  ctx.check('poll:dropped-table-is-retired', await standing('a_report') === 'excluded', await standing('a_report'))
+  const kept = await ctx.replicaRows('SELECT id FROM a_report ORDER BY id')
+  ctx.check('poll:dropped-table-keeps-its-rows', kept.length === 2, JSON.stringify(kept))
+  await ctx.sql(`CREATE TABLE a_report(id BIGINT PRIMARY KEY, label VARCHAR(16), total INT); INSERT INTO a_report VALUES(2,'new',21),(3,'new',30)`)
+  await until('it is followed again', async () => await standing('a_report') === 'polling', 30_000)
+  await ctx.converge('report-made-again')
+  await ctx.sql(`INSERT INTO a_report VALUES(4,'later',40); DELETE FROM a_report WHERE id=2`)
+  await ctx.converge('report-followed')
+  await ctx.startChurn()
+}
+
+/**
+ * A table dropped for good costs itself only: the tables before and behind it
+ * are polled in the very cycle that finds it gone, and it is retired once.
+ */
+async function droppedBetweenOthers(ctx: Context, copyPanics: boolean) {
+  const tables = async () => (await ctx.status()).tables
+  const standing = async () => (await tables()).find(table => table.name === 'b_report')?.state
+  await ctx.sql(`CREATE TABLE b_report(id BIGINT PRIMARY KEY, total INT); INSERT INTO b_report VALUES(1,10),(2,20)`)
+  await ctx.api(`${ctx.path}/probe`)
+  await ctx.stopChurn()
+  await ctx.converge('report')
+  if (copyPanics) {
+    await ctx.restart('snapshot.chunk.after_ingest=panic')
+    await operatorApi(ctx, `${ctx.path}/tables/accounts/resync`, { method: 'POST' })
+    await until('the copy panicked', async () => ctx.logLines(/failpoint snapshot\.chunk\.after_ingest hit 1: panic/).length > 0)
+  }
+  const known = new Set((await ctx.activity()).map(run => run.id))
+  await ctx.sql(`DROP TABLE b_report; INSERT INTO accounts VALUES(910000,'before it',1.00,NOW(6));
+    INSERT INTO ledger(id,account_id,amount,note) VALUES(910000,1,1.00,'behind it')`)
+  // An operator's probe does not hide the table from the poll that retires it.
+  if (!copyPanics) await ctx.api(`${ctx.path}/probe`)
+  const states = new Set<string>()
+  const has = async (table: string) => (await ctx.replicaRows(`SELECT id FROM ${table} WHERE id=910000`).catch(() => [])).length === 1
+  await until('the tables on both sides go on', async () => {
+    states.add((await ctx.status()).state)
+    return await has('accounts') && await has('ledger')
+  }, 45_000)
+  const failed = async () => (await ctx.activity()).filter(run => !known.has(run.id) && run.kind === 'polling' && run.status === 'error')
+  ctx.check('poll:gone:no-cycle-failed', (await failed()).length === 0, JSON.stringify((await failed())[0]))
+  ctx.check('poll:gone:retired', await standing() === 'excluded', await standing())
+  // Neither a probe, another table's copy nor a restart brings it back.
+  await ctx.api(`${ctx.path}/probe`)
+  await operatorApi(ctx, `${ctx.path}/tables/ledger/resync`, { method: 'POST' })
+  await until('the other copy ends', async () => (await tables()).every(table => ['polling', 'excluded'].includes(table.state)))
+  await ctx.restart()
+  await ctx.sql(`INSERT INTO ledger(id,account_id,amount,note) VALUES(910001,1,1.00,'after the restart')`)
+  await until('the others match', async () => await ctx.compareExact() === undefined)
+  ctx.check('poll:gone:stays-retired', await standing() === 'excluded', await standing())
+  await operatorApi(ctx, `${ctx.path}/tables/b_report`, { method: 'DELETE' })
+  await ctx.converge('removed')
+  ctx.check('poll:gone:no-cycle-failed-later', (await failed()).length === 0, JSON.stringify((await failed())[0]))
+  ctx.check('poll:gone:never-in-error', !states.has('error'), [...states].join())
+  await ctx.startChurn()
+}
+
 /** crates/pintail-poll/src/lib.rs:238 (run_poll_cycle): every changed WAL precedes its cursor/version commit. */
 export const pollScenarios: Scenario[] = [
   ...[
@@ -77,5 +147,8 @@ export const pollScenarios: Scenario[] = [
   ].map(([slug, fault]) => ({ slug, area: 'poll' as const, mode: 'polling' as const,
     promise: 'crates/pintail-poll/src/lib.rs: run_poll_cycle durability', run: (ctx: Context) => interrupted(ctx, fault) })),
   { slug: 'poll-delete-before-reconcile', area: 'poll', mode: 'polling', promise: 'crates/pintail-api/src/supervisor.rs: a cursor pass does not prove a table current', run: deleteBeforeReconcile },
+  { slug: 'poll-table-dropped-and-made-again', area: 'poll', mode: 'polling', promise: 'crates/pintail-poll/src/lib.rs: a table the source no longer has does not stop the others', run: droppedAndMadeAgain },
+  ...[false, true].map(panics => ({ slug: `poll-dropped-between-others${panics ? '-copy-panics' : ''}`, area: 'operator' as const, mode: 'polling' as const,
+    promise: 'crates/pintail-poll/src/lib.rs: a table the source no longer has does not stop the others', run: (ctx: Context) => droppedBetweenOthers(ctx, panics) })),
   { slug: 'poll-meta-commit-error', area: 'poll', mode: 'polling', promise: 'crates/pintail-poll/src/lib.rs: atomic poll state', run: metadataError },
 ]

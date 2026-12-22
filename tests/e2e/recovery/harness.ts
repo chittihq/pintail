@@ -27,7 +27,7 @@ export interface Scenario {
 }
 export interface ApiOptions { method?: string; body?: unknown }
 const rawApis = new WeakMap<Context, <T>(path: string, options?: ApiOptions) => Promise<T>>()
-/** Only scenarios/operator.ts imports this capability. */
+/** For scenarios of the area `operator` alone. */
 export function operatorApi<T>(ctx: Context, path: string, options?: ApiOptions): Promise<T> {
   if (ctx.scenario.area !== 'operator') throw new Error('operator API requires operator scenario')
   return rawApis.get(ctx)!<T>(path, options)

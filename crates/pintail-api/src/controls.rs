@@ -646,7 +646,7 @@ fn finish_table_resnapshot(
                     let _ = metadata.mark_table_orphaned(
                         database_id,
                         table_name,
-                        "the source no longer has this table",
+                        pintail_meta::SOURCE_LACKS_TABLE,
                         &Utc::now().to_rfc3339(),
                     );
                 }
@@ -873,24 +873,31 @@ pub(crate) async fn run_reconcile_job(
         .into_iter()
         .map(|outcome| outcome.ingested + outcome.tombstones)
         .sum::<usize>(),
-        Some("polling") => run_poll_cycle(
-            &pool,
-            &metadata_path,
-            database_id,
-            &report,
-            vec![target],
-            PollOptions {
+        Some("polling") => {
+            let options = PollOptions {
                 force: true,
                 reconcile: true,
                 ..PollOptions::default()
-            },
-        )
-        .await
-        .map_err(display)?
-        .tables
-        .into_iter()
-        .map(|outcome| outcome.ingested + outcome.tombstones)
-        .sum::<usize>(),
+            };
+            let polled = run_poll_cycle(
+                &pool,
+                &metadata_path,
+                database_id,
+                &report,
+                vec![target],
+                options,
+            )
+            .await
+            .map_err(display)?;
+            if !polled.gone.is_empty() {
+                return Err(pintail_meta::SOURCE_LACKS_TABLE.to_owned());
+            }
+            polled
+                .tables
+                .into_iter()
+                .map(|outcome| outcome.ingested + outcome.tombstones)
+                .sum::<usize>()
+        }
         _ => return Err("database has no active replication mode".to_owned()),
     };
     pool.disconnect().await.map_err(display)?;

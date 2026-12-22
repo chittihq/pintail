@@ -377,6 +377,8 @@ the pass.
 | `outage-then-quarantine` | churn | source unreachable, then the first batch fails in one table's storage | the recovery says `caught_up=false` with one incomplete table, the run is an error, and `replication.caught_up` follows only the recopy; exact |
 | `outage-idle-source` | none | source unreachable 12 s | the outage is measured and no replication lag is reported; exact |
 | `poll-delete-before-reconcile` | none | a row under a cursor table's boundary is deleted between two reconciliations | while the mirror still serves the row, no pass is reported as caught up; exact |
+| `poll-table-dropped-and-made-again` | none | the table polled first is dropped at the source, and made again with another column | the other tables go on and the dropped one keeps its rows; once it is back it is copied and followed again; exact |
+| `poll-dropped-between-others`, `poll-dropped-between-others-copy-panics` | none | a table with others before and behind it in name order is dropped at the source, once while the copy of another table panics | the others are polled on without a failed cycle, and the dropped table is retired once: no probe, copy or restart brings it back; exact |
 | `cdc-cascade-awaiting-repair` | none | a parent row whose children cascade is deleted | while the mirror still serves the children, the database is not caught up; exact |
 | `cdc-cascade-queued-first` | none | the process dies after a cascade child is queued and before its parent's delete is stored | the entry survives and does no harm; the replay removes the child; exact |
 | `operator-paused-table-is-stale` | churn | a table is paused under writes, then resumed | the table counts as incomplete until it is recopied; exact |

@@ -701,7 +701,7 @@ fn retire_tables_the_source_dropped(
                 .mark_table_orphaned(
                     database_id,
                     &table.name,
-                    "the source no longer has this table",
+                    pintail_meta::SOURCE_LACKS_TABLE,
                     &now,
                 )
                 .map_err(display)?;

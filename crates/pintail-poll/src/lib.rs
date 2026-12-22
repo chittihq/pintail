@@ -21,7 +21,7 @@ use chrono::Utc;
 use mysql_async::{Conn, Params, Pool, Row, Value as MysqlValue, prelude::Queryable as _};
 use pintail_meta::{
     CascadeKeyRecord, MetaStore, PollChunkStateRecord, PollChunkStateUpdate, PollStateRecord,
-    PollStateUpdate,
+    PollStateUpdate, SOURCE_LACKS_TABLE,
 };
 use pintail_probe::{ProbeReport, SourceColumn, SourceTable};
 use pintail_snapshot::SnapshotError;
@@ -168,6 +168,8 @@ pub struct TablePollOutcome {
 pub struct PollResult {
     /// Per-table outcomes in source-name order.
     pub tables: Vec<TablePollOutcome>,
+    /// Tables the source answered it does not have. They were retired.
+    pub gone: Vec<String>,
     /// Updated targets in source-name order.
     pub targets: Vec<PollTarget>,
 }
@@ -287,6 +289,9 @@ impl PollError {
 /// Every changed table WAL is synchronized before its cursor/version is
 /// committed to `SQLite`.
 ///
+/// A table the source no longer has is retired, and the others go on. Polling
+/// reads no `DROP`, and the table's own answer is as good as one.
+///
 /// # Errors
 ///
 /// Returns the first source, mapping, storage, or metadata failure.
@@ -303,8 +308,9 @@ pub async fn run_poll_cycle(
     let mut metadata = MetaStore::open(metadata_path)?;
     let mut connection = pool.get_conn().await?;
     let mut outcomes = Vec::with_capacity(targets.len());
+    let mut gone = Vec::new();
     for target in &mut targets {
-        let outcome = poll_table(
+        let polled = poll_table(
             &mut connection,
             &mut metadata,
             database_id,
@@ -312,7 +318,20 @@ pub async fn run_poll_cycle(
             target,
             &options,
         )
-        .await?;
+        .await;
+        let outcome = match polled {
+            Err(error) => {
+                let name = &target.source.name;
+                if !table_is_gone(&mut connection, &report.database, name, &error).await? {
+                    return Err(error);
+                }
+                let now = Utc::now().to_rfc3339();
+                metadata.mark_table_orphaned(database_id, name, SOURCE_LACKS_TABLE, &now)?;
+                gone.push(name.clone());
+                continue;
+            }
+            Ok(outcome) => outcome,
+        };
         // A poll cycle runs every poll interval on every table, so an
         // unconditional info line would be the loudest thing in the log while
         // saying nothing. A table that actually moved rows is worth an info
@@ -343,8 +362,31 @@ pub async fn run_poll_cycle(
     }
     Ok(PollResult {
         tables: outcomes,
+        gone,
         targets,
     })
+}
+
+/// Whether `error` came of a table the source does not have, by the error and
+/// by the source's own list of tables.
+async fn table_is_gone(
+    connection: &mut Conn,
+    database: &str,
+    table: &str,
+    error: &PollError,
+) -> Result<bool, PollError> {
+    // 1146: the table does not exist.
+    if !matches!(error, PollError::Mysql(mysql_async::Error::Server(error)) if error.code == 1146) {
+        return Ok(false);
+    }
+    let listed: Option<u64> = connection
+        .exec_first(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            (database, table),
+        )
+        .await?;
+    Ok(listed == Some(0))
 }
 
 /// Segment upgrades one finished polling cycle may start: each rewrites a

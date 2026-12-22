@@ -429,6 +429,10 @@ pub struct CascadePending {
     pub keys: Vec<(String, String)>,
 }
 
+/// Why a table is retired that the source answered it does not have, as
+/// opposed to one a `DROP` in its log took away.
+pub const SOURCE_LACKS_TABLE: &str = "the source no longer has this table";
+
 /// Queued in place of a key by [`MetaStore::queue_cascade_sweep`]. No key is
 /// written this way, and a version that does not know it skips it.
 const CASCADE_SWEEP: &str = "sweep";
@@ -2617,6 +2621,29 @@ impl MetaStore {
             )
             .with_context(|| format!("failed to mark {database_id}.{table_name} orphaned"))?;
         Ok(())
+    }
+
+    /// Follows a table again that was retired because the source did not have
+    /// it ([`SOURCE_LACKS_TABLE`]) and has it now: it is owed a copy. No other
+    /// retired, excluded or paused table is touched. Returns whether it was
+    /// such a one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table state cannot be persisted.
+    pub fn take_table_back(&self, database_id: &str, table_name: &str) -> Result<bool> {
+        let taken = self
+            .connection
+            .execute(
+                "UPDATE tables SET orphaned_at = NULL, state = 'needs_resync', \
+                   copy_complete = 0, copy_pending = 1, \
+                   last_error = 'the source has this table again; it is recopied' \
+                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
+                   AND orphaned_at IS NOT NULL AND last_error = ?3 AND paused = 0",
+                (database_id, table_name, SOURCE_LACKS_TABLE),
+            )
+            .with_context(|| format!("failed to take {database_id}.{table_name} back"))?;
+        Ok(taken > 0)
     }
 
     /// Retires a table's previous generation because the source created a new

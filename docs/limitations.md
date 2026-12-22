@@ -944,8 +944,13 @@ stays readable as a list of things to fix.
   old directory and fail their next read; a client retries and the new
   name answers. The window is the moment the rename applies.
 - In polling mode a `RENAME TABLE` is not observed (there is no binlog to
-  carry it): the next probe adopts the new name as a table the source
-  added and copies it afresh, and the old name is retired then.
+  carry it): the next poll finds the old name gone and retires it, and the
+  next probe that is stored adopts the new name as a table the source
+  added and copies it afresh.
+- In polling mode a table that is dropped and made again between two polls is
+  read as the same table with other rows. One that a poll found gone is
+  copied again at the next reconciliation after it is back, and answers with
+  its old rows until then.
 - A per-table pause applies from the next supervisor cycle, not the
   instant the request is answered; a row event already in the cycle's
   batch still lands. Changes skipped while a table is paused are not
@@ -965,9 +970,7 @@ stays readable as a list of things to fix.
   writable target root; glob patterns and dashboard rule editing are not
   implemented. DROP TABLE retains the replica as an orphan, and so does a
   table renamed while its copy was cut short; an operator removes either
-  with Remove on the database page. In polling mode, a dropped table can also interrupt a cycle
-  before surviving tables advance. The E2E gate observed no progress on a
-  surviving table within 90 seconds; an explicit re-probe restored replication.
+  with Remove on the database page.
 - A dropped source DATABASE is surfaced, not modelled: replication fails
   loudly (`Unknown database` connection errors, database state `error`) and a
   re-probe correctly refuses, but the statement itself never reaches the
