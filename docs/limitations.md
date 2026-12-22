@@ -868,7 +868,9 @@ stays readable as a list of things to fix.
   in full. That runs inside a replication cycle, so replication of the whole
   database waits for it: 36 seconds for a child of two million rows with a
   source on the same machine, longer across a network. The log names the
-  table and its rows when the comparison starts and when it ends.
+  table and its rows when the comparison starts and when it ends. Two or more
+  tables that cascade into each other in a circle can call for each other's
+  comparison again and again for as long as they are written to.
 - A cascade-affected child table without a primary or unique key cannot be
   repaired a row at a time: any delete or key change of a parent it
   references marks it `needs_resync`, and it stays quarantined until the

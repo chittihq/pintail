@@ -746,8 +746,13 @@ async fn apply_table(
             // Said before the first repair is stored: one cut short leaves
             // the rows it had repaired looking right to the next, which then
             // finds nothing that would call for a pass below.
+            //
+            // Not the table itself, where it references itself: it is being
+            // compared with everything. A row written at the source meanwhile
+            // would make it compare itself again, and so on for good.
             let below = children
                 .iter()
+                .filter(|child| !child.eq_ignore_ascii_case(name))
                 .map(|child| CascadeKeyRecord {
                     child: child.clone(),
                     parent: name.clone(),

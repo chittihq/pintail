@@ -1139,7 +1139,11 @@ async fn a_compare_cut_short_leaves_the_tables_below_it_owed() {
                FOREIGN KEY (shelf) REFERENCES shelf(id) ON UPDATE CASCADE);\
              CREATE TABLE item (shelf INT, box INT, n INT, PRIMARY KEY (shelf, box, n),\
                FOREIGN KEY (shelf, box) REFERENCES box(shelf, id) ON UPDATE CASCADE);\
+             CREATE TABLE label (shelf INT, id INT, under INT NULL, PRIMARY KEY (shelf, id),\
+               FOREIGN KEY (shelf) REFERENCES shelf(id) ON UPDATE CASCADE,\
+               FOREIGN KEY (shelf, under) REFERENCES label(shelf, id) ON DELETE CASCADE);\
              INSERT INTO shelf VALUES (1), (2);\
+             INSERT INTO label VALUES (1,1,NULL);\
              INSERT INTO box VALUES (1,1),(1,2);\
              SET SESSION cte_max_recursion_depth = 40000;\
              INSERT INTO box WITH RECURSIVE n(i) AS \
@@ -1232,6 +1236,33 @@ async fn a_compare_cut_short_leaves_the_tables_below_it_owed() {
         source_text(&mysql, "SELECT shelf, box, n FROM item;"),
     );
     assert!(!owed("item"));
+    drop(done);
+
+    // One that references itself is not owed another by its own repairs. A
+    // cascading key whose parent is not mirrored has it compared in full on
+    // every pass, with nothing queued.
+    let label = report.tables.iter().find(|table| table.name == "label");
+    let label = label.expect("label");
+    let target = PollTarget::new(label.clone(), store(label)).expect("target");
+    let due = vec!["label".to_owned()];
+    let scope = CdcReconcileScope::Cascade(&due);
+    let done = run_cdc_reconciliation(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        vec![target],
+        scope,
+        10_000,
+    )
+    .await
+    .expect("compare");
+    assert_eq!(
+        replica_text(&done.targets, "label"),
+        source_text(&mysql, "SELECT shelf, id, under FROM label;"),
+    );
+    let owed = metadata.tables_awaiting_cascade(DATABASE_ID);
+    assert!(owed.expect("queues").is_empty(), "compared with everything");
     drop(done);
     pool.disconnect().await.expect("disconnect");
 }
