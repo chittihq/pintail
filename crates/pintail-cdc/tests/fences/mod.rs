@@ -1345,6 +1345,43 @@ async fn statements_are_read_however_the_servers_log_them() {
     }
 }
 
+/// While a large batch is stored the stream is read ahead. A statement with a
+/// # comment before it is a statement there too: passed over as if it were
+/// only the comment, it changed nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_statement_behind_a_comment_is_read_beside_a_large_batch() {
+    use mysql_async::prelude::Queryable as _;
+
+    let mirror = Mirror::of(
+        "CREATE TABLE loaded (id INT PRIMARY KEY, v TEXT); INSERT INTO loaded VALUES (0,'');\
+         CREATE TABLE emptied (id INT PRIMARY KEY); INSERT INTO emptied VALUES (1),(2);\
+         GRANT ALL ON app.* TO 'pintail'@'%';",
+    )
+    .await;
+    // Over a connection of its own: the client may drop comments.
+    let mut writer = mirror.pool.get_conn().await.expect("writer");
+    for statement in [
+        "SET SESSION cte_max_recursion_depth = 100000",
+        // 36 MB in one transaction: its batch is full as soon as it is read,
+        // and the statement after it is next in the log.
+        "INSERT INTO loaded WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL \
+           SELECT n + 1 FROM seq WHERE n < 8000) SELECT n, REPEAT('x', 4500) FROM seq",
+        "# note\nTRUNCATE TABLE emptied",
+        "INSERT INTO emptied VALUES (3)",
+    ] {
+        writer.query_drop(statement).await.expect(statement);
+    }
+    let before = pintail_cdc::batches_read_ahead();
+    mirror.cycle().await;
+    assert!(
+        pintail_cdc::batches_read_ahead() > before,
+        "the large batch was stored off the stream"
+    );
+    mirror.assert_exact("emptied");
+    mirror.assert_exact("loaded");
+}
+
 const TWO_TABLES: &str = "CREATE TABLE live (id INT PRIMARY KEY, body VARCHAR(20));\
      CREATE TABLE spare (id INT PRIMARY KEY, body VARCHAR(20));\
      INSERT INTO live VALUES (1,'live'),(2,'live'); INSERT INTO spare VALUES (1,'spare');";
