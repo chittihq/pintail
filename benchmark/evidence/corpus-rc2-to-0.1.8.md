@@ -5,15 +5,16 @@ MySQL 8.4 held the corpus fixture at scale 10,000 (80,000 to 260,000 rows a
 table); each Pintail build replicated it into its own container, limited to
 8 CPUs and 8 GB, settled-result memo off. The images are built from their
 commits' Dockerfile (profile-guided): 0.1.8-rc2's corpus commit `dc5a0c2d`,
-and dev `3f054605`.
+and dev `3f054605`. The other releases below are their published images.
 
 ## Why two runs on different hosts do not compare
 
 The full corpus ran on this box with dev, and its totals were set beside
 the banked 0.1.8-rc2 run, taken on another host. Over the 2,749 cases both
 runs hold, the median case took 3.10 times as long on Pintail and 3.09
-times as long on MySQL, whose version did not change. The step is the
-host's. 1,325 cases (1,287 distinct statements) still read more than 1.5
+times as long on MySQL. Both used the `mysql:8.4` image; the patch release
+of the earlier one was not recorded. Two engines slowing by the same factor
+points at the host, not at Pintail. 1,325 cases (1,287 distinct statements) still read more than 1.5
 times and 5 ms slower, so those ran again on one box.
 
 ## The two builds on one box
