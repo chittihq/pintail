@@ -181,6 +181,29 @@ fn flushed_changes_over_many_bases_are_read_in_place() {
     table.assert_exact("two flushes under the memtable");
 }
 
+/// The manifest of a table nothing has open is held for its next open, the
+/// index its scans resolved is not: it can be far larger than the manifest.
+#[test]
+fn a_closed_table_leaves_no_index_behind() {
+    let mut table = Table::new(StoreOptions::default());
+    table.change(1, 7, 11, 300);
+    table.store.flush().unwrap();
+    table.assert_exact("one flush");
+    // The manifest this publishes is made from one with an index.
+    table.change(2, 5, 13, 200);
+    table.store.flush().unwrap();
+    let index_bytes = |store: &TableStore| store.metrics().unwrap().layer_index_bytes();
+    assert!(index_bytes(&table.store) > 0);
+    let Table {
+        _directory: directory,
+        store,
+        ..
+    } = table;
+    drop(store);
+    let reopened = TableStore::open(directory.path(), schema(), StoreOptions::default()).unwrap();
+    assert_eq!(index_bytes(&reopened), 0);
+}
+
 #[test]
 fn a_cluster_larger_than_the_budget_is_folded_a_key_range_at_a_time() {
     let mut table = Table::new(StoreOptions {

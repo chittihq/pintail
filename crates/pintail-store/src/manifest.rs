@@ -66,8 +66,19 @@ impl Manifest {
 /// [`held`]), so an open whose table did not change shares the manifest
 /// the open before it had.
 pub(crate) fn load(directory: &Path, schema: &TableSchema) -> Result<Arc<Manifest>, StoreError> {
-    let Some(manifest) = held::current(directory)? else {
-        return Ok(Arc::new(Manifest::empty(schema)));
+    Ok(load_published(directory, schema)?.0)
+}
+
+/// [`load`], with the checksum of the file: two loads that answer the same
+/// one found the same manifest published. Generations do not tell that: a
+/// table copied again or restored counts through the same ones. `None`
+/// where nothing is published.
+pub(crate) fn load_published(
+    directory: &Path,
+    schema: &TableSchema,
+) -> Result<(Arc<Manifest>, Option<u64>), StoreError> {
+    let Some((manifest, checksum)) = held::current(directory)? else {
+        return Ok((Arc::new(Manifest::empty(schema)), None));
     };
     if manifest.schema_version > schema.version() {
         return Err(StoreError::SchemaMismatch {
@@ -95,16 +106,24 @@ pub(crate) fn load(directory: &Path, schema: &TableSchema) -> Result<Arc<Manifes
         // own.
         let mut manifest = manifest.as_ref().clone();
         manifest.layer_index = crate::store::LayerIndexSlot::default();
-        return Ok(Arc::new(manifest));
+        return Ok((Arc::new(manifest), Some(checksum)));
     }
-    Ok(manifest)
+    Ok((manifest, Some(checksum)))
+}
+
+/// The published manifest of a table at rest, whichever way its directory
+/// is spelled: what is held is held under the canonical path.
+fn at_rest(directory: &Path) -> Result<Option<Arc<Manifest>>, StoreError> {
+    let canonical = std::fs::canonicalize(directory);
+    let directory = canonical.as_deref().unwrap_or(directory);
+    Ok(held::current(directory)?.map(|(manifest, _)| manifest))
 }
 
 /// The highest row version a table's published manifest records - its
 /// committed version or any segment's newest row - without the schema a
 /// full open checks it against. `None` when the table has no manifest.
 pub(crate) fn highest_version_at_rest(directory: &Path) -> Result<Option<u64>, StoreError> {
-    Ok(held::current(directory)?.map(|manifest| {
+    Ok(at_rest(directory)?.map(|manifest| {
         manifest
             .segments
             .iter()
@@ -122,7 +141,7 @@ pub(crate) fn columns_with_null_rows_at_rest(
     directory: &Path,
     column_ids: &[u32],
 ) -> Result<Vec<u32>, StoreError> {
-    let Some(manifest) = held::current(directory)? else {
+    let Some(manifest) = at_rest(directory)? else {
         return Ok(Vec::new());
     };
     Ok(column_ids
@@ -146,7 +165,7 @@ pub(crate) fn columns_with_null_rows_at_rest(
 /// The segment files the published manifest names, without reading the
 /// segments or holding the table's writer lock; empty when there is none.
 pub(crate) fn segment_files_at_rest(directory: &Path) -> Result<Vec<String>, StoreError> {
-    Ok(held::current(directory)?.map_or_else(Vec::new, |manifest| {
+    Ok(at_rest(directory)?.map_or_else(Vec::new, |manifest| {
         manifest
             .segments
             .iter()
@@ -342,7 +361,7 @@ pub(crate) fn publish(directory: &Path, manifest: &Arc<Manifest>) -> Result<(), 
     std::fs::rename(&temporary, &destination)
         .map_err(|error| StoreError::io("publish manifest", error))?;
     sync_directory(directory)?;
-    held::published(directory, checksum_of(&bytes)?, manifest);
+    held::published(directory, &file, checksum_of(&bytes)?, manifest);
     Ok(())
 }
 
