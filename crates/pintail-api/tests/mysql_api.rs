@@ -436,7 +436,9 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
         .expect("an incomplete copy");
     mysql
         .query_batch(
-            "UPDATE notes SET body = 'edited'; INSERT INTO notes (body) VALUES ('second');",
+            "ALTER TABLE notes ADD COLUMN mark INT NULL;\
+             UPDATE notes SET body = 'edited', mark = 3;\
+             INSERT INTO notes (body, mark) VALUES ('second', 4);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
     let partial = json_response(
@@ -488,12 +490,16 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
             Method::POST,
             "/api/query",
             Some(&authorization),
-            Some(json!({"db": database_id, "sql": "SELECT body FROM notes ORDER BY id"})),
+            Some(json!({"db": database_id, "sql": "SELECT body, mark FROM notes ORDER BY id"})),
         )
         .await,
     )
     .await;
-    assert_eq!(notes["rows"], json!([["edited"], ["second"]]), "{notes}");
+    assert_eq!(
+        notes["rows"],
+        json!([["edited", 3], ["second", 4]]),
+        "{notes}"
+    );
     let tables = MetaStore::open(&metadata_path)
         .expect("metadata")
         .tables(&database_id)

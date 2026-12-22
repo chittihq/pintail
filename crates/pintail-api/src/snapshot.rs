@@ -725,33 +725,27 @@ async fn run_snapshot_job(
     // table is never copied and never auto-included, the stream looks
     // healthy, and nothing errors. Re-probing first is what keeps the
     // snapshot and the position it hands over describing the same source.
+    // So it does for the tables of a live database: a column added in a part
+    // of the log that was purged would be missing from a copy, and filled with
+    // its default once a row brought it.
     // Shapes only: an attempt that keeps failing must not count every table
     // of the source each time.
-    let report: ProbeReport = if handed_off {
-        serde_json::from_str(
-            database
-                .probe_json
-                .as_deref()
-                .ok_or_else(|| "probe the database before starting a snapshot".to_owned())?,
-        )
-        .map_err(display)?
-    } else {
-        let refreshed = probe_with(&pool, &database.name, RowCounts::Estimated)
-            .await
-            .map_err(|error| CopyFailure {
-                message: display(&error),
-                source_unavailable: error.source_unavailable(),
-            })?;
-        crate::databases::refuse_keyless(&database, &refreshed)?;
-        let encoded = serde_json::to_string(&refreshed).map_err(display)?;
-        // Probe JSON only: this must not disturb the lifecycle state, which
-        // is what removed a live database from the supervisor's schedule.
-        metadata
-            .refresh_database_probe_json(database_id, &encoded, &Utc::now().to_rfc3339())
-            .map_err(display)?;
-        retire_tables_the_source_dropped(&metadata, database_id, &refreshed)?;
-        refreshed
-    };
+    let report = probe_with(&pool, &database.name, RowCounts::Estimated)
+        .await
+        .map_err(|error| CopyFailure {
+            message: display(&error),
+            source_unavailable: error.source_unavailable(),
+        })?;
+    if !handed_off {
+        crate::databases::refuse_keyless(&database, &report)?;
+    }
+    let encoded = serde_json::to_string(&report).map_err(display)?;
+    // Probe JSON only: this must not disturb the lifecycle state, which
+    // is what removed a live database from the supervisor's schedule.
+    metadata
+        .refresh_database_probe_json(database_id, &encoded, &Utc::now().to_rfc3339())
+        .map_err(display)?;
+    retire_tables_the_source_dropped(&metadata, database_id, &report)?;
     let sources = selected_sources(&database, &report)?;
     let tracked = metadata
         .tables(database_id)
@@ -766,12 +760,22 @@ async fn run_snapshot_job(
             .into_iter()
             .map(|name| name.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
+        // One the stream has yet to bring is the stream's to copy.
+        let known = database
+            .probe_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<ProbeReport>(json).ok())
+            .map(|report| report.tables.into_iter())
+            .into_iter()
+            .flatten()
+            .map(|table| table.name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
         let total = sources.len();
         let selected = sources
             .into_iter()
             .filter(|source| {
                 let name = source.name.to_ascii_lowercase();
-                incomplete.contains(&name) || !tracked.contains(&name)
+                incomplete.contains(&name) || (!tracked.contains(&name) && known.contains(&name))
             })
             .collect::<Vec<_>>();
         if selected.is_empty() {
