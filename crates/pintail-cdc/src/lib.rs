@@ -359,6 +359,8 @@ pub struct CdcResult {
     pub checkpoint: CdcCheckpoint,
     /// How far the stream got against its source.
     pub stream: StreamOutcome,
+    /// Every table was copied anew: the source no longer had the position.
+    pub recopied: bool,
     /// Populated stores in deterministic source-name order.
     pub targets: Vec<CdcTarget>,
 }
@@ -913,6 +915,7 @@ async fn run_cdc_inner(
                     // hold more.
                     false,
                     &blocked_targets,
+                    resnapshot_attempted,
                 );
             };
         }
@@ -1340,6 +1343,7 @@ async fn run_cdc_inner(
                         options.stop.as_ref(),
                         true,
                         &blocked_targets,
+                        resnapshot_attempted,
                     );
                 };
                 next
@@ -1908,6 +1912,7 @@ async fn run_cdc_inner(
             options.stop.as_ref(),
             true,
             &blocked_targets,
+            resnapshot_attempted,
         );
     }
 }
@@ -5883,6 +5888,7 @@ fn finish_result(
     stop: Option<&CycleStop>,
     caught_up: bool,
     blocked: &BTreeSet<usize>,
+    recopied: bool,
 ) -> Result<CdcResult, CdcError> {
     maintain_targets(&mut targets, stop, caught_up, blocked);
     targets.sort_by(|left, right| left.source.name.cmp(&right.source.name));
@@ -5891,6 +5897,7 @@ fn finish_result(
         mutations,
         checkpoint: position.checkpoint()?,
         stream,
+        recopied,
         targets,
     })
 }

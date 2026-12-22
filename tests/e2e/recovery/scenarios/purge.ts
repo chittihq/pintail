@@ -33,6 +33,20 @@ async function recover(ctx: Context, faults: string[]) {
   if (!faults.length) await ctx.diagnostic(/cdc\.resnapshot .*unavailable source position/)
   await until('purge recovery returns to streaming', async () => (await ctx.status()).state === 'streaming')
 }
+/** What was planned for the children of a cascade before the recovery is about rows it replaced. */
+async function plannedBeforePurge(ctx: Context) {
+  await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16)); INSERT INTO baskets VALUES(1,'a'),(2,'b');
+    CREATE TABLE basket_notes(basket_id BIGINT NOT NULL, body VARCHAR(16), KEY(basket_id),
+      CONSTRAINT note_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE); INSERT INTO basket_notes VALUES(1,'x'),(2,'y')`)
+  await until('mirrored', async () => (await ctx.replicaRows('SELECT body FROM basket_notes').catch(() => [])).length === 2)
+  await purgeWhileDown(ctx)
+  await ctx.start()
+  await ctx.diagnostic(/cdc\.resnapshot .*unavailable source position/)
+  await until('purge recovery returns to streaming', async () => (await ctx.status()).state === 'streaming')
+  // Past two intervals of the cascade pass.
+  await Bun.sleep(12_000)
+  ctx.noDiagnostic(/table=basket_notes.*(a foreign-key action|is being recopied)/)
+}
 /** A source rebuilt by an upgrade or a restore renumbers its binlogs but keeps every transaction; the GTID set alone says where to resume. */
 async function renumberedBinlogs(ctx: Context) {
   await ctx.sql('FLUSH BINARY LOGS; FLUSH BINARY LOGS')
@@ -70,6 +84,7 @@ async function newIdentity(ctx: Context) {
 export const purgeScenarios: Scenario[] = [
   { slug: 'renumbered-binlogs-resume', area: 'purge', promise: 'crates/pintail-cdc/src/lib.rs: a GTID resume names no file', run: renumberedBinlogs },
   { slug: 'new-source-identity-recopies', area: 'purge', promise: 'crates/pintail-cdc/src/lib.rs: a transaction versioned below the stored rows is refused', run: newIdentity },
+  { slug: 'purge-cascade-planned-before', area: 'purge', promise: 'crates/pintail-api/src/supervisor.rs: a cascade plan does not outlive the copies of a purge recovery', run: plannedBeforePurge },
   { slug: 'purge-auto-resnapshot', area: 'purge', promise: 'docs/limitations.md: automatic purge recovery', run: ctx => recover(ctx, []) },
   { slug: 'purge-resnapshot-abort-once', area: 'purge', promise: 'crates/pintail-api/src/supervisor.rs: interrupted copy recovery', run: ctx => recover(ctx, ['snapshot.chunk.after_ingest@2']) },
   { slug: 'purge-resnapshot-abort-twice', area: 'purge', promise: 'docs/limitations.md: purge recovery once per runner invocation', run: ctx => recover(ctx, ['snapshot.chunk.after_ingest@2', 'snapshot.table.before_complete']) },

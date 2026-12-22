@@ -821,6 +821,22 @@ async fn run_cycle(
                 },
             )
             .await;
+            match &streamed {
+                // Planned over what the copies replaced. They came with
+                // everything a first pass would look for.
+                Ok(outcome) if outcome.recopied => {
+                    drop_cascade_plan(&database.id);
+                    let mut schedule = cascade_schedule();
+                    for table in &report.tables {
+                        let key = (database.id.clone(), table.name.to_ascii_lowercase());
+                        schedule.swept.insert(key);
+                    }
+                }
+                Ok(_) => {}
+                // What it would have repaired stays queued; it may have been
+                // planned before a recovery that did not finish.
+                Err(_) => drop_cascade_plan(&database.id),
+            }
             let result = match streamed {
                 Ok(mut outcome) => {
                     // Every copy was made before this cycle began, so a
