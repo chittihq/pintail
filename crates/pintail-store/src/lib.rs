@@ -16,6 +16,7 @@
 mod codec;
 mod database;
 mod error;
+mod file_identity;
 mod ingest_pool;
 mod maintenance;
 mod manifest;

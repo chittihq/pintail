@@ -32,6 +32,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::{
     StoreError,
     codec::{Decoder, Encoder, decode_key, encode_key},
+    file_identity::FileIdentity,
     store::DecodedColumn,
 };
 
@@ -372,7 +373,7 @@ impl SegmentMeta {
     #[allow(dead_code)] // the merge planner's, which stats every file today
     pub(crate) fn known_length(&self) -> Option<u64> {
         self.verified()
-            .map(|known| known.identity.0)
+            .map(|known| known.identity.length)
             .or(self.entry.written)
     }
 
@@ -426,7 +427,7 @@ impl SegmentMeta {
     /// of a table: what a segment's file was when the scan first read it
     /// is what the scan goes on reading. The next statement asks again.
     /// A file that cannot be read is not remembered.
-    pub(crate) fn file_identity(&self, path: &Path) -> Option<(u64, i128)> {
+    pub(crate) fn file_identity(&self, path: &Path) -> Option<FileIdentity> {
         let Some(seen) = self.seen() else {
             return file_identity(path);
         };
@@ -503,8 +504,8 @@ pub(crate) struct ScanFiles {
 
 #[derive(Debug, Default)]
 struct SeenFile {
-    /// The file's length and modification time.
-    identity: std::sync::OnceLock<(u64, i128)>,
+    /// The file as the scan found it.
+    identity: std::sync::OnceLock<FileIdentity>,
     /// The file, open, once the scan has read blocks from it.
     file: std::sync::OnceLock<std::sync::Arc<File>>,
 }
@@ -560,8 +561,8 @@ struct SegmentEntry {
 /// One successful verification of a segment's file.
 #[derive(Clone, Copy, Debug)]
 struct Verified {
-    /// The file's length and modification time (see [`file_identity`]).
-    identity: (u64, i128),
+    /// The file as it was then.
+    identity: FileIdentity,
     /// The oldest schema version it was verified under.
     schema_version: u32,
     /// The table's lineage ([`crate::publication::lineage`]), taken before
@@ -2572,25 +2573,15 @@ fn read_column_directory_entry(
     Ok((id, logical_type, block_count))
 }
 
-/// Identity of a segment file as it exists on disk (length + mtime) under
+/// Identity of a segment file as it exists on disk under
 /// one schema generation. Any on-disk change or schema evolution changes
 /// the key, and what was kept under it is read again.
-type VerifiedKey = (PathBuf, u64, i128, u32, u64);
+type VerifiedKey = (PathBuf, FileIdentity, u32, u64);
 
-/// The file at `path` as it exists on disk now: its length and its
-/// modification time in nanoseconds. A table dropped and created again, or
-/// copied again from its source, writes new files under the names the old
-/// ones had, and what the manifest says of a segment (id, row count,
-/// versions, schema) can be the same for both; this is what tells the two
-/// files apart. `None` when the file cannot be read.
-pub(crate) fn file_identity(path: &Path) -> Option<(u64, i128)> {
-    let stat = std::fs::metadata(path).ok()?;
-    let modified = stat.modified().ok()?;
-    let nanos = match modified.duration_since(std::time::UNIX_EPOCH) {
-        Ok(duration) => i128::try_from(duration.as_nanos()).ok()?,
-        Err(before_epoch) => -i128::try_from(before_epoch.duration().as_nanos()).ok()?,
-    };
-    Some((stat.len(), nanos))
+/// The file at `path` as it exists on disk now; `None` when it cannot be
+/// read.
+pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
+    FileIdentity::of(&std::fs::metadata(path).ok()?).ok()
 }
 
 /// How a segment file was written: what a rewrite into the current format
@@ -2611,7 +2602,7 @@ const COMPRESSION_PROBE_BLOCKS: usize = 4;
 
 /// Each segment file read, by path: the identity it had and how it was
 /// written.
-type WrittenAsCache = std::sync::Mutex<HashMap<PathBuf, ((u64, i128), WrittenAs)>>;
+type WrittenAsCache = std::sync::Mutex<HashMap<PathBuf, (FileIdentity, WrittenAs)>>;
 
 fn written_as_cache() -> &'static WrittenAsCache {
     static CACHE: std::sync::OnceLock<WrittenAsCache> = std::sync::OnceLock::new();
@@ -2702,11 +2693,9 @@ fn probe_block_compression(decoder: &mut FileDecoder) -> Result<Option<u8>, Stri
 }
 
 fn verified_key(path: &Path, meta: &SegmentMeta, schema: &TableSchema) -> Option<VerifiedKey> {
-    let (length, nanos) = meta.file_identity(path)?;
     Some((
         path.to_path_buf(),
-        length,
-        nanos,
+        meta.file_identity(path)?,
         schema.version(),
         meta.schema_fingerprint,
     ))
@@ -2714,9 +2703,8 @@ fn verified_key(path: &Path, meta: &SegmentMeta, schema: &TableSchema) -> Option
 
 /// Checks that a segment's file is the one the manifest describes: its
 /// header and footer read and checksummed the first time, and after that
-/// its length and modification time, unless either moved. Every read of a
-/// segment starts here; block payloads still checksum individually at
-/// decode.
+/// only its identity, unless that changed. Every read of a segment starts
+/// here; block payloads still checksum individually at decode.
 pub(crate) fn verify(
     directory: &Path,
     meta: &SegmentMeta,

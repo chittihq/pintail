@@ -404,7 +404,7 @@ impl Postings {
 struct CacheKey {
     path: PathBuf,
     /// Length and modification time of the segment file.
-    file: (u64, i128),
+    file: crate::file_identity::FileIdentity,
     segment_id: u64,
     row_count: u64,
     versions: (u64, u64),
@@ -1337,7 +1337,7 @@ mod tests {
     fn cache_evicts_least_recently_used_postings_past_its_limit() {
         let key = |column_id| CacheKey {
             path: PathBuf::from("segment"),
-            file: (64, 7),
+            file: crate::file_identity::FileIdentity::numbered(7),
             segment_id: 1,
             row_count: 10,
             versions: (1, 2),
@@ -1377,7 +1377,7 @@ mod tests {
         // So is another file under the same name with the same manifest
         // entry: a table created again in the directory of a dropped one.
         let rewritten = CacheKey {
-            file: (64, 8),
+            file: crate::file_identity::FileIdentity::numbered(8),
             ..key(5)
         };
         assert_ne!(rewritten, key(5));

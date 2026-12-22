@@ -483,3 +483,33 @@ fn a_file_found_bad_is_refused_by_every_open_after() {
     std::fs::write(&path, &whole).unwrap();
     assert_eq!(open_reader().unwrap().scan().unwrap().len(), 6);
 }
+
+/// Another segment of the same length put under the name with the original's
+/// modification time, as a restore or a copy that keeps times does it.
+#[test]
+fn a_replacement_that_keeps_length_and_time_is_looked_into() {
+    let tables = ["one", "two"].map(|label| {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut table = open(scratch.path());
+        let from = if label == "one" { 0 } else { 50 };
+        flush_segments(&mut table, from, 1, label);
+        (scratch, table)
+    });
+    let [(scratch, table), (other, foreign)] = &tables;
+    let path = segment_path(scratch.path(), table, 0);
+    let replacement = segment_path(other.path(), foreign, 0);
+    let original = std::fs::metadata(&path).unwrap();
+    assert_eq!(read(scratch.path()).unwrap().len(), 2);
+    assert_eq!(
+        std::fs::metadata(&replacement).unwrap().len(),
+        original.len()
+    );
+    let times = std::fs::FileTimes::new().set_modified(original.modified().unwrap());
+    let file = File::options().write(true).open(&replacement).unwrap();
+    file.set_times(times).unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    // The entry says keys 0 and 1; the file now under the name holds others.
+    let refused = segment::verify(scratch.path(), &table.manifest.segments[0], &schema(1));
+    assert!(refused.is_err());
+    assert!(table.snapshot().scan().is_err());
+}

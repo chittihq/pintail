@@ -234,12 +234,12 @@ fn a_merge_asked_to_yield_publishes_nothing_and_loses_nothing() {
     assert_eq!(visible_ids(&settled.snapshot()), expected_ids());
 }
 
-/// An input is opened when the merge reaches it, so one that cannot be
-/// opened fails a merge that has written output already. Nothing of that is
+/// An input is read when the merge reaches it, so one that cannot be
+/// read fails a merge that has written output already. Nothing of that is
 /// published, the inputs go on answering, and once the file can be read the
 /// next merge takes them all.
 #[test]
-fn a_merge_whose_later_input_cannot_be_opened_publishes_nothing() {
+fn a_merge_whose_later_input_cannot_be_read_publishes_nothing() {
     for background in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let options = StoreOptions {
@@ -277,23 +277,22 @@ fn a_merge_whose_later_input_cannot_be_opened_publishes_nothing() {
         let all = (0..800).collect::<Vec<_>>();
         assert_eq!(visible_ids(&table.snapshot()), all);
 
-        // The second base's first byte, its times as they were: what the
-        // process has checked before passes, and opening it does not.
+        // A byte of the second base's first block: the footer and header
+        // the merge checks before it starts are whole, and reading the
+        // block fails its own checksum.
         let damaged = directory.path().join(&inputs[1]);
-        let flip_first_byte = || {
+        let flip_a_block_byte = || {
             use std::os::unix::fs::FileExt;
-            let modified = std::fs::metadata(&damaged).unwrap().modified().unwrap();
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&damaged)
                 .unwrap();
             let mut byte = [0];
-            file.read_exact_at(&mut byte, 0).unwrap();
-            file.write_all_at(&[byte[0] ^ 0xff], 0).unwrap();
-            file.set_modified(modified).unwrap();
+            file.read_exact_at(&mut byte, 60).unwrap();
+            file.write_all_at(&[byte[0] ^ 0xff], 60).unwrap();
         };
-        flip_first_byte();
+        flip_a_block_byte();
         if background {
             assert!(table.maintain().unwrap());
             table.settle_background_merge();
@@ -314,7 +313,7 @@ fn a_merge_whose_later_input_cannot_be_opened_publishes_nothing() {
 
         // What the failed merge wrote goes with the next open.
         drop(table);
-        flip_first_byte();
+        flip_a_block_byte();
         let mut table = TableStore::open(directory.path(), keyed_schema(), options).unwrap();
         assert_eq!(on_disk(), inputs.len());
         assert_eq!(visible_ids(&table.snapshot()), all);
