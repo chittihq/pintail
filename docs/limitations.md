@@ -1038,12 +1038,13 @@ stays readable as a list of things to fix.
   implemented. DROP TABLE retains the replica as an orphan, and so does a
   table renamed while its copy was cut short; an operator removes either
   with Remove on the database page.
-- A dropped source DATABASE is surfaced, not modelled: replication fails
-  loudly (`Unknown database` connection errors, database state `error`) and a
-  re-probe correctly refuses, but the statement itself never reaches the
-  stream - the runner's connections fail before the binlog event could be
-  read - so no table is orphaned and the replica keeps serving the retained
-  rows as current until an operator acts.
+- A dropped source DATABASE that is not made again is surfaced, not
+  modelled: replication fails loudly (`Unknown database` connection errors,
+  database state `error`), and the replica keeps serving the retained rows
+  as current until the database is back or an operator acts. Once it is
+  back, the stream reads the DROP and sets aside every table it held, except
+  one copied after it; a table made again under the same name is followed
+  only when auto-inclusion takes it.
 - A partition statement that moves rows (DROP, TRUNCATE, EXCHANGE, DISCARD
   or IMPORT PARTITION) copies the whole table again: the mirror keeps no
   partitions of its own.

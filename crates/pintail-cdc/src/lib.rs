@@ -2276,9 +2276,23 @@ async fn apply_ddl_actions(
                 kind: AlterKind::CopyAfterRename,
                 ..
             } => {}
-            // Each table the database held, as a DROP of it.
+            // Each table the database held, under its own name, as a DROP
+            // of it - but not one whose copy was made after the statement:
+            // that copy holds the table made again since, as it would at a
+            // DROP of the table alone.
             DdlAction::DropDatabase => {
-                for table in target_indexes.keys() {
+                for &index in target_indexes.values() {
+                    let table = &targets[index].source.name;
+                    if snapshot_fences
+                        .get(&index)
+                        .is_some_and(|fence| fence.holds(place))
+                    {
+                        pintail_log::log_info!(
+                            "cdc schema change already in the table's copy \
+                             db={database_id} table={table}: {statement}"
+                        );
+                        continue;
+                    }
                     queue.push_back(DdlAction::Drop {
                         table: table.clone(),
                     });

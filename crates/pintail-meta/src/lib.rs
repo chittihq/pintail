@@ -3062,7 +3062,8 @@ impl MetaStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the table state cannot be persisted.
+    /// Returns an error when the table state cannot be persisted, or when
+    /// no table of the database has the name, in any case.
     pub fn mark_table_orphaned(
         &self,
         database_id: &str,
@@ -3070,14 +3071,21 @@ impl MetaStore {
         ddl_text: &str,
         now: &str,
     ) -> Result<()> {
-        self.connection
+        // By the name in any case: a statement may spell it otherwise than
+        // the row does, and a table left as it was keeps serving the rows of
+        // a table the source no longer has.
+        let changed = self
+            .connection
             .execute(
                 "UPDATE tables SET state = 'excluded', orphaned_at = ?4, \
                    last_error = ?3 \
-                 WHERE db_id = ?1 AND name = ?2",
+                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
                 (database_id, table_name, ddl_text, now),
             )
             .with_context(|| format!("failed to mark {database_id}.{table_name} orphaned"))?;
+        if changed == 0 {
+            bail!("{database_id}.{table_name} has no row to mark orphaned");
+        }
         Ok(())
     }
 
