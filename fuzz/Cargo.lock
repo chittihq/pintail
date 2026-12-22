@@ -952,6 +952,7 @@ dependencies = [
  "pintail-failpoint",
  "pintail-log",
  "pintail-meta",
+ "pintail-poll",
  "pintail-probe",
  "pintail-snapshot",
  "pintail-sql",
@@ -993,6 +994,25 @@ dependencies = [
  "anyhow",
  "pintail-failpoint",
  "rusqlite",
+]
+
+[[package]]
+name = "pintail-poll"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "mysql_async",
+ "pintail-failpoint",
+ "pintail-log",
+ "pintail-meta",
+ "pintail-probe",
+ "pintail-snapshot",
+ "pintail-store",
+ "pintail-types",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
