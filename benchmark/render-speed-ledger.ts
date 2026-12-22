@@ -10,6 +10,7 @@
 ///   bun run benchmark/render-speed-ledger.ts --check
 ///   bun run benchmark/render-speed-ledger.ts --release v0.1.8 [--dry-run]
 ///     [--bench-commit <c>] [--corpus-commit <c>] [--replace]
+///   bun run benchmark/render-speed-ledger.ts --fill
 ///
 /// `--release` takes the newest commits that changed the two artifacts,
 /// unless told otherwise, and appends one analytical column and one corpus
@@ -21,7 +22,9 @@
 /// the data, when a key means nothing, or when a paragraph about the latest
 /// run holds a count without one. `--release` writes the page first and then
 /// reports the stale figures with their new values, so the prose can be
-/// brought up to date and checked again.
+/// brought up to date and checked again. `--fill` writes those values into
+/// their spans and lists each one: read the sentences around them after it,
+/// since a word such as "half" does not change with the number.
 
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -287,12 +290,25 @@ export function proseFigure(key: string, corpus: CorpusRun[], rowsOf: (commit: s
   throw new Error(`the prose quotes '${key}', which is no figure of the data`)
 }
 
+const SPANS = /<span data-n="([^"]+)">([^<]*)<\/span>/g
+
+/// The page with each tagged figure as the data has it, and what changed.
+export function filledProse(html: string, figure: (key: string) => string): { html: string; changes: string[] } {
+  const changes: string[] = []
+  const end = html.indexOf('<script>')
+  const prose = html.slice(0, end).replaceAll(SPANS, (_, key: string, shown: string) => {
+    const actual = figure(key)
+    if (actual !== shown) changes.push(`${key}: ${shown} is now ${actual}`)
+    return `<span data-n="${key}">${actual}</span>`
+  })
+  return { html: prose + html.slice(end), changes }
+}
+
 /// Every figure of the prose that the data does not bear out.
 export function staleProse(html: string, figure: (key: string) => string): string[] {
   const problems: string[] = []
   const prose = html.slice(html.indexOf('<body>'), html.indexOf('<script>'))
-  const spans = /<span data-n="([^"]+)">([^<]*)<\/span>/g
-  for (const [, key, shown] of prose.matchAll(spans)) {
+  for (const [, key, shown] of prose.matchAll(SPANS)) {
     try {
       const actual = figure(key)
       if (actual !== shown) problems.push(`${key} reads ${shown}, the data says ${actual}`)
@@ -303,7 +319,7 @@ export function staleProse(html: string, figure: (key: string) => string): strin
   for (const [paragraph] of prose.matchAll(/<p\b[\s\S]*?<\/p>/g)) {
     if (!/latest run/i.test(paragraph)) continue
     const bare = paragraph
-      .replaceAll(spans, '')
+      .replaceAll(SPANS, '')
       .replaceAll(/<code>.*?<\/code>|<[^>]+>|\d{4}-\d{2}-\d{2}|20,000,000 orders|scale 10,000/g, ' ')
     for (const [number] of bare.matchAll(/\d{1,3}(?:,\d{3})+|\b\d{2,}\b/g))
       problems.push(`${number} stands in a paragraph about the latest run without a data-n key`)
@@ -338,7 +354,9 @@ function main() {
   const args = process.argv.slice(2)
   const option = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
   const release = option('--release')
-  if (!release === !args.includes('--check')) throw new Error('give either --check or --release <name>')
+  const fill = args.includes('--fill')
+  if ([release !== undefined, fill, args.includes('--check')].filter(Boolean).length !== 1)
+    throw new Error('give one of --check, --fill and --release <name>')
 
   let html = readFileSync(pagePath, 'utf8')
   const bench = JSON.parse(constant(html, 'BENCH')) as Bench
@@ -393,6 +411,13 @@ function main() {
     html = withConstant(html, 'CASES', caseTable(csv))
     if (!args.includes('--dry-run')) writeFileSync(pagePath, html)
     console.log(`${release}: analytical run ${benchCommit}, corpus run ${corpusCommit} (measured at ${csv[0].commit})`)
+  }
+
+  if (fill) {
+    const filled = filledProse(html, (key) => proseFigure(key, corpus, rowsOf))
+    html = filled.html
+    writeFileSync(pagePath, html)
+    for (const change of filled.changes) console.log(change)
   }
 
   const problems: string[] = []

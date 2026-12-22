@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { benchColumn, caseTable, constant, corpusRun, pairCases, parseCsv, proseFigure, round, staleProse, withConstant } from './render-speed-ledger.ts'
+import { benchColumn, caseTable, constant, corpusRun, filledProse, pairCases, parseCsv, proseFigure, round, staleProse, withConstant } from './render-speed-ledger.ts'
 
 const HEADER =
   'measured_at,commit,scale,id,family,pintail_ms,mysql_ms,clickhouse_ms,pintail_status,mysql_status,clickhouse_status,rows,pintail_parity,clickhouse_parity,sql'
@@ -67,4 +67,11 @@ test('a statement holding a line separator stays on its data line', () => {
   expect(JSON.parse(constant(page, 'CASES'))).toEqual(['a\u2028b'])
   expect(constant(page, 'A')).toBe('1')
   expect(() => constant(page, 'B')).toThrow('no B')
+})
+
+test('filling the prose writes the tagged figures and lists what changed', () => {
+  const page = '<p><span data-n="a">1</span> of <span data-n="b">3</span></p><script>const X=1;'
+  const filled = filledProse(page, (key) => (key === 'a' ? '2' : '3'))
+  expect(filled.html).toBe(page.replace('>1<', '>2<'))
+  expect(filled.changes).toEqual(['a: 1 is now 2'])
 })
