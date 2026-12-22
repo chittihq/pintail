@@ -114,6 +114,12 @@ export class Subject {
     await this.sql(`CREATE DATABASE ${this.schema}; USE ${this.schema}; ${Subject.small('a_side', 100, origin)}`)
     if (!early) await this.late(origin)
   }
+  /** A schema of the scenario's own instead of the standard tables. */
+  async seedWith(statements: string) {
+    this.root = await this.source.connect()
+    if (this.source === this.ctx.source) this.ctx.additionalSchemas.add(this.schema)
+    await this.sql(`CREATE DATABASE ${this.schema}; USE ${this.schema}; ${statements}`)
+  }
   async late(origin = 'seed') { await this.sql(`${Subject.small('b_doomed', 100, origin)} ${this.createSubject(origin)} ${Subject.small('z_tail', 100, origin)}`) }
   async connectDatabase(probe = true) { await this.proxy.start(); await this.register(probe) }
   /** The same source under a new database record, after the first was deleted. */
