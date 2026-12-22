@@ -368,7 +368,9 @@ pub struct CdcResult {
 /// itself reported says so; how long the catch-up took does not.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Watermark {
-    /// The source was not asked, or did not answer.
+    /// The source was not asked or did not answer, or the replica holds
+    /// transactions it does not: after a failover to a server that had not
+    /// received them, neither side's log says what the replica should hold.
     #[default]
     Unknown,
     /// The source held more than was applied.
@@ -891,6 +893,9 @@ async fn run_cdc_inner(
                     && !options.stop.as_ref().is_some_and(CycleStop::requested)
                 {
                     observed.end = source_log_end(pool, database_id, options.stream_stall).await;
+                    observed
+                        .confirm(pool, database_id, options.stream_stall, &position)
+                        .await;
                 }
                 pintail_log::log_debug!(
                     "cdc cycle done db={database_id} events={events_read} commits={commits} \
@@ -1197,9 +1202,10 @@ async fn run_cdc_inner(
                                 source_log_end(pool, database_id, options.stream_stall).await;
                         }
                     }
-                    if lift_failure_at.as_ref().is_some_and(|end| {
-                        (position.file.as_str(), position.pos) >= (end.file.as_str(), end.pos)
-                    }) {
+                    if lift_failure_at
+                        .as_ref()
+                        .is_some_and(|end| end.applied_by(&position, position.pos))
+                    {
                         lift_failure_at = None;
                         observed.reached_at = Some(Instant::now());
                         match metadata.set_database_replication_state(
@@ -1224,7 +1230,7 @@ async fn run_cdc_inner(
                     }
                 }
                 let owed = |end: &SourceLogEnd| {
-                    (position.file.as_str(), read_to) < (end.file.as_str(), end.pos)
+                    log_order(&position.file, read_to) < log_order(&end.file, end.pos)
                 };
                 let arrived = match follow_until {
                     // The window closed while the source held more than the
@@ -1319,6 +1325,11 @@ async fn run_cdc_inner(
                 let Some(next) = arrived else {
                     phases.read += waiting.elapsed();
                     close_stream(stream, database_id, options.stream_stall).await?;
+                    if !options.stop.as_ref().is_some_and(CycleStop::requested) {
+                        observed
+                            .confirm(pool, database_id, options.stream_stall, &position)
+                            .await;
+                    }
                     pintail_log::log_debug!(
                         "cdc cycle done db={database_id} events={events_read} commits={commits} \
                          mutations={mutations} pos={}:{} {phases} followed=true",
@@ -1823,6 +1834,7 @@ async fn run_cdc_inner(
             continue;
         }
         if let Some(error) = stream_error {
+            let lost_at = std::time::Instant::now();
             let reconnect = reconnect_from_checkpoint(
                 &metadata,
                 database_id,
@@ -1833,7 +1845,12 @@ async fn run_cdc_inner(
             )
             .await;
             position = match reconnect {
-                Ok(position) => position,
+                Ok(position) => {
+                    // The reopened stream reports the end of what was just
+                    // reported as an interruption.
+                    reconnecting_since.get_or_insert(lost_at);
+                    position
+                }
                 Err(error @ CdcError::NeedsResync { .. }) => {
                     reconnect_attempts = 0;
                     resnapshot_context
@@ -1857,6 +1874,7 @@ async fn run_cdc_inner(
                 "blocking binlog stream ended",
             )
             .into();
+            let lost_at = std::time::Instant::now();
             position = reconnect_from_checkpoint(
                 &metadata,
                 database_id,
@@ -1866,6 +1884,7 @@ async fn run_cdc_inner(
                 error,
             )
             .await?;
+            reconnecting_since.get_or_insert(lost_at);
             pending = PendingTransaction::default();
             continue;
         }
@@ -3776,12 +3795,17 @@ async fn reconnect_from_checkpoint(
             attempts = *attempts
         );
     } else if *attempts == 1 {
-        pintail_log::report!(
+        pintail_log::Report::new(
             pintail_log::WARN,
             "cdc.reconnect",
-            database = database_id;
+            "source unavailable, retrying with backoff",
+        )
+        .module(module_path!())
+        .hashed("database", database_id)
+        .awaiting_end()
+        .emit(&format!(
             "cdc reconnect db={database_id} source unavailable, retrying with backoff: {error}"
-        );
+        ));
     } else {
         pintail_log::log_debug!(
             "cdc reconnect db={database_id} attempt={attempts} delay={}ms reason={error}",
@@ -5075,27 +5099,54 @@ struct SourceLogEnd {
     clock_offset_ms: Option<i64>,
 }
 
+/// Orders positions in one server's log. A log's number outgrows its zero
+/// padding, and only the longer name is then the later one.
+fn log_order(file: &str, pos: u64) -> (usize, &str, u64) {
+    (file.len(), file, pos)
+}
+
 impl SourceLogEnd {
-    /// Whether a stream that has read to `read_to` in `position`'s file and
-    /// applied `position`'s transactions holds everything up to this end.
-    /// Either account is proof. The source reports the two a moment apart,
-    /// so under load the set can name a transaction past the position.
-    fn reached_by(&self, position: &StreamPosition, read_to: u64) -> bool {
-        // A log's number outgrows its zero padding, and only the longer
-        // name is then the later one.
-        let order = |file: &str, pos: u64| (file.len(), file.to_owned(), pos);
-        self.missing_transactions(position) == Some(0)
-            || (!position.file.is_empty()
-                && order(&position.file, read_to) >= order(&self.file, self.pos))
+    /// Whether a stream that has read to `read_to` in `position`'s file has
+    /// applied everything up to this end: by name where transactions have
+    /// names, else by offset.
+    fn applied_by(&self, position: &StreamPosition, read_to: u64) -> bool {
+        match (&position.gtid_set, &self.gtid_set) {
+            (Some(applied), Some(held)) => held.missing_from(applied) == 0,
+            (Some(_), None) => false,
+            (None, _) => {
+                !position.file.is_empty()
+                    && log_order(&position.file, read_to) >= log_order(&self.file, self.pos)
+            }
+        }
     }
 
-    /// How many transactions `position` has not applied, when both name them.
-    fn missing_transactions(&self, position: &StreamPosition) -> Option<u64> {
-        Some(
-            self.gtid_set
-                .as_ref()?
-                .missing_from(position.gtid_set.as_ref()?),
-        )
+    /// Where a stream that has read to `read_to` in `position`'s file and
+    /// applied `position`'s transactions stands against this end. `latest`
+    /// is what the source holds now, with nothing applied since.
+    ///
+    /// Where transactions have names, only the names count. The answer comes
+    /// over another connection than the stream, so after a failover the two
+    /// can be different servers, whose offsets do not compare. A replica that
+    /// holds a transaction the source lacks followed a server that is gone:
+    /// reading all of this one's log leaves that row in place.
+    fn standing(&self, latest: &Self, position: &StreamPosition, read_to: u64) -> Watermark {
+        let Some(applied) = &position.gtid_set else {
+            return if self.applied_by(position, read_to) {
+                Watermark::Reached
+            } else {
+                Watermark::Behind { transactions: None }
+            };
+        };
+        let (Some(held), Some(now)) = (&self.gtid_set, &latest.gtid_set) else {
+            return Watermark::Unknown;
+        };
+        match held.missing_from(applied) {
+            0 if applied.missing_from(now) == 0 => Watermark::Reached,
+            0 => Watermark::Unknown,
+            missing => Watermark::Behind {
+                transactions: Some(missing),
+            },
+        }
     }
 }
 
@@ -5109,9 +5160,29 @@ struct StreamObservation {
     /// in milliseconds.
     age_ms: Option<i64>,
     end: Option<SourceLogEnd>,
+    /// The end asked for again after the last write, when more was applied
+    /// than `end` names.
+    latest: Option<SourceLogEnd>,
 }
 
 impl StreamObservation {
+    /// Asks the source again when it did not name everything applied: the
+    /// stream may have read on past the end, or the source may be another
+    /// one that never had it.
+    async fn confirm(
+        &mut self,
+        pool: &Pool,
+        database_id: &str,
+        within: Duration,
+        position: &StreamPosition,
+    ) {
+        if let Some(end) = &self.end
+            && end.standing(end, position, 0) == Watermark::Unknown
+        {
+            self.latest = source_log_end(pool, database_id, within).await;
+        }
+    }
+
     /// A batch became durable; its oldest transaction is from `oldest_event`.
     fn applied(&mut self, oldest_event: Option<u32>) {
         self.applied_at = Some(Instant::now());
@@ -5122,13 +5193,9 @@ impl StreamObservation {
     }
 
     fn outcome(&self, position: &StreamPosition, read_to: u64) -> StreamOutcome {
-        let watermark = match &self.end {
-            None => Watermark::Unknown,
-            Some(end) if end.reached_by(position, read_to) => Watermark::Reached,
-            Some(end) => Watermark::Behind {
-                transactions: end.missing_transactions(position),
-            },
-        };
+        let watermark = self.end.as_ref().map_or(Watermark::Unknown, |end| {
+            end.standing(self.latest.as_ref().unwrap_or(end), position, read_to)
+        });
         let offset = self.end.as_ref().and_then(|end| end.clock_offset_ms);
         StreamOutcome {
             watermark,
@@ -5978,14 +6045,38 @@ mod tests {
             clock_offset_ms: Some(2_000),
         };
         let gtid = position("gtid", "mysql-bin.000009", "1-50");
-        // A source whose files were renumbered is still read to its end.
-        assert!(end("mysql-bin.000012", 900, "1-50").reached_by(&gtid, 500));
-        // The set was read a moment after the position it goes with.
-        assert!(end("mysql-bin.000009", 500, "1-51").reached_by(&gtid, 500));
-        assert!(!end("mysql-bin.000009", 900, "1-60").reached_by(&gtid, 500));
         let files = position("filepos", "mysql-bin.999999", "1-50");
-        assert!(end("mysql-bin.999999", 500, "1-60").reached_by(&files, 500));
-        assert!(!end("mysql-bin.1000000", 4, "1-60").reached_by(&files, 500));
+        let against = |position: &super::StreamPosition, end: SourceLogEnd| {
+            StreamObservation {
+                end: Some(end),
+                ..StreamObservation::default()
+            }
+            .outcome(position, 500)
+            .watermark
+        };
+        let behind = |transactions| Watermark::Behind { transactions };
+        for (end, expected) in [
+            // A source whose files were renumbered is still read to its end.
+            (end("mysql-bin.000012", 900, "1-50"), Watermark::Reached),
+            (end("mysql-bin.000009", 900, "1-60"), behind(Some(10))),
+            // A missing transaction is missing wherever the offsets sort: the
+            // answer may come from another server than the stream does.
+            (end("mysql-bin.000009", 500, "1-51"), behind(Some(1))),
+            (end("mysql-bin.000002", 100, "1-51"), behind(Some(1))),
+            // A server that lacks what was applied took over from the one
+            // that had it. Its end says nothing about this replica's rows.
+            (end("mysql-bin.000009", 500, "1-49"), Watermark::Unknown),
+        ] {
+            assert_eq!(against(&gtid, end.clone()), expected, "{end:?}");
+        }
+        assert_eq!(
+            against(&files, end("mysql-bin.999999", 500, "1-60")),
+            Watermark::Reached
+        );
+        assert_eq!(
+            against(&files, end("mysql-bin.1000000", 4, "1-60")),
+            behind(None)
+        );
 
         let mut observed = StreamObservation::default();
         assert_eq!(

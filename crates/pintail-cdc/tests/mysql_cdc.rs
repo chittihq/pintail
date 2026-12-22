@@ -3870,6 +3870,100 @@ async fn a_stream_that_stops_inside_a_transaction_ends_the_cycle_with_the_reason
     pool.disconnect().await.expect("disconnect relay pool");
 }
 
+/// A blocking stream whose connection is cut reports the interruption, and
+/// once it is streaming again it has to report that too: whoever was told of
+/// the one is waiting for the other.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_blocking_stream_that_was_cut_reports_its_recovery() {
+    static REPORTS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    assert!(
+        pintail_log::set_sink(|line| {
+            if let Some(report) = line.report {
+                REPORTS
+                    .lock()
+                    .unwrap()
+                    .push((report.code().to_owned(), report.is_recovery()));
+            }
+        }),
+        "this test needs the process's one sink; nextest gives it a process"
+    );
+    let source = followed_source().await;
+    let wait_for = |what: &str, holds: &dyn Fn() -> bool| {
+        let waited = std::time::Instant::now();
+        while !holds() {
+            assert!(waited.elapsed() < Duration::from_secs(60), "{what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let dump = || {
+        source
+            .mysql
+            .query_batch(
+                "SELECT id FROM information_schema.processlist WHERE command LIKE 'Binlog Dump%';",
+            )
+            .expect("dump threads")
+            .trim()
+            .to_owned()
+    };
+    let checkpoint = || {
+        MetaStore::open(&source.metadata_path)
+            .expect("metadata")
+            .checkpoint_updated_at(DATABASE_ID)
+            .expect("checkpoint time")
+    };
+    let (metadata_path, report) = (source.metadata_path.clone(), source.report.clone());
+    let (dsn, targets) = (source.mysql.dsn(), source.targets);
+    // On a thread of its own: the stream's future stays on one thread, and
+    // this one blocks on the source between its steps.
+    let stream = thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("stream runtime");
+        runtime.block_on(async {
+            let pool = Pool::new(Opts::from_url(&dsn).expect("DSN"));
+            let run = run_cdc(
+                &pool,
+                &metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                CdcOptions {
+                    blocking: true,
+                    max_commits: Some(2),
+                    ..CdcOptions::default()
+                },
+            );
+            tokio::time::timeout(Duration::from_secs(90), run)
+                .await
+                .expect("the stream reconnects")
+                .expect("both writes")
+                .commits
+        })
+    });
+    let snapshot = checkpoint();
+    source
+        .mysql
+        .query_batch("INSERT INTO scrolls VALUES (2, 'before');")
+        .expect("first write");
+    wait_for("the first write is applied", &|| checkpoint() != snapshot);
+    source
+        .mysql
+        .query_batch(&format!("KILL {};", dump()))
+        .expect("cut the stream");
+    source
+        .mysql
+        .query_batch("INSERT INTO scrolls VALUES (3, 'after');")
+        .expect("second write");
+    assert_eq!(stream.join().expect("stream thread"), 2);
+    let reports = REPORTS.lock().unwrap().clone();
+    let of = |recovery: bool| {
+        reports
+            .iter()
+            .filter(|(code, is)| code == "cdc.reconnect" && *is == recovery)
+            .count()
+    };
+    assert_eq!((of(false), of(true)), (1, 1), "{reports:?}");
+}
+
 /// A followed cycle reads the end of the source's log when its window
 /// closes. A source that does not answer must not hold the cycle: past the
 /// stall bound it ends as it would have without the answer.

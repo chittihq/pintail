@@ -113,9 +113,33 @@ fn read_length_encoded(cursor: &mut &[u8]) -> Option<u64> {
     Some(value)
 }
 
+/// Tells a stream that lost its connection, which is returned to be resumed,
+/// from one that delivered an event nobody can read, which is an error.
+///
+/// Both can be an unexpected end of data: the connection's, or an event's
+/// whose bytes stop short of what its header promises. The second is the
+/// same on every retry, and filed as an unreachable source it would be
+/// retried in silence for as long as an outage may last. A connection's end
+/// is recognised by what the client and its TLS layer call it; anything else
+/// is taken for the event's.
+///
+/// # Errors
+///
+/// Returns [`CdcError::Decode`] for an event that cannot be read.
 pub(crate) fn stream_error(error: mysql_async::Error) -> Result<mysql_async::Error, CdcError> {
-    if matches!(&error, mysql_async::Error::Io(mysql_async::IoError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
-    {
+    use std::io::ErrorKind;
+    let unreadable = match &error {
+        mysql_async::Error::Io(mysql_async::IoError::Io(io)) => match io.kind() {
+            ErrorKind::InvalidData => true,
+            ErrorKind::UnexpectedEof => {
+                let text = io.to_string();
+                !text.contains("connection closed") && !text.contains("close_notify")
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if unreadable {
         return Err(CdcError::Decode(error.to_string()));
     }
     Ok(error)
@@ -130,6 +154,39 @@ mod tests {
 
     use super::{decode_event, stream_error};
     use crate::CdcError;
+
+    #[test]
+    fn an_event_cut_short_is_not_a_lost_connection() {
+        use std::io::{Error, ErrorKind};
+        // As the row, table-map and payload parsers report missing bytes.
+        let mut short = &b"\x01\x02"[..];
+        let truncated = std::io::Read::read_exact(&mut short, &mut [0; 8]).expect_err("short");
+        assert_eq!(truncated.kind(), ErrorKind::UnexpectedEof);
+        for error in [
+            truncated,
+            Error::new(
+                ErrorKind::UnexpectedEof,
+                "can't parse: buf doesn't have enough data",
+            ),
+        ] {
+            assert!(matches!(
+                stream_error(error.into()),
+                Err(CdcError::Decode(_))
+            ));
+        }
+        // As the client reports a source that went away.
+        for error in [
+            Error::new(ErrorKind::UnexpectedEof, "connection closed"),
+            Error::new(
+                ErrorKind::UnexpectedEof,
+                "peer closed connection without sending TLS close_notify",
+            ),
+            Error::new(ErrorKind::ConnectionReset, "connection reset by peer"),
+        ] {
+            let lost = stream_error(error.into()).expect("resumed");
+            assert!(pintail_probe::source_unavailable(&lost), "{lost}");
+        }
+    }
 
     #[test]
     fn transaction_payload_field_above_u8_returns_positioned_decode_error() {
