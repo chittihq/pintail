@@ -3792,6 +3792,151 @@ async fn table_collation(connection: &mut mysql_async::Conn) -> String {
         .expect("the table")
 }
 
+/// A source with `schema`, copied, each table given its first generation
+/// and no default mark - what an older release leaves - and the stream's
+/// targets over the copy.
+async fn copied_without_marks(
+    schema: &str,
+) -> (
+    MysqlContainer,
+    Pool,
+    ProbeReport,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Vec<CdcTarget>,
+) {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(&format!(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%';{schema}"
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    MetaStore::open(&metadata_path)
+        .expect("metadata")
+        .upsert_database(
+            DATABASE_ID,
+            "app",
+            mysql.dsn().as_bytes(),
+            "2026-12-22T00:00:00Z",
+        )
+        .expect("register source");
+    let snapshot_targets = report
+        .tables
+        .iter()
+        .map(|source| {
+            let store = TableStore::open(
+                workspace.path().join(&source.name),
+                source.table_schema().expect("table schema"),
+                StoreOptions::default(),
+            )
+            .expect("table store");
+            SnapshotTarget::new(source.clone(), store).expect("snapshot target")
+        })
+        .collect();
+    let snapshot = run_snapshot(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        snapshot_targets,
+        SnapshotOptions::default(),
+    )
+    .await
+    .expect("snapshot");
+    let mut metadata = MetaStore::open(&metadata_path).expect("generations");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+    }
+    drop(metadata);
+    let targets = snapshot
+        .targets
+        .into_iter()
+        .map(|target| {
+            let source = target.source().clone();
+            CdcTarget::new(source, target.into_store()).expect("CDC target")
+        })
+        .collect();
+    (mysql, pool, report, workspace, metadata_path, targets)
+}
+
+fn table_default_mark(metadata_path: &Path, table: &str) -> Option<String> {
+    MetaStore::open(metadata_path)
+        .expect("marks")
+        .generation_mark(
+            DATABASE_ID,
+            table,
+            pintail_meta::GenerationMark::TableCharset,
+        )
+        .expect("read the mark")
+}
+
+/// Two tables swap names while the stream is down. The stream's first pass
+/// reads each default under today's names, before it has read the swap, so
+/// each default it reads is the other table's. A default the rename finds
+/// not counting at its own position does not move with the table.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_default_read_before_an_unread_rename_does_not_move_with_it() {
+    let (mysql, pool, report, _workspace, metadata_path, targets) = copied_without_marks(
+        "CREATE TABLE a (id INT PRIMARY KEY, v INT NULL) DEFAULT CHARSET=latin1;\
+         CREATE TABLE b (id INT PRIMARY KEY, v INT NULL) DEFAULT CHARSET=utf8mb4;",
+    )
+    .await;
+    mysql
+        .query_batch("RENAME TABLE a TO tmp, b TO a, tmp TO b;")
+        .expect("swap while down");
+    finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("read the swap");
+    // The mirror's b is the table that was a: latin1.
+    for (table, charset) in [("b", "latin1"), ("a", "utf8mb4")] {
+        let mark = table_default_mark(&metadata_path, table);
+        assert!(
+            mark.as_deref()
+                .is_none_or(|mark| mark.starts_with(&format!("{charset} ")) || mark == charset),
+            "{table} carries {mark:?}, the other table's default"
+        );
+    }
+}
+
+/// A paused table's statements are still judged, so its default's end is
+/// checked like every other table's: one from another server goes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_paused_table_loses_a_default_read_on_another_server() {
+    let (_mysql, pool, report, _workspace, metadata_path, targets) =
+        copied_without_marks("CREATE TABLE t (id INT PRIMARY KEY, v INT NULL);").await;
+    let metadata = MetaStore::open(&metadata_path).expect("pause");
+    metadata.pause_table(DATABASE_ID, "t").expect("paused");
+    metadata
+        .follow_generation_marks(DATABASE_ID)
+        .expect("followed");
+    metadata
+        .set_generation_mark(
+            DATABASE_ID,
+            "t",
+            pintail_meta::GenerationMark::TableCharset,
+            "latin1 read before 00000000-0000-0000-0000-00000000000a mysql-bin.000001:4",
+        )
+        .expect("a mark from another server");
+    drop(metadata);
+    finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("a pass");
+    assert_eq!(
+        table_default_mark(&metadata_path, "t"),
+        None,
+        "a paused table kept a default read on another server"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]
