@@ -582,6 +582,46 @@ pub fn columns_with_null_rows_at_rest(
     manifest::columns_with_null_rows_at_rest(directory, column_ids)
 }
 
+/// Reads what a writer opening the table at `directory` starts from: its
+/// manifest, every segment of it verified, and its log. All of one table: a
+/// directory replaced while they were read is read again from the start.
+fn read_verified(
+    directory: &Path,
+    wal_path: &Path,
+    schema: &TableSchema,
+    wal_sync: WalSync,
+) -> Result<(Arc<Manifest>, Wal, crate::wal::Recovery), StoreError> {
+    for _ in 0..8 {
+        let lineage = crate::publication::lineage(directory);
+        let manifest = manifest::load(directory, schema)?;
+        let verification = if manifest.schema_version < schema.version() {
+            manifest
+                .segments
+                .iter()
+                .try_for_each(|meta| segment::read(directory, meta, schema).map(drop))
+        } else {
+            segment::verify_all(directory, &manifest.segments, schema, lineage)
+        };
+        if let Err(error) = verification {
+            if crate::publication::lineage(directory) != lineage {
+                continue;
+            }
+            return Err(error);
+        }
+        #[cfg(test)]
+        if let Some(interruption) = snapshot::BEFORE_THE_LOG.take() {
+            interruption();
+        }
+        let (wal, recovery) = Wal::open(wal_path, wal_sync)?;
+        if crate::publication::lineage(directory) == lineage {
+            return Ok((manifest, wal, recovery));
+        }
+    }
+    Err(StoreError::FormatLimit(
+        "table directory was replaced during eight writer-open attempts".to_owned(),
+    ))
+}
+
 /// A table's log is cut back only after a manifest naming the flushed rows is
 /// published, so a log that no longer starts at the first write proves a
 /// manifest existed. Without it the open used to start an empty table, sweep
@@ -739,17 +779,9 @@ impl TableStore {
         let opening = publication.publishing();
         let mut changed = false;
 
-        let lineage = crate::publication::lineage(&directory);
-        let mut manifest = manifest::load(&directory, &schema)?;
+        let (mut manifest, mut wal, mut recovery) =
+            read_verified(&directory, wal_path, &schema, options.wal_sync)?;
         let schema_upgrade = manifest.schema_version < schema.version();
-        if schema_upgrade {
-            for meta in &manifest.segments {
-                segment::read(&directory, meta, &schema)?;
-            }
-        } else {
-            segment::verify_all(&directory, &manifest.segments, &schema, lineage)?;
-        }
-        let (mut wal, mut recovery) = Wal::open(wal_path, options.wal_sync)?;
         refuse_a_lost_manifest(&directory, truncate_wal_on_flush, &recovery, table_id)?;
         if collapse_identical_segments(&directory, &mut manifest)? {
             changed = true;

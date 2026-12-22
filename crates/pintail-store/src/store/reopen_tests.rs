@@ -484,6 +484,75 @@ fn a_file_found_bad_is_refused_by_every_open_after() {
     assert_eq!(open_reader().unwrap().scan().unwrap().len(), 6);
 }
 
+/// Has `replacement` take the place of `live` in the middle of this
+/// thread's next open, once it has read the manifest and before the log.
+fn swap_before_the_log(live: &Path, replacement: &Path, announced: bool) {
+    let (live, replacement) = (live.to_path_buf(), replacement.to_path_buf());
+    snapshot::BEFORE_THE_LOG.set(Some(Box::new(move || {
+        std::fs::rename(&live, live.with_extension("retired")).unwrap();
+        std::fs::rename(&replacement, &live).unwrap();
+        if announced {
+            crate::publish_changes_under(&live);
+        }
+    })));
+}
+
+/// The table is copied again while a reader opens it, and the copy counts
+/// through the same generations: what the reader answers is all of the one
+/// or all of the other, never the old manifest with the new log.
+#[test]
+fn a_directory_swapped_between_the_manifest_and_the_log_is_read_whole() {
+    for announced in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let (live, copy) = (scratch.path().join("live"), scratch.path().join("copy"));
+        for (directory, label) in [(&live, "old"), (&copy, "new")] {
+            let mut table = open(directory);
+            flush_segments(&mut table, 0, 3, label);
+            table.ingest(rows(6..9, label)).unwrap();
+        }
+        // With the lock held by nobody, and by this process throughout.
+        let writer = announced.then(|| open(&live));
+        TableSnapshot::open(&live, schema(1)).unwrap();
+        swap_before_the_log(&live, &copy, announced);
+        let after = TableSnapshot::open(&live, schema(1)).unwrap();
+        let rows = after.scan().unwrap();
+        assert_eq!(rows.len(), 9);
+        for row in rows {
+            assert_eq!(row.values()[1], Value::Utf8("new".into()));
+        }
+        assert_eq!(after.manifest.segments.len(), 3);
+        drop(writer);
+    }
+}
+
+/// A backup restored over the table: the same manifest to the byte, over a
+/// segment that did not survive the copy. Reader and writer look at the
+/// files that are there now.
+#[test]
+fn a_restored_directory_is_verified_even_under_the_same_manifest() {
+    for writer in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let (live, copy) = (scratch.path().join("live"), scratch.path().join("copy"));
+        let mut table = open(&live);
+        flush_segments(&mut table, 0, 3, "a");
+        std::fs::create_dir(&copy).unwrap();
+        for entry in std::fs::read_dir(&live).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
+        }
+        damage(&segment_path(&copy, &table, 1), FOOTER);
+        TableSnapshot::open(&live, schema(1)).unwrap();
+        if writer {
+            drop(table);
+            swap_before_the_log(&live, &copy, true);
+            assert!(TableStore::open(&live, schema(1), options()).is_err());
+        } else {
+            swap_before_the_log(&live, &copy, true);
+            assert!(TableSnapshot::open(&live, schema(1)).is_err());
+        }
+    }
+}
+
 /// Another segment of the same length put under the name with the original's
 /// modification time, as a restore or a copy that keeps times does it.
 #[test]

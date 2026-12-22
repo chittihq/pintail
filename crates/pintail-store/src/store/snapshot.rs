@@ -434,23 +434,24 @@ impl TableSnapshot {
     pub fn open(directory: impl AsRef<Path>, schema: TableSchema) -> Result<Self, StoreError> {
         let directory = std::fs::canonicalize(directory.as_ref())
             .map_err(|error| StoreError::io("canonicalize table reader directory", error))?;
-        // Taken before the files are read: a replacement of the directory
-        // published while they are read moves it, and the open then keeps
-        // an instance of its own.
-        let lineage = crate::publication::lineage(&directory);
         for _ in 0..8 {
-            let manifest = manifest::load(&directory, &schema)?;
+            // Taken before the files are read: a replacement of the
+            // directory published while they are read moves it.
+            let lineage = crate::publication::lineage(&directory);
+            let (manifest, published) = manifest::load_published(&directory, &schema)?;
             register_pinned_manifest(&directory, &manifest);
             #[cfg(test)]
             if let Some(interruption) = BEFORE_THE_LOG.take() {
                 interruption();
             }
             let recovery = crate::wal::recover_read_only(&directory.join(WAL_FILE))?;
-            let latest = manifest::load(&directory, &schema)?;
-            if manifest.generation != latest.generation
-                || manifest.epoch != latest.epoch
-                || manifest.flushed_sequence != latest.flushed_sequence
-            {
+            // The log belongs to the manifest only if both are of one table
+            // and nothing was published between them. Another table's files
+            // can count through the same generations, so it is the manifest
+            // file's checksum that has to agree; and they can carry the
+            // same manifest over other segments, which the lineage tells.
+            let (_, latest) = manifest::load_published(&directory, &schema)?;
+            if published != latest || crate::publication::lineage(&directory) != lineage {
                 continue;
             }
             let mut memtable = Memtable::default();
@@ -466,8 +467,8 @@ impl TableSnapshot {
             let verification =
                 segment::verify_all(&directory, &manifest.segments, &schema, lineage);
             if let Err(error) = verification {
-                let current = manifest::load(&directory, &schema)?;
-                if current.generation != manifest.generation || current.epoch != manifest.epoch {
+                let (_, current) = manifest::load_published(&directory, &schema)?;
+                if current != published || crate::publication::lineage(&directory) != lineage {
                     continue;
                 }
                 return Err(error);
