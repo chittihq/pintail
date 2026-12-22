@@ -9,6 +9,86 @@ const RENAME: TableRename<'static> = TableRename {
     now: NOW,
 };
 
+/// Earlier releases could leave a fence under the name as it was typed, and
+/// write the next one in lower case beside it. The later one counts.
+/// A table whose fence an older release left under two spellings of its
+/// name: which is right cannot be told, so none counts and the table is
+/// copied - at a rename, and when the fences are loaded.
+#[test]
+fn two_spellings_of_a_fence_mean_a_copy() {
+    for (case, spellings) in [
+        ("one mixed, one lower", ["Events", "events"]),
+        ("two mixed", ["Events", "EVENTS"]),
+    ] {
+        for at_rename in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+            meta.create_local_database("db", "scratch", NOW).unwrap();
+            meta.upsert_snapshot_table("db", "Events", Some(r#"["id"]"#), Some(r#"["id"]"#))
+                .unwrap();
+            for (spelling, position) in spellings.iter().zip(["4", "1234"]) {
+                meta.set_setting(
+                    &format!("cdc_snapshot_fence:db:{spelling}"),
+                    &format!("binlog.000001:{position}"),
+                )
+                .unwrap();
+            }
+            let name = if at_rename {
+                // Set aside until its files move, then given the standing
+                // it had once its settings moved: the spellings' copy.
+                let standing = meta
+                    .rename_table("db", "Events", "archive", &RENAME)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                meta.finish_table_rename("db", "archive", &standing)
+                    .unwrap();
+                "archive"
+            } else {
+                "Events"
+            };
+            assert_eq!(
+                meta.copy_mark(CopyMark::Holds, "db", name).unwrap(),
+                None,
+                "{case}"
+            );
+            let table = meta
+                .tables("db")
+                .unwrap()
+                .into_iter()
+                .find(|table| table.name == name)
+                .unwrap();
+            assert_eq!(table.state, "needs_resync", "{case}");
+            assert!(table.copy_pending, "{case}: a keyless table would wait");
+            assert_eq!(
+                table.last_error.as_deref(),
+                Some(pintail_meta::SPELLINGS_REASON),
+                "{case}"
+            );
+        }
+    }
+    // One spelling is followed as it is.
+    let directory = tempfile::tempdir().unwrap();
+    let meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+    meta.create_local_database("db", "scratch", NOW).unwrap();
+    meta.upsert_snapshot_table("db", "Events", Some(r#"["id"]"#), Some(r#"["id"]"#))
+        .unwrap();
+    meta.set_setting("cdc_snapshot_fence:db:Events", "binlog.000001:1234")
+        .unwrap();
+    meta.rename_table("db", "Events", "archive", &RENAME)
+        .unwrap();
+    let fence = meta.copy_mark(CopyMark::Holds, "db", "archive").unwrap();
+    assert_eq!(fence.map(|fence| fence.position), Some(1234));
+    let table = meta
+        .tables("db")
+        .unwrap()
+        .into_iter()
+        .find(|table| table.name == "archive")
+        .unwrap();
+    assert_ne!(
+        table.last_error.as_deref(),
+        Some(pintail_meta::SPELLINGS_REASON)
+    );
+}
+
 #[test]
 fn a_rename_moves_the_table_its_history_and_its_fence() {
     let directory = tempfile::tempdir().unwrap();
