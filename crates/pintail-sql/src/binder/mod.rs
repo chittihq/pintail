@@ -6127,6 +6127,33 @@ fn bind_binary(
     let (written_left, written_right) = (left, right);
     let left = bind_expr_inner(left, tables, aggregates, windows, subqueries)?;
     let right = bind_expr_inner(right, tables, aggregates, windows, subqueries)?;
+    // Beside a JSON value, an operand written as a truth value is the JSON
+    // boolean; only the written form tells it from an integer.
+    let (left, right) = if matches!(
+        operator,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+            | BinaryOperator::Spaceship
+    ) {
+        let json = |expr: &BoundExpr| expr.data_type == Some(DataType::Json);
+        let right = if json(&left) {
+            json_truth_operand(right, written_right)
+        } else {
+            right
+        };
+        let left = if json(&right) {
+            json_truth_operand(left, written_left)
+        } else {
+            left
+        };
+        (left, right)
+    } else {
+        (left, right)
+    };
     // A truth value is a number, and so is either side of `<=>` beside one.
     let (left, right) = match operator {
         BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor => (
@@ -8847,123 +8874,108 @@ fn joins_json(data_type: Option<DataType>) -> bool {
 }
 
 /// The JSON value `MySQL` compares a scalar operand of a JSON comparison
-/// as. A truth value written as one - `TRUE`, a comparison, `IS NULL`,
-/// `LIKE`, `IN`, `EXISTS` - is the JSON boolean, so `doc->'$.f' = TRUE`
-/// holds for `true` and not for `1`. A BOOLEAN column is a TINYINT(1) and
-/// stays the JSON number it holds, as do `IF`, `CASE` and `COALESCE` over
-/// truth values and aggregates of them.
+/// as. A BOOLEAN-typed operand reaching here is an integer to `MySQL` - a
+/// TINYINT(1) column, `IF`, `CASE` or `COALESCE` over truth values, an
+/// aggregate of them - and becomes the JSON number it holds. An operand
+/// the query wrote as a truth value was already turned into the JSON
+/// boolean by [`json_truth_operand`], where the written form is known.
 fn json_comparand(expr: BoundExpr) -> BoundExpr {
     if expr.data_type == Some(DataType::Boolean) {
-        return if is_truth_function(&expr) {
-            json_boolean(expr)
-        } else {
-            as_json(cast_to(expr, DataType::Int64))
-        };
+        return as_json(cast_to(expr, DataType::Int64));
     }
     as_json(json_text_operand(expr))
 }
 
-/// Whether an expression is one `MySQL` types as a truth value of its own,
-/// rather than an integer that happens to be 0 or 1.
-fn is_truth_function(expr: &BoundExpr) -> bool {
-    match &expr.kind {
-        BoundExprKind::Literal(Value::Boolean(_))
-        | BoundExprKind::IsNull { .. }
-        | BoundExprKind::ExistsSubquery { .. }
-        | BoundExprKind::InSubquery { .. }
-        | BoundExprKind::PreparedIn { .. }
-        | BoundExprKind::Unary {
-            op: UnaryOp::Not, ..
-        } => true,
-        BoundExprKind::Binary { op, .. } => matches!(
+/// Whether the query wrote this expression as a truth value of its own -
+/// a comparison, a logical operator, a truth or NULL test, `LIKE`, `IN`,
+/// `BETWEEN`, `EXISTS`, `TRUE`/`FALSE`, one of the functions `MySQL` types
+/// the same way, or a subquery selecting one - rather than an integer that
+/// happens to be 0 or 1. Decided from the written form, as `MySQL` decides
+/// it, never from the shape a truth value is bound to: `x IS TRUE` binds to
+/// an `IF` and `a <=> b` to a `COALESCE`, both of which the query could
+/// also have written itself and meant as integers.
+pub(super) fn written_truth_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => written_truth_value(inner),
+        Expr::Value(value) => matches!(value.value, SqlValue::Boolean(_)),
+        Expr::BinaryOp { op, .. } => matches!(
             op,
-            BinaryOp::Equal
-                | BinaryOp::NotEqual
-                | BinaryOp::Less
-                | BinaryOp::LessOrEqual
-                | BinaryOp::Greater
-                | BinaryOp::GreaterOrEqual
-                | BinaryOp::And
-                | BinaryOp::Or
-                | BinaryOp::Xor
+            BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::Spaceship
+                | BinaryOperator::And
+                | BinaryOperator::Or
+                | BinaryOperator::Xor
         ),
-        BoundExprKind::ScalarSubquery(query) => {
-            query.projection.len() == 1 && is_truth_function(&query.projection[0].expr)
-        }
-        BoundExprKind::Scalar { function, args } => match function {
-            ScalarFunction::Like { .. }
-            | ScalarFunction::InList { .. }
-            | ScalarFunction::Between { .. }
-            | ScalarFunction::RegexpLike { .. }
-            | ScalarFunction::DecimalComparison { .. }
-            | ScalarFunction::FixedFloatComparison { .. } => true,
-            // `a <=> b` is bound as `COALESCE((a IS NULL AND b IS NULL) OR
-            // a = b, FALSE)`; a COALESCE the query wrote is an integer.
-            ScalarFunction::Coalesce => matches!(
-                args.as_slice(),
-                [
-                    BoundExpr {
-                        kind: BoundExprKind::Binary {
-                            op: BinaryOp::Or,
-                            left,
-                            ..
-                        },
-                        ..
-                    },
-                    BoundExpr {
-                        kind: BoundExprKind::Literal(Value::Boolean(false)),
-                        ..
-                    },
-                ] if matches!(
-                    &left.kind,
-                    BoundExprKind::Binary { op: BinaryOp::And, left, right }
-                        if matches!(left.kind, BoundExprKind::IsNull { negated: false, .. })
-                            && matches!(right.kind, BoundExprKind::IsNull { negated: false, .. })
-                )
-            ),
+        Expr::UnaryOp { op, .. } => matches!(op, UnaryOperator::Not | UnaryOperator::BangNot),
+        Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::InList { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Between { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
+        | Expr::RLike { .. }
+        | Expr::SimilarTo { .. }
+        | Expr::Exists { .. }
+        | Expr::MemberOf(_) => true,
+        Expr::Function(function) => object_name_parts(&function.name).is_ok_and(|parts| {
+            matches!(parts.as_slice(), [name] if ["ISNULL", "REGEXP_LIKE", "STRCMP", "JSON_CONTAINS", "JSON_OVERLAPS"]
+                .iter()
+                .any(|truth| name.eq_ignore_ascii_case(truth)))
+        }),
+        Expr::Subquery(query) => match query.body.as_ref() {
+            SetExpr::Select(select) => match select.projection.as_slice() {
+                [SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }] => {
+                    written_truth_value(item)
+                }
+                _ => false,
+            },
             _ => false,
         },
         _ => false,
     }
 }
 
-/// A truth value as the JSON boolean it converts to, NULL staying NULL.
-fn json_boolean(expr: BoundExpr) -> BoundExpr {
-    let document = |text: &str| BoundExpr {
-        kind: BoundExprKind::Literal(Value::Utf8(text.to_owned())),
-        data_type: Some(DataType::Json),
-        nullable: false,
-    };
-    if let BoundExprKind::Literal(Value::Boolean(value)) = expr.kind {
-        return document(if value { "true" } else { "false" });
+/// An operand of a comparison with a JSON value, as `MySQL` converts it:
+/// written as a truth value (see [`written_truth_value`]) it is the JSON
+/// boolean, so `doc->'$.f' = TRUE` holds for `true` and not for `1`;
+/// anything else is left to [`json_comparand`].
+pub(super) fn json_truth_operand(expr: BoundExpr, written: &Expr) -> BoundExpr {
+    if expr.data_type != Some(DataType::Boolean) || !written_truth_value(written) {
+        return expr;
     }
+    if let BoundExprKind::Literal(Value::Boolean(value)) = expr.kind {
+        return BoundExpr {
+            kind: BoundExprKind::Literal(Value::Utf8(
+                if value { "true" } else { "false" }.to_owned(),
+            )),
+            data_type: Some(DataType::Json),
+            nullable: false,
+        };
+    }
+    // One evaluation answers both the value and whether it is NULL: a
+    // volatile predicate read twice could be TRUE for one and NULL for the
+    // other.
     let nullable = expr.nullable;
-    let choice = |condition: BoundExpr, then: BoundExpr, otherwise: BoundExpr| BoundExpr {
+    BoundExpr {
         kind: BoundExprKind::Scalar {
-            function: ScalarFunction::If,
-            args: vec![condition, then, otherwise],
+            function: ScalarFunction::JsonBoolean,
+            args: vec![expr],
         },
         data_type: Some(DataType::Json),
         nullable,
-    };
-    let truth = choice(expr.clone(), document("true"), document("false"));
-    if !nullable {
-        return truth;
     }
-    let is_null = BoundExpr {
-        kind: BoundExprKind::IsNull {
-            expr: Box::new(expr),
-            negated: false,
-        },
-        data_type: Some(DataType::Boolean),
-        nullable: false,
-    };
-    let null = BoundExpr {
-        kind: BoundExprKind::Literal(Value::Null),
-        data_type: Some(DataType::Json),
-        nullable: true,
-    };
-    choice(is_null, null, truth)
 }
 
 /// A number compared with a JSON value compares as JSON in `MySQL`: the
@@ -11839,7 +11851,9 @@ mod tests {
     use pintail_types::{Column, DataType, TableSchema, Value};
 
     use super::{BindError, Binder};
-    use crate::{AggregateFunction, BinaryOp, BoundExprKind, BoundJoinKind, parse_statement};
+    use crate::{
+        AggregateFunction, BinaryOp, BoundExprKind, BoundJoinKind, ScalarFunction, parse_statement,
+    };
 
     fn catalog() -> CatalogSnapshot {
         let events = TableEntry::new(
@@ -11923,6 +11937,34 @@ mod tests {
         let catalog = catalog();
         let statement = parse_statement(sql).expect("parse");
         Binder::new(&catalog, Some("analytics")).bind(&statement)
+    }
+
+    /// A predicate compared with JSON is converted to the JSON boolean from
+    /// one evaluation: read once for its NULL-ness and again for its value,
+    /// a volatile predicate could be TRUE for one and NULL for the other.
+    #[test]
+    fn a_predicate_beside_json_is_evaluated_once() {
+        fn draws(expr: &crate::BoundExpr) -> usize {
+            let own = usize::from(matches!(
+                &expr.kind,
+                BoundExprKind::Scalar {
+                    function: ScalarFunction::Rand,
+                    ..
+                }
+            ));
+            own + match &expr.kind {
+                BoundExprKind::Scalar { args, .. } => args.iter().map(draws).sum(),
+                BoundExprKind::Binary { left, right, .. } => draws(left) + draws(right),
+                BoundExprKind::Unary { expr, .. } | BoundExprKind::IsNull { expr, .. } => {
+                    draws(expr)
+                }
+                _ => 0,
+            }
+        }
+        let query =
+            bind("SELECT JSON_EXTRACT('false', '$') = (IF(RAND() < 0.5, 1, NULL) = 1) FROM events")
+                .expect("bind");
+        assert_eq!(draws(&query.projection[0].expr), 1);
     }
 
     /// An unqualified outer column whose name the select-list subquery's

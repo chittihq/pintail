@@ -2504,6 +2504,13 @@ pub(super) fn bind_in_list(
             for (column, value) in subject.iter().zip(values) {
                 let left = bind_expr_inner(column, tables, aggregates, windows, subqueries)?;
                 let right = bind_expr_inner(value, tables, aggregates, windows, subqueries)?;
+                let (left, right) = if left.data_type == Some(DataType::Json) {
+                    (left, super::json_truth_operand(right, value))
+                } else if right.data_type == Some(DataType::Json) {
+                    (super::json_truth_operand(left, column), right)
+                } else {
+                    (left, right)
+                };
                 if !comparable(left.data_type, right.data_type) {
                     return Err(BindError::InvalidScalarFunction("IN".to_owned()));
                 }
@@ -2569,6 +2576,19 @@ pub(super) fn bind_in_list(
             },
         );
     }
+    // Beside a JSON value, an item written as a truth value is the JSON
+    // boolean.
+    let args = if args
+        .iter()
+        .any(|argument| argument.data_type == Some(DataType::Json))
+    {
+        args.into_iter()
+            .zip(std::iter::once(expr).chain(list))
+            .map(|(argument, written)| super::json_truth_operand(argument, written))
+            .collect()
+    } else {
+        args
+    };
     in_list_of(args, negated)
 }
 
@@ -2637,7 +2657,14 @@ pub(super) fn bind_between(
             Ok(bound)
         }
     };
+    let written_subject = expr;
     let (low, high) = (bound(low)?, bound(high)?);
+    let json = |bound: &BoundExpr| bound.data_type == Some(DataType::Json);
+    let subject = if json(&low) || json(&high) {
+        super::json_truth_operand(subject, written_subject)
+    } else {
+        subject
+    };
     let args = super::unify_temporal_list(vec![subject, low, high]);
     let args = super::unify_time_list(args);
     let [subject, low, high]: [BoundExpr; 3] = args
@@ -3741,6 +3768,7 @@ pub(super) fn bind_scalar(
         | ScalarFunction::JsonQuote
         | ScalarFunction::CalendarBound { .. }
         | ScalarFunction::JsonPretty => (Some(DataType::Utf8), args[0].nullable),
+        ScalarFunction::JsonBoolean => (Some(DataType::Json), args[0].nullable),
         ScalarFunction::Reverse
         | ScalarFunction::Repeat
         | ScalarFunction::Insert

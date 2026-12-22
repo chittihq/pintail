@@ -1368,6 +1368,9 @@ pub enum ScalarFunction {
     JsonQuote,
     /// `JSON_PRETTY(doc)`.
     JsonPretty,
+    /// A truth value as the JSON boolean it converts to (NULL stays NULL),
+    /// read from one evaluation of its operand.
+    JsonBoolean,
     /// `JSON_OVERLAPS(doc, doc)`.
     JsonOverlaps,
     /// `value MEMBER OF(array)`.

@@ -1948,6 +1948,7 @@ impl CompiledExpr {
                         .saturating_add(args.len().saturating_mul(2)),
                     // JSON_TYPE returns one of a handful of fixed names.
                     ScalarFunction::JsonType => 16,
+                    ScalarFunction::JsonBoolean => 5,
                     ScalarFunction::JsonDepth
                     | ScalarFunction::JsonOverlaps
                     | ScalarFunction::JsonMemberOf | ScalarFunction::FloatString => 24,
@@ -2291,6 +2292,7 @@ impl CompiledExpr {
                         .saturating_add(args.len().saturating_mul(2)),
                     // JSON_TYPE returns one of a handful of fixed names.
                     ScalarFunction::JsonType => 16,
+                    ScalarFunction::JsonBoolean => 5,
                     ScalarFunction::Lower | ScalarFunction::Upper => first.saturating_mul(12),
                     ScalarFunction::Soundex => first.saturating_add(4),
                     // Three bytes a character is the widest weight; a padded
@@ -3447,6 +3449,11 @@ fn evaluate_eager_scalar_inner(
         ScalarFunction::JsonQuote => Ok(Value::Utf8(mysql_json_text(&serde_json::Value::String(
             scalar_string(&values[0])?,
         )))),
+        ScalarFunction::JsonBoolean => Ok(match mysql_truth(&values[0])? {
+            None => Value::Null,
+            Some(true) => Value::Utf8("true".to_owned()),
+            Some(false) => Value::Utf8("false".to_owned()),
+        }),
         ScalarFunction::JsonPretty => {
             let parsed = read_json_argument(&values[0])?;
             let parsed: &serde_json::Value = &parsed;
