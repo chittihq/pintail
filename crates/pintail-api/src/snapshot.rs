@@ -1033,9 +1033,12 @@ pub(crate) fn open_tracked_store(
             if wipe_on_schema_mismatch
                 && (message.contains("schema fingerprint mismatch")
                     || message.contains("schema version mismatch")
-                    // The store's own refusal to re-read a segment under a
-                    // changed column type.
+                    // The store's own refusal to re-read its segments under
+                    // the new schema: a changed column type, or a required
+                    // column - a key renamed at the source reaches the copy
+                    // as a new column - that the old segments never held.
                     || message.contains("changed physical type")
+                    || message.contains("incompatible schema evolution")
                     // A source table that gained or lost its key, or was
                     // replaced by one with other columns, under the same
                     // name: the store's layout cannot read the new shape at
