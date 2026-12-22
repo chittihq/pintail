@@ -3685,40 +3685,41 @@ async fn mark_table_defaults(
     let mut unmarked = Vec::new();
     for (index, target) in targets.iter().enumerate() {
         let name = &target.source.name;
-        if blocked.contains(&index)
-            || incomplete
+        // Every table's end is checked, a paused or blocked one's too: the
+        // stream still judges its statements.
+        let mark = metadata.generation_mark(database_id, name, GenerationMark::TableCharset)?;
+        let mut marked = mark.is_some();
+        if let Some(mark) = mark.filter(|mark| mark.contains(READ_BEFORE)) {
+            if source.is_none() {
+                source = Some(match source_identity(pool).await {
+                    Some(server) => read_source_log_end(pool)
+                        .await
+                        .map(|end| (server, log_base_name(&end.file).to_owned())),
+                    None => None,
+                });
+            }
+            // An end another server wrote, or another log, cannot be
+            // ordered against what this pass reads: the mark goes.
+            let same = mark_end_source(&mark).is_some_and(|(writer, base)| {
+                source
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|(server, log)| server == writer && log == base)
+            });
+            if !same {
+                metadata.delete_setting(&GenerationMark::TableCharset.key(database_id, name))?;
+                marked = false;
+            }
+        }
+        // Only a new mark waits for a table the stream follows whole.
+        if !marked
+            && !blocked.contains(&index)
+            && !incomplete
                 .iter()
                 .any(|table| table.eq_ignore_ascii_case(name))
-            || metadata.schema_history(database_id, name)?.is_empty()
+            && !metadata.schema_history(database_id, name)?.is_empty()
         {
-            continue;
-        }
-        match metadata.generation_mark(database_id, name, GenerationMark::TableCharset)? {
-            None => unmarked.push(name.as_str()),
-            Some(mark) if mark.contains(READ_BEFORE) => {
-                if source.is_none() {
-                    source = Some(match source_identity(pool).await {
-                        Some(server) => read_source_log_end(pool)
-                            .await
-                            .map(|end| (server, log_base_name(&end.file).to_owned())),
-                        None => None,
-                    });
-                }
-                // An end another server wrote, or another log, cannot be
-                // ordered against what this pass reads: the mark goes.
-                let same = mark_end_source(&mark).is_some_and(|(writer, base)| {
-                    source
-                        .as_ref()
-                        .and_then(Option::as_ref)
-                        .is_some_and(|(server, log)| server == writer && log == base)
-                });
-                if !same {
-                    metadata
-                        .delete_setting(&GenerationMark::TableCharset.key(database_id, name))?;
-                    unmarked.push(name.as_str());
-                }
-            }
-            Some(_) => {}
+            unmarked.push(name.as_str());
         }
     }
     if unmarked.is_empty() {
