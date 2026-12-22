@@ -311,14 +311,21 @@ export function staleProse(html: string, figure: (key: string) => string): strin
   return problems
 }
 
-const constant = (html: string, name: string) => {
-  const match = new RegExp(`^const ${name}=(.*);$`, 'm').exec(html)
-  if (!match) throw new Error(`the page has no ${name}`)
-  return match[1]
+/// The page's data line `const <name>=<json>;`. Statements in the case table
+/// hold U+2028, which a regular expression takes for the end of a line.
+function dataLine(html: string, name: string): { start: number; end: number } {
+  const at = html.indexOf(`\nconst ${name}=`)
+  const end = html.indexOf('\n', at + 1)
+  if (at < 0 || html[end - 1] !== ';') throw new Error(`the page has no ${name}`)
+  return { start: at + `\nconst ${name}=`.length, end: end - 1 }
 }
-const withConstant = (html: string, name: string, value: unknown) => {
-  constant(html, name)
-  return html.replace(new RegExp(`^const ${name}=.*;$`, 'm'), () => `const ${name}=${JSON.stringify(value)};`)
+export function constant(html: string, name: string): string {
+  const { start, end } = dataLine(html, name)
+  return html.slice(start, end)
+}
+export function withConstant(html: string, name: string, value: unknown): string {
+  const { start, end } = dataLine(html, name)
+  return html.slice(0, start) + JSON.stringify(value) + html.slice(end)
 }
 
 function git(...args: string[]): string {

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { benchColumn, caseTable, corpusRun, pairCases, parseCsv, proseFigure, round, staleProse } from './render-speed-ledger.ts'
+import { benchColumn, caseTable, constant, corpusRun, pairCases, parseCsv, proseFigure, round, staleProse, withConstant } from './render-speed-ledger.ts'
 
 const HEADER =
   'measured_at,commit,scale,id,family,pintail_ms,mysql_ms,clickhouse_ms,pintail_status,mysql_status,clickhouse_status,rows,pintail_parity,clickhouse_parity,sql'
@@ -60,4 +60,11 @@ test('a stale, unknown or untagged figure in the prose is a problem', () => {
   expect(staleProse(page('<span data-n="latest.cases">2,586</span>'), figure)).toHaveLength(1)
   expect(staleProse(page('<span data-n="latest.case">2,749</span>'), figure)).toEqual(['no latest.case'])
   expect(staleProse(page('The latest run has 2,749 cases'), figure)).toHaveLength(1)
+})
+
+test('a statement holding a line separator stays on its data line', () => {
+  const page = withConstant('<script>\nconst CASES=[];\nconst A=1;\n', 'CASES', ['a\u2028b'])
+  expect(JSON.parse(constant(page, 'CASES'))).toEqual(['a\u2028b'])
+  expect(constant(page, 'A')).toBe('1')
+  expect(() => constant(page, 'B')).toThrow('no B')
 })
