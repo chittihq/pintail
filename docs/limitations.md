@@ -806,6 +806,11 @@ stays readable as a list of things to fix.
 - A cursor poll reads its pages with separate `LIMIT ... OFFSET` statements.
   A row updated between two pages shifts the ones after it, and some can be
   missed until the next reconciliation (600 s by default).
+- Rows deleted from a table that is polled by a cursor stay for as long as
+  each poll finds a row replaced by another with the same `UNIQUE` value, and
+  every other table changes too: that repair counts as a reconciliation. The
+  database does not read as caught up meanwhile, and the rows go with the next
+  reconciliation once it stops.
 - A poll cycle that brings many changed versions of existing rows on a table
   with wide rows is slow: each row is compared by reading a block of every
   column. 15,000 rows of about 4.5 KB took more than a minute.
@@ -966,6 +971,22 @@ stays readable as a list of things to fix.
   statements it can refuse queries, or be copied an extra time; with the same
   key columns in another order it opens, and changes from before that can add
   a second version of a row. The copy those statements lead to ends either.
+- A table without a primary key whose `UNIQUE` key gets the same columns in
+  another order does not get such a copy when a probe was taken before the
+  stream read the `ALTER`. An update then adds a second version of a row and a
+  delete misses its row, while the table reads `streaming` and the database as
+  caught up. A resync of the table puts it right.
+- When the purged part of a log made a table again with another key, or gave
+  it one, the automatic recovery fails; a full copy of the database follows by
+  itself.
+- With change capture, a table that a copy of the whole database did not find
+  at the source, because it was dropped or because a grant was missing, is
+  retired: it keeps its last rows, and the database can read as caught up. If
+  it is back without a `CREATE TABLE` or `RENAME TABLE` in the log, nothing
+  follows it again. A resync of it, or a forced snapshot, copies its rows and
+  shows it as `streaming`, but later changes are still not applied. To have it
+  followed again, rename it away and back at the source, or remove the
+  database from Pintail and add it again.
 - A per-table pause applies from the next supervisor cycle, not the
   instant the request is answered; a row event already in the cycle's
   batch still lands. Changes skipped while a table is paused are not
