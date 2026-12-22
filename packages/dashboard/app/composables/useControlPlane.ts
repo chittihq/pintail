@@ -105,10 +105,19 @@ export function useControlPlane() {
         ['streaming', 'polling'].includes(database.state),
       ).length,
   )
+  /// Mirrors with a table waiting for a resync. A database streams on around
+  /// one, so its own state rarely says so.
+  const resyncCount = computed(
+    () =>
+      databases.value.filter(
+        (database) =>
+          database.state === 'needs_resync' || (database.replication?.quarantined_tables ?? 0) > 0,
+      ).length,
+  )
   const alertCount = computed(
     () =>
       deadLetters.value.length +
-      databases.value.filter((database) => database.state === 'needs_resync').length,
+      resyncCount.value,
   )
 
   async function loadNodeStatus() {
@@ -643,6 +652,7 @@ export function useControlPlane() {
     totalRows,
     activeMirrors,
     alertCount,
+    resyncCount,
     loadNodeStatus,
     loadWorkspaces,
     switchWorkspace,

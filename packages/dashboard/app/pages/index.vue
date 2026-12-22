@@ -3,7 +3,7 @@ import { Activity, AlertTriangle, ChevronRight, Database, HardDrive, RefreshCw, 
 import { databaseTone, dotToneClass, formatBytes, formatDate, formatNumber, incompleteLabel, modeOf, stateTone } from '@/lib/format'
 import type { VitalsSample } from '@/composables/useVitals'
 
-const { databases, statuses, activity, deadLetters, totalRows, activeMirrors, alertCount, loading, loadControlPlane, nodeStorage } = useControlPlane()
+const { databases, statuses, activity, deadLetters, totalRows, activeMirrors, alertCount, resyncCount, loading, loadControlPlane, nodeStorage } = useControlPlane()
 
 // One sample per second, for as long as this page is open. The stream is
 // stopped on unmount so a backgrounded tab is not held open against the server.
@@ -102,7 +102,7 @@ const storageDetail = computed(() => {
       <AlertDescription class="flex w-full items-center justify-between gap-3">
         <span>
           {{ deadLetters.length }} dead-letter event{{ deadLetters.length === 1 ? '' : 's' }};
-          {{ databases.filter((item) => item.state === 'needs_resync').length }} mirror{{ databases.filter((item) => item.state === 'needs_resync').length === 1 ? '' : 's' }} need resync.
+          {{ resyncCount }} mirror{{ resyncCount === 1 ? ' needs' : 's need' }} resync.
         </span>
         <Button variant="outline" size="xs" class="shrink-0" as-child><NuxtLink to="/activity">Inspect</NuxtLink></Button>
       </AlertDescription>
