@@ -307,6 +307,81 @@ fn creates_running_together_all_reach_the_catalog() {
     }
 }
 
+/// Two connections create one table at once, spelled alike or not: it is
+/// created once and stays, and the second is told what it would be told a
+/// moment later.
+#[test]
+fn one_table_created_twice_at_once_is_created_once() {
+    for (names, if_not_exists) in [
+        (["notes", "Notes"], ""),
+        (["notes", "notes"], ""),
+        (["notes", "NOTES"], "IF NOT EXISTS "),
+        (["notes", "notes"], "IF NOT EXISTS "),
+    ] {
+        for _ in 0..10 {
+            let fixture = fixture();
+            let start = std::sync::Barrier::new(2);
+            let outcomes = std::thread::scope(|threads| {
+                names
+                    .map(|name| {
+                        let (fixture, start) = (&fixture, &start);
+                        threads.spawn(move || {
+                            let sql = format!(
+                                "CREATE TABLE {if_not_exists}{name} (id BIGINT PRIMARY KEY)"
+                            );
+                            let statement = parse_statement(&sql).expect("parses");
+                            let database = LocalDatabase::new(
+                                &fixture.data_dir,
+                                &fixture.metadata_path,
+                                "db-local",
+                            );
+                            start.wait();
+                            database.execute(&statement)
+                        })
+                    })
+                    .map(|thread| thread.join().expect("a connection"))
+            });
+            let created = outcomes
+                .iter()
+                .filter(|outcome| {
+                    matches!(
+                        outcome,
+                        Ok(WriteOutcome::TableCreated { existed: false, .. })
+                    )
+                })
+                .count();
+            assert_eq!(created, 1, "{outcomes:?}");
+            for outcome in outcomes {
+                match outcome {
+                    Ok(WriteOutcome::TableCreated { existed, .. }) => {
+                        assert!(!existed || !if_not_exists.is_empty());
+                    }
+                    Ok(other) => panic!("{other:?}"),
+                    Err(error) => {
+                        assert!(if_not_exists.is_empty(), "{error}");
+                        assert_eq!(error.mysql_code(), 1050);
+                    }
+                }
+            }
+            assert_eq!(fixture.database.catalog().expect("catalog").len(), 1);
+            run(&fixture, "INSERT INTO notes VALUES (1)").expect("the table is there");
+        }
+    }
+}
+
+/// A control plane that cannot be written is not a table that exists.
+#[test]
+fn a_create_the_control_plane_refuses_is_not_told_the_table_exists() {
+    let fixture = fixture();
+    let metadata = MetaStore::open(&fixture.metadata_path).expect("metadata");
+    // A row the catalog does not show stands for any refusal.
+    metadata
+        .begin_local_table("db-local", "notes", r#"["id"]"#)
+        .expect("row");
+    let refused = run(&fixture, "CREATE TABLE notes (id BIGINT PRIMARY KEY)").expect_err("refused");
+    assert_ne!(refused.mysql_code(), 1050);
+}
+
 #[test]
 fn a_table_left_mid_creation_is_removed_by_recovery() {
     let fixture = fixture();

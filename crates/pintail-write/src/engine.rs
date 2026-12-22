@@ -9,7 +9,11 @@
 //! remove. A `CREATE TABLE` that never returned to its client never
 //! happened.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+};
 
 use pintail_meta::MetaStore;
 use pintail_probe::{ProbeReport, SourceTable};
@@ -97,15 +101,17 @@ impl LocalDatabase {
     }
 
     /// Removes tables left mid-creation by a crash, then rebuilds the
-    /// catalog from what actually survived. Idempotent. For a server that
-    /// has not begun to serve the database: a table another connection is
-    /// creating looks the same as one a crash left.
+    /// catalog from what actually survived. Idempotent. Waits for a table
+    /// another connection is creating, which looks the same as one a crash
+    /// left.
     ///
     /// # Errors
     ///
     /// Returns an error when the control plane or the filesystem cannot be
     /// read.
     pub fn recover(&self) -> Result<Vec<String>, WriteError> {
+        let tables = tables_lock(&self.tables_root);
+        let _changing = tables.lock().unwrap_or_else(PoisonError::into_inner);
         let metadata = self.metadata()?;
         let incomplete = metadata
             .incomplete_local_tables(&self.database_id)
@@ -136,6 +142,11 @@ impl LocalDatabase {
     fn create_table(&self, statement: &Statement) -> Result<WriteOutcome, WriteError> {
         let plan = bind_create_table(statement)?;
         let name = plan.table.name.clone();
+        // From the look at the catalog to its publication: names are
+        // compared without regard to case here and with it in the control
+        // plane, so no key there tells two spellings of one table apart.
+        let tables = tables_lock(&self.tables_root);
+        let _changing = tables.lock().unwrap_or_else(PoisonError::into_inner);
         let metadata = self.metadata()?;
 
         if self
@@ -156,7 +167,7 @@ impl LocalDatabase {
         let key_json = serde_json::to_string(&plan.table.key.columns).map_err(internal)?;
         metadata
             .begin_local_table(&self.database_id, &name, &key_json)
-            .map_err(|error| WriteError::TableExists(format!("{name}: {error}")))?;
+            .map_err(internal)?;
 
         // Publishing storage is the step that can fail on the filesystem;
         // the 'creating' row above is what makes that failure recoverable
@@ -183,8 +194,6 @@ impl LocalDatabase {
         if let Err(error) = published {
             // Leave nothing half-built behind: recovery would also clean
             // this up, but the client is being told the statement failed.
-            // This table only: another one mid-creation is another
-            // connection's, which is about to publish it.
             let _ = self.remove_incomplete(&metadata, &name);
             return Err(error);
         }
@@ -277,6 +286,15 @@ impl LocalDatabase {
     fn metadata(&self) -> Result<MetaStore, WriteError> {
         MetaStore::open(&self.metadata_path).map_err(internal)
     }
+}
+
+/// Held by a statement that adds a table to the local database whose tables
+/// are under `tables_root`, or removes one. This process is the only one
+/// that writes the data directory, so a lock in it is enough.
+fn tables_lock(tables_root: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(locks.entry(tables_root.to_path_buf()).or_default())
 }
 
 /// Refuses a row whose key is already stored (`MySQL` 1062).
