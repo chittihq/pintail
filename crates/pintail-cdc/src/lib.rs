@@ -3737,18 +3737,25 @@ async fn refuse_unless_statement_left(
     // the same statement, where the same text can be a new one.
     let replayed = metadata
         .generation_mark(database_id, &name, GenerationMark::StatementPosition)?
-        .is_some_and(|position| position == statement_position)
-        && shape::same_table(&targets[index].source, probed, &context).is_ok();
-    if replayed {
-        pintail_log::log_info!(
-            "cdc schema change already applied db={database_id} table={}: {statement}",
-            targets[index].source.name
-        );
-        return Ok(true);
-    }
-    let Err(reason) = shape::statement_left(&targets[index].source, probed, statement, &context)
-    else {
-        return Ok(false);
+        .is_some_and(|position| position == statement_position);
+    let reason = if replayed {
+        // Never judged by what it leaves: applied to a table that already
+        // has it, a swap leaves what a later change made of the source.
+        if shape::same_table(&targets[index].source, probed, &context).is_ok() {
+            pintail_log::log_info!(
+                "cdc schema change already applied db={database_id} table={}: {statement}",
+                targets[index].source.name
+            );
+            return Ok(true);
+        }
+        "it was applied before a restart, and the source has changed since".to_owned()
+    } else {
+        let Err(reason) =
+            shape::statement_left(&targets[index].source, probed, statement, &context)
+        else {
+            return Ok(false);
+        };
+        reason
     };
     quarantine_schema_change(
         metadata,
