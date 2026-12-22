@@ -401,3 +401,48 @@ fn a_verification_does_not_stand_for_an_older_schema() {
     assert!(matches!(verify(1), Err(StoreError::SchemaMismatch { .. })));
     assert!(segment::verify(&table.directory, &table.manifest.segments[0], &schema(1)).is_err());
 }
+
+/// A segment's length is known from its writer and from its verification,
+/// and is the file's either way; having written it verifies nothing.
+#[test]
+fn a_segments_length_is_known_without_a_look_at_the_file() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut table = open(scratch.path());
+    flush_segments(&mut table, 0, 3, "a");
+    let on_disk = |table: &TableStore| {
+        (0..3)
+            .map(|index| {
+                let path = segment_path(scratch.path(), table, index);
+                Some(std::fs::metadata(path).unwrap().len())
+            })
+            .collect::<Vec<_>>()
+    };
+    let known = |table: &TableStore| {
+        let segments = &table.manifest.segments;
+        segments
+            .iter()
+            .map(segment::SegmentMeta::known_length)
+            .collect::<Vec<_>>()
+    };
+    let looked = files_looked_at(scratch.path(), || {
+        assert_eq!(known(&table), on_disk(&table));
+    });
+    assert_eq!(looked, 0);
+    let looked = files_looked_at(scratch.path(), || {
+        TableSnapshot::open(scratch.path(), schema(1)).unwrap();
+    });
+    assert_eq!(looked, 3, "a segment only written is still verified");
+
+    // Decoded from the file, nothing is known until the open looks.
+    drop(table);
+    crate::publish_changes_under(scratch.path());
+    let manifest = manifest::load(scratch.path(), &schema(1)).unwrap();
+    assert!(
+        manifest
+            .segments
+            .iter()
+            .all(|meta| meta.known_length().is_none())
+    );
+    let table = open(scratch.path());
+    assert_eq!(known(&table), on_disk(&table));
+}

@@ -351,13 +351,29 @@ pub(crate) struct SegmentMeta {
 
 impl SegmentMeta {
     pub(crate) fn new(facts: SegmentFacts) -> Self {
+        Self::entered(facts, None)
+    }
+
+    fn entered(facts: SegmentFacts, written: Option<u64>) -> Self {
         Self {
             entry: std::sync::Arc::new(SegmentEntry {
                 facts,
+                written,
                 verified: std::sync::Mutex::new(None),
             }),
             scan: None,
         }
+    }
+
+    /// The length of this segment's file without asking the file system:
+    /// as the last verification found it, or else as this process wrote it.
+    /// `None` when neither has happened. For choosing what to merge, never
+    /// for deciding that the file is the one it was.
+    #[allow(dead_code)] // the merge planner's, which stats every file today
+    pub(crate) fn known_length(&self) -> Option<u64> {
+        self.verified()
+            .map(|known| known.identity.0)
+            .or(self.entry.written)
     }
 
     /// This entry as one scan reads it: what the scan learns of the
@@ -530,6 +546,9 @@ const MAX_HELD_SEGMENT_FILES: usize = 128;
 #[derive(Debug)]
 struct SegmentEntry {
     facts: SegmentFacts,
+    /// The bytes written to the file, when this process wrote it. Says
+    /// nothing of the file on disk, so it verifies nothing.
+    written: Option<u64>,
     /// The last successful verification of the file. Kept with the entry,
     /// which consecutive manifests share, so it is there for as long as the
     /// segment is in the table and goes when the segment does. A set of its
@@ -1476,7 +1495,9 @@ fn write_columns(
     let footer_checksum = xxh3_64(footer.as_slice());
     footer.u64(footer_checksum);
     footer.u64(footer_offset);
-    file.write_all(&footer.finish())
+    let footer = footer.finish();
+    let written = footer_offset.saturating_add(footer.len() as u64);
+    file.write_all(&footer)
         .and_then(|()| file.sync_all())
         .map_err(|error| StoreError::io(format!("write {}", temporary.display()), error))?;
     std::fs::rename(&temporary, &path).map_err(|error| {
@@ -1491,19 +1512,22 @@ fn write_columns(
     })?;
     sync_directory(directory)?;
 
-    Ok(SegmentMeta::new(SegmentFacts {
-        id,
-        file_name,
-        row_count: rows.len() as u64,
-        min_version,
-        max_version,
-        schema_fingerprint: fingerprint,
-        min_key,
-        max_key,
-        bloom,
-        unique_keys,
-        smas: Some(compute_segment_smas(schema, rows, &sketches, spread)),
-    }))
+    Ok(SegmentMeta::entered(
+        SegmentFacts {
+            id,
+            file_name,
+            row_count: rows.len() as u64,
+            min_version,
+            max_version,
+            schema_fingerprint: fingerprint,
+            min_key,
+            max_key,
+            bloom,
+            unique_keys,
+            smas: Some(compute_segment_smas(schema, rows, &sketches, spread)),
+        },
+        Some(written),
+    ))
 }
 
 pub(crate) fn read(
