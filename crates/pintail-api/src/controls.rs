@@ -154,36 +154,30 @@ fn auto_resync_candidate(
         .into_iter()
         .filter(|name| !snapshot::copy_has_to_wait(database_id, name))
         .collect::<Vec<_>>();
-    // One is copied at a time: never failed first, then failed longest ago.
-    quarantined.sort_by_key(|name| snapshot::last_copy_failure(database_id, name));
-    // A successful probe may retire an old name after RENAME/DROP. Keep
-    // its visible quarantine record, but do not let it monopolize repairs:
-    // names the last probe knows go first. A name it does not know is still
-    // repaired after them - a table created since that probe, whose CREATE
-    // could not be read, is otherwise never copied. The repair probes the
-    // source afresh and records a table that is really gone as such.
-    if let Some(report) = database
+    // One is copied at a time: never failed first, then failed longest ago,
+    // so that no table takes every turn, whatever it waits for. Among equals
+    // an interrupted copy goes first, and then a name the last probe knows: a
+    // probe may retire an old name after RENAME/DROP, whose quarantine record
+    // stays visible. A name it does not know is still repaired - a table
+    // created since that probe, whose CREATE could not be read, is otherwise
+    // never copied. The repair probes the source afresh and records a table
+    // that is really gone as such.
+    let report = database
         .probe_json
         .as_deref()
-        .and_then(|json| serde_json::from_str::<ProbeReport>(json).ok())
-    {
-        quarantined.sort_by_key(|name| !probed(&report, name));
-    }
-    let pending = quarantined
-        .iter()
-        .find(|name| {
-            metadata
-                .table_copy_pending(database_id, name)
-                .unwrap_or(false)
-        })
-        .cloned();
-    let copy_pending = pending.is_some();
-    let table_name = pending.or_else(|| quarantined.into_iter().next())?;
-    let known = database
-        .probe_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<ProbeReport>(json).ok())
-        .is_none_or(|report| probed(&report, &table_name));
+        .and_then(|json| serde_json::from_str::<ProbeReport>(json).ok());
+    let is_known = |name: &str| report.as_ref().is_none_or(|report| probed(report, name));
+    let is_pending = |name: &str| {
+        metadata
+            .table_copy_pending(database_id, name)
+            .unwrap_or(false)
+    };
+    quarantined.sort_by_cached_key(|name| {
+        let failed = snapshot::last_copy_failure(database_id, name);
+        (failed, !is_pending(name), !is_known(name))
+    });
+    let table_name = quarantined.into_iter().next()?;
+    let (copy_pending, known) = (is_pending(&table_name), is_known(&table_name));
     Some((table_name, copy_pending, known))
 }
 

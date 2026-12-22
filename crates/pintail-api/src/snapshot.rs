@@ -679,10 +679,15 @@ pub(crate) async fn status(
 /// was cut short - has no DROP for the stream to read, and its old name
 /// otherwise sat in `snapshotting` for good, since the snapshot copies only
 /// what the probe lists.
+///
+/// In a live database only the tables whose copy is owed: a whole one missing
+/// from this probe may be back in the next, and nothing but a CREATE in the
+/// stream would ever take it up again.
 fn retire_tables_the_source_dropped(
     metadata: &pintail_meta::MetaStore,
     database_id: &str,
     report: &ProbeReport,
+    live: bool,
 ) -> Result<(), String> {
     let now = Utc::now().to_rfc3339();
     for table in metadata.tables(database_id).map_err(display)? {
@@ -690,7 +695,7 @@ fn retire_tables_the_source_dropped(
             .tables
             .iter()
             .any(|source| source.name.eq_ignore_ascii_case(&table.name));
-        if table.orphaned_at.is_none() && !listed {
+        if table.orphaned_at.is_none() && !listed && !(live && table.copy_complete) {
             metadata
                 .mark_table_orphaned(
                     database_id,
@@ -755,7 +760,7 @@ async fn run_snapshot_job(
     metadata
         .refresh_database_probe_json(database_id, &encoded, &Utc::now().to_rfc3339())
         .map_err(display)?;
-    retire_tables_the_source_dropped(&metadata, database_id, &report)?;
+    retire_tables_the_source_dropped(&metadata, database_id, &report, handed_off)?;
     let sources = selected_sources(&database, &report)?;
     let tracked = metadata
         .tables(database_id)
@@ -869,8 +874,10 @@ async fn run_snapshot_job(
         // The database is already replicating: finish each copied table the
         // way a table resync does - fence it against replaying its own rows,
         // hand it back to the live state, drop its dead letters - and leave
-        // the handoff alone.
-        let mode = effective_mode(&database, &report);
+        // the handoff alone. In the mode it runs in, whatever the source
+        // would support by now: that decides whether a stream replays them.
+        let mode =
+            running_mode(&database).ok_or_else(|| "the database runs in no mode".to_owned())?;
         let table_state = if mode == "polling" {
             "polling"
         } else {
@@ -1157,6 +1164,19 @@ fn decode_name_set(value: Option<&str>) -> Result<BTreeSet<String>, String> {
                 .map_err(display)
         },
     )
+}
+
+/// The mode the next cycle of `database` runs in: the one it is in, or once
+/// a resume to `auto` has cleared that, the one its stored probe leads to.
+pub(crate) fn running_mode(database: &DatabaseRecord) -> Option<&'static str> {
+    match database.effective_mode.as_deref() {
+        Some("cdc") => Some("cdc"),
+        Some("polling") => Some("polling"),
+        _ => {
+            let report = serde_json::from_str(database.probe_json.as_deref()?).ok()?;
+            Some(effective_mode(database, &report))
+        }
+    }
 }
 
 pub(crate) fn effective_mode(database: &DatabaseRecord, report: &ProbeReport) -> &'static str {

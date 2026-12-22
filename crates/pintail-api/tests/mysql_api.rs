@@ -349,7 +349,7 @@ async fn wizard_snapshot_query_reconcile_and_resync_happy_path() {
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]
 async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
-    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let mysql = MysqlContainer::start_with_binlog(true).unwrap_or_else(|error| panic!("{error}"));
     mysql
         .query_batch(
             "CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail';\
@@ -436,11 +436,20 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
         .expect("an incomplete copy");
     mysql
         .query_batch(
-            "ALTER TABLE notes ADD COLUMN mark INT NULL;\
+            "RENAME TABLE events TO events_away;\
+             ALTER TABLE notes ADD COLUMN mark INT NULL;\
              UPDATE notes SET body = 'edited', mark = 3;\
              INSERT INTO notes (body, mark) VALUES ('second', 4);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
+    // It keeps the mode it runs in, though the source supports the other.
+    let set_mode = |mode: &str| {
+        MetaStore::open(&metadata_path)
+            .expect("metadata")
+            .set_database_mode(&database_id, mode, "2026-07-30T00:00:00Z")
+            .expect("mode");
+    };
+    set_mode("auto");
     let partial = json_response(
         request(
             &app,
@@ -461,6 +470,11 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
         "completed",
     )
     .await;
+    set_mode("polling");
+    // A whole table that the copy's probe missed is not given up for it.
+    mysql
+        .query_batch("RENAME TABLE events_away TO events;")
+        .unwrap_or_else(|error| panic!("{error}"));
     let activity = json_response(
         request(
             &app,

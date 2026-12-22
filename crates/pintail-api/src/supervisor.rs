@@ -170,6 +170,7 @@ pub fn spawn(
             match metadata.databases_left_snapshotting() {
                 Ok(forced) => {
                     for database_id in forced {
+                        begin_anew(&state, &metadata, &database_id);
                         resume.insert(database_id, true);
                     }
                 }
@@ -259,6 +260,18 @@ async fn supervise_until_shutdown(
             }
             _ = shutdown.recv() => break,
         }
+    }
+}
+
+/// Begins the full copy a restart cut short anew. It stays owed that way, and
+/// no table reads as whole, when the first attempt cannot reach the source.
+fn begin_anew(state: &ApiState, metadata: &MetaStore, database_id: &str) {
+    if let Err(error) = metadata.begin_resnapshot(database_id, &Utc::now().to_rfc3339()) {
+        state.publish(ApiEvent::database(
+            "snapshot.resume_failed",
+            database_id,
+            format!("the interrupted copy could not begin anew: {error}"),
+        ));
     }
 }
 
@@ -361,8 +374,7 @@ fn start_if_due(
     // (This previously worked only by accident, when the old
     // whole-database resync endpoint happened to run right after a mode
     // switch and rebuilt the checkpoint as a side effect.)
-    let mode = database.effective_mode.as_ref().unwrap_or(&database.mode);
-    if mode == "cdc"
+    if crate::snapshot::running_mode(&database) == Some("cdc")
         && let Ok(metadata) = state.metadata()
         && let Ok(Some(checkpoint)) = metadata.snapshot_checkpoint(&database.id)
         && checkpoint.kind == "polling"

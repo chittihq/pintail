@@ -588,7 +588,7 @@ async fn a_database_marked_for_recovery_is_scheduled() {
 #[tokio::test]
 async fn a_database_that_never_ran_is_scheduled_once_it_has_a_position() {
     let node = Node::new().await;
-    for mode in ["cdc", "polling"] {
+    for mode in ["cdc", "auto", "polling"] {
         let body = serde_json::json!({
             "name": mode, "mode": mode, "dsn": "mysql://pintail:secret@127.0.0.1:1/shop",
         });
@@ -618,7 +618,7 @@ async fn a_database_that_never_ran_is_scheduled_once_it_has_a_position() {
         let ran = |kind: &str| runs.iter().any(|run| run.kind == kind);
         // Change capture cannot start from a polling position: it is copied
         // anew, as after a switch.
-        let copied = mode == "cdc" && ran("snapshot") && !ran("cdc");
+        let copied = mode != "polling" && ran("snapshot") && !ran("cdc");
         assert!(copied || ran("polling"), "{mode}: {runs:?}");
     }
 }
@@ -655,9 +655,19 @@ async fn a_table_that_fails_does_not_hold_up_the_next() {
     metadata
         .fail_table_copy(&id, "baskets", "cut short", true)
         .expect("flag");
-    // Before the last two, both waits are over, as they are when every
-    // attempt takes longer than the longest wait.
-    for waited in [false, false, false, true, true] {
+    // Set aside by the stream, so its copy never began.
+    metadata
+        .upsert_snapshot_table(&id, "coupons", Some("[\"id\"]"), Some("[\"id\"]"))
+        .expect("register");
+    metadata
+        .complete_snapshot_table(&id, "coupons")
+        .expect("copy");
+    metadata
+        .mark_table_needs_resync(&id, "coupons", "ALTER")
+        .expect("flag");
+    // Before the later ones every wait is over, as it is when each attempt
+    // takes longer than the longest wait.
+    for waited in [false, false, true, true, true] {
         if waited {
             crate::snapshot::end_waits(&id);
         }
@@ -671,7 +681,13 @@ async fn a_table_that_fails_does_not_hold_up_the_next() {
         .iter()
         .filter_map(|run| run.table_name.as_deref())
         .collect::<Vec<_>>();
-    let turns = ["basket_lines", "baskets", "basket_lines", "baskets"];
+    let turns = [
+        "basket_lines",
+        "baskets",
+        "coupons",
+        "basket_lines",
+        "baskets",
+    ];
     assert_eq!(tried, turns);
 }
 
@@ -758,4 +774,44 @@ async fn an_edit_ends_the_wait_after_a_copy_that_failed() {
         let waits = crate::snapshot::copy_has_to_wait(&id, "baskets");
         assert_eq!(waits, uri.ends_with("/pause"), "{uri}");
     }
+}
+
+/// A restart in a full copy starts it over. When the source is away just
+/// then, that stays owed, and nothing the copy had finished reads as whole.
+#[tokio::test]
+async fn a_copy_cut_short_by_a_restart_stays_owed_while_the_source_is_away() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let metadata = node.metadata();
+    metadata.begin_resnapshot(&id, NOW).expect("begin");
+    metadata
+        .insert_snapshot_checkpoint_if_absent(&id, "gtid", Some("a:1-5"), None, None, NOW)
+        .expect("position");
+    metadata
+        .complete_snapshot_table(&id, "baskets")
+        .expect("whole");
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let supervisor = supervisor::spawn(node.state.clone(), shutdown.subscribe());
+    let started = Instant::now();
+    while record(&metadata, &id).state != "error" {
+        assert!(started.elapsed() < Duration::from_secs(30), "no attempt");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shutdown.send(()).expect("stop");
+    supervisor.await.expect("supervisor");
+    assert!(metadata.full_copy_owed(&id).expect("read"));
+    let tables = metadata.tables(&id).expect("tables");
+    assert!(
+        tables.iter().all(|table| !table.copy_complete),
+        "{tables:?}"
+    );
+    // And it is what starts next, once its wait is over.
+    crate::snapshot::end_waits(&id);
+    let before = metadata.sync_runs(Some(&id), 50).expect("runs").len();
+    tick(&node, &id, 1).await;
+    let runs = metadata.sync_runs(Some(&id), 50).expect("runs");
+    assert!(
+        runs.len() > before && runs.iter().all(|run| run.kind == "snapshot"),
+        "{runs:?}"
+    );
 }

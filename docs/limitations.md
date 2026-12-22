@@ -848,6 +848,9 @@ stays readable as a list of things to fix.
 - A restart in the middle of a first or forced copy of a whole database starts
   that copy over, the tables it had finished included. Any other end of it - an
   error at the source, a reset connection - keeps them.
+- After a switch of its mode or a restart, a database none of whose tables is
+  copied yet can read `streaming` or `polling` until the stream's next
+  checkpoint or the end of its next cycle. Its tables read as not ready.
 - Rows removed by an invisible foreign-key cascade stay visible in the replica
   until that reconciliation runs, so the replica reads AHEAD of the source -
   more rows, larger sums - rather than behind it. A full production run with
