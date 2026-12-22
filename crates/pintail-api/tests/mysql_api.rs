@@ -698,6 +698,92 @@ async fn copies_only_the_incomplete_table(mode: &str, live: &str) {
     assert_eq!(places, json!([["pad"]]), "copied with the source's columns");
 }
 
+/// A resume to `auto` clears the mode a database ran in until its next good
+/// cycle. A parent table copied in between leaves its children owed all the
+/// same: a key that moved behind the copy is in no change the stream applies.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_parent_copied_right_after_a_resume_to_auto_leaves_its_children_owed() {
+    let mysql = MysqlContainer::start_with_binlog(true).unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%';\
+             CREATE TABLE baskets (id BIGINT UNSIGNED PRIMARY KEY) ENGINE=InnoDB;\
+             CREATE TABLE tags (basket BIGINT UNSIGNED, n INT, PRIMARY KEY (basket, n), \
+               FOREIGN KEY (basket) REFERENCES baskets(id) ON UPDATE CASCADE) ENGINE=InnoDB;\
+             INSERT INTO baskets VALUES (1), (2); INSERT INTO tags VALUES (1, 1), (2, 1);",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let data = tempfile::tempdir().expect("API data directory");
+    let metadata_path = data.path().join("pintail-meta.db");
+    let state = pintail_api::ApiState::new(
+        data.path(),
+        &metadata_path,
+        b"test-jwt-secret-with-enough-entropy",
+        &"42".repeat(32),
+    )
+    .expect("configured API state");
+    let app = pintail_api::router_with_state(state.clone());
+    let setup = json!({"email": "admin@example.com", "password": "correct horse battery"});
+    let setup = request(&app, Method::POST, "/api/auth/setup", None, Some(setup)).await;
+    let setup = json_response(setup).await;
+    let authorization = format!("Bearer {}", setup["token"].as_str().expect("setup token"));
+    let send = |method: Method, path: String, body: Option<Value>| {
+        let (app, authorization) = (&app, &authorization);
+        async move {
+            let answer = request(app, method, &path, Some(authorization), body).await;
+            assert!(answer.status().is_success(), "{path}: {}", answer.status());
+            json_response(answer).await
+        }
+    };
+    let body = json!({"name": "analytics", "dsn": mysql.dsn(), "mode": "auto"});
+    let created = send(Method::POST, "/api/databases".to_owned(), Some(body)).await;
+    let database_id = created["id"].as_str().expect("database ID").to_owned();
+    let path = format!("/api/databases/{database_id}");
+    send(Method::GET, format!("{path}/probe"), None).await;
+    let body = json!({"force": false});
+    let run = send(Method::POST, format!("{path}/snapshot"), Some(body)).await;
+    let run = run["run_id"].as_str().expect("run");
+    wait_for_run(&app, &authorization, &database_id, run, "completed").await;
+    wait_for_database_state(data.path(), &database_id, "streaming").await;
+
+    // No supervisor runs yet, so no cycle comes between these.
+    for mode in ["paused", "auto"] {
+        let body = json!({"mode": mode});
+        send(Method::POST, format!("{path}/mode"), Some(body)).await;
+    }
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let database = metadata.database(&database_id).expect("read");
+    assert_eq!(database.expect("database").effective_mode, None);
+    mysql
+        .query_batch("UPDATE baskets SET id = 5 WHERE id = 2;")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let run = send(Method::POST, format!("{path}/tables/baskets/resync"), None).await;
+    let run = run["run_id"].as_str().expect("run");
+    wait_for_run(&app, &authorization, &database_id, run, "completed").await;
+    let owed = metadata.tables_awaiting_cascade(&database_id);
+    assert!(owed.expect("queues").contains("tags"), "owed a compare");
+
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let supervisor = pintail_api::spawn_supervisor(state, shutdown.subscribe());
+    let moved = json!([["1"], ["5"]]);
+    let mut baskets = json!(null);
+    for _ in 0..600 {
+        let sql = "SELECT CAST(basket AS CHAR) FROM tags ORDER BY basket";
+        let body = json!({"db": database_id, "sql": sql});
+        let answer = send(Method::POST, "/api/query".to_owned(), Some(body));
+        baskets = answer.await["rows"].clone();
+        if baskets == moved {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shutdown.send(()).expect("stop");
+    let _ = supervisor.await;
+    assert_eq!(baskets, moved, "the row under its new key");
+}
+
 /// The upstream-tables view names a table the catalog lost as missing and
 /// one outside the include list as not included; adding the latter copies
 /// both, the supervisor repairs a lost row on its own, and a table the

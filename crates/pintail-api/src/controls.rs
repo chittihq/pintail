@@ -514,14 +514,15 @@ async fn run_table_resnapshot_job(
             )
             .map_err(display)?;
     }
+    let streamed = snapshot::running_mode(&database) == Some("cdc");
     snapshot::fence_table_after_copy(
         &metadata,
         database_id,
         table_name,
         &snapshot.captured_position,
-        effective_mode(&database) == "cdc",
+        streamed,
     )?;
-    if effective_mode(&database) == "cdc" {
+    if streamed {
         let copied = [table_name.to_owned()];
         snapshot::settle_cascades(&mut metadata, database_id, &report, &copied)?;
     }
@@ -546,7 +547,7 @@ fn finish_table_resnapshot(
                     .database(database_id)
                     .ok()
                     .flatten()
-                    .and_then(|database| database.effective_mode)
+                    .and_then(|database| snapshot::running_mode(&database))
                     .map_or("streaming", |mode| {
                         if mode == "polling" {
                             "polling"
@@ -857,9 +858,8 @@ pub(crate) async fn run_reconcile_job(
     let metadata_path = state.metadata_path().map_err(display)?.to_path_buf();
     drop(metadata);
 
-    let mode = effective_mode(&database);
-    let rows = match mode {
-        "cdc" => run_cdc_reconciliation(
+    let rows = match snapshot::running_mode(&database) {
+        Some("cdc") => run_cdc_reconciliation(
             &pool,
             &metadata_path,
             database_id,
@@ -874,7 +874,7 @@ pub(crate) async fn run_reconcile_job(
         .into_iter()
         .map(|outcome| outcome.ingested + outcome.tombstones)
         .sum::<usize>(),
-        "polling" => run_poll_cycle(
+        Some("polling") => run_poll_cycle(
             &pool,
             &metadata_path,
             database_id,
@@ -1191,13 +1191,6 @@ async fn refreshed_probe(
         .refresh_database_probe_json(database_id, &encoded, &Utc::now().to_rfc3339())
         .map_err(display)?;
     Ok(refreshed)
-}
-
-fn effective_mode(database: &DatabaseRecord) -> &str {
-    database
-        .effective_mode
-        .as_deref()
-        .unwrap_or(database.mode.as_str())
 }
 
 fn duration_ms(started: Instant) -> u64 {
