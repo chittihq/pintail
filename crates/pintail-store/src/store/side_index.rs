@@ -1002,34 +1002,34 @@ pub(crate) fn encode_row_postings(rows: &[StoredRow], index: usize) -> Option<Ve
 /// length and UTF-8 bytes, a varint row count, and the rows as ascending
 /// deltas. Exact values, so the section holds under every collation.
 fn encode_text_postings(rows: &[StoredRow], index: usize) -> Option<Vec<u8>> {
-    let mut groups: std::collections::BTreeMap<&str, Vec<u32>> = std::collections::BTreeMap::new();
-    let mut entries = 0_usize;
+    // Sorted once and cut into groups: a tree with a list of rows per value
+    // took one allocation or more a row on a column of mostly distinct
+    // values, on every flush and merge that wrote it. The sort is stable, so
+    // each value's rows stay ascending.
+    let mut entries: Vec<(&str, u32)> = Vec::with_capacity(rows.len());
     for (row, stored) in rows.iter().enumerate() {
         let row = u32::try_from(row).ok()?;
         match stored.values().get(index)? {
             Value::Null => {}
-            Value::Utf8(text) => {
-                groups.entry(text.as_str()).or_default().push(row);
-                entries += 1;
-            }
+            Value::Utf8(text) => entries.push((text.as_str(), row)),
             _ => return None,
         }
     }
-    let heap = groups.keys().map(|text| text.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(heap + entries * 3 + 16);
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+    let groups = || entries.chunk_by(|left, right| left.0 == right.0);
+    let heap = groups().map(|group| group[0].0.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(heap + entries.len() * 3 + 16);
     out.push(TEXT_POSTINGS_LAYOUT);
-    put_varint(&mut out, entries as u64);
-    put_varint(&mut out, groups.len() as u64);
-    for (text, group) in groups {
+    put_varint(&mut out, entries.len() as u64);
+    put_varint(&mut out, groups().count() as u64);
+    for group in groups() {
+        let text = group[0].0;
         put_varint(&mut out, text.len() as u64);
         out.extend_from_slice(text.as_bytes());
         put_varint(&mut out, group.len() as u64);
         let mut previous = 0_u32;
-        for (offset, row) in group.iter().enumerate() {
-            put_varint(
-                &mut out,
-                u64::from(if offset == 0 { *row } else { row - previous }),
-            );
+        for (_, row) in group {
+            put_varint(&mut out, u64::from(*row - previous));
             previous = *row;
         }
     }
