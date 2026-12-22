@@ -372,7 +372,7 @@ export class Context {
     const database = new Database(join(this.dataDir, 'pintail-meta.db'), { readonly: true })
     try {
       const result: Record<string, any[]> = {}
-      for (const table of ['checkpoints', 'tables', 'poll_states', 'poll_chunk_states', 'snapshot_chunks', 'sync_runs']) {
+      for (const table of ['checkpoints', 'tables', 'poll_states', 'poll_chunk_states', 'snapshot_chunks', 'sync_runs', 'cascade_pending']) {
         result[table] = database.query(`SELECT * FROM ${table} WHERE db_id=?`).all(this.databaseId)
       }
       result.databases = database.query('SELECT id,state,mode FROM databases WHERE id=?').all(this.databaseId)

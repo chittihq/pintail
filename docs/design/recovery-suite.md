@@ -378,6 +378,7 @@ the pass.
 | `outage-idle-source` | none | source unreachable 12 s | the outage is measured and no replication lag is reported; exact |
 | `poll-delete-before-reconcile` | none | a row under a cursor table's boundary is deleted between two reconciliations | while the mirror still serves the row, no pass is reported as caught up; exact |
 | `cdc-cascade-awaiting-repair` | none | a parent row whose children cascade is deleted | while the mirror still serves the children, the database is not caught up; exact |
+| `cdc-cascade-queued-first` | none | the process dies after a cascade child is queued and before its parent's delete is stored | the entry survives and does no harm; the replay removes the child; exact |
 | `operator-paused-table-is-stale` | churn | a table is paused under writes, then resumed | the table counts as incomplete until it is recopied; exact |
 | `operator-recopied-parent-sweeps-children` | none | one parent row is deleted and another's key moved, with their children, while an operator's recopy of the parent waits for its position | while the mirror still serves a deleted child, the database is not caught up; the next pass removes it and fetches the moved one; exact |
 | `operator-killed-child-compare-is-owed` | none | SIGKILL while a child of a recopied parent is compared in full, two of its 200,000 rows moved | the next process compares it again and fetches the moved rows; exact |

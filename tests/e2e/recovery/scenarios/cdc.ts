@@ -75,7 +75,34 @@ async function cascadeAwaitingRepair(ctx: Context) {
   await ctx.startChurn()
 }
 
+/**
+ * The process dies between saying that the children of a cascade are stale and
+ * storing the parent's delete. The next one's first pass reads that entry
+ * while the parent is still here; the replay then stores the delete.
+ */
+async function cascadeQueuedFirst(ctx: Context) {
+  await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16));
+    CREATE TABLE basket_lines(id BIGINT PRIMARY KEY, basket_id BIGINT NOT NULL, KEY(basket_id),
+      CONSTRAINT line_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE);
+    INSERT INTO baskets VALUES(1,'gone'),(2,'stays'); INSERT INTO basket_lines VALUES(1,1),(2,2)`)
+  await ctx.stopChurn()
+  await ctx.converge('cascade-tables')
+  await ctx.restart('cdc.after_cascade_queue')
+  await ctx.startChurn()
+  await ctx.sql('DELETE FROM baskets WHERE id=1')
+  await ctx.fired('cdc.after_cascade_queue')
+  ctx.check('cascade:queued-before-stored', ctx.durable('queued').cascade_pending.length > 0)
+  await ctx.stopChurn()
+  await ctx.start()
+  const lines = async () => (await ctx.replicaRows('SELECT id FROM basket_lines ORDER BY id')).map(row => Number(row[0])).join()
+  await until('the child went with its parent', async () => await lines() === '2')
+  await until('caught up', async () => (await ctx.status() as unknown as { replication: { caught_up: boolean } }).replication.caught_up)
+  ctx.check('cascade:only-the-gone-child-went', await lines() === '2')
+  await ctx.startChurn()
+}
+
 export const cdcScenarios: Scenario[] = [
+  { slug: 'cdc-cascade-queued-first', area: 'cdc', promise: 'crates/pintail-cdc/src/lib.rs: a stale child is queued before its parent goes', run: cascadeQueuedFirst },
   { slug: 'cdc-cascade-awaiting-repair', area: 'cdc', promise: 'crates/pintail-api/src/outage.rs: queued cascade repairs are outstanding', run: cascadeAwaitingRepair },
   ...['cdc.after_ingest', 'cdc.after_first_table_sync', 'cdc.before_checkpoint_commit', 'cdc.after_checkpoint_commit', 'store.wal.before_sync'].map(site => ({
     slug: site === 'store.wal.before_sync' ? 'cdc-wal-before-sync' : site.replaceAll('.', '-').replaceAll('_', '-'),

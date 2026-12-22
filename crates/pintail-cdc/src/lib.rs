@@ -5597,6 +5597,19 @@ fn flush_batch(
     if let Some(highest) = batch.highest_version {
         metadata.record_cdc_apply_intent(database_id, &durable.intent(highest))?;
     }
+    // Before a reader can see the parent's row go: from then on the mirror
+    // serves children the source no longer has, and has to say that it knows.
+    //
+    // Being early costs nothing. No pass runs meanwhile: it is planned before
+    // a cycle opens its stream and applied after the stream has ended, up to
+    // the entry it had read. One that finds this entry after a stop, with the
+    // parent's change not stored yet, repairs the children from the source,
+    // which had made the change before it wrote the event; and the replay
+    // that stores it queues the key again.
+    if !batch.cascade_keys.is_empty() {
+        metadata.queue_cascade_keys(database_id, &batch.cascade_keys)?;
+        recovery_point("cdc.after_cascade_queue")?;
+    }
     let work = targets
         .iter_mut()
         .enumerate()
@@ -5668,7 +5681,7 @@ fn flush_batch(
         &Utc::now().to_rfc3339(),
         (position.carry != durable.carry).then_some(position.carry),
         unfinished.as_ref(),
-        &batch.cascade_keys,
+        &[],
     )?;
     recovery_point("cdc.after_checkpoint_commit")?;
     phases.checkpoint += synchronized.elapsed();

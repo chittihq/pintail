@@ -1112,3 +1112,52 @@ fn a_restart_killed_while_replaying_an_unfinished_batch_replays_again() {
         }
     }
 }
+
+/// A child of a cascade is known to be stale from the moment its parent's
+/// change can be read, not from the checkpoint after it. The entry is there
+/// before the change is stored, outlives a stop at either point, and is made
+/// again by the replay, for a pass that came in between.
+#[test]
+fn a_child_is_owed_before_its_parents_change_can_be_read() {
+    for site in ["cdc.after_cascade_queue", "cdc.after_ingest"] {
+        let workspace = tempfile::tempdir().expect("simulation workspace");
+        let mut simulation = Simulation::new(3, workspace.path());
+        let child = simulation.sources[1].name.clone();
+        let change = simulation.generate_rows();
+        let sequence = simulation.log.len() as u64 + 1;
+        simulation.log.push(Transaction { sequence, change });
+        let key = || pintail_meta::CascadeKeyRecord {
+            child: child.clone(),
+            parent: "parent".to_owned(),
+            key_json: "[1]".to_owned(),
+        };
+        let mut batch = ApplyBatch::default();
+        simulation.stage(0, &mut batch).expect("stage");
+        batch.cascade_keys.push(key());
+        let before = stored_version_floor(&simulation.targets);
+        ARMED.with(|armed| armed.set(Some(site)));
+        let died = simulation.flush(&mut batch).expect_err("it dies");
+        assert!(died.to_string().contains(site), "{died}");
+        let stored = stored_version_floor(&simulation.targets) > before;
+        assert_eq!(stored, site == "cdc.after_ingest", "{site}");
+        let owed = |simulation: &Simulation| {
+            let pending = simulation.metadata.cascade_pending(DATABASE, &child);
+            pending.expect("queue")
+        };
+        let first = owed(&simulation);
+        assert_eq!(first.keys.len(), 1, "{site}");
+
+        let replay = simulation.reopen(0);
+        assert_eq!(replay, [0], "{site}: nothing was checkpointed");
+        let mut batch = ApplyBatch::default();
+        simulation.stage(0, &mut batch).expect("stage");
+        batch.cascade_keys.push(key());
+        simulation.flush(&mut batch).expect("replay");
+        // A pass that had read the first entry leaves the second.
+        simulation
+            .metadata
+            .consume_cascade_pending(DATABASE, &child, first.through)
+            .expect("consume");
+        assert_eq!(owed(&simulation).keys.len(), 1, "{site}");
+    }
+}
