@@ -367,6 +367,9 @@ fn start_if_due(
         && let Ok(Some(checkpoint)) = metadata.snapshot_checkpoint(&database.id)
         && checkpoint.kind == "polling"
     {
+        if crate::snapshot::copy_has_to_wait(&database.id, "") {
+            return;
+        }
         // A begin failure means the job is already active or the
         // control plane hiccupped; the next cadence retries. Said out
         // loud rather than swallowed: the e2e gate twice watched a
@@ -670,7 +673,7 @@ fn report_reached_source(
 
 /// A failure the source caused by being unreachable belongs to its outage,
 /// which reports itself once; any other failure is an error every time.
-fn report_failed_cycle(
+pub(crate) fn report_failed_cycle(
     state: &ApiState,
     database_id: &str,
     error: String,

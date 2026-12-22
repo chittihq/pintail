@@ -154,6 +154,8 @@ fn auto_resync_candidate(
         .into_iter()
         .filter(|name| !snapshot::copy_has_to_wait(database_id, name))
         .collect::<Vec<_>>();
+    // One is copied at a time: never failed first, then failed longest ago.
+    quarantined.sort_by_key(|name| snapshot::last_copy_failure(database_id, name));
     // A successful probe may retire an old name after RENAME/DROP. Keep
     // its visible quarantine record, but do not let it monopolize repairs:
     // names the last probe knows go first. A name it does not know is still
@@ -378,9 +380,9 @@ fn run_claimed_resnapshot(
 
 /// A table copy's failure, and whether the source being unreachable was all
 /// that went wrong.
-struct CopyFailure {
-    message: String,
-    source_unavailable: bool,
+pub(crate) struct CopyFailure {
+    pub(crate) message: String,
+    pub(crate) source_unavailable: bool,
 }
 
 impl From<String> for CopyFailure {
@@ -542,6 +544,7 @@ fn finish_table_resnapshot(
     match result {
         Ok(rows) => {
             copy_outages().remove(&(database_id.to_owned(), table_name.to_owned()));
+            snapshot::table_copy_landed(database_id, table_name);
             if let Ok(metadata) = state.metadata() {
                 let _ = metadata.finish_sync_run(run_id, "completed", rows, 0, elapsed_ms, None);
                 let state_name = metadata
@@ -654,7 +657,7 @@ fn finish_table_resnapshot(
                 }
             }
             let spent = Duration::from_millis(elapsed_ms);
-            snapshot::table_copy_failed(database_id, table_name, spent);
+            snapshot::table_copy_failed(database_id, table_name, spent, source_unavailable);
             report_copy_failure(state, database_id, table_name, error, source_unavailable);
         }
     }
@@ -695,6 +698,7 @@ fn copy_outages() -> std::sync::MutexGuard<'static, std::collections::HashSet<(S
 /// Forgets the copies cut short in `database_id`: its source answered a cycle,
 /// so the next one cut short is another outage's, or it was deleted.
 pub(crate) fn forget_copy_outages(database_id: &str) {
+    snapshot::source_is_back(database_id);
     copy_outages().retain(|(database, _)| database != database_id);
 }
 
@@ -1175,7 +1179,10 @@ async fn refreshed_probe(
     pool: &Pool,
     database_name: &str,
 ) -> Result<ProbeReport, CopyFailure> {
-    let refreshed = pintail_probe::probe(pool, database_name)
+    // Shapes only: a copy that keeps failing must not count every table of
+    // the source each time.
+    let counts = pintail_probe::RowCounts::Estimated;
+    let refreshed = pintail_probe::probe_with(pool, database_name, counts)
         .await
         .map_err(|error| CopyFailure {
             message: display(&error),

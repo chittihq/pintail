@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ApiState, audit,
     auth::AuthPrincipal,
+    controls::CopyFailure,
     error::ApiError,
     events::ApiEvent,
     state::{JobClaim, Preempt, panic_point, run_job, spawn_job},
@@ -47,6 +48,8 @@ struct FailedCopy {
     at: Instant,
     failures: u32,
     gap: Duration,
+    /// The shorter wait once the source answers, if its absence was all.
+    once_back: Option<Duration>,
 }
 
 /// By database, and by table for the copy of one; that of a whole database
@@ -71,20 +74,62 @@ fn full_copy_failed(database_id: &str) {
     let failures = failed.get(&key).map_or(0, |last| last.failures) + 1;
     let gap = copy_retry_gap(failures);
     let at = Instant::now();
-    failed.insert(key, FailedCopy { at, failures, gap });
+    let once_back = None;
+    failed.insert(
+        key,
+        FailedCopy {
+            at,
+            failures,
+            gap,
+            once_back,
+        },
+    );
 }
 
 /// Notes a table's copy that failed after `spent`. The next one starts from
-/// the first row again, so it waits as long as this one read, up to the
-/// maximum: a copy that never gets to its end takes half of the source's time
-/// at most until then, and one that failed at once is tried again at once.
-pub(crate) fn table_copy_failed(database_id: &str, table: &str, spent: Duration) {
+/// the first row again, so it waits as a full copy would, and at least as long
+/// as this one read. Meanwhile the other tables have their turn.
+pub(crate) fn table_copy_failed(
+    database_id: &str,
+    table: &str,
+    spent: Duration,
+    unavailable: bool,
+) {
+    let mut failed = failed_copies();
+    let key = (database_id.to_owned(), table.to_ascii_lowercase());
+    let failures = failed.get(&key).map_or(0, |last| last.failures) + 1;
+    let spent = spent.min(COPY_RETRY_GAP_MAX);
     let copy = FailedCopy {
         at: Instant::now(),
-        failures: 1,
-        gap: spent.min(COPY_RETRY_GAP_MAX),
+        failures,
+        gap: spent.max(copy_retry_gap(failures)),
+        once_back: unavailable.then_some(spent),
     };
-    failed_copies().insert((database_id.to_owned(), table.to_ascii_lowercase()), copy);
+    failed.insert(key, copy);
+}
+
+/// Forgets how often a table's copy failed: one landed.
+pub(crate) fn table_copy_landed(database_id: &str, table: &str) {
+    failed_copies().remove(&(database_id.to_owned(), table.to_ascii_lowercase()));
+}
+
+/// The source answers again. A table whose copy failed because it did not
+/// waits no longer than that copy had read.
+pub(crate) fn source_is_back(database_id: &str) {
+    for ((database, _), last) in failed_copies().iter_mut() {
+        if database == database_id
+            && let Some(spent) = last.once_back.take()
+        {
+            last.gap = spent;
+        }
+    }
+}
+
+/// When the last copy of `table` failed, if none has landed since.
+pub(crate) fn last_copy_failure(database_id: &str, table: &str) -> Option<Instant> {
+    failed_copies()
+        .get(&(database_id.to_owned(), table.to_ascii_lowercase()))
+        .map(|last| last.at)
 }
 
 /// Whether the copy of `table`, or of the whole database for an empty name,
@@ -401,7 +446,7 @@ fn start_snapshot_holding(
         let started = Instant::now();
         let copy = run_snapshot_job(&job_state, &job_database_id, &job_run_id, force);
         let outcome = run_job(snapshot_runtime(), claim.signal().until_cancelled(copy))
-            .unwrap_or_else(|error| Some(Err(error)));
+            .unwrap_or_else(|error| Some(Err(error.into())));
         finish_snapshot_job(
             &job_state,
             &started_on,
@@ -411,14 +456,20 @@ fn start_snapshot_holding(
         );
     }) {
         let message = format!("could not start snapshot worker: {error}");
-        finish_snapshot_job(state, &database, &run_id, Some(Err(message.clone())), 0);
+        finish_snapshot_job(
+            state,
+            &database,
+            &run_id,
+            Some(Err(message.clone().into())),
+            0,
+        );
         return Err(ApiError::unavailable(message));
     }
     Ok(run_id)
 }
 
 pub(crate) type SnapshotOutcome =
-    Result<(u64, u64, &'static str, Vec<TableSnapshotFailure>), String>;
+    Result<(u64, u64, &'static str, Vec<TableSnapshotFailure>), CopyFailure>;
 
 /// The runtime one snapshot job runs on, private to it so that whatever the
 /// copy leaves running ends with it. The copy's workers each hold a source
@@ -492,7 +543,10 @@ pub(crate) fn finish_snapshot_job(
                 format!("{mode} handoff is ready"),
             ));
         }
-        Some(Err(error)) => {
+        Some(Err(CopyFailure {
+            message: error,
+            source_unavailable,
+        })) => {
             if let Ok(metadata) = state.metadata() {
                 let _ = metadata.finish_sync_run(run_id, "error", 0, 0, elapsed_ms, Some(&error));
                 let _ = leave_unfinished(&metadata, database_id, &error);
@@ -503,7 +557,8 @@ pub(crate) fn finish_snapshot_job(
                 return;
             }
             full_copy_failed(database_id);
-            state.publish(ApiEvent::database("replication.error", database_id, error));
+            let unavailable = source_unavailable.then_some("cdc.resnapshot");
+            crate::supervisor::report_failed_cycle(state, database_id, error, unavailable);
         }
         None => {
             let reason = "cancelled: a reset took this database's job slot";
@@ -645,7 +700,7 @@ async fn run_snapshot_job(
     database_id: &str,
     run_id: &str,
     force: bool,
-) -> Result<(u64, u64, &'static str, Vec<TableSnapshotFailure>), String> {
+) -> SnapshotOutcome {
     panic_point("snapshot", database_id);
     let mut metadata = state.metadata().map_err(display)?;
     let database = metadata
@@ -683,7 +738,10 @@ async fn run_snapshot_job(
     } else {
         let refreshed = probe_with(&pool, &database.name, RowCounts::Estimated)
             .await
-            .map_err(display)?;
+            .map_err(|error| CopyFailure {
+                message: display(&error),
+                source_unavailable: error.source_unavailable(),
+            })?;
         crate::databases::refuse_keyless(&database, &refreshed)?;
         let encoded = serde_json::to_string(&refreshed).map_err(display)?;
         // Probe JSON only: this must not disturb the lifecycle state, which
@@ -787,7 +845,10 @@ async fn run_snapshot_job(
         },
     )
     .await
-    .map_err(display)?;
+    .map_err(|error| CopyFailure {
+        message: display(&error),
+        source_unavailable: error.source_unavailable(),
+    })?;
     let rows = result.tables.iter().map(|table| table.rows).sum();
     let failed = result.failed.clone();
     if handed_off {
@@ -1389,17 +1450,27 @@ mod tests {
 
     #[test]
     fn a_copy_that_keeps_failing_is_tried_less_and_less_often() {
-        use super::{Duration, copy_has_to_wait, forget_failed_copies, table_copy_failed};
+        use super::{
+            Duration, copy_has_to_wait, forget_failed_copies, source_is_back, table_copy_failed,
+            table_copy_landed,
+        };
 
         let gaps = [1, 2, 3, 5, 6, 40].map(|failures| super::copy_retry_gap(failures).as_secs());
         assert_eq!(gaps, [15, 30, 60, 240, 300, 300]);
 
         let id = "db_gaps";
-        table_copy_failed(id, "Notes", Duration::from_secs(60));
+        table_copy_failed(id, "Notes", Duration::from_secs(60), false);
         assert!(copy_has_to_wait(id, "notes"));
         assert!(!copy_has_to_wait(id, "other") && !copy_has_to_wait(id, ""));
-        table_copy_failed(id, "notes", Duration::ZERO);
-        assert!(!copy_has_to_wait(id, "notes"), "it cost nothing");
+        source_is_back(id);
+        assert!(copy_has_to_wait(id, "notes"), "it was not the source");
+        table_copy_failed(id, "quick", Duration::ZERO, true);
+        assert!(copy_has_to_wait(id, "quick"), "however little it cost");
+        source_is_back(id);
+        assert!(!copy_has_to_wait(id, "quick"));
+        table_copy_failed(id, "quick", Duration::ZERO, false);
+        table_copy_landed(id, "quick");
+        assert!(!copy_has_to_wait(id, "quick"));
         super::full_copy_failed(id);
         assert!(copy_has_to_wait(id, ""));
         forget_failed_copies(id);

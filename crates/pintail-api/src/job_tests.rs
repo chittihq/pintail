@@ -398,7 +398,7 @@ async fn a_snapshot_that_does_not_finish_leaves_half_a_table_owed() {
                 .set_database_mode(&id, "paused", NOW)
                 .expect("pause");
         }
-        let failed = (!cancelled).then(|| Err("the source went away".to_owned()));
+        let failed = (!cancelled).then(|| Err("the source went away".to_owned().into()));
         crate::snapshot::finish_snapshot_job(&node.state, &started_on, "run", failed, 1);
         let state = if paused { "paused" } else { "error" };
         assert_eq!(record(&metadata, &id).state, state);
@@ -488,7 +488,7 @@ async fn a_first_snapshot_that_fails_after_a_pause_is_still_owed() {
     metadata
         .set_database_mode(&id, "paused", NOW)
         .expect("pause");
-    let failed = Some(Err("the source went away".to_owned()));
+    let failed = Some(Err("the source went away".to_owned().into()));
     crate::snapshot::finish_snapshot_job(&node.state, &started_on, "run", failed, 1);
     assert_eq!(record(&metadata, &id).state, "paused");
     metadata
@@ -621,4 +621,79 @@ async fn a_database_that_never_ran_is_scheduled_once_it_has_a_position() {
         let copied = mode == "cdc" && ran("snapshot") && !ran("cdc");
         assert!(copied || ran("polling"), "{mode}: {runs:?}");
     }
+}
+
+/// Every attempt probes the whole source, so one that fails is not repeated
+/// on every tick.
+#[tokio::test]
+async fn the_copy_for_a_switch_to_cdc_waits_after_a_failure() {
+    let node = Node::new().await;
+    let id = streaming(&node, "polling").await;
+    let metadata = node.metadata();
+    metadata
+        .insert_snapshot_checkpoint_if_absent(&id, "polling", None, None, None, NOW)
+        .expect("position");
+    metadata.set_database_mode(&id, "cdc", NOW).expect("switch");
+    tick(&node, &id, 3).await;
+    let runs = metadata.sync_runs(Some(&id), 50).expect("runs");
+    let copies = runs.iter().filter(|run| run.kind == "snapshot").count();
+    assert_eq!(copies, 1, "{runs:?}");
+}
+
+/// One table is copied at a time, and the choice is by name.
+#[tokio::test]
+async fn a_table_that_fails_does_not_hold_up_the_next() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let metadata = node.metadata();
+    metadata
+        .upsert_snapshot_table(&id, "basket_lines", None, None)
+        .expect("half copied");
+    metadata
+        .abandon_table_copies(&id, "cut short")
+        .expect("flag");
+    metadata
+        .fail_table_copy(&id, "baskets", "cut short", true)
+        .expect("flag");
+    // Before the last two, both waits are over, as they are when every
+    // attempt takes longer than the longest wait.
+    for waited in [false, false, false, true, true] {
+        if waited {
+            crate::snapshot::source_is_back(&id);
+        }
+        crate::controls::auto_resync_quarantined(&node.state, &id);
+        wait_until_free(&node, &id).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut runs = metadata.sync_runs(Some(&id), 50).expect("runs");
+    runs.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    let tried = runs
+        .iter()
+        .filter_map(|run| run.table_name.as_deref())
+        .collect::<Vec<_>>();
+    let turns = ["basket_lines", "baskets", "basket_lines", "baskets"];
+    assert_eq!(tried, turns);
+}
+
+/// A source that is down is one outage, however often a copy asks for it.
+#[tokio::test]
+async fn a_full_copy_that_cannot_reach_its_source_reports_an_outage() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let mut metadata = node.metadata();
+    metadata.reset_database_replication(&id, NOW).expect("wipe");
+    let mut events = node.state.subscribe().expect("events");
+    for _ in 0..3 {
+        crate::snapshot::begin_snapshot_job(&node.state, &id, true).expect("begin");
+        wait_until_free(&node, &id).await;
+    }
+    let mut kinds = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        kinds.push(event.kind);
+    }
+    kinds.retain(|kind| kind.starts_with("replication."));
+    assert!(
+        kinds.len() == 1 && kinds[0] != "replication.error",
+        "{kinds:?}"
+    );
 }
