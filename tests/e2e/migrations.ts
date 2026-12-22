@@ -1685,51 +1685,189 @@ const scenarios: Scenario[] = [
     },
     columns: "id, a",
   },
+  {
+    name: "a column dropped and added again under its name in one statement",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 999, 2), (2, 998, 3)"],
+    run: async (table) => {
+      await sql("ALTER TABLE {t} DROP COLUMN a, ADD COLUMN a INT NULL DEFAULT 7".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, b) VALUES (90, 9, 9)".replaceAll('{t}', table))
+    },
+    columns: "id, a, b",
+  },
+  {
+    name: "a table converted, a row, then an enum reordered, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, e ENUM('p','q') NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 'p'), (2, 'q')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, e) VALUES (50, 'p')".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY e ENUM('z','p','q') NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET e = 'z' WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, e, e + 0",
+  },
+  {
+    name: "a latin1 table converted to utf8mb4, then text written after the mirror restarted",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, c VARCHAR(20) NULL) DEFAULT CHARACTER SET latin1", "INSERT INTO {t} VALUES (1, 'plain'), (2, 'two')"],
+    first: {
+      run: async (table) => {
+        await sql("ALTER TABLE {t} CONVERT TO CHARACTER SET utf8mb4".replaceAll('{t}', table))
+      },
+      columns: "id, c",
+    },
+    downtime: true,
+    run: async (table) => {
+      await sql("INSERT INTO {t} (id, c) VALUES (50, 'café')".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET c = 'naïve' WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, c",
+    recopies: false,
+  },
+  {
+    name: "a text column redeclared, a row, then the table default changed and the column redeclared again, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, c TEXT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 'plain'), (2, 'two')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY c TEXT NULL COMMENT 'step1'".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, c) VALUES (50, 'café')".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} DEFAULT CHARACTER SET latin1".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY c TEXT NULL".replaceAll('{t}', table))
+    },
+    columns: "id, c",
+  },
+  {
+    name: "a column added with an expression default, then its default dropped, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1), (2, 2)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} ADD COLUMN token VARCHAR(36) NOT NULL DEFAULT (CONCAT('t', 'x'))".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ALTER COLUMN token DROP DEFAULT".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, token) VALUES (90, 9, 'given')".replaceAll('{t}', table))
+    },
+    columns: "id, a, token",
+  },
+  {
+    name: "a bit column added with a default, then its default changed, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1), (2, 2)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} ADD COLUMN flag BIT(1) NOT NULL DEFAULT b'0'".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ALTER COLUMN flag SET DEFAULT b'1'".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a) VALUES (90, 9)".replaceAll('{t}', table))
+    },
+    columns: "id, a, flag + 0",
+  },
+  {
+    name: "a table converted to another collation, then an index added after the mirror restarted",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, c VARCHAR(20) NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 'plain'), (2, 'two')"],
+    first: {
+      run: async (table) => {
+        await sql("ALTER TABLE {t} CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin".replaceAll('{t}', table))
+      },
+      columns: "id, c",
+    },
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} ADD INDEX ix_c (c)".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, c) VALUES (50, 'Café')".replaceAll('{t}', table))
+    },
+    columns: "id, c",
+    recopies: false,
+  },
 ]
 
 
 /// Random migrations: a seeded sequence of two to four column changes with
-/// rows written between them, all made while the mirror is down, compared
-/// with the source afterwards. The listed scenarios are the shapes someone
-/// thought of; these are the ones nobody did.
+/// rows written, changed and deleted between them, compared with the source
+/// afterwards. The listed scenarios are the shapes someone thought of; these
+/// are the ones nobody did.
+///
+/// Half of them run while the mirror is down, so every statement is pending
+/// when the first is read; only the rows are judged there. The other half
+/// run on a live mirror that has read each statement before the next one
+/// runs. There a statement the mirror can take in place has to be taken in
+/// place: a mirror that copied every table again would match the source
+/// too, and pass a check of rows alone.
+///
 /// `PINTAIL_MIGRATIONS_GENERATED` sets how many (0 turns them off) and
-/// `PINTAIL_MIGRATIONS_SEED` the seed, which each scenario's name carries.
+/// `PINTAIL_MIGRATIONS_SEED` the seed, which every case's name carries.
 const GENERATED = Number(process.env.PINTAIL_MIGRATIONS_GENERATED ?? 24)
 const GENERATED_SEED = Number(process.env.PINTAIL_MIGRATIONS_SEED ?? 1222)
 
-type Kind = 'int' | 'bigint' | 'varchar20' | 'varchar40' | 'decimal2' | 'decimal0' | 'enum' | 'enumr' | 'dt0' | 'dt6'
+type Kind =
+  | 'int'
+  | 'bigint'
+  | 'uint'
+  | 'mediumint'
+  | 'varchar20'
+  | 'varchar40'
+  | 'decimal2'
+  | 'decimal0'
+  | 'enum'
+  | 'enumr'
+  | 'set'
+  | 'dt0'
+  | 'dt6'
+  | 'ts0'
 const DECLARE: Record<Kind, string> = {
   int: 'INT NULL',
   bigint: 'BIGINT NULL',
+  uint: 'INT UNSIGNED NULL',
+  mediumint: 'MEDIUMINT NULL',
   varchar20: 'VARCHAR(20) NULL',
   varchar40: 'VARCHAR(40) NULL',
   decimal2: 'DECIMAL(10,2) NULL',
   decimal0: 'DECIMAL(10,0) NULL',
   enum: "ENUM('p','q','r') NULL",
   enumr: "ENUM('r','q','p') NULL",
+  set: "SET('a','b','c') NULL",
   dt0: 'DATETIME NULL',
   dt6: 'DATETIME(6) NULL',
+  ts0: 'TIMESTAMP NULL',
 }
 /// The declarations a column may move to: within its family, so the rows
 /// written before and after both fit.
 const NEXT: Record<Kind, Kind[]> = {
-  int: ['bigint'],
+  int: ['bigint', 'mediumint'],
   bigint: ['int'],
+  uint: ['bigint'],
+  mediumint: ['int'],
   varchar20: ['varchar40'],
   varchar40: ['varchar20'],
   decimal2: ['decimal0'],
   decimal0: ['decimal2'],
   enum: ['enumr', 'varchar20'],
   enumr: ['enum'],
+  set: ['varchar40'],
   dt0: ['dt6'],
   dt6: ['dt0'],
+  ts0: ['dt0'],
 }
+/// Changes a caught-up mirror may answer with a copy rather than in place:
+/// the source rewrote stored values (a scale or fraction dropped, a value
+/// that no longer fits), or the change reads more than this declaration
+/// (a TIMESTAMP made a DATETIME).
+const MAY_RECOPY = new Set([
+  'decimal2>decimal0',
+  'dt6>dt0',
+  'ts0>dt0',
+  'int>mediumint',
+  'bigint>int',
+  'varchar40>varchar20',
+  'uint>bigint',
+  'set>varchar40',
+])
 
-function seeded(seed: number) {
-  let state = seed >>> 0
+/// A 32-bit mix of the seed and the case number, so neighbouring cases
+/// draw unrelated sequences.
+function mixed(seed: number, index: number) {
+  let state = (Math.imul(seed ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(index + 1, 0xc2b2ae35)) >>> 0
   return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
-    return state / 2 ** 32
+    state = (state + 0x6d2b79f5) >>> 0
+    let value = state
+    value = Math.imul(value ^ (value >>> 15), value | 1)
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61)
+    return ((value ^ (value >>> 14)) >>> 0) / 2 ** 32
   }
 }
 
@@ -1737,7 +1875,10 @@ function literal(kind: Kind, next: () => number, id: number): string {
   switch (kind) {
     case 'int':
     case 'bigint':
+    case 'mediumint':
       return String(Math.floor(next() * 2000) - 1000)
+    case 'uint':
+      return String(Math.floor(next() * 2000))
     case 'varchar20':
     case 'varchar40':
       return `'v${id}-${Math.floor(next() * 1000)}'`
@@ -1747,27 +1888,45 @@ function literal(kind: Kind, next: () => number, id: number): string {
     case 'enum':
     case 'enumr':
       return `'${['p', 'q', 'r'][Math.floor(next() * 3)]}'`
+    case 'set':
+      return `'${['a', 'b', 'a,c', 'b,c'][Math.floor(next() * 4)]}'`
     case 'dt0':
     case 'dt6':
+    case 'ts0':
       return `'2026-0${1 + Math.floor(next() * 9)}-1${Math.floor(next() * 9)} 10:00:0${Math.floor(next() * 9)}.${String(Math.floor(next() * 999999)).padStart(6, '0')}'`
   }
 }
 
 function generatedScenario(index: number): Scenario {
-  const next = seeded(GENERATED_SEED * 1000 + index)
+  const next = mixed(GENERATED_SEED, index)
   const pick = <T>(items: T[]): T => items[Math.floor(next() * items.length)]
+  const live = index % 2 === 1
   const kinds = Object.keys(DECLARE) as Kind[]
-  let columns: Array<{ name: string; kind: Kind }> = ['a', 'b', 'c'].map((name) => ({ name, kind: pick(kinds) }))
+  let columns: Array<{ name: string; kind: Kind; indexed?: boolean }> = ['a', 'b', 'c'].map((name) => ({
+    name,
+    kind: pick(kinds),
+  }))
   const initial = columns.map((column) => ({ ...column }))
+  // Names the table has had, so a later one may come back to an old name.
+  const gone: string[] = []
   let fresh = 0
   let row = 100
-  const statements: string[] = []
-  const insert = () => {
+  let mayRecopy = false
+  // Each step: the statements of one change, and the columns the table has
+  // once it is done.
+  const steps: Array<{ statements: string[]; columns: string }> = []
+  const shape = () => ['id', ...columns.map((column) => column.name)].join(', ')
+  const writes = (): string[] => {
+    const statements: string[] = []
     row += 1
     statements.push(
       `INSERT INTO {t} (id, ${columns.map((column) => column.name).join(', ')}) ` +
         `VALUES (${row}, ${columns.map((column) => literal(column.kind, next, row)).join(', ')})`,
     )
+    const changed = pick(columns)
+    if (next() < 0.5) statements.push(`UPDATE {t} SET ${changed.name} = ${literal(changed.kind, next, row)} WHERE id = 2`)
+    if (next() < 0.2) statements.push(`DELETE FROM {t} WHERE id = ${row - 1}`)
+    return statements
   }
   const position = (moved?: { name: string }) => {
     const others = columns.filter((column) => column !== moved)
@@ -1776,58 +1935,108 @@ function generatedScenario(index: number): Scenario {
     if (roll < 0.3 && others.length > 0) return ` AFTER ${pick(others).name}`
     return ''
   }
+  let reuse = true
+  const newName = () => {
+    fresh += 1
+    // An old name now and then: one a column had before it was dropped or
+    // renamed away.
+    return reuse && gone.length > 0 && next() < 0.3
+      ? gone.splice(Math.floor(next() * gone.length), 1)[0]
+      : `n${fresh}`
+  }
+  // One clause, applied to the model of the table.
+  const clause = (): string | undefined => {
+    const choice = Math.floor(next() * 8)
+    const target = pick(columns)
+    if (choice === 0) {
+      const column = { name: newName(), kind: pick(kinds) }
+      const withDefault = column.kind === 'int' && next() < 0.5 ? ' DEFAULT 7' : ''
+      columns.push(column)
+      return `ADD COLUMN ${column.name} ${DECLARE[column.kind]}${withDefault}${position(column)}`
+    }
+    if (choice === 1 && columns.length > 1) {
+      columns = columns.filter((column) => column !== target)
+      gone.push(target.name)
+      return `DROP COLUMN ${target.name}`
+    }
+    if (choice === 2 || choice === 7) {
+      const from = target.kind
+      target.kind = pick(NEXT[target.kind])
+      if (MAY_RECOPY.has(`${from}>${target.kind}`)) mayRecopy = true
+      return `MODIFY ${target.name} ${DECLARE[target.kind]}${choice === 2 ? position(target) : ''}`
+    }
+    if (choice === 3 || choice === 4) {
+      const name = newName()
+      if (target.indexed) mayRecopy = true
+      gone.push(target.name)
+      const from = target.name
+      target.name = name
+      return choice === 3
+        ? `CHANGE ${from} ${name} ${DECLARE[target.kind]}`
+        : `RENAME COLUMN ${from} TO ${name}`
+    }
+    if (choice === 5) {
+      target.indexed = true
+      fresh += 1
+      return `ADD INDEX ix_${fresh} (${target.name})`
+    }
+    return 'CONVERT TO CHARACTER SET utf8mb4'
+  }
   const changes = 2 + Math.floor(next() * 3)
   for (let change = 0; change < changes; change += 1) {
-    const choice = Math.floor(next() * 7)
-    const target = pick(columns)
-    fresh += 1
-    if (choice === 0) {
-      const column = { name: `n${fresh}`, kind: pick(kinds) }
-      const withDefault = column.kind === 'int' && next() < 0.5 ? ' DEFAULT 7' : ''
-      statements.push(`ALTER TABLE {t} ADD COLUMN ${column.name} ${DECLARE[column.kind]}${withDefault}${position()}`)
-      columns.push(column)
-    } else if (choice === 1 && columns.length > 1) {
-      statements.push(`ALTER TABLE {t} DROP COLUMN ${target.name}`)
-      columns = columns.filter((column) => column !== target)
-    } else if (choice === 2) {
-      target.kind = pick(NEXT[target.kind])
-      statements.push(`ALTER TABLE {t} MODIFY ${target.name} ${DECLARE[target.kind]}${position(target)}`)
-    } else if (choice === 3) {
-      const name = `r${fresh}`
-      statements.push(`ALTER TABLE {t} CHANGE ${target.name} ${name} ${DECLARE[target.kind]}`)
-      target.name = name
-    } else if (choice === 4) {
-      const name = `r${fresh}`
-      statements.push(`ALTER TABLE {t} RENAME COLUMN ${target.name} TO ${name}`)
-      target.name = name
-    } else if (choice === 5) {
-      statements.push(`ALTER TABLE {t} ADD INDEX ix_${fresh} (${target.name})`)
-    } else {
-      target.kind = pick(NEXT[target.kind])
-      statements.push(`ALTER TABLE {t} MODIFY ${target.name} ${DECLARE[target.kind]}`)
+    // Now and then two clauses in one statement: a name the first frees is
+    // then not taken by the second, which the source would refuse.
+    const clauses = [clause()]
+    if (next() < 0.25 && !clauses[0]!.startsWith('CONVERT')) {
+      // The second clause may neither free a name nor take one the first
+      // freed: the source refuses some of those, and a column added again
+      // under a name the same statement drops is copied again by design.
+      const saved = { columns: columns.map((column) => ({ ...column })), gone: [...gone], mayRecopy }
+      reuse = false
+      const second = clause()
+      reuse = true
+      if (second && !second.startsWith('CONVERT') && gone.length === saved.gone.length) {
+        clauses.push(second)
+      } else {
+        columns = saved.columns
+        gone.splice(0, gone.length, ...saved.gone)
+        mayRecopy = saved.mayRecopy
+      }
     }
-    if (next() < 0.8) insert()
+    // Two kinds of column change in one statement are copied again by
+    // design, and MariaDB's catalogue spells defaults in a form an added
+    // column's fill does not read.
+    if (clauses.length > 1 || (FLAVOR === 'mariadb' && clauses.some((text) => text!.startsWith('ADD COLUMN')))) {
+      mayRecopy = true
+    }
+    const statement = `ALTER TABLE {t} ${clauses.filter(Boolean).join(', ')}`
+    steps.push({ statements: [statement, ...(next() < 0.8 ? writes() : [])], columns: shape() })
   }
-  insert()
-  const seedRows = [1, 2].map(
-    (id) => `(${id}, ${initial.map((column) => literal(column.kind, next, id)).join(', ')})`,
-  )
-  const alters = statements
+  steps.push({ statements: writes(), columns: shape() })
+  const seedRows = [1, 2].map((id) => `(${id}, ${initial.map((column) => literal(column.kind, next, id)).join(', ')})`)
+  const alters = steps
+    .flatMap((step) => step.statements)
     .filter((statement) => statement.startsWith('ALTER'))
     .map((statement) => statement.replace('ALTER TABLE {t} ', ''))
   return {
-    name: `generated migration ${GENERATED_SEED}/${index}: ${alters.join('; ')}`,
+    name:
+      `generated ${live ? 'live' : 'pending'} migration ${GENERATED_SEED}/${index}: ` +
+      `${alters.join('; ')}`,
     setup: [
       `CREATE TABLE {t} (id INT PRIMARY KEY, ${initial.map((column) => `${column.name} ${DECLARE[column.kind]}`).join(', ')}) ` +
         'DEFAULT CHARACTER SET utf8mb4',
       `INSERT INTO {t} (id, ${initial.map((column) => column.name).join(', ')}) VALUES ${seedRows.join(', ')}`,
     ],
-    downtime: true,
+    downtime: !live,
     run: async (table) => {
-      for (const statement of statements) await sql(statement.replaceAll('{t}', table))
+      for (const step of steps) {
+        for (const statement of step.statements) await sql(statement.replaceAll('{t}', table))
+        // Live: the mirror reads each change before the next one runs.
+        if (live) await converge(table, step.columns)
+      }
     },
-    // The columns the table ends with, in the order compared.
-    columns: ['id', ...columns.map((column) => column.name)].join(', '),
+    columns: shape(),
+    recopies: live && !mayRecopy ? false : undefined,
   }
 }
 
