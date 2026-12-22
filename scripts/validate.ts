@@ -315,6 +315,19 @@ const STAGES: Stage[] = [
     cwd: join(repository, 'tests', 'e2e'),
   },
   {
+    // Data directories written by released images, opened by this tree's
+    // image through the shipped compose file: nothing lost, no recopy, every
+    // table equal to MySQL, and the documented rollback proven. Every other
+    // gate starts from an empty directory, which no upgrade does.
+    name: 'upgrade',
+    remote: true,
+    timeoutMinutes: 45,
+    // Builds the image in silence before the first arm starts.
+    stallMinutes: 30,
+    command: ['bash', '-c', 'bun install --frozen-lockfile && bun run upgrade.ts'],
+    cwd: join(repository, 'tests', 'e2e'),
+  },
+  {
     // The second-major MySQL leg: the same full gate against mysql:8.0 on
     // a fresh container (never the keep-container, whose state belongs to
     // the primary leg). Banks its own ledger (results-mysql80.md). Part of

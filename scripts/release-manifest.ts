@@ -41,7 +41,7 @@ export interface Profile {
 
 const RC_STAGES = [
   'fmt', 'typecheck', 'unit', 'parser-corpus', 'oracle', 'parity-replay', 'mtr', 'mtr-replica',
-  'e2e', 'e2e-mysql80', 'migrations', 'browser', 'compose', 'bi-clients',
+  'e2e', 'e2e-mysql80', 'migrations', 'upgrade', 'browser', 'compose', 'bi-clients',
 ]
 
 /// The owner's release policy, written down. A run says which of these it
@@ -68,7 +68,7 @@ export const PROFILES: Record<string, Profile> = {
   /// rather than by omission.
   rc: {
     stages: RC_STAGES,
-    claim: 'rc correctness gates passed, on both MySQL majors the release claims to cover, schema migrations included',
+    claim: 'rc correctness gates passed, on both MySQL majors the release claims to cover, schema migrations and upgrades from released versions included',
     caveats: [
       'Benchmark evidence is NOT regenerated: an rc ships the previous',
       'stable release\'s numbers, so the freshness gate is not part of this',
@@ -157,6 +157,7 @@ const RC_SHARDS: Shard[] = [
   { name: 'e2e', stages: ['e2e'] },
   { name: 'e2e80', stages: ['e2e-mysql80'] },
   { name: 'migr', stages: ['migrations'] },
+  { name: 'upgrade', stages: ['upgrade'] },
   { name: 'browser', stages: ['browser', 'bi-clients'] },
   { name: 'compose', stages: ['compose'] },
   { name: 'parity', stages: ['parity-replay'] },
