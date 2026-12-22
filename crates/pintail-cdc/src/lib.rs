@@ -725,16 +725,22 @@ async fn run_cdc_inner(
                 |mark| fence::load(&metadata, mark, database_id, &target_indexes, &position);
             [marks(CopyMark::Holds)?, marks(CopyMark::ReadTo)?]
         };
-        if !snapshot_fences.is_empty() {
+        if !(snapshot_fences.is_empty() && read_to.is_empty()) {
             let end = source_log_end(pool, database_id, options.stream_stall, &position).await;
-            recopy_where_the_fence_is_lost(
-                &metadata,
-                database_id,
-                &targets,
-                &mut snapshot_fences,
-                &mut blocked_targets,
-                |fence| fence.lost(position.kind, end.as_ref()),
-            )?;
+            for (mark, marks) in [
+                (CopyMark::Holds, &mut snapshot_fences),
+                (CopyMark::ReadTo, &mut read_to),
+            ] {
+                recopy_where_the_fence_is_lost(
+                    &metadata,
+                    database_id,
+                    &targets,
+                    mark,
+                    marks,
+                    &mut blocked_targets,
+                    |fence| fence.lost(position.kind, end.as_ref()),
+                )?;
+            }
         }
         // A full copy above may have left tables behind, flagged.
         blocked_targets.extend(
@@ -3318,6 +3324,7 @@ fn recopy_where_the_fence_is_lost(
     metadata: &MetaStore,
     database_id: &str,
     targets: &[CdcTarget],
+    mark: CopyMark,
     fences: &mut Fences,
     blocked_targets: &mut BTreeSet<usize>,
     lost: impl Fn(&Fence) -> Option<String>,
@@ -3329,7 +3336,7 @@ fn recopy_where_the_fence_is_lost(
     for (index, reason) in reasons {
         let name = &targets[index].source.name;
         owe_copy(metadata, database_id, name, index, blocked_targets, &reason)?;
-        metadata.clear_copy_mark(CopyMark::Holds, database_id, name)?;
+        metadata.clear_copy_mark(mark, database_id, name)?;
         fences.remove(&index);
     }
     Ok(())
