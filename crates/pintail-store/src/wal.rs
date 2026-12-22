@@ -39,6 +39,7 @@ pub(crate) struct Wal {
     fail_append_after_bytes: Option<usize>,
 }
 
+#[derive(Default)]
 pub(crate) struct Recovery {
     pub(crate) batches: Vec<RecoveredBatch>,
     pub(crate) last_sequence: u64,
@@ -75,42 +76,82 @@ pub(crate) struct WalColumn {
     pub(crate) data_type: DataType,
 }
 
-impl Wal {
-    pub(crate) fn open(path: &Path, sync_policy: WalSync) -> Result<(Self, Recovery), StoreError> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| StoreError::io(format!("open WAL {}", path.display()), error))?;
+/// A log read by a writer that has not made sure yet that it is its own to
+/// change.
+pub(crate) struct FoundLog {
+    /// `None` where there is no log.
+    file: Option<File>,
+    /// Where the complete records end, when something torn follows them.
+    torn_after: Option<u64>,
+}
 
-        if file
-            .metadata()
-            .map_err(|error| StoreError::io("inspect WAL", error))?
-            .len()
-            == 0
-        {
+impl FoundLog {
+    /// Reads the log at `path` and changes nothing: it creates none, and
+    /// leaves a torn tail where it is.
+    pub(crate) fn look(path: &Path) -> Result<(Self, Recovery), StoreError> {
+        let opened = OpenOptions::new().read(true).write(true).open(path);
+        let mut file = match opened {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(StoreError::io(
+                    format!("open WAL {}", path.display()),
+                    error,
+                ));
+            }
+        };
+        let length = match &file {
+            Some(file) => file
+                .metadata()
+                .map_err(|error| StoreError::io("inspect WAL", error))?
+                .len(),
+            None => 0,
+        };
+        let (recovery, torn_after) = match &mut file {
+            Some(file) if length > 0 => read_records(file)?,
+            _ => (Recovery::default(), None),
+        };
+        Ok((Self { file, torn_after }, recovery))
+    }
+
+    /// Makes the log ready for appends: cuts off a torn tail, and starts the
+    /// log at `path` where there was none.
+    pub(crate) fn take(self, path: &Path, sync_policy: WalSync) -> Result<Wal, StoreError> {
+        let mut file = match self.file {
+            Some(file) => file,
+            None => OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|error| StoreError::io(format!("open WAL {}", path.display()), error))?,
+        };
+        cut_torn_tail(&file, self.torn_after)?;
+        let mut end = file
+            .seek(SeekFrom::End(0))
+            .map_err(|error| StoreError::io("seek to WAL end", error))?;
+        if end == 0 {
             file.write_all(MAGIC)
                 .and_then(|()| file.write_all(&[FORMAT_VERSION]))
                 .and_then(|()| file.sync_all())
                 .map_err(|error| StoreError::io("initialize WAL", error))?;
+            end = HEADER_LENGTH as u64;
         }
+        Ok(Wal {
+            file,
+            sync_policy,
+            unsynced: end > HEADER_LENGTH as u64,
+            #[cfg(test)]
+            fail_append_after_bytes: None,
+        })
+    }
+}
 
-        let recovery = recover(&mut file, true)?;
-        let end = file
-            .seek(SeekFrom::End(0))
-            .map_err(|error| StoreError::io("seek to WAL end", error))?;
-        Ok((
-            Self {
-                file,
-                sync_policy,
-                unsynced: end > HEADER_LENGTH as u64,
-                #[cfg(test)]
-                fail_append_after_bytes: None,
-            },
-            recovery,
-        ))
+impl Wal {
+    pub(crate) fn open(path: &Path, sync_policy: WalSync) -> Result<(Self, Recovery), StoreError> {
+        let (found, recovery) = FoundLog::look(path)?;
+        Ok((found.take(path, sync_policy)?, recovery))
     }
 
     pub(crate) fn append(
@@ -293,11 +334,7 @@ pub(crate) fn recover_read_only(path: &Path) -> Result<Recovery, StoreError> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Recovery {
-                batches: Vec::new(),
-                last_sequence: 0,
-                last_commit: None,
-            });
+            return Ok(Recovery::default());
         }
         Err(error) => {
             return Err(StoreError::io(
@@ -306,7 +343,7 @@ pub(crate) fn recover_read_only(path: &Path) -> Result<Recovery, StoreError> {
             ));
         }
     };
-    recover(&mut file, false)
+    Ok(read_records(&mut file)?.0)
 }
 
 #[cfg(test)]
@@ -454,7 +491,9 @@ fn decode_data_type(tag: u8) -> Result<DataType, String> {
 }
 
 #[allow(clippy::too_many_lines)] // one linear record walk
-fn recover(file: &mut File, truncate_torn_tail: bool) -> Result<Recovery, StoreError> {
+/// The log's complete records, and where they end when something torn
+/// follows them.
+fn read_records(file: &mut File) -> Result<(Recovery, Option<u64>), StoreError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|error| StoreError::io("seek to WAL start", error))?;
     let mut bytes = Vec::new();
@@ -552,17 +591,22 @@ fn recover(file: &mut File, truncate_torn_tail: bool) -> Result<Recovery, StoreE
         valid_length = position;
     }
 
-    if truncate_torn_tail && valid_length != bytes.len() {
-        file.set_len(valid_length as u64)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| StoreError::io("truncate torn WAL tail", error))?;
-    }
-
-    Ok(Recovery {
+    let torn_after = (valid_length != bytes.len()).then_some(valid_length as u64);
+    let recovery = Recovery {
         batches,
         last_sequence,
         last_commit,
-    })
+    };
+    Ok((recovery, torn_after))
+}
+
+fn cut_torn_tail(file: &File, torn_after: Option<u64>) -> Result<(), StoreError> {
+    let Some(length) = torn_after else {
+        return Ok(());
+    };
+    file.set_len(length)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| StoreError::io("truncate torn WAL tail", error))
 }
 
 #[cfg(test)]
@@ -574,7 +618,9 @@ mod tests {
 
     use crate::{StoreError, store::WalSync};
 
-    use super::{FORMAT_VERSION, MAGIC, Wal, encode_batch, recover, write_record};
+    use super::{
+        FORMAT_VERSION, MAGIC, Wal, cut_torn_tail, encode_batch, read_records, write_record,
+    };
 
     #[test]
     fn disk_full_during_wal_append_leaves_the_prior_complete_prefix() {
@@ -607,7 +653,8 @@ mod tests {
         let mut file = tempfile::tempfile().expect("temporary WAL");
         file.write_all(&bytes).expect("write simulated WAL");
         file.seek(SeekFrom::Start(0)).expect("seek WAL");
-        let recovery = recover(&mut file, true).expect("recover complete prefix");
+        let (recovery, torn_after) = read_records(&mut file).expect("recover complete prefix");
+        cut_torn_tail(&file, torn_after).expect("recover complete prefix");
         assert_eq!(recovery.batches.len(), 1);
         assert_eq!(recovery.batches[0].sequence, 1);
         assert_eq!(
@@ -663,7 +710,8 @@ mod tests {
 
         let mut file = tempfile::tempfile().expect("temporary WAL");
         file.write_all(&bytes).expect("write simulated WAL");
-        let recovery = recover(&mut file, true).expect("the long record replays");
+        let (recovery, torn_after) = read_records(&mut file).expect("the long record replays");
+        cut_torn_tail(&file, torn_after).expect("the long record replays");
         assert_eq!(recovery.batches.len(), 1);
         assert_eq!(recovery.last_sequence, 1);
         assert_eq!(

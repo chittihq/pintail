@@ -46,7 +46,7 @@ use crate::{
     memtable::Memtable,
     publication::Publisher,
     segment,
-    wal::{RecoveredBatch, Wal, WalColumn},
+    wal::{FoundLog, RecoveredBatch, Wal, WalColumn},
 };
 
 const WAL_FILE: &str = "table.wal";
@@ -582,44 +582,34 @@ pub fn columns_with_null_rows_at_rest(
     manifest::columns_with_null_rows_at_rest(directory, column_ids)
 }
 
+/// How often an open starts over because the table changed under it.
+const OPEN_ATTEMPTS: usize = 8;
+
 /// Reads what a writer opening the table at `directory` starts from: its
-/// manifest, every segment of it verified, and its log. All of one table: a
-/// directory replaced while they were read is read again from the start.
+/// manifest, every segment of it verified, and its log. Changes nothing, so
+/// a caller that finds the directory replaced meanwhile can let go of it.
 fn read_verified(
     directory: &Path,
     wal_path: &Path,
     schema: &TableSchema,
-    wal_sync: WalSync,
-) -> Result<(Arc<Manifest>, Wal, crate::wal::Recovery), StoreError> {
-    for _ in 0..8 {
-        let lineage = crate::publication::lineage(directory);
-        let manifest = manifest::load(directory, schema)?;
-        let verification = if manifest.schema_version < schema.version() {
-            manifest
-                .segments
-                .iter()
-                .try_for_each(|meta| segment::read(directory, meta, schema).map(drop))
-        } else {
-            segment::verify_all(directory, &manifest.segments, schema, lineage)
-        };
-        if let Err(error) = verification {
-            if crate::publication::lineage(directory) != lineage {
-                continue;
-            }
-            return Err(error);
+) -> Result<(Arc<Manifest>, FoundLog, crate::wal::Recovery), StoreError> {
+    #[cfg(test)]
+    snapshot::reached(snapshot::OpenStep::Claimed);
+    let lineage = crate::publication::lineage(directory);
+    let manifest = manifest::load(directory, schema)?;
+    if manifest.schema_version < schema.version() {
+        for meta in &manifest.segments {
+            segment::read(directory, meta, schema)?;
         }
-        #[cfg(test)]
-        if let Some(interruption) = snapshot::BEFORE_THE_LOG.take() {
-            interruption();
-        }
-        let (wal, recovery) = Wal::open(wal_path, wal_sync)?;
-        if crate::publication::lineage(directory) == lineage {
-            return Ok((manifest, wal, recovery));
-        }
+    } else {
+        segment::verify_all(directory, &manifest.segments, schema, lineage)?;
     }
-    Err(StoreError::FormatLimit(
-        "table directory was replaced during eight writer-open attempts".to_owned(),
-    ))
+    #[cfg(test)]
+    snapshot::reached(snapshot::OpenStep::ManifestRead);
+    let (log, recovery) = FoundLog::look(wal_path)?;
+    #[cfg(test)]
+    snapshot::reached(snapshot::OpenStep::LogRead);
+    Ok((manifest, log, recovery))
 }
 
 /// A table's log is cut back only after a manifest naming the flushed rows is
@@ -750,7 +740,7 @@ impl TableStore {
         Self::open_with_wal(&directory, &wal_path, 0, schema, options, true)
     }
 
-    #[allow(clippy::too_many_lines)] // one linear recovery sequence
+    #[allow(clippy::needless_pass_by_value)] // each attempt keeps its own
     pub(crate) fn open_with_wal(
         directory: &Path,
         wal_path: &Path,
@@ -764,9 +754,41 @@ impl TableStore {
             .map_err(|error| StoreError::io("create table directory", error))?;
         let directory = std::fs::canonicalize(directory)
             .map_err(|error| StoreError::io("canonicalize table directory", error))?;
+        // A directory replaced while it was being opened is let go of, its
+        // lock included, and the one in its place opened from the start.
+        for _ in 0..OPEN_ATTEMPTS {
+            if let Some(opened) = Self::open_claimed(
+                &directory,
+                wal_path,
+                table_id,
+                &schema,
+                options,
+                truncate_wal_on_flush,
+            )? {
+                return Ok(opened);
+            }
+        }
+        Err(StoreError::FormatLimit(format!(
+            "table directory was replaced during {OPEN_ATTEMPTS} writer-open attempts"
+        )))
+    }
 
+    /// One attempt at an open: `None` when the directory was replaced while
+    /// it was read. The lock, the manifest and the log are of one directory
+    /// before anything is written or removed: each is read by its name while
+    /// the lock file is held open, and the lock file still being the one
+    /// under its name says no other directory took this one's place.
+    #[allow(clippy::too_many_lines)] // one linear recovery sequence
+    fn open_claimed(
+        directory: &Path,
+        wal_path: &Path,
+        table_id: u64,
+        schema: &TableSchema,
+        options: StoreOptions,
+        truncate_wal_on_flush: bool,
+    ) -> Result<Option<Self>, StoreError> {
         let lock_path = directory.join(WRITER_LOCK_FILE);
-        let publication = Publisher::claim(&directory, &lock_path, || {
+        let publication = Publisher::claim(directory, &lock_path, || {
             let writer_lock = open_lock(&lock_path)?;
             lock_writer(&writer_lock, "lock table writer")?;
             Ok(writer_lock)
@@ -779,14 +801,19 @@ impl TableStore {
         let opening = publication.publishing();
         let mut changed = false;
 
-        let (mut manifest, mut wal, mut recovery) =
-            read_verified(&directory, wal_path, &schema, options.wal_sync)?;
+        let read = read_verified(directory, wal_path, schema);
+        if !publication.holds(&lock_path) {
+            // Whatever was read, or failed to be, may be of two tables.
+            return Ok(None);
+        }
+        let (mut manifest, log, mut recovery) = read?;
+        let mut wal = log.take(wal_path, options.wal_sync)?;
         let schema_upgrade = manifest.schema_version < schema.version();
-        refuse_a_lost_manifest(&directory, truncate_wal_on_flush, &recovery, table_id)?;
-        if collapse_identical_segments(&directory, &mut manifest)? {
+        refuse_a_lost_manifest(directory, truncate_wal_on_flush, &recovery, table_id)?;
+        if collapse_identical_segments(directory, &mut manifest)? {
             changed = true;
         }
-        remove_orphan_segments(&directory, &manifest)?;
+        remove_orphan_segments(directory, &manifest)?;
         let mut commit_version = manifest.committed_version;
         if options.transactional {
             // Rows after the last commit record were never acknowledged;
@@ -831,7 +858,7 @@ impl TableStore {
                 continue;
             }
             for row in rows {
-                let row = adapt_recovered_row(&schema, &columns, &row)?;
+                let row = adapt_recovered_row(schema, &columns, &row)?;
                 memtable.apply(&row);
             }
         }
@@ -844,9 +871,9 @@ impl TableStore {
         }
         if schema_upgrade {
             changed = true;
-            publish_schema_upgrade(&directory, &mut manifest, &schema)?;
+            publish_schema_upgrade(directory, &mut manifest, schema)?;
         }
-        let next_append_row_id = find_next_append_row_id(&manifest, &schema, &memtable)?;
+        let next_append_row_id = find_next_append_row_id(&manifest, schema, &memtable)?;
         if !options.transactional {
             // A replicated table keeps here the highest row version it has
             // ever flushed: a merge that drops a delete takes the delete's
@@ -862,11 +889,11 @@ impl TableStore {
             opening.unchanged();
         }
 
-        Ok(Self {
+        Ok(Some(Self {
             publication,
             instance: STORE_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            directory,
-            schema,
+            directory: directory.to_path_buf(),
+            schema: schema.clone(),
             options,
             wal,
             memtable,
@@ -883,7 +910,7 @@ impl TableStore {
             merges_behind: false,
             staged: Vec::new(),
             staged_ids: 0..0,
-        })
+        }))
     }
 
     /// The highest committed local-transaction version.

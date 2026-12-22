@@ -2,6 +2,7 @@
 //! must notice all the same: a manifest another table's files brought, one
 //! damaged on disk, a commit made a moment ago.
 
+use super::snapshot::OpenStep;
 use super::*;
 use pintail_types::{Column, DataType, Value};
 
@@ -205,9 +206,9 @@ fn a_flush_between_the_manifest_and_the_log_is_not_missed() {
     // The writer stays open: the lineage says nothing of a flush.
     let table = std::rc::Rc::new(std::cell::RefCell::new(table));
     let writer = std::rc::Rc::clone(&table);
-    snapshot::BEFORE_THE_LOG.set(Some(Box::new(move || {
+    once_at(OpenStep::ManifestRead, move || {
         writer.borrow_mut().flush().unwrap();
-    })));
+    });
     assert_eq!(read(scratch.path()).unwrap().len(), 9);
 }
 
@@ -530,75 +531,277 @@ fn a_whole_file_check_finds_a_byte_changed_anywhere() {
     }
 }
 
-/// Has `replacement` take the place of `live` in the middle of this
-/// thread's next open, once it has read the manifest and before the log.
-fn swap_before_the_log(live: &Path, replacement: &Path, announced: bool) {
-    let (live, replacement) = (live.to_path_buf(), replacement.to_path_buf());
-    snapshot::BEFORE_THE_LOG.set(Some(Box::new(move || {
-        std::fs::rename(&live, live.with_extension("retired")).unwrap();
-        std::fs::rename(&replacement, &live).unwrap();
-        if announced {
-            crate::publish_changes_under(&live);
+/// Runs `interruption` the first time this thread's next opens reach `step`.
+fn once_at(step: OpenStep, interruption: impl FnOnce() + 'static) {
+    let mut interruption = Some(interruption);
+    snapshot::AT_EACH_STEP.set(Some(Box::new(move |reached| {
+        if reached == step
+            && let Some(interruption) = interruption.take()
+        {
+            interruption();
         }
     })));
 }
 
-/// The table is copied again while a reader opens it, and the copy counts
-/// through the same generations: what the reader answers is all of the one
-/// or all of the other, never the old manifest with the new log.
-#[test]
-fn a_directory_swapped_between_the_manifest_and_the_log_is_read_whole() {
-    for announced in [false, true] {
-        let scratch = tempfile::tempdir().unwrap();
-        let (live, copy) = (scratch.path().join("live"), scratch.path().join("copy"));
-        for (directory, label) in [(&live, "old"), (&copy, "new")] {
-            let mut table = open(directory);
-            flush_segments(&mut table, 0, 3, label);
-            table.ingest(rows(6..9, label)).unwrap();
-        }
-        // With the lock held by nobody, and by this process throughout.
-        let writer = announced.then(|| open(&live));
-        TableSnapshot::open(&live, schema(1)).unwrap();
-        swap_before_the_log(&live, &copy, announced);
-        let after = TableSnapshot::open(&live, schema(1)).unwrap();
-        let rows = after.scan().unwrap();
-        assert_eq!(rows.len(), 9);
-        for row in rows {
-            assert_eq!(row.values()[1], Value::Utf8("new".into()));
-        }
-        // The rows come from the files; the aggregates, from the manifest.
-        let published = std::fs::read(live.join(manifest::FILE_NAME)).unwrap();
-        assert_eq!(manifest::encode(&after.manifest).unwrap(), published);
-        drop(writer);
+/// Puts `replacement` in the place of `live`, as a table copied again or
+/// restored gets a new directory.
+fn swap(live: &Path, replacement: &Path, announced: bool) {
+    std::fs::rename(live, live.with_extension("retired")).unwrap();
+    std::fs::rename(replacement, live).unwrap();
+    if announced {
+        crate::publish_changes_under(live);
     }
+}
+
+fn swap_at(step: OpenStep, live: &Path, replacement: &Path, announced: bool) {
+    let (live, replacement) = (live.to_path_buf(), replacement.to_path_buf());
+    once_at(step, move || swap(&live, &replacement, announced));
+}
+
+/// Two tables that went through the same generations, each with three
+/// segments and three rows in its log.
+fn two_tables(scratch: &Path) -> (PathBuf, PathBuf) {
+    let (live, copy) = (scratch.join("live"), scratch.join("copy"));
+    for (directory, label) in [(&live, "old"), (&copy, "new")] {
+        let mut table = open(directory);
+        flush_segments(&mut table, 0, 3, label);
+        table.ingest(rows(6..9, label)).unwrap();
+    }
+    (live, copy)
+}
+
+fn assert_all_of_the_new(found: &TableSnapshot) {
+    let rows = found.scan().unwrap();
+    assert_eq!(rows.len(), 9);
+    for row in rows {
+        assert_eq!(row.values()[1], Value::Utf8("new".into()));
+    }
+}
+
+const STEPS: [OpenStep; 4] = [
+    OpenStep::Claimed,
+    OpenStep::ManifestRead,
+    OpenStep::LogRead,
+    OpenStep::Compared,
+];
+
+/// The directory is replaced at any point of a reader's open, announced or
+/// not yet, with the lock held by nobody or by this process: the reader
+/// answers all of the new table, never the old manifest with the new log.
+#[test]
+fn a_reader_reads_one_directory_whenever_it_is_replaced() {
+    for step in STEPS {
+        for (announced, held) in [(false, false), (true, false), (false, true), (true, true)] {
+            let scratch = tempfile::tempdir().unwrap();
+            let (live, copy) = two_tables(scratch.path());
+            let writer = held.then(|| open(&live));
+            TableSnapshot::open(&live, schema(1)).unwrap();
+            swap_at(step, &live, &copy, announced);
+            let found = TableSnapshot::open(&live, schema(1)).unwrap();
+            assert_all_of_the_new(&found);
+            // The rows come from the files; the aggregates, from the
+            // manifest.
+            let published = std::fs::read(live.join(manifest::FILE_NAME)).unwrap();
+            assert_eq!(manifest::encode(&found.manifest).unwrap(), published);
+            drop(writer);
+        }
+    }
+}
+
+/// The same for a writer, which goes on to change what it opened: its lock
+/// is the new directory's, so a second writer is refused there and one on
+/// the old directory is not, and it removes and cuts nothing it has not
+/// claimed.
+#[test]
+fn a_writer_claims_the_directory_it_reads_whenever_it_is_replaced() {
+    for step in &STEPS[..3] {
+        for announced in [false, true] {
+            let scratch = tempfile::tempdir().unwrap();
+            let (live, copy) = two_tables(scratch.path());
+            // The new table's writer was stopped inside a record.
+            let mut log = std::fs::read(copy.join(WAL_FILE)).unwrap();
+            log.extend([200, 0, 0, 0, 7]);
+            std::fs::write(copy.join(WAL_FILE), &log).unwrap();
+            let segments = segment_files(&copy);
+            let retired = live.with_extension("retired");
+            let (mut swapped, mut claims) = (false, 0);
+            let (step, path) = (*step, live.clone());
+            let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+            let claimed = std::rc::Rc::clone(&seen);
+            snapshot::AT_EACH_STEP.set(Some(Box::new(move |reached| {
+                if swapped {
+                    // Until the claim is on it, the new directory is as its
+                    // own writer left it.
+                    assert_eq!(std::fs::read(path.join(WAL_FILE)).unwrap(), log);
+                    assert_eq!(segment_files(&path), segments);
+                }
+                claims += u32::from(reached == OpenStep::Claimed);
+                claimed.set(claims);
+                if reached == step && !swapped {
+                    swapped = true;
+                    swap(&path, &copy, announced);
+                }
+            })));
+            let mut table = open(&live);
+            snapshot::AT_EACH_STEP.set(None);
+            assert_eq!(seen.get(), 2, "the whole open is made again");
+            assert_all_of_the_new(&table.snapshot());
+            assert!(matches!(
+                TableStore::open(&live, schema(1), options()),
+                Err(StoreError::WriterBusy)
+            ));
+            drop(open(&retired));
+            table.ingest(rows(9..11, "new")).unwrap();
+            table.flush().unwrap();
+            drop(table);
+            assert_eq!(read(&live).unwrap().len(), 11);
+            assert_eq!(read(&retired).unwrap().len(), 9);
+        }
+    }
+}
+
+fn segment_files(directory: &Path) -> std::collections::BTreeSet<std::ffi::OsString> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|end| end == "ptseg")
+        })
+        .collect()
+}
+
+/// A segment of the old manifest is not found among the new files, or the
+/// log under the name is one nobody can read: that is no fault of the table
+/// that is there by the time the open looks again.
+#[test]
+fn a_failure_in_the_middle_of_a_replacement_is_not_the_tables() {
+    let one_segment = |directory: &Path| {
+        let mut table = open(directory);
+        table.ingest(rows(0..6, "new")).unwrap();
+        table.flush().unwrap();
+        table.ingest(rows(6..9, "new")).unwrap();
+    };
+    // The files of a table replaced one by one keep the directory's number.
+    for whole in [true, false] {
+        let scratch = tempfile::tempdir().unwrap();
+        let (live, _) = two_tables(scratch.path());
+        let copy = scratch.path().join("smaller");
+        one_segment(&copy);
+        let path = live.clone();
+        once_at(OpenStep::Compared, move || {
+            if whole {
+                return swap(&path, &copy, false);
+            }
+            for name in segment_files(&path) {
+                std::fs::remove_file(path.join(name)).unwrap();
+            }
+            for name in segment_files(&copy) {
+                std::fs::rename(copy.join(&name), path.join(&name)).unwrap();
+            }
+            for name in [WAL_FILE, manifest::FILE_NAME] {
+                std::fs::rename(copy.join(name), path.join(name)).unwrap();
+            }
+        });
+        assert_all_of_the_new(&TableSnapshot::open(&live, schema(1)).unwrap());
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    let (live, good) = two_tables(scratch.path());
+    let bad = scratch.path().join("bad");
+    std::fs::create_dir(&bad).unwrap();
+    std::fs::write(bad.join(WAL_FILE), b"not a log at all").unwrap();
+    let mut replacements = vec![
+        (OpenStep::Claimed, good, "first"),
+        (OpenStep::ManifestRead, bad, "second"),
+    ];
+    let path = live.clone();
+    snapshot::AT_EACH_STEP.set(Some(Box::new(move |step| {
+        if replacements.last().is_some_and(|(at, ..)| *at == step) {
+            let (_, replacement, retired) = replacements.pop().unwrap();
+            std::fs::rename(&path, path.with_extension(retired)).unwrap();
+            std::fs::rename(replacement, &path).unwrap();
+        }
+    })));
+    assert_all_of_the_new(&open(&live).snapshot());
 }
 
 /// A backup restored over the table: the same manifest to the byte, over a
 /// segment that did not survive the copy. Reader and writer look at the
-/// files that are there now.
+/// files that are there now, announced or not.
 #[test]
 fn a_restored_directory_is_verified_even_under_the_same_manifest() {
-    for writer in [false, true] {
-        let scratch = tempfile::tempdir().unwrap();
-        let (live, copy) = (scratch.path().join("live"), scratch.path().join("copy"));
-        let mut table = open(&live);
-        flush_segments(&mut table, 0, 3, "a");
-        std::fs::create_dir(&copy).unwrap();
-        for entry in std::fs::read_dir(&live).unwrap() {
-            let entry = entry.unwrap();
-            std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
-        }
-        damage(&segment_path(&copy, &table, 1), FOOTER);
-        TableSnapshot::open(&live, schema(1)).unwrap();
-        if writer {
-            drop(table);
-            swap_before_the_log(&live, &copy, true);
-            assert!(TableStore::open(&live, schema(1), options()).is_err());
-        } else {
-            swap_before_the_log(&live, &copy, true);
-            assert!(TableSnapshot::open(&live, schema(1)).is_err());
+    for step in &STEPS[..3] {
+        for (writer, announced) in [(false, false), (false, true), (true, false), (true, true)] {
+            let scratch = tempfile::tempdir().unwrap();
+            let (live, copy) = (scratch.path().join("live"), scratch.path().join("copy"));
+            let mut table = open(&live);
+            flush_segments(&mut table, 0, 3, "a");
+            std::fs::create_dir(&copy).unwrap();
+            for entry in std::fs::read_dir(&live).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
+            }
+            damage(&segment_path(&copy, &table, 1), FOOTER);
+            TableSnapshot::open(&live, schema(1)).unwrap();
+            let kept = (!writer).then_some(table);
+            swap_at(*step, &live, &copy, announced);
+            let refused = if writer {
+                TableStore::open(&live, schema(1), options()).is_err()
+            } else {
+                TableSnapshot::open(&live, schema(1)).is_err()
+            };
+            assert!(refused, "{step:?} writer {writer} announced {announced}");
+            drop(kept);
         }
     }
+}
+
+/// A process keeps the locks of 512 tables at most, so with more tables
+/// than that a table's lock comes and goes under its readers. Nothing was
+/// published: no open starts over for it.
+#[test]
+fn locks_moving_between_many_tables_do_not_fail_an_open() {
+    let scratch = tempfile::tempdir().unwrap();
+    let live = std::fs::canonicalize(scratch.path()).unwrap().join("live");
+    let mut table = open(&live);
+    flush_segments(&mut table, 0, 3, "a");
+    table.ingest(rows(6..9, "a")).unwrap();
+    drop(table);
+    let others = (0..600)
+        .map(|index| {
+            let directory = live.with_file_name(format!("other-{index}"));
+            std::fs::create_dir(&directory).unwrap();
+            File::create(directory.join(super::WRITER_LOCK_FILE)).unwrap();
+            directory
+        })
+        .collect::<Vec<_>>();
+    let (steps, moves) = (
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+    let (step_count, move_count, path) = (steps.clone(), moves.clone(), live.clone());
+    snapshot::AT_EACH_STEP.set(Some(Box::new(move |_| {
+        step_count.set(step_count.get() + 1);
+        let before = crate::publication::lineage(&path);
+        if before.is_some() {
+            // The lease taken longest ago goes first, so it takes turns.
+            while crate::publication::lineage(&path).is_some() {
+                for other in &others {
+                    let _ = crate::publication::lease_unwritten(other);
+                }
+            }
+        } else {
+            let _ = crate::publication::lease_unwritten(&path);
+        }
+        move_count.set(move_count.get() + u32::from(crate::publication::lineage(&path) != before));
+    })));
+    for _ in 0..20 {
+        assert_eq!(read(&live).unwrap().len(), 9);
+    }
+    snapshot::AT_EACH_STEP.set(None);
+    assert_eq!((steps.get(), moves.get()), (80, 80), "each open once");
 }
 
 /// Another segment of the same length put under the name with the original's

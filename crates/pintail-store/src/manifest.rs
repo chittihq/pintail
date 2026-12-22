@@ -3,6 +3,7 @@ use std::{fs::OpenOptions, io::Write, path::Path, sync::Arc};
 use pintail_types::{KeyMode, TableSchema};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::file_identity::FileIdentity;
 use crate::{
     StoreError,
     codec::{Decoder, Encoder, decode_key, encode_key},
@@ -69,15 +70,19 @@ pub(crate) fn load(directory: &Path, schema: &TableSchema) -> Result<Arc<Manifes
     Ok(load_published(directory, schema)?.0)
 }
 
-/// [`load`], with the checksum of the file: two loads that answer the same
-/// one found the same manifest published. Generations do not tell that: a
-/// table copied again or restored counts through the same ones. `None`
-/// where nothing is published.
+/// Names one publication: the file it left and the checksum of its bytes.
+/// Generations do not: a table copied again or restored counts through the
+/// same ones. Nor does either half alone. A copy has the same bytes, and a
+/// file system gives a new file the number of one just removed.
+pub(crate) type Published = (FileIdentity, u64);
+
+/// [`load`], with what names the publication: two loads that answer the
+/// same found nothing published between them. `None` where nothing is.
 pub(crate) fn load_published(
     directory: &Path,
     schema: &TableSchema,
-) -> Result<(Arc<Manifest>, Option<u64>), StoreError> {
-    let Some((manifest, checksum)) = held::current(directory)? else {
+) -> Result<(Arc<Manifest>, Option<Published>), StoreError> {
+    let Some((manifest, published)) = held::current(directory)? else {
         return Ok((Arc::new(Manifest::empty(schema)), None));
     };
     if manifest.schema_version > schema.version() {
@@ -106,9 +111,9 @@ pub(crate) fn load_published(
         // own.
         let mut manifest = manifest.as_ref().clone();
         manifest.layer_index = crate::store::LayerIndexSlot::default();
-        return Ok((Arc::new(manifest), Some(checksum)));
+        return Ok((Arc::new(manifest), Some(published)));
     }
-    Ok((manifest, Some(checksum)))
+    Ok((manifest, Some(published)))
 }
 
 /// The published manifest of a table at rest, whichever way its directory

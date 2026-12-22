@@ -51,12 +51,66 @@ pub struct TableSnapshot {
     pub(super) estimated_bytes: usize,
 }
 
+/// Where an open of a table can be interrupted by a test.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OpenStep {
+    /// The writer lock is held, or the reader has the directory open.
+    Claimed,
+    ManifestRead,
+    LogRead,
+    /// A reader has compared what it read; the segments come next.
+    Compared,
+}
+
+#[cfg(test)]
+type Interruption = Box<dyn FnMut(OpenStep)>;
+
 #[cfg(test)]
 thread_local! {
-    /// Run once by this thread's next open, between the manifest and the
-    /// log.
-    pub(super) static BEFORE_THE_LOG: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    /// Run at each step of this thread's opens, but for those it makes
+    /// itself.
+    pub(super) static AT_EACH_STEP: std::cell::RefCell<Option<Interruption>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn reached(step: OpenStep) {
+    if let Some(mut interruption) = AT_EACH_STEP.take() {
+        interruption(step);
+        AT_EACH_STEP.set(Some(interruption));
+    }
+}
+
+/// A table directory as a reader found it. While it is held open no other
+/// directory can be given its number.
+struct FoundDirectory<'a> {
+    path: &'a Path,
+    #[cfg(unix)]
+    held: std::fs::File,
+}
+
+impl<'a> FoundDirectory<'a> {
+    fn at(path: &'a Path) -> Result<Self, StoreError> {
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            held: std::fs::File::open(path)
+                .map_err(|error| StoreError::io("open table directory", error))?,
+        })
+    }
+
+    /// Whether its name still leads to it.
+    #[cfg(unix)]
+    fn is_there(&self) -> bool {
+        crate::publication::same_file(&self.held, self.path)
+    }
+
+    /// Without file numbers only the manifest tells.
+    #[cfg(not(unix))]
+    fn is_there(&self) -> bool {
+        self.path.exists()
+    }
 }
 
 /// The instance a reader open of `directory` under `schema` carries.
@@ -444,69 +498,89 @@ impl TableSnapshot {
     /// Returns an error for a missing table directory, corrupt manifest,
     /// segment, or WAL, incompatible schema, or repeated concurrent manifest
     /// replacement.
+    #[allow(clippy::needless_pass_by_value)] // each attempt keeps its own
     pub fn open(directory: impl AsRef<Path>, schema: TableSchema) -> Result<Self, StoreError> {
         let directory = std::fs::canonicalize(directory.as_ref())
             .map_err(|error| StoreError::io("canonicalize table reader directory", error))?;
-        for _ in 0..8 {
-            // Taken before the files are read: a replacement of the
-            // directory published while they are read moves it.
-            let lineage = crate::publication::lineage(&directory);
-            let (manifest, published) = manifest::load_published(&directory, &schema)?;
-            register_pinned_manifest(&directory, &manifest);
-            #[cfg(test)]
-            if let Some(interruption) = BEFORE_THE_LOG.take() {
-                interruption();
+        for _ in 0..super::OPEN_ATTEMPTS {
+            let found = FoundDirectory::at(&directory)?;
+            let mut published = None;
+            match Self::read(&found, &schema, &mut published) {
+                Ok(Some(snapshot)) if found.is_there() => return Ok(snapshot),
+                Ok(_) => {}
+                // A failure is the table's only if it is still the same one.
+                Err(error) => {
+                    let republished = manifest::load_published(&directory, &schema)
+                        .is_ok_and(|(_, latest)| latest != published);
+                    if found.is_there() && !republished {
+                        return Err(error);
+                    }
+                }
             }
-            let recovery = crate::wal::recover_read_only(&directory.join(WAL_FILE))?;
-            // The log belongs to the manifest only if both are of one table
-            // and nothing was published between them. Another table's files
-            // can count through the same generations, so it is the manifest
-            // file's checksum that has to agree; and they can carry the
-            // same manifest over other segments, which the lineage tells.
-            let (_, latest) = manifest::load_published(&directory, &schema)?;
-            if published != latest || crate::publication::lineage(&directory) != lineage {
+        }
+        Err(StoreError::FormatLimit(format!(
+            "table was replaced or its manifest changed during {} reader-open attempts",
+            super::OPEN_ATTEMPTS
+        )))
+    }
+
+    /// One attempt at an open: `None` when a manifest was published between
+    /// the manifest and the log. `published`
+    /// is left naming the manifest read. The lineage decides only which
+    /// segments need another look, never whether to start over: it moves
+    /// whenever this process lets go of the table's lock or takes it again.
+    fn read(
+        found: &FoundDirectory<'_>,
+        schema: &TableSchema,
+        published: &mut Option<manifest::Published>,
+    ) -> Result<Option<Self>, StoreError> {
+        let directory = found.path;
+        #[cfg(test)]
+        reached(OpenStep::Claimed);
+        let lineage = crate::publication::lineage(directory);
+        let (manifest, read) = manifest::load_published(directory, schema)?;
+        *published = read;
+        register_pinned_manifest(directory, &manifest);
+        #[cfg(test)]
+        reached(OpenStep::ManifestRead);
+        let recovery = crate::wal::recover_read_only(&directory.join(WAL_FILE))?;
+        #[cfg(test)]
+        reached(OpenStep::LogRead);
+        // The log belongs to the manifest only if nothing was published
+        // between them; that both are of one directory the caller checks.
+        let (_, latest) = manifest::load_published(directory, schema)?;
+        if read != latest {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        reached(OpenStep::Compared);
+        let mut memtable = Memtable::default();
+        for batch in recovery.batches {
+            if batch.table_id != 0 || batch.sequence <= manifest.flushed_sequence {
                 continue;
             }
-            let mut memtable = Memtable::default();
-            for batch in recovery.batches {
-                if batch.table_id != 0 || batch.sequence <= manifest.flushed_sequence {
-                    continue;
-                }
-                for row in batch.rows {
-                    let row = adapt_recovered_row(&schema, &batch.columns, &row)?;
-                    memtable.apply(&row);
-                }
+            for row in batch.rows {
+                let row = adapt_recovered_row(schema, &batch.columns, &row)?;
+                memtable.apply(&row);
             }
-            let verification =
-                segment::verify_all(&directory, &manifest.segments, &schema, lineage);
-            if let Err(error) = verification {
-                let (_, current) = manifest::load_published(&directory, &schema)?;
-                if current != published || crate::publication::lineage(&directory) != lineage {
-                    continue;
-                }
-                return Err(error);
-            }
-            let estimated_bytes = memtable.estimated_bytes();
-            let instance = reader_instance(&directory, lineage, &schema);
-            return Ok(Self {
-                instance,
-                // Each open replays the WAL for itself, so two opens agree
-                // on their rows only by accident: the memtable is named by
-                // the open, never shared.
-                memtable_changes: super::STORE_INSTANCE
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                memtable: memtable.snapshot(),
-                memtable_image: memtable.image(),
-                memtable_oldest: memtable.oldest_version(),
-                manifest,
-                directory,
-                schema,
-                estimated_bytes,
-            });
         }
-        Err(StoreError::FormatLimit(
-            "table manifest changed during eight reader-open attempts".to_owned(),
-        ))
+        segment::verify_all(directory, &manifest.segments, schema, lineage)?;
+        let estimated_bytes = memtable.estimated_bytes();
+        Ok(Some(Self {
+            instance: reader_instance(directory, lineage, schema),
+            // Each open replays the WAL for itself, so two opens agree on
+            // their rows only by accident: the memtable is named by the
+            // open, never shared.
+            memtable_changes: super::STORE_INSTANCE
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            memtable: memtable.snapshot(),
+            memtable_image: memtable.image(),
+            memtable_oldest: memtable.oldest_version(),
+            manifest,
+            directory: directory.to_path_buf(),
+            schema: schema.clone(),
+            estimated_bytes,
+        }))
     }
 
     /// A view of no rows under `schema`, for a table whose store cannot be

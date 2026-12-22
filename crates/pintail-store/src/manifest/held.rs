@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-use super::{FILE_NAME, Manifest, checksum_of, decode};
+use super::{FILE_NAME, Manifest, Published, checksum_of, decode};
 use crate::{StoreError, file_identity::FileIdentity};
 
 /// A file changed twice within the file system's clock tick keeps the time
@@ -86,25 +86,28 @@ fn held() -> MutexGuard<'static, Manifests> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The manifest published in `directory` with the checksum of its file, or
+/// The manifest published in `directory` with what names its file, or
 /// `None` when there is none: the one held when the file is still the one
 /// it was read from or written to, and otherwise the file's, checked and
 /// decoded.
-pub(super) fn current(directory: &Path) -> Result<Option<(Arc<Manifest>, u64)>, StoreError> {
+pub(super) fn current(directory: &Path) -> Result<Option<(Arc<Manifest>, Published)>, StoreError> {
     let path = directory.join(FILE_NAME);
     let failed = |error| StoreError::io(format!("read manifest {}", path.display()), error);
     let lineage = crate::publication::lineage(directory);
     let known = match std::fs::metadata(&path).and_then(|metadata| FileIdentity::of(&metadata)) {
-        Ok(file) => held().find(directory, &file, lineage),
+        Ok(file) => {
+            let known = held().find(directory, &file, lineage);
+            if let Some((manifest, checksum, true)) = &known {
+                return Ok(Some((Arc::clone(manifest), (file, *checksum))));
+            }
+            known
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             held().by_directory.remove(directory);
             return Ok(None);
         }
         Err(error) => return Err(failed(error)),
     };
-    if let Some((manifest, checksum, true)) = &known {
-        return Ok(Some((Arc::clone(manifest), *checksum)));
-    }
     let mut open = match File::open(&path) {
         Ok(open) => open,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -131,7 +134,7 @@ pub(super) fn current(directory: &Path) -> Result<Option<(Arc<Manifest>, u64)>, 
             directory, file, settled, checksum, lineage, &manifest, false,
         );
     }
-    Ok(Some((manifest, checksum)))
+    Ok(Some((manifest, (file, checksum))))
 }
 
 /// Leaves `manifest`, just published in `directory` as the file `open`, for

@@ -199,7 +199,7 @@ pub fn lease_unwritten_table(directory: &Path) -> Option<u64> {
     lease_unwritten(directory)
 }
 
-fn lease_unwritten(directory: &Path) -> Option<u64> {
+pub(crate) fn lease_unwritten(directory: &Path) -> Option<u64> {
     // Held across the lock attempt, so a writer's claim either sees the
     // lease or takes the lock first and makes this attempt fail.
     let mut registry = registry_read();
@@ -341,6 +341,16 @@ impl Publisher {
         })
     }
 
+    /// Whether the lock held is still the one at `lock_path`, and so the
+    /// table directory still the one that was claimed: the lock file moves
+    /// and goes with its directory, and while it is held open no other file
+    /// can be given its number.
+    pub(crate) fn holds(&self, lock_path: &Path) -> bool {
+        self.lock
+            .as_ref()
+            .is_some_and(|lock| cfg!(not(unix)) || same_file(lock, lock_path))
+    }
+
     /// A guard that publishes when it goes out of scope, however the scope
     /// ends. Take it before the first change to the files, so the change is
     /// published after it lands - including a change an error or a panic
@@ -422,7 +432,7 @@ fn evict_leases(registry: &mut HashMap<PathBuf, Entry>) {
 
 /// Whether `file` is still the file at `path`.
 #[cfg(unix)]
-fn same_file(file: &File, path: &Path) -> bool {
+pub(crate) fn same_file(file: &File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (file.metadata(), std::fs::metadata(path)) {
         (Ok(held), Ok(current)) => held.dev() == current.dev() && held.ino() == current.ino(),
@@ -433,7 +443,7 @@ fn same_file(file: &File, path: &Path) -> bool {
 /// Without file identities there is no telling a replaced lock file from
 /// the original, so a lease is never adopted.
 #[cfg(not(unix))]
-fn same_file(_: &File, _: &Path) -> bool {
+pub(crate) fn same_file(_: &File, _: &Path) -> bool {
     false
 }
 
