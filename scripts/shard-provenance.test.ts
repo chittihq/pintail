@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
-  beginShard, type GateRun, openRun, readRun, RECORD_PATH, sealShard, type ShardRecord, validationRunSince, verifyShards,
+  beginShard, type GateRun, openRun, readRun, RECORD_PATH, sealShard, shardToken, type ShardRecord, validationRunSince, verifyShards,
 } from './shard-provenance.ts'
 
 let root = ''
@@ -26,17 +26,17 @@ function commit(message: string) {
 }
 
 /// What validate.ts leaves behind, reduced to what a shard reads.
-function validated(name: string, stages: Record<string, string>, startedAt = new Date().toISOString()) {
+function validated(name: string, stages: Record<string, string>, gateShard?: string, startedAt = new Date().toISOString()) {
   const head = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: repo }).stdout.toString().trim()
   write(repo, `validate-out/runs/${name}/run.json`, JSON.stringify({
-    run: name, commit: head, startedAt, stages: Object.entries(stages).map(([stage, verdict]) => ({ name: stage, verdict })),
+    run: name, commit: head, startedAt, gateShard, stages: Object.entries(stages).map(([stage, verdict]) => ({ name: stage, verdict })),
   }))
 }
 
 /// Runs one shard in the repository and unpacks what it ships.
 function shard(run: GateRun, name: string, stages: Record<string, string>, ledger: string, exit = 0): ShardRecord {
-  beginShard(repo, run.runId, run.profile, name)
-  validated(`${name}-${stages[Object.keys(stages)[0]]}`, stages)
+  beginShard(repo, run.runId, run.profile, name, {})
+  validated(`${name}-${stages[Object.keys(stages)[0]]}`, stages, shardToken(run.runId, name))
   write(repo, ledger, `measured by ${name} ${crypto.randomUUID()}`)
   const record = sealShard(repo, exit)
   for (const path of [RECORD_PATH, ...Object.keys(record.files)]) {
@@ -48,7 +48,10 @@ function shard(run: GateRun, name: string, stages: Record<string, string>, ledge
   return record
 }
 
-const EXPECTED = [{ name: 'e2e', stages: ['e2e'] }, { name: 'oracle', stages: ['oracle'] }]
+const EXPECTED = [
+  { name: 'e2e', stages: ['e2e'], evidence: ['ledgers/e2e.md'] },
+  { name: 'oracle', stages: ['oracle'], evidence: ['ledgers/oracle.md'] },
+]
 const verify = (run: GateRun) => verifyShards(run, EXPECTED, (name) => join(out, name))
 
 beforeEach(() => {
@@ -114,9 +117,13 @@ test('failed, missing and stale stage verdicts are refused', () => {
   shard(run, 'e2e', { e2e: 'FAIL' }, 'ledgers/e2e.md', 1)
   // The box was forked with an older passing report; this shard's own
   // validation run never started.
-  validated('left-over', { oracle: 'PASS' }, '2020-01-01T00:00:00.000Z')
-  beginShard(repo, run.runId, 'rc', 'oracle')
-  expect(validationRunSince(repo, new Date(Date.now() + 1000).toISOString())).toBeUndefined()
+  const token = shardToken(run.runId, 'oracle')
+  validated('left-over', { oracle: 'PASS' }, token, '2020-01-01T00:00:00.000Z')
+  beginShard(repo, run.runId, 'rc', 'oracle', {})
+  // Nor does a run somebody else starts beside it lend it a verdict.
+  validated('someone-else', { oracle: 'PASS' })
+  validated('another-shard', { oracle: 'PASS' }, shardToken(run.runId, 'unit'))
+  expect(validationRunSince(repo, new Date(Date.now() - 60_000).toISOString(), token)).toBeUndefined()
   const record = sealShard(repo, 0)
   expect(record.stages).toEqual({})
   write(join(out, 'oracle'), RECORD_PATH, JSON.stringify(record))
@@ -141,6 +148,26 @@ test('evidence that is not what the shard sealed is refused', () => {
   ])
 })
 
+test('source edited under a running stage is refused', () => {
+  const run = openRun(repo, 'rc', out, false)
+  beginShard(repo, run.runId, 'rc', 'e2e', {})
+  validated('e2e', { e2e: 'PASS' }, shardToken(run.runId, 'e2e'))
+  write(repo, 'scripts/validate.ts', 'edited')
+  const record = sealShard(repo, 0)
+  for (const path of [RECORD_PATH, ...Object.keys(record.files)]) {
+    mkdirSync(dirname(join(out, 'e2e', path)), { recursive: true })
+    cpSync(join(repo, path), join(out, 'e2e', path))
+  }
+  expect(verifyShards(run, [EXPECTED[0]], (name) => join(out, name)))
+    .toEqual(['shard e2e: scripts/validate.ts changed while its stages ran and is not evidence they write'])
+})
+
+test('a shard refuses settings inherited from a reproduction', () => {
+  const run = openRun(repo, 'rc', out, false)
+  const env = { PATH: '/bin', PINTAIL_DASHBOARD_PREBUILT: '1', PINTAIL_UPGRADE_IMAGE: 'old', MTR_LOCAL_DIR: 'cases' }
+  expect(() => beginShard(repo, run.runId, 'rc', 'upgrade', env)).toThrow('unset MTR_LOCAL_DIR, PINTAIL_UPGRADE_IMAGE')
+})
+
 test('a dirty tree and a missing record are refused', () => {
   const run = openRun(repo, 'rc', out, false)
   write(repo, 'ledgers/e2e.md', 'local edit')
@@ -153,7 +180,7 @@ test('a commit that moves under a running shard cannot be sealed, and a new shar
   const run = openRun(repo, 'rc', out, false)
   shard(run, 'e2e', { e2e: 'PASS' }, 'ledgers/e2e.md')
   expect(JSON.parse(readFileSync(join(repo, RECORD_PATH), 'utf8')).shard).toBe('e2e')
-  beginShard(repo, run.runId, 'rc', 'oracle')
+  beginShard(repo, run.runId, 'rc', 'oracle', {})
   expect(existsSync(join(repo, RECORD_PATH))).toBe(false)
   write(repo, 'later', 'x')
   commit('moved')

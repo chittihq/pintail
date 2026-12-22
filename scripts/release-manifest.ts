@@ -27,7 +27,7 @@
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, cpSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { beginShard, changedPaths, headCommit, manifestDigest, openRun, readRun, sealShard, verifyShards } from './shard-provenance.ts'
+import { beginShard, changedPaths, harnessVariables, headCommit,manifestDigest, openRun, readRun, sealShard, verifyShards } from './shard-provenance.ts'
 
 export interface Profile {
   /// Stages this profile runs, in declared order.
@@ -241,7 +241,10 @@ function shardSpec(shard: Shard): string {
 const repository = resolve(import.meta.dir, '..')
 
 async function run(args: string[], env: Record<string, string> = {}, cwd = repository): Promise<void> {
-  const child = Bun.spawn(args, { cwd, env: { ...process.env, ...env }, stdout: 'inherit', stderr: 'inherit' })
+  // Without the caller's harness settings: a MTR_LOCAL_DIR left over from a
+  // reproduction sent the merged ledger elsewhere, and collect said success.
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !harnessVariables({ [name]: '' }).length))
+  const child = Bun.spawn(args, { cwd, env: { ...inherited, ...env }, stdout: 'inherit', stderr: 'inherit' })
   if ((await child.exited) !== 0) throw new Error(`failed: ${args.join(' ')}`)
 }
 
@@ -276,7 +279,15 @@ async function collect(profile: string, out: string): Promise<void> {
     mkdirSync(dir, { recursive: true })
     await run(['tar', 'xzf', tgz, '-C', dir])
   }
-  problems.push(...verifyShards(gate, shards.map((s) => ({ name: s.name, stages: s.stages })), (name) => join(unpacked, name)))
+  const evidenceOf = (s: Shard) => [
+    ...s.stages.flatMap((stage) => EVIDENCE[stage]?.files ?? []),
+    ...(s.extra ? EXTRA_STEPS[s.extra].evidence : []),
+  ]
+  problems.push(...verifyShards(
+    gate,
+    shards.map((s) => ({ name: s.name, stages: s.stages, evidence: evidenceOf(s) })),
+    (name) => join(unpacked, name),
+  ))
   if (problems.length) throw new Error(`not one passing run of this commit:\n  ${problems.join('\n  ')}`)
   // The closing pass proves the banked tree; it produces nothing to bank.
   if (!PROFILES[profile]) {

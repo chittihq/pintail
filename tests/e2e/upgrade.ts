@@ -564,14 +564,17 @@ class Arm {
   async waitForSegments() {
     const deadline = Date.now() + 120_000
     let last = ''
+    let old = -1
     for (let round = 0; Date.now() < deadline; round += 1) {
       const { segment_upgrade: upgrade } = await this.api<{ segment_upgrade: { old_segments: number; current_format: number; tables: Array<{ table: string; formats: object }> } }>('/storage')
       last = `old_segments=${upgrade.old_segments} format=${upgrade.current_format} ${JSON.stringify(upgrade.tables.map((table) => [table.table, table.formats]))}`
-      if (upgrade.old_segments === 0) break
+      old = upgrade.old_segments
+      if (old === 0) break
       await this.source.query(`UPDATE tags SET weight = ${round} WHERE scope = 'A'`)
       await Bun.sleep(1_000)
     }
-    this.record('segment formats', last, 'NOTE')
+    // Everything after this claims to read converted segments.
+    this.record('every segment reaches the current format', last, old === 0 ? 'PASS' : 'FAIL')
   }
 
   /// The origin on a directory the new release wrote. Refusing is right;

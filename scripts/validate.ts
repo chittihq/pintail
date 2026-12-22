@@ -31,7 +31,7 @@ import {
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { check as checkManifest, PROFILES, UNPROFILED } from './release-manifest.ts'
-import { headCommit } from './shard-provenance.ts'
+import { GATE_SHARD, headCommit } from './shard-provenance.ts'
 
 const repository = resolve(import.meta.dir, '..')
 const reportDir = join(repository, 'validate-out')
@@ -1424,6 +1424,7 @@ async function main() {
   writeFileSync(join(runDir, 'run.json'), `${JSON.stringify({
     run: runName,
     commit,
+    gateShard: process.env[GATE_SHARD],
     startedAt: startedAt.toISOString(),
     stages: requested.map((name) => ({ name, verdict: results.find((result) => result.name === name)?.verdict ?? 'NOT RUN' })),
   }, null, 2)}\n`)

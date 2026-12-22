@@ -47,13 +47,32 @@ export interface ValidationRun {
   commit: string
   startedAt: string
   stages: { name: string; verdict: string }[]
+  /// `<run id>/<shard>` of the gate shard that started it, from GATE_SHARD.
+  gateShard?: string
 }
 
 export interface ExpectedShard {
   name: string
   /// Stages that must each have passed; for a step outside validate.ts, none.
   stages: string[]
+  /// Files and directories its stages bank. It may ship nothing else: a
+  /// source file edited under a running stage would arrive as one more.
+  evidence: string[]
 }
+
+/// Names the shard a validation run belongs to, so another run on the same
+/// checkout cannot lend it a verdict.
+export const GATE_SHARD = 'PINTAIL_GATE_SHARD'
+
+/// Variables that select, narrow or redirect what a harness does. One left
+/// over from a reproduction makes a stage judge something else and say PASS.
+const HARNESS_VARIABLE = /^(PINTAIL|MTR|BENCHMARK|E2E|CHAOS|VALIDATE)_/
+const HARMLESS_VARIABLES = new Set(['PINTAIL_DASHBOARD_PREBUILT', GATE_SHARD])
+
+export const harnessVariables = (env: Record<string, string | undefined>): string[] =>
+  Object.keys(env).filter((name) => HARNESS_VARIABLE.test(name) && !HARMLESS_VARIABLES.has(name)).sort()
+
+export const shardToken = (runId: string, shard: string) => `${runId}/${shard}`
 
 export const RECORD_PATH = 'validate-out/shard-provenance.json'
 const BEGIN_PATH = 'validate-out/shard-begin.json'
@@ -118,7 +137,15 @@ export function readRun(out: string): GateRun | undefined {
 type Begun = Pick<ShardRecord, 'runId' | 'profile' | 'shard' | 'commit' | 'cleanTree' | 'manifestDigest' | 'startedAt'>
 
 /// Before the stages start: what is about to be judged.
-export function beginShard(repository: string, runId: string, profile: string, shard: string): Begun {
+export function beginShard(
+  repository: string,
+  runId: string,
+  profile: string,
+  shard: string,
+  env: Record<string, string | undefined> = process.env,
+): Begun {
+  const inherited = harnessVariables(env)
+  if (inherited.length) throw new Error(`a gate shard decides its own settings; unset ${inherited.join(', ')}`)
   const begun: Begun = {
     runId,
     profile,
@@ -137,8 +164,9 @@ export function beginShard(repository: string, runId: string, profile: string, s
 
 /// The validation run this shard started. A box forked from an earlier one
 /// still holds that one's reports, and the newest of those is not evidence
-/// for a shard whose own run never started.
-export function validationRunSince(repository: string, startedAt: string): ValidationRun | undefined {
+/// for a shard whose own run never started; nor is a run someone else started
+/// beside it.
+export function validationRunSince(repository: string, startedAt: string, gateShard: string): ValidationRun | undefined {
   const runs = join(repository, 'validate-out', 'runs')
   if (!existsSync(runs)) return undefined
   const since = Date.parse(startedAt)
@@ -146,7 +174,7 @@ export function validationRunSince(repository: string, startedAt: string): Valid
     .map((name) => join(runs, name, RUN_FILE))
     .filter((path) => existsSync(path))
     .map((path) => JSON.parse(readFileSync(path, 'utf8')) as ValidationRun)
-    .filter((run) => Date.parse(run.startedAt) >= since)
+    .filter((run) => Date.parse(run.startedAt) >= since && run.gateShard === gateShard)
     .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))[0]
 }
 
@@ -155,7 +183,7 @@ export function sealShard(repository: string, exitCode: number): ShardRecord {
   const begun = JSON.parse(readFileSync(join(repository, BEGIN_PATH), 'utf8')) as Begun
   const commit = headCommit(repository)
   if (commit !== begun.commit) throw new Error(`the commit moved from ${begun.commit} to ${commit} while the shard ran`)
-  const validation = validationRunSince(repository, begun.startedAt)
+  const validation = validationRunSince(repository, begun.startedAt, shardToken(begun.runId, begun.shard))
   if (validation && validation.commit !== commit) {
     throw new Error(`validation run ${validation.run} judged ${validation.commit}, the shard is at ${commit}`)
   }
@@ -217,7 +245,12 @@ export function verifyShards(
       if (!(file in record.files)) fail(`${file} was shipped but not sealed`)
       else if (sha256(readFileSync(join(root, file))) !== record.files[file]) fail(`${file} is not the file it sealed`)
     }
-    for (const file of Object.keys(record.files)) if (!shipped.includes(file)) fail(`${file} was sealed but not shipped`)
+    for (const file of Object.keys(record.files)) {
+      if (!shipped.includes(file)) fail(`${file} was sealed but not shipped`)
+      if (!shard.evidence.some((path) => file === path || file.startsWith(`${path}/`))) {
+        fail(`${file} changed while its stages ran and is not evidence they write`)
+      }
+    }
   }
   return problems
 }
