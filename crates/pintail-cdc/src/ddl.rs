@@ -1105,6 +1105,18 @@ fn column_renames(operations: &[AlterTableOperation]) -> Vec<(String, String)> {
 
 #[allow(clippy::too_many_lines)] // linear DDL-statement classification table
 pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, CdcError> {
+    // Text MariaDB runs and a reader takes for a comment: with it, the
+    // statement may be one on a table, which is then not read.
+    if let Some(taken_in) = with_mariadb_text(statement) {
+        let taken_in = readable_ddl(&taken_in);
+        if table_statement(&taken_in.trim_start().to_ascii_uppercase())
+            && !names_another_schema(&taken_in, database)
+        {
+            return Err(CdcError::Ddl(format!(
+                "statement with text only MariaDB runs, not read: {statement}"
+            )));
+        }
+    }
     let statement = readable_ddl(statement);
     let statement = statement.as_str();
     let normalized = statement.trim_start().to_ascii_uppercase();
@@ -1174,7 +1186,12 @@ pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, Cd
         // Not read whole, but it renames the table: it is followed to its
         // new name and copied there, never set aside under a name the source
         // no longer has.
-        Err(error) => return renamed_and_not_read(statement, database).ok_or(error),
+        Err(error) => {
+            if names_another_schema(statement, database) {
+                return Ok(ParsedDdl::default());
+            }
+            return renamed_and_not_read(statement, database).ok_or(error);
+        }
     };
     let mut parsed = ParsedDdl::default();
     for statement in statements {
@@ -1487,15 +1504,115 @@ fn note_kind_not_read(verb: &str, object: &str) {
     }
 }
 
+/// `statement` with MariaDB's executable comments (`/*M!NNNNNN ... */`)
+/// taken in, where it has one outside a string. `None` without one.
+fn with_mariadb_text(statement: &str) -> Option<String> {
+    if !statement.contains("/*M!") {
+        return None;
+    }
+    let mut text = String::with_capacity(statement.len());
+    let mut characters = statement.chars().peekable();
+    let mut quote = None;
+    let mut found = false;
+    while let Some(character) = characters.next() {
+        if let Some(open) = quote {
+            text.push(character);
+            if character == '\\' && open != '`' {
+                text.extend(characters.next());
+            } else if character == open {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => {
+                quote = Some(character);
+                text.push(character);
+            }
+            '/' if characters.peek() == Some(&'*') => {
+                characters.next();
+                let mariadb = characters.peek() == Some(&'M');
+                let mut body = String::new();
+                let mut previous = ' ';
+                for inner in characters.by_ref() {
+                    if previous == '*' && inner == '/' {
+                        body.pop();
+                        break;
+                    }
+                    body.push(inner);
+                    previous = inner;
+                }
+                if let Some(rest) = body.strip_prefix("M!").filter(|_| mariadb) {
+                    found = true;
+                    text.push(' ');
+                    text.push_str(rest.trim_start_matches(|c: char| c.is_ascii_digit()));
+                    text.push(' ');
+                } else {
+                    text.push_str("/*");
+                    text.push_str(&body);
+                    text.push_str("*/");
+                }
+            }
+            _ => text.push(character),
+        }
+    }
+    found.then_some(text)
+}
+
+/// Whether `normalized` (upper case) is a statement on a table: CREATE,
+/// ALTER, DROP or RENAME followed, after its modifiers, by TABLE, or a
+/// TRUNCATE. A temporary table is none.
+fn table_statement(normalized: &str) -> bool {
+    let mut words = normalized
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .filter(|word| !word.is_empty());
+    match words.next() {
+        Some("TRUNCATE") => true,
+        Some("CREATE" | "ALTER" | "DROP" | "RENAME") => words
+            .find(|word| !matches!(*word, "OR" | "REPLACE" | "ONLINE" | "IGNORE"))
+            .is_some_and(|word| word == "TABLE"),
+        _ => false,
+    }
+}
+
+/// Whether a table statement's table is one of another database than
+/// `database`: the first name after TABLE (or TRUNCATE), as written.
+fn names_another_schema(statement: &str, database: &str) -> bool {
+    if !table_statement(&statement.trim_start().to_ascii_uppercase()) {
+        return false;
+    }
+    let mut words = statement
+        .split(|character: char| character.is_whitespace() || matches!(character, ',' | '(' | ';'))
+        .filter(|word| !word.is_empty());
+    let first = words.next().unwrap_or_default();
+    if !first.eq_ignore_ascii_case("TRUNCATE") {
+        // Up to and including TABLE.
+        for word in words.by_ref() {
+            if word.eq_ignore_ascii_case("TABLE") {
+                break;
+            }
+        }
+    }
+    words
+        .find(|word| {
+            !["IF", "NOT", "EXISTS", "TABLE"]
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        })
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(schema, _)| !schema.trim_matches('`').eq_ignore_ascii_case(database))
+}
+
 /// An `ALTER TABLE` this cannot read whole that has a `RENAME [TO | AS]`
 /// clause, as a rename followed by a copy under the new name.
 fn renamed_and_not_read(statement: &str, database: &str) -> Option<ParsedDdl> {
     let (schema, table, clauses) = alter_table_parts(statement)?;
+    // Another database's statement never touches this one's tables.
     if schema
         .as_deref()
         .is_some_and(|schema| !schema.eq_ignore_ascii_case(database))
     {
-        return None;
+        return Some(ParsedDdl::default());
     }
     let new_name = top_level_clauses(clauses.trim().trim_end_matches(';'))
         .iter()
@@ -2313,6 +2430,39 @@ mod tests {
                 renamed_and_copied[..1],
                 "{ddl}"
             );
+        }
+    }
+
+    #[test]
+    fn mariadb_text_and_other_databases() {
+        // Text only MariaDB runs makes a table statement of it: not read.
+        for ddl in [
+            "CREATE /*M!100005 OR REPLACE */ TABLE events (id INT PRIMARY KEY)",
+            "/*M!100000 DROP TABLE events */",
+            "/*M!100000 TRUNCATE events */",
+        ] {
+            assert!(parse_ddl(ddl, "app").is_err(), "{ddl}");
+        }
+        // Not where the text is in a string, or names another database.
+        assert!(parse_ddl("/*M!100000 DROP TABLE other.events */", "app").is_ok());
+        assert_eq!(
+            parse_ddl(
+                "CREATE TABLE notes (c VARCHAR(9) DEFAULT '/*M! x */')",
+                "app"
+            )
+            .unwrap()
+            .actions,
+            vec![DdlAction::Create {
+                table: "notes".to_owned()
+            }]
+        );
+        // Another database's statement, read or not, touches nothing here.
+        for ddl in [
+            "ALTER TABLE other.events FROB, RENAME TO other.archived",
+            "ALTER TABLE other.events CONVERT TO CHARSET latin1, RENAME TO archived",
+            "CREATE TABLE other.events (id INT) FROB",
+        ] {
+            assert_eq!(parse_ddl(ddl, "app").unwrap().actions, vec![], "{ddl}");
         }
     }
 
