@@ -3547,7 +3547,11 @@ struct FollowedSource {
 }
 
 async fn followed_source() -> FollowedSource {
-    let mysql = MysqlContainer::start_file_position().unwrap_or_else(|error| panic!("{error}"));
+    followed_source_on(MysqlContainer::start_file_position()).await
+}
+
+async fn followed_source_on(mysql: Result<MysqlContainer, String>) -> FollowedSource {
+    let mysql = mysql.unwrap_or_else(|error| panic!("{error}"));
     mysql
         .query_batch(
             "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
@@ -3792,6 +3796,77 @@ async fn a_followed_catch_up_waits_for_an_event_still_arriving_when_its_window_c
         vec![(1, 4), (2, wide), (3, 5)]
     );
     pool.disconnect().await.expect("disconnect followed pool");
+    drop(source.workspace);
+}
+
+/// After a failover the checkpoint's offset is the old source's and says
+/// nothing about the new one's log, while its transactions still do. A cycle
+/// whose window closes waits for the transactions it lacks, and for nothing
+/// when it lacks none.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_followed_catch_up_waits_for_transactions_not_for_another_servers_offsets() {
+    let mut source = followed_source_on(MysqlContainer::start()).await;
+    let pool = Pool::new(Opts::from_url(&source.mysql.dsn()).expect("failover DSN"));
+    let metadata = MetaStore::open(&source.metadata_path).expect("failover metadata");
+    let stall = Duration::from_secs(20);
+    let wide = 48 * 1024 * 1024;
+    for (offset, write) in [
+        // Far past the end of this source's log, which holds more.
+        (
+            1 << 40,
+            Some(format!(
+                "INSERT INTO scrolls VALUES (2, REPEAT('a', {wide}));"
+            )),
+        ),
+        // Far short of its end, which holds nothing new.
+        (4, None),
+    ] {
+        let held = metadata
+            .snapshot_checkpoint(DATABASE_ID)
+            .expect("read checkpoint")
+            .expect("a checkpoint");
+        assert_eq!(held.kind, "gtid");
+        metadata
+            .upsert_snapshot_checkpoint(
+                DATABASE_ID,
+                &held.kind,
+                held.gtid_set.as_deref(),
+                held.binlog_file.as_deref(),
+                Some(offset),
+                "2026-07-30T00:00:01Z",
+            )
+            .expect("another server's offset");
+        if let Some(write) = &write {
+            source.mysql.query_batch(write).expect("wide row");
+        }
+        let started = std::time::Instant::now();
+        let result = run_cdc(
+            &pool,
+            &source.metadata_path,
+            DATABASE_ID,
+            &source.report,
+            source.targets,
+            CdcOptions {
+                blocking: false,
+                follow: Some(Duration::from_millis(1)),
+                stream_stall: stall,
+                ..CdcOptions::default()
+            },
+        )
+        .await
+        .expect("catch-up after a failover");
+        let took = started.elapsed();
+        assert_eq!(result.mutations, usize::from(write.is_some()), "{offset}");
+        assert_eq!(
+            result.stream.watermark,
+            pintail_cdc::Watermark::Reached,
+            "{offset}"
+        );
+        assert!(took < stall, "waited {took:?} for nothing at {offset}");
+        source.targets = result.targets;
+    }
+    pool.disconnect().await.expect("disconnect failover pool");
     drop(source.workspace);
 }
 

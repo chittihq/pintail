@@ -892,10 +892,8 @@ async fn run_cdc_inner(
                 if follow_until.is_some()
                     && !options.stop.as_ref().is_some_and(CycleStop::requested)
                 {
-                    observed.end = source_log_end(pool, database_id, options.stream_stall).await;
-                    observed
-                        .confirm(pool, database_id, options.stream_stall, &position)
-                        .await;
+                    observed.end =
+                        source_log_end(pool, database_id, options.stream_stall, &position).await;
                 }
                 pintail_log::log_debug!(
                     "cdc cycle done db={database_id} events={events_read} commits={commits} \
@@ -1199,13 +1197,13 @@ async fn run_cdc_inner(
                             .unwrap_or(false)
                         {
                             lift_failure_at =
-                                source_log_end(pool, database_id, options.stream_stall).await;
+                                source_log_end(pool, database_id, options.stream_stall, &position)
+                                    .await;
                         }
                     }
-                    if lift_failure_at
-                        .as_ref()
-                        .is_some_and(|end| end.applied_by(&position, position.pos))
-                    {
+                    if lift_failure_at.as_ref().is_some_and(|end| {
+                        end.standing(&position, position.pos) == Watermark::Reached
+                    }) {
                         lift_failure_at = None;
                         observed.reached_at = Some(Instant::now());
                         match metadata.set_database_replication_state(
@@ -1230,7 +1228,7 @@ async fn run_cdc_inner(
                     }
                 }
                 let owed = |end: &SourceLogEnd| {
-                    log_order(&position.file, read_to) < log_order(&end.file, end.pos)
+                    matches!(end.standing(&position, read_to), Watermark::Behind { .. })
                 };
                 let arrived = match follow_until {
                     // The window closed while the source held more than the
@@ -1272,7 +1270,8 @@ async fn run_cdc_inner(
                         if ended.is_none()
                             && !options.stop.as_ref().is_some_and(CycleStop::requested)
                             && let Some(end) =
-                                source_log_end(pool, database_id, options.stream_stall).await
+                                source_log_end(pool, database_id, options.stream_stall, &position)
+                                    .await
                         {
                             observed.end = Some(end.clone());
                             if owed(&end) {
@@ -1325,11 +1324,6 @@ async fn run_cdc_inner(
                 let Some(next) = arrived else {
                     phases.read += waiting.elapsed();
                     close_stream(stream, database_id, options.stream_stall).await?;
-                    if !options.stop.as_ref().is_some_and(CycleStop::requested) {
-                        observed
-                            .confirm(pool, database_id, options.stream_stall, &position)
-                            .await;
-                    }
                     pintail_log::log_debug!(
                         "cdc cycle done db={database_id} events={events_read} commits={commits} \
                          mutations={mutations} pos={}:{} {phases} followed=true",
@@ -3808,12 +3802,26 @@ async fn follow_ended(until: Instant, stop: Option<&CycleStop>) {
     }
 }
 
-/// The end of the source's log right now. `None` when the
-/// source does not say, or does not answer within `within`: a cycle on its
-/// stream waits on this, and a source that has stopped answering must not
-/// hold it there.
-async fn source_log_end(pool: &Pool, database_id: &str, within: Duration) -> Option<SourceLogEnd> {
-    if let Ok(end) = tokio::time::timeout(within, read_source_log_end(pool)).await {
+/// The end of the source's log right now, as a replica at `position` finds
+/// it. `None` when the source does not say, or does not answer within
+/// `within`: a cycle on its stream waits on this, and a source that has
+/// stopped answering must not hold it there.
+async fn source_log_end(
+    pool: &Pool,
+    database_id: &str,
+    within: Duration,
+    position: &StreamPosition,
+) -> Option<SourceLogEnd> {
+    let ask = async {
+        let end = read_source_log_end(pool).await?.seen_from(position);
+        if !end.diverged {
+            return Some(end);
+        }
+        // A source streams a transaction a moment before it counts it as
+        // executed. One that still does not name it is another server.
+        Some(read_source_log_end(pool).await?.seen_from(position))
+    };
+    if let Ok(end) = tokio::time::timeout(within, ask).await {
         end
     } else {
         LOG_END_UNANSWERED.fetch_add(1, Ordering::Relaxed);
@@ -3847,6 +3855,7 @@ async fn read_source_log_end(pool: &Pool) -> Option<SourceLogEnd> {
                 pos,
                 gtid_set,
                 clock_offset_ms,
+                diverged: false,
             });
         }
     }
@@ -5223,6 +5232,9 @@ struct SourceLogEnd {
     gtid_set: Option<MysqlGtidSet>,
     /// The source's clock less this host's, in milliseconds.
     clock_offset_ms: Option<i64>,
+    /// The replica held a transaction the source did not name when it was
+    /// asked: it followed another server, which is gone.
+    diverged: bool,
 }
 
 /// Orders positions in one server's log. A log's number outgrows its zero
@@ -5232,46 +5244,42 @@ fn log_order(file: &str, pos: u64) -> (usize, &str, u64) {
 }
 
 impl SourceLogEnd {
-    /// Whether a stream that has read to `read_to` in `position`'s file has
-    /// applied everything up to this end: by name where transactions have
-    /// names, else by offset.
-    fn applied_by(&self, position: &StreamPosition, read_to: u64) -> bool {
-        match (&position.gtid_set, &self.gtid_set) {
-            (Some(applied), Some(held)) => held.missing_from(applied) == 0,
-            (Some(_), None) => false,
-            (None, _) => {
-                !position.file.is_empty()
-                    && log_order(&position.file, read_to) >= log_order(&self.file, self.pos)
-            }
-        }
+    /// This end as the source named it to a replica at `position`.
+    fn seen_from(mut self, position: &StreamPosition) -> Self {
+        self.diverged = match (&position.gtid_set, &self.gtid_set) {
+            (Some(applied), Some(held)) => applied.missing_from(held) > 0,
+            _ => false,
+        };
+        self
     }
 
     /// Where a stream that has read to `read_to` in `position`'s file and
-    /// applied `position`'s transactions stands against this end. `latest`
-    /// is what the source holds now, with nothing applied since.
+    /// applied `position`'s transactions stands against this end.
     ///
     /// Where transactions have names, only the names count. The answer comes
     /// over another connection than the stream, so after a failover the two
     /// can be different servers, whose offsets do not compare. A replica that
-    /// holds a transaction the source lacks followed a server that is gone:
-    /// reading all of this one's log leaves that row in place.
-    fn standing(&self, latest: &Self, position: &StreamPosition, read_to: u64) -> Watermark {
-        let Some(applied) = &position.gtid_set else {
-            return if self.applied_by(position, read_to) {
-                Watermark::Reached
-            } else {
-                Watermark::Behind { transactions: None }
-            };
-        };
-        let (Some(held), Some(now)) = (&self.gtid_set, &latest.gtid_set) else {
-            return Watermark::Unknown;
-        };
-        match held.missing_from(applied) {
-            0 if applied.missing_from(now) == 0 => Watermark::Reached,
-            0 => Watermark::Unknown,
-            missing => Watermark::Behind {
-                transactions: Some(missing),
+    /// held a transaction the source lacked followed a server that is gone:
+    /// reading all of this one's log leaves that row in place. What the
+    /// stream applied after the source was asked is this source's own, and
+    /// takes nothing from having reached the end it named.
+    fn standing(&self, position: &StreamPosition, read_to: u64) -> Watermark {
+        match (&position.gtid_set, &self.gtid_set) {
+            (Some(applied), Some(held)) => match held.missing_from(applied) {
+                0 if self.diverged => Watermark::Unknown,
+                0 => Watermark::Reached,
+                missing => Watermark::Behind {
+                    transactions: Some(missing),
+                },
             },
+            (Some(_), None) => Watermark::Unknown,
+            (None, _)
+                if !position.file.is_empty()
+                    && log_order(&position.file, read_to) >= log_order(&self.file, self.pos) =>
+            {
+                Watermark::Reached
+            }
+            (None, _) => Watermark::Behind { transactions: None },
         }
     }
 }
@@ -5286,29 +5294,9 @@ struct StreamObservation {
     /// in milliseconds.
     age_ms: Option<i64>,
     end: Option<SourceLogEnd>,
-    /// The end asked for again after the last write, when more was applied
-    /// than `end` names.
-    latest: Option<SourceLogEnd>,
 }
 
 impl StreamObservation {
-    /// Asks the source again when it did not name everything applied: the
-    /// stream may have read on past the end, or the source may be another
-    /// one that never had it.
-    async fn confirm(
-        &mut self,
-        pool: &Pool,
-        database_id: &str,
-        within: Duration,
-        position: &StreamPosition,
-    ) {
-        if let Some(end) = &self.end
-            && end.standing(end, position, 0) == Watermark::Unknown
-        {
-            self.latest = source_log_end(pool, database_id, within).await;
-        }
-    }
-
     /// A batch became durable; its oldest transaction is from `oldest_event`.
     fn applied(&mut self, oldest_event: Option<u32>) {
         self.applied_at = Some(Instant::now());
@@ -5319,9 +5307,10 @@ impl StreamObservation {
     }
 
     fn outcome(&self, position: &StreamPosition, read_to: u64) -> StreamOutcome {
-        let watermark = self.end.as_ref().map_or(Watermark::Unknown, |end| {
-            end.standing(self.latest.as_ref().unwrap_or(end), position, read_to)
-        });
+        let watermark = self
+            .end
+            .as_ref()
+            .map_or(Watermark::Unknown, |end| end.standing(position, read_to));
         let offset = self.end.as_ref().and_then(|end| end.clock_offset_ms);
         StreamOutcome {
             watermark,
@@ -6169,12 +6158,13 @@ mod tests {
             pos,
             gtid_set: super::MysqlGtidSet::parse(&format!("{SERVER}:{set}")).ok(),
             clock_offset_ms: Some(2_000),
+            diverged: false,
         };
         let gtid = position("gtid", "mysql-bin.000009", "1-50");
         let files = position("filepos", "mysql-bin.999999", "1-50");
         let against = |position: &super::StreamPosition, end: SourceLogEnd| {
             StreamObservation {
-                end: Some(end),
+                end: Some(end.seen_from(position)),
                 ..StreamObservation::default()
             }
             .outcome(position, 500)
@@ -6203,6 +6193,22 @@ mod tests {
             against(&files, end("mysql-bin.1000000", 4, "1-60")),
             behind(None)
         );
+
+        // The source was asked while the replica was at 50, and named 60. The
+        // stream then read on past it: the end named is reached all the same.
+        let asked = end("mysql-bin.000009", 900, "1-60").seen_from(&gtid);
+        let at = |set| position("gtid", "mysql-bin.000009", set);
+        assert_eq!(asked.standing(&at("1-59"), 500), behind(Some(1)));
+        assert_eq!(asked.standing(&at("1-60"), 500), Watermark::Reached);
+        assert_eq!(asked.standing(&at("1-61"), 500), Watermark::Reached);
+        // Asked again because the first answer lacked 61, and naming 62: that
+        // one is known to be missing.
+        let again = end("mysql-bin.000009", 990, "1-62").seen_from(&at("1-61"));
+        assert_eq!(again.standing(&at("1-61"), 990), behind(Some(1)));
+        // A server that lacked 50 when asked is another one, and still is once
+        // the stream has read all of its own.
+        let other = end("mysql-bin.000009", 500, "1-49").seen_from(&gtid);
+        assert_eq!(other.standing(&at("1-61"), 500), Watermark::Unknown);
 
         let mut observed = StreamObservation::default();
         assert_eq!(
