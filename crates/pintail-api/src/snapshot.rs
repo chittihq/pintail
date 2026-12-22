@@ -1047,20 +1047,8 @@ pub(crate) fn fence_table_after_copy(
     }
 }
 
-/// Accounts for the cascades around tables that were just copied together.
-///
-/// A child of theirs is owed a sweep. A parent the source deleted before the
-/// copy is not in the copy, and its delete lies behind the fence, where the
-/// stream queues no key for it. A sweep looks for children without a parent,
-/// so it cannot find the new row of a child whose own key moved with its
-/// parent's: such a child is compared in full.
-///
-/// None of it before the stream has passed the place the copy was made at.
-/// Until then it still brings older changes of the child, which would undo a
-/// repair made earlier ([`MetaStore::hold_cascades`]).
-///
-/// The copied tables themselves came with what every cascade had done to
-/// them, and what was queued for them is settled.
+/// Accounts for the cascades around tables that were just copied together
+/// ([`pintail_poll::settle_cascades`]).
 ///
 /// # Errors
 ///
@@ -1073,47 +1061,11 @@ pub(crate) fn settle_cascades(
     captured: &SnapshotPosition,
 ) -> Result<(), String> {
     let place = pintail_cdc::copy_place(captured);
-    for parent in copied {
-        let children = pintail_poll::flagged_children(report.tables.iter(), parent);
-        if let Some(place) = &place {
-            metadata
-                .hold_cascades(database_id, parent, &children, place)
-                .map_err(display)?;
-        }
-        let (moved, swept): (Vec<_>, Vec<_>) = children
-            .into_iter()
-            .partition(|child| key_moves_with(report, child, parent));
-        metadata
-            .queue_cascade_sweep(database_id, parent, swept)
-            .and_then(|()| metadata.queue_cascade_compare(database_id, parent, moved))
-            .map_err(display)?;
-    }
-    for table in copied {
-        metadata
-            .clear_cascade_queue(database_id, table)
-            .map_err(display)?;
-    }
+    pintail_poll::settle_cascades(metadata, database_id, report, copied, place.as_deref())
+        .map_err(display)?;
     // One planned before the copy would act on what the copy replaced.
     crate::supervisor::drop_cascade_plan(database_id);
     Ok(())
-}
-
-/// Whether an update of `parent`'s key changes the key of `child`'s own rows.
-fn key_moves_with(report: &ProbeReport, child: &str, parent: &str) -> bool {
-    report
-        .tables
-        .iter()
-        .filter(|table| table.name.eq_ignore_ascii_case(child))
-        .any(|table| {
-            table.foreign_keys.iter().any(|key| {
-                key.referenced_table.eq_ignore_ascii_case(parent)
-                    && key.update_rule.eq_ignore_ascii_case("CASCADE")
-                    && key.columns.iter().any(|column| {
-                        let own = &table.key.columns;
-                        own.iter().any(|name| name.eq_ignore_ascii_case(column))
-                    })
-            })
-        })
 }
 
 async fn handoff_replication(

@@ -2765,6 +2765,16 @@ async fn apply_ddl_actions(
                     )?;
                     snapshot_fences.insert(index, (file, fence_position));
                 }
+                // The children of a new table can be older than it, and what
+                // it deleted before this copy is behind the fence.
+                pintail_poll::settle_cascades(
+                    metadata,
+                    database_id,
+                    &refreshed,
+                    &[targets[index].source.name.clone()],
+                    copy_place(&snapshot.captured_position).as_deref(),
+                )
+                .map_err(|error| CdcError::Ddl(error.to_string()))?;
                 record_target_schema(metadata, database_id, &targets[index], 1, statement)?;
                 // The stored probe report is the table inventory for both the
                 // supervisor's next cycle and the query engine's catalog;

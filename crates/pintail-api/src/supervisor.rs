@@ -819,6 +819,11 @@ async fn run_cycle(
             // snapshots taken here, at the stream position the cycle starts
             // from, and runs beside the stream.
             start_cascade_plan(&metadata_path, database, &report, &targets);
+            let held_before = state
+                .metadata()
+                .map_err(display)?
+                .cascade_holds(&database.id)
+                .map_err(display)?;
             let streamed = run_cdc(
                 &pool,
                 &metadata_path,
@@ -858,13 +863,14 @@ async fn run_cycle(
             }
             let result = match streamed {
                 Ok(mut outcome) => {
-                    // Every copy was made before this cycle began, so a
-                    // stream that has read to the end of the source's log is
-                    // past them all, whatever their places are called in it.
+                    // A stream that has read to the end of the source's log is
+                    // past every copy made before this cycle, whatever their
+                    // places are called in it. Not past one it made itself:
+                    // the end may have been asked for before that.
                     if outcome.stream.watermark == Watermark::Reached {
                         let metadata = MetaStore::open(&metadata_path).map_err(display)?;
-                        for hold in metadata.cascade_holds(&database.id).map_err(display)? {
-                            metadata.release_cascade_hold(&hold).map_err(display)?;
+                        for hold in &held_before {
+                            metadata.release_cascade_hold(hold).map_err(display)?;
                         }
                     }
                     // Leave little for the next cycle's open to replay. A

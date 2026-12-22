@@ -1374,6 +1374,93 @@ async fn transient_tables_between_cycles_do_not_stop_the_stream() {
     pool.disconnect().await.expect("disconnect transient pool");
 }
 
+/// A parent can be younger than its child, and the copy its CREATE leads to
+/// holds deletes the stream has yet to reach. The child is owed its repair
+/// for them as after any other copy, and not before the stream is there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_created_parent_leaves_its_older_children_owed_a_repair() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (pool, report, targets) = streamed(
+        &mysql,
+        workspace.path(),
+        "CREATE TABLE basket_lines (id INT PRIMARY KEY);",
+    )
+    .await;
+    mysql
+        .query_batch(
+            "CREATE TABLE baskets (id INT PRIMARY KEY);\
+             ALTER TABLE basket_lines ADD COLUMN basket INT NULL,\
+               ADD FOREIGN KEY (basket) REFERENCES baskets(id) ON DELETE CASCADE;\
+             INSERT INTO baskets VALUES (7);\
+             INSERT INTO basket_lines VALUES (1, 7);\
+             DELETE FROM baskets WHERE id = 7;",
+        )
+        .expect("a parent for an older child");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    drop(ddl_catch_up(&pool, &metadata_path, &report, targets, workspace.path()).await);
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let pending = metadata.cascade_pending(DATABASE_ID, "basket_lines");
+    assert!(pending.expect("queue").sweep);
+    let holds = metadata.cascade_holds(DATABASE_ID).expect("holds");
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].child, "basket_lines");
+    pool.disconnect().await.expect("disconnect");
+}
+
+/// A table copied and ready to be streamed, in a database that has handed off
+/// to change capture.
+async fn streamed(
+    mysql: &MysqlContainer,
+    workspace: &Path,
+    tables: &str,
+) -> (Pool, ProbeReport, Vec<CdcTarget>) {
+    mysql
+        .query_batch(&format!(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%';{tables}"
+        ))
+        .expect("source");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let metadata_path = workspace.join("pintail-meta.db");
+    let now = "2026-07-30T00:00:00Z";
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", mysql.dsn().as_bytes(), now)
+        .expect("register");
+    let stored = serde_json::to_string(&report).expect("report");
+    metadata
+        .update_database_probe(DATABASE_ID, &stored, "cdc", now)
+        .expect("stored probe");
+    let copies = report
+        .tables
+        .iter()
+        .map(|source| {
+            let directory =
+                pintail_store::table_directory(&workspace.join("auto-created"), &source.name);
+            let schema = source.table_schema().expect("schema");
+            let store = TableStore::open(directory, schema, StoreOptions::default());
+            SnapshotTarget::new(source.clone(), store.expect("store")).expect("target")
+        })
+        .collect();
+    let options = SnapshotOptions::default();
+    let snapshot = run_snapshot(&pool, &metadata_path, DATABASE_ID, &report, copies, options)
+        .await
+        .expect("copy");
+    let targets = snapshot
+        .targets
+        .into_iter()
+        .map(|target| {
+            let source = target.source().clone();
+            CdcTarget::new(source, target.into_store()).expect("CDC target")
+        })
+        .collect();
+    (pool, report, targets)
+}
+
 /// A table created under the name of a table dropped earlier - in the same
 /// catch-up or a later one - is a new table. Its rows must replace the dropped
 /// table's retained ones, whatever its shape and key.

@@ -19,6 +19,7 @@ futures-util.workspace = true
 mysql_async.workspace = true
 mysql_common.workspace = true
 pintail-meta.workspace = true
+pintail-poll = { path = "../pintail-poll" }
 pintail-probe = { path = "../pintail-probe" }
 pintail-snapshot = { path = "../pintail-snapshot" }
 pintail-sql = { path = "../pintail-sql" }
@@ -32,7 +33,6 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-pintail-poll = { path = "../pintail-poll" }
 rusqlite.workspace = true
 rustls.workspace = true
 tempfile.workspace = true

@@ -112,6 +112,33 @@ export const operatorScenarios: Scenario[] = [
     await ctx.restart()
     await ctx.startChurn()
   } },
+  { slug:'cdc-parent-created-in-the-backlog',area:'operator',promise:'crates/pintail-cdc/src/lib.rs: the children of a table the stream copies are owed their repair',run:async ctx=>{
+    await ctx.sql(`CREATE TABLE basket_lines(id BIGINT PRIMARY KEY, basket_id BIGINT NULL, KEY(basket_id));
+      CREATE TABLE backlog(id BIGINT PRIMARY KEY AUTO_INCREMENT, value VARCHAR(64)); INSERT INTO basket_lines VALUES(1,NULL)`)
+    await ctx.stopChurn()
+    await ctx.converge('older-children')
+    await operatorApi(ctx,ctx.path,{method:'PUT',body:{name:ctx.schema,mode:'cdc',keyless_policy:'auto_resync',poll_interval_seconds:1,reconcile_interval_seconds:1}})
+    await ctx.stop()
+    // The parent is copied at the first statement as it is after the last.
+    await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY);
+      ALTER TABLE basket_lines ADD CONSTRAINT line_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE`)
+    const values = Array.from({ length: 200 }, () => "('written while the replica was down')").join(',')
+    for (let sent = 0; sent < 3000; sent += 100) await ctx.sql(Array.from({ length: 100 }, () => `INSERT INTO backlog(value) VALUES ${values}`).join(';'))
+    await ctx.sql(`INSERT INTO baskets VALUES(7),(8); INSERT INTO basket_lines VALUES(7,7),(8,8); DELETE FROM baskets WHERE id=7`)
+    ctx.env.PINTAIL_CYCLE_BUDGET_MS = '100'
+    await ctx.start()
+    const caughtUp = async () => (await ctx.status() as unknown as { replication: { caught_up: boolean } }).replication.caught_up
+    const rows = async () => (await ctx.replicaRows('SELECT id FROM basket_lines ORDER BY id')).join()
+    const deadline = Date.now() + 120_000
+    while (!await caughtUp() && Date.now() < deadline) await Bun.sleep(50)
+    const seen = await rows()
+    const behind = ctx.logLines(/supervisor cycle .*watermark=Behind/).length
+    ctx.check('cdc:several-cycles-behind-the-copy',behind >= 3,`${behind} cycles`)
+    ctx.check('cdc:caught-up-without-the-deleted-parents-child',seen==='1,8',seen)
+    delete ctx.env.PINTAIL_CYCLE_BUDGET_MS
+    await ctx.restart()
+    await ctx.startChurn()
+  } },
   { slug:'operator-killed-child-compare-is-owed',area:'operator',promise:'crates/pintail-poll/src/cascade.rs: a full compare of a child stays queued until it has ended',run:async ctx=>{
     const rows = 200_000
     await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16)); INSERT INTO baskets VALUES(1,'a'),(2,'b');
