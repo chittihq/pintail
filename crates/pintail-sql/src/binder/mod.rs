@@ -1027,7 +1027,7 @@ impl<'catalog> Binder<'catalog> {
         let having_expr = select
             .having
             .as_ref()
-            .map(|expr| substitute_projection_aliases(expr, &select.projection, &group_by));
+            .map(|expr| substitute_having_aliases(expr, &select.projection, &group_by));
         let having = having_expr
             .as_ref()
             .map(|expr| {
@@ -4259,7 +4259,7 @@ fn projection_subquery_aliases(
         debug_assert!(flow.is_continue());
         Some(SelectItem::ExprWithAlias { expr, alias: alias.clone() })
     }).collect::<Vec<_>>();
-    *having = substitute_projection_aliases(having, &aliases, &[]);
+    *having = substitute_having_aliases(having, &aliases, &[]);
     query
 }
 
@@ -4271,6 +4271,35 @@ fn projection_subquery_aliases(
 /// pointed it at a relation that scope does not hold, and
 /// `HAVING (SELECT c)` over an outer `GROUP BY c` failed with an unknown
 /// column.
+/// [`substitute_projection_aliases`] for HAVING. An alias names the value
+/// of its expression, not the expression: a truth value reached through
+/// one is an integer to `MySQL` (`HAVING json = p` compares JSON with 1).
+/// Expanded as written it would read as a truth value beside JSON, so it
+/// expands under a unary plus, which keeps its value and type but not its
+/// written form.
+fn substitute_having_aliases(
+    expr: &Expr,
+    projection: &[SelectItem],
+    group_by: &[BoundExpr],
+) -> Expr {
+    let projection = projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias } if written_truth_value(expr) => {
+                SelectItem::ExprWithAlias {
+                    expr: Expr::UnaryOp {
+                        op: UnaryOperator::Plus,
+                        expr: Box::new(Expr::Nested(Box::new(expr.clone()))),
+                    },
+                    alias: alias.clone(),
+                }
+            }
+            other => other.clone(),
+        })
+        .collect::<Vec<_>>();
+    substitute_projection_aliases(expr, &projection, group_by)
+}
+
 fn substitute_projection_aliases(
     expr: &Expr,
     projection: &[SelectItem],
@@ -8759,9 +8788,7 @@ fn has_json_projection(query: &BoundQuery) -> bool {
 
 fn rewrite_json_comparison(left: BoundExpr, right: BoundExpr) -> (BoundExpr, BoundExpr) {
     let json = |data_type| data_type == Some(DataType::Json);
-    if json(left.data_type) && joins_json(right.data_type)
-        || json(right.data_type) && joins_json(left.data_type)
-    {
+    if json(left.data_type) && joins_json(&right) || json(right.data_type) && joins_json(&left) {
         (
             json_sort_key_expr(json_comparand(left)),
             json_sort_key_expr(json_comparand(right)),
@@ -8787,7 +8814,7 @@ fn rewrite_json_comparison_list(args: Vec<BoundExpr>) -> Vec<BoundExpr> {
             .any(|argument| argument.data_type == Some(DataType::Json))
         && args
             .iter()
-            .all(|argument| argument.data_type.is_none() || joins_json(argument.data_type))
+            .all(|argument| argument.data_type.is_none() || joins_json(argument))
     {
         args.into_iter()
             .map(|argument| {
@@ -8882,21 +8909,29 @@ fn json_raw_text(expr: BoundExpr) -> BoundExpr {
     cast_to(expr, DataType::Binary)
 }
 
-/// Whether a value of this type compares with a JSON value by the JSON
-/// ladder: JSON itself, numbers, truth values and text.
-fn joins_json(data_type: Option<DataType>) -> bool {
-    data_type == Some(DataType::Json)
-        || data_type == Some(DataType::Boolean)
-        || is_json_number(data_type)
-        || is_json_text(data_type)
+/// Whether a value compares with a JSON value by the JSON ladder: JSON
+/// itself, numbers, text, and a BOOLEAN (TINYINT(1)) column of a table.
+/// Any other truth-typed value is refused here: one the query wrote as a
+/// truth value beside the JSON value was already made the JSON boolean
+/// by [`json_truth_operand`], and what is left - a subquery, a derived
+/// table's column, `IF` or `COALESCE` over truth values, an aggregate of
+/// them - is one whose JSON type `MySQL` decides by rules not followed
+/// here.
+fn joins_json(expr: &BoundExpr) -> bool {
+    expr.data_type == Some(DataType::Json)
+        || is_json_number(expr.data_type)
+        || is_json_text(expr.data_type)
+        || matches!(
+            &expr.kind,
+            BoundExprKind::Column(column)
+                if column.data_type == DataType::Boolean
+                    && column.database_id != pintail_catalog::DatabaseId::new(u64::MAX)
+        )
 }
 
 /// The JSON value `MySQL` compares a scalar operand of a JSON comparison
-/// as. A BOOLEAN-typed operand reaching here is an integer to `MySQL` - a
-/// TINYINT(1) column, `IF`, `CASE` or `COALESCE` over truth values, an
-/// aggregate of them - and becomes the JSON number it holds. An operand
-/// the query wrote as a truth value was already turned into the JSON
-/// boolean by [`json_truth_operand`], where the written form is known.
+/// as. A BOOLEAN table column is a TINYINT(1) and becomes the JSON number
+/// it holds.
 fn json_comparand(expr: BoundExpr) -> BoundExpr {
     if expr.data_type == Some(DataType::Boolean) {
         return as_json(cast_to(expr, DataType::Int64));
@@ -8939,7 +8974,6 @@ pub(super) fn written_truth_value(expr: &Expr) -> bool {
         | Expr::IsUnknown(_)
         | Expr::IsNotUnknown(_)
         | Expr::InList { .. }
-        | Expr::InSubquery { .. }
         | Expr::Between { .. }
         | Expr::Like { .. }
         | Expr::ILike { .. }
@@ -8948,19 +8982,20 @@ pub(super) fn written_truth_value(expr: &Expr) -> bool {
         | Expr::Exists { .. }
         | Expr::MemberOf(_) => true,
         Expr::Function(function) => object_name_parts(&function.name).is_ok_and(|parts| {
-            matches!(parts.as_slice(), [name] if ["ISNULL", "REGEXP_LIKE", "STRCMP", "JSON_CONTAINS", "JSON_OVERLAPS"]
-                .iter()
-                .any(|truth| name.eq_ignore_ascii_case(truth)))
+            matches!(parts.as_slice(), [name] if [
+                "ISNULL",
+                "REGEXP_LIKE",
+                "STRCMP",
+                "JSON_CONTAINS",
+                "JSON_CONTAINS_PATH",
+                "JSON_OVERLAPS",
+                "JSON_VALID",
+            ]
+            .iter()
+            .any(|truth| name.eq_ignore_ascii_case(truth)))
         }),
-        Expr::Subquery(query) => match query.body.as_ref() {
-            SetExpr::Select(select) => match select.projection.as_slice() {
-                [SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }] => {
-                    written_truth_value(item)
-                }
-                _ => false,
-            },
-            _ => false,
-        },
+        // A subquery, `IN (SELECT ...)` and `= ANY`/`ALL` are not read as
+        // truth values here: beside JSON they are refused.
         _ => false,
     }
 }
@@ -8968,9 +9003,13 @@ pub(super) fn written_truth_value(expr: &Expr) -> bool {
 /// An operand of a comparison with a JSON value, as `MySQL` converts it:
 /// written as a truth value (see [`written_truth_value`]) it is the JSON
 /// boolean, so `doc->'$.f' = TRUE` holds for `true` and not for `1`;
-/// anything else is left to [`json_comparand`].
+/// anything else is left to [`json_comparand`]. Some of those functions
+/// (`JSON_CONTAINS`, `STRCMP`, `MEMBER OF`) bind as integers and are truth
+/// values all the same: `STRCMP('a', 'b')` beside JSON is `true`.
 pub(super) fn json_truth_operand(expr: BoundExpr, written: &Expr) -> BoundExpr {
-    if expr.data_type != Some(DataType::Boolean) || !written_truth_value(written) {
+    if !matches!(expr.data_type, Some(DataType::Boolean | DataType::Int64))
+        || !written_truth_value(written)
+    {
         return expr;
     }
     if let BoundExprKind::Literal(Value::Boolean(value)) = expr.kind {
@@ -11962,19 +12001,20 @@ mod tests {
     /// a volatile predicate could be TRUE for one and NULL for the other.
     #[test]
     fn a_predicate_beside_json_is_evaluated_once() {
-        fn draws(expr: &crate::BoundExpr) -> usize {
+        fn calls(expr: &crate::BoundExpr, wanted: ScalarFunction) -> usize {
             let own = usize::from(matches!(
                 &expr.kind,
-                BoundExprKind::Scalar {
-                    function: ScalarFunction::Rand,
-                    ..
-                }
+                BoundExprKind::Scalar { function, .. } if *function == wanted
             ));
             own + match &expr.kind {
-                BoundExprKind::Scalar { args, .. } => args.iter().map(draws).sum(),
-                BoundExprKind::Binary { left, right, .. } => draws(left) + draws(right),
+                BoundExprKind::Scalar { args, .. } => {
+                    args.iter().map(|arg| calls(arg, wanted)).sum()
+                }
+                BoundExprKind::Binary { left, right, .. } => {
+                    calls(left, wanted) + calls(right, wanted)
+                }
                 BoundExprKind::Unary { expr, .. } | BoundExprKind::IsNull { expr, .. } => {
-                    draws(expr)
+                    calls(expr, wanted)
                 }
                 _ => 0,
             }
@@ -11982,7 +12022,39 @@ mod tests {
         let query =
             bind("SELECT JSON_EXTRACT('false', '$') = (IF(RAND() < 0.5, 1, NULL) = 1) FROM events")
                 .expect("bind");
-        assert_eq!(draws(&query.projection[0].expr), 1);
+        let expr = &query.projection[0].expr;
+        assert_eq!(calls(expr, ScalarFunction::Rand), 1);
+        // The predicate is the JSON boolean, read from that one draw.
+        assert_eq!(calls(expr, ScalarFunction::JsonBoolean), 1);
+    }
+
+    /// Beside JSON a truth value is converted only where it is written:
+    /// a BOOLEAN table column is the JSON number it holds, and every other
+    /// truth-typed operand is refused rather than read as a number.
+    #[test]
+    fn truth_values_beside_json_are_converted_where_written_and_refused_elsewhere() {
+        for converted in [
+            "SELECT CAST('true' AS JSON) = (id > 1) FROM events",
+            "SELECT CAST('true' AS JSON) = JSON_CONTAINS('[1]', '1') FROM events",
+            "SELECT CAST('true' AS JSON) = STRCMP('b', 'a') FROM events",
+        ] {
+            let query = bind(converted).unwrap_or_else(|error| panic!("{converted}: {error}"));
+            assert!(
+                format!("{:?}", query.projection[0].expr).contains("JsonBoolean"),
+                "{converted}"
+            );
+        }
+        let column = bind("SELECT CAST('1' AS JSON) = active FROM events").expect("bind");
+        assert!(!format!("{:?}", column.projection[0].expr).contains("JsonBoolean"));
+        for refused in [
+            "SELECT CAST('true' AS JSON) = (SELECT TRUE) FROM events",
+            "SELECT CAST('true' AS JSON) = IF(id > 1, TRUE, FALSE) FROM events",
+            "SELECT t.j = t.f FROM (SELECT CAST('1' AS JSON) AS j, id > 1 AS f FROM events) t",
+            "SELECT COUNT(*) > 0 AS p FROM events HAVING CAST('1' AS JSON) = p",
+            "SELECT CAST('true' AS JSON) BETWEEN CAST('false' AS JSON) AND TRUE",
+        ] {
+            assert!(bind(refused).is_err(), "{refused} must be refused");
+        }
     }
 
     /// An unqualified outer column whose name the select-list subquery's

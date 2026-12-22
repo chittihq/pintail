@@ -2657,14 +2657,10 @@ pub(super) fn bind_between(
             Ok(bound)
         }
     };
-    let written_subject = expr;
+    // A truth value meeting a JSON bound is refused (by the JSON ladder's
+    // own check below): which of the three operands MySQL reads as a JSON
+    // boolean there is not followed here.
     let (low, high) = (bound(low)?, bound(high)?);
-    let json = |bound: &BoundExpr| bound.data_type == Some(DataType::Json);
-    let subject = if json(&low) || json(&high) {
-        super::json_truth_operand(subject, written_subject)
-    } else {
-        subject
-    };
     let args = super::unify_temporal_list(vec![subject, low, high]);
     let args = super::unify_time_list(args);
     let [subject, low, high]: [BoundExpr; 3] = args

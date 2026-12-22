@@ -168,6 +168,13 @@ stays readable as a list of things to fix.
   (`json_col = ?`, `json_col IN (?, ...)`) compares as a JSON string; MySQL
   reads the string as a number there, so `'true'` matches nothing in MySQL
   and matches the JSON string `"true"` in Pintail.
+- A truth value compared with JSON is accepted only when written beside it
+  as one (`TRUE`, a comparison, a logical operator, an `IS` or `LIKE`
+  test, `IN (list)`, `EXISTS`, the JSON predicate functions, `STRCMP`) or
+  as a BOOLEAN table column (a JSON number). Any other is refused: a scalar
+  subquery, `IN (SELECT ...)`, `= ANY`/`ALL`, a derived table's or CTE's
+  column, a select alias in `HAVING`, `IF`/`CASE`/`COALESCE` over truth
+  values, and BETWEEN where a JSON bound meets a truth value.
 - JSON paths support member steps, numeric and `last`-relative indexes,
   ranges (`[M to N]`), wildcards (`.*`, `[*]`) and recursive descent (`**`)
   in the multi-target functions (`JSON_EXTRACT`, `JSON_CONTAINS_PATH`), with
