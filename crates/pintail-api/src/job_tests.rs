@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use pintail_meta::{DatabaseRecord, MetaStore};
 use serde_json::Value;
 
-use crate::{state::PANIC_IN, supervisor, test_support::Node};
+use crate::{state::FAULTS, supervisor, test_support::Node};
 
 const NOW: &str = "2026-07-30T00:00:00Z";
 
@@ -42,11 +42,11 @@ fn record(metadata: &MetaStore, id: &str) -> DatabaseRecord {
     metadata.database(id).expect("read").expect("database")
 }
 
-fn inject(job: &'static str) {
-    PANIC_IN
+fn inject(id: &str, fault: &'static str) {
+    FAULTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(job);
+        .push((id.to_owned(), fault));
 }
 
 /// Waits for the slot to come free, and checks that the panic was reached.
@@ -60,11 +60,12 @@ async fn wait_until_free(node: &Node, id: &str) {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let left = PANIC_IN
+    let left = FAULTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len();
-    assert_eq!(left, 0, "the job never got to its panic");
+        .iter()
+        .any(|(database, _)| database == id);
+    assert!(!left, "the job never got to its fault");
 }
 
 /// A panic in a task or on a thread that a job had started comes back as the
@@ -122,7 +123,7 @@ async fn a_cycle_that_panics_is_a_failed_cycle_and_the_next_one_runs() {
         let node = Node::new().await;
         let id = streaming(&node, mode).await;
         let (resume, mut resumed) = tokio::sync::mpsc::unbounded_channel();
-        inject("cycle");
+        inject(&id, "cycle");
         supervisor::supervise_once(&node.state, &resume, None);
         wait_until_free(&node, &id).await;
         panicked_run(&node, &id, mode);
@@ -152,7 +153,7 @@ async fn a_cycle_that_panics_after_the_database_was_paused_leaves_it_paused() {
         .expect("pause");
     let (resume, _resumed) = tokio::sync::mpsc::unbounded_channel();
     let claim = node.state.acquire_job(&id).expect("claim");
-    inject("cycle");
+    inject(&id, "cycle");
     supervisor::start_cycle(&node.state, &resume, started_on, claim);
     wait_until_free(&node, &id).await;
     assert_eq!(record(&node.metadata(), &id).state, "paused");
@@ -163,7 +164,7 @@ async fn an_operators_job_that_panics_gives_the_slot_up_and_says_so() {
     let node = Node::new().await;
     let id = streaming(&node, "cdc").await;
     let post = async |job: &'static str, path: &str, body: Option<&str>| -> (StatusCode, Value) {
-        inject(job);
+        inject(&id, job);
         let uri = format!("/api/databases/{id}{path}");
         let answer = node.call("POST", &uri, Some(&node.admin), body).await;
         wait_until_free(&node, &id).await;
@@ -195,7 +196,7 @@ async fn an_automatic_recopy_that_panics_is_owed_again() {
     node.metadata()
         .mark_table_needs_resync(&id, "baskets", "its storage failed")
         .expect("quarantine");
-    inject("resnapshot");
+    inject(&id, "resnapshot");
     crate::controls::auto_resync_quarantined(&node.state, &id);
     wait_until_free(&node, &id).await;
     panicked_run(&node, &id, "resnapshot");
@@ -217,7 +218,7 @@ async fn a_backup_that_panics_is_a_failed_backup() {
         .call("PUT", &path, Some(&node.admin), Some(config))
         .await;
     assert!(status.is_success(), "{status} {answer}");
-    inject("backup");
+    inject(&id, "backup");
     let path = format!("/api/databases/{id}/backups");
     let (status, answer) = node.call("POST", &path, Some(&node.admin), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
@@ -233,19 +234,21 @@ async fn a_backup_that_panics_is_a_failed_backup() {
 async fn a_request_whose_job_panics_is_answered_and_gives_the_slot_up() {
     let node = Node::new().await;
     let id = streaming(&node, "cdc").await;
-    inject("removal");
+    inject(&id, "removal");
     let path = format!("/api/databases/{id}/tables/baskets");
     let (status, answer) = node.call("DELETE", &path, Some(&node.admin), None).await;
     assert!(status.is_server_error(), "{status} {answer}");
+    assert!(answer.to_string().contains("injected into"), "{answer}");
     wait_until_free(&node, &id).await;
 
     node.metadata()
         .record_dlq("letter", &id, Some("baskets"), "{}", "unreadable", NOW)
         .expect("dead letter");
-    inject("reconcile");
+    inject(&id, "reconcile");
     let path = "/api/dlq/letter/retry";
     let (status, answer) = node.call("POST", path, Some(&node.admin), None).await;
     assert!(status.is_server_error(), "{status} {answer}");
+    assert!(answer.to_string().contains("injected into"), "{answer}");
     wait_until_free(&node, &id).await;
 }
 
@@ -269,4 +272,232 @@ async fn a_claim_dropped_anywhere_gives_the_slot_up() {
     }
     holder.abort();
     wait_until_free(&node, &id).await;
+}
+
+/// A thread that cannot be started ends its job before it began. Nothing else
+/// may take the slot until that has been recorded.
+#[tokio::test]
+async fn a_job_without_a_thread_is_recorded_and_gives_the_slot_up() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    inject(&id, "thread");
+    let claim = node.state.acquire_job(&id).expect("claim");
+    let refused = crate::state::spawn_job("test", claim, |_claim| {});
+    assert!(refused.is_err());
+    assert!(node.state.job_holder(&id).is_some(), "it is still held");
+    drop(refused);
+    wait_until_free(&node, &id).await;
+
+    let (resume, _resumed) = tokio::sync::mpsc::unbounded_channel();
+    inject(&id, "thread");
+    supervisor::supervise_once(&node.state, &resume, None);
+    wait_until_free(&node, &id).await;
+    assert_eq!(record(&node.metadata(), &id).state, "error");
+    for path in [
+        "/tables/baskets/reconcile",
+        "/snapshot",
+        "/tables/baskets/resync",
+    ] {
+        inject(&id, "thread");
+        let uri = format!("/api/databases/{id}{path}");
+        let body = Some(r#"{"force":false}"#);
+        let (status, _) = node.call("POST", &uri, Some(&node.admin), body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        wait_until_free(&node, &id).await;
+        let run = &node.metadata().sync_runs(Some(&id), 1).expect("runs")[0];
+        assert_eq!(run.status, "error", "{path}: {run:?}");
+    }
+    let table = &node.metadata().tables(&id).expect("tables")[0];
+    assert!(
+        table.state == "needs_resync" && table.copy_pending,
+        "{table:?}"
+    );
+}
+
+/// A probed database that was asked for its first snapshot, which failed.
+/// A cycle would find no tables, poll nothing and call that healthy.
+#[tokio::test]
+async fn a_first_snapshot_that_fails_is_started_again_and_no_cycle_runs() {
+    for (mode, panics) in [("polling", true), ("polling", false), ("cdc", true)] {
+        let node = Node::new().await;
+        let id = streaming(&node, mode).await;
+        let mut metadata = node.metadata();
+        // As before the first snapshot.
+        metadata.reset_database_replication(&id, NOW).expect("wipe");
+        metadata.finish_database_reset(&id).expect("no reset");
+        if panics {
+            inject(&id, "snapshot");
+        }
+        crate::snapshot::begin_snapshot_job(&node.state, &id, false).expect("begin");
+        wait_until_free(&node, &id).await;
+        assert_eq!(record(&metadata, &id).state, "error");
+        let (resume, _resumed) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..3 {
+            supervisor::supervise_once(&node.state, &resume, None);
+            wait_until_free(&node, &id).await;
+        }
+        let runs = metadata.sync_runs(Some(&id), 20).expect("runs");
+        assert_eq!(runs.len(), 1, "the next one waits for its time: {runs:?}");
+        // Unless an operator acts: a change of mode, or the snapshot itself.
+        let path = format!("/api/databases/{id}/mode");
+        let body = serde_json::json!({ "mode": mode }).to_string();
+        let (status, answer) = node
+            .call("POST", &path, Some(&node.admin), Some(&body))
+            .await;
+        assert!(status.is_success(), "{status} {answer}");
+        for _ in 0..3 {
+            supervisor::supervise_once(&node.state, &resume, None);
+            wait_until_free(&node, &id).await;
+        }
+        let runs = metadata.sync_runs(Some(&id), 20).expect("runs");
+        let kinds = runs.iter().map(|run| run.kind.as_str()).collect::<Vec<_>>();
+        assert_eq!(kinds, ["snapshot", "snapshot"], "{mode} {panics}");
+        assert_eq!(record(&metadata, &id).state, "error");
+    }
+}
+
+/// What an earlier version left of the same: an error and nothing else.
+#[tokio::test]
+async fn an_error_without_tables_or_position_is_owed_a_copy() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let mut metadata = node.metadata();
+    metadata
+        .fail_database_job(&id, "unreachable", NOW)
+        .expect("fail");
+    // A copied table is worth a cycle, even one that says what is missing.
+    assert!(!metadata.full_copy_owed(&id).expect("read"));
+    metadata.reset_database_replication(&id, NOW).expect("wipe");
+    assert!(metadata.full_copy_owed(&id).expect("read"));
+    metadata.finish_database_reset(&id).expect("no reset");
+    assert!(!metadata.full_copy_owed(&id).expect("read"));
+    metadata
+        .fail_database_job(&id, "unreachable", NOW)
+        .expect("fail");
+    assert!(metadata.full_copy_owed(&id).expect("read"));
+}
+
+/// However a snapshot into a live database ends before its last table is whole
+/// - by an error, or cancelled for a reset that then never came - that table is
+/// owed a copy, and a pause that landed meanwhile stays.
+#[tokio::test]
+async fn a_snapshot_that_does_not_finish_leaves_half_a_table_owed() {
+    for (paused, cancelled) in [(true, false), (false, false), (false, true), (true, true)] {
+        let node = Node::new().await;
+        let id = streaming(&node, "cdc").await;
+        let metadata = node.metadata();
+        metadata
+            .upsert_snapshot_checkpoint(&id, "gtid", Some("a:1-5"), None, None, NOW)
+            .expect("position");
+        metadata
+            .upsert_snapshot_table(&id, "basket_lines", None, None)
+            .expect("half copied");
+        let started_on = record(&metadata, &id);
+        if paused {
+            metadata
+                .set_database_mode(&id, "paused", NOW)
+                .expect("pause");
+        }
+        let failed = (!cancelled).then(|| Err("the source went away".to_owned()));
+        crate::snapshot::finish_snapshot_job(&node.state, &started_on, "run", failed, 1);
+        let state = if paused { "paused" } else { "error" };
+        assert_eq!(record(&metadata, &id).state, state);
+        let tables = metadata.tables(&id).expect("tables");
+        let half = tables.iter().find(|table| table.name == "basket_lines");
+        let half = half.expect("tracked");
+        assert!(
+            half.state == "needs_resync" && half.copy_pending,
+            "{half:?}"
+        );
+        let whole = tables.iter().find(|table| table.name == "baskets");
+        let state = if paused { "streaming" } else { "error" };
+        assert_eq!(whole.expect("tracked").state, state);
+        // It has its stream to go on with.
+        assert!(!metadata.full_copy_owed(&id).expect("read"));
+    }
+}
+
+/// Nothing has to have recorded the end of a copy for a cycle to keep out of
+/// what it left.
+#[tokio::test]
+async fn a_cycle_flags_half_a_table_before_it_reads_anything() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let metadata = node.metadata();
+    metadata
+        .upsert_snapshot_table(&id, "basket_lines", None, None)
+        .expect("half copied");
+    let (resume, _resumed) = tokio::sync::mpsc::unbounded_channel();
+    supervisor::supervise_once(&node.state, &resume, None);
+    wait_until_free(&node, &id).await;
+    let tables = metadata.tables(&id).expect("tables");
+    let half = tables.iter().find(|table| table.name == "basket_lines");
+    let half = half.expect("tracked");
+    assert_eq!(half.state, "needs_resync", "{half:?}");
+}
+
+/// A pause, or another mode, can land while a copy probes or reads.
+#[tokio::test]
+async fn a_full_copy_neither_overwrites_a_pause_nor_strands_a_switch() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let metadata = node.metadata();
+    metadata
+        .set_database_mode(&id, "paused", NOW)
+        .expect("pause");
+    let begun = metadata.begin_resnapshot(&id, NOW);
+    assert!(begun.is_err(), "a paused database is left alone");
+    assert_eq!(record(&metadata, &id).state, "paused");
+    assert_eq!(metadata.tables(&id).expect("tables")[0].state, "streaming");
+
+    metadata.set_database_mode(&id, "cdc", NOW).expect("resume");
+    metadata.begin_resnapshot(&id, NOW).expect("begin");
+    let started_on = record(&metadata, &id);
+    metadata
+        .set_database_mode(&id, "polling", NOW)
+        .expect("switch");
+    metadata
+        .insert_snapshot_checkpoint_if_absent(&id, "polling", None, None, None, NOW)
+        .expect("position");
+    metadata
+        .complete_snapshot_table(&id, "baskets")
+        .expect("copy");
+    // As the copy does with the mode it began in: the switch wins.
+    metadata
+        .set_database_replication_state(&id, "cdc", NOW)
+        .expect("not a failure");
+    let done = Some(Ok((1, 1, "cdc", Vec::new())));
+    crate::snapshot::finish_snapshot_job(&node.state, &started_on, "run", done, 1);
+    let (resume, _resumed) = tokio::sync::mpsc::unbounded_channel();
+    supervisor::supervise_once(&node.state, &resume, None);
+    wait_until_free(&node, &id).await;
+    let runs = metadata.sync_runs(Some(&id), 5).expect("runs");
+    assert!(runs.iter().any(|run| run.kind == "polling"), "{runs:?}");
+}
+
+/// The same for a first snapshot: once resumed, the database is owed the rest
+/// of it, whatever its state says.
+#[tokio::test]
+async fn a_first_snapshot_that_fails_after_a_pause_is_still_owed() {
+    let node = Node::new().await;
+    let id = streaming(&node, "polling").await;
+    let mut metadata = node.metadata();
+    metadata.reset_database_replication(&id, NOW).expect("wipe");
+    metadata.finish_database_reset(&id).expect("no reset");
+    let started_on = record(&metadata, &id);
+    metadata
+        .set_database_mode(&id, "paused", NOW)
+        .expect("pause");
+    let failed = Some(Err("the source went away".to_owned()));
+    crate::snapshot::finish_snapshot_job(&node.state, &started_on, "run", failed, 1);
+    assert_eq!(record(&metadata, &id).state, "paused");
+    metadata
+        .set_database_mode(&id, "polling", NOW)
+        .expect("resume");
+    let (resume, _resumed) = tokio::sync::mpsc::unbounded_channel();
+    supervisor::supervise_once(&node.state, &resume, None);
+    wait_until_free(&node, &id).await;
+    let runs = metadata.sync_runs(Some(&id), 20).expect("runs");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].kind, "snapshot");
 }

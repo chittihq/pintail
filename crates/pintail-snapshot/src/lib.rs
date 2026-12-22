@@ -51,6 +51,11 @@ pub struct SnapshotOptions {
     /// tests. Reaching it returns [`SnapshotError::Paused`] after the preceding
     /// chunk is durable.
     pub max_new_chunks: Option<usize>,
+    /// Leave a copied table marked as mid-copy. For a caller whose stream
+    /// stands before this copy: the table is whole only once that caller has
+    /// fenced it off from the changes the copy already holds, and has said so
+    /// itself with `finish_table_resnapshot`.
+    pub completed_by_caller: bool,
 }
 
 impl Default for SnapshotOptions {
@@ -67,6 +72,7 @@ impl Default for SnapshotOptions {
             chunk_rows: 100_000,
             allow_degraded_lock: true,
             max_new_chunks: None,
+            completed_by_caller: false,
         }
     }
 }
@@ -741,7 +747,9 @@ async fn snapshot_worker(
                         source,
                     }
                 })?;
-                metadata.complete_snapshot_table(&database_id, &target.source.name)?;
+                if !options.completed_by_caller {
+                    metadata.complete_snapshot_table(&database_id, &target.source.name)?;
+                }
             }
             // The source, the metadata store, or the run's own budget: not
             // this table's fault, and the tables after it would fail the

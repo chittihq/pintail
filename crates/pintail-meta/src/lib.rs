@@ -2608,13 +2608,16 @@ impl MetaStore {
                 [database_id],
             )
             .context("failed to reset table snapshot state")?;
-        transaction
+        let begun = transaction
             .execute(
                 "UPDATE databases SET state = 'snapshotting', updated_at = ?2 \
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND mode != 'paused'",
                 (database_id, now),
             )
             .context("failed to reset database snapshot state")?;
+        if begun == 0 {
+            bail!("the database was paused or deleted before its copy began");
+        }
         transaction
             .commit()
             .context("failed to commit resnapshot reset")

@@ -1,11 +1,11 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path as FsPath, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -18,7 +18,7 @@ use mysql_async::Pool;
 use pintail_cdc::{CdcOptions, CdcTarget, run_cdc};
 use pintail_meta::{DatabaseRecord, MetaStore, SnapshotChunkStatus, TableRecord};
 use pintail_poll::{PollOptions, PollTarget, run_poll_cycle};
-use pintail_probe::{ProbeReport, RecommendedMode, probe};
+use pintail_probe::{ProbeReport, RecommendedMode, RowCounts, probe_with};
 use pintail_snapshot::{
     SnapshotOptions, SnapshotPosition, SnapshotProgress, SnapshotResult, SnapshotTarget,
     TableSnapshotFailure, run_snapshot_with_progress,
@@ -31,15 +31,80 @@ use crate::{
     auth::AuthPrincipal,
     error::ApiError,
     events::ApiEvent,
-    state::{JobClaim, Preempt, panic_point, run_job},
+    state::{JobClaim, Preempt, panic_point, run_job, spawn_job},
 };
 
-/// How often the supervisor retries the fresh copy a reset is waiting on.
-const RESET_RETRY_GAP: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long the supervisor waits, after a full copy failed, to try the one
+/// its database is still owed: this long at first, twice as long after each
+/// further failure, up to the maximum. No attempt before it had read a row,
+/// but each asks the source for its whole inventory and its read lock.
+const COPY_RETRY_GAP: Duration = Duration::from_secs(15);
+const COPY_RETRY_GAP_MAX: Duration = Duration::from_secs(300);
+
+/// A copy that failed: when, how many have since one landed or an operator
+/// acted, and how long the next one waits.
+struct FailedCopy {
+    at: Instant,
+    failures: u32,
+    gap: Duration,
+}
+
+/// By database, and by table for the copy of one; that of a whole database
+/// has no table.
+static FAILED_COPIES: Mutex<BTreeMap<(String, String), FailedCopy>> = Mutex::new(BTreeMap::new());
+
+fn failed_copies() -> std::sync::MutexGuard<'static, BTreeMap<(String, String), FailedCopy>> {
+    FAILED_COPIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Lets every copy of a database start at once: an operator changed something
+/// or asked for one, or a whole copy landed.
+pub(crate) fn forget_failed_copies(database_id: &str) {
+    failed_copies().retain(|(database, _), _| database != database_id);
+}
+
+fn full_copy_failed(database_id: &str) {
+    let mut failed = failed_copies();
+    let key = (database_id.to_owned(), String::new());
+    let failures = failed.get(&key).map_or(0, |last| last.failures) + 1;
+    let gap = copy_retry_gap(failures);
+    let at = Instant::now();
+    failed.insert(key, FailedCopy { at, failures, gap });
+}
+
+/// Notes a table's copy that failed after `spent`. The next one starts from
+/// the first row again, so it waits as long as this one read, up to the
+/// maximum: a copy that never gets to its end takes half of the source's time
+/// at most until then, and one that failed at once is tried again at once.
+pub(crate) fn table_copy_failed(database_id: &str, table: &str, spent: Duration) {
+    let copy = FailedCopy {
+        at: Instant::now(),
+        failures: 1,
+        gap: spent.min(COPY_RETRY_GAP_MAX),
+    };
+    failed_copies().insert((database_id.to_owned(), table.to_ascii_lowercase()), copy);
+}
+
+/// Whether the copy of `table`, or of the whole database for an empty name,
+/// has to wait because the last one failed.
+pub(crate) fn copy_has_to_wait(database_id: &str, table: &str) -> bool {
+    failed_copies()
+        .get(&(database_id.to_owned(), table.to_ascii_lowercase()))
+        .is_some_and(|last| last.at.elapsed() < last.gap)
+}
+
+fn copy_retry_gap(failures: u32) -> Duration {
+    let doubled = 2_u32.saturating_pow(failures.saturating_sub(1));
+    COPY_RETRY_GAP
+        .saturating_mul(doubled)
+        .min(COPY_RETRY_GAP_MAX)
+}
 
 /// How long a finished copy keeps the job slot to catch up on the stream
 /// before leaving the rest to the replication cycle.
-const HANDOFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const HANDOFF_BUDGET: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 pub(crate) struct SnapshotRequest {
@@ -149,6 +214,7 @@ pub(crate) async fn reset(
     let claim = state
         .acquire_operator_job(&database_id, "a factory reset", Preempt::Cancel)
         .await?;
+    forget_failed_copies(&database_id);
     wipe_mirror(&state, &database_id)?;
     state.publish(ApiEvent::database(
         "database.reset",
@@ -198,34 +264,30 @@ fn remove_stores(state: &ApiState, database_id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Finishes a reset whose snapshot never completed: the source was
-/// unreachable when it was asked for, the copy failed, or the process
-/// stopped between the wipe and the copy. Until that snapshot lands the
-/// database has no tables and no position, so nothing else can repair it.
-/// Called by the supervisor on a gap; `false` when there was nothing to do.
-pub(crate) fn resume_pending_reset(state: &ApiState, database: &DatabaseRecord) -> bool {
+/// Starts the full copy a database is still owed: the one after a reset did
+/// not finish, or a first or forced one failed before it had a position. The
+/// source was unreachable, the copy panicked, or the process stopped. Until
+/// one gets that far the database has no tables or no position, so a cycle
+/// would replicate nothing and call it healthy.
+/// Called by the supervisor on every tick; `false` when there was nothing to do.
+pub(crate) fn resume_owed_copy(state: &ApiState, database: &DatabaseRecord) -> bool {
     let Ok(metadata) = state.metadata() else {
         return false;
     };
-    if !metadata.reset_pending(&database.id).unwrap_or(false) {
+    if database.kind == "local" {
         return false;
     }
-    if database.mode == "paused" || database.kind == "local" {
+    match metadata.full_copy_owed(&database.id) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        // Not known to have a position, so not replicated on this tick.
+        Err(_) => return true,
+    }
+    if database.mode == "paused" {
         return true;
     }
-    let due = state
-        .with_catalog_repairs(|clock| {
-            let key = format!("reset\u{0}{}", database.id);
-            let due = clock
-                .get(&key)
-                .is_none_or(|last| last.elapsed() >= RESET_RETRY_GAP);
-            if due {
-                clock.insert(key, Instant::now());
-            }
-            due
-        })
-        .unwrap_or(false);
-    if !due {
+    let of_reset = metadata.reset_pending(&database.id).unwrap_or(false);
+    if copy_has_to_wait(&database.id, "") {
         return true;
     }
     let Ok(claim) = state.acquire_automatic_job(&database.id, "a full snapshot") else {
@@ -241,23 +303,33 @@ pub(crate) fn resume_pending_reset(state: &ApiState, database: &DatabaseRecord) 
         state.publish(ApiEvent::database(
             "reset.resume_failed",
             &database.id,
-            format!("the interrupted reset could not clear its stores: {error}"),
+            format!("the interrupted copy could not clear its stores: {error}"),
         ));
         return true;
     }
+    let (resumed, failed, copy) = if of_reset {
+        (
+            "reset.resumed",
+            "reset.resume_failed",
+            "the reset's fresh copy",
+        )
+    } else {
+        (
+            "snapshot.resumed",
+            "snapshot.resume_failed",
+            "the full copy that did not finish",
+        )
+    };
     match start_snapshot_holding(state, &database.id, true, claim) {
         Ok(run_id) => state.publish(ApiEvent::database(
-            "reset.resumed",
+            resumed,
             &database.id,
-            format!("the reset's fresh copy is starting again as snapshot {run_id}"),
+            format!("{copy} is starting again as snapshot {run_id}"),
         )),
         Err(error) => state.publish(ApiEvent::database(
-            "reset.resume_failed",
+            failed,
             &database.id,
-            format!(
-                "the reset's fresh copy could not start and retries in {}s: {error}",
-                RESET_RETRY_GAP.as_secs()
-            ),
+            format!("{copy} could not start and will be tried again: {error}"),
         )),
     }
     true
@@ -286,6 +358,7 @@ pub(crate) async fn begin_operator_snapshot(
     let claim = state
         .acquire_operator_job(database_id, "a full snapshot", Preempt::Yield)
         .await?;
+    forget_failed_copies(database_id);
     start_snapshot_holding(state, database_id, force, claim)
 }
 
@@ -322,30 +395,30 @@ fn start_snapshot_holding(
     let job_state = state.clone();
     let job_database_id = database_id.to_owned();
     let job_run_id = run_id.clone();
-    if let Err(error) = std::thread::Builder::new()
-        .name(format!("pintail-snapshot-{database_id}"))
-        .spawn(move || {
-            let started = Instant::now();
-            let copy = run_snapshot_job(&job_state, &job_database_id, &job_run_id, force);
-            let outcome = run_job(snapshot_runtime(), claim.signal().until_cancelled(copy))
-                .unwrap_or_else(|error| Some(Err(error)));
-            finish_snapshot_job(
-                &job_state,
-                &job_database_id,
-                &job_run_id,
-                outcome,
-                duration_ms(started),
-            );
-        })
-    {
+    let database = Arc::new(database);
+    let started_on = Arc::clone(&database);
+    if let Err((error, _claim)) = spawn_job("snapshot", claim, move |claim| {
+        let started = Instant::now();
+        let copy = run_snapshot_job(&job_state, &job_database_id, &job_run_id, force);
+        let outcome = run_job(snapshot_runtime(), claim.signal().until_cancelled(copy))
+            .unwrap_or_else(|error| Some(Err(error)));
+        finish_snapshot_job(
+            &job_state,
+            &started_on,
+            &job_run_id,
+            outcome,
+            duration_ms(started),
+        );
+    }) {
         let message = format!("could not start snapshot worker: {error}");
-        finish_snapshot_job(state, database_id, &run_id, Some(Err(message.clone())), 0);
+        finish_snapshot_job(state, &database, &run_id, Some(Err(message.clone())), 0);
         return Err(ApiError::unavailable(message));
     }
     Ok(run_id)
 }
 
-type SnapshotOutcome = Result<(u64, u64, &'static str, Vec<TableSnapshotFailure>), String>;
+pub(crate) type SnapshotOutcome =
+    Result<(u64, u64, &'static str, Vec<TableSnapshotFailure>), String>;
 
 /// The runtime one snapshot job runs on, private to it so that whatever the
 /// copy leaves running ends with it. The copy's workers each hold a source
@@ -375,15 +448,17 @@ fn snapshot_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 /// Journals how a snapshot ended.
 /// `None` is a snapshot whose slot was taken by a reset.
-fn finish_snapshot_job(
+pub(crate) fn finish_snapshot_job(
     state: &ApiState,
-    database_id: &str,
+    started_on: &DatabaseRecord,
     run_id: &str,
     outcome: Option<SnapshotOutcome>,
     elapsed_ms: u64,
 ) {
+    let database_id = started_on.id.as_str();
     match outcome {
         Some(Ok((rows, bytes, mode, failed))) => {
+            forget_failed_copies(database_id);
             let partial = (!failed.is_empty()).then(|| {
                 format!(
                     "{} table(s) could not be copied and are flagged for resync: {}",
@@ -404,8 +479,9 @@ fn finish_snapshot_job(
                     elapsed_ms,
                     partial.as_deref(),
                 );
-                // The fresh copy a reset promised has landed.
+                // The full copy this database was owed, if it was, has landed.
                 let _ = metadata.finish_database_reset(database_id);
+                let _ = hand_over_a_changed_database(&metadata, database_id);
             }
             if let Some(partial) = &partial {
                 state.publish(ApiEvent::database("snapshot.partial", database_id, partial));
@@ -418,16 +494,22 @@ fn finish_snapshot_job(
         }
         Some(Err(error)) => {
             if let Ok(metadata) = state.metadata() {
-                let now = Utc::now().to_rfc3339();
                 let _ = metadata.finish_sync_run(run_id, "error", 0, 0, elapsed_ms, Some(&error));
-                let _ = metadata.fail_database_job(database_id, &error, &now);
+                let _ = leave_unfinished(&metadata, database_id, &error);
             }
+            // Paused, deleted, or given another source or mode meanwhile: the
+            // failure is no news about the database as it is now.
+            if crate::supervisor::superseded(state, started_on) {
+                return;
+            }
+            full_copy_failed(database_id);
             state.publish(ApiEvent::database("replication.error", database_id, error));
         }
         None => {
             let reason = "cancelled: a reset took this database's job slot";
             if let Ok(metadata) = state.metadata() {
                 let _ = metadata.finish_sync_run(run_id, "error", 0, 0, elapsed_ms, Some(reason));
+                let _ = leave_unfinished(&metadata, database_id, reason);
             }
             state.publish(ApiEvent::database(
                 "snapshot.cancelled",
@@ -436,6 +518,52 @@ fn finish_snapshot_job(
             ));
         }
     }
+}
+
+/// Leaves what a snapshot had begun as what it is, however it failed: by an
+/// error, a panic, or a reset or restart that took its place.
+///
+/// Its incomplete tables are flagged: no cycle writes to them, and each is
+/// copied anew behind a fence of its own. Going on with them instead would
+/// read their rest at a later time than the position the stream replays from,
+/// and give a keyless table the rows between twice.
+///
+/// With a position the database replicates its complete tables from there on.
+/// Without one it is owed the whole copy ([`resume_owed_copy`]). Either way
+/// it is in error until that has been done, unless it was paused meanwhile.
+pub(crate) fn leave_unfinished(
+    metadata: &MetaStore,
+    database_id: &str,
+    error: &str,
+) -> anyhow::Result<()> {
+    metadata.abandon_table_copies(database_id, error)?;
+    if metadata.snapshot_checkpoint(database_id)?.is_some() {
+        // What a reset promised is under way: the tables it lacks are owed.
+        metadata.finish_database_reset(database_id)?;
+    }
+    if let Some(database) = metadata.database(database_id)?
+        && database.mode != "paused"
+    {
+        metadata.fail_database_job(database_id, error, &Utc::now().to_rfc3339())?;
+    }
+    Ok(())
+}
+
+/// A snapshot that finished hands its database over in the mode it began in.
+/// When that was switched meanwhile the switch stands, but the state is still
+/// the snapshot's, and no cycle would ever be scheduled.
+fn hand_over_a_changed_database(metadata: &MetaStore, database_id: &str) -> anyhow::Result<()> {
+    if let Some(database) = metadata.database(database_id)?
+        && database.mode != "paused"
+        && matches!(
+            database.state.as_str(),
+            "created" | "probed" | "snapshotting"
+        )
+    {
+        let reason = "the database was given another mode while it was copied";
+        metadata.fail_database_job(database_id, reason, &Utc::now().to_rfc3339())?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn status(
@@ -518,7 +646,7 @@ async fn run_snapshot_job(
     run_id: &str,
     force: bool,
 ) -> Result<(u64, u64, &'static str, Vec<TableSnapshotFailure>), String> {
-    panic_point("snapshot");
+    panic_point("snapshot", database_id);
     let mut metadata = state.metadata().map_err(display)?;
     let database = metadata
         .database(database_id)
@@ -529,15 +657,34 @@ async fn run_snapshot_job(
         .map_err(display)?;
     let options = crate::dsn::source_opts(&dsn)?;
     let pool = Pool::new(options);
-    // A forced snapshot runs MID-STREAM, so the stored probe can be older
+    // A database that already handed off to replication keeps its copied
+    // tables live. Without `force`, a snapshot here copies only the tables
+    // whose copy never reached its end - a restart's leftovers - and any
+    // table the source added since; walking the complete ones re-read the
+    // whole source and turned them all pending while it did.
+    let handed_off = !force && has_handed_off(&metadata, &database).map_err(display)?;
+    // A full snapshot can run MID-STREAM, so the stored probe can be older
     // than the source: a table created since it was taken is absent from it.
     // Snapshotting the stale list and then handing the stream a position
     // captured AFTER that CREATE TABLE loses the statement outright - the
     // table is never copied and never auto-included, the stream looks
     // healthy, and nothing errors. Re-probing first is what keeps the
     // snapshot and the position it hands over describing the same source.
-    let report: ProbeReport = if force {
-        let refreshed = probe(&pool, &database.name).await.map_err(display)?;
+    // Shapes only: an attempt that keeps failing must not count every table
+    // of the source each time.
+    let report: ProbeReport = if handed_off {
+        serde_json::from_str(
+            database
+                .probe_json
+                .as_deref()
+                .ok_or_else(|| "probe the database before starting a snapshot".to_owned())?,
+        )
+        .map_err(display)?
+    } else {
+        let refreshed = probe_with(&pool, &database.name, RowCounts::Estimated)
+            .await
+            .map_err(display)?;
+        crate::databases::refuse_keyless(&database, &refreshed)?;
         let encoded = serde_json::to_string(&refreshed).map_err(display)?;
         // Probe JSON only: this must not disturb the lifecycle state, which
         // is what removed a live database from the supervisor's schedule.
@@ -546,34 +693,20 @@ async fn run_snapshot_job(
             .map_err(display)?;
         retire_tables_the_source_dropped(&metadata, database_id, &refreshed)?;
         refreshed
-    } else {
-        serde_json::from_str(
-            database
-                .probe_json
-                .as_deref()
-                .ok_or_else(|| "probe the database before starting a snapshot".to_owned())?,
-        )
-        .map_err(display)?
     };
     let sources = selected_sources(&database, &report)?;
-    // A database that already handed off to replication keeps its copied
-    // tables live. Without `force`, a snapshot here copies only the tables
-    // whose copy never reached its end - a restart's leftovers - and any
-    // table the source added since; walking the complete ones re-read the
-    // whole source and turned them all pending while it did.
-    let handed_off = !force && has_handed_off(&metadata, &database).map_err(display)?;
+    let tracked = metadata
+        .tables(database_id)
+        .map_err(display)?
+        .into_iter()
+        .map(|table| table.name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
     let sources = if handed_off {
         let incomplete = metadata
             .tables_without_complete_copy(database_id)
             .map_err(display)?
             .into_iter()
             .map(|name| name.to_ascii_lowercase())
-            .collect::<BTreeSet<_>>();
-        let tracked = metadata
-            .tables(database_id)
-            .map_err(display)?
-            .into_iter()
-            .map(|table| table.name.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
         let total = sources.len();
         let selected = sources
@@ -610,22 +743,27 @@ async fn run_snapshot_job(
     let root = data_dir.join("databases").join(database_id).join("tables");
     std::fs::create_dir_all(&root).map_err(display)?;
     let mut targets = Vec::with_capacity(sources.len());
-    if force {
+    if !handed_off {
         metadata
             .begin_resnapshot(database_id, &Utc::now().to_rfc3339())
             .map_err(display)?;
     }
+    pintail_failpoint::hit("snapshot.before_targets").map_err(display)?;
+    // Every table starts over, on a store rebuilt if its schema no longer
+    // matches. Chunks an earlier attempt left are of an earlier position than
+    // this copy's: what changed in them since, and in a keyless table the rows
+    // read since, would never come right.
     for source in sources {
         let mut source = source;
         let directory = table_directory(&root, &source.name);
-        // A forced snapshot recopies everything, so a store whose schema no
-        // longer matches the source is rebuilt; a resumable first snapshot
-        // must not wipe half-copied chunks, so it stays strict.
         let mut store =
-            open_tracked_store(&mut metadata, database_id, &mut source, directory, force)?;
-        if force {
-            store.reset_for_resnapshot().map_err(display)?;
+            open_tracked_store(&mut metadata, database_id, &mut source, directory, true)?;
+        if handed_off && tracked.contains(&source.name.to_ascii_lowercase()) {
+            metadata
+                .begin_table_resnapshot(database_id, &source.name)
+                .map_err(display)?;
         }
+        store.reset_for_resnapshot().map_err(display)?;
         targets.push(SnapshotTarget::new(source, store).map_err(display)?);
     }
     drop(metadata);
@@ -639,7 +777,10 @@ async fn run_snapshot_job(
         database_id,
         &report,
         targets,
-        SnapshotOptions::default(),
+        SnapshotOptions {
+            completed_by_caller: handed_off,
+            ..SnapshotOptions::default()
+        },
         move |progress| {
             progress_bytes.fetch_add(progress.bytes, Ordering::Relaxed);
             progress_state.publish(snapshot_event(&progress_database_id, progress));
@@ -739,7 +880,8 @@ async fn run_snapshot_job(
 /// table without ever handing off, leaving the database outside the
 /// supervisor's schedule with every table reporting streaming and no change
 /// ever applied. Only a lifecycle state past onboarding means the handoff
-/// happened.
+/// happened - or that the copy failed, and left the database to its stream
+/// ([`leave_unfinished`]).
 pub(crate) fn has_handed_off(
     metadata: &MetaStore,
     database: &DatabaseRecord,
@@ -1246,6 +1388,25 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_keeps_failing_is_tried_less_and_less_often() {
+        use super::{Duration, copy_has_to_wait, forget_failed_copies, table_copy_failed};
+
+        let gaps = [1, 2, 3, 5, 6, 40].map(|failures| super::copy_retry_gap(failures).as_secs());
+        assert_eq!(gaps, [15, 30, 60, 240, 300, 300]);
+
+        let id = "db_gaps";
+        table_copy_failed(id, "Notes", Duration::from_secs(60));
+        assert!(copy_has_to_wait(id, "notes"));
+        assert!(!copy_has_to_wait(id, "other") && !copy_has_to_wait(id, ""));
+        table_copy_failed(id, "notes", Duration::ZERO);
+        assert!(!copy_has_to_wait(id, "notes"), "it cost nothing");
+        super::full_copy_failed(id);
+        assert!(copy_has_to_wait(id, ""));
+        forget_failed_copies(id);
+        assert!(!copy_has_to_wait(id, ""), "an operator acted");
+    }
+
+    #[test]
     fn a_cdc_copy_without_a_position_is_refused_and_a_polling_copy_is_not() {
         let directory = tempfile::tempdir().expect("metadata directory");
         let metadata = MetaStore::open(&directory.path().join("pintail-meta.db")).expect("open");
@@ -1331,7 +1492,7 @@ mod operator_admission_tests {
 
     use axum::http::StatusCode;
 
-    use super::resume_pending_reset;
+    use super::resume_owed_copy;
     use crate::{ApiState, state::Preempt, test_support::Node};
 
     /// Tracks one table with a file in its store, and returns the store.
@@ -1565,7 +1726,7 @@ mod operator_admission_tests {
         wait_until_not_snapshotting(&node.state, &id).await;
         assert!(node.metadata().reset_pending(&id).expect("mark"));
         let database = node.metadata().database(&id).expect("read").expect("row");
-        assert!(resume_pending_reset(&node.state, &database));
+        assert!(resume_owed_copy(&node.state, &database));
         wait_until_not_snapshotting(&node.state, &id).await;
         assert!(node.metadata().reset_pending(&id).expect("mark"));
     }
@@ -1582,12 +1743,16 @@ mod operator_admission_tests {
         assert!(store.exists());
 
         let database = node.metadata().database(&id).expect("read").expect("row");
-        assert!(resume_pending_reset(&node.state, &database));
+        assert!(resume_owed_copy(&node.state, &database));
         assert!(!store.exists(), "the untracked store survived the resume");
         wait_until_not_snapshotting(&node.state, &id).await;
         // A database with nothing owed is left to the ordinary cycle.
         node.metadata().finish_database_reset(&id).expect("clear");
-        assert!(!resume_pending_reset(&node.state, &database));
+        let now = "2026-01-01T00:00:01Z";
+        node.metadata()
+            .insert_snapshot_checkpoint_if_absent(&id, "polling", None, None, None, now)
+            .expect("the copy's position");
+        assert!(!resume_owed_copy(&node.state, &database));
     }
 
     #[tokio::test]

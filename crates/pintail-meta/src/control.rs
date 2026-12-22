@@ -1527,6 +1527,55 @@ impl MetaStore {
         self.delete_setting(&reset_pending_key(id))
     }
 
+    /// Whether a database is owed a full copy before anything can replicate
+    /// into it: a reset promised one, or one failed before it had stored the
+    /// position its stream starts from. Nothing was read by then, so it starts
+    /// over. Past that point a database has a stream to go on with, and only
+    /// tables are owed their copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the records cannot be read.
+    pub fn full_copy_owed(&self, id: &str) -> Result<bool> {
+        if self.reset_pending(id)? {
+            return Ok(true);
+        }
+        self.connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM databases WHERE id = ?1 \
+                     AND kind != 'local' \
+                     AND (state IN ('error', 'streaming', 'polling', 'snapshotting') \
+                       OR (state = 'paused' AND mode != 'paused'))) \
+                   AND NOT EXISTS (SELECT 1 FROM checkpoints WHERE db_id = ?1) \
+                   AND NOT EXISTS (SELECT 1 FROM tables WHERE db_id = ?1 AND copy_complete = 1)",
+                [id],
+                |row| row.get(0),
+            )
+            .context("failed to read whether a copy is owed")
+    }
+
+    /// Flags the tables whose copy did not finish, so that no query and no
+    /// replication cycle takes them for whole ones and each is copied again.
+    /// Only for the holder of the job slot: a copy under way looks the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state cannot be persisted.
+    pub fn abandon_table_copies(&self, id: &str, error: &str) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE tables SET state = 'needs_resync', \
+                   last_error = CASE WHEN state = 'error' \
+                     THEN COALESCE(last_error, ?2) ELSE ?2 END \
+                 WHERE db_id = ?1 AND copy_complete = 0 \
+                   AND state NOT IN ('excluded', 'needs_resync') \
+                   AND (copy_pending = 1 OR state IN ('snapshotting', 'pending', 'error'))",
+                (id, error),
+            )
+            .context("failed to flag the tables an unfinished copy left")?;
+        Ok(())
+    }
+
     /// Deletes one database and its cascading control-plane records.
     ///
     /// # Errors

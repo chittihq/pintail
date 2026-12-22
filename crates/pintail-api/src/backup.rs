@@ -31,7 +31,7 @@ use crate::{
     error::ApiError,
     events::ApiEvent,
     snapshot::table_directory,
-    state::{JobClaim, panic_point, run_job},
+    state::{JobClaim, panic_point, run_job, spawn_job},
 };
 
 type EncryptedCredentials = (Option<Vec<u8>>, Option<Vec<u8>>);
@@ -395,22 +395,20 @@ fn start_job(
     let job_database = database_id.to_owned();
     let job_id = id.clone();
     let job_kind = kind.to_owned();
-    std::thread::Builder::new()
-        .name(format!("pintail-backup-{database_id}"))
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let job = complete_backup_job(&job_state, &job_database, &job_id, &job_kind);
-            if let Err(error) = run_job(runtime, job) {
-                finish_backup_error(&job_state, &job_database, &job_id, &error);
-            }
-            drop(claim);
-        })
-        .map_err(|error| {
-            finish_backup_error(state, database_id, &id, &error);
-            ApiError::unavailable(format!("could not start backup worker: {error}"))
-        })?;
+    spawn_job("backup", claim, move |claim| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let job = complete_backup_job(&job_state, &job_database, &job_id, &job_kind);
+        if let Err(error) = run_job(runtime, job) {
+            finish_backup_error(&job_state, &job_database, &job_id, &error);
+        }
+        drop(claim);
+    })
+    .map_err(|(error, _claim)| {
+        finish_backup_error(state, database_id, &id, &error);
+        ApiError::unavailable(format!("could not start backup worker: {error}"))
+    })?;
     Ok(AcceptedBackup {
         id,
         kind: kind.to_owned(),
@@ -504,7 +502,7 @@ pub(crate) async fn restore(
 }
 
 async fn complete_backup_job(state: &ApiState, database_id: &str, backup_id: &str, kind: &str) {
-    panic_point("backup");
+    panic_point("backup", database_id);
     let started = Instant::now();
     let result = run_backup_job(state, database_id, backup_id, kind).await;
     match result {

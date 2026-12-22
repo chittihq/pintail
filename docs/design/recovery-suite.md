@@ -382,6 +382,9 @@ the pass.
 | `operator-recopied-parent-sweeps-children` | none | a parent row whose children cascade is deleted while an operator's recopy of the parent waits for its position | while the mirror still serves the children, the database is not caught up; the next pass removes them; exact |
 | `panic-every-cycle` | churn | every cycle that applies a row panics, beside a second database | the state reads `error` and says why, cycles are retried at the cadence, the second database goes on; exact after a restart without the fault |
 | `panic-cdc-ingest`, `panic-cdc-checkpoint`, `panic-wal-sync`, `panic-poll-ingest`, `panic-table-resync` | churn | one panic inside a cycle or a table copy | the run is an error, the next one resumes in the same process; exact |
+| `copy-partial-error`, `copy-partial-panic` | churn | two keyless tables join a live mirror in one copy, which ends after the first is whole | neither is served or streamed into before a copy that finished has fenced it; no row arrives twice; exact |
+| `copy-first-error`, `copy-first-panic` | churn | the first snapshot of a second, polling database ends before it has registered a table | the database never reads as live without its tables; the snapshot starts again by itself |
+| `copy-forced-error`, `copy-forced-panic` | churn | a forced snapshot ends after it has dropped the tables and the position | no cycle runs without a position; the snapshot starts again by itself; exact |
 | `outage-large-backlog` | churn | source unreachable while 3,000 transactions of 200 rows are written, cycles cut to 100 ms | the first recovered cycle reports the backlog and the lag, `replication.caught_up` the whole catch-up; exact |
 
 The pause/disconnect target is always the run's own container name.

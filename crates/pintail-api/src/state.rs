@@ -199,6 +199,42 @@ pub(crate) fn run_job<T>(
     runtime.block_on(caught(job))
 }
 
+/// Runs `job` on a thread of its own, which holds `claim` until it ends.
+///
+/// # Errors
+///
+/// Returns the claim, still held, with the reason when no thread could be
+/// started: how the job ended has yet to be recorded, and nothing else may
+/// use the slot until it is.
+pub(crate) fn spawn_job(
+    name: &str,
+    claim: JobClaim,
+    job: impl FnOnce(JobClaim) + Send + 'static,
+) -> Result<(), (std::io::Error, JobClaim)> {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut thread =
+        std::thread::Builder::new().name(format!("pintail-{name}-{}", claim.database_id));
+    #[cfg(test)]
+    if tests_asked("thread", &claim.database_id) {
+        // More than any address space holds.
+        thread = thread.stack_size(1 << 60);
+    }
+    let (hand_over, handed_over) = std::sync::mpsc::channel();
+    let started = thread.spawn(move || {
+        if let Ok(claim) = handed_over.recv() {
+            job(claim);
+        }
+    });
+    match started {
+        Ok(_) => {
+            // The thread waits for it, so there is someone to receive it.
+            let _ = hand_over.send(claim);
+            Ok(())
+        }
+        Err(error) => Err((error, claim)),
+    }
+}
+
 /// A database's job slot, held for as long as this lives. However the job
 /// ends - returned, failed, panicked, cancelled, never started - the slot is
 /// given up when its claim is dropped.
@@ -233,24 +269,29 @@ impl Drop for JobClaim {
     }
 }
 
-/// Panics in the job a test named, once per entry.
-pub(crate) fn panic_point(job: &'static str) {
+/// Panics in the job a test named for this database, once per entry.
+pub(crate) fn panic_point(job: &'static str, database_id: &str) {
     #[cfg(test)]
-    {
-        let asked = PANIC_IN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extract_if(.., |named| *named == job)
-            .next()
-            .is_some();
-        assert!(!asked, "injected into {job}");
-    }
+    assert!(!tests_asked(job, database_id), "injected into {job}");
     #[cfg(not(test))]
-    let _ = job;
+    let _ = (job, database_id);
 }
 
+/// Whether a test asked for `fault` in this database's next job.
 #[cfg(test)]
-pub(crate) static PANIC_IN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+fn tests_asked(fault: &str, database_id: &str) -> bool {
+    let mut faults = FAULTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut asked = faults.extract_if(.., |(id, named)| id == database_id && *named == fault);
+    asked.next().is_some()
+}
+
+/// The faults tests asked for: the database, whose id no two tests share, and
+/// the job to panic in, or `thread` for one that cannot be started.
+#[cfg(test)]
+pub(crate) static FAULTS: std::sync::Mutex<Vec<(String, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Shared configuration for Pintail's authenticated HTTP surface.
 #[derive(Clone)]

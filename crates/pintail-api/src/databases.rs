@@ -70,6 +70,27 @@ fn validate_keyless_policy(policy: &str) -> Result<(), ApiError> {
     }
 }
 
+/// Refuses to copy tables without a usable key where the policy is `reject`,
+/// for a copy that has just probed the source itself.
+pub(crate) fn refuse_keyless(
+    database: &DatabaseRecord,
+    report: &pintail_probe::ProbeReport,
+) -> Result<(), String> {
+    if database.keyless_policy != "reject" {
+        return Ok(());
+    }
+    let includes = decode_names(database.include_tables.clone());
+    let excludes = decode_names(database.exclude_tables.clone());
+    let keyless = included_keyless_tables(report, &includes, &excludes);
+    if keyless.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "keyless_policy is reject and these tables have no usable key: {}",
+        keyless.join(", ")
+    ))
+}
+
 /// Rejects intervals the control plane's own constraint refuses, so a zero
 /// is a client error naming the field rather than a failed update.
 fn validate_intervals(poll_seconds: u64, reconcile_seconds: u64) -> Result<(), ApiError> {

@@ -22,7 +22,7 @@ use crate::{
     events::ApiEvent,
     outage::{CycleOutcome, IncompleteTables, OUTAGES, checkpoint_age},
     snapshot::table_directory,
-    state::{JobClaim, JobSignal, panic_point, run_job},
+    state::{JobClaim, JobSignal, panic_point, run_job, spawn_job},
 };
 
 const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(5);
@@ -133,7 +133,11 @@ pub fn spawn(
         // the same job slot an operator's click would take.
         let mut resume: std::collections::BTreeMap<String, bool> =
             std::collections::BTreeMap::new();
+        // Of those, the ones whose first copy had its position: a copy of the
+        // tables that are missing, all in one, and not table after table.
+        let mut first = Vec::new();
         if let Ok(metadata) = state.metadata() {
+            first = leave_first_snapshots_unfinished(&metadata);
             restore_tables_after_restart(&state, &metadata);
             match metadata.quarantine_interrupted_snapshots(
                 "a table copy was interrupted by a restart; resync to repair the partial data",
@@ -177,8 +181,8 @@ pub fn spawn(
                     ));
                 }
             }
-            for database_id in first_snapshots_never_handed_off(&metadata) {
-                resume.entry(database_id).or_insert(false);
+            for database_id in &first {
+                resume.entry(database_id.clone()).or_insert(false);
             }
             // After the sweeps above, so a copy they re-armed is owed and
             // not named: it replaces the table's rows anyway. Advice only;
@@ -192,6 +196,7 @@ pub fn spawn(
             // snapshot: repair that table the way the stream would, and the
             // rest of the database stays live meanwhile.
             if !force
+                && !first.contains(&database_id)
                 && let Ok(metadata) = state.metadata()
                 && let Ok(Some(database)) = metadata.database(&database_id)
                 && let Ok(true) = crate::snapshot::has_handed_off(&metadata, &database)
@@ -257,12 +262,12 @@ async fn supervise_until_shutdown(
     }
 }
 
-/// Databases whose first snapshot captured its position but never handed
-/// off, with no table left mid-copy for the interrupted-copy sweep to find:
-/// their tables all read complete, so nothing else would ever start the
-/// stream. Resuming one copies nothing already complete and hands off from
-/// the original position.
-fn first_snapshots_never_handed_off(metadata: &MetaStore) -> Vec<String> {
+/// Turns every database whose first snapshot captured its position and never
+/// handed off into one that failed there ([`crate::snapshot::leave_unfinished`]).
+/// Its tables may all read complete, or none: nothing else would ever start
+/// its stream. Returns those databases.
+fn leave_first_snapshots_unfinished(metadata: &MetaStore) -> Vec<String> {
+    let reason = "the first snapshot was interrupted by a restart";
     metadata
         .databases()
         .unwrap_or_default()
@@ -270,6 +275,9 @@ fn first_snapshots_never_handed_off(metadata: &MetaStore) -> Vec<String> {
         .filter(|database| {
             matches!(database.state.as_str(), "created" | "probed")
                 && matches!(metadata.snapshot_checkpoint(&database.id), Ok(Some(_)))
+        })
+        .filter(|database| {
+            crate::snapshot::leave_unfinished(metadata, &database.id, reason).is_ok()
         })
         .map(|database| database.id)
         .collect()
@@ -315,9 +323,9 @@ fn start_if_due(
     resume: &tokio::sync::mpsc::UnboundedSender<String>,
     database: DatabaseRecord,
 ) {
-    // A reset still owed its fresh copy has no tables and no position:
-    // there is nothing to replicate until that copy lands.
-    if crate::snapshot::resume_pending_reset(state, &database) || !eligible(&database) {
+    // A database still owed a full copy has no tables or no position: there
+    // is nothing to replicate until one gets that far.
+    if crate::snapshot::resume_owed_copy(state, &database) || !eligible(&database) {
         return;
     }
     // A polling cycle overwrites the source checkpoint with a polling
@@ -385,7 +393,7 @@ pub(crate) fn start_cycle(
     let cycle = {
         let (state, resume) = (state.clone(), resume.clone());
         let (database, run_id) = (Arc::clone(&database), run_id.clone());
-        move || {
+        move |claim: JobClaim| {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
@@ -408,10 +416,7 @@ pub(crate) fn start_cycle(
             }
         }
     };
-    if let Err(error) = std::thread::Builder::new()
-        .name(format!("pintail-supervisor-{}", database.id))
-        .spawn(cycle)
-    {
+    if let Err((error, _claim)) = spawn_job("supervisor", claim, cycle) {
         let error = format!("could not start the cycle: {error}");
         fail_cycle(state, &database, &run_id, started, error.into());
     }
@@ -574,12 +579,12 @@ fn finish_cycle(
     state.record_replication_cycle(outcome.rows, quarantined.is_none());
 }
 
-/// Whether a database is no longer the one a cycle started on: deleted, or
+/// Whether a database is no longer the one a job started on: deleted, or
 /// given another mode or connection since. What the cycle proved is about the
 /// earlier one. Every such change is stored before it calls
 /// [`forget_replication`], so a cycle that records and then finds none
 /// cannot outlive one.
-fn superseded(state: &ApiState, started_on: &DatabaseRecord) -> bool {
+pub(crate) fn superseded(state: &ApiState, started_on: &DatabaseRecord) -> bool {
     let stored = state
         .metadata()
         .map(|metadata| metadata.database(&started_on.id));
@@ -695,7 +700,7 @@ async fn run_cycle(
     database: &DatabaseRecord,
     signal: &JobSignal,
 ) -> Result<CycleOutcome, CycleError> {
-    panic_point("cycle");
+    panic_point("cycle", &database.id);
     let phase = std::time::Instant::now();
     let report: ProbeReport = serde_json::from_str(
         database
@@ -705,6 +710,11 @@ async fn run_cycle(
     )
     .map_err(display)?;
     let metadata = state.metadata().map_err(display)?;
+    // Whatever kept a copy from recording its own end: this cycle holds the
+    // slot, so none is under way, and it must not write to half of a table.
+    metadata
+        .abandon_table_copies(&database.id, "its copy did not finish")
+        .map_err(display)?;
     let records = metadata.tables(&database.id).map_err(display)?;
     let checkpoint_before = metadata
         .checkpoint_updated_at(&database.id)
@@ -1231,6 +1241,7 @@ fn cascade_schedule() -> std::sync::MutexGuard<'static, CascadeSchedule> {
 /// is to be replicated another way from now on. A cascade pass still being
 /// planned is not applied.
 pub(crate) fn forget_replication(database_id: &str) {
+    crate::snapshot::forget_failed_copies(database_id);
     OUTAGES.forget(database_id);
     crate::controls::forget_copy_outages(database_id);
     let mut schedule = cascade_schedule();
@@ -1741,7 +1752,7 @@ pub(crate) use tests::baskets;
 mod tests {
     use super::{
         CycleOutcome, Duration, IncompleteTables, OUTAGES, ProbeReport, Watermark, eligible,
-        first_snapshots_never_handed_off, open_targets, report_reached_source,
+        leave_first_snapshots_unfinished, open_targets, report_reached_source,
         restore_tables_after_restart, set_aside_beyond_poll_versions, superseded,
     };
     use crate::test_support::Node;
@@ -1972,9 +1983,13 @@ mod tests {
             .set_database_replication_state("live", "cdc", now)
             .expect("handoff");
         assert_eq!(
-            first_snapshots_never_handed_off(&metadata),
+            leave_first_snapshots_unfinished(&metadata),
             vec!["stranded".to_owned()]
         );
+        // It has a position, so it goes on as a live database would.
+        let database = metadata.database("stranded").unwrap().unwrap();
+        assert_eq!(database.state, "error");
+        assert!(crate::snapshot::has_handed_off(&metadata, &database).unwrap());
     }
 
     /// Change capture matches table names regardless of case, so once the

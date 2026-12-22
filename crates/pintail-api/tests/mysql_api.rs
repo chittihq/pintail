@@ -427,14 +427,16 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
     wait_for_run(&app, &authorization, &database_id, &run, "completed").await;
     wait_for_database_state(data.path(), &database_id, "polling").await;
 
-    // The shape a restart leaves: one table's copy begun and never finished,
-    // with the source moving on meanwhile.
+    // One table is owed a copy and still has the chunks of the last one, with
+    // the source moving on meanwhile: those chunks are of an earlier position.
     MetaStore::open(&metadata_path)
         .expect("metadata")
-        .begin_table_resnapshot(&database_id, "notes")
-        .expect("an interrupted copy");
+        .mark_table_needs_resync(&database_id, "notes", "its copy was cut short")
+        .expect("an incomplete copy");
     mysql
-        .query_batch("INSERT INTO notes (body) VALUES ('second');")
+        .query_batch(
+            "UPDATE notes SET body = 'edited'; INSERT INTO notes (body) VALUES ('second');",
+        )
         .unwrap_or_else(|error| panic!("{error}"));
     let partial = json_response(
         request(
@@ -479,6 +481,18 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
         partial_rows, 2,
         "only notes was copied, and with the new row"
     );
+    let notes = json_response(
+        request(
+            &app,
+            Method::POST,
+            "/api/query",
+            Some(&authorization),
+            Some(json!({"db": database_id, "sql": "SELECT body FROM notes ORDER BY id"})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(notes["rows"], json!([["edited"], ["second"]]), "{notes}");
     let tables = MetaStore::open(&metadata_path)
         .expect("metadata")
         .tables(&database_id)
@@ -535,6 +549,51 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
         .as_u64()
         .expect("rows");
     assert_eq!(nothing_rows, 0);
+
+    // Rows a poll or a reconcile wrote carry versions above a copy's. A forced
+    // copy that failed before it had emptied the stores leaves them, and the
+    // next copy must not go underneath, even one that nobody forced.
+    mysql
+        .query_batch("UPDATE notes SET body = 'polled' WHERE id = 1;")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let run = |path: &'static str, body: Option<serde_json::Value>| {
+        let uri = format!("/api/databases/{database_id}{path}");
+        let (app, authorization, database_id) = (&app, &authorization, &database_id);
+        async move {
+            let answer = request(app, Method::POST, &uri, Some(authorization), body).await;
+            assert_eq!(answer.status(), StatusCode::ACCEPTED);
+            let run = json_response(answer).await["run_id"]
+                .as_str()
+                .expect("run")
+                .to_owned();
+            wait_for_run(app, authorization, database_id, &run, "completed").await;
+        }
+    };
+    run("/tables/notes/reconcile", None).await;
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let now = "2026-07-30T00:00:00Z";
+    metadata
+        .begin_resnapshot(&database_id, now)
+        .expect("a forced copy begins");
+    metadata
+        .fail_database_job(&database_id, "it failed", now)
+        .expect("and fails");
+    mysql
+        .query_batch("DELETE FROM notes WHERE id = 1;")
+        .unwrap_or_else(|error| panic!("{error}"));
+    run("/snapshot", Some(json!({"force": false}))).await;
+    let notes = json_response(
+        request(
+            &app,
+            Method::POST,
+            "/api/query",
+            Some(&authorization),
+            Some(json!({"db": database_id, "sql": "SELECT body FROM notes ORDER BY id"})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(notes["rows"], json!([["second"]]), "{notes}");
 }
 
 /// The upstream-tables view names a table the catalog lost as missing and
