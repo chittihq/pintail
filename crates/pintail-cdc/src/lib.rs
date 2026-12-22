@@ -2516,6 +2516,7 @@ async fn apply_ddl_actions(
                     continue;
                 }
                 targets[index].source = source;
+                store_source_column_count(metadata, database_id, &targets[index].source)?;
             }
             DdlAction::Alter {
                 table,
@@ -2648,6 +2649,7 @@ async fn apply_ddl_actions(
                     );
                 }
                 targets[index].source = source;
+                store_source_column_count(metadata, database_id, &targets[index].source)?;
             }
             DdlAction::Alter {
                 table,
@@ -3993,6 +3995,42 @@ pub fn freeze_first_generation(
     Ok(())
 }
 
+/// Keeps the stored probe's count of the table's source columns with a
+/// change the stream adopted in place. A server whose row images leave some
+/// columns out places the others by that count, and the next cycle opens
+/// the table from the stored probe: with the count from before the change,
+/// it could place no row and copied the table. Only the count is written,
+/// from the stream's own statement.
+fn store_source_column_count(
+    metadata: &MetaStore,
+    database_id: &str,
+    source: &SourceTable,
+) -> Result<(), CdcError> {
+    let Some(probe_json) = metadata
+        .database(database_id)?
+        .and_then(|database| database.probe_json)
+    else {
+        return Ok(());
+    };
+    let mut report: ProbeReport =
+        serde_json::from_str(&probe_json).map_err(|error| CdcError::Ddl(error.to_string()))?;
+    let Some(stored) = report
+        .tables
+        .iter_mut()
+        .find(|table| table.name.eq_ignore_ascii_case(&source.name))
+    else {
+        return Ok(());
+    };
+    if stored.source_column_count == source.source_column_count {
+        return Ok(());
+    }
+    stored.source_column_count = source.source_column_count;
+    let probe_json =
+        serde_json::to_string(&report).map_err(|error| CdcError::Ddl(error.to_string()))?;
+    metadata.refresh_database_probe_json(database_id, &probe_json, &Utc::now().to_rfc3339())?;
+    Ok(())
+}
+
 fn first_generation_charset_key(database_id: &str, table: &str) -> String {
     format!(
         "schema_table_charset_first:{database_id}:{}",
@@ -4255,6 +4293,7 @@ fn apply_column_change(
     }
     log_added_fills(database_id, &name, &fills);
     targets[index].source = source;
+    store_source_column_count(metadata, database_id, &targets[index].source)?;
     Ok(())
 }
 

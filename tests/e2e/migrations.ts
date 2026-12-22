@@ -646,8 +646,12 @@ const addedCases: AddedCase[] = [
   {
     name: 'a virtual generated column',
     alters: ['ADD COLUMN half INT AS (d DIV 2) VIRTUAL'],
-    projection: 'id, d, half',
-    inPlace: false,
+    // MariaDB's mirror does not hold a VIRTUAL column.
+    projection: FLAVOR === 'mariadb' ? 'id, d' : 'id, d, half',
+    // MySQL writes its values into every row image, and the rows already
+    // copied need them. MariaDB leaves them out and the mirror holds no such
+    // column, so no line says how it was taken there.
+    inPlace: FLAVOR === 'mariadb' ? undefined : false,
   },
   // A migration tool tags its statements and wraps them as it likes; the
   // source logs them as sent.
