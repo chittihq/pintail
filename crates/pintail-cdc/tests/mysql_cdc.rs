@@ -1430,6 +1430,72 @@ async fn a_created_parent_leaves_its_older_children_owed_a_repair() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// The end of an online schema change, read late: the old table is renamed
+/// away and dropped, and a cycle can end between the two. The next one still
+/// has to know the table under its new name, or it passes the DROP over; the
+/// name is then never free for the next change, which stops the database.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_renamed_table_is_known_until_its_drop_is_read() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (pool, _, targets) = streamed(
+        &mysql,
+        workspace.path(),
+        "CREATE TABLE orders (id INT PRIMARY KEY); CREATE TABLE anchor (id INT PRIMARY KEY);\
+         INSERT INTO orders VALUES (1);",
+    )
+    .await;
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let stored = || {
+        let database = metadata.database(DATABASE_ID).expect("read");
+        let json = database.and_then(|database| database.probe_json);
+        serde_json::from_str::<ProbeReport>(&json.expect("probe")).expect("report")
+    };
+    let changes = [
+        "CREATE TABLE orders_new (id INT PRIMARY KEY, note INT);",
+        "RENAME TABLE orders TO orders_old, orders_new TO orders;",
+        // Not in the log yet, as far as the first cycle has read.
+        "SET SESSION sql_log_bin = 0; DROP TABLE orders_old;",
+    ];
+    mysql.query_batch(&changes.concat()).expect("swap");
+    drop(ddl_catch_up(&pool, &metadata_path, &stored(), targets, workspace.path()).await);
+    let known = stored();
+    let renamed = known.tables.iter().find(|table| table.name == "orders_old");
+    let renamed = renamed.expect("the next cycle opens it");
+
+    // What the next cycle opens is what the DROP finds.
+    mysql
+        .query_batch(
+            "SET SESSION sql_log_bin = 0; CREATE TABLE orders_old (id INT PRIMARY KEY);\
+             SET SESSION sql_log_bin = 1; DROP TABLE orders_old;\
+             CREATE TABLE orders_new (id INT PRIMARY KEY, note INT, more INT);\
+             RENAME TABLE orders TO orders_old, orders_new TO orders;\
+             INSERT INTO orders VALUES (5, 6, 7);",
+        )
+        .expect("the drop, and the next change");
+    let root = workspace.path().join("auto-created");
+    let targets = [renamed, find(&known, "orders"), find(&known, "anchor")]
+        .into_iter()
+        .map(|source| {
+            let directory = pintail_store::table_directory(&root, &source.name);
+            let schema = source.table_schema().expect("schema");
+            let store = TableStore::open(directory, schema, StoreOptions::default());
+            CdcTarget::new(source.clone(), store.expect("store")).expect("target")
+        })
+        .collect();
+    let targets = ddl_catch_up(&pool, &metadata_path, &known, targets, workspace.path()).await;
+    let rows = cdc_target(&targets, "orders").store().snapshot().scan();
+    assert_eq!(rows.expect("scan").len(), 1);
+    pool.disconnect().await.expect("disconnect");
+}
+
+fn find<'a>(report: &'a ProbeReport, name: &str) -> &'a pintail_probe::SourceTable {
+    let mut tables = report.tables.iter();
+    tables.find(|table| table.name == name).expect(name)
+}
+
 /// A table copied and ready to be streamed, in a database that has handed off
 /// to change capture.
 async fn streamed(

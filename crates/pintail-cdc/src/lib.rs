@@ -2219,18 +2219,19 @@ async fn apply_ddl_actions(
                 // The replica lists tables from the stored probe report;
                 // the refreshed report already carries the new name, so
                 // storing it leaves no window in which the table is absent.
-                // Best effort: the next probe stores the same.
-                if let Ok(Some(database)) = metadata.database(database_id)
-                    && let Some(mode) = database.effective_mode.as_deref()
-                    && let Ok(json) = live_probe_json(metadata, database_id, &refreshed)
-                {
-                    let _ = metadata.update_database_probe(
-                        database_id,
-                        &json,
-                        mode,
-                        &Utc::now().to_rfc3339(),
-                    );
+                // Unless the source has dropped or renamed it again since.
+                // The stored one knows it by its old name, so it is named
+                // here, or its DROP would find no table later on.
+                let mut known = refreshed.clone();
+                if find_source_table(&known, &targets[index].source.name).is_none() {
+                    known.tables.push(targets[index].source.clone());
                 }
+                let probe_json = live_probe_json(metadata, database_id, &known)?;
+                metadata.refresh_database_probe_json(
+                    database_id,
+                    &probe_json,
+                    &Utc::now().to_rfc3339(),
+                )?;
             }
             DdlAction::Alter {
                 table,
