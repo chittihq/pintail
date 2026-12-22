@@ -1804,7 +1804,9 @@ const scenarios: Scenario[] = [
     downtime: true,
     run: async (table) => {
       await sql("ALTER TABLE {t} MODIFY c VARCHAR(20) NULL".replaceAll('{t}', table))
-      await sql("INSERT INTO {t} (id, c) VALUES (50, 'café')".replaceAll('{t}', table))
+      // Text whose latin1 bytes are also valid UTF-8, so a wrong reading
+      // stores the wrong text instead of failing to decode.
+      await sql("INSERT INTO {t} (id, c) VALUES (50, 'Ã©')".replaceAll('{t}', table))
       await sql("ALTER TABLE {t} CONVERT TO CHARACTER SET utf8mb4".replaceAll('{t}', table))
     },
     columns: "id, c, HEX(c)",
@@ -1872,7 +1874,8 @@ const scenarios: Scenario[] = [
     downtime: true,
     run: async (table) => {
       await sql("ALTER TABLE {t} ADD COLUMN token VARCHAR(40) NOT NULL DEFAULT (CONCAT('t', 'x'))".replaceAll('{t}', table))
-      await sql("ALTER TABLE {t} ALTER COLUMN token SET DEFAULT 'concat(t,x)'".replaceAll('{t}', table))
+      // The expression's own text, quotes and all, as a string literal.
+      await sql("ALTER TABLE {t} ALTER COLUMN token SET DEFAULT 'concat(''t'',''x'')'".replaceAll('{t}', table))
       await sql("INSERT INTO {t} (id, a) VALUES (90, 9)".replaceAll('{t}', table))
     },
     columns: "id, a, token",
