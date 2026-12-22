@@ -58,7 +58,7 @@ New crate `crates/pintail-failpoint`, ~80 lines, no dependencies.
 pub fn hit(site: &'static str) -> Result<(), std::io::Error>;
 ```
 
-- `PINTAIL_FAILPOINT` = comma-separated `site[@nth][=action]`.
+- `PINTAIL_FAILPOINT` = comma-separated `site[@nth][=action]`, where `nth` may be `*`.
   `nth` defaults to 1 (fire on the first hit); `action` is `abort`
   (default) or `error`.
 - `abort` prints `failpoint <site> hit <n>: aborting` to stderr, then
@@ -380,6 +380,8 @@ the pass.
 | `cdc-cascade-awaiting-repair` | none | a parent row whose children cascade is deleted | while the mirror still serves the children, the database is not caught up; exact |
 | `operator-paused-table-is-stale` | churn | a table is paused under writes, then resumed | the table counts as incomplete until it is recopied; exact |
 | `operator-recopied-parent-sweeps-children` | none | a parent row whose children cascade is deleted while an operator's recopy of the parent waits for its position | while the mirror still serves the children, the database is not caught up; the next pass removes them; exact |
+| `panic-every-cycle` | churn | every cycle that applies a row panics, beside a second database | the state reads `error` and says why, cycles are retried at the cadence, the second database goes on; exact after a restart without the fault |
+| `panic-cdc-ingest`, `panic-cdc-checkpoint`, `panic-wal-sync`, `panic-poll-ingest`, `panic-table-resync` | churn | one panic inside a cycle or a table copy | the run is an error, the next one resumes in the same process; exact |
 | `outage-large-backlog` | churn | source unreachable while 3,000 transactions of 200 rows are written, cycles cut to 100 ms | the first recovered cycle reports the backlog and the lag, `replication.caught_up` the whole catch-up; exact |
 
 The pause/disconnect target is always the run's own container name.

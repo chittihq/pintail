@@ -26,8 +26,12 @@ use pintail_store::{BackupSegment, StoreOptions, TableSnapshot, TableStore};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApiState, audit, auth::AuthPrincipal, error::ApiError, events::ApiEvent,
+    ApiState, audit,
+    auth::AuthPrincipal,
+    error::ApiError,
+    events::ApiEvent,
     snapshot::table_directory,
+    state::{JobClaim, panic_point, run_job},
 };
 
 type EncryptedCredentials = (Option<Vec<u8>>, Option<Vec<u8>>);
@@ -276,10 +280,10 @@ pub(crate) async fn start(
     principal.authorize_database(&database_id)?;
     crate::databases::load_database(&state, &principal, &database_id)?;
     let force_full = payload.is_some_and(|Json(request)| request.full);
-    state
+    let claim = state
         .acquire_operator_job(&database_id, "a backup", crate::state::Preempt::Yield)
         .await?;
-    let accepted = start_job(&state, &database_id, force_full)?;
+    let accepted = start_job(&state, &database_id, force_full, claim)?;
     audit::record(
         &state,
         &principal,
@@ -338,33 +342,29 @@ pub(crate) fn start_scheduled_if_due(
     };
     drop(metadata);
     // Not while an operator action waits for the slot.
-    state.acquire_automatic_job(database_id, "a scheduled backup")?;
-    start_job(state, database_id, force_full).map(|_| true)
+    let claim = state.acquire_automatic_job(database_id, "a scheduled backup")?;
+    start_job(state, database_id, force_full, claim).map(|_| true)
 }
 
-/// Journals a backup and detaches its worker, on a job slot the caller
-/// already holds; the slot is released here on every refusal.
+/// Journals a backup and detaches its worker, which holds the job slot from
+/// here on.
 fn start_job(
     state: &ApiState,
     database_id: &str,
     force_full: bool,
+    claim: JobClaim,
 ) -> Result<AcceptedBackup, ApiError> {
-    let metadata = state
-        .metadata()
-        .inspect_err(|_| state.release_job(database_id))?;
+    let metadata = state.metadata()?;
     let configured = metadata
         .backup_config(database_id)
-        .inspect_err(|_| state.release_job(database_id))
         .map_err(ApiError::internal)?;
     if configured.is_none() {
-        state.release_job(database_id);
         return Err(ApiError::conflict(
             "configure a backup destination before starting a backup",
         ));
     }
     let parent = metadata
         .latest_completed_backup(database_id)
-        .inspect_err(|_| state.release_job(database_id))
         .map_err(ApiError::internal)?;
     let kind = if force_full || parent.is_none() {
         "full"
@@ -377,12 +377,8 @@ fn start_job(
     let id = crate::state::random_identifier("backup_", 16);
     let config = metadata
         .backup_config(database_id)
-        .inspect_err(|_| state.release_job(database_id))
         .map_err(ApiError::internal)?
-        .ok_or_else(|| {
-            state.release_job(database_id);
-            ApiError::internal("backup configuration disappeared")
-        })?;
+        .ok_or_else(|| ApiError::internal("backup configuration disappeared"))?;
     let object_prefix = format!("{}/{database_id}/{id}", config.prefix);
     metadata
         .start_backup(&NewBackup {
@@ -393,33 +389,23 @@ fn start_job(
             object_prefix: &object_prefix,
             started_at: &Utc::now().to_rfc3339(),
         })
-        .inspect_err(|_| state.release_job(database_id))
         .map_err(ApiError::internal)?;
 
     let job_state = state.clone();
     let job_database = database_id.to_owned();
     let job_id = id.clone();
     let job_kind = kind.to_owned();
-    let failure_state = state.clone();
-    let failure_database = database_id.to_owned();
-    let failure_id = id.clone();
     std::thread::Builder::new()
         .name(format!("pintail-backup-{database_id}"))
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
-            match runtime {
-                Ok(runtime) => runtime.block_on(complete_backup_job(
-                    job_state,
-                    job_database,
-                    job_id,
-                    job_kind,
-                )),
-                Err(error) => {
-                    finish_backup_error(&failure_state, &failure_database, &failure_id, &error);
-                }
+            let job = complete_backup_job(&job_state, &job_database, &job_id, &job_kind);
+            if let Err(error) = run_job(runtime, job) {
+                finish_backup_error(&job_state, &job_database, &job_id, &error);
             }
+            drop(claim);
         })
         .map_err(|error| {
             finish_backup_error(state, database_id, &id, &error);
@@ -517,19 +503,15 @@ pub(crate) async fn restore(
     ))
 }
 
-async fn complete_backup_job(
-    state: ApiState,
-    database_id: String,
-    backup_id: String,
-    kind: String,
-) {
+async fn complete_backup_job(state: &ApiState, database_id: &str, backup_id: &str, kind: &str) {
+    panic_point("backup");
     let started = Instant::now();
-    let result = run_backup_job(&state, &database_id, &backup_id, &kind).await;
+    let result = run_backup_job(state, database_id, backup_id, kind).await;
     match result {
         Ok(summary) => {
             if let Ok(metadata) = state.metadata() {
                 let _ = metadata.finish_backup(
-                    &backup_id,
+                    backup_id,
                     "completed",
                     summary.uploaded_bytes,
                     summary.uploaded_objects,
@@ -539,25 +521,24 @@ async fn complete_backup_job(
             }
             state.publish(ApiEvent::database(
                 "backup.completed",
-                &database_id,
+                database_id,
                 format!(
                     "{kind} backup {backup_id} uploaded {} objects in {} ms",
                     summary.uploaded_objects,
                     elapsed_ms(started)
                 ),
             ));
-            if let Err(error) = apply_backup_retention(&state, &database_id).await {
+            if let Err(error) = apply_backup_retention(state, database_id).await {
                 state.publish(ApiEvent::database(
                     "backup.retention.error",
-                    &database_id,
+                    database_id,
                     error,
                 ));
             }
-            verify_backup_if_configured(&state, &database_id, &backup_id).await;
+            verify_backup_if_configured(state, database_id, backup_id).await;
         }
-        Err(error) => finish_backup_error(&state, &database_id, &backup_id, &error),
+        Err(error) => finish_backup_error(state, database_id, backup_id, &error),
     }
-    state.release_job(&database_id);
 }
 
 /// Restores a just-completed backup into a scratch directory when the
@@ -1092,7 +1073,6 @@ fn finish_backup_error(
         );
     }
     state.publish(ApiEvent::database("backup.error", database_id, message));
-    state.release_job(database_id);
 }
 
 impl From<BackupConfigRecord> for BackupConfigResponse {

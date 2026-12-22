@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -22,7 +22,7 @@ use crate::{
     events::ApiEvent,
     outage::{CycleOutcome, IncompleteTables, OUTAGES, checkpoint_age},
     snapshot::table_directory,
-    state::JobSignal,
+    state::{JobClaim, JobSignal, panic_point, run_job},
 };
 
 const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(5);
@@ -277,7 +277,7 @@ fn first_snapshots_never_handed_off(metadata: &MetaStore) -> Vec<String> {
 
 /// Starts a cycle for every eligible database whose job slot is free, or
 /// for `only` when one database asked for its next cycle.
-fn supervise_once(
+pub(crate) fn supervise_once(
     state: &ApiState,
     resume: &tokio::sync::mpsc::UnboundedSender<String>,
     only: Option<&str>,
@@ -301,106 +301,147 @@ fn supervise_once(
         .into_iter()
         .filter(|database| only.is_none_or(|id| database.id == id))
     {
-        // A reset still owed its fresh copy has no tables and no position:
-        // there is nothing to replicate until that copy lands.
-        if crate::snapshot::resume_pending_reset(state, &database) || !eligible(&database) {
-            continue;
-        }
-        // A polling cycle overwrites the source checkpoint with a polling
-        // one, and CDC can never start from that - so a database switched
-        // from polling back to cdc has no position to resume from and every
-        // cycle would fail with "polling checkpoint cannot start CDC". The
-        // only honest handoff is a fresh snapshot: resuming from any older
-        // binlog position would skip the interval polling covered, and there
-        // is no per-table shortcut because every table shares the position.
-        // (This previously worked only by accident, when the old
-        // whole-database resync endpoint happened to run right after a mode
-        // switch and rebuilt the checkpoint as a side effect.)
-        if database.effective_mode.as_deref() == Some("cdc")
-            && let Ok(metadata) = state.metadata()
-            && let Ok(Some(checkpoint)) = metadata.snapshot_checkpoint(&database.id)
-            && checkpoint.kind == "polling"
-        {
-            // A begin failure means the job is already active or the
-            // control plane hiccupped; the next cadence retries. Said out
-            // loud rather than swallowed: the e2e gate twice watched a
-            // database sit in exactly this state for its whole two-minute
-            // adoption window with nothing in the log to say why - the
-            // handoff was retrying against a held job lock every cadence,
-            // and silence here is indistinguishable from not trying.
-            let begun =
-                crate::snapshot::begin_snapshot_job(state, &database.id, true).and_then(|run_id| {
-                    pintail_failpoint::hit("supervisor.handoff.after_begin")
-                        .map_err(crate::error::ApiError::internal)?;
-                    Ok(run_id)
-                });
-            match begun {
-                Ok(run_id) => {
-                    state.publish(ApiEvent::database(
-                        "resync.auto",
-                        &database.id,
-                        format!("rebuilding the CDC handoff after polling via snapshot {run_id}"),
-                    ));
-                }
-                Err(error) => {
-                    state.publish(ApiEvent::database(
-                        "resync.retry",
-                        &database.id,
-                        format!("the CDC handoff rebuild will retry next cadence: {error}"),
-                    ));
-                }
+        // A panic over one database must not keep the rest from their cycles,
+        // now or on any later tick. The panic hook reports it.
+        let considered = std::panic::AssertUnwindSafe(|| start_if_due(state, resume, database));
+        let _ = std::panic::catch_unwind(considered);
+    }
+}
+
+/// Starts what `database` is due: the copy a reset or a change of mode owes
+/// it, or its next cycle.
+fn start_if_due(
+    state: &ApiState,
+    resume: &tokio::sync::mpsc::UnboundedSender<String>,
+    database: DatabaseRecord,
+) {
+    // A reset still owed its fresh copy has no tables and no position:
+    // there is nothing to replicate until that copy lands.
+    if crate::snapshot::resume_pending_reset(state, &database) || !eligible(&database) {
+        return;
+    }
+    // A polling cycle overwrites the source checkpoint with a polling
+    // one, and CDC can never start from that - so a database switched
+    // from polling back to cdc has no position to resume from and every
+    // cycle would fail with "polling checkpoint cannot start CDC". The
+    // only honest handoff is a fresh snapshot: resuming from any older
+    // binlog position would skip the interval polling covered, and there
+    // is no per-table shortcut because every table shares the position.
+    // (This previously worked only by accident, when the old
+    // whole-database resync endpoint happened to run right after a mode
+    // switch and rebuilt the checkpoint as a side effect.)
+    if database.effective_mode.as_deref() == Some("cdc")
+        && let Ok(metadata) = state.metadata()
+        && let Ok(Some(checkpoint)) = metadata.snapshot_checkpoint(&database.id)
+        && checkpoint.kind == "polling"
+    {
+        // A begin failure means the job is already active or the
+        // control plane hiccupped; the next cadence retries. Said out
+        // loud rather than swallowed: the e2e gate twice watched a
+        // database sit in exactly this state for its whole two-minute
+        // adoption window with nothing in the log to say why - the
+        // handoff was retrying against a held job lock every cadence,
+        // and silence here is indistinguishable from not trying.
+        let begun =
+            crate::snapshot::begin_snapshot_job(state, &database.id, true).and_then(|run_id| {
+                pintail_failpoint::hit("supervisor.handoff.after_begin")
+                    .map_err(crate::error::ApiError::internal)?;
+                Ok(run_id)
+            });
+        match begun {
+            Ok(run_id) => {
+                state.publish(ApiEvent::database(
+                    "resync.auto",
+                    &database.id,
+                    format!("rebuilding the CDC handoff after polling via snapshot {run_id}"),
+                ));
             }
-            continue;
+            Err(error) => {
+                state.publish(ApiEvent::database(
+                    "resync.retry",
+                    &database.id,
+                    format!("the CDC handoff rebuild will retry next cadence: {error}"),
+                ));
+            }
         }
-        let Ok(signal) = state.acquire_job(&database.id) else {
-            continue;
-        };
-        let task_state = state.clone();
-        let database_id = database.id.clone();
-        let thread_database_id = database_id.clone();
-        let resume = resume.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name(format!("pintail-supervisor-{database_id}"))
-            .spawn(move || {
-                match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => {
-                        let followed =
-                            runtime.block_on(supervise_database(&task_state, &database, &signal));
-                        // Whatever the cycle left running ends with its
-                        // runtime, before the slot passes to the next job.
-                        drop(runtime);
-                        task_state.release_job(&thread_database_id);
-                        after_cycle(&task_state, &thread_database_id);
-                        if followed {
-                            // A supervisor that has shut down is not
-                            // listening, and nothing is owed to it.
-                            let _ = resume.send(thread_database_id);
-                        }
-                    }
-                    Err(error) => {
-                        task_state.record_replication_cycle(0, false);
-                        task_state.publish(ApiEvent::database(
-                            "supervisor.error",
-                            &thread_database_id,
-                            error.to_string(),
-                        ));
-                        task_state.release_job(&thread_database_id);
-                    }
-                }
-            })
-        {
-            state.record_replication_cycle(0, false);
-            state.publish(ApiEvent::database(
-                "supervisor.error",
-                &database_id,
-                error.to_string(),
-            ));
-            state.release_job(&database_id);
+        return;
+    }
+    if let Ok(claim) = state.acquire_job(&database.id) {
+        start_cycle(state, resume, database, claim);
+    }
+}
+
+/// Runs one cycle on a thread and runtime of its own, which hold `claim`
+/// until the cycle has ended, however it ends.
+pub(crate) fn start_cycle(
+    state: &ApiState,
+    resume: &tokio::sync::mpsc::UnboundedSender<String>,
+    database: DatabaseRecord,
+    claim: JobClaim,
+) {
+    let run_id = crate::state::random_identifier("run_", 16);
+    let started = std::time::Instant::now();
+    let database = Arc::new(database);
+    let cycle = {
+        let (state, resume) = (state.clone(), resume.clone());
+        let (database, run_id) = (Arc::clone(&database), run_id.clone());
+        move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let cycle = supervise_database(&state, &database, claim.signal(), &run_id);
+            let followed = run_job(runtime, cycle).unwrap_or_else(|error| {
+                fail_cycle(&state, &database, &run_id, started, error.into());
+                false
+            });
+            // Deleted or changed while the cycle ran: nothing else will clear
+            // what it recorded after the change did.
+            if superseded(&state, &database) {
+                forget_replication(&database.id);
+            }
+            drop(claim);
+            after_cycle(&state, &database.id);
+            if followed {
+                // A supervisor that has shut down is not listening, and
+                // nothing is owed to it.
+                let _ = resume.send(database.id.clone());
+            }
+        }
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name(format!("pintail-supervisor-{}", database.id))
+        .spawn(cycle)
+    {
+        let error = format!("could not start the cycle: {error}");
+        fail_cycle(state, &database, &run_id, started, error.into());
+    }
+}
+
+/// Records a cycle that failed: its run and its database say so until a later
+/// cycle succeeds. The next one starts at the cadence, not at once.
+fn fail_cycle(
+    state: &ApiState,
+    database: &DatabaseRecord,
+    run_id: &str,
+    started: std::time::Instant,
+    failure: CycleError,
+) {
+    let CycleError {
+        message,
+        unavailable,
+    } = failure;
+    if let Ok(metadata) = state.metadata() {
+        let elapsed = elapsed_ms(started);
+        let _ = metadata.finish_sync_run(run_id, "error", 0, 0, elapsed, Some(&message));
+        // It says nothing about a database that was paused, or given another
+        // source or mode, meanwhile.
+        if !superseded(state, database) {
+            let now = Utc::now().to_rfc3339();
+            let _ = metadata.fail_database_job(&database.id, &message, &now);
         }
     }
+    state.record_replication_cycle(0, false);
+    report_failed_cycle(state, &database.id, message, unavailable);
 }
 
 fn eligible(database: &DatabaseRecord) -> bool {
@@ -440,8 +481,8 @@ async fn supervise_database(
     state: &ApiState,
     database: &DatabaseRecord,
     signal: &JobSignal,
+    run_id: &str,
 ) -> bool {
-    let run_id = crate::state::random_identifier("run_", 16);
     let started = std::time::Instant::now();
     // Derived exactly as run_cycle derives it, so the success path's
     // replication-state write (which insists on cdc|polling) re-persists the
@@ -457,8 +498,7 @@ async fn supervise_database(
         .unwrap_or_else(|| "replication".to_owned());
     let kind = kind.as_str();
     if let Ok(metadata) = state.metadata() {
-        let _ =
-            metadata.start_sync_run(&run_id, &database.id, None, kind, &Utc::now().to_rfc3339());
+        let _ = metadata.start_sync_run(run_id, &database.id, None, kind, &Utc::now().to_rfc3339());
     }
     let cycle_started = std::time::Instant::now();
     let result = signal
@@ -481,7 +521,7 @@ async fn supervise_database(
         None => {
             if let Ok(metadata) = state.metadata() {
                 let _ = metadata.finish_sync_run(
-                    &run_id,
+                    run_id,
                     "completed",
                     0,
                     0,
@@ -491,14 +531,7 @@ async fn supervise_database(
             }
         }
         Some(Ok(outcome)) => {
-            finish_cycle(
-                state,
-                database,
-                &run_id,
-                kind,
-                elapsed_ms(started),
-                &outcome,
-            );
+            finish_cycle(state, database, run_id, kind, elapsed_ms(started), &outcome);
             report_reached_source(state, database, cycle_started, &outcome);
             if outcome.rows > 0 {
                 state.publish(ApiEvent::database(
@@ -508,30 +541,7 @@ async fn supervise_database(
                 ));
             }
         }
-        Some(Err(CycleError {
-            message: error,
-            unavailable,
-        })) => {
-            if let Ok(metadata) = state.metadata() {
-                let now = Utc::now().to_rfc3339();
-                let _ = metadata.finish_sync_run(
-                    &run_id,
-                    "error",
-                    0,
-                    0,
-                    elapsed_ms(started),
-                    Some(&error),
-                );
-                let _ = metadata.fail_database_job(&database.id, &error, &now);
-            }
-            state.record_replication_cycle(0, false);
-            report_failed_cycle(state, &database.id, error, unavailable);
-        }
-    }
-    // Deleted or changed while the cycle ran: nothing else will clear what
-    // it recorded after the change did.
-    if superseded(state, database) {
-        forget_replication(&database.id);
+        Some(Err(failure)) => fail_cycle(state, database, run_id, started, failure),
     }
     followed
 }
@@ -685,6 +695,7 @@ async fn run_cycle(
     database: &DatabaseRecord,
     signal: &JobSignal,
 ) -> Result<CycleOutcome, CycleError> {
+    panic_point("cycle");
     let phase = std::time::Instant::now();
     let report: ProbeReport = serde_json::from_str(
         database
@@ -1724,6 +1735,9 @@ fn restore_tables_after_restart(state: &ApiState, metadata: &MetaStore) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::baskets;
+
+#[cfg(test)]
 mod tests {
     use super::{
         CycleOutcome, Duration, IncompleteTables, OUTAGES, ProbeReport, Watermark, eligible,
@@ -1737,7 +1751,7 @@ mod tests {
     const NOW: &str = "2026-07-30T00:00:00Z";
 
     /// A source of two tables, the second of which references the first.
-    fn baskets(delete_rule: &str) -> ProbeReport {
+    pub(crate) fn baskets(delete_rule: &str) -> ProbeReport {
         let table = |name: &str, foreign_keys: serde_json::Value| {
             serde_json::json!({
                 "name": name,

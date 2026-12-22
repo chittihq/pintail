@@ -31,7 +31,7 @@ use crate::{
     auth::AuthPrincipal,
     error::ApiError,
     events::ApiEvent,
-    state::{JobSignal, Preempt},
+    state::{JobClaim, Preempt, panic_point, run_job},
 };
 
 /// How often the supervisor retries the fresh copy a reset is waiting on.
@@ -146,13 +146,10 @@ pub(crate) async fn reset(
             "resume the database before resetting it",
         ));
     }
-    let signal = state
+    let claim = state
         .acquire_operator_job(&database_id, "a factory reset", Preempt::Cancel)
         .await?;
-    if let Err(error) = wipe_mirror(&state, &database_id) {
-        state.release_job(&database_id);
-        return Err(error);
-    }
+    wipe_mirror(&state, &database_id)?;
     state.publish(ApiEvent::database(
         "database.reset",
         &database_id,
@@ -165,8 +162,8 @@ pub(crate) async fn reset(
         Some(("database", &database_id)),
         None,
     );
-    state.relabel_job(&database_id, "a full snapshot");
-    let run_id = start_snapshot_holding(&state, &database_id, true, signal)?;
+    claim.relabel("a full snapshot");
+    let run_id = start_snapshot_holding(&state, &database_id, true, claim)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(AcceptedSnapshot {
@@ -231,7 +228,7 @@ pub(crate) fn resume_pending_reset(state: &ApiState, database: &DatabaseRecord) 
     if !due {
         return true;
     }
-    let Ok(signal) = state.acquire_automatic_job(&database.id, "a full snapshot") else {
+    let Ok(claim) = state.acquire_automatic_job(&database.id, "a full snapshot") else {
         return true;
     };
     // A stop between the control-plane wipe and the file removal leaves
@@ -241,7 +238,6 @@ pub(crate) fn resume_pending_reset(state: &ApiState, database: &DatabaseRecord) 
         .is_ok_and(|tables| tables.is_empty());
     drop(metadata);
     if untracked && let Err(error) = remove_stores(state, &database.id) {
-        state.release_job(&database.id);
         state.publish(ApiEvent::database(
             "reset.resume_failed",
             &database.id,
@@ -249,7 +245,7 @@ pub(crate) fn resume_pending_reset(state: &ApiState, database: &DatabaseRecord) 
         ));
         return true;
     }
-    match start_snapshot_holding(state, &database.id, true, signal) {
+    match start_snapshot_holding(state, &database.id, true, claim) {
         Ok(run_id) => state.publish(ApiEvent::database(
             "reset.resumed",
             &database.id,
@@ -275,8 +271,8 @@ pub(crate) fn begin_snapshot_job(
     force: bool,
 ) -> Result<String, ApiError> {
     state.require_replicated(database_id, "a snapshot")?;
-    let signal = state.acquire_automatic_job(database_id, "a full snapshot")?;
-    start_snapshot_holding(state, database_id, force, signal)
+    let claim = state.acquire_automatic_job(database_id, "a full snapshot")?;
+    start_snapshot_holding(state, database_id, force, claim)
 }
 
 /// Starts a snapshot an operator asked for, behind at most the replication
@@ -287,87 +283,60 @@ pub(crate) async fn begin_operator_snapshot(
     force: bool,
 ) -> Result<String, ApiError> {
     state.require_replicated(database_id, "a snapshot")?;
-    let signal = state
+    let claim = state
         .acquire_operator_job(database_id, "a full snapshot", Preempt::Yield)
         .await?;
-    start_snapshot_holding(state, database_id, force, signal)
+    start_snapshot_holding(state, database_id, force, claim)
 }
 
-/// Journals a snapshot run and detaches the worker, on a job slot the
-/// caller already holds. The slot is released here on every refusal and by
-/// the worker when it ends.
+/// Journals a snapshot run and detaches the worker, which holds the job slot
+/// from here on.
 fn start_snapshot_holding(
     state: &ApiState,
     database_id: &str,
     force: bool,
-    signal: JobSignal,
+    claim: JobClaim,
 ) -> Result<String, ApiError> {
     let run_id = crate::state::random_identifier("run_", 16);
-    let metadata = match state.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            state.release_job(database_id);
-            return Err(error);
-        }
-    };
-    let database = match metadata.database(database_id) {
-        Ok(Some(database)) => database,
-        Ok(None) => {
-            state.release_job(database_id);
-            return Err(ApiError::not_found("database does not exist"));
-        }
-        Err(error) => {
-            state.release_job(database_id);
-            return Err(ApiError::internal(error));
-        }
-    };
+    let metadata = state.metadata()?;
+    let database = metadata
+        .database(database_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("database does not exist"))?;
     if database.mode == "paused" {
-        state.release_job(database_id);
         return Err(ApiError::conflict(
             "resume the database before starting a snapshot",
         ));
     }
-    if let Err(error) = metadata.start_sync_run(
-        &run_id,
-        database_id,
-        None,
-        "snapshot",
-        &Utc::now().to_rfc3339(),
-    ) {
-        state.release_job(database_id);
-        return Err(ApiError::internal(error));
-    }
+    metadata
+        .start_sync_run(
+            &run_id,
+            database_id,
+            None,
+            "snapshot",
+            &Utc::now().to_rfc3339(),
+        )
+        .map_err(ApiError::internal)?;
     crate::outage::OUTAGES.unproven(database_id);
     drop(metadata);
     let job_state = state.clone();
     let job_database_id = database_id.to_owned();
     let job_run_id = run_id.clone();
-    if let Err(error) =
-        std::thread::Builder::new()
-            .name(format!("pintail-snapshot-{database_id}"))
-            .spawn(move || {
-                let started = Instant::now();
-                let outcome =
-                    match snapshot_runtime() {
-                        Ok(runtime) => {
-                            let outcome = runtime.block_on(signal.until_cancelled(
-                                run_snapshot_job(&job_state, &job_database_id, &job_run_id, force),
-                            ));
-                            // Whatever the copy left running ends with its runtime,
-                            // before the slot passes to the next job.
-                            drop(runtime);
-                            outcome
-                        }
-                        Err(error) => Some(Err(error.to_string())),
-                    };
-                finish_snapshot_job(
-                    &job_state,
-                    &job_database_id,
-                    &job_run_id,
-                    outcome,
-                    duration_ms(started),
-                );
-            })
+    if let Err(error) = std::thread::Builder::new()
+        .name(format!("pintail-snapshot-{database_id}"))
+        .spawn(move || {
+            let started = Instant::now();
+            let copy = run_snapshot_job(&job_state, &job_database_id, &job_run_id, force);
+            let outcome = run_job(snapshot_runtime(), claim.signal().until_cancelled(copy))
+                .unwrap_or_else(|error| Some(Err(error)));
+            finish_snapshot_job(
+                &job_state,
+                &job_database_id,
+                &job_run_id,
+                outcome,
+                duration_ms(started),
+            );
+        })
     {
         let message = format!("could not start snapshot worker: {error}");
         finish_snapshot_job(state, database_id, &run_id, Some(Err(message.clone())), 0);
@@ -404,7 +373,7 @@ fn snapshot_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-/// Journals how a snapshot ended and releases its job slot, once.
+/// Journals how a snapshot ended.
 /// `None` is a snapshot whose slot was taken by a reset.
 fn finish_snapshot_job(
     state: &ApiState,
@@ -467,7 +436,6 @@ fn finish_snapshot_job(
             ));
         }
     }
-    state.release_job(database_id);
 }
 
 pub(crate) async fn status(
@@ -550,6 +518,7 @@ async fn run_snapshot_job(
     run_id: &str,
     force: bool,
 ) -> Result<(u64, u64, &'static str, Vec<TableSnapshotFailure>), String> {
+    panic_point("snapshot");
     let mut metadata = state.metadata().map_err(display)?;
     let database = metadata
         .database(database_id)
@@ -1399,10 +1368,10 @@ mod operator_admission_tests {
             let (thread_done, thread_cycles) = (Arc::clone(&done), Arc::clone(&cycles));
             let thread = std::thread::spawn(move || {
                 while !thread_done.load(Ordering::Acquire) {
-                    if state.acquire_job(&id).is_ok() {
+                    if let Ok(claim) = state.acquire_job(&id) {
                         thread_cycles.fetch_add(1, Ordering::AcqRel);
                         std::thread::sleep(Duration::from_millis(40));
-                        state.release_job(&id);
+                        drop(claim);
                     } else {
                         std::thread::sleep(Duration::from_millis(1));
                     }
@@ -1442,7 +1411,7 @@ mod operator_admission_tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            let signal = if operator {
+            let claim = if operator {
                 runtime
                     .block_on(state.acquire_operator_job(&id, "a full snapshot", Preempt::Yield))
                     .expect("operator claim")
@@ -1450,8 +1419,8 @@ mod operator_admission_tests {
                 state.acquire_job(&id).expect("cycle claim")
             };
             ready_tx.send(()).expect("ready");
-            runtime.block_on(signal.until_cancelled(std::future::pending::<()>()));
-            state.release_job(&id);
+            let held = claim.signal().until_cancelled(std::future::pending::<()>());
+            runtime.block_on(held);
         });
         ready_rx
             .recv_timeout(Duration::from_secs(10))

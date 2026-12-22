@@ -14,6 +14,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
     aead::{Aead as _, KeyInit as _},
 };
+use futures_util::FutureExt as _;
 use pintail_meta::MetaStore;
 use pintail_wire::{DEFAULT_QUERY_MEMORY_LIMIT, ReplicaEngine};
 use rand::RngCore as _;
@@ -149,10 +150,11 @@ struct OperatorWaiting<'a> {
 
 impl Drop for OperatorWaiting<'_> {
     fn drop(&mut self) {
-        if let Some(inner) = &self.state.inner
-            && let Ok(mut jobs) = inner.jobs.lock()
-            && let Some(count) = jobs.waiting.get_mut(self.database_id)
-        {
+        if let Some(inner) = &self.state.inner {
+            let mut jobs = inner.jobs();
+            let Some(count) = jobs.waiting.get_mut(self.database_id) else {
+                return;
+            };
             *count = count.saturating_sub(1);
             if *count == 0 {
                 jobs.waiting.remove(self.database_id);
@@ -160,6 +162,97 @@ impl Drop for OperatorWaiting<'_> {
         }
     }
 }
+
+/// How the error of a job that panicked begins. The panic hook has reported
+/// the panic itself, so an event that says this is logged and not reported a
+/// second time.
+const PANICKED: &str = "panicked: ";
+
+/// Awaits `job`, giving back a panic inside it as an error to record.
+///
+/// What a panic leaves behind is what a killed process would: a job's stores
+/// and metadata connections are its own and are dropped with it, and the next
+/// job opens them again from disk.
+pub(crate) async fn caught<T>(job: impl Future<Output = T>) -> Result<T, String> {
+    std::panic::AssertUnwindSafe(job)
+        .catch_unwind()
+        .await
+        .map_err(|payload| {
+            let text = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            format!("{PANICKED}{text}")
+        })
+}
+
+/// Runs `job` to its end on `runtime`, which is gone, with whatever the job
+/// left running on it, when this returns: before the job's slot can pass on.
+///
+/// # Errors
+///
+/// Returns why the runtime could not be built, or the job's panic.
+pub(crate) fn run_job<T>(
+    runtime: std::io::Result<tokio::runtime::Runtime>,
+    job: impl Future<Output = T>,
+) -> Result<T, String> {
+    let runtime = runtime.map_err(|error| error.to_string())?;
+    runtime.block_on(caught(job))
+}
+
+/// A database's job slot, held for as long as this lives. However the job
+/// ends - returned, failed, panicked, cancelled, never started - the slot is
+/// given up when its claim is dropped.
+#[must_use = "dropping the claim gives the slot up"]
+pub(crate) struct JobClaim {
+    state: ApiState,
+    database_id: String,
+    signal: JobSignal,
+}
+
+impl JobClaim {
+    pub(crate) fn signal(&self) -> &JobSignal {
+        &self.signal
+    }
+
+    /// Renames the claim, when one action hands the slot to the next step of
+    /// the same work.
+    pub(crate) fn relabel(&self, claim: &str) {
+        if let Some(inner) = &self.state.inner
+            && let Some(slot) = inner.jobs().active.get_mut(&self.database_id)
+        {
+            claim.clone_into(&mut slot.claim);
+        }
+    }
+}
+
+impl Drop for JobClaim {
+    fn drop(&mut self) {
+        if let Some(inner) = &self.state.inner {
+            inner.jobs().active.remove(&self.database_id);
+        }
+    }
+}
+
+/// Panics in the job a test named, once per entry.
+pub(crate) fn panic_point(job: &'static str) {
+    #[cfg(test)]
+    {
+        let asked = PANIC_IN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extract_if(.., |named| *named == job)
+            .next()
+            .is_some();
+        assert!(!asked, "injected into {job}");
+    }
+    #[cfg(not(test))]
+    let _ = job;
+}
+
+#[cfg(test)]
+pub(crate) static PANIC_IN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 /// Shared configuration for Pintail's authenticated HTTP surface.
 #[derive(Clone)]
@@ -316,6 +409,17 @@ pub(crate) struct RuntimeMetricsSnapshot {
     pub(crate) replication_cycles: u64,
     pub(crate) replication_errors: u64,
     pub(crate) ingested_rows: u64,
+}
+
+impl ApiStateInner {
+    /// The job slots. Each change to them is one insertion or removal, so a
+    /// panic that poisoned the lock left nothing half done - and refusing it
+    /// from then on would hold every slot for good.
+    fn jobs(&self) -> std::sync::MutexGuard<'_, JobTable> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl ApiState {
@@ -706,7 +810,7 @@ impl ApiState {
             // which stay in this line. The kind is the fingerprint, so one
             // failing source is one issue, not one per table it names.
             let report = given.or_else(|| {
-                (level == pintail_log::ERROR).then(|| {
+                (level == pintail_log::ERROR && !event.message.starts_with(PANICKED)).then(|| {
                     let mut report = pintail_log::Report::with_code(
                         level,
                         event.kind.clone(),
@@ -785,7 +889,7 @@ impl ApiState {
     /// Claims the slot for one replication cycle. Refused while an operator
     /// action waits for it: a cycle that restarts the moment the last one
     /// ends would otherwise keep every such action out for good.
-    pub(crate) fn acquire_job(&self, database_id: &str) -> Result<JobSignal, ApiError> {
+    pub(crate) fn acquire_job(&self, database_id: &str) -> Result<JobClaim, ApiError> {
         self.claim_job(database_id, "a replication cycle", JobKind::Cycle)
     }
 
@@ -795,7 +899,7 @@ impl ApiState {
         &self,
         database_id: &str,
         claim: &str,
-    ) -> Result<JobSignal, ApiError> {
+    ) -> Result<JobClaim, ApiError> {
         self.claim_job(database_id, claim, JobKind::Automatic)
     }
 
@@ -840,12 +944,12 @@ impl ApiState {
         database_id: &str,
         claim: &str,
         kind: JobKind,
-    ) -> Result<JobSignal, ApiError> {
+    ) -> Result<JobClaim, ApiError> {
         let inner = self
             .inner
             .as_ref()
             .ok_or_else(|| ApiError::unavailable("control-plane API is not configured"))?;
-        let mut jobs = inner.jobs.lock().map_err(ApiError::internal)?;
+        let mut jobs = inner.jobs();
         if kind != JobKind::Operator && jobs.waiting.contains_key(database_id) {
             return Err(ApiError::conflict(
                 "an operator action is waiting for this database's job slot",
@@ -860,7 +964,7 @@ impl ApiState {
                     kind,
                     signal: signal.clone(),
                 });
-                Ok(signal)
+                Ok(self.claim(database_id, signal))
             }
             std::collections::btree_map::Entry::Occupied(entry) => Err(ApiError::conflict(
                 format!("{} - retry when it completes", entry.get().describe()),
@@ -889,13 +993,13 @@ impl ApiState {
         database_id: &str,
         claim: &str,
         preempt: Preempt,
-    ) -> Result<JobSignal, ApiError> {
+    ) -> Result<JobClaim, ApiError> {
         let inner = self
             .inner
             .as_ref()
             .ok_or_else(|| ApiError::unavailable("control-plane API is not configured"))?;
         {
-            let mut jobs = inner.jobs.lock().map_err(ApiError::internal)?;
+            let mut jobs = inner.jobs();
             *jobs.waiting.entry(database_id.to_owned()).or_default() += 1;
         }
         let _waiting = OperatorWaiting {
@@ -905,7 +1009,7 @@ impl ApiState {
         let asked = Instant::now();
         loop {
             {
-                let mut jobs = inner.jobs.lock().map_err(ApiError::internal)?;
+                let mut jobs = inner.jobs();
                 let Some(slot) = jobs.active.get(database_id) else {
                     let signal = JobSignal::default();
                     jobs.active.insert(
@@ -917,7 +1021,7 @@ impl ApiState {
                             signal: signal.clone(),
                         },
                     );
-                    return Ok(signal);
+                    return Ok(self.claim(database_id, signal));
                 };
                 let waited = asked.elapsed();
                 match (preempt, slot.kind) {
@@ -954,21 +1058,18 @@ impl ApiState {
         }
     }
 
-    /// Renames the claim a held slot carries, when one action hands the
-    /// slot to the next step of the same work.
-    pub(crate) fn relabel_job(&self, database_id: &str, claim: &str) {
-        if let Some(inner) = &self.inner
-            && let Ok(mut jobs) = inner.jobs.lock()
-            && let Some(slot) = jobs.active.get_mut(database_id)
-        {
-            claim.clone_into(&mut slot.claim);
+    fn claim(&self, database_id: &str, signal: JobSignal) -> JobClaim {
+        JobClaim {
+            state: self.clone(),
+            database_id: database_id.to_owned(),
+            signal,
         }
     }
 
     /// What holds the database's job slot, if anything, for status output.
     pub(crate) fn job_holder(&self, database_id: &str) -> Option<(String, u64)> {
         let inner = self.inner.as_ref()?;
-        let jobs = inner.jobs.lock().ok()?;
+        let jobs = inner.jobs();
         let slot = jobs.active.get(database_id)?;
         Some((slot.claim.clone(), slot.since.elapsed().as_secs()))
     }
@@ -982,14 +1083,6 @@ impl ApiState {
         let inner = self.inner.as_ref()?;
         let mut repairs = inner.catalog_repairs.lock().ok()?;
         Some(action(&mut repairs))
-    }
-
-    pub(crate) fn release_job(&self, database_id: &str) {
-        if let Some(inner) = &self.inner
-            && let Ok(mut jobs) = inner.jobs.lock()
-        {
-            jobs.active.remove(database_id);
-        }
     }
 
     /// Stores a session token behind a short-lived, one-time browser exchange

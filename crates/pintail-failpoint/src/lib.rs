@@ -1,7 +1,8 @@
 //! Deterministic recovery faults, absent from ordinary builds.
 //!
 //! With `failpoints`, `PINTAIL_FAILPOINT` contains comma-separated
-//! `site[@nth][=abort|error]` entries. Each site fires once per process.
+//! `site[@nth][=abort|error|panic]` entries. Each site fires once per process,
+//! or on every visit when `nth` is `*`.
 
 /// Visits a recovery boundary. Ordinary builds never inspect the environment.
 ///
@@ -29,10 +30,12 @@ mod enabled {
     enum Action {
         Abort,
         Error,
+        Panic,
     }
 
     struct Fault {
-        nth: u32,
+        /// The visit to fire on; every one when `None`.
+        nth: Option<u32>,
         action: Action,
         hits: AtomicU32,
     }
@@ -44,7 +47,9 @@ mod enabled {
                 .hits
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .ok()?;
-            (prior + 1 == self.nth).then_some(self.action)
+            self.nth
+                .is_none_or(|nth| prior + 1 == nth)
+                .then_some(self.action)
         }
     }
 
@@ -59,14 +64,19 @@ mod enabled {
             let action = match action {
                 "abort" => Action::Abort,
                 "error" => Action::Error,
+                "panic" => Action::Panic,
                 _ => return Err(format!("invalid failpoint action: {entry}")),
             };
             let (site, nth) = target.split_once('@').unwrap_or((target, "1"));
-            let nth = nth
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| format!("invalid failpoint hit: {entry}"))?;
+            let nth = match nth {
+                "*" => None,
+                nth => Some(
+                    nth.parse::<u32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| format!("invalid failpoint hit: {entry}"))?,
+                ),
+            };
             if site.is_empty()
                 || !site
                     .bytes()
@@ -106,19 +116,27 @@ mod enabled {
         let Some(action) = fault.visit() else {
             return Ok(());
         };
-        let label = if action == Action::Abort {
-            "aborting"
-        } else {
-            "error"
+        let label = match action {
+            Action::Abort => "aborting",
+            Action::Error => "error",
+            Action::Panic => "panic",
         };
         // Write the witness before abort, even when stderr is a pipe. Do not
         // panic on a closed diagnostic pipe before reaching the boundary.
         let mut stderr = std::io::stderr().lock();
-        let _ = writeln!(stderr, "failpoint {site} hit {}: {label}", fault.nth);
+        let _ = writeln!(
+            stderr,
+            "failpoint {site} hit {}: {label}",
+            fault.nth.unwrap_or(0)
+        );
         let _ = stderr.flush();
         match action {
             Action::Abort => std::process::abort(),
             Action::Error => Err(std::io::Error::other(format!("failpoint {site}"))),
+            Action::Panic => {
+                drop(stderr);
+                panic!("failpoint {site}")
+            }
         }
     }
 
@@ -128,7 +146,10 @@ mod enabled {
 
         #[test]
         fn error_fires_only_on_the_named_nth_visit() {
-            let faults = parse("wal@3=error,meta").unwrap();
+            let faults = parse("wal@3=error,meta,every@*=panic").unwrap();
+            let every = &faults["every"];
+            assert_eq!(every.visit(), Some(Action::Panic));
+            assert_eq!(every.visit(), Some(Action::Panic));
             let fault = &faults["wal"];
             assert_eq!(fault.visit(), None);
             assert_eq!(fault.visit(), None);

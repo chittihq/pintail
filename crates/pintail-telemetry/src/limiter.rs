@@ -83,7 +83,7 @@ struct Lost {
     forgotten: u64,
 }
 
-/// Decides which events Sentry is sent. A panic always is.
+/// Decides which events Sentry is sent. The first panic at a place always is.
 #[derive(Default)]
 pub(crate) struct Limiter {
     causes: HashMap<Cause, Seen>,
@@ -111,7 +111,23 @@ impl Limiter {
     /// its resource were held back since the last one sent.
     pub(crate) fn admit(&mut self, event: &Event, now: Instant) -> Option<u64> {
         if event.fatal {
-            return Some(0);
+            // Never held to the ceiling: the process may not live to send it
+            // later. A background job that panics is retried, though, and one
+            // that panics every time is one problem, not one per attempt.
+            let cause = Cause {
+                grouping: vec![event.location.clone().unwrap_or_default()],
+                resource: Vec::new(),
+            };
+            let seen = self.seen(cause, now);
+            if seen
+                .sent
+                .is_some_and(|sent| now.saturating_duration_since(sent) < NOTICE_INTERVAL)
+            {
+                seen.held += 1;
+                return None;
+            }
+            seen.sent = Some(now);
+            return Some(std::mem::take(&mut seen.held));
         }
         let Some(report) = &event.report else {
             // Nothing tells one of these from another, so only the ceiling
@@ -243,7 +259,7 @@ impl Limiter {
 
 #[cfg(test)]
 mod tests {
-    use super::{CEILING, CEILING_WINDOW, Limiter, REMEMBERED, REPEAT_CEILING};
+    use super::{CEILING, CEILING_WINDOW, Limiter, NOTICE_INTERVAL, REMEMBERED, REPEAT_CEILING};
     use crate::Event;
     use pintail_log::{Report, Value};
     use std::time::{Duration, Instant};
@@ -406,6 +422,31 @@ mod tests {
         assert_eq!(limiter.admit(&escalated, minute), Some(0));
         assert_eq!(limiter.admit(&escalated, minute), None, "a repeat is held");
         assert_eq!(limiter.admit(&recovered("db_one"), minute), Some(0));
+    }
+
+    #[test]
+    fn a_job_that_panics_every_time_is_one_event_per_place() {
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        let panic = |place: &str| Event {
+            fatal: true,
+            location: Some(place.to_owned()),
+            report: None,
+            ..failed("db_one")
+        };
+        for n in 0..CEILING {
+            limiter.admit(&failed(&format!("db_{n}")), start);
+        }
+        assert_eq!(limiter.admit(&panic("a.rs:1:1"), start), Some(0));
+        for second in [5, 10, 15] {
+            let again = limiter.admit(&panic("a.rs:1:1"), start + seconds(second));
+            assert_eq!(again, None);
+        }
+        assert_eq!(limiter.admit(&panic("b.rs:1:1"), start), Some(0));
+        assert_eq!(
+            limiter.admit(&panic("a.rs:1:1"), start + NOTICE_INTERVAL),
+            Some(3)
+        );
     }
 
     #[test]

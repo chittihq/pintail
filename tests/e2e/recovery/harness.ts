@@ -354,10 +354,10 @@ export class Context {
     this.churnConnection?.destroy(); this.churnConnection = undefined
     if (this.churnError && !allowSourceFailure) throw this.churnError
   }
-  async fired(site: string, action: 'abort' | 'error' = 'abort') {
+  async fired(site: string, action: 'abort' | 'error' | 'panic' = 'abort') {
     await until(`failpoint ${site}`, async () => this.stderr.includes(`failpoint ${site} hit `), 60_000)
-    const match = this.stderr.match(new RegExp(`failpoint ${site.replaceAll('.', '\\.')} hit (\\d+): (aborting|error)`))
-    this.check(`interrupts at ${site}`, !!match && match[2] === (action === 'abort' ? 'aborting' : 'error'), match?.[0] ?? 'no witness')
+    const match = this.stderr.match(new RegExp(`failpoint ${site.replaceAll('.', '\\.')} hit (\\d+): (aborting|error|panic)`))
+    this.check(`interrupts at ${site}`, !!match && match[2] === (action === 'abort' ? 'aborting' : action), match?.[0] ?? 'no witness')
     if (action === 'abort') {
       await until('process aborted', async () => !this.alive, 10_000)
       await this.stop()

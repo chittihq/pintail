@@ -137,16 +137,18 @@ pub(crate) async fn retry_dead_letter(
     let table = table.to_owned();
     drop(metadata);
     state.require_replicated(&record.database_id, "a dead-letter retry")?;
-    state
+    let claim = state
         .acquire_operator_job(
             &record.database_id,
             "a dead-letter retry",
             crate::state::Preempt::Yield,
         )
         .await?;
-    let result = run_reconcile_job(&state, &record.database_id, &table).await;
-    state.release_job(&record.database_id);
-    result.map_err(ApiError::unavailable)?;
+    crate::state::caught(run_reconcile_job(&state, &record.database_id, &table))
+        .await
+        .and_then(|result| result)
+        .map_err(ApiError::unavailable)?;
+    drop(claim);
     // The table has been reconciled, which is what the retry asked for. A
     // letter already gone by now - pruned past its retention, or discarded
     // from another session while the reconcile ran - is the end state the

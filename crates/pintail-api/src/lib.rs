@@ -37,6 +37,8 @@ pub fn record_startup(elapsed: std::time::Duration) {
 pub(crate) fn startup_milliseconds() -> u64 {
     STARTUP_MILLISECONDS.load(std::sync::atomic::Ordering::Relaxed)
 }
+#[cfg(test)]
+mod job_tests;
 mod query;
 mod snapshot;
 mod state;

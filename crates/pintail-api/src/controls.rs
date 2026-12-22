@@ -17,7 +17,14 @@ use pintail_probe::ProbeReport;
 use pintail_snapshot::{SnapshotOptions, SnapshotTarget};
 use serde::Serialize;
 
-use crate::{ApiState, audit, auth::AuthPrincipal, error::ApiError, events::ApiEvent, snapshot};
+use crate::{
+    ApiState, audit,
+    auth::AuthPrincipal,
+    error::ApiError,
+    events::ApiEvent,
+    snapshot,
+    state::{JobClaim, caught, panic_point, run_job},
+};
 
 #[derive(Serialize)]
 pub(crate) struct AcceptedReconcile {
@@ -51,7 +58,7 @@ pub(crate) async fn resync(
     // As the catalog spells it: everything below is recorded by name.
     let table_name = require_table(&state, &database_id, &table_name)?;
     state.require_replicated(&database_id, "a table resnapshot")?;
-    let signal = state
+    let claim = state
         .acquire_operator_job(
             &database_id,
             "a table resnapshot",
@@ -60,14 +67,8 @@ pub(crate) async fn resync(
         .await?;
 
     let run_id = crate::state::random_identifier("run_", 16);
-    let metadata = match state.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            state.release_job(&database_id);
-            return Err(ApiError::internal(error));
-        }
-    };
-    let started = metadata
+    let metadata = state.metadata()?;
+    metadata
         .start_sync_run(
             &run_id,
             &database_id,
@@ -75,12 +76,9 @@ pub(crate) async fn resync(
             "resnapshot",
             &Utc::now().to_rfc3339(),
         )
-        .and_then(|()| metadata.begin_table_resnapshot(&database_id, &table_name));
+        .and_then(|()| metadata.begin_table_resnapshot(&database_id, &table_name))
+        .map_err(ApiError::internal)?;
     drop(metadata);
-    if let Err(error) = started {
-        state.release_job(&database_id);
-        return Err(ApiError::internal(error));
-    }
 
     let job_state = state.clone();
     let job_database_id = database_id.clone();
@@ -89,27 +87,13 @@ pub(crate) async fn resync(
     if let Err(error) = std::thread::Builder::new()
         .name(format!("pintail-resnapshot-{database_id}"))
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            match runtime {
-                Ok(runtime) => complete_table_resnapshot_job(
-                    runtime,
-                    &signal,
-                    &job_state,
-                    &job_database_id,
-                    &job_table_name,
-                    &job_run_id,
-                ),
-                Err(error) => finish_table_resnapshot(
-                    &job_state,
-                    &job_database_id,
-                    &job_table_name,
-                    &job_run_id,
-                    Err(error.to_string().into()),
-                    0,
-                ),
-            }
+            run_claimed_resnapshot(
+                &claim,
+                &job_state,
+                &job_database_id,
+                &job_table_name,
+                &job_run_id,
+            );
         })
     {
         let message = format!("could not start resnapshot worker: {error}");
@@ -302,7 +286,7 @@ pub(crate) fn auto_resync_quarantined(state: &ApiState, database_id: &str) {
             return;
         }
     }
-    let Ok(signal) = state.acquire_automatic_job(database_id, "an automatic table resnapshot")
+    let Ok(claim) = state.acquire_automatic_job(database_id, "an automatic table resnapshot")
     else {
         // Another job holds the database; the next cycle tries again. The
         // cooldown is deliberately NOT stamped on this path - it records
@@ -324,7 +308,6 @@ pub(crate) fn auto_resync_quarantined(state: &ApiState, database_id: &str) {
     if started.is_err() {
         // Bookkeeping never started, so no attempt did: leave the cooldown
         // unstamped and let the next cycle retry.
-        state.release_job(database_id);
         return;
     }
     announce_recopy(state, database_id, &table_name, reason.as_deref());
@@ -339,9 +322,7 @@ pub(crate) fn auto_resync_quarantined(state: &ApiState, database_id: &str) {
     // reconcile path: the caller is supervise_database, which runs on a
     // PER-CYCLE current-thread runtime that dies when the cycle returns.
     // A task spawned onto that runtime is dropped mid-repair when the
-    // cycle ends - and because finish_table_resnapshot is what releases
-    // the job slot, the dropped task leaks the claim and freezes the
-    // database's replication permanently. Measured: the e2e gate's
+    // cycle ends, and nothing would finish it. Measured: the e2e gate's
     // post-storm reads never converged with the spawn-on-caller shape.
     let job_state = state.clone();
     let job_database_id = database_id.to_owned();
@@ -350,27 +331,13 @@ pub(crate) fn auto_resync_quarantined(state: &ApiState, database_id: &str) {
     if let Err(error) = std::thread::Builder::new()
         .name(format!("pintail-auto-resync-{database_id}"))
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            match runtime {
-                Ok(runtime) => complete_table_resnapshot_job(
-                    runtime,
-                    &signal,
-                    &job_state,
-                    &job_database_id,
-                    &job_table_name,
-                    &job_run_id,
-                ),
-                Err(error) => finish_table_resnapshot(
-                    &job_state,
-                    &job_database_id,
-                    &job_table_name,
-                    &job_run_id,
-                    Err(error.to_string().into()),
-                    0,
-                ),
-            }
+            run_claimed_resnapshot(
+                &claim,
+                &job_state,
+                &job_database_id,
+                &job_table_name,
+                &job_run_id,
+            );
         })
     {
         finish_table_resnapshot(
@@ -384,25 +351,26 @@ pub(crate) fn auto_resync_quarantined(state: &ApiState, database_id: &str) {
     }
 }
 
-fn complete_table_resnapshot_job(
-    runtime: tokio::runtime::Runtime,
-    signal: &crate::state::JobSignal,
+/// One table's copy, on the current thread, under `claim`.
+fn run_claimed_resnapshot(
+    claim: &JobClaim,
     state: &ApiState,
     database_id: &str,
     table_name: &str,
     run_id: &str,
 ) {
     let started = Instant::now();
-    let result = runtime
-        .block_on(signal.until_cancelled(run_table_resnapshot_job(state, database_id, table_name)))
-        .unwrap_or_else(|| {
-            Err("cancelled: a reset took this database's job slot"
-                .to_owned()
-                .into())
-        });
-    // Whatever the copy left running ends with its runtime, before the slot
-    // passes to the next job.
-    drop(runtime);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let copy = run_table_resnapshot_job(state, database_id, table_name);
+    let result = match run_job(runtime, claim.signal().until_cancelled(copy)) {
+        Ok(Some(result)) => result,
+        Ok(None) => Err("cancelled: a reset took this database's job slot"
+            .to_owned()
+            .into()),
+        Err(error) => Err(error.into()),
+    };
     finish_table_resnapshot(
         state,
         database_id,
@@ -447,6 +415,7 @@ async fn run_table_resnapshot_job(
     database_id: &str,
     table_name: &str,
 ) -> Result<u64, CopyFailure> {
+    panic_point("resnapshot");
     let metadata = state.metadata().map_err(display)?;
     let database = metadata
         .database(database_id)
@@ -689,7 +658,6 @@ fn finish_table_resnapshot(
             report_copy_failure(state, database_id, table_name, error, source_unavailable);
         }
     }
-    state.release_job(database_id);
 }
 
 fn report_copy_failure(
@@ -775,7 +743,7 @@ pub(crate) async fn reconcile(
     crate::databases::load_database(&state, &principal, &database_id)?;
     require_table(&state, &database_id, &table_name)?;
     state.require_replicated(&database_id, "a table reconciliation")?;
-    state
+    let claim = state
         .acquire_operator_job(
             &database_id,
             "a table reconciliation",
@@ -784,16 +752,16 @@ pub(crate) async fn reconcile(
         .await?;
 
     let run_id = crate::state::random_identifier("run_", 16);
-    if let Err(error) = state.metadata()?.start_sync_run(
-        &run_id,
-        &database_id,
-        Some(&table_name),
-        "reconcile",
-        &Utc::now().to_rfc3339(),
-    ) {
-        state.release_job(&database_id);
-        return Err(ApiError::internal(error));
-    }
+    state
+        .metadata()?
+        .start_sync_run(
+            &run_id,
+            &database_id,
+            Some(&table_name),
+            "reconcile",
+            &Utc::now().to_rfc3339(),
+        )
+        .map_err(ApiError::internal)?;
 
     let job_state = state.clone();
     let job_database_id = database_id.clone();
@@ -802,25 +770,21 @@ pub(crate) async fn reconcile(
     if let Err(error) = std::thread::Builder::new()
         .name(format!("pintail-reconcile-{database_id}"))
         .spawn(move || {
+            let started = Instant::now();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
-            match runtime {
-                Ok(runtime) => runtime.block_on(complete_reconcile_job(
-                    job_state,
-                    job_database_id,
-                    job_table_name,
-                    job_run_id,
-                )),
-                Err(error) => finish_reconcile(
-                    &job_state,
-                    &job_database_id,
-                    &job_table_name,
-                    &job_run_id,
-                    Err(error.to_string()),
-                    0,
-                ),
-            }
+            let job = run_reconcile_job(&job_state, &job_database_id, &job_table_name);
+            let result = run_job(runtime, job).and_then(|result| result);
+            finish_reconcile(
+                &job_state,
+                &job_database_id,
+                &job_table_name,
+                &job_run_id,
+                result,
+                duration_ms(started),
+            );
+            drop(claim);
         })
     {
         let message = format!("could not start reconcile worker: {error}");
@@ -852,29 +816,12 @@ pub(crate) async fn reconcile(
     ))
 }
 
-async fn complete_reconcile_job(
-    state: ApiState,
-    database_id: String,
-    table_name: String,
-    run_id: String,
-) {
-    let started = Instant::now();
-    let result = run_reconcile_job(&state, &database_id, &table_name).await;
-    finish_reconcile(
-        &state,
-        &database_id,
-        &table_name,
-        &run_id,
-        result,
-        duration_ms(started),
-    );
-}
-
 pub(crate) async fn run_reconcile_job(
     state: &ApiState,
     database_id: &str,
     table_name: &str,
 ) -> Result<u64, String> {
+    panic_point("reconcile");
     let metadata = state.metadata().map_err(display)?;
     let database = metadata
         .database(database_id)
@@ -995,7 +942,6 @@ fn finish_reconcile(
             });
         }
     }
-    state.release_job(database_id);
 }
 
 /// One table's pause switch, as the API answers it.
@@ -1091,16 +1037,17 @@ pub(crate) async fn remove(
     let table = table_for_pause(&principal, &state, &database_id, &table_name)?;
     // Holding the job slot keeps a replication cycle, which holds the
     // table's store open, from running while its files go.
-    state
+    let claim = state
         .acquire_operator_job(
             &database_id,
             "a table removal",
             crate::state::Preempt::Yield,
         )
         .await?;
-    let removed = remove_absent_table(&state, &database_id, &table).await;
-    state.release_job(&database_id);
-    removed?;
+    caught(remove_absent_table(&state, &database_id, &table))
+        .await
+        .map_err(ApiError::internal)??;
+    drop(claim);
     audit::record(
         &state,
         &principal,
@@ -1121,6 +1068,7 @@ async fn remove_absent_table(
     database_id: &str,
     table: &str,
 ) -> Result<(), ApiError> {
+    panic_point("removal");
     let database = state
         .metadata()?
         .database(database_id)
