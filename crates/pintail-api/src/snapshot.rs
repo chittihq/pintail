@@ -1523,7 +1523,6 @@ fn columns_equivalent(
                 let mut column = column.clone();
                 column.id = 0;
                 column.absent_fill = None;
-                column.name = column.name.to_ascii_lowercase();
                 column
             };
             comparable(left) == comparable(right)
@@ -1554,6 +1553,41 @@ mod tests {
         metadata
             .setting(&pintail_cdc::snapshot_fence_key("db-1", "orders"))
             .expect("setting")
+    }
+
+    fn int_column(name: &str) -> pintail_probe::SourceColumn {
+        pintail_probe::SourceColumn {
+            id: 2,
+            name: name.to_owned(),
+            mysql_data_type: "int".to_owned(),
+            mysql_column_type: "int".to_owned(),
+            pintail_type: pintail_types::DataType::Int32,
+            nullable: true,
+            character_set: None,
+            collation: None,
+            generated_stored: false,
+            generation_expression: String::new(),
+            generation_captured: true,
+            extra: String::new(),
+            auto_increment: false,
+            default_value: None,
+            default_generated: false,
+            ordinal: 2,
+            absent_fill: None,
+        }
+    }
+
+    #[test]
+    fn a_column_renamed_only_in_letter_case_is_a_different_shape() {
+        // Polling compares names exactly; a copy that called these the same
+        // kept the old name, and the next poll flagged the table again.
+        assert!(!super::columns_equivalent(
+            &[int_column("Total")],
+            &[int_column("total")]
+        ));
+        let mut moved = int_column("total");
+        moved.id = 9;
+        assert!(super::columns_equivalent(&[int_column("total")], &[moved]));
     }
 
     #[test]
