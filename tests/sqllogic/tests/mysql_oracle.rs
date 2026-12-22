@@ -2149,19 +2149,21 @@ fn hand_written_cases() -> Vec<OracleCase> {
             "SELECT id, CASE 'premium' WHEN meta->'$.tags[0]' THEN 'text' ELSE 'other' END, CASE '\"premium\"' WHEN meta->'$.tags[0]' THEN 'json text' ELSE 'other' END, CASE 1 WHEN meta->'$.items[0]' THEN 'one' ELSE 'other' END, CASE TRUE WHEN meta->'$.items[0]' THEN 'true' ELSE 'other' END FROM orders ORDER BY id",
         ),
         // The written form decides a truth value beside JSON, not the shape
-        // it binds to: `x IS TRUE` and `a <=> b` are JSON booleans, a
-        // COALESCE written out to the same shape is an integer.
+        // it binds to: `x IS TRUE` and `a <=> b` are JSON booleans. (A
+        // COALESCE written out to the same shape is refused, with the other
+        // truth-typed forms the reject list names.)
         ordered(
             "json comparison",
             "SELECT id, JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (user_id > 2 IS TRUE), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (user_id > 2 IS FALSE), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (meta IS NOT NULL IS NOT TRUE), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (user_id IS NOT FALSE) FROM orders ORDER BY id",
         ),
         ordered(
             "json comparison",
-            "SELECT id, JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = COALESCE((meta IS NULL AND meta IS NULL) OR id = user_id, FALSE), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (id <=> user_id), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = ISNULL(meta), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') IN (user_id > 2 IS TRUE, 0) FROM orders ORDER BY id",
+            "SELECT id, JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = ((meta IS NULL AND meta IS NULL) OR id = user_id), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (id <=> user_id), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = ISNULL(meta), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') IN (user_id > 2 IS TRUE, 0) FROM orders ORDER BY id",
         ),
         // JSON compared with a truth value: TRUE, FALSE and every predicate
-        // are JSON booleans, a BOOLEAN column and IF/COALESCE over truth
-        // values are integers. BETWEEN and a simple CASE do not use the
+        // written beside it are JSON booleans, and so are the JSON predicate
+        // functions, MEMBER OF and STRCMP; a BOOLEAN column is an integer.
+        // BETWEEN and a simple CASE do not use the
         // ladder: numbers make the JSON value a double, text compares its
         // JSON text byte for byte.
         ordered(
@@ -2178,7 +2180,7 @@ fn hand_written_cases() -> Vec<OracleCase> {
         ),
         ordered(
             "json comparison",
-            "SELECT id, doc->'$.f' = (id > 6), doc->'$.f' = (id <=> 7), doc->'$.f' = (id IN (7, 8)), doc->'$.f' = (status LIKE 's%'), doc->'$.f' = (meta IS NULL), doc->'$.f' = (SELECT TRUE), doc->'$.f' = IF(id > 6, TRUE, FALSE), doc->'$.f' = COALESCE(id > 6, FALSE) FROM (SELECT id, status, meta, CASE id % 7 WHEN 0 THEN CAST('{\\\"f\\\":true}' AS JSON) WHEN 1 THEN CAST('{\\\"f\\\":false}' AS JSON) WHEN 2 THEN CAST('{\\\"f\\\":1}' AS JSON) WHEN 3 THEN CAST('{\\\"f\\\":0}' AS JSON) WHEN 4 THEN CAST('{\\\"f\\\":null}' AS JSON) WHEN 5 THEN CAST('{\\\"f\\\":\\\"true\\\"}' AS JSON) ELSE CAST('{}' AS JSON) END AS doc FROM orders) w ORDER BY id",
+            "SELECT id, doc->'$.f' = (id > 6), doc->'$.f' = (id <=> 7), doc->'$.f' = (id IN (7, 8)), doc->'$.f' = (status LIKE 's%'), doc->'$.f' = (meta IS NULL), doc->'$.f' = JSON_CONTAINS(meta, '1', '$.items'), doc->'$.f' = JSON_CONTAINS_PATH(meta, 'one', '$.tags'), doc->'$.f' = JSON_VALID(status), doc->'$.f' = JSON_OVERLAPS(meta->'$.items', '[2, 9]'), doc->'$.f' = (id MEMBER OF ('[1, 7, 8]')), doc->'$.f' = STRCMP(status, 'pending') FROM (SELECT id, status, meta, CASE id % 7 WHEN 0 THEN CAST('{\\\"f\\\":true}' AS JSON) WHEN 1 THEN CAST('{\\\"f\\\":false}' AS JSON) WHEN 2 THEN CAST('{\\\"f\\\":1}' AS JSON) WHEN 3 THEN CAST('{\\\"f\\\":0}' AS JSON) WHEN 4 THEN CAST('{\\\"f\\\":null}' AS JSON) WHEN 5 THEN CAST('{\\\"f\\\":\\\"true\\\"}' AS JSON) ELSE CAST('{}' AS JSON) END AS doc FROM orders) w ORDER BY id",
         ),
         ordered(
             "json comparison",
@@ -8552,7 +8554,86 @@ fn documented_rejects_stay_explicit() {
 /// wrong result. Needles are matched case-insensitively on the error string.
 #[allow(clippy::too_many_lines)] // one table of shapes
 fn reject_cases() -> Vec<(&'static str, &'static str, &'static str)> {
+    // A truth value beside JSON that is not written there as one: MySQL
+    // decides its JSON type by rules not followed here, so it is refused
+    // rather than compared as a JSON number.
+    const JSON_TRUTH: &str = "does not accept|invalid scalar function";
     vec![
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta = (SELECT TRUE) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta = (SELECT user_id > 2 FROM orders LIMIT 1) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta IN (SELECT TRUE) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta = ANY (SELECT TRUE) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta = (1 = ANY (SELECT 1)) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta = (2 > ALL (SELECT 1)) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta = (id IN (SELECT user_id FROM orders)) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT t.j = t.f FROM (SELECT meta AS j, user_id > 2 AS f FROM orders) t",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "WITH t AS (SELECT meta AS j, user_id > 2 AS f FROM orders) SELECT j = f FROM t",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT COUNT(*) > 0 AS p FROM orders HAVING CAST('1' AS JSON) = p",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta = IF(user_id > 2, TRUE, FALSE) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta = COALESCE(user_id > 2, FALSE) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT meta = COALESCE((meta IS NULL AND meta IS NULL) OR id = user_id, FALSE) FROM orders",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT CAST('true' AS JSON) BETWEEN CAST('false' AS JSON) AND TRUE",
+            JSON_TRUTH,
+        ),
+        (
+            "reject json beside an indirect truth value",
+            "SELECT FALSE BETWEEN TRUE AND CAST('true' AS JSON)",
+            JSON_TRUTH,
+        ),
         (
             // Saved and resumed alternatives past the limit, as in MySQL.
             "reject regex search past the backtracking limit",
