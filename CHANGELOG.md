@@ -184,6 +184,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the source, and empties no table before the copy that refills it has begun.
 - After an outage of the source, the changes that waited are applied before
   any table is copied, so a large copy does not hold up all other tables.
+- Every source is read in UTC and utf8mb4, whatever its server's own defaults
+  are. Up to now a copy from a server in another time zone stored its
+  `TIMESTAMP` values off by the difference, and one from a server whose
+  default character set is not utf8mb4 stored `?` for characters that set
+  lacks, while the tables read as healthy. After the upgrade polled tables of
+  such a source are compared in full once, by themselves. Under change capture
+  the tables an earlier release copied are named in the log and in their
+  status (`resync_advised`) until they are copied again: resync them after the
+  upgrade, not before.
+- A poll that finds many changed rows writes them at once instead of looking
+  each up again: 15,000 changed rows of about 4.5 KB took 2.8 s, where
+  0.1.8-rc4 was not done after four minutes.
 - A statement that waits for the metadata store's lock no longer fails with
   "database is locked" while others keep getting it. Under many writers the
   one that had waited longest asked least often, and gave up after five
