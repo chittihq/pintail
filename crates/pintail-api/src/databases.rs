@@ -996,7 +996,7 @@ mod recovery_tests {
                 for writes in [
                     "refresh_database_probe_json",
                     "update_database_probe",
-                    "SET probe_json",
+                    "probe_json = ?",
                 ] {
                     let times = code.matches(writes).count();
                     if times > 0 {
@@ -1014,11 +1014,11 @@ mod recovery_tests {
                 "../pintail-api/src/databases.rs: update_database_probe x1",
                 // The transaction, and the two statements it can run; one
                 // is named in a comment as well.
-                "../pintail-meta/src/control.rs: SET probe_json x2",
+                "../pintail-meta/src/control.rs: probe_json = ? x2",
                 "../pintail-meta/src/control.rs: refresh_database_probe_json x3",
                 "../pintail-meta/src/control.rs: update_database_probe x1",
                 // A rename, in the transaction that moves the table's rows.
-                "../pintail-meta/src/lib.rs: SET probe_json x1",
+                "../pintail-meta/src/lib.rs: probe_json = ? x1",
             ]
         );
     }
