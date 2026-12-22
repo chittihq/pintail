@@ -413,6 +413,13 @@ impl ProbeError {
 pub fn source_unavailable(error: &mysql_async::Error) -> bool {
     use std::io::ErrorKind;
     match error {
+        // The connection closed part-way through a packet. The client's
+        // framing layer reports that with no kind of its own.
+        mysql_async::Error::Io(mysql_async::IoError::Io(io))
+            if io.kind() == ErrorKind::Other && io.to_string() == "bytes remaining on stream" =>
+        {
+            true
+        }
         mysql_async::Error::Io(mysql_async::IoError::Io(io)) => matches!(
             io.kind(),
             ErrorKind::ConnectionRefused

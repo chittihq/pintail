@@ -3648,6 +3648,9 @@ struct Relay {
     hold_below: Arc<std::sync::atomic::AtomicUsize>,
     /// Every connection hands on at most this many of the source's bytes.
     hold_after_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// The next bytes from the source are cut to this many and the
+    /// connection closed, as a source killed while it was sending does.
+    cut_next_to: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Relay {
@@ -3665,7 +3668,9 @@ impl Relay {
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hold_below = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hold_after_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let cut_next_to = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
         {
+            let cut_next_to = Arc::clone(&cut_next_to);
             let accepted = Arc::clone(&accepted);
             let hold_below = Arc::clone(&hold_below);
             let hold_after_bytes = Arc::clone(&hold_after_bytes);
@@ -3688,6 +3693,7 @@ impl Relay {
                     });
                     let hold_below = Arc::clone(&hold_below);
                     let hold_after_bytes = Arc::clone(&hold_after_bytes);
+                    let cut_next_to = Arc::clone(&cut_next_to);
                     thread::spawn(move || {
                         let (mut from, mut to) = (server, client);
                         let mut buffer = vec![0_u8; 64 * 1024];
@@ -3709,7 +3715,9 @@ impl Relay {
                                     while index < hold_below.load(Ordering::SeqCst) {
                                         thread::sleep(Duration::from_millis(10));
                                     }
-                                    if to.write_all(&buffer[..read]).is_err() {
+                                    let cut = cut_next_to.swap(usize::MAX, Ordering::SeqCst);
+                                    let sent = to.write_all(&buffer[..read.min(cut)]);
+                                    if sent.is_err() || cut != usize::MAX {
                                         break;
                                     }
                                     forwarded += read;
@@ -3726,6 +3734,7 @@ impl Relay {
             accepted,
             hold_below,
             hold_after_bytes,
+            cut_next_to,
         }
     }
 
@@ -3868,6 +3877,103 @@ async fn a_stream_that_stops_inside_a_transaction_ends_the_cycle_with_the_reason
     assert_eq!(result.mutations, 1);
     assert_eq!(scroll_lengths(&result.targets), vec![(1, 4), (2, wide)]);
     pool.disconnect().await.expect("disconnect relay pool");
+}
+
+/// A source killed while it is sending leaves nothing more, or part of a
+/// packet: of its header or of its body, plain, compressed or encrypted. That is a lost connection however the client words
+/// it: the cycle ends as an outage, and the next one resumes and applies the
+/// transaction the cut went through.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_source_killed_inside_a_packet_is_an_outage_and_is_resumed() {
+    const TLS: &str = "?require_ssl=true&verify_ca=false&verify_identity=false";
+    let mut source = followed_source().await;
+    let relay = Relay::start(&source.mysql);
+    let mut targets = std::mem::take(&mut source.targets);
+    let mut misfiled = Vec::new();
+    for (round, (protocol, kept)) in [
+        ("", 0),
+        ("", 2),
+        ("", 40),
+        ("?compression=fast", 0),
+        ("?compression=fast", 2),
+        ("?compression=fast", 5),
+        ("?compression=fast", 40),
+        (TLS, 0),
+        (TLS, 2),
+        (TLS, 40),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dsn = format!("{}{protocol}", relay.dsn());
+        let id = round + 2;
+        let options = |follow| CdcOptions {
+            blocking: false,
+            follow: Some(follow),
+            ..CdcOptions::default()
+        };
+        let pool = Pool::new(Opts::from_url(&dsn).expect("relay DSN"));
+        let cycle = run_cdc(
+            &pool,
+            &source.metadata_path,
+            DATABASE_ID,
+            &source.report,
+            targets,
+            options(Duration::from_secs(20)),
+        );
+        let cut = async {
+            // The stream is open and quiet: the next bytes are the event's.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            relay.cut_next_to.store(kept, Ordering::SeqCst);
+            tokio::task::block_in_place(|| {
+                source
+                    .mysql
+                    .query_batch(&format!("INSERT INTO scrolls VALUES ({id}, 'cut');"))
+                    .expect("the write the cut goes through");
+            });
+        };
+        let (outcome, ()) = tokio::join!(cycle, cut);
+        let Err(error) = outcome else {
+            panic!("a cut stream fails its cycle ({protocol}, {kept} bytes)");
+        };
+        if !error.source_unavailable() {
+            misfiled.push(format!("{protocol} after {kept} bytes: {error}"));
+        }
+        drop(pool);
+
+        let reopened = source
+            .report
+            .tables
+            .iter()
+            .map(|table| {
+                CdcTarget::open_tracked(
+                    &source.metadata_path,
+                    DATABASE_ID,
+                    table.clone(),
+                    source.workspace.path().join(&table.name),
+                    StoreOptions::default(),
+                )
+                .expect("reopen target")
+            })
+            .collect::<Vec<_>>();
+        let pool = Pool::new(Opts::from_url(&dsn).expect("relay DSN"));
+        let result = run_cdc(
+            &pool,
+            &source.metadata_path,
+            DATABASE_ID,
+            &source.report,
+            reopened,
+            options(Duration::from_millis(200)),
+        )
+        .await
+        .expect("the next cycle resumes");
+        assert_eq!(result.mutations, 1, "{protocol} after {kept} bytes");
+        assert_eq!(scroll_lengths(&result.targets).len(), id);
+        targets = result.targets;
+        pool.disconnect().await.expect("disconnect relay pool");
+    }
+    assert!(misfiled.is_empty(), "{misfiled:#?}");
 }
 
 /// A blocking stream whose connection is cut reports the interruption, and
