@@ -8813,34 +8813,52 @@ fn rewrite_json_comparison_list(args: Vec<BoundExpr>) -> Vec<BoundExpr> {
 fn json_between_operands(args: Vec<BoundExpr>) -> Vec<BoundExpr> {
     let numeric =
         |expr: &BoundExpr| compares_as_number(expr) || expr.data_type == Some(DataType::Boolean);
+    // An untyped NULL bound takes no part in choosing the comparison; the
+    // other bound decides it.
+    let typed: Vec<&BoundExpr> = args[1..]
+        .iter()
+        .filter(|bound| bound.data_type.is_some())
+        .collect();
     if args[0].data_type != Some(DataType::Json)
-        || !args[1..]
+        || typed.is_empty()
+        || !typed
             .iter()
             .all(|bound| numeric(bound) || is_plain_text(bound))
     {
         return args;
     }
+    let text_only = typed.iter().all(|bound| is_plain_text(bound));
     let mut args = args;
-    if args[1..].iter().all(is_plain_text) {
+    if text_only {
         args[0] = json_raw_text(args[0].clone());
         return args;
     }
     args[0] = json_as_number(args[0].clone());
     for bound in &mut args[1..] {
-        if !compares_as_number(bound) {
+        if bound.data_type.is_some() && !compares_as_number(bound) {
             *bound = cast_to(bound.clone(), DataType::Float64);
         }
     }
     args
 }
 
-/// A simple `CASE json WHEN v` compares each pair by the WHEN value's type,
-/// never by the JSON ladder: against a number or truth value the JSON
+/// A simple `CASE json WHEN v` (or `CASE v WHEN json`) compares each pair
+/// by the other side's type, never by the JSON ladder: against a number or truth value the JSON
 /// value is the DOUBLE it converts to (`"1"` matches `WHEN 1`), and against
 /// text or another JSON value it is its JSON text compared byte for byte
 /// (`"x"` matches `WHEN '"x"'`, not `WHEN 'x'`).
 fn json_case_operands(operand: BoundExpr, value: BoundExpr) -> (BoundExpr, BoundExpr) {
     if operand.data_type != Some(DataType::Json) {
+        // The same rule with the sides swapped: `CASE 'a' WHEN json` reads
+        // the JSON value as its text, `CASE 1 WHEN json` as a double.
+        if value.data_type == Some(DataType::Json)
+            && (operand.data_type == Some(DataType::Boolean)
+                || compares_as_number(&operand)
+                || is_plain_text(&operand))
+        {
+            let (value, operand) = json_case_operands(value, operand);
+            return (operand, value);
+        }
         return (operand, value);
     }
     if compares_as_number(&value) || value.data_type == Some(DataType::Boolean) {
