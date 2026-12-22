@@ -522,7 +522,8 @@ async fn run_table_resnapshot_job(
         effective_mode(&database) == "cdc",
     )?;
     if effective_mode(&database) == "cdc" {
-        snapshot::queue_child_sweeps(&mut metadata, database_id, &report, table_name)?;
+        let copied = [table_name.to_owned()];
+        snapshot::settle_cascades(&mut metadata, database_id, &report, &copied)?;
     }
     Ok(rows)
 }

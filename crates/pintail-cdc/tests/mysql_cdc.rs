@@ -1061,6 +1061,63 @@ async fn cdc_cascade_parent_key_reuse_replace_and_child_key_moves() {
             .keys,
         [] as [(std::string::String, std::string::String); 0]
     );
+
+    // A parent that moved behind a copy of its own leaves its child owed a
+    // full compare. One cut short, as by an operator or a stop, is owed still.
+    let bin_item = || {
+        let source = report
+            .tables
+            .iter()
+            .find(|table| table.name == "bin_item")
+            .expect("bin_item");
+        let store = TableStore::open(
+            workspace.path().join("bin_item"),
+            source.table_schema().expect("schema"),
+            StoreOptions::default(),
+        )
+        .expect("store");
+        vec![PollTarget::new(source.clone(), store).expect("target")]
+    };
+    drop(again);
+    mysql
+        .query_batch("UPDATE bin SET slot=9 WHERE zone='aa' AND slot=5;")
+        .expect("move the parent");
+    let mut metadata = MetaStore::open(&metadata_path).unwrap();
+    metadata
+        .queue_cascade_compare(DATABASE_ID, "bin", vec!["bin_item".to_owned()])
+        .expect("owe the compare");
+    let due = vec!["bin_item".to_owned()];
+    let compare = || {
+        run_cdc_reconciliation(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            bin_item(),
+            CdcReconcileScope::Cascade(&due),
+            1,
+        )
+    };
+    let owed = || {
+        let pending = metadata.cascade_pending(DATABASE_ID, "bin_item");
+        pending.expect("queue").full
+    };
+    let mut holder = pool.get_conn().await.expect("connection");
+    holder
+        .query_drop("LOCK TABLES bin_item WRITE")
+        .await
+        .expect("hold the child");
+    let cut = tokio::time::timeout(std::time::Duration::from_secs(2), compare()).await;
+    assert!(cut.is_err(), "it waits for the source's rows");
+    assert!(owed(), "cut short, so still owed");
+    holder.query_drop("UNLOCK TABLES").await.expect("release");
+    drop(holder);
+    let compared = compare().await.expect("the compare");
+    assert_eq!(
+        replica_text(&compared.targets, "bin_item"),
+        source_text(&mysql, "SELECT zone, slot, item, qty FROM bin_item;"),
+    );
+    assert!(!owed(), "done");
     pool.disconnect().await.expect("disconnect cascade pool");
 }
 

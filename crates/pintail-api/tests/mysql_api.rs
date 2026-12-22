@@ -347,8 +347,20 @@ async fn wizard_snapshot_query_reconcile_and_resync_happy_path() {
 /// completes without touching the source.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-#[allow(clippy::too_many_lines)]
 async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
+    copies_only_the_incomplete_table("polling", "polling").await;
+}
+
+/// The same under change capture, where the stream will never say which rows
+/// went with a parent that was deleted before the copy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_partial_snapshot_under_change_capture_leaves_children_owed_a_sweep() {
+    copies_only_the_incomplete_table("cdc", "streaming").await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn copies_only_the_incomplete_table(mode: &str, live: &str) {
     let mysql = MysqlContainer::start_with_binlog(true).unwrap_or_else(|error| panic!("{error}"));
     mysql
         .query_batch(
@@ -358,6 +370,8 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
                name VARCHAR(255) NULL) ENGINE=InnoDB;\
              CREATE TABLE notes (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
                body VARCHAR(255) NULL) ENGINE=InnoDB;\
+             CREATE TABLE note_tags (id BIGINT UNSIGNED PRIMARY KEY, note BIGINT UNSIGNED, \
+               FOREIGN KEY (note) REFERENCES notes(id) ON DELETE CASCADE) ENGINE=InnoDB;\
              INSERT INTO events (name) VALUES ('launch'), ('land');\
              INSERT INTO notes (body) VALUES ('first');",
         )
@@ -392,7 +406,7 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
             Method::POST,
             "/api/databases",
             Some(&authorization),
-            Some(json!({"name": "analytics", "dsn": mysql.dsn(), "mode": "polling"})),
+            Some(json!({"name": "analytics", "dsn": mysql.dsn(), "mode": mode})),
         )
         .await,
     )
@@ -426,7 +440,7 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
         .expect("snapshot run")
         .to_owned();
     wait_for_run(&app, &authorization, &database_id, &run, "completed").await;
-    wait_for_database_state(data.path(), &database_id, "polling").await;
+    wait_for_database_state(data.path(), &database_id, live).await;
 
     // One table is owed a copy and still has the chunks of the last one, with
     // the source moving on meanwhile: those chunks are of an earlier position.
@@ -436,12 +450,21 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
         .expect("an incomplete copy");
     mysql
         .query_batch(
-            "RENAME TABLE events TO events_away;\
-             ALTER TABLE notes ADD COLUMN mark INT NULL;\
+            "ALTER TABLE notes ADD COLUMN mark INT NULL;\
              UPDATE notes SET body = 'edited', mark = 3;\
              INSERT INTO notes (body, mark) VALUES ('second', 4);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
+    // Away for the copy's probe only. Under change capture the stream follows
+    // the name instead.
+    let away = |from: &str, to: &str| {
+        if mode == "polling" {
+            mysql
+                .query_batch(&format!("RENAME TABLE {from} TO {to};"))
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+    };
+    away("events", "events_away");
     // It keeps the mode it runs in, though the source supports the other.
     let set_mode = |mode: &str| {
         MetaStore::open(&metadata_path)
@@ -470,11 +493,9 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
         "completed",
     )
     .await;
-    set_mode("polling");
+    set_mode(mode);
     // A whole table that the copy's probe missed is not given up for it.
-    mysql
-        .query_batch("RENAME TABLE events_away TO events;")
-        .unwrap_or_else(|error| panic!("{error}"));
+    away("events_away", "events");
     let activity = json_response(
         request(
             &app,
@@ -524,10 +545,20 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
     assert_eq!(
         tables,
         vec![
-            ("events".to_owned(), "polling".to_owned(), true),
-            ("notes".to_owned(), "polling".to_owned(), true),
+            ("events".to_owned(), live.to_owned(), true),
+            ("note_tags".to_owned(), live.to_owned(), true),
+            ("notes".to_owned(), live.to_owned(), true),
         ]
     );
+
+    let owed = MetaStore::open(&metadata_path)
+        .expect("metadata")
+        .tables_awaiting_cascade(&database_id)
+        .expect("queues")
+        .into_iter()
+        .collect::<Vec<_>>();
+    let children: &[&str] = if mode == "cdc" { &["note_tags"] } else { &[] };
+    assert_eq!(owed, children);
 
     // Nothing left to copy: the run completes with no rows and no source read.
     let nothing = json_response(

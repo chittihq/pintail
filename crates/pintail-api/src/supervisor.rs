@@ -484,7 +484,6 @@ fn fail_cycle(
             let _ = metadata.fail_database_job(&database.id, &message, &now);
         }
     }
-    state.record_replication_cycle(0, false);
     report_failed_cycle(state, &database.id, message, unavailable);
 }
 
@@ -1278,6 +1277,12 @@ fn cascade_schedule() -> std::sync::MutexGuard<'static, CascadeSchedule> {
     CASCADE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Drops the cascade pass still being planned for a database, whose tables are
+/// being copied anew. What it would have consumed stays queued, or was cleared.
+pub(crate) fn drop_cascade_plan(database_id: &str) {
+    cascade_schedule().in_flight.remove(database_id);
+}
+
 /// Forgets what cycles have learnt of a database that was deleted, or that
 /// is to be replicated another way from now on. A cascade pass still being
 /// planned is not applied.
@@ -1285,8 +1290,8 @@ pub(crate) fn forget_replication(database_id: &str) {
     crate::snapshot::forget_failed_copies(database_id);
     OUTAGES.forget(database_id);
     crate::controls::forget_copy_outages(database_id);
+    drop_cascade_plan(database_id);
     let mut schedule = cascade_schedule();
-    schedule.in_flight.remove(database_id);
     schedule
         .last_ms
         .retain(|(database, _), _| database != database_id);
@@ -1870,6 +1875,7 @@ mod tests {
 
     /// A parent recopied between two cycles leaves its children owed a sweep.
     /// That is outstanding for exactly as long as a pass will come to do it.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn a_recopied_parent_leaves_its_children_owed_while_a_pass_will_come() {
         let directory = tempfile::tempdir().expect("data directory");
@@ -1888,13 +1894,12 @@ mod tests {
         assert_eq!(outstanding(&metadata), 0);
         // An unrelated table's pause has no say in it.
         metadata.pause_table("db-owed", "baskets").expect("pause");
-        crate::snapshot::queue_child_sweeps(
-            &mut metadata,
-            "db-owed",
-            &baskets("CASCADE"),
-            "Baskets",
-        )
-        .expect("owe the children");
+        let copied = |metadata: &mut MetaStore, report: &ProbeReport, names: &[&str]| {
+            let names = names.iter().map(ToString::to_string).collect::<Vec<_>>();
+            crate::snapshot::settle_cascades(metadata, "db-owed", report, &names)
+                .expect("settle the cascades");
+        };
+        copied(&mut metadata, &baskets("CASCADE"), &["Baskets"]);
         assert_eq!(outstanding(&metadata), 1);
         let pending = metadata.cascade_pending("db-owed", "basket_lines").unwrap();
         assert!(pending.sweep && pending.keys.is_empty(), "{pending:?}");
@@ -1919,12 +1924,62 @@ mod tests {
         assert_eq!(outstanding(&metadata), 0);
         set_probe("CASCADE");
         assert_eq!(outstanding(&metadata), 1);
-        // The table was dropped and made again.
+        // Nothing queued outlives the rows it was about.
+        let nothing = pintail_meta::CascadePending::default();
+        let empties = |metadata: &mut MetaStore, how: &str, act: &dyn Fn(&mut MetaStore)| {
+            copied(metadata, &baskets("CASCADE"), &["baskets"]);
+            assert!(outstanding(metadata) == 1, "{how}");
+            act(metadata);
+            let pending = metadata.cascade_pending("db-owed", "basket_lines").unwrap();
+            assert_eq!(pending, nothing, "{how}");
+        };
+        empties(&mut metadata, "copied itself", &|metadata| {
+            copied(metadata, &baskets("CASCADE"), &["basket_lines"]);
+        });
+        empties(&mut metadata, "copied with its parent", &|metadata| {
+            copied(metadata, &baskets("CASCADE"), &["basket_lines", "baskets"]);
+        });
+        empties(&mut metadata, "dropped and made again", &|metadata| {
+            metadata
+                .supersede_table_generation("db-owed", "basket_lines", false)
+                .expect("supersede");
+            metadata
+                .complete_snapshot_table("db-owed", "basket_lines")
+                .expect("copy");
+        });
+        empties(&mut metadata, "the whole database copied", &|metadata| {
+            metadata.begin_resnapshot("db-owed", NOW).expect("begin");
+            for name in ["baskets", "basket_lines"] {
+                metadata
+                    .complete_snapshot_table("db-owed", name)
+                    .expect("copy");
+            }
+            metadata
+                .set_database_replication_state("db-owed", "cdc", NOW)
+                .expect("streaming");
+        });
+        empties(&mut metadata, "removed", &|metadata| {
+            metadata
+                .remove_table("db-owed", "basket_lines")
+                .expect("remove");
+        });
+        copied(&mut metadata, &baskets("CASCADE"), &["baskets"]);
         metadata
-            .supersede_table_generation("db-owed", "basket_lines", false)
-            .expect("supersede");
+            .reset_database_replication("db-owed", NOW)
+            .expect("reset");
         let pending = metadata.cascade_pending("db-owed", "basket_lines").unwrap();
-        assert_eq!(pending, pintail_meta::CascadePending::default());
+        assert_eq!(pending, nothing, "reset");
+
+        // Its own key moves with its parent's: a sweep would miss the new row.
+        let mut report = baskets("CASCADE");
+        report.tables[1].key.columns = vec!["Basket_ID".to_owned(), "n".to_owned()];
+        copied(&mut metadata, &report, &["baskets"]);
+        let pending = metadata.cascade_pending("db-owed", "basket_lines").unwrap();
+        assert!(pending.sweep && !pending.full, "the key is not updated");
+        report.tables[1].foreign_keys[0].update_rule = "CASCADE".to_owned();
+        copied(&mut metadata, &report, &["baskets"]);
+        let pending = metadata.cascade_pending("db-owed", "basket_lines").unwrap();
+        assert!(pending.full, "{pending:?}");
     }
 
     /// Through the endpoints an operator uses: whatever a cycle proved before

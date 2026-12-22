@@ -420,7 +420,8 @@ pub struct CascadeKeyRecord {
 pub struct CascadePending {
     /// The last queue position read; a completed pass consumes through it.
     pub through: i64,
-    /// The queue outgrew its cap: the child must be compared in full.
+    /// The queue outgrew its cap, or a parent whose key is part of the
+    /// child's was recopied: the child must be compared in full.
     pub full: bool,
     /// A parent was recopied, so the child is owed a sweep.
     pub sweep: bool,
@@ -497,6 +498,23 @@ pub(crate) const NO_WHOLE_TABLE: &str = "\
     EXISTS (SELECT 1 FROM tables WHERE db_id = ?1 AND state = 'needs_resync') \
     AND NOT EXISTS (SELECT 1 FROM tables \
       WHERE db_id = ?1 AND state != 'excluded' AND copy_complete = 1)";
+
+/// Clears the cascade queue of `child`, or of every table of the database:
+/// its rows are gone, or are being copied anew.
+pub(crate) fn clear_cascade_queue(
+    connection: &Connection,
+    database_id: &str,
+    child: Option<&str>,
+) -> Result<()> {
+    connection
+        .execute(
+            "DELETE FROM cascade_pending \
+             WHERE db_id = ?1 AND (?2 IS NULL OR child = ?2 COLLATE NOCASE)",
+            (database_id, child),
+        )
+        .with_context(|| format!("failed to clear the cascade queue of {database_id}"))?;
+    Ok(())
+}
 
 /// The row versions a CDC apply is writing past the durable checkpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -992,6 +1010,7 @@ impl MetaStore {
                 [format!("cdc_snapshot_fence:{database_id}:{name}")],
             )
             .context("failed to clear the snapshot fence of a removed table")?;
+        clear_cascade_queue(&transaction, database_id, Some(&name))?;
         transaction
             .execute(
                 "DELETE FROM tables WHERE db_id = ?1 AND name = ?2",
@@ -1738,6 +1757,39 @@ impl MetaStore {
             })
             .collect::<Vec<_>>();
         self.queue_cascade_keys(database_id, &sweeps)
+    }
+
+    /// Queues a full compare of `children`, whose parent `parent` was
+    /// recopied, where a sweep would not find what the recopy hid.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the marker cannot be stored.
+    pub fn queue_cascade_compare(
+        &mut self,
+        database_id: &str,
+        parent: &str,
+        children: Vec<String>,
+    ) -> Result<()> {
+        let markers = children
+            .into_iter()
+            .map(|child| CascadeKeyRecord {
+                child,
+                parent: parent.to_owned(),
+                key_json: String::new(),
+            })
+            .collect::<Vec<_>>();
+        self.queue_cascade_keys(database_id, &markers)
+    }
+
+    /// Forgets what is queued for `child`, whose rows were just copied with
+    /// everything the queue would have repaired.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the queue cannot be cleared.
+    pub fn clear_cascade_queue(&self, database_id: &str, child: &str) -> Result<()> {
+        clear_cascade_queue(&self.connection, database_id, Some(child))
     }
 
     /// The tables with parent keys still queued for their cascade pass: the
@@ -2530,14 +2582,7 @@ impl MetaStore {
                 [format!("cdc_snapshot_fence:{database_id}:{name}")],
             )
             .context("failed to clear the snapshot fence of an orphaned table")?;
-        transaction
-            .execute(
-                "DELETE FROM cascade_pending WHERE db_id = ?1 AND child = ?2 COLLATE NOCASE",
-                (database_id, &name),
-            )
-            .with_context(|| {
-                format!("failed to clear the cascade queue of {database_id}.{name}")
-            })?;
+        clear_cascade_queue(&transaction, database_id, Some(&name))?;
         transaction
             .execute(
                 "UPDATE tables SET orphaned_at = NULL, last_error = NULL, copy_complete = 0, \
@@ -2610,6 +2655,7 @@ impl MetaStore {
         transaction
             .execute("DELETE FROM checkpoints WHERE db_id = ?1", [database_id])
             .context("failed to clear source checkpoint")?;
+        clear_cascade_queue(&transaction, database_id, None)?;
         transaction
             .execute(
                 "UPDATE tables SET state = 'snapshotting', rows_synced = 0, \

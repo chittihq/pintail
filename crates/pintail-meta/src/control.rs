@@ -1493,6 +1493,7 @@ impl MetaStore {
         transaction
             .execute("DELETE FROM dlq WHERE db_id = ?1", [id])
             .context("failed to clear quarantined events")?;
+        crate::clear_cascade_queue(&transaction, id, None)?;
         transaction
             .execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2) \

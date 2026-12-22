@@ -317,7 +317,8 @@ fn plan_table(
         return;
     }
     if pending.full {
-        table.work = Work::Full(Some("its queue of parent keys outgrew its cap".to_owned()));
+        let reason = "a parent was copied again, or too many parent keys were queued";
+        table.work = Work::Full(Some(reason.to_owned()));
         return;
     }
     let Some(parents) = cascade_parents(tables, index) else {
@@ -723,11 +724,6 @@ async fn apply_table(
             consume(metadata)?;
         }
         Work::Full(reason) => {
-            if let Some(reason) = reason {
-                pintail_log::log_info!(
-                    "cascade reconcile db={database_id} table={name} compared in full: {reason}"
-                );
-            }
             if !report
                 .tables
                 .iter()
@@ -738,6 +734,13 @@ async fn apply_table(
                 )));
             }
             let index = target_index(targets, name)?;
+            let rows = targets[index].store.snapshot().physical_row_upper_bound();
+            pintail_log::log_info!(
+                "cascade reconcile db={database_id} table={name} compares up to {rows} rows with \
+                 the source in full, and replication of the database waits: {}",
+                reason.as_deref().unwrap_or("it is due")
+            );
+            let comparing = Instant::now();
             let full = reconcile_cdc_target(
                 connection,
                 metadata,
@@ -747,6 +750,14 @@ async fn apply_table(
                 chunk_rows,
             )
             .await?;
+            pintail_log::log_info!(
+                "cascade reconcile db={database_id} table={name} compared {} rows in {} ms, and \
+                 replication goes on: {} refreshed, {} removed",
+                full.rows_compared,
+                comparing.elapsed().as_millis(),
+                full.ingested,
+                full.tombstones
+            );
             outcome.ingested = full.ingested;
             outcome.tombstones = full.tombstones;
             outcome.source_count = full.source_count;

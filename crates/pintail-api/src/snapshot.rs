@@ -302,6 +302,7 @@ fn wipe_mirror(state: &ApiState, database_id: &str) -> Result<(), ApiError> {
     metadata
         .reset_database_replication(database_id, &Utc::now().to_rfc3339())
         .map_err(ApiError::internal)?;
+    crate::supervisor::drop_cascade_plan(database_id);
     pintail_failpoint::hit("reset.after_metadata_wipe").map_err(ApiError::internal)?;
     remove_stores(state, database_id)
 }
@@ -824,6 +825,7 @@ async fn run_snapshot_job(
         metadata
             .begin_resnapshot(database_id, &Utc::now().to_rfc3339())
             .map_err(display)?;
+        crate::supervisor::drop_cascade_plan(database_id);
     }
     pintail_failpoint::hit("snapshot.before_targets").map_err(display)?;
     // Every table starts over, on a store rebuilt if its schema no longer
@@ -884,26 +886,30 @@ async fn run_snapshot_job(
             "streaming"
         };
         let mut metadata = state.metadata().map_err(display)?;
-        for target in &result.targets {
-            let name = target.source().name.clone();
-            if failed.iter().any(|failure| failure.table == name) {
-                continue;
-            }
+        let copied = result
+            .targets
+            .iter()
+            .map(|target| target.source().name.clone())
+            .filter(|name| !failed.iter().any(|failure| &failure.table == name))
+            .collect::<Vec<_>>();
+        for name in &copied {
             fence_table_after_copy(
                 &metadata,
                 database_id,
-                &name,
+                name,
                 &result.captured_position,
                 mode == "cdc",
             )?;
-            if mode == "cdc" {
-                queue_child_sweeps(&mut metadata, database_id, &report, &name)?;
-            }
+        }
+        if mode == "cdc" {
+            settle_cascades(&mut metadata, database_id, &report, &copied)?;
+        }
+        for name in &copied {
             metadata
-                .finish_table_resnapshot(database_id, &name, table_state)
+                .finish_table_resnapshot(database_id, name, table_state)
                 .map_err(display)?;
             metadata
-                .clear_dlq_for_table(database_id, &name)
+                .clear_dlq_for_table(database_id, name)
                 .map_err(display)?;
         }
         pool.disconnect().await.map_err(display)?;
@@ -1031,25 +1037,62 @@ pub(crate) fn fence_table_after_copy(
     }
 }
 
-/// Leaves the tables whose rows cascade from `table_name`, just recopied,
-/// owing a sweep. A parent the source deleted before the copy is not in the
-/// copy, and its delete lies behind the fence, where the stream queues no
-/// key for it. A table's own rows came with it.
+/// Accounts for the cascades around tables that were just copied together.
+///
+/// A child of theirs is owed a sweep. A parent the source deleted before the
+/// copy is not in the copy, and its delete lies behind the fence, where the
+/// stream queues no key for it. A sweep looks for children without a parent,
+/// so it cannot find the new row of a child whose own key moved with its
+/// parent's: such a child is compared in full.
+///
+/// The copied tables themselves came with what every cascade had done to
+/// them, and what was queued for them is settled.
 ///
 /// # Errors
 ///
 /// Returns the metadata error.
-pub(crate) fn queue_child_sweeps(
+pub(crate) fn settle_cascades(
     metadata: &mut MetaStore,
     database_id: &str,
     report: &ProbeReport,
-    table_name: &str,
+    copied: &[String],
 ) -> Result<(), String> {
-    let mut children = pintail_poll::flagged_children(report.tables.iter(), table_name);
-    children.retain(|child| !child.eq_ignore_ascii_case(table_name));
-    metadata
-        .queue_cascade_sweep(database_id, table_name, children)
-        .map_err(display)
+    for parent in copied {
+        let children = pintail_poll::flagged_children(report.tables.iter(), parent);
+        let (moved, swept): (Vec<_>, Vec<_>) = children
+            .into_iter()
+            .partition(|child| key_moves_with(report, child, parent));
+        metadata
+            .queue_cascade_sweep(database_id, parent, swept)
+            .and_then(|()| metadata.queue_cascade_compare(database_id, parent, moved))
+            .map_err(display)?;
+    }
+    for table in copied {
+        metadata
+            .clear_cascade_queue(database_id, table)
+            .map_err(display)?;
+    }
+    // One planned before the copy would act on what the copy replaced.
+    crate::supervisor::drop_cascade_plan(database_id);
+    Ok(())
+}
+
+/// Whether an update of `parent`'s key changes the key of `child`'s own rows.
+fn key_moves_with(report: &ProbeReport, child: &str, parent: &str) -> bool {
+    report
+        .tables
+        .iter()
+        .filter(|table| table.name.eq_ignore_ascii_case(child))
+        .any(|table| {
+            table.foreign_keys.iter().any(|key| {
+                key.referenced_table.eq_ignore_ascii_case(parent)
+                    && key.update_rule.eq_ignore_ascii_case("CASCADE")
+                    && key.columns.iter().any(|column| {
+                        let own = &table.key.columns;
+                        own.iter().any(|name| name.eq_ignore_ascii_case(column))
+                    })
+            })
+        })
 }
 
 async fn handoff_replication(

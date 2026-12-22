@@ -867,8 +867,14 @@ stays readable as a list of things to fix.
   its first pass in a process and after such a parent is followed again,
   and the sweep finds children whose parent the replica no longer holds,
   not the children of a parent key that exists again (deleted and inserted,
-  `REPLACE`d, or moved and reused). A resnapshot of the child table
-  repairs those.
+  `REPLACE`d, or moved and reused). Those stay until the next reconciliation
+  or a resnapshot of the child table.
+- When a parent table was copied again, a child whose own key contains the
+  parent's and moves with it (`ON UPDATE CASCADE`) is compared with the source
+  in full. That runs inside a replication cycle, so replication of the whole
+  database waits for it: 36 seconds for a child of two million rows with a
+  source on the same machine, longer across a network. The log names the
+  table and its rows when the comparison starts and when it ends.
 - A cascade-affected child table without a primary or unique key cannot be
   repaired a row at a time: any delete or key change of a parent it
   references marks it `needs_resync`, and it stays quarantined until the

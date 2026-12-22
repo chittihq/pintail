@@ -33,7 +33,9 @@ export const operatorScenarios: Scenario[] = [
     await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16));
       CREATE TABLE basket_lines(id BIGINT PRIMARY KEY, basket_id BIGINT NOT NULL, KEY(basket_id),
         CONSTRAINT line_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE);
-      INSERT INTO baskets VALUES(1,'a'),(2,'b'); INSERT INTO basket_lines VALUES(1,1),(2,2)`)
+      CREATE TABLE basket_tags(basket_id BIGINT NOT NULL, n INT NOT NULL, tag VARCHAR(16), PRIMARY KEY(basket_id,n),
+        CONSTRAINT tag_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE ON UPDATE CASCADE);
+      INSERT INTO baskets VALUES(1,'a'),(2,'b'); INSERT INTO basket_lines VALUES(1,1); INSERT INTO basket_tags VALUES(1,1,'gone'),(2,1,'moved')`)
     await ctx.stopChurn()
     await ctx.converge('cascade-tables')
     const standing = async () => (await ctx.status() as unknown as { replication: { caught_up: boolean; pending_repair_tables: number } }).replication
@@ -44,9 +46,9 @@ export const operatorScenarios: Scenario[] = [
     await until('the children had their first sweep',async()=>!!swept()&&swept()!==before)
     // The copy waits for these locks before it captures its position, so the
     // delete always falls between the last cycle and the copy.
-    await ctx.sql('LOCK TABLES baskets WRITE, basket_lines WRITE')
+    await ctx.sql('LOCK TABLES baskets WRITE, basket_lines WRITE, basket_tags WRITE')
     await post(ctx,'/tables/baskets/resync')
-    await ctx.sql('DELETE FROM baskets WHERE id=1; UNLOCK TABLES')
+    await ctx.sql("DELETE FROM baskets WHERE id=1; UPDATE baskets SET id=5 WHERE id=2; UNLOCK TABLES")
     await until('the parent is recopied without the row',async()=>
       (await ctx.status()).tables.some(t=>t.name==='baskets'&&t.state==='streaming')&&!await held('baskets'))
     let witnesses = 0
@@ -57,9 +59,12 @@ export const operatorScenarios: Scenario[] = [
       if (await held('basket_lines')) { witnesses++; if (now.caught_up) wrong.push(JSON.stringify(now)) }
       await Bun.sleep(50)
     }
+    ctx.check('operator:stale-child-witnessed',witnesses>0,`${witnesses} samples`)
     ctx.check('operator:stale-child-is-not-caught-up',wrong.length===0,`${wrong.length}/${witnesses}: ${wrong[0] ?? ''}`)
     ctx.check('operator:stale-child-is-swept',!await held('basket_lines'),`${witnesses} samples`)
     await until('caught up once the sweep has run',async()=>(await standing()).caught_up)
+    // Caught up means it: the child whose own key moved is here under its new one.
+    ctx.check('operator:moved-child-is-fetched',(await ctx.replicaRows('SELECT tag FROM basket_tags WHERE basket_id=5')).length===1)
     await ctx.startChurn()
   } },
   { slug:'operator-poll-keyless-schema-quarantine',area:'operator',mode:'polling',promise:'crates/pintail-api/src/supervisor.rs: quarantine contains schema drift to one table',run:async ctx=>{
