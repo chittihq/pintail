@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use pintail_meta::{MetaStore, SnapshotCheckpointRecord};
+use pintail_meta::{GenerationMark, MetaStore, SnapshotCheckpointRecord};
 use pintail_probe::{SourceColumn, SourceFlavor, SourceKey, SourceTable};
 use pintail_store::{StoreOptions, TableStore};
 use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, Value};
@@ -109,6 +109,8 @@ enum Change {
     Rows(Vec<RowOp>),
     AddColumn(usize),
     Truncate(usize),
+    /// The table's default character set changes; no column does.
+    TableDefault(usize, &'static str),
 }
 
 #[derive(Clone, Debug)]
@@ -272,7 +274,7 @@ impl Simulation {
         // A few kilobytes forces most multi-row transactions to spill.
         let maximum_bytes = if rng.chance(30) { 1 << 12 } else { 1 << 24 };
         let metadata_path = directory.join("pintail-meta.db");
-        let metadata = MetaStore::open(&metadata_path).expect("simulation metadata");
+        let mut metadata = MetaStore::open(&metadata_path).expect("simulation metadata");
         metadata
             .upsert_database(DATABASE, "app", b"unused", "2026-09-13T00:00:00Z")
             .expect("simulation database");
@@ -289,6 +291,9 @@ impl Simulation {
                 options,
             )
             .expect("simulation store");
+            // As a copy does: its shape is the table's first generation.
+            crate::freeze_first_generation(&mut metadata, DATABASE, source)
+                .expect("simulation first generation");
             targets.push(CdcTarget::new(source.clone(), store).expect("simulation target"));
             models.push(TableModel {
                 keyed: source.key.mode != KeyMode::AppendRowId,
@@ -524,6 +529,46 @@ impl Simulation {
         Some(Change::AddColumn(table))
     }
 
+    fn generate_table_default(&mut self) -> Change {
+        let table = usize::try_from(self.rng.below(3)).expect("table");
+        let charset = if self.rng.chance(50) { "latin1" } else { "utf8mb4" };
+        Change::TableDefault(table, charset)
+    }
+
+    /// The default character set recorded for `table` has to be the one the
+    /// last default change at or before `resume` set, or none before any:
+    /// it is committed with the checkpoint, so a crash never leaves one the
+    /// durable position has not reached.
+    fn verify_table_defaults(&self, step: usize, resume: u64) {
+        for (table, source) in self.sources.iter().enumerate() {
+            let wanted = self
+                .log
+                .iter()
+                .rev()
+                .filter(|transaction| transaction.commit_position() <= resume)
+                .find_map(|transaction| match &transaction.change {
+                    Change::TableDefault(changed, charset) if *changed == table => {
+                        Some(*charset)
+                    }
+                    _ => None,
+                });
+            let recorded = self
+                .metadata
+                .generation_mark(DATABASE, &source.name, GenerationMark::TableCharset)
+                .expect("read the recorded default");
+            if recorded.as_deref() != wanted {
+                self.fail(
+                    step,
+                    &format!(
+                        "{} records the default {recorded:?} at {resume}, where the source's \
+                         was {wanted:?}",
+                        source.name
+                    ),
+                );
+            }
+        }
+    }
+
     fn generate_truncate(&mut self) -> Change {
         let table = usize::try_from(self.rng.below(3)).expect("table");
         self.models[table].rows.clear();
@@ -627,6 +672,16 @@ impl Simulation {
                     },
                 )?;
             }
+            Change::TableDefault(table, charset) => {
+                let name = self.targets[*table].source.name.clone();
+                crate::defer_table_default(
+                    &self.metadata,
+                    DATABASE,
+                    &name,
+                    &format!("ALTER TABLE {name} DEFAULT CHARACTER SET {charset}"),
+                    &mut batch.settings,
+                )?;
+            }
             Change::Truncate(table) => {
                 truncate_target(
                     &mut self.metadata,
@@ -728,6 +783,7 @@ impl Simulation {
             carry: self.position.carry,
             stored_at_resume,
         };
+        self.verify_table_defaults(step, resume);
         let replay = (0..self.log.len())
             .filter(|&index| self.log[index].commit_position() > resume)
             .collect::<Vec<_>>();
@@ -864,6 +920,7 @@ impl Simulation {
                 _ if (72..92).contains(&roll) => None,
                 0..=5 => self.generate_add_column(),
                 6..=8 => Some(self.generate_truncate()),
+                9..=11 => Some(self.generate_table_default()),
                 _ => Some(self.generate_rows()),
             };
             if let Some(change) = change {
@@ -993,6 +1050,10 @@ fn describe(transaction: &Transaction) -> String {
             format!("tx {}: add column to table {table}", transaction.sequence)
         }
         Change::Truncate(table) => format!("tx {}: truncate table {table}", transaction.sequence),
+        Change::TableDefault(table, charset) => format!(
+            "tx {}: table {table} defaults to {charset}",
+            transaction.sequence
+        ),
     }
 }
 

@@ -1678,6 +1678,7 @@ impl MetaStore {
             version_carry,
             unfinished,
             &[],
+            &[],
         )
     }
 
@@ -1701,6 +1702,7 @@ impl MetaStore {
         version_carry: Option<u64>,
         unfinished: Option<&CdcApplyIntent>,
         cascade_keys: &[CascadeKeyRecord],
+        settings: &[(String, String)],
     ) -> Result<()> {
         if !matches!(checkpoint.kind.as_str(), "gtid" | "filepos") {
             bail!("CDC checkpoint kind must be gtid or filepos");
@@ -1734,6 +1736,17 @@ impl MetaStore {
                 ),
             )
             .context("failed to persist CDC checkpoint")?;
+        // Facts the statements behind this checkpoint established, written
+        // with it: a crash before the commit leaves both as they were.
+        for (key, value) in settings {
+            transaction
+                .execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, value),
+                )
+                .context("failed to write a setting with the CDC checkpoint")?;
+        }
         for table_name in touched_tables {
             transaction
                 .execute(
@@ -2709,6 +2722,32 @@ impl MetaStore {
         };
         let stamp = format!("{} {} ", latest.version, latest.applied_at);
         Ok(value.strip_prefix(&stamp).map(str::to_owned))
+    }
+
+    /// The settings entry that sets `mark` to `value` on the table's latest
+    /// generation, for a caller that writes it in a transaction of its own -
+    /// the checkpoint that passes the statement establishing it. `None` when
+    /// the table has no history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the history cannot be read.
+    pub fn stamped_generation_mark(
+        &self,
+        database_id: &str,
+        table_name: &str,
+        mark: GenerationMark,
+        value: &str,
+    ) -> Result<Option<(String, String)>> {
+        Ok(self
+            .schema_history(database_id, table_name)?
+            .pop()
+            .map(|latest| {
+                (
+                    mark.key(database_id, table_name),
+                    format!("{} {} {value}", latest.version, latest.applied_at),
+                )
+            }))
     }
 
     /// Rewrites a mark on a table's latest generation, for a fact a statement

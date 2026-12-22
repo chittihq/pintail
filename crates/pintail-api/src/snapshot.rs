@@ -1380,13 +1380,7 @@ pub(crate) fn open_tracked_store(
             table_charset: Some(charset),
         }) = copy
     {
-        metadata
-            .set_generation_mark(
-                database_id,
-                &source.name,
-                pintail_meta::GenerationMark::TableCharset,
-                charset,
-            )
+        pintail_cdc::record_copied_table_charset(metadata, database_id, &source.name, charset)
             .map_err(display)?;
     }
     opened

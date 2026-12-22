@@ -1785,6 +1785,7 @@ async fn run_cdc_inner(
                             (&statement, &format!("{}:{event_position}", position.file)),
                             &clock,
                             actions,
+                            &mut batch.settings,
                         ))
                         .await?;
                     }
@@ -2147,6 +2148,7 @@ async fn apply_ddl_actions(
     (statement, statement_position): (&str, &str),
     clock: &added_fill::StatementClock,
     actions: Vec<DdlAction>,
+    deferred_settings: &mut Vec<(String, String)>,
 ) -> Result<(), CdcError> {
     // Only the tables' shapes are wanted: an exact count would scan every
     // table on the source for each DDL statement, holding the stream with it.
@@ -2577,7 +2579,8 @@ async fn apply_ddl_actions(
                         // generation of the table, recorded as any other, or
                         // the next open reads the history's old description
                         // and decodes the new bytes with it.
-                        if source.columns != targets[index].source.columns {
+                        let changed_columns = source.columns != targets[index].source.columns;
+                        if changed_columns {
                             let version =
                                 next_schema_version(targets[index].store.schema().version())?;
                             let schema = source.table_schema_with_version(version)?;
@@ -2606,13 +2609,17 @@ async fn apply_ddl_actions(
                         }
                         targets[index].source = source;
                         // A new table default with no column change writes
-                        // no generation; the one there takes the new value.
-                        if let Some(charset) = ddl::table_default_charset(statement) {
-                            metadata.set_generation_mark(
+                        // no generation; the one there takes the new value,
+                        // with the checkpoint that passes this statement. A
+                        // crash before it leaves the old value, which the
+                        // statement, read again, replaces.
+                        if !changed_columns {
+                            defer_table_default(
+                                metadata,
                                 database_id,
                                 &targets[index].source.name,
-                                GenerationMark::TableCharset,
-                                &charset,
+                                statement,
+                                deferred_settings,
                             )?;
                         }
                         let probe_json = live_probe_json(metadata, database_id, &refreshed)?;
@@ -3114,6 +3121,52 @@ fn renamed_key_column(tracked: &SourceTable, renames: &[(String, String)]) -> Op
     })
 }
 
+/// The table default a statement sets without writing a schema
+/// generation, as a setting for the checkpoint that passes the statement.
+/// A crash before that checkpoint leaves the old value, which the statement,
+/// read again, replaces; nothing reads a default no checkpoint reached.
+fn defer_table_default(
+    metadata: &MetaStore,
+    database_id: &str,
+    table: &str,
+    statement: &str,
+    deferred_settings: &mut Vec<(String, String)>,
+) -> Result<(), CdcError> {
+    if let Some(charset) = ddl::table_default_charset(statement)
+        && let Some(entry) = metadata.stamped_generation_mark(
+            database_id,
+            table,
+            GenerationMark::TableCharset,
+            &charset,
+        )?
+    {
+        deferred_settings.push(entry);
+    }
+    Ok(())
+}
+
+/// Records a copied table's default character set at the source with its
+/// latest schema generation. A path that copies a table calls it once the
+/// copy's generation is recorded and before the stream reads past the copy;
+/// without it the table's text redeclarations fall back to the source's
+/// current default.
+///
+/// # Errors
+///
+/// Returns an error when the mark cannot be written.
+pub async fn record_table_charset(
+    pool: &Pool,
+    metadata: &MetaStore,
+    database_id: &str,
+    database: &str,
+    table: &str,
+) -> Result<(), CdcError> {
+    if let Some(charset) = table_charset(pool, database, table).await {
+        record_copied_table_charset(metadata, database_id, table, &charset)?;
+    }
+    Ok(())
+}
+
 /// The table's default character set as the source shows it, which a text
 /// column a statement declares without one takes. `None` when it cannot be
 /// read; such a column is then not adopted in place.
@@ -3259,6 +3312,49 @@ pub fn freeze_first_generation(
         &columns_json,
         &Utc::now().to_rfc3339(),
     )?;
+    // A copy made before the table was registered could not mark a
+    // generation; its default waits here for the first one.
+    let staged = first_generation_charset_key(database_id, &source.name);
+    if let Some(charset) = metadata.setting(&staged)? {
+        let history = metadata.schema_history(database_id, &source.name)?;
+        if history.len() == 1 {
+            metadata.set_generation_mark(
+                database_id,
+                &source.name,
+                GenerationMark::TableCharset,
+                &charset,
+            )?;
+        }
+        metadata.delete_setting(&staged)?;
+    }
+    Ok(())
+}
+
+fn first_generation_charset_key(database_id: &str, table: &str) -> String {
+    format!(
+        "schema_table_charset_first:{database_id}:{}",
+        table.to_ascii_lowercase()
+    )
+}
+
+/// Records a copied table's default character set at the source with its
+/// latest schema generation; a table whose copy has no generation yet keeps
+/// it for the first one [`freeze_first_generation`] records.
+///
+/// # Errors
+///
+/// Returns an error when the history or the settings cannot be accessed.
+pub fn record_copied_table_charset(
+    metadata: &MetaStore,
+    database_id: &str,
+    table: &str,
+    charset: &str,
+) -> Result<(), CdcError> {
+    if metadata.schema_history(database_id, table)?.is_empty() {
+        metadata.set_setting(&first_generation_charset_key(database_id, table), charset)?;
+    } else {
+        metadata.set_generation_mark(database_id, table, GenerationMark::TableCharset, charset)?;
+    }
     Ok(())
 }
 
@@ -3506,7 +3602,16 @@ fn truncate_target(
 ) -> Result<(), CdcError> {
     let version = next_schema_version(target.store.schema().version())?;
     let schema = target.source.table_schema_with_version(version)?;
-    evolve_tracked_schema(
+    // Emptying the table changes nothing of its default character set,
+    // which the new generation carries on.
+    let charset =
+        metadata.generation_mark(database_id, &target.source.name, GenerationMark::TableCharset)?;
+    let marks = charset
+        .as_deref()
+        .map(|charset| (GenerationMark::TableCharset, charset))
+        .into_iter()
+        .collect::<Vec<_>>();
+    evolve_tracked_schema_marked(
         metadata,
         database_id,
         &target.source.name,
@@ -3514,6 +3619,7 @@ fn truncate_target(
         &target.source.columns,
         schema,
         Some(statement),
+        &marks,
     )?
     .and_then(|()| target.store.reset_for_resnapshot())
     .map_err(|error| CdcError::from(error).for_table(&target.source.name))
@@ -4753,6 +4859,9 @@ struct ApplyBatch {
     /// Per target, the flagged children whose foreign-key actions follow
     /// its rows; computed once per batch.
     cascade_watchers: Option<Vec<Vec<String>>>,
+    /// Settings a schema statement established without writing a schema
+    /// generation, committed with the checkpoint that passes it.
+    settings: Vec<(String, String)>,
 }
 
 /// Whether an `ON DELETE`/`ON UPDATE` rule changes child rows without a
@@ -5496,6 +5605,7 @@ fn flush_batch(
         (position.carry != durable.carry).then_some(position.carry),
         unfinished.as_ref(),
         &[],
+        &batch.settings,
     )?;
     recovery_point("cdc.after_checkpoint_commit")?;
     phases.checkpoint += synchronized.elapsed();
