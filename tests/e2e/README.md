@@ -92,3 +92,16 @@ Recovery is a stable-profile gate, after both MySQL E2E legs and before the
 browser stage. It shares the remote Docker host: never run it concurrently
 with oracle, E2E, browser or benchmark. Only its own temporary MySQL
 container, schemas and local data directories are removed at teardown.
+
+## Upgrade gate
+
+`bun run upgrade.ts` opens data directories written by released images
+(`0.1.7` and `0.1.8-rc4` by default) with an image built from the working
+tree, through the shipped `docker-compose.yml`. Each origin is stopped
+cleanly and killed; the source changes while it is down. It checks logins,
+keys, settings and old configuration, that replication resumes without a
+recopy, that every table equals MySQL before and after new DDL and DML, what
+the older release does when started again on the upgraded directory, that the
+new release recovers from that, and that rolling back on a copy of the volume
+works. Its options are listed at the top of the file; the result of each check
+goes to `validate-out/upgrade/checks.json`.

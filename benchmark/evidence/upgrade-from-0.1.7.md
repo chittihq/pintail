@@ -109,15 +109,24 @@ the three recovery attempts ran on the first.
 | Check | Result |
 |---|---|
 | Refuses to start | **No.** v0.1.7 starts and serves. Its metadata check never runs on a file at or past its own version, so schema 25 is opened as if it were 24. |
-| What the operator sees | Every table in state `error`, `CDC storage failed: corrupt segment <path> at byte 5: unsupported format version`, logged again every few seconds; every query answers `replica is not ready: table <t> cannot be read: corrupt segment ... unsupported format version` |
+| What the operator sees | Every table in state `error`, `CDC storage failed: corrupt segment <path> at byte 5: unsupported format version`, logged again every few seconds. A query on a table with a segment in the new format answers `replica is not ready: table <t> cannot be read: corrupt segment ... unsupported format version`; here that was every table, because the segment upgrade had finished (see the correction below) |
 | Data files | Unchanged: every segment, manifest and log file hashes the same before and after; only the metadata file changed (table states and errors) |
 | The new build started again on it | streaming, every answer equal (49 / 49, 62 / 62) |
 | Forced snapshot on v0.1.7 | Accepted (202), never starts; tables stay in `error` |
 | Table resync on v0.1.7 | Fails on the same segment and retries in a loop |
 | Remove the database and add it again on v0.1.7 | Recopies; 49 / 49 equal |
 
-**Partial.** Nothing is corrupted, but v0.1.7 does not refuse cleanly, and
-re-snapshotting in place does not work. The working downgrade is to start
+**Correction (2026-12-22).** Queries are refused only for tables that hold
+a segment in the new format. Rolled back before the segment upgrade had
+finished, v0.1.7 went on answering the tables still wholly in format 7,
+and because the first unreadable table stops change capture for the whole
+database, those answers were frozen: three of eleven compared tables gave
+old rows with no error to the client, while the API showed every table in
+state `error`. The new build started again on the same directory caught up
+and matched MySQL. `tests/e2e/upgrade.ts` reproduces it.
+
+**Partial.** Nothing is corrupted, but v0.1.7 does not refuse cleanly, can
+serve stale rows, and re-snapshotting in place does not work. The working downgrade is to start
 the older release on a copy of the directory taken before the upgrade, or
 to remove the database and add it again.
 
