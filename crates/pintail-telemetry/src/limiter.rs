@@ -157,7 +157,7 @@ impl Limiter {
             .and_then(|seen| seen.sent)
             .map(|sent| now.saturating_duration_since(sent));
         if !ends_open {
-            let interval = if report.level() == pintail_log::ERROR {
+            let interval = if report.level() == pintail_log::ERROR && !report.is_of_a_panic() {
                 ERROR_INTERVAL
             } else {
                 NOTICE_INTERVAL
@@ -446,6 +446,32 @@ mod tests {
         assert_eq!(
             limiter.admit(&panic("a.rs:1:1"), start + NOTICE_INTERVAL),
             Some(3)
+        );
+    }
+
+    /// The panic is one event, and the job it failed is one for each database:
+    /// neither is one for each attempt.
+    #[test]
+    fn a_job_failing_by_panic_is_one_event_per_database() {
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        let failed = |database: &str| {
+            event(
+                Report::with_code(pintail_log::ERROR, "replication.error".to_owned(), "failed")
+                    .of_a_panic()
+                    .hashed("database", database),
+            )
+        };
+        for second in (0..600).step_by(5) {
+            let expected = (second == 0).then_some(0);
+            for database in ["db_one", "db_two"] {
+                let admitted = limiter.admit(&failed(database), start + seconds(second));
+                assert_eq!(admitted, expected, "{database} after {second}s");
+            }
+        }
+        assert_eq!(
+            limiter.admit(&failed("db_one"), start + seconds(600)),
+            Some(119)
         );
     }
 

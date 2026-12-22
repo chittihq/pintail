@@ -281,7 +281,7 @@ pub(crate) fn envelope(
         });
         // Kept alongside the parsed frames: if the rendering ever changes
         // shape, this is what makes the report still actionable.
-        payload["extra"] = serde_json::json!({ "backtrace": backtrace });
+        payload["extra"]["backtrace"] = serde_json::json!(backtrace);
     }
 
     let header = serde_json::json!({ "event_id": event_id, "sent_at": timestamp });
@@ -499,6 +499,34 @@ mod tests {
                 "the error echoed the DSN: {error}",
             );
         }
+    }
+
+    /// A place that panics over and over is sent now and then. How often it
+    /// did in between is in that event, beside its stack.
+    #[test]
+    fn a_panic_that_repeated_says_how_often() {
+        let place = Event {
+            fatal: true,
+            location: Some("crates/pintail-api/src/supervisor.rs:1:1".to_owned()),
+            backtrace: Some("   0: pintail_api::supervisor::run_cycle".to_owned()),
+            ..event(pintail_log::ERROR, None)
+        };
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        assert_eq!(limiter.admit(&place, start), Some(0));
+        for attempt in 1..=7 {
+            let again = start + Duration::from_secs(5 * attempt);
+            assert_eq!(limiter.admit(&place, again), None);
+        }
+        let held = limiter
+            .admit(&place, start + Duration::from_secs(600))
+            .expect("sent again");
+        let body = envelope(&place, &BTreeMap::new(), "test", held);
+        let payload = body.lines().nth(2).expect("payload");
+        let payload: serde_json::Value = serde_json::from_str(payload).expect("JSON");
+        assert_eq!(payload["extra"]["suppressed"], 7);
+        let stack = payload["extra"]["backtrace"].as_str().expect("the stack");
+        assert!(stack.contains("run_cycle"), "{stack}");
     }
 
     #[test]

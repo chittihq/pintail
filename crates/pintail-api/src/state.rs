@@ -163,9 +163,7 @@ impl Drop for OperatorWaiting<'_> {
     }
 }
 
-/// How the error of a job that panicked begins. The panic hook has reported
-/// the panic itself, so an event that says this is logged and not reported a
-/// second time.
+/// How the error of a job that panicked begins.
 const PANICKED: &str = "panicked: ";
 
 /// Awaits `job`, giving back a panic inside it as an error to record.
@@ -810,7 +808,7 @@ impl ApiState {
             // which stay in this line. The kind is the fingerprint, so one
             // failing source is one issue, not one per table it names.
             let report = given.or_else(|| {
-                (level == pintail_log::ERROR && !event.message.starts_with(PANICKED)).then(|| {
+                (level == pintail_log::ERROR).then(|| {
                     let mut report = pintail_log::Report::with_code(
                         level,
                         event.kind.clone(),
@@ -822,6 +820,13 @@ impl ApiState {
                     }
                     if let Some(table) = &event.table {
                         report = report.hashed("table", table);
+                    }
+                    // Caught by the job itself, or by the runtime in a task or
+                    // on a thread the job had started.
+                    if event.message.starts_with(PANICKED)
+                        || event.message.contains(" panicked with message ")
+                    {
+                        report = report.of_a_panic();
                     }
                     report
                 })

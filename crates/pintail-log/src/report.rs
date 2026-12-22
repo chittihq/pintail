@@ -133,6 +133,9 @@ const ABANDONED: &str = "abandoned";
 /// The kind of [`Report::escalated`].
 const ESCALATED: &str = "outage";
 
+/// The kind of a report about a job that panicked ([`Report::of_a_panic`]).
+const PANICKED: &str = "panicked";
+
 /// The fields that name what a failure struck rather than what it was.
 const RESOURCE_FIELDS: [&str; 2] = ["database", "table"];
 
@@ -227,6 +230,21 @@ impl Report {
     #[must_use]
     pub const fn abandoned(code: &'static str) -> Self {
         Self::new(crate::INFO, code, "no longer followed").kind(ABANDONED)
+    }
+
+    /// Marks a failure as the work of a panic, which has been reported by
+    /// itself, with its stack. What this adds is which resource it struck.
+    #[must_use]
+    pub const fn of_a_panic(self) -> Self {
+        self.kind(PANICKED)
+    }
+
+    /// Whether this is about a panic that was reported by itself
+    /// ([`Self::of_a_panic`]). A job that panics is tried again, and is news
+    /// once and not on every attempt.
+    #[must_use]
+    pub fn is_of_a_panic(&self) -> bool {
+        self.kind == Some(PANICKED)
     }
 
     /// Marks an incident whose end will be reported under the same code and

@@ -67,6 +67,46 @@ async fn wait_until_free(node: &Node, id: &str) {
     assert_eq!(left, 0, "the job never got to its panic");
 }
 
+/// A panic in a task or on a thread that a job had started comes back as the
+/// runtime's error. It is as much a panic as the job's own.
+#[tokio::test]
+async fn a_job_failed_by_a_panic_is_reported_as_one_wherever_it_was() {
+    static REPORTS: std::sync::Mutex<Vec<pintail_log::Report>> = std::sync::Mutex::new(Vec::new());
+    pintail_log::set_sink(|line| {
+        if let Some(report) = line.report {
+            REPORTS.lock().unwrap().push(report.clone());
+        }
+    });
+    let node = Node::new().await;
+    let blocking = tokio::task::spawn_blocking(|| panic!("in a worker"));
+    let elsewhere = blocking.await.expect_err("it panicked").to_string();
+    let own = crate::state::caught(async { panic!("in the job") }).await;
+    let own: String = own.map(|()| String::new()).expect_err("it panicked");
+    for (database, error, panicked) in [
+        ("db_own", own, true),
+        (
+            "db_elsewhere",
+            format!("storing a batch: {elsewhere}"),
+            true,
+        ),
+        ("db_other", "source refused the query".to_owned(), false),
+    ] {
+        let event = crate::events::ApiEvent::database("replication.error", database, &error);
+        node.state.publish(event);
+        let resource = pintail_log::Report::new(pintail_log::ERROR, "", "")
+            .hashed("database", database)
+            .resource();
+        let reports = REPORTS.lock().unwrap();
+        let mut of_it = reports
+            .iter()
+            .filter(|report| report.resource() == resource);
+        let report = of_it.next().expect("a report that names the database");
+        assert_eq!(report.code(), "replication.error");
+        assert_eq!(report.is_of_a_panic(), panicked, "{error}");
+        assert!(of_it.next().is_none());
+    }
+}
+
 /// The one run of `kind`, which has to say that it panicked.
 fn panicked_run(node: &Node, id: &str, kind: &str) {
     let runs = node.metadata().sync_runs(Some(id), 20).expect("runs");
