@@ -1,8 +1,9 @@
 //! Deterministic recovery faults, absent from ordinary builds.
 //!
 //! With `failpoints`, `PINTAIL_FAILPOINT` contains comma-separated
-//! `site[@nth][=abort|error|panic]` entries. Each site fires once per process,
-//! or on every visit when `nth` is `*`.
+//! `site[@nth][=abort|error|panic|pause]` entries. Each site fires once per process,
+//! or on every visit when `nth` is `*`. `pause` keeps the visitor there for
+//! three seconds and lets it go on, so that a moment can be looked at.
 
 /// Visits a recovery boundary. Ordinary builds never inspect the environment.
 ///
@@ -31,6 +32,7 @@ mod enabled {
         Abort,
         Error,
         Panic,
+        Pause,
     }
 
     struct Fault {
@@ -65,6 +67,7 @@ mod enabled {
                 "abort" => Action::Abort,
                 "error" => Action::Error,
                 "panic" => Action::Panic,
+                "pause" => Action::Pause,
                 _ => return Err(format!("invalid failpoint action: {entry}")),
             };
             let (site, nth) = target.split_once('@').unwrap_or((target, "1"));
@@ -120,6 +123,7 @@ mod enabled {
             Action::Abort => "aborting",
             Action::Error => "error",
             Action::Panic => "panic",
+            Action::Pause => "pause",
         };
         // Write the witness before abort, even when stderr is a pipe. Do not
         // panic on a closed diagnostic pipe before reaching the boundary.
@@ -137,6 +141,11 @@ mod enabled {
                 drop(stderr);
                 panic!("failpoint {site}")
             }
+            Action::Pause => {
+                drop(stderr);
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                Ok(())
+            }
         }
     }
 
@@ -146,7 +155,9 @@ mod enabled {
 
         #[test]
         fn error_fires_only_on_the_named_nth_visit() {
-            let faults = parse("wal@3=error,meta,every@*=panic").unwrap();
+            let faults = parse("wal@3=error,meta,every@*=panic,slow@2=pause").unwrap();
+            assert_eq!(faults["slow"].visit(), None);
+            assert_eq!(faults["slow"].visit(), Some(Action::Pause));
             let every = &faults["every"];
             assert_eq!(every.visit(), Some(Action::Panic));
             assert_eq!(every.visit(), Some(Action::Panic));

@@ -270,6 +270,7 @@ pub(crate) async fn reset(
         .acquire_operator_job(&database_id, "a factory reset", Preempt::Cancel)
         .await?;
     forget_failed_copies(&database_id);
+    pintail_failpoint::hit("reset.before_metadata_wipe").map_err(ApiError::internal)?;
     wipe_mirror(&state, &database_id)?;
     state.publish(ApiEvent::database(
         "database.reset",
@@ -894,6 +895,7 @@ async fn run_snapshot_job(
         } else {
             "streaming"
         };
+        pintail_failpoint::hit("snapshot.before_bookkeeping").map_err(display)?;
         let mut metadata = state.metadata().map_err(display)?;
         let copied = copied_names(&result.targets, &failed)
             .map(str::to_owned)
@@ -988,6 +990,7 @@ async fn run_snapshot_job(
     )
     .await?;
     pool.disconnect().await.map_err(display)?;
+    pintail_failpoint::hit("snapshot.before_bookkeeping").map_err(display)?;
     state
         .metadata()
         .map_err(display)?

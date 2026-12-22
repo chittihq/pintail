@@ -97,6 +97,9 @@ pub fn hit(site: &'static str) -> Result<(), std::io::Error>;
 | `poll.before_state_commit` | `poll_table` | after `checkpoint()`, before `commit_poll_state*` |
 | `poll.append.after_reset` | `sync_append_table` | between `reset_for_resnapshot` and `ingest_scan` |
 | `poll.checksum.before_chunk_commit` | `poll_table`, KeyedChecksum branch | before `commit_poll_state_with_chunks` |
+| `snapshot.chunk.before_ingest` | `pintail-snapshot/src/lib.rs` `snapshot_table` | a chunk read from the source and journaled as running, not yet in the store |
+| `reset.before_metadata_wipe` | `pintail-api/src/snapshot.rs` `reset` | the job in the way is cancelled and its slot taken, nothing is cleared yet |
+| `snapshot.before_bookkeeping` | `pintail-api/src/snapshot.rs` `run_snapshot_job`, `controls.rs` `run_table_resnapshot_job` | the copy, and the handoff of a full one, is over; no fence, state or run says so yet |
 | `snapshot.chunk.after_ingest` | `pintail-snapshot/src/lib.rs` `snapshot_table` | between `bulk_ingest_snapshot` and `complete_snapshot_chunk` |
 | `snapshot.table.before_complete` | `snapshot_worker` | before `complete_snapshot_table` |
 | `meta.before_commit` | `pintail-meta/src/lib.rs` | before `transaction.commit()` in `commit_cdc_checkpoint`, `commit_poll_state`, `commit_poll_state_with_chunks`, `complete_snapshot_chunk` (error action only makes sense here) |

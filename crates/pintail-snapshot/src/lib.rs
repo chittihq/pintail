@@ -1208,6 +1208,12 @@ async fn snapshot_table(
                 lo_json.as_deref(),
                 hi_json.as_deref(),
             )?;
+            pintail_failpoint::hit("snapshot.chunk.before_ingest").map_err(|source| {
+                StoreError::Io {
+                    action: "recovery failpoint".to_owned(),
+                    source,
+                }
+            })?;
             // The chunk is the source's whole content between the cursor it
             // started after and the key it ended on - or everything past the
             // cursor when the page came back short. Declaring that range lets
