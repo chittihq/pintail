@@ -26,8 +26,17 @@ fn assign(mut rest: &str, session: &mut Session) -> Result<(), String> {
         let number = number.strip_prefix('@').map_or_else(
             || number.parse::<usize>().ok(),
             |name| match session.user_variables.get(&name.to_ascii_lowercase()) {
+                // A DECIMAL or double condition number is rounded to the
+                // nearest whole number, as MySQL rounds it (`1.` and `1.4`
+                // are 1, `1.5` is 2).
                 Some(Value::Number(value, _) | Value::SingleQuotedString(value)) => {
-                    value.parse().ok()
+                    value.parse().ok().or_else(|| {
+                        value
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|number| number.is_finite() && *number >= 0.0)
+                            .and_then(|number| format!("{:.0}", number.round()).parse().ok())
+                    })
                 }
                 _ => None,
             },

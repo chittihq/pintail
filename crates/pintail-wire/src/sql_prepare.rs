@@ -262,13 +262,26 @@ mod tests {
             "SET @back = 2.5, @nulled = 2.5, @counted = 2.5",
             "SELECT 2, NULL INTO @back, @nulled",
             "GET DIAGNOSTICS @counted = NUMBER",
+            // Reassigned to an integer, then copied in the same statement:
+            // the copy reads it as the DECIMAL it was typed as when the
+            // statement began, as MySQL does.
+            "SET @mixed = 2.5",
+            "SELECT @mixed := 2, @mixed_copy := @mixed",
         ] {
             assert!(
                 !matches!(backend.query(sql.as_bytes()).await, Response::Error(..)),
                 "{sql}"
             );
         }
-        for refused in ["text", "exact", "approximate", "copy", "assigned", "into"] {
+        for refused in [
+            "text",
+            "exact",
+            "approximate",
+            "copy",
+            "assigned",
+            "into",
+            "mixed_copy",
+        ] {
             assert!(
                 matches!(
                     backend
@@ -287,6 +300,7 @@ mod tests {
             ("back", 2),
             ("nulled", 0),
             ("counted", 0),
+            ("mixed", 2),
         ] {
             let variables = backend.session.lock().unwrap().user_variables.clone();
             let count = super::variable_literals(
@@ -301,6 +315,43 @@ mod tests {
                 .unwrap();
             assert_eq!(answer.rows.len(), rows, "@{name}");
         }
+    }
+
+    /// The other readers of a stored variable's text, measured against
+    /// MySQL 8.4: a DECIMAL condition number is rounded (a whole DECIMAL
+    /// is stored as `1.`), and an integer setting refuses a DECIMAL.
+    #[tokio::test]
+    async fn a_decimal_variable_reads_as_a_number_where_one_is_read() {
+        let (_directory, mut backend) = local_backend();
+        for sql in [
+            "SET sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO'",
+            "SET @first = CAST(1 AS DECIMAL(3,0)), @second = 1.5",
+            "SELECT 1/0",
+            "GET DIAGNOSTICS CONDITION @first @found = MESSAGE_TEXT",
+            "SELECT 1/0",
+            "GET DIAGNOSTICS CONDITION @second @missing = MESSAGE_TEXT",
+        ] {
+            backend.query(sql.as_bytes()).await;
+        }
+        let variables = backend.session.lock().unwrap().user_variables.clone();
+        assert!(
+            matches!(variables.get("found"), Some(sqlparser::ast::Value::SingleQuotedString(text)) if text == "Division by 0"),
+            "{:?}",
+            variables.get("found")
+        );
+        assert!(
+            !matches!(
+                variables.get("missing"),
+                Some(sqlparser::ast::Value::SingleQuotedString(_))
+            ),
+            "condition 2 does not exist"
+        );
+        assert!(matches!(
+            backend.query(b"SET max_execution_time = @first").await,
+            Response::Error(..)
+        ));
+        let state = backend.session.lock().unwrap().max_execution_time_ms;
+        assert_eq!(state, 0);
     }
 
     /// A binary EXECUTE's LIMIT parameter, through the server's own decoding

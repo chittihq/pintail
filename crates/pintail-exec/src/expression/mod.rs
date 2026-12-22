@@ -1622,7 +1622,18 @@ impl CompiledExpr {
                                 // when an earlier assignment changes the stored value.
                                 // Decimal variables retain the newly assigned precision.
                                 if matches!(data_type, None | Some(DataType::Decimal { .. })) {
-                                    Ok(value)
+                                    // A whole number assigned earlier in the
+                                    // statement is read as the DECIMAL it is
+                                    // typed as: DECIMAL values travel as text.
+                                    Ok(match (data_type, value) {
+                                        (Some(DataType::Decimal { .. }), Value::Int64(number)) => {
+                                            Value::Utf8(number.to_string())
+                                        }
+                                        (Some(DataType::Decimal { .. }), Value::UInt64(number)) => {
+                                            Value::Utf8(number.to_string())
+                                        }
+                                        (_, value) => value,
+                                    })
                                 } else {
                                     cast_scalar(&value, *data_type)
                                 }
