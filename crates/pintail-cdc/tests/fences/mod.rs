@@ -11,9 +11,9 @@ use pintail_snapshot::{
 };
 
 use super::{
-    BTreeMap, CdcError, CdcOptions, CdcTarget, Connection, DATABASE_ID, MetaStore, MysqlContainer,
-    Opts, Pool, ProbeReport, SnapshotOptions, SnapshotTarget, StoreOptions, TableStore, Value,
-    probe, run_cdc,
+    BTreeMap, CdcError, CdcOptions, CdcResult, CdcTarget, Connection, DATABASE_ID, MetaStore,
+    MysqlContainer, Opts, Pool, ProbeReport, SnapshotOptions, SnapshotTarget, StoreOptions,
+    TableStore, Value, probe, run_cdc,
 };
 
 const NOW: &str = "2026-12-22T00:00:00Z";
@@ -237,6 +237,10 @@ impl Mirror {
     }
 
     async fn try_cycle(&self) -> Result<Vec<CdcTarget>, CdcError> {
+        self.try_cycle_with(true).await.map(|result| result.targets)
+    }
+
+    async fn try_cycle_with(&self, auto_include: bool) -> Result<CdcResult, CdcError> {
         let (report, targets) = self.open();
         Box::pin(run_cdc(
             &self.pool,
@@ -247,11 +251,11 @@ impl Mirror {
             CdcOptions {
                 blocking: false,
                 new_table_root: Some(self.root.clone()),
+                auto_include_new_tables: auto_include,
                 ..CdcOptions::default()
             },
         ))
         .await
-        .map(|result| result.targets)
     }
 
     async fn cycle(&self) {
@@ -1313,4 +1317,87 @@ async fn statements_are_read_however_the_servers_log_them() {
             );
         }
     }
+}
+
+const TWO_TABLES: &str = "CREATE TABLE live (id INT PRIMARY KEY, body VARCHAR(20));\
+     CREATE TABLE spare (id INT PRIMARY KEY, body VARCHAR(20));\
+     INSERT INTO live VALUES (1,'live'),(2,'live'); INSERT INTO spare VALUES (1,'spare');";
+
+/// The name a dropped table left is given up and taken in one step. In two, a
+/// death between them left a row nothing removed, and every cycle after it
+/// failed for the whole database.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_rename_onto_a_dropped_tables_name_survives_a_death_while_it_is_given_up() {
+    let mirror = Mirror::of(TWO_TABLES).await;
+    mirror.source("DROP TABLE spare;");
+    mirror.cycle().await;
+    mirror.source("RENAME TABLE live TO spare; INSERT INTO spare VALUES (3,'later');");
+    let control = Connection::open(&mirror.metadata_path).expect("control plane");
+    control
+        .execute_batch(
+            "CREATE TRIGGER no_removal BEFORE DELETE ON tables \
+             BEGIN SELECT RAISE(ABORT, 'the process died here'); END",
+        )
+        .expect("arm");
+    let died = mirror.try_cycle().await.err().expect("the cycle ended");
+    assert!(
+        format!("{died:?}").contains("the process died here"),
+        "{died:?}"
+    );
+    control
+        .execute_batch("DROP TRIGGER no_removal")
+        .expect("disarm");
+    mirror.cycle().await;
+    mirror.assert_exact("spare");
+    assert_eq!(mirror.states().into_keys().collect::<Vec<_>>(), ["spare"]);
+}
+
+/// A table whose repair looked for it after the source had renamed it was
+/// retired for that. The rename says where it went: it is followed there,
+/// whatever the settings say of new tables, and leaves nothing behind.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_retired_while_its_rename_was_ahead_is_found_again() {
+    let mirror = Mirror::of(TWO_TABLES).await;
+    mirror.source("RENAME TABLE live TO moved;");
+    mirror
+        .metadata()
+        .mark_table_orphaned(DATABASE_ID, "live", pintail_meta::SOURCE_LACKS_TABLE, NOW)
+        .expect("retire");
+    let mut stored = mirror.open().0;
+    stored.tables.retain(|table| table.name != "live");
+    mirror.store_probe(&stored);
+    mirror.try_cycle_with(false).await.expect("catch-up");
+    mirror.assert_exact("moved");
+    let rows = mirror.metadata().tables(DATABASE_ID).expect("tables");
+    assert!(rows.iter().all(|row| row.name != "live"), "{rows:?}");
+}
+
+/// A followed table that one statement drops and makes again stays followed,
+/// whatever the settings say of new tables. A rename into the database onto
+/// a name the same statement dropped comes as the same two actions.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mariadb:11 image"]
+async fn a_followed_table_replaced_in_one_statement_stays_followed() {
+    let mariadb = MysqlContainer::start_variant(
+        "replaced",
+        "mariadb:11",
+        "mariadb",
+        &[
+            "--server-id=311",
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+            "--binlog-row-image=FULL",
+        ],
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let mirror = Mirror::on(mariadb, TWO_TABLES).await;
+    mirror.source(
+        "CREATE OR REPLACE TABLE live (id INT PRIMARY KEY, note VARCHAR(9)); \
+         INSERT INTO live VALUES (7,'new'); CREATE TABLE other (id INT PRIMARY KEY);",
+    );
+    mirror.try_cycle_with(false).await.expect("catch-up");
+    mirror.assert_exact("live");
+    assert!(!mirror.states().contains_key("other"));
 }

@@ -2872,6 +2872,13 @@ async fn apply_ddl_actions(
                 target_indexes.remove(&table.to_ascii_lowercase());
                 snapshot_fences.remove(&index);
                 read_to.remove(&index);
+                // Followed until this statement, which gives the name to
+                // another table: that one is followed too.
+                if queue.iter().any(|next| {
+                    matches!(next, DdlAction::Create { table: made } if made.eq_ignore_ascii_case(&table))
+                }) {
+                    owed.insert(table.to_ascii_lowercase());
+                }
             }
             DdlAction::Create { table } => {
                 let wanted = owed.contains(&table.to_ascii_lowercase())
@@ -3205,18 +3212,13 @@ fn follow_rename(
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| CdcError::Ddl("table directory has no parent".to_owned()))?;
-    // A dropped table still holding the new name gives it up, as it does to
-    // a CREATE; the renamed table then takes its row.
-    if let Some(orphan) = supersede_generation(
-        metadata,
-        database_id,
-        &root,
-        targets,
-        target_indexes,
-        new_name,
-        true,
-    )? {
-        metadata.remove_local_table(database_id, &orphan)?;
+    // A dropped table still holding the new name gives it up: its files, then
+    // everything the control plane has of it at once. It is still marked as
+    // dropped if the process dies in between, and found again.
+    if let Some(orphan) = metadata.superseded_table_name(database_id, new_name, true)? {
+        let tracked = target_indexes.values().copied().collect();
+        remove_generation_files(&root, targets, &tracked, &orphan)?;
+        metadata.remove_table(database_id, &orphan)?;
     }
     let old_name = std::mem::replace(&mut targets[index].source.name, new_name.to_owned());
     target_indexes.remove(&old_name.to_ascii_lowercase());
@@ -3290,7 +3292,8 @@ fn retire_table(
 }
 
 /// Removes the row of a table that is mirrored but not followed - its copy
-/// is still owed - and that the source renamed. Whether there was one.
+/// is still owed, or was given up because the source no longer had the name -
+/// and that the source renamed. Whether there was one.
 fn drop_owed_table(
     metadata: &MetaStore,
     database_id: &str,
@@ -3302,7 +3305,10 @@ fn drop_owed_table(
         .into_iter()
         .find(|row| row.name.eq_ignore_ascii_case(table));
     match row {
-        Some(row) if row.orphaned_at.is_none() && row.state != "excluded" => {
+        Some(row)
+            if row.last_error.as_deref() == Some(SOURCE_LACKS_TABLE)
+                || row.orphaned_at.is_none() && row.state != "excluded" =>
+        {
             drop_table(metadata, database_id, targets, &row.name)?;
             Ok(true)
         }

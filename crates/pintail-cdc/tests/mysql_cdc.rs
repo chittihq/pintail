@@ -14,7 +14,7 @@ use std::{
 };
 
 use mysql_async::{Opts, Pool, prelude::Queryable};
-use pintail_cdc::{CdcCheckpoint, CdcError, CdcOptions, CdcTarget, run_cdc};
+use pintail_cdc::{CdcCheckpoint, CdcError, CdcOptions, CdcResult, CdcTarget, run_cdc};
 use pintail_meta::{CdcApplyIntent, MetaStore};
 use pintail_poll::{CdcReconcileScope, PollTarget, run_cdc_reconciliation};
 use pintail_probe::{ProbeReport, RecommendedMode, probe};
