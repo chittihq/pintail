@@ -50,6 +50,8 @@ const CLIENT_ONLY_PARAMETERS: &[&str] = &[
 /// Returns the underlying parse failure, with the ignored parameters named so
 /// the caller can say what it dropped.
 pub(crate) fn source_opts(dsn: &str) -> Result<Opts, String> {
+    // Here too, for a caller that is not the server binary.
+    crate::install_tls_provider();
     let opts = match Opts::from_url(dsn) {
         Ok(opts) => opts,
         Err(error) => {

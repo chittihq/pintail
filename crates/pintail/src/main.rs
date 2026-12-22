@@ -65,6 +65,8 @@ fn main() -> Result<()> {
 async fn run() -> Result<()> {
     install_console();
     let started = std::time::Instant::now();
+    // Before the exporters, which take the process's default when they start.
+    pintail_api::install_tls_provider();
     // First, before anything that can fail. Secrets loading, metadata open and
     // spill preparation all abort startup on error, and a boot that dies
     // before telemetry exists is exactly the failure nobody can diagnose

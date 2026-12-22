@@ -1249,6 +1249,146 @@ async fn three_database_supervisor_contains_one_source_failure() {
         .expect("supervisor task");
 }
 
+/// The mirror's whole path over TLS, against an account that accepts nothing
+/// else. The dependencies bring two TLS implementations, and without one
+/// chosen the client panicked on the first of these connections - which only
+/// shows with the control plane's dependencies built in, as here.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_source_that_requires_tls_is_mirrored_by_change_capture_and_by_polling() {
+    const TRUSTING: &str = "?require_ssl=true&verify_ca=false&verify_identity=false";
+    let mysql = MysqlContainer::start_with_binlog(true).unwrap_or_else(|error| panic!("{error}"));
+    for schema in ["cdc_source", "polling_source"] {
+        mysql
+            .query_batch(&format!(
+                "CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail' REQUIRE SSL;\
+                 GRANT SELECT, RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%';\
+                 CREATE DATABASE `{schema}`;\
+                 USE `{schema}`;\
+                 CREATE TABLE events (id BIGINT UNSIGNED PRIMARY KEY, name VARCHAR(255) NULL);\
+                 INSERT INTO events VALUES (1, 'launch');"
+            ))
+            .unwrap_or_else(|error| panic!("seed source: {error}"));
+    }
+    let data = tempfile::tempdir().expect("API data directory");
+    let state = pintail_api::ApiState::new(
+        data.path(),
+        data.path().join("pintail-meta.db"),
+        b"test-jwt-secret-with-enough-entropy",
+        &"42".repeat(32),
+    )
+    .expect("configured API state");
+    let app = pintail_api::router_with_state(state.clone());
+    let setup = json_response(
+        request(
+            &app,
+            Method::POST,
+            "/api/auth/setup",
+            None,
+            Some(json!({"email": "admin@example.com", "password": "correct horse battery"})),
+        )
+        .await,
+    )
+    .await;
+    let authorization = format!("Bearer {}", setup["token"].as_str().expect("setup token"));
+    let create = async |schema: &str, name: &str, mode: &str, query: &str| {
+        let created = request(
+            &app,
+            Method::POST,
+            "/api/databases",
+            Some(&authorization),
+            Some(json!({
+                "name": name,
+                "dsn": format!("{}{query}", mysql.dsn_for(schema)),
+                "mode": mode,
+                "include_tables": ["events"],
+                "poll_interval_seconds": 1,
+            })),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = json_response(created).await["id"]
+            .as_str()
+            .map(str::to_owned);
+        let id = id.expect("database ID");
+        let uri = format!("/api/databases/{id}/test");
+        let tested = request(&app, Method::POST, &uri, Some(&authorization), None).await;
+        (id, tested)
+    };
+
+    // What the DSN asks of the server's certificate, which this server signed
+    // itself: each is an answer, and only the first two are refusals.
+    for (query, reaches) in [
+        ("", false),
+        ("?require_ssl=true", false),
+        ("?require_ssl=true&verify_identity=false", false),
+        ("?require_ssl=true&verify_ca=false", true),
+        (TRUSTING, true),
+    ] {
+        let (id, tested) = create("cdc_source", "cdc_source", "cdc", query).await;
+        let reached = tested.status() == StatusCode::OK;
+        let answer = json_response(tested).await;
+        assert_eq!(reached, reaches, "{query}: {answer}");
+        if query.starts_with("?require_ssl=true") && !reaches {
+            let text = answer.to_string();
+            assert!(text.contains("certificate"), "{query}: {text}");
+        }
+        let removed = format!("/api/databases/{id}");
+        let removed = request(&app, Method::DELETE, &removed, Some(&authorization), None).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+
+    let mut ids = Vec::new();
+    for (schema, mode) in [("cdc_source", "cdc"), ("polling_source", "polling")] {
+        let (id, tested) = create(schema, schema, mode, TRUSTING).await;
+        assert_eq!(tested.status(), StatusCode::OK, "{schema}");
+        let uri = format!("/api/databases/{id}/probe");
+        let probe = request(&app, Method::GET, &uri, Some(&authorization), None).await;
+        assert_eq!(probe.status(), StatusCode::OK, "{schema}");
+        let uri = format!("/api/databases/{id}/snapshot");
+        let body = Some(json!({"force": false}));
+        let snapshot = request(&app, Method::POST, &uri, Some(&authorization), body).await;
+        assert_eq!(snapshot.status(), StatusCode::ACCEPTED, "{schema}");
+        let run = json_response(snapshot).await["run_id"]
+            .as_str()
+            .map(str::to_owned);
+        wait_for_run(&app, &authorization, &id, &run.expect("run"), "completed").await;
+        assert_query_rows(&app, &authorization, &id, json!([[1, "launch"]])).await;
+        ids.push((id, mode));
+    }
+
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let supervisor = pintail_api::spawn_supervisor(state, shutdown.subscribe());
+    for schema in ["cdc_source", "polling_source"] {
+        mysql
+            .query_batch(&format!(
+                "INSERT INTO `{schema}`.events VALUES (2, 'land');\
+                 UPDATE `{schema}`.events SET name = 'orbit' WHERE id = 1;"
+            ))
+            .expect("changes");
+    }
+    for (id, mode) in &ids {
+        let query = json!({"db": id, "sql": "SELECT id, name FROM events ORDER BY id"});
+        let mut rows = Value::Null;
+        for _ in 0..600 {
+            let body = Some(query.clone());
+            let answer = request(&app, Method::POST, "/api/query", Some(&authorization), body);
+            rows = json_response(answer.await).await["rows"].take();
+            if rows == json!([[1, "orbit"], [2, "land"]]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(rows, json!([[1, "orbit"], [2, "land"]]), "{mode}");
+    }
+    let _ = shutdown.send(());
+    tokio::time::timeout(Duration::from_secs(10), supervisor)
+        .await
+        .expect("supervisor shutdown timeout")
+        .expect("supervisor task");
+}
+
 async fn request(
     app: &Router,
     method: Method,

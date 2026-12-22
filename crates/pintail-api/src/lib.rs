@@ -44,6 +44,7 @@ mod storage;
 mod supervisor;
 #[cfg(test)]
 mod test_support;
+mod tls;
 mod upstream;
 mod value_audit;
 mod workspaces;
@@ -65,6 +66,7 @@ pub use metadata_health::{audit_retention_days, dlq_retention_days};
 pub use optimizations::{Optimizations, optimizations};
 pub use state::ApiState;
 pub use supervisor::spawn as spawn_supervisor;
+pub use tls::install_tls_provider;
 
 use crate::activity::{activity, dead_letters, discard_dead_letter, retry_dead_letter};
 use crate::auth::{login, require_auth, session, setup, setup_status};

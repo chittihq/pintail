@@ -3962,6 +3962,9 @@ async fn a_stream_that_stops_inside_a_transaction_ends_the_cycle_with_the_reason
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_source_killed_inside_a_packet_is_an_outage_and_is_resumed() {
     const TLS: &str = "?require_ssl=true&verify_ca=false&verify_identity=false";
+    // Built with the control plane, there are two TLS implementations and one
+    // has to be chosen, as the control plane does for its own connections.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut source = followed_source().await;
     let relay = Relay::start(&source.mysql);
     let mut targets = std::mem::take(&mut source.targets);

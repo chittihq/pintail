@@ -42,6 +42,7 @@ pintail-wire.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
