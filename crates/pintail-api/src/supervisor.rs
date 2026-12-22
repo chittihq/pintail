@@ -963,7 +963,7 @@ async fn run_cycle(
                 })
                 .collect::<Vec<_>>();
             let reconcile = reconciliation_due(database, &records);
-            if reconcile {
+            if reconcile || look_due(database) {
                 // Polling has no DDL stream. A projection that still names
                 // only the old columns can keep succeeding forever after an
                 // ADD COLUMN, silently hiding the drift from row checksums.
@@ -978,6 +978,10 @@ async fn run_cycle(
                 )
                 .await
                 .map_err(|error| CycleError::source(display(&error), error.source_unavailable()))?;
+                LAST_LOOKS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(database.id.clone(), std::time::Instant::now());
                 let changed = targets
                     .iter()
                     .filter(|target| {
@@ -1799,27 +1803,39 @@ fn take_tables_back(
 }
 
 fn reconciliation_due(database: &DatabaseRecord, records: &[TableRecord]) -> bool {
-    let mut followed = records
+    records
         .iter()
+        // A retired table is not reconciled, so its last time says nothing.
         .filter(|table| table.state != "needs_resync" && table.orphaned_at.is_none())
-        .peekable();
-    // A retired table is not reconciled, so its last time says nothing. With
-    // no other left, only this asks whether the source has it again.
-    if followed.peek().is_none() {
-        return records.iter().any(|table| table.orphaned_at.is_some());
-    }
-    followed.any(|table| {
-        table
-            .last_reconcile_at
-            .as_deref()
-            .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
-            .is_none_or(|last| {
-                Utc::now()
-                    .signed_duration_since(last.with_timezone(&Utc))
-                    .num_seconds()
-                    >= i64::try_from(database.reconcile_interval_seconds).unwrap_or(i64::MAX)
-            })
-    })
+        .any(|table| {
+            table
+                .last_reconcile_at
+                .as_deref()
+                .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
+                .is_none_or(|last| {
+                    Utc::now()
+                        .signed_duration_since(last.with_timezone(&Utc))
+                        .num_seconds()
+                        >= i64::try_from(database.reconcile_interval_seconds).unwrap_or(i64::MAX)
+                })
+        })
+}
+
+/// When a polled database's tables were last compared with the source's own
+/// list and shapes. A clock of its own: a table that changes between two polls
+/// is reconciled by the poll, so that among busy tables no reconciliation is
+/// ever due, and an added column or a table made again would not be seen.
+static LAST_LOOKS: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    LazyLock::new(Mutex::default);
+
+/// Whether to look now, once in a reconciliation interval.
+fn look_due(database: &DatabaseRecord) -> bool {
+    let interval = std::time::Duration::from_secs(database.reconcile_interval_seconds);
+    LAST_LOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&database.id)
+        .is_none_or(|last| last.elapsed() >= interval)
 }
 
 fn decode_names(encoded: Option<&str>) -> Result<BTreeSet<String>, String> {

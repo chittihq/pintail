@@ -1,5 +1,6 @@
 import { operatorApi, until, type Context, type Scenario } from '../harness'
 import { metadataError } from './cdc'
+import { dsnHost } from '../../lib'
 
 async function strategies(ctx: Context) {
   await until('polling checkpoint exists', async () => (await ctx.activity()).some(r => r.kind === 'polling' && r.status === 'completed'))
@@ -86,7 +87,10 @@ async function droppedAndMadeAgain(ctx: Context) {
   const kept = await ctx.replicaRows('SELECT id FROM a_report ORDER BY id')
   ctx.check('poll:dropped-table-keeps-its-rows', kept.length === 2, JSON.stringify(kept))
   await ctx.sql(`CREATE TABLE a_report(id BIGINT PRIMARY KEY, label VARCHAR(16), total INT, updated_at DATETIME(6) NOT NULL); INSERT INTO a_report VALUES(2,'new',21,NOW(6)),(3,'new',30,NOW(6))`)
+  // While the other tables keep changing.
+  await ctx.startChurn()
   await until('it is followed again', async () => await standing('a_report') === 'polling', 30_000)
+  await ctx.stopChurn()
   await ctx.converge('report-made-again')
   await ctx.sql(`INSERT INTO a_report VALUES(4,'later',40,NOW(6)); DELETE FROM a_report WHERE id=2`)
   await ctx.converge('report-followed')
@@ -146,6 +150,59 @@ async function droppedBetweenOthers(ctx: Context, copyPanics: boolean) {
   await ctx.startChurn()
 }
 
+/**
+ * Every table has a key, and changes between any two polls: each poll
+ * reconciles what it reads, so that no reconciliation is ever due. An added
+ * column and a table made again are seen all the same.
+ */
+async function changesSeenWhileBusy(ctx: Context) {
+  const other = `${ctx.schema}_busy`
+  // One that rests would make a reconciliation due for all.
+  let busy = ['k_one', 'k_two', 'k_gone']
+  ctx.additionalSchemas.add(other)
+  await ctx.sql(`CREATE DATABASE \`${other}\``)
+  const source = await ctx.source.connect(other)
+  let on = true, writes = 0
+  let writer = Promise.resolve()
+  try {
+    for (const table of busy) {
+      await source.query(`CREATE TABLE ${table}(id BIGINT PRIMARY KEY, n BIGINT NOT NULL); INSERT INTO ${table} VALUES(1,0),(2,0)`)
+    }
+    const { id } = await operatorApi<{ id: string }>(ctx, '/api/databases', { method: 'POST', body: { name: other, mode: 'polling',
+      dsn: `mysql://pintail:pintail@${dsnHost(ctx.source.host)}:${ctx.source.port}/${other}`, poll_interval_seconds: 1, reconcile_interval_seconds: 5 } })
+    await operatorApi(ctx, `/api/databases/${id}/probe`)
+    await operatorApi(ctx, `/api/databases/${id}/snapshot`, { method: 'POST', body: { force: false } })
+    const states = async () => new Map((await operatorApi<{ tables: Array<{ name: string; state: string }> }>(ctx, `/api/databases/${id}/snapshot/status`)).tables.map(table => [table.name, table.state]))
+    const read = (sql: string) => operatorApi<{ rows: unknown[][] }>(ctx, '/api/query', { method: 'POST', body: { db: id, sql } })
+      .then(answer => answer.rows.map(row => row.join(' ')).join(), error => String(error).slice(0, 200))
+    await until('every table is polled', async () => { const now = [...(await states()).values()]; return now.length === 3 && now.every(state => state === 'polling') }, 40_000)
+    writer = (async () => {
+      const connection = await ctx.source.connect(other)
+      try { while (on) { writes++; for (const table of busy) await connection.query(`UPDATE ${table} SET n=${writes} WHERE id=1`); await Bun.sleep(100) } }
+      finally { connection.destroy() }
+    })()
+    await Bun.sleep(6_000)
+
+    await source.query('ALTER TABLE k_two ADD COLUMN extra INT NOT NULL DEFAULT 7')
+    const column = () => read('SELECT id, extra FROM k_two ORDER BY id')
+    await until('the added column arrives', async () => await column() === '1 7,2 7', 30_000).catch(() => {})
+    ctx.check('poll:busy:added-column', await column() === '1 7,2 7', await column())
+
+    busy = busy.filter(table => table !== 'k_gone')
+    await Bun.sleep(500)
+    await source.query('DROP TABLE k_gone')
+    await until('the dropped table is retired', async () => (await states()).get('k_gone') === 'excluded', 15_000)
+    await source.query('CREATE TABLE k_gone(id BIGINT PRIMARY KEY, body VARCHAR(8)); INSERT INTO k_gone VALUES(2,\'again\'),(3,\'again\')')
+    const again = () => read('SELECT id, body FROM k_gone ORDER BY id')
+    await until('it is followed again', async () => await again() === '2 again,3 again', 30_000).catch(() => {})
+    ctx.check('poll:busy:made-again', await again() === '2 again,3 again', `${await again()}; ${(await states()).get('k_gone')}`)
+    const before = writes
+    await until('the others are still followed', async () => Number(await read('SELECT n FROM k_one WHERE id=1')) >= before, 15_000)
+    on = false; await writer
+    await operatorApi(ctx, `/api/databases/${id}`, { method: 'DELETE' })
+  } finally { on = false; await writer.catch(() => {}); source.destroy() }
+}
+
 /** crates/pintail-poll/src/lib.rs:238 (run_poll_cycle): every changed WAL precedes its cursor/version commit. */
 export const pollScenarios: Scenario[] = [
   ...[
@@ -160,5 +217,6 @@ export const pollScenarios: Scenario[] = [
   { slug: 'poll-table-dropped-and-made-again', area: 'poll', mode: 'polling', promise: 'crates/pintail-poll/src/lib.rs: a table the source no longer has does not stop the others', run: droppedAndMadeAgain },
   ...[false, true].map(panics => ({ slug: `poll-dropped-between-others${panics ? '-copy-panics' : ''}`, area: 'operator' as const, mode: 'polling' as const,
     promise: 'crates/pintail-poll/src/lib.rs: a table the source no longer has does not stop the others', run: (ctx: Context) => droppedBetweenOthers(ctx, panics) })),
+  { slug: 'poll-changes-seen-while-busy', area: 'operator', mode: 'polling', promise: 'crates/pintail-api/src/supervisor.rs: a look at the source that no due reconciliation decides', run: changesSeenWhileBusy },
   { slug: 'poll-meta-commit-error', area: 'poll', mode: 'polling', promise: 'crates/pintail-poll/src/lib.rs: atomic poll state', run: metadataError },
 ]
