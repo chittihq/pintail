@@ -2936,13 +2936,6 @@ async fn a_schema_change_read_again_after_it_was_applied_is_not_a_recopy() {
             "2026-12-22T00:00:00Z",
         )
         .expect("register replay source");
-    // The shape the copy fills, recorded first as the copy paths record it.
-    let mut metadata = MetaStore::open(&metadata_path).expect("replay generations");
-    for source in &report.tables {
-        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
-            .expect("first generation");
-    }
-    drop(metadata);
     let snapshot_targets = report
         .tables
         .iter()
@@ -2966,6 +2959,13 @@ async fn a_schema_change_read_again_after_it_was_applied_is_not_a_recopy() {
     )
     .await
     .expect("replay baseline snapshot");
+    // The shape the copy filled, as the copy paths record it.
+    let mut metadata = MetaStore::open(&metadata_path).expect("replay generations");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+    }
+    drop(metadata);
     // As every copy path does once its copy is done.
     pintail_cdc::record_table_charset(
         &pool,
@@ -3298,13 +3298,6 @@ async fn a_default_read_after_the_copy_does_not_judge_statements_before_it() {
             "2026-12-22T00:00:00Z",
         )
         .expect("register held source");
-    // The shape the copy fills, recorded first as the copy paths record it.
-    let mut metadata = MetaStore::open(&metadata_path).expect("held generations");
-    for source in &report.tables {
-        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
-            .expect("first generation");
-    }
-    drop(metadata);
     let snapshot_targets = report
         .tables
         .iter()
@@ -3328,6 +3321,13 @@ async fn a_default_read_after_the_copy_does_not_judge_statements_before_it() {
     )
     .await
     .expect("held baseline snapshot");
+    // The shape the copy filled, as the copy paths record it.
+    let mut metadata = MetaStore::open(&metadata_path).expect("held generations");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+    }
+    drop(metadata);
     // The copy is done; the source moves on before its default is read.
     mysql
         .query_batch(
