@@ -1058,6 +1058,10 @@ stays readable as a list of things to fix.
 - Segment consolidation of disjoint key ranges waits for the live segment count
   to reach `compaction_file_pressure` (16 by default), so below that threshold
   an append-only table accumulates one segment per memtable flush.
+- A segment file damaged or removed from outside while the server runs is
+  not found at once: `COUNT`, `SUM`, `MIN`, `MAX` and grouped results the
+  server answers from the table's manifest or a kept fold still answer,
+  correctly, until something reads that file. A scan of it is refused.
 - **Availability model: one process is the whole analytics tier.** Pintail is
   crash-safe and self-recovering, but not highly available. A restart or host
   failure means analytics is unavailable until the process is serving again;
