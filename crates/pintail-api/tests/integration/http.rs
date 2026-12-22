@@ -322,6 +322,8 @@ async fn metrics_expose_prometheus_runtime_storage_and_control_plane_facts() {
         "pintail_replication_lag_seconds",
         "# TYPE pintail_replication_caught_up gauge",
         "# TYPE pintail_replication_incomplete_tables gauge",
+        "# TYPE pintail_replication_pending_repair_tables gauge",
+        "# TYPE pintail_replication_unverified_tables gauge",
         "# TYPE pintail_replication_source_outage_seconds gauge",
         "# TYPE pintail_replication_checkpoint_age_seconds gauge",
         "# TYPE pintail_replication_apply_lag_seconds gauge",
@@ -370,7 +372,15 @@ async fn a_streaming_database_with_a_quarantined_table_is_not_reported_whole() {
     let status = read(format!("/api/databases/{id}/snapshot/status")).await;
     assert_eq!(status["state"], "streaming");
     let listed = read("/api/databases".to_owned()).await;
-    for replication in [&status["replication"], &listed[0]["replication"]] {
+    let single = read(format!("/api/databases/{id}")).await;
+    // `caught_up` is false here with or without the quarantine, since no
+    // cycle has run; that the quarantine alone makes it so is tested where a
+    // cycle can be recorded, beside the status itself.
+    for replication in [
+        &status["replication"],
+        &listed[0]["replication"],
+        &single["replication"],
+    ] {
         assert_eq!(replication["incomplete_tables"], 1, "{replication}");
         assert_eq!(replication["quarantined_tables"], 1, "{replication}");
         assert_eq!(replication["caught_up"], false, "{replication}");

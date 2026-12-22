@@ -171,10 +171,14 @@ fn render(state: &ApiState) -> anyhow::Result<String> {
          # TYPE pintail_database_state gauge\n\
          # HELP pintail_replication_lag_seconds Seconds since the database state last advanced.\n\
          # TYPE pintail_replication_lag_seconds gauge\n\
-         # HELP pintail_replication_caught_up Whether the last cycle reached the end of the source's log with every table complete.\n\
+         # HELP pintail_replication_caught_up Whether the last cycle reached the end of the source's log with every table complete and no repair queued.\n\
          # TYPE pintail_replication_caught_up gauge\n\
-         # HELP pintail_replication_incomplete_tables Tables quarantined, awaiting a copy, being copied, or missing from the catalog.\n\
+         # HELP pintail_replication_incomplete_tables Tables quarantined, awaiting a copy, being copied, missing from the catalog, or paused past a write.\n\
          # TYPE pintail_replication_incomplete_tables gauge\n\
+         # HELP pintail_replication_pending_repair_tables Tables whose rows a foreign key changed at the source, waiting for their repair pass.\n\
+         # TYPE pintail_replication_pending_repair_tables gauge\n\
+         # HELP pintail_replication_unverified_tables Tables the last polling pass could not prove current before a reconciliation.\n\
+         # TYPE pintail_replication_unverified_tables gauge\n\
          # HELP pintail_replication_source_outage_seconds How long the source has been unreachable; zero while it answers.\n\
          # TYPE pintail_replication_source_outage_seconds gauge\n\
          # HELP pintail_replication_checkpoint_age_seconds Seconds since the durable checkpoint last advanced.\n\
@@ -327,9 +331,13 @@ fn write_replication(
         output,
         "pintail_replication_caught_up{{database=\"{database_id}\"}} {}\n\
          pintail_replication_incomplete_tables{{database=\"{database_id}\"}} {}\n\
+         pintail_replication_pending_repair_tables{{database=\"{database_id}\"}} {}\n\
+         pintail_replication_unverified_tables{{database=\"{database_id}\"}} {}\n\
          pintail_replication_source_outage_seconds{{database=\"{database_id}\"}} {:.3}",
         u8::from(status.caught_up),
         status.incomplete_tables,
+        status.tables.pending_repair_tables,
+        status.unverified_tables,
         status.outage_seconds.unwrap_or(0.0),
     );
     if let Some(age) = status.checkpoint_age_seconds {

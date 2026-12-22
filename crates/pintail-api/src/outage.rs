@@ -80,8 +80,13 @@ pub(crate) struct CycleOutcome {
     /// Whether the durable checkpoint moved.
     pub checkpoint_advanced: bool,
     /// What was applied against the end of the source's log. A polling pass
-    /// that read every table it polls has reached its watermark.
+    /// has no log; it has reached its watermark when it left no table
+    /// unverified.
     pub watermark: Watermark,
+    /// Tables a polling pass could not prove current: a table followed by a
+    /// cursor, whose deleted rows only a reconciliation finds, and one the
+    /// pass did not read because it is paused or gone from the source.
+    pub unverified_tables: usize,
     pub reached_at: Option<Instant>,
     /// How old a change was, at most, when it was applied.
     pub lag: Option<Duration>,
@@ -103,9 +108,18 @@ pub(crate) struct IncompleteTables {
     pub copying_tables: usize,
     /// Included, in the source, and absent from the catalog.
     pub missing_tables: usize,
-    /// Held still by an operator. Counted apart: this is a choice, and the
-    /// rest of the database can be complete around it.
+    /// Held still by an operator. Not incomplete by itself: this is a
+    /// choice, and the table holds what the source does until a write is
+    /// passed over.
     pub paused_tables: usize,
+    /// The paused tables whose changes were passed over. Those are lost to
+    /// the mirror until a resume recopies the table.
+    pub paused_stale_tables: usize,
+    /// Tables whose rows a foreign key changed or deleted at the source,
+    /// which no event says, and whose repair is queued. Not in the total: it
+    /// clears by itself within the repair interval. It is outstanding all
+    /// the same, so nothing is caught up while it is not zero.
+    pub pending_repair_tables: usize,
 }
 
 impl IncompleteTables {
@@ -114,6 +128,8 @@ impl IncompleteTables {
             missing_tables: crate::upstream::stored_drift(metadata, database)?.len(),
             ..Self::default()
         };
+        let queued = metadata.tables_awaiting_cascade(&database.id)?;
+        let unswept = crate::supervisor::cascade_sweeps_owed(&database.id);
         for table in metadata.tables(&database.id)? {
             if table.orphaned_at.is_some() || table.state == "excluded" {
                 continue;
@@ -125,8 +141,16 @@ impl IncompleteTables {
                 counts.quarantined_tables += 1;
             } else if table.copy_pending || !table.copy_complete {
                 counts.awaiting_copy_tables += 1;
-            } else if table.paused.is_some() {
-                counts.paused_tables += 1;
+            } else {
+                if let Some(paused) = table.paused {
+                    counts.paused_tables += 1;
+                    counts.paused_stale_tables += usize::from(paused.skipped_changes);
+                }
+                if queued.contains(&table.name)
+                    || unswept.contains(&table.name.to_ascii_lowercase())
+                {
+                    counts.pending_repair_tables += 1;
+                }
             }
         }
         Ok(counts)
@@ -137,6 +161,12 @@ impl IncompleteTables {
             + self.awaiting_copy_tables
             + self.copying_tables
             + self.missing_tables
+            + self.paused_stale_tables
+    }
+
+    /// Whether nothing is known to be outstanding in any table.
+    pub(crate) const fn settled(&self) -> bool {
+        self.total() == 0 && self.pending_repair_tables == 0
     }
 }
 
@@ -144,11 +174,15 @@ impl IncompleteTables {
 #[derive(Debug, Serialize)]
 pub(crate) struct ReplicationStatus {
     /// The last cycle applied everything the source held when it was asked,
-    /// and every table is complete.
+    /// every table is complete and no repair is queued.
     pub caught_up: bool,
-    /// `reached`, `behind`, or `unknown` when no cycle has compared the
-    /// applied position with the end of the source's log.
+    /// `reached`, `behind`, or `unknown` when the last cycle could not tell:
+    /// the source was not asked, it lacks transactions the mirror holds, or
+    /// a polling pass left tables unverified.
     pub watermark: &'static str,
+    /// Tables the last polling pass could not prove current; the next
+    /// reconciliation does.
+    pub unverified_tables: usize,
     /// Tables that do not hold what the source holds, by any of the reasons
     /// counted beside it.
     pub incomplete_tables: usize,
@@ -184,7 +218,15 @@ impl ReplicationStatus {
         }
         let tables = IncompleteTables::of(metadata, database)?;
         let live = matches!(database.state.as_str(), "streaming" | "polling");
-        Ok(Some(OUTAGES.status(
+        // Nothing asks a paused database's source anything, so what the last
+        // cycle found, an outage included, is no longer known.
+        let nothing_known = Outages::default();
+        let outages = if database.mode == "paused" {
+            &nothing_known
+        } else {
+            &*OUTAGES
+        };
+        Ok(Some(outages.status(
             &database.id,
             live,
             tables,
@@ -242,6 +284,7 @@ impl CatchUp {
 struct Last {
     at: Instant,
     watermark: Watermark,
+    unverified_tables: usize,
     lag: Option<Duration>,
 }
 
@@ -259,6 +302,29 @@ pub(crate) struct Outages {
 }
 
 impl Outages {
+    /// Forgets `database_id`: it was deleted, or its mode was set, and what
+    /// was known of it no longer holds. It is not caught up again until a
+    /// cycle proves it.
+    pub(crate) fn forget(&self, database_id: &str) {
+        let mut databases = self
+            .databases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        databases.open.remove(database_id);
+        databases.catching_up.remove(database_id);
+        databases.last.remove(database_id);
+    }
+
+    /// Drops what the last cycle proved, once the tables are to be copied
+    /// anew. An outage stays open: a cycle still has to report its end.
+    pub(crate) fn unproven(&self, database_id: &str) {
+        self.databases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last
+            .remove(database_id);
+    }
+
     /// A cycle failed because the source was unreachable. Reports the first
     /// failure of an outage as a warning and, once, an outage that outlasted
     /// `escalate_after` as an error; every other failure in between only
@@ -298,6 +364,7 @@ impl Outages {
                     outage.code,
                     "source unavailable; replication resumes when it is back",
                 )
+                .awaiting_end()
                 .module(module_path!()),
             });
         }
@@ -314,12 +381,10 @@ impl Outages {
                     down.as_secs_f64(),
                     outage.failed_cycles
                 ),
-                report: pintail_log::Report::new(
-                    pintail_log::ERROR,
+                report: pintail_log::Report::escalated(
                     outage.code,
                     "source unavailable past the outage limit",
                 )
-                .kind("outage")
                 .module(module_path!())
                 .field("down_ms", down)
                 .field("failed_cycles", outage.failed_cycles),
@@ -349,10 +414,11 @@ impl Outages {
             Last {
                 at: now,
                 watermark: cycle.watermark,
+                unverified_tables: cycle.unverified_tables,
                 lag: cycle.lag,
             },
         );
-        let caught_up = cycle.watermark == Watermark::Reached && tables.total() == 0;
+        let caught_up = cycle.watermark == Watermark::Reached && tables.settled();
         if let Some(outage) = databases.open.remove(database_id) {
             let back = cycle.answered_at.unwrap_or(started).max(outage.started);
             let mut catching = CatchUp {
@@ -389,15 +455,8 @@ impl Outages {
                 took.as_secs_f64(),
                 facts.text
             ),
-            report: facts.onto(
-                pintail_log::Report::new(
-                    pintail_log::INFO,
-                    catching.code,
-                    "caught up after an outage",
-                )
-                .kind("caught_up")
-                .module(module_path!()),
-            ),
+            report: facts
+                .onto(pintail_log::Report::caught_up(catching.code).module(module_path!())),
         })
     }
 
@@ -423,12 +482,13 @@ impl Outages {
             caught_up: live
                 && outage.is_none()
                 && watermark == Watermark::Reached
-                && tables.total() == 0,
+                && tables.settled(),
             watermark: match watermark {
                 Watermark::Reached => "reached",
                 Watermark::Behind { .. } => "behind",
                 Watermark::Unknown => "unknown",
             },
+            unverified_tables: last.map_or(0, |last| last.unverified_tables),
             incomplete_tables: tables.total(),
             tables,
             outage_seconds: outage.map(|outage| since(outage.started)),
@@ -504,20 +564,32 @@ fn recovered(
     } else {
         let mut state = match cycle.watermark {
             Watermark::Reached => "read to the end of the source's log".to_owned(),
-            Watermark::Behind { .. } | Watermark::Unknown => "still catching up".to_owned(),
+            Watermark::Behind { .. } => "still catching up".to_owned(),
+            Watermark::Unknown => "not known to be caught up".to_owned(),
         };
-        if incomplete > 0 {
-            let _ = write!(
-                state,
-                ", {incomplete} table{} incomplete",
-                if incomplete == 1 { "" } else { "s" }
-            );
+        for (count, what) in [
+            (incomplete, "incomplete"),
+            (tables.pending_repair_tables, "awaiting a cascade repair"),
+            (cycle.unverified_tables, "unverified until reconciled"),
+        ] {
+            if count > 0 {
+                let plural = if count == 1 { "" } else { "s" };
+                let _ = write!(state, ", {count} table{plural} {what}");
+            }
         }
         state
     };
     let mut facts = Facts::default();
     facts.add("failed_cycles", outage.failed_cycles);
     facts.add("incomplete_tables", incomplete as u64);
+    for (name, count) in [
+        ("pending_repair_tables", tables.pending_repair_tables),
+        ("unverified_tables", cycle.unverified_tables),
+    ] {
+        if count > 0 {
+            facts.add(name, count as u64);
+        }
+    }
     if let Some(transactions) = backlog(cycle.watermark) {
         facts.add("backlog_transactions", transactions);
     }
@@ -536,9 +608,13 @@ fn recovered(
             down = down.as_secs_f64(),
         ),
         report: facts.onto(
-            pintail_log::Report::recovered(outage.code, down)
-                .module(module_path!())
-                .field("caught_up", caught_up),
+            if caught_up {
+                pintail_log::Report::recovered(outage.code, down)
+            } else {
+                pintail_log::Report::recovered(outage.code, down).awaiting_end()
+            }
+            .module(module_path!())
+            .field("caught_up", caught_up),
         ),
     }
 }
@@ -554,6 +630,8 @@ mod tests {
         copying_tables: 0,
         missing_tables: 0,
         paused_tables: 0,
+        paused_stale_tables: 0,
+        pending_repair_tables: 0,
     };
 
     fn at_the_end() -> CycleOutcome {
@@ -778,6 +856,170 @@ mod tests {
             "{}",
             done.message
         );
+    }
+
+    #[test]
+    fn nothing_outstanding_is_reported_as_caught_up() {
+        let outages = Outages::default();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        lose(&outages, start);
+        // Deletes below a cursor are only found by a reconciliation.
+        let pass = CycleOutcome {
+            unverified_tables: 2,
+            ..CycleOutcome::default()
+        };
+        let recovered = cycle(&outages, start + second, &pass, COMPLETE).expect("back");
+        assert!(
+            recovered.message.contains("caught_up=false")
+                && recovered.message.contains("unverified_tables=2")
+                && !recovered.message.contains("still catching up"),
+            "{}",
+            recovered.message
+        );
+        let status = outages.status(DB, true, COMPLETE, None, start + second);
+        assert_eq!((status.watermark, status.unverified_tables), ("unknown", 2));
+        for outstanding in [
+            IncompleteTables {
+                pending_repair_tables: 1,
+                ..COMPLETE
+            },
+            IncompleteTables {
+                paused_tables: 1,
+                paused_stale_tables: 1,
+                ..COMPLETE
+            },
+        ] {
+            assert!(cycle(&outages, start + second * 2, &at_the_end(), outstanding).is_none());
+            let status = outages.status(DB, true, outstanding, None, start + second * 2);
+            assert_eq!(status.watermark, "reached");
+            assert!(!status.caught_up, "{outstanding:?}");
+        }
+        // A pause that has passed nothing over leaves the table whole.
+        let paused = IncompleteTables {
+            paused_tables: 1,
+            ..COMPLETE
+        };
+        let caught_up = cycle(&outages, start + second * 3, &at_the_end(), paused);
+        assert_eq!(
+            caught_up.map(|notice| notice.kind),
+            Some("replication.caught_up")
+        );
+    }
+
+    #[test]
+    fn a_paused_table_is_incomplete_once_a_write_was_passed_over() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let mut metadata =
+            MetaStore::open(&directory.path().join("pintail-meta.db")).expect("metadata");
+        let now = "2026-07-30T00:00:00Z";
+        metadata
+            .upsert_database("db-paused", "shop", b"secret", now)
+            .expect("database");
+        for name in ["orders", "order_lines"] {
+            metadata
+                .upsert_snapshot_table("db-paused", name, Some("[\"id\"]"), Some("[\"id\"]"))
+                .expect("register");
+            metadata
+                .complete_snapshot_table("db-paused", name)
+                .expect("copy");
+        }
+        metadata
+            .set_database_replication_state("db-paused", "cdc", now)
+            .expect("streaming");
+        let of = |metadata: &MetaStore| {
+            let database = metadata.database("db-paused").unwrap().unwrap();
+            IncompleteTables::of(metadata, &database).expect("tables")
+        };
+        assert_eq!(of(&metadata), COMPLETE);
+        metadata.pause_table("db-paused", "orders").expect("pause");
+        let paused = of(&metadata);
+        assert_eq!((paused.paused_tables, paused.total()), (1, 0));
+        metadata
+            .mark_table_paused_skipped("db-paused", "orders")
+            .expect("skipped");
+        let stale = of(&metadata);
+        assert_eq!((stale.paused_stale_tables, stale.total()), (1, 1));
+        assert!(!stale.settled());
+
+        metadata
+            .queue_cascade_keys(
+                "db-paused",
+                &[pintail_meta::CascadeKeyRecord {
+                    child: "order_lines".to_owned(),
+                    parent: "orders".to_owned(),
+                    key_json: "[1]".to_owned(),
+                }],
+            )
+            .expect("queue");
+        assert_eq!(of(&metadata).pending_repair_tables, 1);
+    }
+
+    /// The database starts caught up, so each `false` below comes from the
+    /// check it is about.
+    #[test]
+    fn a_status_is_caught_up_only_while_every_reason_holds() {
+        const ID: &str = "db-status";
+        let directory = tempfile::tempdir().expect("data directory");
+        let metadata =
+            MetaStore::open(&directory.path().join("pintail-meta.db")).expect("metadata");
+        let now = "2026-07-30T00:00:00Z";
+        metadata
+            .upsert_database(ID, "shop", b"secret", now)
+            .expect("database");
+        metadata
+            .upsert_snapshot_table(ID, "orders", Some("[\"id\"]"), Some("[\"id\"]"))
+            .expect("register");
+        metadata
+            .complete_snapshot_table(ID, "orders")
+            .expect("copy");
+        metadata
+            .set_database_replication_state(ID, "cdc", now)
+            .expect("streaming");
+        let caught_up = |metadata: &MetaStore| {
+            let database = metadata.database(ID).unwrap().unwrap();
+            ReplicationStatus::of(metadata, &database)
+                .expect("status")
+                .expect("a replicated database")
+                .caught_up
+        };
+        let prove = || {
+            let now = Instant::now();
+            OUTAGES.reached(ID, now, now, &at_the_end(), COMPLETE, None);
+        };
+        assert!(!caught_up(&metadata), "no cycle has run");
+        prove();
+        assert!(caught_up(&metadata));
+
+        metadata
+            .set_database_mode(ID, "paused", now)
+            .expect("pause");
+        OUTAGES.source_unavailable(
+            ID,
+            "cdc.reconnect",
+            "refused",
+            Instant::now(),
+            ESCALATE_AFTER,
+        );
+        let database = metadata.database(ID).unwrap().unwrap();
+        let paused = ReplicationStatus::of(&metadata, &database)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !paused.caught_up && paused.outage_seconds.is_none(),
+            "{paused:?}"
+        );
+        OUTAGES.forget(ID);
+        metadata.set_database_mode(ID, "cdc", now).expect("resume");
+        assert!(!caught_up(&metadata), "no cycle since the pause");
+        prove();
+        assert!(caught_up(&metadata));
+
+        metadata
+            .mark_table_needs_resync(ID, "orders", "its storage failed")
+            .expect("quarantine");
+        assert!(!caught_up(&metadata), "a table is quarantined");
+        OUTAGES.forget(ID);
     }
 
     #[test]

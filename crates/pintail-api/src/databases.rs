@@ -296,7 +296,10 @@ pub(crate) async fn get(
     principal.require_scope("read")?;
     principal.authorize_database(&id)?;
     let record = load_database(&state, &principal, &id)?;
-    Ok(Json(DatabaseResponse::from(record)))
+    Ok(Json(DatabaseResponse::with_replication(
+        &state.metadata()?,
+        record,
+    )?))
 }
 
 pub(crate) async fn update(
@@ -384,6 +387,9 @@ pub(crate) async fn update(
             },
         )
         .map_err(ApiError::internal)?;
+    if request.dsn.is_some() || request.mode != existing.mode {
+        crate::outage::OUTAGES.forget(&id);
+    }
     let mut updated = metadata
         .database(&id)
         .map_err(ApiError::internal)?
@@ -412,6 +418,8 @@ pub(crate) async fn delete(
         .delete_database(&id)
         .map_err(ApiError::internal)?
     {
+        crate::outage::OUTAGES.forget(&id);
+        crate::controls::forget_copy_outages(&id);
         audit::record(
             &state,
             &principal,
@@ -520,6 +528,7 @@ pub(crate) async fn set_mode(
         .metadata()?
         .set_database_mode(&id, &request.mode, &Utc::now().to_rfc3339())
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    crate::outage::OUTAGES.forget(&id);
     audit::record(
         &state,
         &principal,

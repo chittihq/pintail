@@ -1700,6 +1700,27 @@ impl MetaStore {
             .context("failed to commit queued cascade keys")
     }
 
+    /// The tables with parent keys still queued for their cascade pass: the
+    /// source has changed or deleted rows of theirs that the mirror still
+    /// serves as they were.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the queues cannot be read.
+    pub fn tables_awaiting_cascade(&self, database_id: &str) -> Result<BTreeSet<String>> {
+        self.connection
+            .prepare(
+                "SELECT name FROM tables WHERE db_id = ?1 AND EXISTS (\
+                   SELECT 1 FROM cascade_pending \
+                   WHERE db_id = ?1 AND child = tables.name)",
+            )
+            .context("failed to prepare the pending cascade tables")?
+            .query_map([database_id], |row| row.get(0))
+            .context("failed to read the pending cascade tables")?
+            .collect::<rusqlite::Result<_>>()
+            .context("failed to read a pending cascade table")
+    }
+
     /// The parent keys queued for `child`'s cascade pass, oldest first.
     ///
     /// # Errors

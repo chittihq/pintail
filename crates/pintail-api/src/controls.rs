@@ -720,6 +720,12 @@ fn copy_outages() -> std::sync::MutexGuard<'static, std::collections::HashSet<(S
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Forgets the copies cut short in `database_id`: its source answered a cycle,
+/// so the next one cut short is another outage's, or it was deleted.
+pub(crate) fn forget_copy_outages(database_id: &str) {
+    copy_outages().retain(|(database, _)| database != database_id);
+}
+
 /// A copy the source cut short by going away is not an error: the job slot
 /// is already released, so the other tables go on streaming the moment the
 /// source is back, and the table - re-armed above, its chunk journal cleared
@@ -728,8 +734,12 @@ fn copy_outages() -> std::sync::MutexGuard<'static, std::collections::HashSet<(S
 /// recovery. Here the first cut-short copy says so (which also ends its
 /// progress bar), and every later attempt during the same outage is logged
 /// at debug.
+///
+/// An attempt that got as far as copying rows met a source that was back, so
+/// losing it again is said again, and ends the bar that attempt drew.
 fn report_copy_cut_short(state: &ApiState, database_id: &str, table_name: &str, error: &str) {
-    if copy_outages().insert((database_id.to_owned(), table_name.to_owned())) {
+    let first = copy_outages().insert((database_id.to_owned(), table_name.to_owned()));
+    if first || state.table_progress(database_id, table_name).is_some() {
         state.publish(ApiEvent {
             kind: "resnapshot.interrupted".to_owned(),
             database_id: Some(database_id.to_owned()),

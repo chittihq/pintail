@@ -10,8 +10,8 @@ use mysql_async::Pool;
 use pintail_cdc::{CdcOptions, CdcTarget, Watermark, run_cdc};
 use pintail_meta::{DatabaseRecord, MetaStore, TableRecord};
 use pintail_poll::{
-    CascadePlan, CascadeTable, PollOptions, PollTarget, apply_cascade_plan, plan_cascade_pass,
-    read_cascade_queues, run_poll_cycle,
+    CascadePlan, CascadeTable, PollOptions, PollStrategy, PollTarget, TablePollOutcome,
+    apply_cascade_plan, plan_cascade_pass, read_cascade_queues, run_poll_cycle,
 };
 use pintail_probe::ProbeReport;
 use pintail_store::StoreOptions;
@@ -528,6 +528,17 @@ async fn supervise_database(
             report_failed_cycle(state, &database.id, error, unavailable);
         }
     }
+    // Deleted while its last cycle ran: nothing else will clear what that
+    // cycle recorded.
+    if matches!(
+        state
+            .metadata()
+            .map(|metadata| metadata.database(&database.id)),
+        Ok(Ok(None))
+    ) {
+        OUTAGES.forget(&database.id);
+        crate::controls::forget_copy_outages(&database.id);
+    }
     followed
 }
 
@@ -567,6 +578,7 @@ fn report_reached_source(
     started: std::time::Instant,
     outcome: &CycleOutcome,
 ) {
+    crate::controls::forget_copy_outages(&database.id);
     let read = state.metadata().map_err(display).and_then(|metadata| {
         let tables = IncompleteTables::of(&metadata, database).map_err(display)?;
         let age = checkpoint_age(&metadata, &database.id).map_err(display)?;
@@ -817,6 +829,10 @@ async fn run_cycle(
             // the default policy needs operator repair and must not hold up
             // unrelated tables while it waits for that repair. A paused
             // table is left alone the same way until it is resumed.
+            let paused = records
+                .iter()
+                .filter(|record| record.paused.is_some() && record.orphaned_at.is_none())
+                .count();
             let mut targets = targets
                 .into_iter()
                 .filter(|target| {
@@ -895,6 +911,7 @@ async fn run_cycle(
                     format!("polling skipped tables absent from the source: {names}"),
                 ));
             }
+            let unread = paused + absent.len();
             let poll_targets = present
                 .into_iter()
                 .map(|target| {
@@ -913,10 +930,7 @@ async fn run_cycle(
                 };
                 drop(pool.get_conn().await.map_err(unavailable)?);
                 pool.disconnect().await.map_err(unavailable)?;
-                return Ok(CycleOutcome {
-                    watermark: Watermark::Reached,
-                    ..CycleOutcome::default()
-                });
+                return Ok(polled(&[], reconcile, unread));
             }
             let cursor_overrides = records
                 .iter()
@@ -950,19 +964,7 @@ async fn run_cycle(
                 },
             )
             .await
-            .map(|result| CycleOutcome {
-                rows: result
-                    .tables
-                    .into_iter()
-                    .map(|table| table.ingested.saturating_add(table.tombstones))
-                    .fold(0_u64, |total, rows| {
-                        total.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX))
-                    }),
-                // One table's failure fails the pass, so a pass that
-                // returned read every table it was given.
-                watermark: Watermark::Reached,
-                ..CycleOutcome::default()
-            })
+            .map(|result| polled(&result.tables, reconcile, unread))
             .map_err(|error| CycleError::source(display(&error), error.source_unavailable()))
         }
         _ => Err(CycleError::from(
@@ -983,6 +985,35 @@ async fn run_cycle(
             Ok(outcome)
         }
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+/// What a polling pass over `tables` proved. One table's failure fails the
+/// pass, so each was read; but a table followed by its cursor was read only
+/// from where the last pass stopped. A row deleted below that, or changed
+/// without moving its cursor, stays as it was until a reconciliation, so
+/// between two of them such a table is not known to be current. Nor is any
+/// of the `unread` tables the pass left out.
+fn polled(tables: &[TablePollOutcome], reconciled: bool, unread: usize) -> CycleOutcome {
+    let unverified_tables = unread
+        + tables
+            .iter()
+            .filter(|table| !reconciled && table.strategy == PollStrategy::Cursor)
+            .count();
+    CycleOutcome {
+        rows: tables
+            .iter()
+            .map(|table| table.ingested.saturating_add(table.tombstones))
+            .fold(0_u64, |total, rows| {
+                total.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX))
+            }),
+        watermark: if unverified_tables == 0 {
+            Watermark::Reached
+        } else {
+            Watermark::Unknown
+        },
+        unverified_tables,
+        ..CycleOutcome::default()
     }
 }
 
@@ -1119,6 +1150,10 @@ struct CascadeSchedule {
     /// the replica no longer holds, which covers parent changes from before
     /// the queue of parent keys existed or while it was not being written.
     swept: HashSet<(String, String)>,
+    /// Tables whose parent was recopied, or is about to be, since their last
+    /// sweep: the recopy dropped parent rows without queueing their keys, so
+    /// children the source deleted with them may still be here.
+    owed: HashSet<(String, String)>,
     /// How many times each database's sweeps were forgotten: a pass planned
     /// before one is not taken as the sweep that followed it.
     forgotten: HashMap<String, u64>,
@@ -1136,6 +1171,17 @@ static CASCADE: LazyLock<Mutex<CascadeSchedule>> = LazyLock::new(Mutex::default)
 
 fn cascade_schedule() -> std::sync::MutexGuard<'static, CascadeSchedule> {
     CASCADE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The tables of `database_id`, in lower case, owed a sweep since a parent of
+/// theirs was recopied.
+pub(crate) fn cascade_sweeps_owed(database_id: &str) -> HashSet<String> {
+    cascade_schedule()
+        .owed
+        .iter()
+        .filter(|(database, _)| database == database_id)
+        .map(|(_, table)| table.clone())
+        .collect()
 }
 
 /// The shortest a flagged table's repair interval adapts down to.
@@ -1231,9 +1277,12 @@ fn cascade_reconciliation_due(
                     .iter()
                     .any(|key| key.referenced_table.eq_ignore_ascii_case(&record.name))
         }) {
-            schedule
-                .swept
-                .remove(&(database.id.clone(), child.name.to_ascii_lowercase()));
+            let key = (database.id.clone(), child.name.to_ascii_lowercase());
+            schedule.swept.remove(&key);
+            // A pause alone has missed nothing yet.
+            if record.paused.is_none_or(|paused| paused.skipped_changes) {
+                schedule.owed.insert(key);
+            }
             *schedule.forgotten.entry(database.id.clone()).or_default() += 1;
         }
     }
@@ -1471,6 +1520,7 @@ async fn finish_cascade_pass(
                             .iter()
                             .any(|swept| swept.eq_ignore_ascii_case(&table.table))
                     {
+                        schedule.owed.remove(&key);
                         schedule.swept.insert(key);
                     }
                 }

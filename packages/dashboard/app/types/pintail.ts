@@ -88,6 +88,9 @@ export interface ReplicationStatus {
   copying_tables: number
   missing_tables: number
   paused_tables: number
+  paused_stale_tables: number
+  pending_repair_tables: number
+  unverified_tables: number
   outage_seconds?: number
   checkpoint_age_seconds?: number
   replication_lag_seconds?: number

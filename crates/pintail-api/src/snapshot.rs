@@ -337,6 +337,7 @@ fn start_snapshot_holding(
         state.release_job(database_id);
         return Err(ApiError::internal(error));
     }
+    crate::outage::OUTAGES.unproven(database_id);
     drop(metadata);
     let job_state = state.clone();
     let job_database_id = database_id.to_owned();
