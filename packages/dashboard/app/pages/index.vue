@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Activity, AlertTriangle, ChevronRight, Database, HardDrive, RefreshCw, Server, Radio } from '@lucide/vue'
-import { dotToneClass, formatBytes, formatDate, formatNumber, modeOf, stateTone } from '@/lib/format'
+import { databaseTone, dotToneClass, formatBytes, formatDate, formatNumber, incompleteLabel, modeOf, stateTone } from '@/lib/format'
 import type { VitalsSample } from '@/composables/useVitals'
 
 const { databases, statuses, activity, deadLetters, totalRows, activeMirrors, alertCount, loading, loadControlPlane, nodeStorage } = useControlPlane()
@@ -220,7 +220,8 @@ const storageDetail = computed(() => {
           <NuxtLink v-for="database in databases" :key="database.id" :to="`/databases/${database.id}`" class="hover:bg-accent flex w-full items-center gap-3 py-2.5 text-left">
             <span class="bg-accent text-accent-foreground grid size-8 shrink-0 place-items-center rounded-md border font-mono text-xs font-bold">{{ database.name.slice(0, 2).toUpperCase() }}</span>
             <span class="grid min-w-0 flex-1"><strong class="truncate">{{ database.name }}</strong><small class="text-muted-foreground text-xs">{{ statuses[database.id]?.rows.toLocaleString() || 0 }} rows</small></span>
-            <Badge :class="`tone-${stateTone(database.state)}`">{{ modeOf(database) }}</Badge>
+            <small v-if="incompleteLabel(database)" class="text-muted-foreground text-xs">{{ incompleteLabel(database) }}</small>
+            <Badge :class="`tone-${databaseTone(database)}`">{{ modeOf(database) }}</Badge>
             <ChevronRight :size="15" class="text-muted-foreground shrink-0" />
           </NuxtLink>
         </div>

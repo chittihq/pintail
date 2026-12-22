@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { AlertTriangle, Check, ChevronRight, Eye, HardDrive, ListTree, LoaderCircle, Pause, Play, Radio, RefreshCw, Table2, Trash2, X } from '@lucide/vue'
 import { useIntervalFn } from '@vueuse/core'
-import { displayValue, formatDate, formatNumber, messageOf, modeOf, snapshotPercent, stateTone } from '@/lib/format'
+import { databaseTone, displayValue, formatDate, formatNumber, incompleteLabel, messageOf, modeOf, snapshotPercent, stateTone } from '@/lib/format'
 import type { DlqRecord, QueryResponse, SnapshotStatus, TableSummary } from '@/types/pintail'
 
 const route = useRoute()
@@ -272,7 +272,8 @@ function describeTable(table: TableSummary) {
         <Button variant="link" size="sm" class="mb-2 px-0" as-child><NuxtLink to="/databases">Databases /</NuxtLink></Button>
         <h1 class="text-2xl font-bold tracking-tight sm:text-3xl">{{ database.name }}</h1>
         <div class="text-muted-foreground mt-3 flex items-center gap-2 text-sm">
-          <Badge :class="`tone-${stateTone(database.state)}`">{{ database.state }}</Badge>
+          <Badge :class="`tone-${databaseTone(database)}`">{{ database.state }}</Badge>
+          <Badge v-if="incompleteLabel(database)" class="tone-warning" data-testid="incomplete-tables">{{ incompleteLabel(database) }}</Badge>
           <Badge variant="outline">{{ modeOf(database) }}</Badge>
           <span>{{ statuses[database.id]?.rows.toLocaleString() || 0 }} visible rows</span>
         </div>

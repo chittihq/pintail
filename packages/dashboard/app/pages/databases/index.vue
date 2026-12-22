@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Database, LoaderCircle, Pause, Play, Plus, Trash2 } from '@lucide/vue'
-import { dotToneClass, formatDate, modeOf, stateTone } from '@/lib/format'
+import { databaseTone, dotToneClass, formatDate, modeOf, incompleteLabel } from '@/lib/format'
 import type { DatabaseRecord } from '@/types/pintail'
 
 const { databases, statuses, loading, setMode, removeDatabase } = useControlPlane()
@@ -66,7 +66,7 @@ async function confirmRemove() {
               </NuxtLink>
             </TableCell>
             <TableCell><Badge :class="`tone-${modeOf(database) === 'cdc' ? 'positive' : modeOf(database) === 'polling' ? 'warning' : 'neutral'}`">{{ modeOf(database) }}</Badge></TableCell>
-            <TableCell><span class="flex items-center gap-2 capitalize"><span class="size-2 shrink-0 rounded-full" :class="dotToneClass(stateTone(database.state))" />{{ database.state }}</span></TableCell>
+            <TableCell><span class="flex items-center gap-2 capitalize"><span class="size-2 shrink-0 rounded-full" :class="dotToneClass(databaseTone(database))" />{{ database.state }}<small v-if="incompleteLabel(database)" class="text-muted-foreground text-xs normal-case">{{ incompleteLabel(database) }}</small></span></TableCell>
             <TableCell class="font-mono">{{ statuses[database.id]?.rows.toLocaleString() || 0 }}</TableCell>
             <TableCell class="text-muted-foreground">{{ formatDate(database.updated_at) }}</TableCell>
             <TableCell>

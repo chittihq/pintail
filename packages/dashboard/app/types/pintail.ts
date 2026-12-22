@@ -74,6 +74,25 @@ export interface DatabaseRecord {
   reconcile_interval_seconds: number
   created_at: string
   updated_at: string
+  replication?: ReplicationStatus
+}
+
+/// How far replication has got. A database streams on around a quarantined
+/// table, so its state alone does not say that every table is current.
+export interface ReplicationStatus {
+  caught_up: boolean
+  watermark: 'reached' | 'behind' | 'unknown'
+  incomplete_tables: number
+  quarantined_tables: number
+  awaiting_copy_tables: number
+  copying_tables: number
+  missing_tables: number
+  paused_tables: number
+  outage_seconds?: number
+  checkpoint_age_seconds?: number
+  replication_lag_seconds?: number
+  backlog_transactions?: number
+  last_cycle_seconds?: number
 }
 
 /// Where a source table stands against the catalog: `missing` is an
@@ -187,6 +206,7 @@ export interface SnapshotStatus {
   effective_mode: string | null
   /// What holds the database's one job slot right now, if anything.
   job?: { claim: string, seconds: number } | null
+  replication?: ReplicationStatus
   tables: Array<{
     name: string
     state: string

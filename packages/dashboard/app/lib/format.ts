@@ -12,6 +12,18 @@ export function stateTone(state: string) {
   return 'neutral'
 }
 
+/// A replicating database is only as healthy as its tables: one that streams
+/// on around an incomplete table must not read as healthy.
+export function databaseTone(database: DatabaseRecord) {
+  const tone = stateTone(database.state)
+  return tone === 'positive' && database.replication?.incomplete_tables ? 'warning' : tone
+}
+
+export function incompleteLabel(database: DatabaseRecord) {
+  const count = database.replication?.incomplete_tables ?? 0
+  return count ? `${count} table${count === 1 ? '' : 's'} incomplete` : ''
+}
+
 export function dotToneClass(tone: string) {
   if (tone === 'positive') return 'bg-green'
   if (tone === 'warning') return 'bg-amber'
