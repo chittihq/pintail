@@ -706,6 +706,7 @@ async fn run_cdc_inner(
     // reopened stream reports how long that took.
     // The server the open stream reads; none until it is asked.
     let mut stream_server: Option<String>;
+    let mut stream_server_id: Option<u32>;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
     let resnapshot_context = AutoResnapshotContext {
@@ -863,8 +864,9 @@ async fn run_cdc_inner(
             ))
         });
         let mut stream = match opened {
-            Ok((stream, server)) => {
+            Ok((stream, server, server_id)) => {
                 stream_server = server;
+                stream_server_id = server_id;
                 if observed.answered_at.is_none() || reconnecting_since.is_some() {
                     observed.answered_at = Some(Instant::now());
                 }
@@ -1863,7 +1865,13 @@ async fn run_cdc_inner(
                 // cannot follow a preamble-only read", which nothing states
                 // or tests. A checkpoint at 127 replays the whole binlog, and
                 // on an append-keyed table that duplicates every row.
-                EventData::FormatDescriptionEvent(_) => {}
+                // Sent by another server than the one that answered: no
+                // end a mark carries counts on this stream.
+                EventData::FormatDescriptionEvent(_) => {
+                    if stream_server_id != Some(event.header().server_id()) {
+                        stream_server = None;
+                    }
+                }
                 _ => {
                     if event_position > 0 {
                         position.pos = event_position;
@@ -4634,7 +4642,7 @@ async fn open_stream(
     position: &StreamPosition,
     server_id: u32,
     blocking: bool,
-) -> Result<(BinlogStream, Option<String>), CdcError> {
+) -> Result<(BinlogStream, Option<String>, Option<u32>), CdcError> {
     let mut connection = pool.get_conn().await?;
     if matches!(position.kind, PositionKind::FilePosition) {
         let logs = connection
@@ -4659,11 +4667,18 @@ async fn open_stream(
     // The server this stream reads, asked on its own connection before the
     // dump starts: an end a mark carries counts only against it.
     let server = connection_identity(&mut connection).await;
+    // The server's number as well: the dump's first events carry the number
+    // of the server that sends them, which may be another behind a proxy.
+    let server_id = connection
+        .query_first::<u32, _>("SELECT @@server_id")
+        .await
+        .ok()
+        .flatten();
     let stream = connection
         .get_binlog_stream(request)
         .await
         .map_err(CdcError::Mysql)?;
-    Ok((stream, server))
+    Ok((stream, server, server_id))
 }
 
 async fn reconnect_from_checkpoint(
