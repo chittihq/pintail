@@ -373,6 +373,9 @@ the pass.
 | `outage-during-cdc` | churn | `docker network disconnect` 30 s, reconnect | `error` state visible with the MySQL error text; catch-up exact; bystander exact throughout |
 | `outage-during-reconcile` | scheduled reconciliation on a polling database | `docker pause` 30 s | reconciliation restarts or resumes; exact |
 | `outage-repeated` | churn | three outages of 15 s, 10 s apart | each recovers; `sync_runs` shows a bounded number of failed runs (assert the count against the policy once written); exact |
+| `outage-then-quarantine` | churn | source unreachable, then the first batch fails in one table's storage | the recovery says `caught_up=false` with one incomplete table, the run is an error, and `replication.caught_up` follows only the recopy; exact |
+| `outage-idle-source` | none | source unreachable 12 s | the outage is measured and no replication lag is reported; exact |
+| `outage-large-backlog` | churn | source unreachable while 3,000 transactions of 200 rows are written, cycles cut to 100 ms | the first recovered cycle reports the backlog and the lag, `replication.caught_up` the whole catch-up; exact |
 
 The pause/disconnect target is always the run's own container name.
 

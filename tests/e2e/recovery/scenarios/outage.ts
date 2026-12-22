@@ -84,7 +84,98 @@ async function outage(ctx: Context, repeat: number, query?: RegExp) {
     }
   } finally { ctx.proxy.restore(); await other.close() }
 }
+/** What a recovery line reports: its `name=value` pairs. */
+function reported(line: string): Record<string, string> {
+  return Object.fromEntries([...line.matchAll(/\b([a-z_]+)=([^\s]+)/g)].map(match => [match[1], match[2]]))
+}
+interface ReplicationStatus { caught_up: boolean; incomplete_tables: number }
+const RECOVERED = /replication\.recovered\b/
+const CAUGHT_UP = /replication\.caught_up\b/
+async function line(ctx: Context, pattern: RegExp): Promise<string> {
+  await until(`log line ${pattern}`, async () => ctx.logLines(pattern).length > 0)
+  return ctx.logLines(pattern)[0]
+}
+
+/**
+ * The first batch after the outage fails in one table's storage. The cycle
+ * that quarantines it reached the source and nothing more: no report, run or
+ * status may call the database caught up until the table has been recopied.
+ * The recopy is held at its first page so that the window stays open.
+ */
+async function quarantineAfterOutage(ctx: Context) {
+  const proxy = ctx.proxy!
+  proxy.cut()
+  await ctx.restart('store.wal.append@1=error')
+  await line(ctx, /replication\.interrupted\b/)
+  const before = ctx.commits
+  await until('writer commits while the source is unreachable', async () => ctx.commits >= before + 10)
+  const known = new Set((await ctx.activity()).map(run => run.id))
+  proxy.holdOnQuery(/^SELECT (?!COUNT).+ FROM [^ ]+\.`(accounts|ledger|audit)`/i)
+  try {
+    proxy.restore()
+    await ctx.fired('store.wal.append', 'error')
+    await until('the quarantined table starts its recopy', async () => !!proxy.heldQuery)
+    const recovered = await line(ctx, RECOVERED)
+    const fields = reported(recovered)
+    ctx.check('outage:quarantine-is-not-caught-up', fields.caught_up === 'false', recovered)
+    ctx.check('outage:quarantine-counts-tables', fields.incomplete_tables === '1', recovered)
+    const run = (await ctx.activity()).find(row => !known.has(row.id) && row.kind === 'cdc' && /quarantined/.test(row.error ?? ''))
+    ctx.check('outage:quarantine-run-is-not-completed', run?.status === 'error', JSON.stringify(run))
+    const { replication } = await ctx.status() as unknown as { replication: ReplicationStatus }
+    ctx.check('outage:quarantine-status', replication.caught_up === false && replication.incomplete_tables === 1, JSON.stringify(replication))
+    ctx.check('outage:no-early-catch-up', ctx.logLines(CAUGHT_UP).length === 0, ctx.logLines(CAUGHT_UP).join(' | '))
+  } finally { proxy.releaseQuery() }
+  const caughtUp = await line(ctx, CAUGHT_UP)
+  ctx.check('outage:caught-up-after-recopy', reported(caughtUp).catchup_seconds !== undefined, caughtUp)
+  await until('status says caught up', async () =>
+    (await ctx.status() as unknown as { replication: ReplicationStatus }).replication.caught_up)
+}
+
+/** A source that wrote nothing while it was away left the replica nothing to lag behind. */
+async function idleOutage(ctx: Context) {
+  await ctx.stopChurn()
+  await ctx.converge('before-idle-outage')
+  ctx.proxy!.cut()
+  await line(ctx, /replication\.interrupted\b/)
+  await Bun.sleep(12_000)
+  ctx.proxy!.restore()
+  const recovered = await line(ctx, RECOVERED)
+  const fields = reported(recovered)
+  ctx.check('outage:idle-down-measured', Number(fields.down_seconds) >= 11, recovered)
+  ctx.check('outage:idle-caught-up', fields.caught_up === 'true', recovered)
+  ctx.check('outage:idle-reports-no-lag', fields.lag_peak_seconds === undefined, recovered)
+  await ctx.startChurn()
+}
+
+/** More was written during a short outage than one cycle may apply. */
+async function backlogOutage(ctx: Context) {
+  const transactions = 3000
+  await ctx.sql('CREATE TABLE backlog(id BIGINT PRIMARY KEY AUTO_INCREMENT, value VARCHAR(64))')
+  await ctx.converge('backlog-table')
+  ctx.env.PINTAIL_CYCLE_BUDGET_MS = '100'
+  ctx.proxy!.cut()
+  await ctx.restart()
+  await line(ctx, /replication\.interrupted\b/)
+  const values = Array.from({ length: 200 }, () => "('written while the replica could not read')").join(',')
+  for (let sent = 0; sent < transactions; sent += 100) {
+    await ctx.sql(Array.from({ length: 100 }, () => `INSERT INTO backlog(value) VALUES ${values}`).join(';'))
+  }
+  ctx.proxy!.restore()
+  const recovered = await line(ctx, RECOVERED)
+  const first = reported(recovered)
+  ctx.check('outage:backlog-is-not-caught-up', first.caught_up === 'false', recovered)
+  ctx.check('outage:backlog-reported', Number(first.backlog_transactions) > 0, recovered)
+  ctx.check('outage:backlog-lag-reported', Number(first.lag_peak_seconds) > 0, recovered)
+  const caughtUp = await line(ctx, CAUGHT_UP)
+  const last = reported(caughtUp)
+  ctx.check('outage:backlog-applied', Number(last.applied_transactions) >= transactions && Number(last.catchup_seconds) > 0, caughtUp)
+  delete ctx.env.PINTAIL_CYCLE_BUDGET_MS
+}
+
 export const outageScenarios: Scenario[] = [
+  { slug:'outage-then-quarantine',area:'outage',proxy:true,promise:'crates/pintail-api/src/outage.rs: caught up needs every table complete',run:quarantineAfterOutage },
+  { slug:'outage-idle-source',area:'outage',proxy:true,promise:'crates/pintail-api/src/outage.rs: an outage is not replication lag',run:idleOutage },
+  { slug:'outage-large-backlog',area:'outage',proxy:true,promise:'crates/pintail-api/src/outage.rs: a backlog is reported until the source watermark is reached',run:backlogOutage },
   { slug:'outage-during-cdc',area:'outage',proxy:true,promise:'crates/pintail-api/src/supervisor.rs: per-database failure containment',run:ctx=>outage(ctx,1) },
   { slug:'outage-repeated',area:'outage',proxy:true,promise:'docs/design/recovery-suite.md §8: repeated failures and eventual catch-up',run:ctx=>outage(ctx,3) },
   { slug:'outage-during-snapshot',area:'outage',proxy:true,seed:seedBig,promise:'crates/pintail-api/src/supervisor.rs: interrupted snapshot recovery',run:async ctx=>{

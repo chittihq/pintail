@@ -155,6 +155,8 @@ export class Context {
   private collector?: ReturnType<typeof Bun.serve>
   checks: Check[] = []
   restartCount = 0
+  /** Extra environment for the process, from the next start on. */
+  env: Record<string, string> = {}
   /** A named stale state only; rows, metadata and DLQ still compare fully. */
   gap?: { table: string; pattern: RegExp; promise: string }
   constructor(readonly source: Source, readonly binary: string, readonly scenario: Scenario, runDir: string) {
@@ -215,7 +217,7 @@ export class Context {
     this.replica?.destroy(); this.replica = undefined
     this.stderr = ''
     this.startIndex++
-    const env = { ...process.env, PINTAIL_FAILPOINT: failpoint, PINTAIL_SUPERVISOR_INTERVAL_MS: '250',
+    const env = { ...process.env, ...this.env, PINTAIL_FAILPOINT: failpoint, PINTAIL_SUPERVISOR_INTERVAL_MS: '250',
       PINTAIL_SNAPSHOT_WORKERS: '1', PINTAIL_LOG: 'debug',
       ...(this.collector ? { PINTAIL_LOGTAIL_ENDPOINT: `http://127.0.0.1:${this.collector.port}/`, PINTAIL_LOGTAIL_TOKEN: 'recovery-suite' } : {}) }
     this.process = Bun.spawn([this.binary, '--data-dir', this.dataDir, '--http-bind', `127.0.0.1:${this.httpPort}`,
