@@ -197,6 +197,12 @@ impl Mirror {
     }
 
     fn open(&self) -> (ProbeReport, Vec<CdcTarget>) {
+        self.open_matching(|_| true)
+    }
+
+    /// [`Self::open`], of the tables `keep` names only: a table set aside
+    /// for a copy may no longer open under the stored probe.
+    fn open_matching(&self, keep: impl Fn(&str) -> bool) -> (ProbeReport, Vec<CdcTarget>) {
         let metadata = self.metadata();
         let stored = metadata
             .database(DATABASE_ID)
@@ -209,7 +215,7 @@ impl Mirror {
             .tables(DATABASE_ID)
             .expect("tables")
             .into_iter()
-            .filter(|table| table.orphaned_at.is_none())
+            .filter(|table| table.orphaned_at.is_none() && keep(&table.name))
             .map(|table| table.name)
             .collect::<Vec<_>>();
         let targets = report
@@ -270,7 +276,7 @@ impl Mirror {
     }
 
     fn mirrored(&self, table: &str) -> Vec<String> {
-        let (_, targets) = self.open();
+        let (_, targets) = self.open_matching(|name| name == table);
         let target = targets
             .iter()
             .find(|target| target.source().name == table)
@@ -301,7 +307,16 @@ impl Mirror {
 
     /// `table` reads as the source's, and is not set aside.
     fn assert_exact(&self, table: &str) {
-        assert!(!self.flagged(table), "{table} was set aside");
+        assert!(
+            !self.flagged(table),
+            "{table} was set aside: {:?}",
+            self.metadata()
+                .tables(DATABASE_ID)
+                .expect("tables")
+                .into_iter()
+                .find(|record| record.name == table)
+                .and_then(|record| record.last_error)
+        );
         let mut expected = self
             .source(&format!("SELECT * FROM {table};"))
             .lines()
@@ -1135,5 +1150,167 @@ async fn a_name_in_other_letters_keeps_every_table_its_own_through_a_full_copy()
         .await;
     for table in ["alpha", "beta"] {
         mirror.assert_exact(table);
+    }
+}
+
+/// A database whose name only begins like the mirrored one is not it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_dropped_neighbour_database_takes_nothing() {
+    let mirror = Mirror::of(
+        "CREATE TABLE Orders (id INT PRIMARY KEY, v INT); INSERT INTO Orders VALUES (1,1),(2,2);\
+         CREATE TABLE plain (id INT PRIMARY KEY); INSERT INTO plain VALUES (1);",
+    )
+    .await;
+    mirror.source(
+        "CREATE DATABASE `app-staging`; DROP DATABASE `app-staging`;\
+         CREATE DATABASE app_old; DROP DATABASE IF EXISTS `app_old`;\
+         INSERT INTO plain VALUES (2); INSERT INTO Orders VALUES (3,3);",
+    );
+    mirror.cycle().await;
+    for table in ["Orders", "plain"] {
+        mirror.assert_exact(table);
+    }
+}
+
+/// A DROP of the mirrored database sets aside each of its tables under the
+/// name the table has, in whatever letters: made again under the same
+/// names, what the mirror held is nobody's.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_dropped_database_takes_every_table_in_whatever_letters() {
+    let mirror = Mirror::of(
+        "CREATE TABLE Orders (id INT PRIMARY KEY, v INT); INSERT INTO Orders VALUES (1,1),(2,2);\
+         CREATE TABLE plain (id INT PRIMARY KEY); INSERT INTO plain VALUES (1);",
+    )
+    .await;
+    mirror.source(
+        "DROP DATABASE app; CREATE DATABASE app; USE app;\
+         CREATE TABLE Orders (id INT PRIMARY KEY, v INT); INSERT INTO Orders VALUES (9,9);",
+    );
+    mirror.cycle().await;
+    let states = mirror.states();
+    // Either set aside or followed anew, never the old rows as live.
+    if states
+        .get("Orders")
+        .is_some_and(|state| state == "streaming")
+    {
+        mirror.assert_exact("Orders");
+    }
+    assert!(
+        states.get("plain").is_none_or(|state| state != "streaming"),
+        "{states:?}"
+    );
+}
+
+/// A table copied after a DROP of the whole database holds the table made
+/// again since: the DROP passes it over, as a DROP of the table alone does.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_dropped_database_the_copy_was_made_after_keeps_the_copy() {
+    let mirror = Mirror::of(
+        "CREATE TABLE remade (id INT PRIMARY KEY, v INT); INSERT INTO remade VALUES (1,1);",
+    )
+    .await;
+    mirror.source(
+        "DROP DATABASE app; CREATE DATABASE app; USE app;\
+         CREATE TABLE remade (id INT PRIMARY KEY, v INT); INSERT INTO remade VALUES (2,2);",
+    );
+    let now = mirror.probe().await;
+    mirror.recopy(&now, "remade").await.expect("recopy");
+    let (report, targets) = mirror.open();
+    run_cdc(
+        &mirror.pool,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        CdcOptions {
+            blocking: false,
+            auto_include_new_tables: false,
+            new_table_root: Some(mirror.root.clone()),
+            ..CdcOptions::default()
+        },
+    )
+    .await
+    .expect("catch-up");
+    assert_eq!(
+        mirror.states().get("remade").map(String::as_str),
+        Some("streaming")
+    );
+    mirror.assert_exact("remade");
+}
+
+/// Statements as MySQL 8.4 and MariaDB 11 log them, spelt every way they
+/// accept: each changes what it says and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MySQL 8.4 and MariaDB 11 on the configured Docker host"]
+async fn statements_are_read_however_the_servers_log_them() {
+    for (label, image, client) in [
+        ("spelt-mysql84", "mysql:8.4", "mysql"),
+        ("spelt-mariadb11", "mariadb:11", "mariadb"),
+    ] {
+        let mysql = MysqlContainer::start_variant(
+            label,
+            image,
+            client,
+            &[
+                "--server-id=187",
+                "--log-bin=mysql-bin",
+                "--binlog-format=ROW",
+                "--binlog-row-image=FULL",
+            ],
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let mirror = Mirror::on(
+            mysql,
+            "CREATE TABLE quoted (id INT PRIMARY KEY); INSERT INTO quoted VALUES (1),(2);\
+             CREATE TABLE broken (id INT PRIMARY KEY); INSERT INTO broken VALUES (1),(2);\
+             CREATE TABLE set_for (id INT PRIMARY KEY); INSERT INTO set_for VALUES (1);\
+             CREATE TABLE ukeyed (a INT NOT NULL, b INT, UNIQUE KEY ux (a)); INSERT INTO ukeyed VALUES (1,1),(2,2);\
+             CREATE TABLE indexed (id INT PRIMARY KEY, v INT, KEY ix (v)); INSERT INTO indexed VALUES (1,1);\
+             CREATE TABLE parted (id INT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 2; INSERT INTO parted VALUES (1),(2);\
+             CREATE TABLE emptied (id INT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 2; INSERT INTO emptied VALUES (1),(2);\
+             CREATE TABLE same_name (id INT PRIMARY KEY); INSERT INTO same_name VALUES (1);\
+             CREATE DATABASE other; CREATE TABLE other.same_name (id INT PRIMARY KEY);",
+        )
+        .await;
+        let mariadb = client == "mariadb";
+        mirror.source(&format!(
+            "TRUNCATE`quoted`; INSERT INTO quoted VALUES (3);\
+             TRUNCATE\nbroken; INSERT INTO broken VALUES (4);\
+             {}\
+             DROP INDEX ux ON ukeyed;\
+             DROP INDEX ix ON indexed;\
+             ALTER TABLE parted ANALYZE PARTITION p0, p1;\
+             ALTER TABLE emptied TRUNCATE PARTITION p0;\
+             USE other; ALTER TABLE same_name PARTITION BY HASH(id) PARTITIONS 2; TRUNCATE same_name; USE app;\
+             INSERT INTO same_name VALUES (2); INSERT INTO parted VALUES (3); INSERT INTO indexed VALUES (2,2);",
+            if mariadb {
+                "SET STATEMENT max_statement_time=60 FOR TRUNCATE TABLE set_for; INSERT INTO set_for VALUES (5);"
+            } else {
+                "TRUNCATE TABLE set_for; INSERT INTO set_for VALUES (5);"
+            }
+        ));
+        mirror.cycle().await;
+        for table in [
+            "quoted",
+            "broken",
+            "set_for",
+            "indexed",
+            "parted",
+            "same_name",
+        ] {
+            mirror.assert_exact(table);
+        }
+        // The key a keyless table was read by is gone, and a partition's
+        // rows with it: each is copied again.
+        for table in ["ukeyed", "emptied"] {
+            assert!(
+                mirror.flagged(table),
+                "{label}: {table} {:?}",
+                mirror.states()
+            );
+        }
     }
 }
