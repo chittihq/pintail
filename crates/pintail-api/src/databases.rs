@@ -458,6 +458,8 @@ pub(crate) async fn update(
             },
         )
         .map_err(ApiError::internal)?;
+    // Whatever was changed may be what a copy failed for.
+    crate::snapshot::forget_failed_copies(&id);
     if request.dsn.is_some() || request.mode != existing.mode {
         crate::supervisor::forget_replication(&id);
     }
@@ -580,6 +582,7 @@ pub(crate) async fn probe_database(
         .metadata()?
         .update_database_probe(&id, &encoded, effective_mode, &Utc::now().to_rfc3339())
         .map_err(ApiError::internal)?;
+    crate::snapshot::forget_failed_copies(&id);
     Ok(Json(json))
 }
 

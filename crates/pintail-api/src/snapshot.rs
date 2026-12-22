@@ -114,13 +114,23 @@ pub(crate) fn table_copy_landed(database_id: &str, table: &str) {
 }
 
 /// The source answers again. A table whose copy failed because it did not
-/// waits no longer than that copy had read.
+/// waits no longer than after a first failure.
 pub(crate) fn source_is_back(database_id: &str) {
     for ((database, _), last) in failed_copies().iter_mut() {
         if database == database_id
             && let Some(spent) = last.once_back.take()
         {
-            last.gap = spent;
+            last.gap = spent.max(COPY_RETRY_GAP);
+        }
+    }
+}
+
+/// Ends every wait, as time does.
+#[cfg(test)]
+pub(crate) fn end_waits(database_id: &str) {
+    for ((database, _), last) in failed_copies().iter_mut() {
+        if database == database_id {
+            last.gap = Duration::ZERO;
         }
     }
 }
@@ -1468,11 +1478,13 @@ mod tests {
         assert!(!copy_has_to_wait(id, "other") && !copy_has_to_wait(id, ""));
         source_is_back(id);
         assert!(copy_has_to_wait(id, "notes"), "it was not the source");
-        table_copy_failed(id, "quick", Duration::ZERO, true);
-        assert!(copy_has_to_wait(id, "quick"), "however little it cost");
+        for _ in 0..5 {
+            table_copy_failed(id, "quick", Duration::ZERO, true);
+        }
+        let gap = || super::failed_copies()[&(id.to_owned(), "quick".to_owned())].gap;
+        assert_eq!(gap().as_secs(), 240);
         source_is_back(id);
-        assert!(!copy_has_to_wait(id, "quick"));
-        table_copy_failed(id, "quick", Duration::ZERO, false);
+        assert_eq!(gap().as_secs(), 15, "however little it cost");
         table_copy_landed(id, "quick");
         assert!(!copy_has_to_wait(id, "quick"));
         super::full_copy_failed(id);

@@ -659,7 +659,7 @@ async fn a_table_that_fails_does_not_hold_up_the_next() {
     // attempt takes longer than the longest wait.
     for waited in [false, false, false, true, true] {
         if waited {
-            crate::snapshot::source_is_back(&id);
+            crate::snapshot::end_waits(&id);
         }
         crate::controls::auto_resync_quarantined(&node.state, &id);
         wait_until_free(&node, &id).await;
@@ -736,4 +736,26 @@ fn a_database_without_a_whole_table_does_not_read_as_live() {
         .finish_table_resnapshot("db", "baskets", "streaming")
         .expect("one is whole");
     cycle_ends("streaming");
+}
+
+/// Whatever an operator changes may be what a copy failed for.
+#[tokio::test]
+async fn an_edit_ends_the_wait_after_a_copy_that_failed() {
+    let node = Node::new().await;
+    let id = streaming(&node, "polling").await;
+    let path = format!("/api/databases/{id}");
+    let edit = r#"{"name":"polling","mode":"polling","keyless_policy":"auto_resync",
+        "poll_interval_seconds":5,"reconcile_interval_seconds":60}"#;
+    for (method, uri, body) in [
+        ("PUT", path.clone(), Some(edit)),
+        ("POST", format!("{path}/tables/baskets/pause"), None),
+        ("POST", format!("{path}/tables/baskets/resume"), None),
+    ] {
+        let hour = Duration::from_secs(3600);
+        crate::snapshot::table_copy_failed(&id, "baskets", hour, false);
+        let (status, answer) = node.call(method, &uri, Some(&node.admin), body).await;
+        assert!(status.is_success(), "{uri}: {answer}");
+        let waits = crate::snapshot::copy_has_to_wait(&id, "baskets");
+        assert_eq!(waits, uri.ends_with("/pause"), "{uri}");
+    }
 }

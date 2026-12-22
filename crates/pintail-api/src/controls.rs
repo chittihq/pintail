@@ -1000,6 +1000,7 @@ pub(crate) async fn resume(
         .metadata()?
         .resume_table(&database_id, &table)
         .map_err(ApiError::internal)?;
+    snapshot::forget_failed_copies(&database_id);
     audit::record(
         &state,
         &principal,
