@@ -1076,6 +1076,14 @@ but may be wrong.
   with different data, so it copies rather than risk a change losing to the
   stored row it replaces.
 
+- In file-position mode, which every MariaDB source uses, a failover to
+  another server is not detected: positions from the two servers are compared
+  as if they were one log, so `caught_up` can be claimed wrongly after one.
+
+- A database with tables polled by a cursor reports `caught_up` only right
+  after a reconciliation. Between two of them a deleted row can still be
+  served, so its state is unknown and `unverified_tables` counts the tables.
+
 - A DOUBLE group key of negative zero prints as `0` on the packed grouping
   path, where MySQL prints the first zero the group met: `-0` for a group
   holding only negative zeros, and either for one holding both. The rows
