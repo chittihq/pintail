@@ -617,6 +617,9 @@ async fn run_snapshot_inner(
         coordinator.query_drop("UNLOCK TABLES").await?;
     }
     drop(coordinator);
+    // Asked after the position: a rename in between, which could give a name
+    // another table's time here, moves the log, so the table's read-to mark
+    // lies past it and the stream sets the copy aside when it reads it.
     let created = pintail_probe::table_creation_times(pool, &report.database)
         .await
         .map_err(|error| match error {
