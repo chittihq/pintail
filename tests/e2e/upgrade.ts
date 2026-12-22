@@ -372,8 +372,8 @@ class Arm {
       await Bun.sleep(300)
     }
   }
-  async register(name: string, mode: string) {
-    const created = await this.api<{ id: string }>('/databases', { name, mode, dsn: `mysql://pintail:pintail@${MYSQL_NAME}:3306/${name}`, poll_interval_seconds: 2, reconcile_interval_seconds: 5 })
+  async register(name: string, mode: string, user = 'pintail') {
+    const created = await this.api<{ id: string }>('/databases', { name, mode, dsn: `mysql://${user}:pintail@${MYSQL_NAME}:3306/${name}`, poll_interval_seconds: 2, reconcile_interval_seconds: 5 })
     this.ids[name] = created.id
     await this.api(`/databases/${created.id}/probe`)
     await this.api(`/databases/${created.id}/snapshot`, { force: false })
@@ -477,6 +477,7 @@ class Arm {
     await this.start(this.target)
     await this.everythingMatches('forward again')
     await this.check('local rows survive', async () => difference([...localRows, "'9001' | 'after upgrade' | '1.00' | NULL"].sort(), (await this.localRows()).filter((row) => !/^'after upgrade'/.test(row)).sort()))
+    await this.defaultBehindTheOriginsCopy()
     await this.end('term')
 
     // The same, but rolled back before the background segment upgrade ran.
@@ -500,6 +501,48 @@ class Arm {
     await this.everythingMatches('origin on its copy')
     await this.check('settled answers are the origin\'s own', async () => { const now = await this.settled(); return now.map((rows, at) => difference(answers[at]!, rows)).find(Boolean) })
     await this.end('term')
+  }
+
+  /// The origin copies a table with its stream stopped, after the table's
+  /// default changed: its fence lies past the default this release recorded,
+  /// and the statements the stream then reads must not be judged by it. The
+  /// table has a database and a user of its own, so that stopping its stream
+  /// leaves the other databases and arms alone.
+  async defaultBehindTheOriginsCopy() {
+    const database = `${this.main}_fx`
+    const user = `fx_${this.main}`.slice(0, 32)
+    const table = 'SELECT id, HEX(c) FROM charset_flip ORDER BY id'
+    await this.source.query(`CREATE USER '${user}'@'%' IDENTIFIED BY 'pintail';
+      GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '${user}'@'%';
+      CREATE DATABASE ${database};
+      CREATE TABLE ${database}.charset_flip (id INT PRIMARY KEY, c TEXT CHARACTER SET latin1 NULL) DEFAULT CHARSET latin1;
+      INSERT INTO ${database}.charset_flip VALUES (1, 'one')`)
+    await this.register(database, 'cdc', user)
+    await this.key(database)
+    await this.check('the default case: mirrored', () => this.matches(database, table))
+    // Past a pass of the stream, which records the table's default.
+    await Bun.sleep(10_000)
+    await this.end('term')
+    this.step = 'a copy by the origin, its stream stopped'
+    await this.source.query(`REVOKE REPLICATION SLAVE ON *.* FROM '${user}'@'%';
+      ALTER TABLE ${database}.charset_flip DEFAULT CHARACTER SET utf8mb4`)
+    await this.start(this.origin)
+    await this.api(`/databases/${this.ids[database]}/tables/charset_flip/resync`, {})
+    const deadline = Date.now() + 120_000
+    for (;;) {
+      const state = (await this.tables(database)).find((entry) => entry.name === 'charset_flip')?.state
+      if (state === 'streaming' || Date.now() > deadline) break
+      await Bun.sleep(500)
+    }
+    await this.end('term')
+    await this.source.query(`GRANT REPLICATION SLAVE ON *.* TO '${user}'@'%';
+      ALTER TABLE ${database}.charset_flip MODIFY c TEXT NULL;
+      INSERT INTO ${database}.charset_flip VALUES (50, 'café');
+      ALTER TABLE ${database}.charset_flip DEFAULT CHARACTER SET latin1;
+      ALTER TABLE ${database}.charset_flip MODIFY c TEXT NULL`)
+    this.step = 'forward after the origin\'s copy'
+    await this.start(this.target)
+    await this.check('a default changed under the origin\'s copy does not count past it', () => this.matches(database, table))
   }
 
   async verifyUpgraded(configuration: Record<string, unknown>, answers: string[][], localRows: string[], states: Record<string, string>, paused: string[], seen: Set<string>) {
