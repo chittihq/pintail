@@ -732,6 +732,15 @@ stays readable as a list of things to fix.
   names differ only in case (`T1` and `t1`). Neither is streamed or queryable:
   a query naming either is refused as an unknown table, and every other table
   in the database keeps replicating.
+- Two databases on one source whose names differ only in case (`App` and
+  `app`, on a server that tells them apart) are taken for one by change
+  capture. Rows written to the other database are stored in the mirrored
+  tables of the same name, a delete there removes the mirrored row, and the
+  tables read as streaming and caught up. A schema change there, or a `DROP`
+  of that database, sets the mirrored tables aside. A resync of the affected
+  tables, or a forced snapshot, makes them exact again, until the next write
+  to the other database. Give one of the two another name, or keep them on
+  different servers.
 - The binlog decoder is pinned to a fork. Published `mysql_common` panics
   on a transaction-payload header whose field id or compression type falls
   outside the range it narrows to, and `mysql_async` decodes those events
