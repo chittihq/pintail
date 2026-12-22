@@ -34,6 +34,7 @@ pub use crate::cascade::{
     plan_cascade_pass, read_cascade_queues, settle_cascades,
 };
 use crate::{
+    cascade::compares_below,
     checksum::{SourceChunk, replica_checksum, source_chunks},
     cursor::{CursorValue, ProbeToken},
     decoder::{
@@ -514,6 +515,9 @@ pub async fn run_cdc_reconciliation(
         }
         let target = &mut targets[index];
         let started = std::time::Instant::now();
+        // What this repairs the tables below it still have to follow, as after
+        // a cascade's own pass, which finds nothing to tell them any more.
+        let below = compares_below(report, &name);
         let mut outcome = reconcile_cdc_target(
             &mut connection,
             &mut metadata,
@@ -521,7 +525,7 @@ pub async fn run_cdc_reconciliation(
             &report.database,
             target,
             chunk_rows,
-            &[],
+            &below,
         )
         .await?;
         outcome.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

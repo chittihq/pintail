@@ -1238,6 +1238,27 @@ async fn a_compare_cut_short_leaves_the_tables_below_it_owed() {
     assert!(!owed("item"));
     drop(done);
 
+    // An operator's compare of the one in the middle repairs the same rows,
+    // and no later pass finds them wrong.
+    mysql
+        .query_batch("UPDATE shelf SET id = 9 WHERE id = 0;")
+        .expect("move again");
+    let boxes = report.tables.iter().find(|table| table.name == "box");
+    let boxes = boxes.expect("box");
+    let by_hand = run_cdc_reconciliation(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        vec![PollTarget::new(boxes.clone(), store(boxes)).expect("target")],
+        CdcReconcileScope::Full,
+        10_000,
+    );
+    drop(by_hand.await.expect("compare by hand"));
+    assert!(owed("item"), "an operator's compare tells the tables below");
+    drop(compare("item", 10_000).await);
+    assert!(!owed("item"));
+
     // One that references itself is not owed another by its own repairs. A
     // cascading key whose parent is not mirrored has it compared in full on
     // every pass, with nothing queued.

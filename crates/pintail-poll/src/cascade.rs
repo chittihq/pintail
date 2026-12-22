@@ -235,6 +235,28 @@ pub fn flagged_children<'a>(
         .collect()
 }
 
+/// What a full compare of `table` has to queue for the tables below it.
+///
+/// Which rows it changes is not known afterwards, so the flagged tables below
+/// are compared in full on their next pass. Said before the first repair is
+/// stored: one cut short leaves the rows it had repaired looking right to the
+/// next, which then finds nothing that would call for a pass below.
+///
+/// Not the table itself, where it references itself: it is being compared
+/// with everything. A row written at the source meanwhile would make it
+/// compare itself again, and so on for good.
+pub(crate) fn compares_below(report: &ProbeReport, table: &str) -> Vec<CascadeKeyRecord> {
+    flagged_children(report.tables.iter(), table)
+        .into_iter()
+        .filter(|child| !child.eq_ignore_ascii_case(table))
+        .map(|child| CascadeKeyRecord {
+            child,
+            parent: table.to_owned(),
+            key_json: String::new(),
+        })
+        .collect()
+}
+
 /// Accounts for the cascades around tables that were just copied together, at
 /// `place` in the source's log.
 ///
@@ -802,24 +824,7 @@ async fn apply_table(
                 reason.as_deref().unwrap_or("it is due")
             );
             let comparing = Instant::now();
-            // Which rows change is not known afterwards, so the flagged
-            // tables below this one are compared in full on their next pass.
-            // Said before the first repair is stored: one cut short leaves
-            // the rows it had repaired looking right to the next, which then
-            // finds nothing that would call for a pass below.
-            //
-            // Not the table itself, where it references itself: it is being
-            // compared with everything. A row written at the source meanwhile
-            // would make it compare itself again, and so on for good.
-            let below = children
-                .iter()
-                .filter(|child| !child.eq_ignore_ascii_case(name))
-                .map(|child| CascadeKeyRecord {
-                    child: child.clone(),
-                    parent: name.clone(),
-                    key_json: String::new(),
-                })
-                .collect::<Vec<_>>();
+            let below = compares_below(report, name);
             let full = reconcile_cdc_target(
                 connection,
                 metadata,
