@@ -13,7 +13,7 @@
 //! decide every row, so the index only chooses which rows are looked at.
 //!
 //! A text column is indexed under the collation a lookup compares with: its
-//! postings hold a 64-bit hash of each value's collation key, so every value
+//! postings hold a 32-bit hash of each value's collation key, so every value
 //! equal to a probed one under that collation shares the probed hash. A
 //! collision only adds candidates the predicates then reject. The persisted
 //! section holds the exact values, which no collation's rules change; the
@@ -137,9 +137,14 @@ impl TextKeyer {
 
     /// The postings value of a text whose collation key is already written:
     /// what [`Self::value`] answers for any text with this key.
+    ///
+    /// Half the hash: a segment holds far fewer distinct texts than 32 bits
+    /// tell apart, a collision only adds a row the predicates reject, and
+    /// postings of narrow values take a third less memory.
     #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn value_of_key(key: &[u8]) -> i64 {
-        xxhash_rust::xxh3::xxh3_64(key).cast_signed()
+        i64::from(xxhash_rust::xxh3::xxh3_64(key) as u32)
     }
 }
 
@@ -283,9 +288,62 @@ impl<'a> RowAdmission<'a> {
     }
 }
 
+/// Postings values in ascending order, held in four bytes each when every
+/// one of them fits: text hashes always do, and so do most identifiers.
+#[derive(Debug, PartialEq, Eq)]
+enum PostingValues {
+    Narrow(Vec<u32>),
+    Wide(Vec<i64>),
+}
+
+impl PostingValues {
+    /// `values` must be ascending.
+    fn new(values: Vec<i64>) -> Self {
+        let fits = |value: Option<&i64>| value.is_none_or(|value| u32::try_from(*value).is_ok());
+        if fits(values.first()) && fits(values.last()) {
+            // Sized up front: a collected filter grows by doubling, and the
+            // cache charges what is allocated.
+            let mut narrow = Vec::with_capacity(values.len());
+            narrow.extend(values.iter().filter_map(|value| u32::try_from(*value).ok()));
+            Self::Narrow(narrow)
+        } else {
+            Self::Wide(values)
+        }
+    }
+
+    const fn len(&self) -> usize {
+        match self {
+            Self::Narrow(values) => values.len(),
+            Self::Wide(values) => values.len(),
+        }
+    }
+
+    fn at(&self, entry: usize) -> i64 {
+        match self {
+            Self::Narrow(values) => i64::from(values[entry]),
+            Self::Wide(values) => values[entry],
+        }
+    }
+
+    /// The first entry at which `before` no longer holds.
+    fn partition_point(&self, before: impl Fn(i64) -> bool) -> usize {
+        match self {
+            Self::Narrow(values) => values.partition_point(|value| before(i64::from(*value))),
+            Self::Wide(values) => values.partition_point(|value| before(*value)),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Narrow(values) => values.capacity() * size_of::<u32>(),
+            Self::Wide(values) => values.capacity() * size_of::<i64>(),
+        }
+    }
+}
+
 /// One segment column's non-NULL values sorted with their rows.
 pub(crate) struct Postings {
-    values: Vec<i64>,
+    values: PostingValues,
     rows: Vec<u32>,
     /// Rows in the segment, NULLs included.
     row_count: usize,
@@ -296,7 +354,7 @@ impl Postings {
         pairs.sort_unstable();
         let (values, rows) = pairs.into_iter().unzip();
         Self {
-            values,
+            values: PostingValues::new(values),
             rows,
             row_count,
         }
@@ -304,7 +362,7 @@ impl Postings {
 
     /// Heap bytes the postings hold.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.values.capacity() * size_of::<i64>() + self.rows.capacity() * size_of::<u32>()
+        self.values.heap_bytes() + self.rows.capacity() * size_of::<u32>()
     }
 
     /// The run of postings entries whose value lies in `[lower, upper]`.
@@ -314,10 +372,10 @@ impl Postings {
         }
         let start = self
             .values
-            .partition_point(|value| i128::from(*value) < lower);
+            .partition_point(|value| i128::from(value) < lower);
         let end = self
             .values
-            .partition_point(|value| i128::from(*value) <= upper);
+            .partition_point(|value| i128::from(value) <= upper);
         start..end.max(start)
     }
 
@@ -704,11 +762,12 @@ pub(crate) fn order_bound(
         };
         nulls |= postings.values.len() < postings.row_count;
         let take = k.min(postings.values.len());
-        if descending {
-            edge.extend_from_slice(&postings.values[postings.values.len() - take..]);
+        let first = if descending {
+            postings.values.len() - take
         } else {
-            edge.extend_from_slice(&postings.values[..take]);
-        }
+            0
+        };
+        edge.extend((first..first + take).map(|entry| postings.values.at(entry)));
     }
     if edge.len() < k {
         return Ok(None);
@@ -735,8 +794,11 @@ fn union_fits(lookups: &[IndexLookup], rows: u64, limit: usize) -> bool {
     let entry_bytes = lookups
         .iter()
         .filter(|lookup| !lookup.names_nothing())
-        .count()
-        * (size_of::<i64>() + size_of::<u32>());
+        .map(|lookup| match lookup.key {
+            IndexKey::Integer => size_of::<i64>() + size_of::<u32>(),
+            IndexKey::Text(_) => 2 * size_of::<u32>(),
+        })
+        .sum::<usize>();
     usize::try_from(rows)
         .ok()
         .and_then(|rows| rows.checked_mul(entry_bytes))
@@ -870,8 +932,8 @@ pub(crate) fn encode_row_postings(rows: &[StoredRow], index: usize) -> Option<Ve
     let mut previous_value = 0_i64;
     let mut entry = 0_usize;
     while entry < postings.values.len() {
-        let value = postings.values[entry];
-        let end = entry + postings.values[entry..].partition_point(|other| *other == value);
+        let value = postings.values.at(entry);
+        let end = postings.values.partition_point(|other| other <= value);
         let delta = value.wrapping_sub(previous_value);
         put_varint(&mut out, ((delta << 1) ^ (delta >> 63)).cast_unsigned());
         put_varint(&mut out, (end - entry) as u64);
@@ -1013,7 +1075,7 @@ fn keyed_text_postings(
         all_rows.extend(rows);
     }
     Postings {
-        values,
+        values: PostingValues::new(values),
         rows: all_rows,
         row_count,
     }
@@ -1082,7 +1144,7 @@ fn decode_postings(bytes: &[u8], row_count: usize) -> Result<Postings, String> {
         return Err("trailing bytes after postings".to_owned());
     }
     Ok(Postings {
-        values,
+        values: PostingValues::new(values),
         rows,
         row_count,
     })
@@ -1665,6 +1727,65 @@ mod tests {
     }
 
     #[test]
+    fn narrow_and_wide_postings_name_the_same_rows() {
+        let wide = i64::from(u32::MAX) + 1;
+        for shift in [0, wide, -10] {
+            let pairs = (0..100_i64)
+                .map(|row| ((row * 7) % 20 + shift, u32::try_from(row).expect("small")))
+                .collect::<Vec<_>>();
+            let postings = Postings::from_pairs(pairs, 100);
+            assert_eq!(
+                matches!(postings.values, PostingValues::Narrow(_)),
+                shift == 0
+            );
+            let wanted = IndexProbe::Values(vec![i128::from(shift + 7)]);
+            assert_eq!(
+                postings.candidate_ranges(&wanted, 0, 100),
+                Some(vec![1..2, 21..22, 41..42, 61..62, 81..82]),
+                "shift {shift}"
+            );
+            let absent = IndexProbe::Values(vec![i128::from(shift) + 40, -400]);
+            assert_eq!(postings.candidate_ranges(&absent, 0, 100), Some(vec![]));
+        }
+    }
+
+    #[test]
+    fn postings_take_the_bytes_a_union_is_sized_by() {
+        let keyer = TextKeyer::new(1, Arc::new(|text, key| key.extend(text.as_bytes())));
+        let lookup = |key: IndexKey| {
+            [IndexLookup {
+                column_id: 1,
+                key,
+                probe: IndexProbe::Values(vec![1]),
+            }]
+        };
+        // Just past a power of two, where a vector grown by doubling holds
+        // nearly twice what it needs.
+        let rows = 4_097_u32;
+        let texts = Postings::from_pairs(
+            (0..rows)
+                .map(|row| (keyer.value(&row.to_string()), row))
+                .collect(),
+            rows as usize,
+        );
+        let wide = Postings::from_pairs(
+            (0..rows).map(|row| (i64::MAX - i64::from(row), row)).collect(),
+            rows as usize,
+        );
+        for (postings, key) in [(texts, IndexKey::Text(keyer)), (wide, IndexKey::Integer)] {
+            let bytes = postings.heap_bytes();
+            assert!(
+                union_fits(&lookup(key.clone()), u64::from(rows), bytes),
+                "{key:?} postings of {rows} rows are sized at more than {bytes} bytes"
+            );
+            assert!(
+                !union_fits(&lookup(key.clone()), u64::from(rows), bytes - 1),
+                "{key:?} postings of {rows} rows hold {bytes} bytes, more than they are sized at"
+            );
+        }
+    }
+
+    #[test]
     fn a_union_is_asked_only_when_its_postings_fit_the_cache() {
         let keyer = TextKeyer::new(1, Arc::new(|_, _| {}));
         let lookup = |key: IndexKey, values: Vec<i128>| IndexLookup {
@@ -1676,8 +1797,8 @@ mod tests {
             lookup(IndexKey::Text(keyer.clone()), vec![1]),
             lookup(IndexKey::Text(keyer.clone()), vec![2]),
         ];
-        assert!(union_fits(&texts, 1_000, 24_000));
-        assert!(!union_fits(&texts, 1_001, 24_000));
+        assert!(union_fits(&texts, 1_000, 16_000));
+        assert!(!union_fits(&texts, 1_001, 16_000));
         let mixed = [
             lookup(IndexKey::Integer, vec![1]),
             lookup(IndexKey::Text(keyer), vec![]),
