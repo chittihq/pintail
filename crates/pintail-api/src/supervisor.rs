@@ -802,8 +802,7 @@ async fn run_cycle(
     let dsn = state
         .decrypt_dsn(&database.encrypted_dsn)
         .map_err(display)?;
-    let options = crate::dsn::source_opts(&dsn)?;
-    let pool = Pool::new(options);
+    let pool = crate::dsn::source_pool(&dsn).await?;
     // Recompute the mode the way the snapshot handoff would when 'auto'
     // cleared it; a successful cycle re-persists it via the replication
     // state below, so this heals the record too.
@@ -812,6 +811,27 @@ async fn run_cycle(
         .as_deref()
         .filter(|mode| matches!(*mode, "cdc" | "polling"))
         .unwrap_or_else(|| crate::snapshot::effective_mode(database, &report));
+    // Polling keeps its cursor by it; change capture asks once.
+    let unsettled = effective == "cdc"
+        && !crate::value_audit::asked_after_upgrade(
+            &state.metadata().map_err(display)?,
+            &database.id,
+        )
+        .map_err(display)?;
+    let defaults = if unsettled || effective == "polling" {
+        crate::dsn::source_defaults(&dsn).await?
+    } else {
+        None
+    };
+    if unsettled && let Some(defaults) = &defaults {
+        crate::value_audit::settle_after_upgrade(
+            state.data_dir().map_err(display)?,
+            &state.metadata().map_err(display)?,
+            database,
+            defaults,
+        )
+        .map_err(display)?;
+    }
     let result = match effective {
         "cdc" => {
             let includes = decode_names(database.include_tables.as_deref())?;
@@ -1111,6 +1131,9 @@ async fn run_cycle(
                     reconcile,
                     cursor_overrides,
                     soft_delete_columns,
+                    source_defaults_agree: defaults
+                        .as_ref()
+                        .is_some_and(crate::dsn::SourceDefaults::agree),
                     ..PollOptions::default()
                 },
             )
@@ -1200,7 +1223,9 @@ fn polled(tables: &[TablePollOutcome], reconciled: bool, unread: usize) -> Cycle
     let unverified_tables = unread
         + tables
             .iter()
-            .filter(|table| !reconciled && table.strategy == PollStrategy::Cursor)
+            .filter(|table| {
+                !(reconciled || table.compared_in_full) && table.strategy == PollStrategy::Cursor
+            })
             .count();
     CycleOutcome {
         rows: tables
@@ -2845,6 +2870,34 @@ mod tests {
             "pending",
             "the first copy's checkpoint is not a handoff"
         );
+    }
+
+    /// A cursor table counts as known to be current when every row of it was
+    /// compared, whether or not the pass was asked to reconcile.
+    #[test]
+    fn a_table_compared_in_full_is_verified_without_a_reconciliation() {
+        let polled = |compared_in_full| {
+            super::polled(
+                &[pintail_poll::TablePollOutcome {
+                    table: "notes".to_owned(),
+                    strategy: pintail_poll::PollStrategy::Cursor,
+                    changed: false,
+                    ingested: 0,
+                    tombstones: 0,
+                    source_count: 1,
+                    version: 1,
+                    reconciled: compared_in_full,
+                    compared_in_full,
+                    chunks_scanned: 0,
+                    chunks_redumped: 0,
+                    unique_repairs: 0,
+                }],
+                false,
+                0,
+            )
+            .unverified_tables
+        };
+        assert_eq!((polled(false), polled(true)), (1, 0));
     }
 
     /// A polled table of one row at `version`, stored under `directory`.

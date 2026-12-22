@@ -1,6 +1,6 @@
 //! Source connection strings as operators actually hold them.
 
-use mysql_async::Opts;
+use mysql_async::{Conn, Opts, OptsBuilder, Pool, prelude::Queryable as _};
 
 /// Query parameters that belong to a client driver rather than to the
 /// connection, and that Pintail therefore ignores.
@@ -37,6 +37,190 @@ const CLIENT_ONLY_PARAMETERS: &[&str] = &[
     "flags",
 ];
 
+/// What every session at a source is set to before anything is read in it.
+///
+/// A server answers in its own defaults otherwise: `?` for a character its
+/// character set lacks, in rows as in the names and types of columns, and a
+/// `TIMESTAMP` in its own time zone, where the binary log has UTC. The driver
+/// does ask for utf8mb4 when it connects, but the pool resets a connection
+/// before it hands it out again, and that restores the server's defaults.
+/// Set up here, it is set again after each reset. Two statements: a proxy
+/// that follows a session's settings can fail to read them in one.
+const SESSION: [&str; 2] = ["SET NAMES utf8mb4", "SET time_zone = '+00:00'"];
+
+/// What a source's own defaults would have made of the values read from it:
+/// releases before 0.1.8 read in them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SourceDefaults {
+    /// Its sessions start in another time zone than UTC.
+    pub(crate) other_zone: bool,
+    /// The character set its sessions start in, where that lacks characters.
+    pub(crate) other_charset: Option<String>,
+}
+
+impl SourceDefaults {
+    /// A session's own time zone, what the host calls its zone, and the
+    /// character set the session receives in.
+    fn of(zone: &str, system_zone: &str, charset: &str) -> Self {
+        let zone = if zone.eq_ignore_ascii_case("SYSTEM") {
+            system_zone
+        } else {
+            zone
+        };
+        // By name: London is at UTC today, and was not in summer.
+        let utc = [
+            "UTC",
+            "Etc/UTC",
+            "Universal",
+            "Etc/Universal",
+            "Zulu",
+            "Etc/Zulu",
+            "+00:00",
+            "-00:00",
+        ];
+        Self {
+            other_zone: !utc.iter().any(|name| name.eq_ignore_ascii_case(zone)),
+            other_charset: (!charset.eq_ignore_ascii_case("utf8mb4"))
+                .then(|| charset.to_ascii_lowercase()),
+        }
+    }
+
+    /// Where nothing could be learned: a comparison or an advice too many
+    /// costs less than one too few.
+    fn unknown() -> Self {
+        Self::of("unknown", "unknown", "unknown")
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self {
+            other_zone: self.other_zone || other.other_zone,
+            other_charset: self.other_charset.or(other.other_charset),
+        }
+    }
+
+    pub(crate) const fn agree(&self) -> bool {
+        !self.other_zone && self.other_charset.is_none()
+    }
+}
+
+fn as_set_up(zone: &str, charset: &str) -> Result<(), String> {
+    if zone == "+00:00" && charset.eq_ignore_ascii_case("utf8mb4") {
+        return Ok(());
+    }
+    Err(format!(
+        "the source, or a proxy before it, accepted \"{}\" and still answers in time zone \
+         {zone} and character set {charset}: values read there would be stored wrong",
+        SESSION.join("; ")
+    ))
+}
+
+/// Makes sure that a session is the one that was set up. A source that
+/// cannot be reached is no reason to refuse it: what the caller does next
+/// meets the same fault and reports it.
+async fn check_session(pool: &Pool) -> Result<(), String> {
+    let asked = async {
+        pool.get_conn()
+            .await?
+            .query_first::<(Option<String>, Option<String>), _>(
+                "SELECT @@session.time_zone, @@session.character_set_results",
+            )
+            .await
+    };
+    match asked.await {
+        Ok(Some((zone, charset))) => as_set_up(
+            zone.as_deref().unwrap_or("NULL"),
+            charset.as_deref().unwrap_or("NULL"),
+        ),
+        Err(error) if pintail_probe::source_unavailable(&error) => Ok(()),
+        Ok(None) => Err("the source did not say what a session of ours reads in".to_owned()),
+        Err(error) => Err(format!(
+            "the source did not say what a session of ours reads in: {error}"
+        )),
+    }
+}
+
+/// Said once: it is asked again with every polling cycle.
+static RESET_REFUSED: std::sync::Once = std::sync::Once::new();
+
+/// What a session has that nobody set up, as every one was before 0.1.8:
+/// asked of a connection of its own, as it comes and again after the reset a
+/// pool does, because a server can be told to prepare the first and not the
+/// second. `None` when the source gives no connection for it, or it breaks:
+/// the next cycle asks again.
+pub(crate) async fn source_defaults(dsn: &str) -> Result<Option<SourceDefaults>, String> {
+    let plain = OptsBuilder::from_opts(source_opts(dsn)?).setup(Vec::<String>::new());
+    let Ok(mut connection) = Conn::new(plain).await else {
+        return Ok(None);
+    };
+    let Some(fresh) = session_of(&mut connection).await else {
+        return Ok(None);
+    };
+    if let Err(error) = connection.reset().await {
+        if pintail_probe::source_unavailable(&error) {
+            return Ok(None);
+        }
+        // The pool opens a new connection where a reset is refused, so what a
+        // fresh one has is all that was ever read in.
+        RESET_REFUSED.call_once(|| {
+            pintail_log::log_warn!(
+                "the source refuses to reset a connection ({error}); its defaults are taken from \
+                 a new one"
+            );
+        });
+        return Ok(Some(fresh));
+    }
+    let Some(reset) = session_of(&mut connection).await else {
+        return Ok(None);
+    };
+    let _ = connection.disconnect().await;
+    // The reset one has the server's character set, which the driver did not
+    // ask for: the more telling of the two.
+    Ok(Some(reset.or(fresh)))
+}
+
+/// `None` when the connection broke: that says nothing about the source.
+async fn session_of(connection: &mut Conn) -> Option<SourceDefaults> {
+    // As bytes: a host can call its zone by a name in no encoding of ours,
+    // and a value the driver cannot convert is a panic.
+    let asked = connection
+        .query_first::<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>), _>(
+            "SELECT @@session.time_zone, @@system_time_zone, @@session.character_set_results",
+        )
+        .await;
+    match asked {
+        Ok(Some((zone, system_zone, charset))) => {
+            let text = |value: Option<Vec<u8>>| {
+                value.map_or_else(
+                    || "unknown".to_owned(),
+                    |value| String::from_utf8_lossy(&value).into_owned(),
+                )
+            };
+            Some(SourceDefaults::of(
+                &text(zone),
+                &text(system_zone),
+                &text(charset),
+            ))
+        }
+        Err(error) if pintail_probe::source_unavailable(&error) => None,
+        _ => Some(SourceDefaults::unknown()),
+    }
+}
+
+/// Opens the connections to a source. Everything read from one goes through
+/// a pool made here, and none is handed out whose sessions are not as they
+/// were set up.
+///
+/// # Errors
+///
+/// Returns why the DSN cannot be read, or that the source, or a proxy before
+/// it, takes [`SESSION`] and ignores it.
+pub(crate) async fn source_pool(dsn: &str) -> Result<Pool, String> {
+    let opts = source_opts(dsn).map_err(|error| format!("invalid MySQL DSN: {error}"))?;
+    let pool = Pool::new(opts);
+    check_session(&pool).await?;
+    Ok(pool)
+}
+
 /// Parses a source DSN, ignoring parameters that only configure a client
 /// driver.
 ///
@@ -62,6 +246,7 @@ pub(crate) fn source_opts(dsn: &str) -> Result<Opts, String> {
             Opts::from_url(&stripped).map_err(|error| error.to_string())?
         }
     };
+    let opts = Opts::from(OptsBuilder::from_opts(opts).setup(SESSION.to_vec()));
     // A binlog event is bounded by the source's replication packet limit, not
     // its client one: a large row event arrives bigger than the
     // max_allowed_packet a connection otherwise adopts from the server, and the
@@ -70,7 +255,7 @@ pub(crate) fn source_opts(dsn: &str) -> Result<Opts, String> {
     if opts.max_allowed_packet().is_some() {
         return Ok(opts);
     }
-    Ok(mysql_async::OptsBuilder::from_opts(opts)
+    Ok(OptsBuilder::from_opts(opts)
         .max_allowed_packet(Some(MAX_PACKET_BYTES))
         .into())
 }
@@ -112,6 +297,84 @@ mod tests {
         let named = source_opts("mysql://app:secret@127.0.0.1:3306/app?max_allowed_packet=4194304")
             .expect("parses");
         assert_eq!(named.max_allowed_packet(), Some(4_194_304));
+        for opts in [opts, named] {
+            assert_eq!(opts.setup(), super::SESSION);
+        }
+    }
+
+    #[test]
+    fn a_session_that_did_not_take_its_settings_is_refused() {
+        assert!(super::as_set_up("+00:00", "utf8mb4").is_ok());
+        for (zone, charset) in [("SYSTEM", "utf8mb4"), ("+00:00", "latin1")] {
+            let refused = super::as_set_up(zone, charset).expect_err("must refuse");
+            assert!(
+                refused.contains(zone) && refused.contains(charset),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_in_utc_and_utf8mb4_agrees_and_no_other_does() {
+        let of = super::SourceDefaults::of;
+        for zone in ["UTC", "Etc/UTC", "Universal", "zulu", "+00:00", "-00:00"] {
+            assert!(of(zone, "IST", "utf8mb4").agree(), "{zone}");
+            assert!(of("SYSTEM", zone, "utf8mb4").agree(), "{zone}");
+        }
+        // London's winter time is not what its summer rows were read in.
+        for zone in ["IST", "GMT", "Europe/London", "Europe/Berlin", "+05:30"] {
+            assert!(of(zone, "UTC", "utf8mb4").other_zone, "{zone}");
+            assert!(of("SYSTEM", zone, "utf8mb4").other_zone, "{zone}");
+        }
+        // Three bytes hold no emoji.
+        for charset in ["utf8mb3", "latin1"] {
+            let defaults = of("+00:00", "UTC", charset);
+            assert_eq!(defaults.other_charset.as_deref(), Some(charset));
+        }
+        assert!(!super::SourceDefaults::unknown().agree());
+        // Either of the two sessions is enough.
+        let agree = of("UTC", "UTC", "utf8mb4");
+        assert!(!agree.clone().or(of("UTC", "UTC", "latin1")).agree());
+        assert!(!of("+05:30", "UTC", "utf8mb4").or(agree).agree());
+    }
+
+    /// A session opened elsewhere would read a source in the server's own
+    /// character set and time zone, and nothing about the answer shows it.
+    #[test]
+    fn no_other_code_opens_a_connection_to_a_source() {
+        fn walk(directory: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(directory).expect("a source directory") {
+                let path = entry.expect("a directory entry").path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs")
+                    && !path.ends_with("pintail-api/src/dsn.rs")
+                {
+                    let text = std::fs::read_to_string(&path).expect("a source file");
+                    for opened in [
+                        "Pool::new(",
+                        "Pool::from_url(",
+                        "Conn::new(",
+                        "Conn::from_url(",
+                    ] {
+                        if text.contains("mysql_async") && text.contains(opened) {
+                            found.push(format!("{}: {opened}", path.display()));
+                        }
+                    }
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the crates directory");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(crates).expect("the crates directory") {
+            let source = entry.expect("a crate").path().join("src");
+            if source.is_dir() {
+                walk(&source, &mut found);
+            }
+        }
+        assert!(found.is_empty(), "use dsn::source_pool: {found:?}");
     }
 
     /// A connection string as an application typically holds it.

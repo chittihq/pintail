@@ -726,8 +726,7 @@ async fn run_snapshot_job(
     let dsn = state
         .decrypt_dsn(&database.encrypted_dsn)
         .map_err(display)?;
-    let options = crate::dsn::source_opts(&dsn)?;
-    let pool = Pool::new(options);
+    let pool = crate::dsn::source_pool(&dsn).await?;
     // A database that already handed off to replication keeps its copied
     // tables live. Without `force`, a snapshot here copies only the tables
     // whose copy never reached its end - a restart's leftovers - and any

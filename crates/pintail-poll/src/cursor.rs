@@ -66,9 +66,23 @@ impl CursorValue {
 pub(crate) struct ProbeToken {
     pub(crate) count: u64,
     pub(crate) maximum: CursorValue,
+    /// The session the source was read in; absent where a release before
+    /// 0.1.8 read it, in whatever the server's own defaults were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session: Option<String>,
 }
 
+/// UTC and utf8mb4, as [`ProbeToken::session`] records it.
+pub(crate) const SESSION: &str = "utc,utf8mb4";
+
 impl ProbeToken {
+    /// The token `json` holds, if it was read in the session of this release.
+    pub(crate) fn of_this_session(json: &str) -> Option<Self> {
+        serde_json::from_str::<Self>(json)
+            .ok()
+            .filter(|token| token.session.as_deref() == Some(SESSION))
+    }
+
     pub(crate) fn encode(&self) -> Result<String, PollError> {
         serde_json::to_string(self).map_err(PollError::Json)
     }

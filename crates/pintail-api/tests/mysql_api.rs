@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     io::Write as _,
     process::{Command, Output, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -29,6 +30,10 @@ impl MysqlContainer {
     }
 
     fn start_with_binlog(binlog: bool) -> Result<Self, String> {
+        Self::start_image("mysql:8.4", binlog, &[])
+    }
+
+    fn start_image(image: &str, binlog: bool, options: &[&str]) -> Result<Self, String> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| error.to_string())?
@@ -48,7 +53,7 @@ impl MysqlContainer {
             "MYSQL_ROOT_PASSWORD=pintail-root",
             "--env",
             "MYSQL_DATABASE=analytics",
-            "mysql:8.4",
+            image,
             "--default-time-zone=+00:00",
             "--sql-mode=NO_ENGINE_SUBSTITUTION",
         ]);
@@ -57,11 +62,15 @@ impl MysqlContainer {
                 "--log-bin=mysql-bin",
                 "--binlog-format=ROW",
                 "--binlog-row-image=FULL",
-                "--binlog-row-metadata=FULL",
             ]);
+            // 5.7 does not know it.
+            if image != "mysql:5.7" {
+                command.arg("--binlog-row-metadata=FULL");
+            }
         } else {
             command.arg("--skip-log-bin");
         }
+        command.args(options);
         checked_output(&mut command, "start API MySQL source")?;
         let host = docker_host()?;
         let port_output = checked_output(
@@ -339,6 +348,285 @@ async fn wizard_snapshot_query_reconcile_and_resync_happy_path() {
         json!([[2, "touchdown"], [3, "orbit"], [4, "return"]]),
     )
     .await;
+}
+
+/// A connection starts from the server's own settings, and starts from them
+/// again each time the pool hands it out. A server sends `?` for what its
+/// character set lacks - latin1 on `MySQL` 5.7 unless it is configured, and on
+/// a later one when it is - and a `TIMESTAMP` in its own time zone, where a
+/// change read from its log is in UTC.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and the mysql:5.7 and mysql:8.4 images"]
+#[allow(clippy::too_many_lines)]
+async fn a_mirror_is_the_same_whatever_the_servers_defaults_are() {
+    const TABLES: usize = 12;
+    let expected = json!([[
+        "\u{65e5}\u{672c} \u{1f642}",
+        "\u{3b2}eta",
+        "ab",
+        "2024-07-01 12:00:00"
+    ]]);
+    let mut wrong = Vec::new();
+    // A copy for polling takes connections its probe has used.
+    for (image, mode, options) in [
+        ("mysql:5.7", "polling", &["--server-id=1"][..]),
+        (
+            "mysql:8.4",
+            "polling",
+            &["--character-set-server=latin1"][..],
+        ),
+        (
+            "mysql:8.4",
+            "cdc",
+            &[
+                "--character-set-server=latin1",
+                "--default-time-zone=+05:30",
+            ][..],
+        ),
+        (
+            "mysql:8.4",
+            "polling",
+            &[
+                "--character-set-server=latin1",
+                "--default-time-zone=-05:00",
+            ][..],
+        ),
+        // What each new session is told, and no reset one.
+        (
+            "mysql:8.4",
+            "polling",
+            &["--init-connect=SET time_zone='+05:30'"][..],
+        ),
+        (
+            "mysql:8.4",
+            "polling",
+            &["--sql-mode=ANSI_QUOTES,PAD_CHAR_TO_FULL_LENGTH"][..],
+        ),
+    ] {
+        let mysql = MysqlContainer::start_image(image, true, options)
+            .unwrap_or_else(|error| panic!("{image}: {error}"));
+        let mut sql = "SET time_zone = '+00:00', sql_mode = '';\
+             CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%';"
+            .to_owned();
+        for table in 0..TABLES {
+            write!(
+                sql,
+                "CREATE TABLE labels_{table} (id INT PRIMARY KEY, label VARCHAR(40), \
+                   kind ENUM('alpha','\u{3b2}eta'), code CHAR(5), \
+                   updated_at TIMESTAMP NOT NULL DEFAULT '2024-07-01 12:00:00') \
+                   DEFAULT CHARACTER SET utf8mb4;\
+                 INSERT INTO labels_{table} VALUES \
+                   (1,'\u{65e5}\u{672c} \u{1f642}','\u{3b2}eta','ab','2024-07-01 12:00:00');"
+            )
+            .expect("write to a string");
+        }
+        mysql
+            .query_batch(&sql)
+            .unwrap_or_else(|error| panic!("{image}: {error}"));
+        let data = tempfile::tempdir().expect("API data directory");
+        let metadata_path = data.path().join("pintail-meta.db");
+        let state = pintail_api::ApiState::new(
+            data.path(),
+            &metadata_path,
+            b"test-jwt-secret-with-enough-entropy",
+            &"42".repeat(32),
+        )
+        .expect("configured API state");
+        let app = pintail_api::router_with_state(state.clone());
+        let post = |path: String, authorization: Option<String>, body: Value| {
+            let app = app.clone();
+            async move {
+                json_response(
+                    request(
+                        &app,
+                        Method::POST,
+                        &path,
+                        authorization.as_deref(),
+                        Some(body),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        let setup = post(
+            "/api/auth/setup".to_owned(),
+            None,
+            json!({"email": "admin@example.com", "password": "correct horse battery"}),
+        )
+        .await;
+        let authorization = format!("Bearer {}", setup["token"].as_str().expect("setup token"));
+        let created = post(
+            "/api/databases".to_owned(),
+            Some(authorization.clone()),
+            json!({"name": "analytics", "dsn": mysql.dsn(), "mode": mode}),
+        )
+        .await;
+        let database_id = created["id"].as_str().expect("database ID").to_owned();
+        let probed = request(
+            &app,
+            Method::GET,
+            &format!("/api/databases/{database_id}/probe"),
+            Some(&authorization),
+            None,
+        )
+        .await;
+        assert_eq!(probed.status(), StatusCode::OK);
+        let agrees = options[0].starts_with("--sql-mode");
+        if !agrees {
+            // An earlier release's copy, cut short with a chunk stored. What
+            // it read in is not known here: the copy may not go on from it.
+            let mut metadata = MetaStore::open(&metadata_path).expect("metadata");
+            let (table, chunk) = ("labels_5", "chunk-00000000000000000000");
+            metadata
+                .upsert_snapshot_table(&database_id, table, Some("[\"id\"]"), Some("[\"id\"]"))
+                .expect("the table");
+            metadata
+                .start_snapshot_chunk(&database_id, table, chunk, None, Some("[{\"int\":1}]"))
+                .expect("a chunk");
+            metadata
+                .complete_snapshot_chunk(&database_id, table, chunk, 1)
+                .expect("a stored chunk");
+            // And a table the source has made since that release's probe: the
+            // copy that starts again takes a position after its CREATE.
+            mysql
+                .query_batch(
+                    "CREATE TABLE since LIKE labels_0; INSERT INTO since SELECT * FROM labels_0;",
+                )
+                .unwrap_or_else(|error| panic!("{image}: {error}"));
+        }
+        // The second copy meets connections and shapes the first one used.
+        for force in [false, true] {
+            let run = post(
+                format!("/api/databases/{database_id}/snapshot"),
+                Some(authorization.clone()),
+                json!({"force": force}),
+            )
+            .await;
+            let run = run["run_id"].as_str().expect("snapshot run").to_owned();
+            wait_for_run(&app, &authorization, &database_id, &run, "completed").await;
+            let mut copied = (0..TABLES)
+                .map(|table| format!("labels_{table}"))
+                .collect::<Vec<_>>();
+            if !agrees {
+                copied.push("since".to_owned());
+            }
+            for table in copied {
+                let answer = post(
+                    "/api/query".to_owned(),
+                    Some(authorization.clone()),
+                    json!({"db": database_id, "sql": format!("SELECT label, kind, code, updated_at FROM {table}"), "time_zone": "+00:00"}),
+                )
+                .await;
+                if answer["rows"] != expected {
+                    wrong.push(format!(
+                        "{image} {options:?} {table} force {force}: {answer}"
+                    ));
+                }
+            }
+        }
+        // And a change since, streamed or polled, beside the copied rows.
+        mysql
+            .query_batch(
+                "SET time_zone = '+00:00', sql_mode = '';\
+                 UPDATE labels_0 SET code = 'cd';\
+                 INSERT INTO labels_1 SELECT 2, label, kind, code, updated_at FROM labels_2;\
+                 INSERT INTO labels_3 SELECT 2, label, kind, code, updated_at FROM labels_2;",
+            )
+            .unwrap_or_else(|error| panic!("{image}: {error}"));
+        // One table as an earlier release would have left its copy.
+        let earlier = |sql: &str| {
+            rusqlite::Connection::open(&metadata_path)
+                .expect("metadata")
+                .execute(sql, [])
+                .expect(sql)
+        };
+        earlier("UPDATE tables SET copy_generation = 1 WHERE name = 'labels_2'");
+        let (shutdown, _) = tokio::sync::broadcast::channel(1);
+        let supervisor = pintail_api::spawn_supervisor(state, shutdown.subscribe());
+        let row = &expected[0];
+        let mut changed = row.clone();
+        changed[2] = json!("cd");
+        let later = json!([[changed], [row, row], [row, row]]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut answers = Vec::new();
+            for table in [0, 1, 3] {
+                let answer = post(
+                    "/api/query".to_owned(),
+                    Some(authorization.clone()),
+                    json!({"db": database_id, "sql": format!("SELECT label, kind, code, updated_at FROM labels_{table}"), "time_zone": "+00:00"}),
+                )
+                .await;
+                answers.push(answer["rows"].clone());
+            }
+            let answers = Value::Array(answers);
+            if answers == later {
+                break;
+            }
+            if tokio::time::Instant::now() > deadline {
+                wrong.push(format!("{image} {options:?} {mode} afterwards: {answers}"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        shutdown.send(()).expect("stop the supervisor");
+        tokio::time::timeout(Duration::from_secs(30), supervisor)
+            .await
+            .expect("supervisor shutdown timeout")
+            .expect("supervisor task");
+        if mode == "polling" {
+            // The cursor is left where an earlier release would read it right.
+            let state = MetaStore::open(&metadata_path)
+                .expect("metadata")
+                .poll_state(&database_id, "labels_1")
+                .expect("poll state")
+                .expect("polled");
+            assert_eq!(state.cursor_json.is_some(), agrees, "{image} {options:?}");
+        } else {
+            // The advice is about the copy that was made: another way to the
+            // source does not take it back.
+            for another_dsn in [false, true] {
+                if another_dsn {
+                    let updated = request(
+                        &app,
+                        Method::PUT,
+                        &format!("/api/databases/{database_id}"),
+                        Some(&authorization),
+                        Some(json!({"name": "analytics", "dsn": mysql.dsn(), "mode": mode})),
+                    )
+                    .await;
+                    assert_eq!(updated.status(), StatusCode::OK);
+                }
+                let status = json_response(
+                    request(
+                        &app,
+                        Method::GET,
+                        &format!("/api/databases/{database_id}/snapshot/status"),
+                        Some(&authorization),
+                        None,
+                    )
+                    .await,
+                )
+                .await;
+                let advised = status["tables"]
+                    .as_array()
+                    .expect("tables")
+                    .iter()
+                    .filter(|table| !table["resync_advised"].is_null())
+                    .map(|table| table["name"].clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(advised, ["labels_2"], "{status}");
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 /// A snapshot asked of a database that already replicates copies only the
@@ -1695,6 +1983,253 @@ async fn json_response(response: Response) -> Value {
         .to_bytes();
     serde_json::from_slice(&bytes)
         .unwrap_or_else(|error| panic!("{status} did not return JSON: {error}"))
+}
+
+/// A first copy that an earlier release cut short, one table of it whole and
+/// one begun, and whose next attempt fails: before it has begun, and with its
+/// stores already emptied. What the earlier release stored is planted by
+/// moving the source away from it with no event in the log.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_first_copy_that_fails_again_after_an_upgrade_ends_right() {
+    let mut wrong = Vec::new();
+    for mode in ["polling", "cdc"] {
+        for emptied in [false, true] {
+            let mysql =
+                MysqlContainer::start_image("mysql:8.4", true, &["--default-time-zone=+05:30"][..])
+                    .unwrap_or_else(|error| panic!("{error}"));
+            mysql
+                .query_batch(
+                    "SET time_zone = '+00:00';\
+                     CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+                     GRANT SELECT, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%';\
+                     CREATE TABLE a_whole (id INT PRIMARY KEY, at TIMESTAMP NOT NULL, \
+                       updated_at TIMESTAMP NOT NULL);\
+                     INSERT INTO a_whole VALUES (1,'2026-07-01 05:30:00','2026-07-01 05:30:00'),\
+                       (2,'2026-07-01 06:30:00','2026-07-01 06:30:00');\
+                     CREATE TABLE begun LIKE a_whole; INSERT INTO begun SELECT * FROM a_whole;\
+                     CREATE TABLE plain (id INT PRIMARY KEY, at TIMESTAMP NOT NULL);\
+                     INSERT INTO plain SELECT id, at FROM a_whole;",
+                )
+                .expect("source schema");
+            let data = tempfile::tempdir().expect("API data directory");
+            let metadata_path = data.path().join("pintail-meta.db");
+            let state = pintail_api::ApiState::new(
+                data.path(),
+                &metadata_path,
+                b"test-jwt-secret-with-enough-entropy",
+                &"42".repeat(32),
+            )
+            .expect("configured API state");
+            let app = pintail_api::router_with_state(state.clone());
+            let send = |method: Method, path: String, authorization: Option<String>, body| {
+                let app = app.clone();
+                async move {
+                    json_response(
+                        request(&app, method, &path, authorization.as_deref(), body).await,
+                    )
+                    .await
+                }
+            };
+            let setup = send(
+                Method::POST,
+                "/api/auth/setup".to_owned(),
+                None,
+                Some(json!({"email": "admin@example.com", "password": "correct horse battery"})),
+            )
+            .await;
+            let authorization = format!("Bearer {}", setup["token"].as_str().expect("token"));
+            let auth = || Some(authorization.clone());
+            let created = send(
+                Method::POST,
+                "/api/databases".to_owned(),
+                auth(),
+                Some(json!({"name": "analytics", "dsn": mysql.dsn(), "mode": mode})),
+            )
+            .await;
+            let id = created["id"].as_str().expect("database ID").to_owned();
+            send(
+                Method::GET,
+                format!("/api/databases/{id}/probe"),
+                auth(),
+                None,
+            )
+            .await;
+            let snapshot = || {
+                send(
+                    Method::POST,
+                    format!("/api/databases/{id}/snapshot"),
+                    auth(),
+                    Some(json!({"force": false})),
+                )
+            };
+            let run = snapshot().await["run_id"].as_str().expect("run").to_owned();
+            wait_for_run(&app, &authorization, &id, &run, "completed").await;
+            // As the earlier release left it: the values five and a half
+            // hours late, one table whole, one with a chunk stored.
+            mysql
+                .query_batch(
+                    "SET sql_log_bin = 0; UPDATE a_whole SET at = at - INTERVAL 330 MINUTE, \
+                       updated_at = updated_at - INTERVAL 330 MINUTE;\
+                     UPDATE begun SET at = at - INTERVAL 330 MINUTE, \
+                       updated_at = updated_at - INTERVAL 330 MINUTE;\
+                     UPDATE plain SET at = at - INTERVAL 330 MINUTE;",
+                )
+                .expect("the source's own values");
+            {
+                let meta = rusqlite::Connection::open(&metadata_path).expect("metadata");
+                for sql in [
+                    "UPDATE databases SET state = 'probed'",
+                    "UPDATE tables SET copy_generation = 1",
+                    "UPDATE tables SET state = 'snapshotting', copy_complete = 0, copy_pending = 1 \
+                       WHERE name = 'begun'",
+                    "DELETE FROM poll_states",
+                ] {
+                    meta.execute(sql, []).expect(sql);
+                }
+            }
+            // The next attempt, which the process makes by itself, fails.
+            if !emptied {
+                mysql
+                    .query_batch("ALTER USER 'pintail'@'%' ACCOUNT LOCK;")
+                    .expect("lock the account");
+            }
+            let holder = if emptied {
+                let mut root = mysql_async::Conn::from_url(
+                    mysql
+                        .dsn()
+                        .replace("pintail:pintail@", "root:pintail-root@"),
+                )
+                .await
+                .expect("root connection");
+                root.query_drop("LOCK TABLES begun WRITE")
+                    .await
+                    .expect("lock");
+                Some(root)
+            } else {
+                None
+            };
+            let (shutdown, _) = tokio::sync::broadcast::channel(1);
+            let supervisor = pintail_api::spawn_supervisor(state, shutdown.subscribe());
+            let mut begun = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+            loop {
+                let state = rusqlite::Connection::open(&metadata_path)
+                    .expect("metadata")
+                    .query_row("SELECT state FROM databases", [], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .expect("the database");
+                if state == "error" {
+                    assert_eq!(begun, emptied, "{mode}: where it failed");
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{mode} {emptied}: {state}"
+                );
+                // The copy's own read of the table, not the probe's count.
+                if emptied {
+                    let waiting = mysql
+                        .query_batch(
+                            "SELECT id FROM information_schema.processlist WHERE user = 'pintail' \
+                               AND state LIKE 'Waiting for table%' \
+                               AND info LIKE 'SELECT%`begun`%' AND info NOT LIKE '%COUNT(%';",
+                        )
+                        .expect("connections");
+                    for connection in waiting.lines() {
+                        begun = true;
+                        let _ = mysql.query_batch(&format!("KILL {connection};"));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if let Some(root) = holder {
+                root.disconnect().await.expect("give the lock up");
+            }
+            if !emptied {
+                mysql
+                    .query_batch("ALTER USER 'pintail'@'%' ACCOUNT UNLOCK;")
+                    .expect("unlock the account");
+            }
+            // Then it is left to itself, and a row changes.
+            mysql
+                .query_batch(
+                    "SET time_zone = '+00:00'; INSERT INTO a_whole VALUES (3,NOW(),NOW());\
+                     INSERT INTO begun VALUES (3,NOW(),NOW()); INSERT INTO plain VALUES (3,NOW());",
+                )
+                .expect("a change");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                let mut differ = Vec::new();
+                for table in ["a_whole", "begun", "plain"] {
+                    let source = mysql
+                        .query_batch(&format!(
+                            "SET time_zone = '+00:00'; SELECT CONCAT(id, ' ', at) FROM {table} ORDER BY id;"
+                        ))
+                        .expect("source rows");
+                    let answer = send(
+                        Method::POST,
+                        "/api/query".to_owned(),
+                        auth(),
+                        Some(json!({"db": id, "time_zone": "+00:00",
+                            "sql": format!("SELECT CONCAT(id, ' ', at) FROM {table} ORDER BY id")})),
+                    )
+                    .await;
+                    let rows = answer["rows"].as_array().map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| row[0].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                    if rows.as_deref() != Some(source.trim_end()) {
+                        differ.push(format!("{table}: {answer}"));
+                    }
+                }
+                let status = send(
+                    Method::GET,
+                    format!("/api/databases/{id}/snapshot/status"),
+                    auth(),
+                    None,
+                )
+                .await;
+                // Under change capture a table copied whole before the
+                // upgrade keeps its rows, and is named until a new copy.
+                differ.retain(|table| {
+                    !status["tables"].as_array().is_some_and(|tables| {
+                        mode == "cdc"
+                            && tables.iter().any(|entry| {
+                                !entry["resync_advised"].is_null()
+                                    && entry["name"]
+                                        .as_str()
+                                        .is_some_and(|name| table.starts_with(name))
+                            })
+                    })
+                });
+                let live = status["state"]
+                    == if mode == "cdc" {
+                        "streaming"
+                    } else {
+                        "polling"
+                    };
+                if differ.is_empty() && live {
+                    break;
+                }
+                if tokio::time::Instant::now() > deadline {
+                    wrong.push(format!("{mode} emptied {emptied}: {differ:?} {status}"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            shutdown.send(()).expect("stop the supervisor");
+            tokio::time::timeout(Duration::from_secs(30), supervisor)
+                .await
+                .expect("supervisor shutdown timeout")
+                .expect("supervisor task");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 async fn wait_for_run(

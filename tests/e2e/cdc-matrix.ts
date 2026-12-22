@@ -50,8 +50,9 @@ const LEGS: Leg[] = [
     args: [...MYSQL_BASE, '--binlog-row-image=MINIMAL'] },
   { name: 'mysql80-gtid', image: 'mysql:8.0', flavor: 'mysql', cdc: true, collation: 'utf8mb4_0900_ai_ci',
     args: [...MYSQL_BASE, '--gtid-mode=ON', '--enforce-gtid-consistency=ON', '--binlog-row-image=FULL'] },
+  // As it comes: a session starts in latin1, and here not in UTC either.
   { name: 'mysql57', image: 'mysql:5.7', flavor: 'mysql', cdc: true, collation: 'utf8mb4_general_ci',
-    args: [...MYSQL_BASE, '--binlog-row-image=FULL', '--character-set-server=utf8mb4', '--collation-server=utf8mb4_general_ci'] },
+    args: [...MYSQL_BASE.slice(0, -1), '--default-time-zone=+05:30', '--binlog-row-image=FULL'] },
   { name: 'mariadb114', image: 'mariadb:11.4', flavor: 'mariadb', cdc: true, collation: 'utf8mb4_general_ci',
     args: ['--server-id=972', '--log-bin=mysql-bin', '--binlog-format=ROW', '--binlog-row-image=FULL', '--default-time-zone=+00:00'] },
   { name: 'mariadb106', image: 'mariadb:10.6', flavor: 'mariadb', cdc: true, collation: 'utf8mb4_general_ci',
@@ -173,7 +174,7 @@ function tables(leg: Leg): { ddl: string[]; tables: Table[] } {
 // Source and mirror
 
 async function textConnection(options: mysql.ConnectionOptions) {
-  return mysql.createConnection({
+  const connection = await mysql.createConnection({
     ...options,
     supportBigNumbers: true,
     bigNumberStrings: true,
@@ -189,6 +190,9 @@ async function textConnection(options: mysql.ConnectionOptions) {
         : buffer.toString('utf8')
     },
   })
+  // Both sides, whatever zone the source starts a session in.
+  await connection.query("SET time_zone = '+00:00'")
+  return connection
 }
 
 class Mirror {

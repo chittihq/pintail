@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::Utc;
-use mysql_async::{Pool, prelude::Queryable as _};
+use mysql_async::prelude::Queryable as _;
 use pintail_meta::{DatabaseRecord, DatabaseUpdate};
 use pintail_probe::{RecommendedMode, probe};
 use serde::{Deserialize, Serialize};
@@ -514,9 +514,9 @@ pub(crate) async fn test_connection(
     principal.authorize_database(&id)?;
     let record = load_database(&state, &principal, &id)?;
     let dsn = state.decrypt_dsn(&record.encrypted_dsn)?;
-    let opts = crate::dsn::source_opts(&dsn)
-        .map_err(|error| ApiError::bad_request(format!("invalid MySQL DSN: {error}")))?;
-    let pool = Pool::new(opts);
+    let pool = crate::dsn::source_pool(&dsn)
+        .await
+        .map_err(ApiError::bad_request)?;
     let mut connection = pool.get_conn().await.map_err(ApiError::internal)?;
     let version: Option<String> = connection
         .query_first("SELECT @@version")
@@ -546,9 +546,9 @@ pub(crate) async fn probe_database(
         ));
     }
     let dsn = state.decrypt_dsn(&record.encrypted_dsn)?;
-    let opts = crate::dsn::source_opts(&dsn)
-        .map_err(|error| ApiError::bad_request(format!("invalid MySQL DSN: {error}")))?;
-    let pool = Pool::new(opts);
+    let pool = crate::dsn::source_pool(&dsn)
+        .await
+        .map_err(ApiError::bad_request)?;
     let report = probe(&pool, &record.name)
         .await
         .map_err(ApiError::internal)?;

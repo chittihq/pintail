@@ -29,6 +29,13 @@
 //! schema has a `NOT NULL` column with no recorded fill that its first
 //! recorded schema lacked, and a published segment holds a live row that
 //! reads NULL for it. A resync stores the source's values, which clears it.
+//!
+//! A third is the copy's own. Before copy generation 2 a source was read in
+//! the time zone and character set its server starts a session in: where
+//! that is not UTC a copied `TIMESTAMP` is off by the difference, and where
+//! it is not utf8mb4 a copied text can hold `?` for what the set lacks. The
+//! source is asked once after the upgrade; polling compares its tables in
+//! full by itself, so only change capture is advised.
 
 use std::path::Path;
 
@@ -43,6 +50,12 @@ const FIXED_IN: &str = "0.1.7-rc3";
 /// place.
 const FILL_RECORDED_IN: &str = "0.1.8";
 
+/// The copy generation from which a stream's values are decoded right.
+const DECODED_RIGHT: u32 = 1;
+
+/// The copy generation from which a source is read in UTC and utf8mb4.
+const READ_RIGHT: u32 = 2;
+
 /// One decoding defect a column's declared type exposed it to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,9 +67,17 @@ pub(crate) enum ValueDefect {
     /// A `NOT NULL` column added in place before fills were recorded: rows
     /// stored before it read NULL instead of the type's implicit value.
     NotNullReadAsNull,
+    /// A `TIMESTAMP` copied in the source's own time zone.
+    CopiedInServerZone,
+    /// Text copied in the source's own character set.
+    CopiedInServerCharset,
 }
 
 impl ValueDefect {
+    const fn copied(self) -> bool {
+        matches!(self, Self::CopiedInServerZone | Self::CopiedInServerCharset)
+    }
+
     fn of(column: &SourceColumn) -> Option<Self> {
         if column.mysql_data_type.eq_ignore_ascii_case("mediumint") {
             let unsigned = column
@@ -76,6 +97,8 @@ impl ValueDefect {
             Self::NegativeMediumint => "signed MEDIUMINT",
             Self::BinaryTrailingZeros => "BINARY(n)",
             Self::NotNullReadAsNull => "NOT NULL, added in place",
+            Self::CopiedInServerZone => "TIMESTAMP",
+            Self::CopiedInServerCharset => "text",
         }
     }
 
@@ -84,11 +107,17 @@ impl ValueDefect {
             Self::NegativeMediumint => "a negative signed MEDIUMINT was stored 16777216 too high",
             Self::BinaryTrailingZeros => "a BINARY(n) value lost its trailing zero bytes",
             Self::NotNullReadAsNull => "",
+            Self::CopiedInServerZone => {
+                "a TIMESTAMP was stored in the source's time zone instead of UTC"
+            }
+            Self::CopiedInServerCharset => {
+                "a character the source's default character set lacks was stored as ?"
+            }
         }
     }
 
     const fn streamed(self) -> bool {
-        !matches!(self, Self::NotNullReadAsNull)
+        matches!(self, Self::NegativeMediumint | Self::BinaryTrailingZeros)
     }
 }
 
@@ -118,12 +147,17 @@ pub(crate) struct ResyncAdvice {
 impl SuspectTable {
     pub(crate) fn advice(&self) -> ResyncAdvice {
         let streamed = self.columns.iter().any(|column| column.defect.streamed());
-        let unfilled = self.columns.iter().any(|column| !column.defect.streamed());
+        let copied = self.columns.iter().any(|column| column.defect.copied());
+        let unfilled = self
+            .columns
+            .iter()
+            .any(|column| column.defect == ValueDefect::NotNullReadAsNull);
         ResyncAdvice {
-            reason: match (streamed, unfilled) {
-                (true, false) => "stream_values_before_decoder_fixes",
-                (false, _) => "added_column_read_as_null",
-                (true, true) => "values_stored_wrong_before_upgrade",
+            reason: match (streamed, unfilled, copied) {
+                (true, false, false) => "stream_values_before_decoder_fixes",
+                (false, false, true) => "copied_in_the_sources_own_defaults",
+                (false, _, false) => "added_column_read_as_null",
+                _ => "values_stored_wrong_before_upgrade",
             },
             columns: self.columns.clone(),
         }
@@ -151,7 +185,23 @@ impl SuspectTable {
                 effects.join("; ")
             ));
         }
-        if self.columns.iter().any(|column| !column.defect.streamed()) {
+        let mut copied = Vec::new();
+        for column in &self.columns {
+            if column.defect.copied() && !copied.contains(&column.defect.effect()) {
+                copied.push(column.defect.effect());
+            }
+        }
+        if !copied.is_empty() {
+            causes.push(format!(
+                "rows copied by a binary older than {FILL_RECORDED_IN} may be stored wrong ({})",
+                copied.join("; ")
+            ));
+        }
+        if self
+            .columns
+            .iter()
+            .any(|column| column.defect == ValueDefect::NotNullReadAsNull)
+        {
             causes.push(format!(
                 "rows the source held when a NOT NULL column was added without a default \
                  hold the type's implicit value there (0, the empty string, the zero date), \
@@ -205,6 +255,10 @@ pub(crate) fn suspect_tables(
     let mut probe: Option<Option<ProbeReport>> = None;
     let root = data_dir.join("databases").join(&database.id).join("tables");
     let mut suspects = Vec::new();
+    // Until the source has been asked nothing is known, and nothing said.
+    let recorded = metadata
+        .setting(&defaults_key(&database.id))?
+        .unwrap_or_else(|| "agree".to_owned());
     for table in metadata.tables(&database.id)? {
         if !may_hold_wrong_values(&table) {
             continue;
@@ -212,21 +266,14 @@ pub(crate) fn suspect_tables(
         let directory = crate::snapshot::table_directory(&root, &table.name);
         let history = metadata.schema_history(&database.id, &table.name)?;
         let mut affected = unfilled_columns_read_as_null(&history, &directory);
-        if !may_hold_stream_values(&table) {
-            if !affected.is_empty() {
-                suspects.push(SuspectTable {
-                    database_id: database.id.clone(),
-                    database_name: database.name.clone(),
-                    table: table.name,
-                    columns: affected,
-                });
-            }
-            continue;
-        }
+        let read_otherwise = recorded != "agree" && table.copy_generation < READ_RIGHT;
         let columns = match history.last() {
+            _ if !may_hold_stream_values(&table) && !read_otherwise => Some(Vec::new()),
             // The status page asks this on every refresh: a schema that
             // names neither type anywhere is not decoded at all.
-            Some(record) if !mentions_affected_type(&record.columns_json) => Some(Vec::new()),
+            Some(record) if !read_otherwise && !mentions_affected_type(&record.columns_json) => {
+                Some(Vec::new())
+            }
             Some(record) => serde_json::from_str::<Vec<SourceColumn>>(&record.columns_json).ok(),
             None => probe
                 .get_or_insert_with(|| {
@@ -244,9 +291,11 @@ pub(crate) fn suspect_tables(
                         .map(|source| source.columns.clone())
                 }),
         };
+        let columns = columns.unwrap_or_default();
+        affected.extend(columns_copied_in(&recorded, &columns));
         let streamed = columns
-            .unwrap_or_default()
             .into_iter()
+            .filter(|_| may_hold_stream_values(&table))
             .filter_map(|column| {
                 ValueDefect::of(&column).map(|defect| AffectedColumn {
                     name: column.name,
@@ -291,7 +340,93 @@ fn may_hold_wrong_values(table: &TableRecord) -> bool {
 /// Whether a table's rows may include ones a stream decoded before the
 /// fixes, as far as its control-plane record can say.
 fn may_hold_stream_values(table: &TableRecord) -> bool {
-    table.copy_generation < pintail_meta::COPY_GENERATION
+    table.copy_generation < DECODED_RIGHT
+}
+
+fn defaults_key(database_id: &str) -> String {
+    format!("source_defaults:{database_id}")
+}
+
+/// The columns of a table copied by an older binary that its source's own
+/// defaults, as recorded after the upgrade, can have changed.
+fn columns_copied_in(recorded: &str, columns: &[SourceColumn]) -> Vec<AffectedColumn> {
+    let (zone, charset) = recorded.split_once(',').unwrap_or((recorded, ""));
+    columns
+        .iter()
+        .filter_map(|column| {
+            let defect = if zone == "zone"
+                && column.mysql_data_type.eq_ignore_ascii_case("timestamp")
+            {
+                ValueDefect::CopiedInServerZone
+            } else if !charset.is_empty()
+                && (column.mysql_data_type.eq_ignore_ascii_case("json")
+                    || column
+                        .character_set
+                        .as_deref()
+                        // A set holds every character of its own columns.
+                        .is_some_and(|set| {
+                            !set.eq_ignore_ascii_case("ascii") && !set.eq_ignore_ascii_case(charset)
+                        }))
+            {
+                ValueDefect::CopiedInServerCharset
+            } else {
+                return None;
+            };
+            Some(AffectedColumn {
+                name: column.name.clone(),
+                defect,
+            })
+        })
+        .collect()
+}
+
+/// Whether [`settle_after_upgrade`] has been done for a database.
+///
+/// # Errors
+///
+/// Returns an error when the metadata cannot be read.
+pub(crate) fn asked_after_upgrade(metadata: &MetaStore, database_id: &str) -> anyhow::Result<bool> {
+    Ok(metadata.setting(&defaults_key(database_id))?.is_some())
+}
+
+/// Records what a source's own defaults are, the first time a binary that
+/// no longer reads in them sees it, and names the tables an older one may
+/// have copied wrong. Said once; the table status goes on saying it.
+///
+/// # Errors
+///
+/// Returns an error when the metadata cannot be read or written.
+pub(crate) fn settle_after_upgrade(
+    data_dir: &Path,
+    metadata: &MetaStore,
+    database: &DatabaseRecord,
+    defaults: &crate::dsn::SourceDefaults,
+) -> anyhow::Result<()> {
+    if asked_after_upgrade(metadata, &database.id)? {
+        return Ok(());
+    }
+    let recorded = if defaults.agree() {
+        "agree".to_owned()
+    } else {
+        format!(
+            "{},{}",
+            if defaults.other_zone { "zone" } else { "" },
+            defaults.other_charset.as_deref().unwrap_or_default()
+        )
+    };
+    metadata.set_setting(&defaults_key(&database.id), &recorded)?;
+    let suspects = suspect_tables(data_dir, metadata, database);
+    if suspects.is_err() {
+        // Said by the next cycle instead.
+        metadata.delete_setting(&defaults_key(&database.id))?;
+    }
+    for mut suspect in suspects? {
+        suspect.columns.retain(|column| column.defect.copied());
+        if !suspect.columns.is_empty() {
+            pintail_log::log_warn!("{}", suspect.warning());
+        }
+    }
+    Ok(())
 }
 
 /// The `NOT NULL` columns of the table's current schema that its first
@@ -357,10 +492,13 @@ pub(crate) fn warn_at_startup(data_dir: &Path, metadata: &MetaStore) -> usize {
     for database in databases {
         match suspect_tables(data_dir, metadata, &database) {
             Ok(suspects) => {
-                for suspect in &suspects {
-                    pintail_log::log_warn!("{}", suspect.warning());
+                for mut suspect in suspects {
+                    suspect.columns.retain(|column| !column.defect.copied());
+                    if !suspect.columns.is_empty() {
+                        pintail_log::log_warn!("{}", suspect.warning());
+                        count += 1;
+                    }
                 }
-                count += suspects.len();
             }
             Err(error) => pintail_log::log_error!(
                 database = &database.id;
@@ -556,6 +694,78 @@ mod tests {
         // Changes applied after it were decoded by this binary.
         fixture.stream_change("ledger");
         assert!(fixture.suspects().is_empty());
+        assert_eq!(
+            warn_at_startup(fixture.directory.path(), &fixture.metadata),
+            0
+        );
+    }
+
+    /// The source is asked once after the upgrade. A table this binary
+    /// copied, and a column that reads the same either way, is not named.
+    #[test]
+    fn tables_copied_in_the_sources_own_defaults_are_advised_once() {
+        let fixture = Fixture::new();
+        let mut label = column(2, "label", "varchar", "varchar(40)");
+        label.character_set = Some("utf8mb4".to_owned());
+        let mut code = column(6, "code", "varchar", "varchar(8)");
+        code.character_set = Some("latin1".to_owned());
+        let columns = [
+            column(1, "id", "bigint", "bigint"),
+            label,
+            column(3, "at", "timestamp", "timestamp"),
+            column(4, "day", "datetime", "datetime"),
+            column(5, "payload", "json", "json"),
+            // On a latin1 source a latin1 column lost nothing.
+            code,
+        ];
+        for table in ["ledger", "recent"] {
+            fixture.copy(table, &columns);
+        }
+        rusqlite::Connection::open(fixture.directory.path().join("pintail-meta.db"))
+            .unwrap()
+            .execute(
+                "UPDATE tables SET copy_generation = 1 WHERE name = 'ledger'",
+                [],
+            )
+            .unwrap();
+        // Not asked yet: nothing is claimed.
+        assert!(fixture.suspects().is_empty());
+        let database = fixture.metadata.database(DB).unwrap().unwrap();
+        let advise = |other_zone, other_charset: bool| {
+            settle_after_upgrade(
+                fixture.directory.path(),
+                &fixture.metadata,
+                &database,
+                &crate::dsn::SourceDefaults {
+                    other_zone,
+                    other_charset: other_charset.then(|| "latin1".to_owned()),
+                },
+            )
+            .unwrap();
+            fixture.suspects()
+        };
+        let suspects = advise(true, true);
+        assert_eq!(suspects.len(), 1);
+        assert_eq!(suspects[0].table, "ledger");
+        assert_eq!(
+            suspects[0]
+                .columns
+                .iter()
+                .map(|column| (column.name.as_str(), column.defect))
+                .collect::<Vec<_>>(),
+            [
+                ("label", ValueDefect::CopiedInServerCharset),
+                ("at", ValueDefect::CopiedInServerZone),
+                ("payload", ValueDefect::CopiedInServerCharset),
+            ]
+        );
+        assert_eq!(
+            suspects[0].advice().reason,
+            "copied_in_the_sources_own_defaults"
+        );
+        // The first answer stands: what the source is set to later is not
+        // what the table was copied in. And a start does not repeat it.
+        assert_eq!(advise(false, false), suspects);
         assert_eq!(
             warn_at_startup(fixture.directory.path(), &fixture.metadata),
             0

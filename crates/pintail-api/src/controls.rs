@@ -421,7 +421,7 @@ async fn run_table_resnapshot_job(
     let dsn = state
         .decrypt_dsn(&database.encrypted_dsn)
         .map_err(display)?;
-    let pool = Pool::new(crate::dsn::source_opts(&dsn)?);
+    let pool = crate::dsn::source_pool(&dsn).await?;
     let report = refreshed_probe(state, database_id, &pool, &database.name).await?;
     let mut source = report
         .tables
@@ -830,7 +830,8 @@ pub(crate) async fn run_reconcile_job(
     let dsn = state
         .decrypt_dsn(&database.encrypted_dsn)
         .map_err(display)?;
-    let pool = Pool::new(crate::dsn::source_opts(&dsn)?);
+    let pool = crate::dsn::source_pool(&dsn).await?;
+    let defaults = crate::dsn::source_defaults(&dsn).await?;
     let report = refreshed_probe(state, database_id, &pool, &database.name).await?;
     let source = report
         .tables
@@ -877,6 +878,9 @@ pub(crate) async fn run_reconcile_job(
             let options = PollOptions {
                 force: true,
                 reconcile: true,
+                source_defaults_agree: defaults
+                    .as_ref()
+                    .is_some_and(crate::dsn::SourceDefaults::agree),
                 ..PollOptions::default()
             };
             let polled = run_poll_cycle(
@@ -1078,7 +1082,9 @@ async fn remove_absent_table(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("database does not exist"))?;
     let dsn = state.decrypt_dsn(&database.encrypted_dsn)?;
-    let pool = Pool::new(crate::dsn::source_opts(&dsn).map_err(ApiError::bad_request)?);
+    let pool = crate::dsn::source_pool(&dsn)
+        .await
+        .map_err(ApiError::bad_request)?;
     let report = refreshed_probe(state, database_id, &pool, &database.name).await;
     let _ = pool.disconnect().await;
     let report = report.map_err(|error| {

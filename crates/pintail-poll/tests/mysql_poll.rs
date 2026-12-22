@@ -27,6 +27,10 @@ struct MysqlContainer {
 
 impl MysqlContainer {
     fn start() -> Result<Self, String> {
+        Self::start_in("+00:00")
+    }
+
+    fn start_in(time_zone: &str) -> Result<Self, String> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| error.to_string())?
@@ -48,7 +52,7 @@ impl MysqlContainer {
                 "MYSQL_DATABASE=app",
                 "mysql:8.4",
                 "--skip-log-bin",
-                "--default-time-zone=+00:00",
+                &format!("--default-time-zone={time_zone}"),
                 "--sql-mode=NO_ENGINE_SUBSTITUTION",
             ]),
             "start polling source",
@@ -554,6 +558,164 @@ fn with_child_row(target: PollTarget, (id, parent): (u64, u64), version: u64) ->
     let store = TableStore::open(directory, schema, StoreOptions::default()).expect("reopen");
     assert!(store.has_unsynced_rows());
     PollTarget::new(source, store).expect("target")
+}
+
+/// A release before 0.1.8 read a source in the server's own time zone, and
+/// left its cursor in it. East of UTC that cursor is hours ahead: what
+/// changed while the mirror was being upgraded lies behind it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_cursor_left_in_the_servers_time_zone_passes_over_nothing() {
+    let mysql = MysqlContainer::start_in("+05:30").unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "SET time_zone = '+00:00';\
+             CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE notes (id INT PRIMARY KEY, body VARCHAR(20), updated_at TIMESTAMP NOT NULL);\
+             CREATE TABLE plain (id INT PRIMARY KEY, at TIMESTAMP NULL);\
+             INSERT INTO notes VALUES (1,'one','2026-07-01 10:00:00'),(2,'two','2026-07-01 11:00:00');\
+             INSERT INTO plain VALUES (1,'2026-07-01 10:00:00');",
+        )
+        .expect("polling schema");
+    let before = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let now = Pool::new(
+        mysql_async::OptsBuilder::from_opts(Opts::from_url(&mysql.dsn()).expect("DSN"))
+            .setup(vec!["SET NAMES utf8mb4, time_zone = '+00:00'"]),
+    );
+    let report = probe(&now, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    MetaStore::open(&metadata_path)
+        .expect("metadata")
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let targets = report
+        .tables
+        .iter()
+        .map(|source| {
+            let store = TableStore::open(
+                workspace.path().join(&source.name),
+                source.table_schema().expect("schema"),
+                StoreOptions::default(),
+            )
+            .expect("store");
+            MetaStore::open(&metadata_path)
+                .expect("metadata")
+                .upsert_snapshot_table(DATABASE_ID, &source.name, None, None)
+                .expect("register the table");
+            PollTarget::new(source.clone(), store).expect("target")
+        })
+        .collect();
+    let cycle = |pool: Pool, targets, source_defaults_agree| {
+        let (metadata_path, report) = (metadata_path.clone(), report.clone());
+        async move {
+            let options = PollOptions {
+                source_defaults_agree,
+                ..PollOptions::default()
+            };
+            run_poll_cycle(
+                &pool,
+                &metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                options,
+            )
+            .await
+            .expect("poll")
+            .targets
+        }
+    };
+    let times = |targets: &[PollTarget], name: &str| {
+        table(targets, name)
+            .store()
+            .snapshot()
+            .scan()
+            .expect("scan")
+            .into_iter()
+            .map(|row| match row.values().last() {
+                Some(Value::Utf8(time)) => time.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // As the earlier release left it: it knew no session, and noted none.
+    let as_left_before = || {
+        let mut metadata = MetaStore::open(&metadata_path).expect("metadata");
+        for name in ["notes", "plain"] {
+            let state = metadata
+                .poll_state(DATABASE_ID, name)
+                .expect("state")
+                .expect("polled");
+            let mut token: serde_json::Value =
+                serde_json::from_str(state.source_token_json.as_deref().expect("token"))
+                    .expect("token JSON");
+            token.as_object_mut().expect("object").remove("session");
+            let (token, cursor) = (token.to_string(), token["maximum"].to_string());
+            metadata
+                .commit_poll_state(
+                    DATABASE_ID,
+                    name,
+                    &pintail_meta::PollStateUpdate {
+                        cursor_column: state.cursor_column.as_deref(),
+                        cursor_json: state.cursor_column.as_ref().map(|_| cursor.as_str()),
+                        source_token_json: Some(&token),
+                        source_count: state.source_count,
+                        version: state.version,
+                        reconciled: false,
+                    },
+                    "2026-07-01T00:00:00Z",
+                )
+                .expect("state of the earlier release");
+        }
+    };
+    let targets = cycle(before.clone(), targets, true).await;
+    as_left_before();
+    assert_eq!(
+        times(&targets, "notes"),
+        ["2026-07-01 15:30:00", "2026-07-01 16:30:00"]
+    );
+    mysql
+        .query_batch(
+            "SET time_zone = '+00:00';\
+             UPDATE notes SET body = 'changed', updated_at = '2026-07-01 12:00:00' WHERE id = 1;",
+        )
+        .expect("a change while the mirror is down");
+    let targets = cycle(now.clone(), targets, false).await;
+    assert_eq!(
+        times(&targets, "notes"),
+        ["2026-07-01 12:00:00", "2026-07-01 11:00:00"]
+    );
+    assert_eq!(times(&targets, "plain"), ["2026-07-01 10:00:00"]);
+    // What the earlier release would find, started again: no cursor, so it
+    // reads the table from the start.
+    let state = MetaStore::open(&metadata_path)
+        .expect("metadata")
+        .poll_state(DATABASE_ID, "notes")
+        .expect("state")
+        .expect("polled");
+    assert_eq!(state.cursor_json, None);
+    // And this one goes on from where it was, without a second comparison:
+    // a row behind the cursor stays as it is until a reconciliation.
+    mysql
+        .query_batch(
+            "SET time_zone = '+00:00';\
+             UPDATE notes SET updated_at = '2026-07-01 09:00:00' WHERE id = 2;\
+             INSERT INTO notes VALUES (3,'three','2026-07-01 13:00:00');",
+        )
+        .expect("changes on both sides of the cursor");
+    let targets = cycle(now.clone(), targets, false).await;
+    assert_eq!(
+        times(&targets, "notes"),
+        [
+            "2026-07-01 12:00:00",
+            "2026-07-01 11:00:00",
+            "2026-07-01 13:00:00"
+        ]
+    );
+    before.disconnect().await.expect("disconnect");
+    now.disconnect().await.expect("disconnect");
 }
 
 fn options(reconcile: bool) -> PollOptions {

@@ -47,7 +47,9 @@ const CURRENT_SCHEMA_VERSION: u32 = 26;
 ///
 /// 1: a negative signed `MEDIUMINT` keeps its sign, and a `BINARY(n)` value
 /// keeps its trailing zero bytes.
-pub const COPY_GENERATION: u32 = 1;
+/// 2: the copy itself reads its source in UTC and utf8mb4, whatever the
+/// server's own defaults are.
+pub const COPY_GENERATION: u32 = 2;
 
 /// Counts the commits this process's stores have made: see
 /// [`write_generation`].

@@ -36,7 +36,7 @@ pub use crate::cascade::{
 use crate::{
     cascade::compares_below,
     checksum::{SourceChunk, replica_checksum, source_chunks},
-    cursor::{CursorValue, ProbeToken},
+    cursor::{CursorValue, ProbeToken, SESSION},
     decoder::{
         decode_key, decode_row, key_part, key_projection, physical_key, quote_identifier,
         source_projection,
@@ -108,6 +108,9 @@ pub struct PollOptions {
     pub force: bool,
     /// Operator-selected cursor columns by case-insensitive table name.
     pub cursor_overrides: BTreeMap<String, String>,
+    /// Whether the source's own defaults are UTC and utf8mb4, so that what an
+    /// earlier release read in them is right. Unknown is `false`.
+    pub source_defaults_agree: bool,
     /// Operator-selected soft-delete columns by case-insensitive table name.
     pub soft_delete_columns: BTreeMap<String, String>,
     /// Tables explicitly scheduled for reconciliation even in CDC mode.
@@ -121,6 +124,7 @@ impl Default for PollOptions {
             reconcile: false,
             force: false,
             cursor_overrides: BTreeMap::new(),
+            source_defaults_agree: false,
             soft_delete_columns: BTreeMap::new(),
             reconcile_tables: BTreeSet::new(),
         }
@@ -157,6 +161,8 @@ pub struct TablePollOutcome {
     pub version: u64,
     /// Whether a full primary-key reconciliation completed.
     pub reconciled: bool,
+    /// Whether every row was compared with the source, asked for or not.
+    pub compared_in_full: bool,
     /// Source aggregate chunks checked during this cycle.
     pub chunks_scanned: usize,
     /// Mismatched chunks whose full rows were fetched.
@@ -1122,7 +1128,24 @@ async fn poll_table(
             .as_ref()
             .and_then(|state| state.source_token_json.as_deref())
             != Some(token_json.as_str());
-    let reconcile_requested = options.reconcile
+    let previous_token = previous
+        .as_ref()
+        .and_then(|state| state.source_token_json.as_deref())
+        .and_then(ProbeToken::of_this_session);
+    // What an earlier release read in other defaults may be stored wrong,
+    // and its cursor names another moment here. One full comparison settles
+    // both; it is recorded only when it is done.
+    let read_otherwise =
+        previous.is_some() && previous_token.is_none() && !options.source_defaults_agree;
+    if read_otherwise {
+        pintail_log::log_info!(
+            "poll db={database_id} table={} was read in the source's own time zone and character \
+             set by an earlier release; comparing it in full once",
+            target.source.name
+        );
+    }
+    let reconcile_requested = read_otherwise
+        || options.reconcile
         || contains_case_insensitive(&options.reconcile_tables, &target.source.name);
     let version = next_poll_version(
         previous.as_ref().map_or(0, |state| state.version),
@@ -1145,7 +1168,7 @@ async fn poll_table(
             let previous_cursor = if reconcile_requested {
                 None
             } else {
-                previous_cursor(previous.as_ref(), cursor)?
+                previous_cursor(previous.as_ref(), previous_token.as_ref(), cursor)?
             };
             let (ingested, soft_tombstones) = sync_cursor_rows(
                 connection,
@@ -1158,8 +1181,12 @@ async fn poll_table(
                 options.chunk_rows,
             )
             .await?;
+            // An earlier release, started again on this directory, would read
+            // the cursor in the source's own time zone and pass over hours of
+            // changes. Without one it reads the table from the start.
             cursor_json = match &token.maximum {
                 CursorValue::Null => None,
+                _ if !options.source_defaults_agree => None,
                 maximum => Some(maximum.encode()?),
             };
             let collisions = unique_collision_keys(target)?;
@@ -1189,7 +1216,12 @@ async fn poll_table(
             }
         }
         PollStrategy::KeyedChecksum => {
-            let previous_chunks = metadata.poll_chunk_states(database_id, &target.source.name)?;
+            // A checksum made in the other session vouches for nothing.
+            let previous_chunks = if read_otherwise {
+                Vec::new()
+            } else {
+                metadata.poll_chunk_states(database_id, &target.source.name)?
+            };
             sync_checksum_table(
                 connection,
                 source_database,
@@ -1289,6 +1321,7 @@ async fn poll_table(
         source_count: token.count,
         version,
         reconciled: sync.reconciled,
+        compared_in_full: reconcile_requested,
         chunks_scanned: sync.chunks_scanned,
         chunks_redumped: sync.chunks_redumped,
         unique_repairs: sync.unique_repairs,
@@ -1369,11 +1402,15 @@ async fn cheap_probe(
     Ok(ProbeToken {
         count,
         maximum: maximum.into(),
+        session: Some(SESSION.to_owned()),
     })
 }
 
+/// Where the last read ended. The token has it too, and says which session
+/// it was read in: `17:30` in a server's own time zone is not `17:30` here.
 fn previous_cursor(
     previous: Option<&PollStateRecord>,
+    token: Option<&ProbeToken>,
     cursor: &SourceColumn,
 ) -> Result<Option<MysqlValue>, PollError> {
     let Some(previous) = previous else {
@@ -1385,6 +1422,12 @@ fn previous_cursor(
         .is_some_and(|column| column.eq_ignore_ascii_case(&cursor.name))
     {
         return Ok(None);
+    }
+    if let Some(token) = token {
+        return Ok(match &token.maximum {
+            CursorValue::Null => None,
+            maximum => Some(maximum.clone().into_mysql()),
+        });
     }
     previous
         .cursor_json
