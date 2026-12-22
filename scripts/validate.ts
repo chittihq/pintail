@@ -315,6 +315,23 @@ const STAGES: Stage[] = [
     cwd: join(repository, 'tests', 'e2e'),
   },
   {
+    // The crates' own tests against live servers: first copy, change
+    // capture, polling, the control-plane API and object-store restore, on
+    // MySQL 5.7 and 8.4 and MariaDB. They are #[ignore]d because the unit
+    // stage has no Docker, and until a stage ran them one sat broken for
+    // five weeks. Whole test binaries, so a new test joins by being written.
+    name: 'mysql-live',
+    remote: true,
+    timeoutMinutes: 30,
+    stallMinutes: 20,
+    command: [
+      'cargo', 'nextest', 'run', '--cargo-profile', 'recovery', '--run-ignored', 'only', '--no-fail-fast', '-j', '3',
+      '-p', 'pintail-api', '-p', 'pintail-backup', '-p', 'pintail-cdc', '-p', 'pintail-poll', '-p', 'pintail-snapshot',
+      '--test', 'mysql_api', '--test', 's3_restore', '--test', 'mysql_cdc', '--test', 'mysql_poll', '--test', 'mysql_snapshot',
+    ],
+    env: { PINTAIL_DASHBOARD_PREBUILT: '1' },
+  },
+  {
     // Data directories written by released images, opened by this tree's
     // image through the shipped compose file: nothing lost, no recopy, every
     // table equal to MySQL, and the documented rollback proven. Every other

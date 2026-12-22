@@ -41,7 +41,7 @@ export interface Profile {
 
 const RC_STAGES = [
   'fmt', 'typecheck', 'unit', 'parser-corpus', 'oracle', 'parity-replay', 'mtr', 'mtr-replica',
-  'e2e', 'e2e-mysql80', 'migrations', 'upgrade', 'browser', 'compose', 'bi-clients',
+  'e2e', 'e2e-mysql80', 'migrations', 'mysql-live', 'upgrade','browser', 'compose', 'bi-clients',
 ]
 
 /// The owner's release policy, written down. A run says which of these it
@@ -156,7 +156,7 @@ const RC_SHARDS: Shard[] = [
   { name: 'mtr', stages: ['mtr'] },
   { name: 'e2e', stages: ['e2e'] },
   { name: 'e2e80', stages: ['e2e-mysql80'] },
-  { name: 'migr', stages: ['migrations'] },
+  { name: 'migr', stages: ['migrations', 'mysql-live'] },
   { name: 'upgrade', stages: ['upgrade'] },
   { name: 'browser', stages: ['browser', 'bi-clients'] },
   { name: 'compose', stages: ['compose'] },
