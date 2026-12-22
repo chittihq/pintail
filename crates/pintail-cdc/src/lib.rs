@@ -1808,7 +1808,7 @@ async fn run_cdc_inner(
                             &mut target_indexes,
                             &mut blocked_targets,
                             &mut snapshot_fences,
-                            &read_to,
+                            &mut read_to,
                             &mut metadata,
                             &options,
                             &statement,
@@ -2198,7 +2198,7 @@ async fn apply_ddl_actions(
     target_indexes: &mut BTreeMap<String, usize>,
     blocked_targets: &mut BTreeSet<usize>,
     snapshot_fences: &mut Fences,
-    read_to: &Fences,
+    read_to: &mut Fences,
     metadata: &mut MetaStore,
     options: &CdcOptions,
     statement: &str,
@@ -2357,7 +2357,7 @@ async fn apply_ddl_actions(
                                 targets,
                                 target_indexes,
                                 blocked_targets,
-                                snapshot_fences,
+                                [&mut *snapshot_fences, &mut *read_to],
                                 index,
                             )?;
                         }
@@ -2787,6 +2787,7 @@ async fn apply_ddl_actions(
                 // this run is a different table.
                 target_indexes.remove(&table.to_ascii_lowercase());
                 snapshot_fences.remove(&index);
+                read_to.remove(&index);
             }
             DdlAction::Create { table } => {
                 let wanted = owed.contains(&table.to_ascii_lowercase())
@@ -2926,9 +2927,15 @@ async fn apply_ddl_actions(
                 let index = targets.len();
                 targets.push(target);
                 target_indexes.insert(table.to_ascii_lowercase(), index);
-                // Stored by the copy itself, before it read a row.
-                if let Some(stored) = metadata.copy_mark(CopyMark::Holds, database_id, &table)? {
-                    snapshot_fences.insert(index, Fence::new(stored, place.kind));
+                // Stored by the copy itself, before it read a row. The stream
+                // has yet to read what the source did meanwhile.
+                for (mark, marks) in [
+                    (CopyMark::Holds, &mut *snapshot_fences),
+                    (CopyMark::ReadTo, &mut *read_to),
+                ] {
+                    if let Some(stored) = metadata.copy_mark(mark, database_id, &table)? {
+                        marks.insert(index, Fence::new(stored, place.kind));
+                    }
                 }
                 recovery_point("cdc.create.after_copy")?;
                 // The children of a new table can be older than it, and what
@@ -3170,13 +3177,14 @@ fn retire_table(
     targets: &mut [CdcTarget],
     target_indexes: &mut BTreeMap<String, usize>,
     blocked_targets: &mut BTreeSet<usize>,
-    snapshot_fences: &mut Fences,
+    [snapshot_fences, read_to]: [&mut Fences; 2],
     index: usize,
 ) -> Result<(), CdcError> {
     let name = targets[index].source.name.clone();
     blocked_targets.insert(index);
     target_indexes.remove(&name.to_ascii_lowercase());
     snapshot_fences.remove(&index);
+    read_to.remove(&index);
     drop_table(metadata, database_id, targets, &name)?;
     // Gone from the stored probe as well, as a table a DROP took is.
     forget_missed_table(metadata, database_id, &name)
