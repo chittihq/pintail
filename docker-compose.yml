@@ -158,6 +158,55 @@ services:
       # means `production`.
       PINTAIL_ENVIRONMENT: ${PINTAIL_ENVIRONMENT:-}
       PINTAIL_RELEASE: ${PINTAIL_RELEASE:-}
+      # Optional settings, passed through by name alone: a variable set in the
+      # environment or the .env file reaches the server, and one that is not
+      # set does not exist inside the container, so the server's own default
+      # applies. Defaults are in brackets.
+      #
+      # Days audit events [90] and dead letters [30] are kept; 0 keeps all.
+      PINTAIL_AUDIT_RETENTION_DAYS:
+      PINTAIL_DLQ_RETENTION_DAYS:
+      # Hours between metadata backups [6] and how many are kept [8]; 0 for
+      # either turns them off.
+      PINTAIL_META_BACKUP_HOURS:
+      PINTAIL_META_BACKUP_KEEP:
+      # Seconds a source outage lasts before it is reported as an error [300].
+      PINTAIL_SOURCE_OUTAGE_ERROR_SECONDS:
+      # The wire listener's initial SQL mode [MySQL 8.4's]. Set but empty is a
+      # value of its own: the permissive mode.
+      PINTAIL_SQL_MODE:
+      # Wire connections: seconds one may idle [900], how many at once [1000],
+      # prepared statements each may hold [1024] (0 for no bound on those two),
+      # and whether a client must use TLS [false].
+      PINTAIL_WIRE_IDLE_TIMEOUT_SECONDS:
+      PINTAIL_WIRE_MAX_CONNECTIONS:
+      PINTAIL_WIRE_MAX_PREPARED_STATEMENTS:
+      PINTAIL_WIRE_REQUIRE_TLS:
+      # Milliseconds a query waits for a table being recopied [10000].
+      PINTAIL_TABLE_RECOPY_WAIT_MS:
+      # Rewriting segments an older release wrote into the current format, in
+      # the background [on]; off, 0, false or no stops it.
+      PINTAIL_SEGMENT_UPGRADE:
+      # Copying and replicating: tables copied at once [4], threads converting
+      # copied rows [half the cores, at most 8], and the rows a change batch
+      # needs before it is stored while the stream is read ahead [4096].
+      PINTAIL_SNAPSHOT_WORKERS:
+      PINTAIL_INGEST_THREADS:
+      PINTAIL_CDC_READ_AHEAD_ROWS:
+      # Background merges at once [a quarter of the cores, at most 4], and the
+      # bytes a second each may write while statements run.
+      PINTAIL_MERGE_THREADS:
+      PINTAIL_MERGE_WRITE_BYTES_PER_SEC:
+      # The side index for lookups [on; 0 turns it off], extra columns to
+      # index (comma-separated), and its cache in MiB [scales with memory].
+      PINTAIL_SECONDARY_INDEX:
+      PINTAIL_SECONDARY_INDEX_COLUMNS:
+      PINTAIL_SECONDARY_INDEX_CACHE_MB:
+      # Other caches: decoded blocks and layer indexes in MiB, and databases
+      # whose open replicas are kept.
+      PINTAIL_BLOCK_CACHE_MB:
+      PINTAIL_LAYER_INDEX_MB:
+      PINTAIL_REPLICA_CACHE_DATABASES:
     volumes:
       # The replica, the metadata store, the first-boot secrets, and - unless
       # a separate spill mount is added below - spill.

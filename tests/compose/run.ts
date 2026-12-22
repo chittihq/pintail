@@ -22,7 +22,11 @@
 // volumes, its MySQL container and its image tag.
 
 import { resolve } from 'node:path'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import mysql, { type Connection } from 'mysql2/promise'
+import { missingSettings, optional } from './settings'
 
 const repository = resolve(import.meta.dir, '..', '..')
 const composeFile = resolve(repository, 'docker-compose.yml')
@@ -78,8 +82,23 @@ function composeEnv(imageTag: string): Record<string, string> {
   }
 }
 
+/// The settings an operator would put in `.env`, and what the server says it
+/// took. Written to a file, because that is the path under test.
+const DOTENV: Record<string, string> = {
+  PINTAIL_AUDIT_RETENTION_DAYS: '17',
+  PINTAIL_DLQ_RETENTION_DAYS: '0',
+  PINTAIL_SEGMENT_UPGRADE: 'off',
+  PINTAIL_SECONDARY_INDEX_CACHE_MB: '512',
+  PINTAIL_BLOCK_CACHE_MB: '96',
+  PINTAIL_MERGE_THREADS: '2',
+}
+const TAKEN = ['audit_retention=17d', 'dlq_retention=unbounded', 'segment_upgrade=off', 'lookup_index_cache=0.50GiB', 'block_cache=96MiB', 'PINTAIL_MERGE_THREADS']
+const DEFAULTS = ['audit_retention=90d', 'dlq_retention=30d', 'segment_upgrade=on', 'non_default=[]']
+const dotenvDirectory = mkdtempSync(join(tmpdir(), 'pintail-compose-'))
+const dotenv = join(dotenvDirectory, '.env')
+
 const compose = (imageTag: string, ...args: string[]) =>
-  command(['docker', 'compose', '--file', composeFile, '--project-name', PROJECT, ...args], {
+  command(['docker', 'compose', '--env-file', dotenv, '--file', composeFile, '--project-name', PROJECT, ...args], {
     env: composeEnv(imageTag),
     quiet: true,
   })
@@ -265,7 +284,10 @@ async function main() {
   const host = await dockerHost()
 
   log('the compose file must parse before anything is built on its account')
+  writeFileSync(dotenv, '')
   await compose(imageTag, 'config', '--quiet')
+  const unpassed = missingSettings(repository)
+  if (unpassed.length > 0) throw new Error(`docker-compose.yml and the documented settings disagree:\n  ${unpassed.join('\n  ')}`)
 
   log(`building ${image} on the docker host from the working tree (PINTAIL_PGO=${PGO})`)
   const buildStarted = Date.now()
@@ -299,8 +321,18 @@ async function main() {
   log(`seeding ${ROWS.toLocaleString()} rows`)
   await seed(mysqlConnection)
 
-  log('bringing the stack up through docker-compose.yml')
   await compose(imageTag, 'down', '--volumes', '--remove-orphans').catch(() => undefined)
+  log('checking that settings nobody set stay out of the container')
+  stackStarted = true
+  await compose(imageTag, 'up', '--detach', '--wait', '--wait-timeout', '180')
+  const bare = (await compose(imageTag, 'ps', '--quiet', 'pintail')).stdout.split('\n')[0]!
+  const inside = (await docker('inspect', '--format', '{{range .Config.Env}}{{println .}}{{end}}', bare)).stdout
+  const strays = optional(repository).filter((name) => inside.includes(`${name}=`))
+  if (strays.length > 0) throw new Error(`unset settings reached the container: ${strays.join(', ')}`)
+  await reports(imageTag, DEFAULTS, 'with nothing set')
+  writeFileSync(dotenv, Object.entries(DOTENV).map(([name, value]) => `${name}=${value}\n`).join(''))
+
+  log('bringing the stack up through docker-compose.yml, with settings in .env')
   await compose(imageTag, 'up', '--detach', '--wait', '--wait-timeout', '180')
   stackStarted = true
   const container = (await compose(imageTag, 'ps', '--quiet', 'pintail')).stdout.split('\n')[0]
@@ -333,6 +365,7 @@ async function main() {
   if (missing.length > 0) {
     throw new Error(`the limits line lacks ${missing.join(', ')}: the compose file dropped a setting`)
   }
+  await reports(imageTag, TAKEN, 'with settings in .env')
   // The release image is one generic binary; this proves it is the
   // profile-guided build and not a plain one that slipped through.
   const optimizations = logs.split('\n').find((line) => line.includes('pintail optimizations:'))
@@ -399,12 +432,22 @@ async function main() {
   log('PASS')
 }
 
+/// Holds the server's own startup lines to `expected`.
+async function reports(imageTag: string, expected: string[], when: string) {
+  const lines = (await compose(imageTag, 'logs', '--no-log-prefix', 'pintail')).stdout
+    .split('\n').filter((line) => /pintail (limits|paths):/.test(line)).join('\n')
+  const missing = expected.filter((text) => !lines.includes(text))
+  if (missing.length > 0) throw new Error(`${when}, the server does not report ${missing.join(', ')}:\n${lines}`)
+  log(`${when}: ${expected.join(' ')}`)
+}
+
 async function cleanup() {
   await pintailConnection?.end().catch(() => undefined)
   await mysqlConnection?.end().catch(() => undefined)
   if (stackStarted) await compose(imageTag, 'down', '--volumes', '--remove-orphans').catch(() => undefined)
   if (mysqlStarted) await docker('rm', '-f', MYSQL_NAME).catch(() => undefined)
   if (imageTag) await docker('image', 'rm', `ghcr.io/chittihq/pintail:${imageTag}`).catch(() => undefined)
+  rmSync(dotenvDirectory, { recursive: true, force: true })
 }
 
 try {
