@@ -1093,6 +1093,10 @@ stays readable as a list of things to fix.
 - A table renamed onto a followed name is followed in its place, except
   after a crash between the rename and the copy of the new table when new
   tables are not taken in by themselves.
+- A followed table can be lost without a message when new tables are not taken
+  in by themselves, or a list leaves its new name out: the source renames it
+  twice, or replaces it and renames it, before the stream has copied it. It
+  then has to be added over the API under its last name.
 
 ## HTTP API and dashboard
 

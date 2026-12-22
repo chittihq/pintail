@@ -3069,21 +3069,12 @@ async fn apply_ddl_actions(
                         *refused.entry(table.to_ascii_lowercase()).or_default() += 1;
                         let tracked = target_indexes.values().copied().collect();
                         remove_generation_files(&root, targets, &tracked, &table)?;
-                        // This table alone: a probe of them all can take
-                        // longer than the source needs for its next ALTER.
-                        let (database, flavor) = (&report.database, report.server.flavor);
-                        let shape =
-                            pintail_probe::probe_table_shape(pool, database, &table, flavor)
-                                .await?;
-                        refreshed.tables.retain(|known| known.name != table);
-                        if let Some((shape, _)) = shape {
-                            refreshed.tables.push(SourceTable {
-                                estimated_rows: source.estimated_rows,
-                                rows_are_exact: source.rows_are_exact,
-                                ..shape
-                            });
-                            refreshed.tables.sort_by(|a, b| a.name.cmp(&b.name));
-                        }
+                        // All of them, though the stream waits for it: another
+                        // table can have gained a foreign key to this one, and
+                        // the rows a cascade took there before the new copy
+                        // are looked for by the keys known from here.
+                        refreshed =
+                            probe_with(pool, &report.database, RowCounts::Estimated).await?;
                         queue.push_front(DdlAction::Create { table });
                         continue;
                     }
