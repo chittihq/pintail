@@ -535,6 +535,112 @@ fn few_rows_per_key_are_given_up_early() {
         assert_eq!(answer, pairs_by_id(), "{sql}");
         assert_eq!(counters.join_pairs_counted, 0, "{sql}");
         assert_eq!(counters.counted_join_declined_rows, 1_024, "{sql}");
+
+        // Read through the keys of two left rows, the right side is read
+        // once and counted, however few rows it gives.
+        let sql = format!(
+            "SELECT a.id, COUNT(b.id) FROM readings a {kind} JOIN readings b \
+             ON a.pair = b.pair WHERE a.id IN (2, 8) GROUP BY a.id ORDER BY a.id"
+        );
+        let (answer, counters) = run(&sql);
+        let two = [2, 8].map(|id| vec![Value::UInt64(id), Value::UInt64(2)]);
+        assert_eq!(answer, two, "{sql}");
+        assert_eq!(counters.join_pairs_counted, 4, "{sql}");
+        assert_eq!(counters.counted_join_right_rows, 4, "{sql}");
+        assert_eq!(counters.counted_join_declined_rows, 0, "{sql}");
+    }
+}
+
+/// A small left side is read first and only the right rows that carry one
+/// of its keys are taken: those left out pair with nothing, and a left row
+/// with no pair still has its zero.
+#[test]
+fn the_right_side_is_read_through_a_small_left_sides_keys() {
+    type Key = fn(&Reading) -> Option<String>;
+    type Case = (&'static str, Vec<(Key, Key)>, bool);
+    let id: Key = |row| Some(row.id.to_string());
+    let pair: Key = |row| Some(row.pair.to_string());
+    let halved: Key = |row| half(row).map(|half| half.to_string());
+    let filter = "a.id IN (0, 1, 7, 13, 26, 900, 901, 5000)";
+    let ids = [0, 1, 7, 13, 26, 900, 901];
+    // The condition, the keys either side is paired by, and whether the
+    // first of them is one to read through.
+    let cases: [Case; 8] = [
+        ("a.pair = b.pair", vec![(pair, pair)], true),
+        // Unsigned beside signed, and the left table's own key.
+        ("a.id = b.pair", vec![(id, pair)], true),
+        // Rows 13 and 26 have no half.
+        ("a.half = b.half", vec![(halved, halved)], true),
+        ("a.zone = b.zone", vec![(folded, folded)], true),
+        // Read through one key, paired by both.
+        (
+            "a.pair = b.pair AND a.half = b.half",
+            vec![(pair, pair), (halved, halved)],
+            true,
+        ),
+        // Read whole: a key worked out, and one read as a double.
+        ("a.pair = b.pair + 0", vec![(pair, pair)], false),
+        ("a.pair = b.pair + 0e0", vec![(pair, pair)], false),
+        ("a.half <=> b.half", vec![(halved, halved)], false),
+    ];
+    for (on, keys, through) in cases {
+        let null_safe = on.contains("<=>");
+        let pairs_up = |left: &Reading, right: &Reading| {
+            keys.iter().all(|(of_left, of_right)| {
+                let (left, right) = (of_left(left), of_right(right));
+                left == right && (null_safe || left.is_some())
+            })
+        };
+        let rows = (0..ROWS).map(reading).collect::<Vec<_>>();
+        let lefts = ids.map(reading);
+        let (first_left, first_right) = keys[0];
+        let reached = rows
+            .iter()
+            .filter(|right| {
+                lefts.iter().any(|left| {
+                    first_left(left).is_some() && first_left(left) == first_right(right)
+                })
+            })
+            .count() as u64;
+        for kind in ["LEFT", "INNER"] {
+            let sql = format!(
+                "SELECT a.id, COUNT(b.id), COUNT(*) FROM readings a {kind} JOIN readings b \
+                 ON {on} WHERE {filter} GROUP BY a.id ORDER BY a.id"
+            );
+            let expected = lefts
+                .iter()
+                .filter_map(|left| {
+                    let count = rows.iter().filter(|right| pairs_up(left, right)).count() as u64;
+                    let all = if kind == "LEFT" { count.max(1) } else { count };
+                    (all > 0).then(|| [left.id, count, all].map(Value::UInt64).to_vec())
+                })
+                .collect::<Vec<_>>();
+            let (answer, counters) = run(&sql);
+            assert_eq!(answer, expected, "{sql}");
+            if through {
+                assert!(counters.join_pairs_counted > 0, "{sql}");
+                assert_eq!(counters.counted_join_right_rows, reached, "{sql}");
+                assert_eq!(counters.counted_join_declined_rows, 0, "{sql}");
+            } else {
+                assert!(
+                    counters.counted_join_right_rows == ROWS
+                        || counters.counted_join_declined_rows > 0,
+                    "{sql}"
+                );
+            }
+        }
+    }
+    // No left row, or none with a key: nothing of the right side is read.
+    for (filter, answers) in [("a.id = 5000", 0), ("a.id IN (13, 26)", 2)] {
+        let sql = format!(
+            "SELECT a.id, COUNT(b.id) FROM readings a LEFT JOIN readings b \
+             ON a.half = b.half WHERE {filter} GROUP BY a.id ORDER BY a.id"
+        );
+        let (answer, counters) = run(&sql);
+        assert_eq!(answer.len(), answers, "{sql}");
+        assert!(answer.iter().all(|row| row[1] == Value::UInt64(0)), "{sql}");
+        assert_eq!(counters.counted_join_right_rows, 0, "{sql}");
+        assert_eq!(counters.counted_join_declined_rows, 0, "{sql}");
     }
 }
 

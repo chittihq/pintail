@@ -55,10 +55,18 @@
 //!   to be single or its rows too few, and a join given up over one is not
 //!   tried again. No side may assign a user variable, which a second
 //!   reading would assign again.
+//! - **What is read of the right side.** An equality join reads a small
+//!   left side first and leaves out the right rows whose key it does not
+//!   carry. So does the count, by the same means: those rows pair with
+//!   nothing, and a left row's count is of the rows it pairs with. Only
+//!   plain columns are asked, integers or text of one collation, which are
+//!   evaluated without a warning and compare as the join compares them.
+//!   What is read ahead of the left side is counted from where it is held,
+//!   and the rest of that side is read on after it.
 //! - **Anything else** - another condition, a value outside the ordered
 //!   domain, more rows than are worth holding - leaves the join as it was.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use pintail_catalog::{DatabaseId, TableId};
 use pintail_sql::{
@@ -67,12 +75,15 @@ use pintail_sql::{
 };
 use pintail_types::{DataType, Value};
 
-use super::join::{JoinHashKey, RangeCounter, RangeKey, normalized_join_key};
+use super::join::{
+    JoinHashKey, ProbePrefetch, RangeCounter, RangeKey, normalized_join_key, peek_small_probe,
+    prefetch_probe, probe_prefetch_applies,
+};
 use super::order::integer_type;
 use super::plain::{expression_is_plain, plan_is_plain, plan_is_redone};
 use super::{
-    ExecError, JoinKeyMode, MemoryTracker, PhysicalPlan, PullOperator, ScanProvider, batch_row,
-    build_operator, estimated_row_payload_bytes, hash_join_key_mode, pair_key_collation,
+    ExecError, JoinKeyMode, KeyForm, MemoryTracker, PhysicalPlan, PullOperator, ScanProvider,
+    batch_row, build_operator, estimated_row_payload_bytes, hash_join_key_mode, pair_key_collation,
 };
 use crate::collation::Collation;
 use crate::expression::{CompiledExpr, predicate_truth};
@@ -93,6 +104,10 @@ const EQUAL_ROWS_PER_KEY: u64 = 256;
 /// Right rows an equality join takes between two looks at whether counting
 /// it is still worth the rest of them.
 const EQUAL_CHECK_ROWS: u64 = 1024;
+
+/// The share of the query's memory the left rows may take where the join,
+/// which passes them on, would have been as good.
+const LEFT_ROWS_SHARE: usize = 8;
 
 /// Whether right rows hold too few to a key for an equality join to be
 /// counted, where `rows` of them carry a key and there are `keys`.
@@ -467,6 +482,76 @@ impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.memory.release(self.bytes);
     }
+}
+
+/// The left rows read before the right side, with what is charged for them
+/// and for their keys: given back as they are taken, and the rest whichever
+/// way the count ends.
+struct Ahead<'a> {
+    memory: &'a MemoryTracker,
+    batches: VecDeque<(RecordBatch, usize)>,
+    /// Bytes of the batch last taken.
+    taken: usize,
+    /// Bytes of the keys the right side is read through.
+    keys: usize,
+}
+
+impl Ahead<'_> {
+    /// The next batch held; the one before it is done with.
+    fn next(&mut self) -> Option<RecordBatch> {
+        self.memory.release(std::mem::take(&mut self.taken));
+        let (batch, bytes) = self.batches.pop_front()?;
+        self.taken = bytes;
+        Some(batch)
+    }
+
+    /// Gives back the keys, once the right side has been read.
+    fn drop_keys(&mut self) {
+        self.memory.release(std::mem::take(&mut self.keys));
+    }
+}
+
+impl Drop for Ahead<'_> {
+    fn drop(&mut self) {
+        self.drop_keys();
+        while self.next().is_some() {}
+    }
+}
+
+/// The key of an equality join its right side can be read through: the
+/// left and the right column and how they compare. One key is enough, as
+/// every pair is still made by all of them.
+fn read_through(
+    equal: &[(&BoundExpr, &BoundExpr, bool)],
+    pairing: &Pairing,
+) -> Option<(CompiledExpr, CompiledExpr, JoinKeyMode)> {
+    let Pairing::Equal { left, right, .. } = pairing else {
+        return None;
+    };
+    if equal.iter().any(|(_, _, null_safe)| *null_safe) {
+        return None;
+    }
+    let column = |expression: &BoundExpr| match &expression.kind {
+        BoundExprKind::Column(column) if !column.outer => Some(column.clone()),
+        _ => None,
+    };
+    equal.iter().zip(left.iter().zip(right)).find_map(
+        |((left, right, _), ((left_key, mode), (right_key, _)))| {
+            let (left, right) = (column(left)?, column(right)?);
+            let alike = match mode.form {
+                KeyForm::Integer => {
+                    integer_type(Some(left.data_type)) && integer_type(Some(right.data_type))
+                }
+                KeyForm::CollatedText(_) => [&left, &right].iter().all(|column| {
+                    column.data_type == DataType::Utf8
+                        && column.enum_labels.is_none()
+                        && column.collation == left.collation
+                }),
+                _ => false,
+            };
+            alike.then(|| (left_key.clone(), right_key.clone(), *mode))
+        },
+    )
 }
 
 fn count_column(index: usize) -> BoundColumn {
@@ -929,6 +1014,49 @@ fn attempt(
     };
     let mut unpaired: Option<Vec<u64>> = None;
     let mut held = Held { memory, bytes: 0 };
+    let mut ahead = Ahead {
+        memory,
+        batches: VecDeque::new(),
+        taken: 0,
+        keys: 0,
+    };
+    let mut through_keys = false;
+    if let PhysicalPlan::HashJoin {
+        probe_estimate,
+        build_estimate,
+        ..
+    } = input
+        && let Some((left_key, right_key, mode)) = read_through(&equal, &pairings[0])
+    {
+        let read = sides.watch(|| {
+            if probe_prefetch_applies(kind, *probe_estimate, *build_estimate) {
+                prefetch_probe(&mut left, &left_key, mode, &[], memory)
+            } else {
+                peek_small_probe(&mut left, &left_key, mode, &[], *build_estimate, memory)
+            }
+        });
+        let ProbePrefetch {
+            batches,
+            keys,
+            keys_reserved,
+            ..
+        } = match read {
+            Ok(read) => read,
+            // What it had taken is released with the attempt.
+            Err(ExecError::MemoryLimitExceeded { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        ahead.batches = batches;
+        ahead.keys = keys_reserved;
+        if let Some(keys) = keys {
+            through_keys = true;
+            if keys.is_empty() {
+                right = PullOperator::Empty;
+            } else {
+                right.restrict_build_keys(right_key, mode, keys);
+            }
+        }
+    }
     // What the keys and values hold outside the indexes' own slots.
     let mut outside = 0_usize;
     let mut read = 0_u64;
@@ -1003,11 +1131,24 @@ fn attempt(
             return Ok(None);
         }
     }
+    drop(right);
+    ahead.drop_keys();
+    crate::counters::count(|counters| {
+        counters.counted_join_right_rows = counters.counted_join_right_rows.saturating_add(read);
+    });
+    // The most the left rows may take where the join, which would not hold
+    // them, is as good.
+    let mut left_ceiling = None;
     if !equal.is_empty() {
         let (paired, keys) = pairings[0].rows_and_keys();
         if too_few_per_key(paired, keys) {
-            count_declined(read);
-            return Ok(None);
+            // Read through the left side's keys, the right side is all the
+            // join would read, and it has been read.
+            if !through_keys {
+                count_declined(read);
+                return Ok(None);
+            }
+            left_ceiling = Some(memory.limit() / LEFT_ROWS_SHARE);
         }
     }
     for pairing in &mut pairings {
@@ -1021,16 +1162,22 @@ fn attempt(
     let mut reserved = 0_usize;
     let mut pairs = 0_u64;
     loop {
-        // Nor do they fit where they leave the left side no room to be read.
-        if memory
-            .ensure_transient(left.scan_transient_floor())
-            .is_err()
-        {
-            memory.release(reserved);
-            return Ok(None);
-        }
-        let Some(batch) = sides.watch(|| left.next_batch(memory))? else {
-            break;
+        let batch = if let Some(batch) = ahead.next() {
+            batch
+        } else {
+            // Nor do they fit where they leave the left side no room to be
+            // read.
+            if memory
+                .ensure_transient(left.scan_transient_floor())
+                .is_err()
+            {
+                memory.release(reserved);
+                return Ok(None);
+            }
+            let Some(batch) = sides.watch(|| left.next_batch(memory))? else {
+                break;
+            };
+            batch
         };
         memory.check_interruption()?;
         'rows: for row in batch.selection().selected_rows() {
@@ -1075,7 +1222,15 @@ fn attempt(
                 let mut values = batch_row(&batch, row)?;
                 values.extend(counts.into_iter().map(Value::UInt64));
                 let bytes = estimated_row_payload_bytes(&values);
-                memory.reserve(bytes)?;
+                if let Some(ceiling) = left_ceiling {
+                    if reserved.saturating_add(bytes) > ceiling || memory.reserve(bytes).is_err() {
+                        memory.release(reserved);
+                        count_declined(read);
+                        return Ok(None);
+                    }
+                } else {
+                    memory.reserve(bytes)?;
+                }
                 reserved = reserved.saturating_add(bytes);
                 rows.push(values);
                 if rows.len() > MAX_SIDE_ROWS {
@@ -1423,6 +1578,83 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// The left rows of a count its join would have done as well are held
+    /// for little or not at all, and what was read ahead is given back.
+    #[test]
+    fn left_rows_read_ahead_never_cost_the_statement_its_memory() {
+        // Six thousand wide left rows of three keys, two right rows to a key.
+        let sql = "SELECT a.id, a.note, a.other, COUNT(b.id) FROM \
+                   (SELECT d.id, c.pair, d.note, c.note AS other \
+                   FROM readings c JOIN readings d ON c.few = d.few WHERE c.id < 5) a \
+                   LEFT JOIN readings b ON a.pair = b.pair GROUP BY a.id, a.note, a.other";
+        let mut outcomes = std::collections::BTreeSet::new();
+        for limit in (1..=20).map(|step| step << 21) {
+            let (counted, declined, used) = attempt(sql, 100 * ROWS, limit)
+                .unwrap_or_else(|| panic!("failed the statement under {limit} bytes"));
+            if counted {
+                assert!(used - HELD_BEFORE <= limit / super::LEFT_ROWS_SHARE);
+            } else {
+                assert_eq!(used, HELD_BEFORE, "under {limit} bytes");
+            }
+            outcomes.insert((counted, declined));
+        }
+        // Declined for the left rows after all of the right ones were read.
+        assert!(outcomes.contains(&(false, 6)), "{outcomes:?}");
+        assert!(outcomes.contains(&(true, 0)), "{outcomes:?}");
+    }
+
+    /// A left side that does not end within what may be held of it is read
+    /// on from there: every row is counted, and none twice.
+    #[test]
+    fn a_left_side_too_large_to_read_ahead_is_read_on() {
+        // Twelve thousand left rows, more than are read ahead.
+        let sql = "SELECT a.id, a.other, COUNT(b.id) FROM (SELECT c.few, c.id, d.id AS other \
+                   FROM readings c JOIN readings d ON c.pair = d.pair) a \
+                   LEFT JOIN readings b ON a.few = b.few GROUP BY a.id, a.other";
+        const { assert!(2 * ROWS > super::super::join::PROBE_PEEK_ROWS) };
+        with_plan(sql, ROWS, |mut plan, provider| {
+            let PhysicalPlan::HashAggregate {
+                input,
+                group_by,
+                aggregates,
+            } = aggregate(&mut plan)
+            else {
+                unreachable!("an aggregate was found")
+            };
+            let memory = MemoryTracker::new(1 << 28);
+            let _ = take_exec_counters();
+            let Some(mut counted) = super::plan(
+                input,
+                group_by,
+                aggregates,
+                provider,
+                &memory,
+                Collation::default(),
+            )
+            .expect("runs") else {
+                panic!("not counted")
+            };
+            let mut ids = Vec::new();
+            while let Some(batch) = counted.input.next_batch(&memory).expect("rows") {
+                let id = counted
+                    .columns
+                    .iter()
+                    .position(|column| column.name == "id");
+                let last = batch.columns().len() - 1;
+                for row in batch.selection().selected_rows() {
+                    let value = |at: usize| batch.columns()[at].value_owned(row);
+                    assert_eq!(value(last), Some(Stored::UInt64(ROWS / 5)));
+                    ids.push(match value(id.expect("grouped by it")) {
+                        Some(Stored::UInt64(id)) => id,
+                        other => panic!("no id: {other:?}"),
+                    });
+                }
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, (0..2 * ROWS).map(|row| row / 2).collect::<Vec<_>>());
+        });
     }
 
     /// A row whose key is NULL pairs with nothing and is not one of those

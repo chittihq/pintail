@@ -1989,7 +1989,7 @@ pub(super) fn prefetch_probe(
 
 /// Probe rows a join that did not read ahead by estimate still peeks at
 /// before building, to find a probe side that turned out small.
-const PROBE_PEEK_ROWS: u64 = 8_192;
+pub(super) const PROBE_PEEK_ROWS: u64 = 8_192;
 
 /// Reads the probe side's first batches, up to [`PROBE_PEEK_ROWS`], ahead of
 /// the build. The batches are kept for the probe in order. When the probe
