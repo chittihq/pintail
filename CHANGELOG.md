@@ -76,6 +76,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   first such statement after a start builds the lookup in about a second. A
   join's text keys and such an OR use the indexes only while the cache has
   room for them, so they no longer push out other statements' lookups.
+- A grouped `COUNT` over an equality join, such as the number of orders of each
+  of two customers, reads only the right rows that belong to those left rows,
+  when the left side is one table and few of its rows are certain to be read.
+  Over a million right rows it takes 3 ms instead of 152, and with a 1 KB text
+  counted 20 ms instead of 8.3 seconds. Where each key has only a few right
+  rows, the count is left to the join after about a thousand of them: 80,000
+  left rows with 130,000 right rows take 59 ms instead of 199. A derived table
+  on the right is no longer worked out in vain for such a count (5.5 seconds
+  to 0.15). Measured on an 8-vCPU box against 0.1.8-rc4.
 - An inner or semi hash join whose build side is empty no longer reads its
   probe side (a TPC-H SF1 Q9 shape matching no part: 811 to 444 ms).
 - Filters answer `AND`/`OR`/`NOT` predicates over comparisons as packed
@@ -158,9 +167,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A column change read after the source has moved on, because the mirror was
   stopped or behind, could store a row's values in the wrong columns without
   an error: a `MODIFY`, `CHANGE` or `RENAME COLUMN` followed by a reorder,
-  or by a drop and an add. It is now adopted in place only when the table's
-  columns are still where the statement left them, and copied again
-  otherwise. On MariaDB a DECIMAL narrowed and widened back is noticed too.
+  or by a drop and an add. It is now adopted in place only when the source
+  still shows exactly the table the statement left, with every declaration,
+  and copied again otherwise. A migration that runs several statements back to
+  back on one table can therefore copy it once more than before. On MariaDB a
+  DECIMAL narrowed and widened back is noticed too.
+- A table copied while the mirror is behind keeps the position it was copied
+  at, and the statements and rows the copy already holds are passed over. A
+  `TRUNCATE`, a rename or a swap still ahead in the log could empty a good
+  copy, or leave one table with another's rows. Everything kept about a table
+  now moves with its rename and goes with its drop.
+- Schema statements are read word by word, however they are written: `TRUNCATE`
+  without `TABLE` before a line break, `RENAME TABLES`, quoted names with dots
+  or quotes in them, MariaDB's `CREATE OR REPLACE TABLE`, `/*M! ... */`,
+  `WAIT`, `NOWAIT` and `SET STATEMENT`. Some were passed over, and the table
+  kept its old rows. One that is still not understood and may concern a table
+  copies that table.
+- `DROP DATABASE` on the mirrored database retires its tables, and a rename
+  from another database into it brings the table in. Both were missed.
+- Managing partitions, a `mysqldump` restore's `DISABLE KEYS`, and unread
+  statements of other databases no longer copy a table.
 - A source that requires TLS (`require_ssl=true`) can be mirrored. The first
   encrypted connection panicked, in every release so far.
 - Rows a cascade deleted or moved at the source are put right after their
