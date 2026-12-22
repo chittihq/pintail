@@ -220,6 +220,17 @@ services:
       # than the 2s a development stack does.
       start_period: 30s
     restart: unless-stopped
+    # Docker keeps a container's log for ever unless told otherwise. This keeps
+    # the newest 1 GB: more than 14 days unless the server logs over 70 MB a
+    # day (a busy mirror at `info` writes 5 to 10). Compressed when rotated.
+    # The log goes with the container: save it before recreating one if you
+    # still need it (`docker logs pintail > pintail.log`).
+    logging:
+      driver: json-file
+      options:
+        max-size: ${PINTAIL_LOG_MAX_SIZE:-50m}
+        max-file: "${PINTAIL_LOG_MAX_FILES:-20}"
+        compress: "true"
     deploy:
       resources:
         limits:

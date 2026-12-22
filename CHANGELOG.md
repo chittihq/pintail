@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The shipped `docker-compose.yml` rotates the container's log and keeps the
+  newest 1 GB, compressed; Docker's own default keeps everything.
+  `PINTAIL_LOG_MAX_SIZE` and `PINTAIL_LOG_MAX_FILES` change it.
 - A statement interrupted by `max_execution_time` or `KILL QUERY` logs at
   warn what it was doing (statement and plan fingerprints, phase times,
   executor time by kind, rows scanned, peak memory, spill, statements
