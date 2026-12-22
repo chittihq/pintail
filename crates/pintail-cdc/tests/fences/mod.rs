@@ -1382,6 +1382,162 @@ async fn a_statement_behind_a_comment_is_read_beside_a_large_batch() {
     mirror.assert_exact("loaded");
 }
 
+impl Mirror {
+    /// Runs a cycle, and one of `changes` at the source each time the copy of
+    /// the new `table` has begun and has not read it yet: a held table makes
+    /// a copy wait before it takes its position. Returns how many ran.
+    async fn cycle_changing(&self, table: &str, changes: &[&str]) -> usize {
+        use mysql_async::prelude::Queryable as _;
+
+        let mut holder = self.pool.get_conn().await.expect("holder");
+        holder
+            .query_drop("LOCK TABLES held READ")
+            .await
+            .expect("hold");
+        let mut writer = self.pool.get_conn().await.expect("writer");
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let run = async {
+            self.cycle().await;
+            ended.store(true, std::sync::atomic::Ordering::Release);
+        };
+        let change = async {
+            let (mut ran, mut copying) = (0, false);
+            while ran < changes.len() && !ended.load(std::sync::atomic::Ordering::Acquire) {
+                let state = self.states_of_all().get(table).cloned();
+                let begun = state.as_deref() == Some("snapshotting");
+                if begun && !copying {
+                    writer.query_drop(changes[ran]).await.expect(changes[ran]);
+                    ran += 1;
+                }
+                copying = begun;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            ran
+        };
+        let ((), ran) = tokio::join!(run, change);
+        holder.query_drop("UNLOCK TABLES").await.expect("let go");
+        ran
+    }
+
+    fn states_of_all(&self) -> BTreeMap<String, String> {
+        let tables = self.metadata().tables(DATABASE_ID).expect("tables");
+        tables
+            .into_iter()
+            .map(|table| (table.name, table.state))
+            .collect()
+    }
+}
+
+const HELD: &str = "CREATE TABLE held (id INT PRIMARY KEY);\
+     CREATE TABLE beside (id INT PRIMARY KEY); INSERT INTO beside VALUES (1);\
+     GRANT ALL ON app.* TO 'pintail'@'%';";
+
+/// A migration makes a table and alters it at once. The copy of the new table
+/// is refused, as it is not the one that was probed, and made again from what
+/// it is by then: it does not leave service, and the statement behind that
+/// copy is not applied to it a second time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_new_table_changed_before_its_copy_is_copied_as_it_is_then() {
+    let mirror = Mirror::of(HELD).await;
+    for (change, name) in [
+        (
+            "ALTER TABLE made ADD COLUMN note VARCHAR(20) DEFAULT 'n' AFTER id",
+            "made",
+        ),
+        ("RENAME TABLE made TO moved", "moved"),
+        ("DROP TABLE made", ""),
+    ] {
+        mirror.source(
+            "CREATE TABLE made (id INT PRIMARY KEY, v INT); INSERT INTO made VALUES (1,10);",
+        );
+        assert_eq!(
+            mirror.cycle_changing("made", &[change]).await,
+            1,
+            "{change}"
+        );
+        let flagged = mirror.states_of_all();
+        assert_ne!(
+            flagged.get("made").map(String::as_str),
+            Some("needs_resync"),
+            "{change}"
+        );
+        // The source had sent the end of its log before the change ran.
+        mirror.cycle().await;
+        let states = mirror.states_of_all();
+        assert_eq!(
+            states.contains_key("made"),
+            name == "made",
+            "{change}: {states:?}"
+        );
+        let directory = pintail_store::table_directory(&mirror.root, "made");
+        assert_eq!(directory.exists(), name == "made", "{change}: files");
+        if name.is_empty() {
+            continue;
+        }
+        assert!(!mirror.flagged(name), "{change}: {states:?}");
+        mirror.assert_exact(name);
+        mirror.source(&format!(
+            "INSERT INTO {name} (id,v) VALUES (2,20); UPDATE {name} SET v = 11 WHERE id = 1;"
+        ));
+        mirror.cycle().await;
+        assert!(
+            !mirror.flagged(name),
+            "{change}: {:?}",
+            mirror.states_of_all()
+        );
+        mirror.assert_exact(name);
+        mirror.source(&format!("DROP TABLE {name};"));
+        mirror.cycle().await;
+        mirror
+            .metadata()
+            .remove_table(DATABASE_ID, name)
+            .expect("start over");
+        let directory = pintail_store::table_directory(&mirror.root, name);
+        std::fs::remove_dir_all(directory).expect("start over");
+    }
+}
+
+/// One that is changed before every copy is set aside after the third, with
+/// no row of any, and the stream goes on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_new_table_changed_before_every_copy_does_not_hold_the_stream() {
+    let mirror = Mirror::of(HELD).await;
+    mirror.source(
+        "CREATE TABLE made (id INT PRIMARY KEY, v INT); INSERT INTO made VALUES (1,10);\
+         INSERT INTO beside VALUES (2);",
+    );
+    let changes = [
+        "ALTER TABLE made ADD COLUMN a INT",
+        "ALTER TABLE made ADD COLUMN b INT",
+        "ALTER TABLE made ADD COLUMN c INT",
+        "ALTER TABLE made ADD COLUMN d INT",
+        "ALTER TABLE made ADD COLUMN e INT",
+    ];
+    assert_eq!(mirror.cycle_changing("made", &changes).await, 3);
+    assert!(mirror.flagged("made"), "{:?}", mirror.states_of_all());
+    mirror.assert_exact("beside");
+    let now = mirror.probe().await;
+    let table = now.tables.iter().find(|table| table.name == "made");
+    let store = TableStore::open(
+        pintail_store::table_directory(&mirror.root, "made"),
+        table.expect("made").table_schema().expect("schema"),
+        StoreOptions::default(),
+    );
+    // Files of an earlier shape do not open; if they do, no row is in them.
+    if let Ok(store) = store {
+        assert!(store.snapshot().scan().expect("scan").is_empty());
+    }
+    mirror
+        .recopy(&now, "made")
+        .await
+        .expect("the repair's copy");
+    mirror.source("INSERT INTO made (id,v) VALUES (2,20);");
+    mirror.cycle().await;
+    mirror.assert_exact("made");
+}
+
 const TWO_TABLES: &str = "CREATE TABLE live (id INT PRIMARY KEY, body VARCHAR(20));\
      CREATE TABLE spare (id INT PRIMARY KEY, body VARCHAR(20));\
      INSERT INTO live VALUES (1,'live'),(2,'live'); INSERT INTO spare VALUES (1,'spare');";

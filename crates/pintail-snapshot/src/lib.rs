@@ -278,6 +278,9 @@ pub struct TableSnapshotFailure {
     pub table: String,
     /// The error, as the table's `last_error` records it.
     pub error: String,
+    /// Whether the table was refused because it is not the one that was
+    /// probed any more. A copy from a fresh probe can follow at once.
+    pub changed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -360,6 +363,8 @@ pub enum SnapshotError {
         count: usize,
         /// The first table's error.
         first: String,
+        /// Whether each was refused as changed since its probe.
+        changed: bool,
     },
     #[error("snapshot paused after {completed_chunks} newly completed chunks")]
     Paused {
@@ -581,6 +586,7 @@ async fn run_snapshot_inner(
             deferred_failures.push(TableSnapshotFailure {
                 table: target.source.name.clone(),
                 error: reason,
+                changed: false,
             });
             deferred.push(target);
         }
@@ -588,6 +594,7 @@ async fn run_snapshot_inner(
             return Err(SnapshotError::EveryTableFailed {
                 count: deferred_failures.len(),
                 first: deferred_failures[0].error.clone(),
+                changed: false,
             });
         }
     }
@@ -703,6 +710,7 @@ async fn run_snapshot_inner(
         return Err(SnapshotError::EveryTableFailed {
             count: failed.len(),
             first: failed[0].error.clone(),
+            changed: failed.iter().all(|failure| failure.changed),
         });
     }
 
@@ -1000,6 +1008,7 @@ async fn snapshot_worker(
                 failures.push(TableSnapshotFailure {
                     table: target.source.name.clone(),
                     error: message,
+                    changed: matches!(error, SnapshotError::TableChanged(_)),
                 });
             }
         }

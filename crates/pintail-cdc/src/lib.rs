@@ -2267,7 +2267,10 @@ async fn apply_ddl_actions(
     let statement_position = &format!("{}:{}", place.file, place.pos);
     // Only the tables' shapes are wanted: an exact count would scan every
     // table on the source for each DDL statement, holding the stream with it.
-    let refreshed = probe_with(pool, &report.database, RowCounts::Estimated).await?;
+    let mut refreshed = probe_with(pool, &report.database, RowCounts::Estimated).await?;
+    // How often the copy of a new table was refused by this statement, as the
+    // source had changed the table since the probe.
+    let mut refused = BTreeMap::<String, usize>::new();
     // A MySQL source writes every column into its row images and the mirror
     // holds every one of them, so a statement applied to the tracked table
     // says exactly where each column sits. Elsewhere the mirror leaves some
@@ -2953,6 +2956,11 @@ async fn apply_ddl_actions(
                 // left the checkpoint before the CREATE, so every cycle
                 // replayed it and failed the same way.
                 let Some(source) = find_source_table(&refreshed, &table).cloned() else {
+                    // Gone since its copy was refused: a row left here would
+                    // be a table nobody can copy.
+                    if refused.contains_key(&table.to_ascii_lowercase()) {
+                        metadata.remove_table(database_id, &table)?;
+                    }
                     continue;
                 };
                 let table = source.name.clone();
@@ -3030,6 +3038,27 @@ async fn apply_ddl_actions(
                 .await
                 {
                     Ok(snapshot) => snapshot,
+                    // Changed between the probe and the copy, as when a
+                    // migration makes a table and alters it at once. Copied
+                    // again from what it is now, by this same arm; the
+                    // statement still ahead is behind that copy's fence. Not
+                    // for ever: the stream waits here.
+                    Err(SnapshotError::EveryTableFailed { changed: true, .. })
+                        if refused
+                            .get(&table.to_ascii_lowercase())
+                            .copied()
+                            .unwrap_or(0)
+                            + 1
+                            < COPIES_OF_A_NEW_TABLE =>
+                    {
+                        *refused.entry(table.to_ascii_lowercase()).or_default() += 1;
+                        let tracked = target_indexes.values().copied().collect();
+                        remove_generation_files(&root, targets, &tracked, &table)?;
+                        refreshed =
+                            probe_with(pool, &report.database, RowCounts::Estimated).await?;
+                        queue.push_front(DdlAction::Create { table });
+                        continue;
+                    }
                     // A lock the copy could not take, or a source busy enough
                     // to refuse it, belongs to this table alone. Returning it
                     // left the checkpoint before the CREATE, so every cycle
@@ -5656,6 +5685,10 @@ const STAGE_BYTES: usize = 32 * 1024 * 1024;
 /// read ahead of it. Below it the hand-over costs more than the overlap
 /// gains, and the batch is stored where it stands.
 const READ_AHEAD_ROWS: usize = 4_096;
+
+/// How often a new table is copied for one `CREATE` while the source goes on
+/// changing it. After that it is set aside, and the repair copies it.
+const COPIES_OF_A_NEW_TABLE: usize = 3;
 
 /// [`READ_AHEAD_ROWS`], or `PINTAIL_CDC_READ_AHEAD_ROWS` when a harness sets
 /// it: at 1, every batch of a stream is stored off the stream, which is how
