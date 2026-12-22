@@ -3,7 +3,8 @@
 //! A table copied while its database is live is ahead of the stream, which
 //! must pass over what the copy already holds. The fence records where the
 //! copy was read. It belongs to the table's NAME, in lower case, and every
-//! write, move and removal of one is here.
+//! write and removal of one is here. A rename moves it with whatever else is
+//! kept in the settings about the table.
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -80,29 +81,37 @@ pub(crate) fn remove_all(connection: &Connection, database_id: &str) -> Result<(
     Ok(())
 }
 
-pub(crate) fn rename(
+/// Moves every setting kept about a table to its new name. Such a key is
+/// `<kind>:<database>:<table in lower case>`, whatever the kind, so that one
+/// added later moves too. What is left under the new name is of a table that
+/// is gone.
+pub(crate) fn rename_table_settings(
     connection: &Connection,
     database_id: &str,
     old_name: &str,
     new_name: &str,
 ) -> Result<()> {
-    let moved = [position_key, transactions_key]
-        .map(|key| (key(database_id, old_name), key(database_id, new_name)))
-        .into_iter()
-        .map(|(old, new)| Ok((new, read(connection, &old)?)))
-        .collect::<Result<Vec<_>>>()?;
-    remove(connection, database_id, old_name)?;
-    remove(connection, database_id, new_name)?;
-    for (key, value) in moved {
-        if let Some(value) = value {
-            connection
-                .execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)",
-                    (&key, value),
-                )
-                .with_context(|| format!("failed to move {key}"))?;
-        }
+    // The kind holds no colon: a table may be named like the end of a key.
+    const OF_TABLE: &str = "substr(key, -length(?1)) = ?1 COLLATE NOCASE \
+         AND length(key) > length(?1) \
+         AND instr(substr(key, 1, length(key) - length(?1)), ':') = 0";
+    let end = |name: &str| format!(":{database_id}:{}", name.to_ascii_lowercase());
+    let (old, new) = (end(old_name), end(new_name));
+    if old == new {
+        return Ok(());
     }
+    connection
+        .execute(&format!("DELETE FROM settings WHERE {OF_TABLE}"), [&new])
+        .with_context(|| format!("failed to clear the settings of {database_id}.{new_name}"))?;
+    connection
+        .execute(
+            &format!(
+                "UPDATE settings SET key = substr(key, 1, length(key) - length(?1)) || ?2 \
+                 WHERE {OF_TABLE}"
+            ),
+            [&old, &new],
+        )
+        .with_context(|| format!("failed to move the settings of {database_id}.{old_name}"))?;
     Ok(())
 }
 

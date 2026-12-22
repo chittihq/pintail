@@ -147,3 +147,54 @@ fn a_renamed_table_is_not_whole_until_its_files_have_moved() {
     meta.forget_table_renames("db").unwrap();
     assert_eq!(meta.last_table_rename("db").unwrap(), None);
 }
+
+/// Every setting kept about a table goes with it through a swap, of whatever
+/// kind, and none of another table's, or of another database's.
+#[test]
+fn a_swap_moves_every_setting_kept_about_the_tables() {
+    let directory = tempfile::tempdir().unwrap();
+    let meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+    meta.create_local_database("db", "scratch", NOW).unwrap();
+    let kinds = [
+        "cdc_snapshot_fence",
+        "schema_statement_position",
+        "schema_table_charset",
+        "a_kind_of_tomorrow",
+    ];
+    for table in ["Live", "spare"] {
+        meta.upsert_snapshot_table("db", table, None, None).unwrap();
+        for kind in kinds {
+            let name = table.to_ascii_lowercase();
+            meta.set_setting(&format!("{kind}:db:{name}"), &format!("{kind} of {name}"))
+                .unwrap();
+        }
+    }
+    // Left by a dropped table that had the name in between.
+    meta.set_setting("schema_table_charset:db:between", "stale")
+        .unwrap();
+    let others = [
+        "cdc_version_carry:db",
+        "schema_table_charset:db2:live",
+        "schema_table_charset:db:alive",
+        "schema_table_charset:db:x:db:live",
+    ];
+    for key in others {
+        meta.set_setting(key, "another's").unwrap();
+    }
+    for (old, new) in [("Live", "Between"), ("spare", "Live"), ("Between", "spare")] {
+        meta.rename_table("db", old, new, &RENAME).unwrap();
+    }
+    for kind in kinds {
+        let of = |name: &str| meta.setting(&format!("{kind}:db:{name}")).unwrap();
+        assert_eq!(of("live"), Some(format!("{kind} of spare")));
+        assert_eq!(of("spare"), Some(format!("{kind} of live")));
+        assert_eq!(of("between"), None);
+    }
+    for key in others {
+        assert_eq!(
+            meta.setting(key).unwrap().as_deref(),
+            Some("another's"),
+            "{key}"
+        );
+    }
+}

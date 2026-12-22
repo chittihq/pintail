@@ -2239,7 +2239,7 @@ impl MetaStore {
                     format!("failed to move queued cascade repairs of {database_id}.{old_name}")
                 })?;
         }
-        fences::rename(&transaction, database_id, old_name, new_name)?;
+        fences::rename_table_settings(&transaction, database_id, old_name, new_name)?;
         transaction
             .execute(
                 "UPDATE databases SET probe_json = ?2, updated_at = ?3 WHERE id = ?1",
