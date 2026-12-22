@@ -9,7 +9,7 @@
 /// alone cannot tell a shard rerun on newer code from the run it joined.
 
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
 /// What the fan-out driver writes beside its shards' output.
@@ -58,6 +58,8 @@ export interface ExpectedShard {
   /// Files and directories its stages bank. It may ship nothing else: a
   /// source file edited under a running stage would arrive as one more.
   evidence: string[]
+  /// Evidence a passing shard may leave as the commit has it.
+  mayStand?: string[]
 }
 
 /// Names the shard a validation run belongs to, so another run on the same
@@ -206,6 +208,7 @@ export function sealShard(repository: string, exitCode: number): ShardRecord {
 }
 
 /// Every file under `root`, as repository paths, without the shard's reports.
+/// A link counts as shipped and then fails: what it names is not evidence.
 function shippedFiles(root: string): string[] {
   return readdirSync(root, { recursive: true, withFileTypes: true })
     .filter((entry) => !entry.isDirectory())
@@ -243,7 +246,8 @@ export function verifyShards(
     }
     const shipped = shippedFiles(root)
     for (const file of shipped) {
-      if (!(file in record.files)) fail(`${file} was shipped but not sealed`)
+      if (!lstatSync(join(root, file)).isFile()) fail(`${file} is not a regular file`)
+      else if (!(file in record.files)) fail(`${file} was shipped but not sealed`)
       else if (sha256(readFileSync(join(root, file))) !== record.files[file]) fail(`${file} is not the file it sealed`)
     }
     for (const file of Object.keys(record.files)) {
@@ -251,6 +255,12 @@ export function verifyShards(
       if (!shard.evidence.some((path) => file === path || file.startsWith(`${path}/`))) {
         fail(`${file} changed while its stages ran and is not evidence they write`)
       }
+    }
+    // A step without a stage verdict is known to have run only by what it
+    // wrote; the rest would bank an earlier run's file as this one's.
+    for (const path of shard.evidence) {
+      const written = Object.keys(record.files).some((file) => file === path || file.startsWith(`${path}/`))
+      if (!written && !shard.mayStand?.includes(path)) fail(`${path} was not written by this run`)
     }
   }
   return problems

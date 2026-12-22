@@ -123,6 +123,10 @@ export const EVIDENCE: Record<string, { files: string[]; merge?: 'mtr-replica' }
   accept: { files: ['benchmark/workloads/commerce-production-v1/results'] },
 }
 
+/// The one evidence file a passing shard may leave unchanged: the bench reuses
+/// a MySQL baseline measured on the same data and host.
+const MAY_STAND = ['benchmark/mysql-baseline.json']
+
 /// The bank commits, in order: each stage's evidence under one subject.
 /// The parity refresh and the README table are derived from banked files
 /// and stay in the release chain.
@@ -285,7 +289,7 @@ async function collect(profile: string, out: string): Promise<void> {
   ]
   problems.push(...verifyShards(
     gate,
-    shards.map((s) => ({ name: s.name, stages: s.stages, evidence: evidenceOf(s) })),
+    shards.map((s) => ({ name: s.name, stages: s.stages, evidence: evidenceOf(s), mayStand: MAY_STAND })),
     (name) => join(unpacked, name),
   ))
   if (problems.length) throw new Error(`not one passing run of this commit:\n  ${problems.join('\n  ')}`)
@@ -310,6 +314,7 @@ async function collect(profile: string, out: string): Promise<void> {
     if (from.length !== 1) { problems.push(`${group.key}: expected one shard to own it, found ${from.length}`); continue }
     for (const file of group.files) {
       const source = join(unpacked, from[0].name, file)
+      if (!existsSync(source) && MAY_STAND.includes(file)) continue
       if (!existsSync(source)) { problems.push(`${group.key}: ${file} not in shard ${from[0].name}'s output`); continue }
       // A results directory holds one file per run; copy what the shard
       // wrote beside what is banked, never replace the directory.

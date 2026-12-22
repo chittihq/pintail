@@ -131,6 +131,7 @@ test('failed, missing and stale stage verdicts are refused', () => {
     'shard e2e: sealed with exit 1',
     'shard e2e: e2e ended FAIL',
     'shard oracle: oracle has no verdict',
+    'shard oracle: ledgers/oracle.md was not written by this run',
   ])
 })
 
@@ -152,6 +153,7 @@ test('source edited under a running stage is refused', () => {
   const run = openRun(repo, 'rc', out, false)
   beginShard(repo, run.runId, 'rc', 'e2e', {})
   validated('e2e', { e2e: 'PASS' }, shardToken(run.runId, 'e2e'))
+  write(repo, 'ledgers/e2e.md', 'measured')
   write(repo, 'scripts/validate.ts', 'edited')
   const record = sealShard(repo, 0)
   for (const path of [RECORD_PATH, ...Object.keys(record.files)]) {
@@ -166,14 +168,29 @@ test('a tracked file deleted under a running stage is refused', () => {
   const run = openRun(repo, 'rc', out, false)
   beginShard(repo, run.runId, 'rc', 'e2e', {})
   validated('e2e', { e2e: 'PASS' }, shardToken(run.runId, 'e2e'))
+  write(repo, 'ledgers/e2e.md', 'measured')
   rmSync(join(repo, 'ledgers/oracle.md'))
   sealShard(repo, 0)
-  mkdirSync(dirname(join(out, 'e2e', RECORD_PATH)), { recursive: true })
-  cpSync(join(repo, RECORD_PATH), join(out, 'e2e', RECORD_PATH))
+  for (const path of [RECORD_PATH, 'ledgers/e2e.md']) {
+    mkdirSync(dirname(join(out, 'e2e', path)), { recursive: true })
+    cpSync(join(repo, path), join(out, 'e2e', path))
+  }
   expect(verifyShards(run, [EXPECTED[0]], (name) => join(out, name))).toEqual([
     'shard e2e: ledgers/oracle.md was sealed but not shipped',
     'shard e2e: ledgers/oracle.md changed while its stages ran and is not evidence they write',
   ])
+})
+
+test('a step that wrote none of its evidence did not run', () => {
+  const run = openRun(repo, 'stable', out, false)
+  beginShard(repo, run.runId, 'stable', 'tpch', {})
+  sealShard(repo, 0)
+  mkdirSync(dirname(join(out, 'tpch', RECORD_PATH)), { recursive: true })
+  cpSync(join(repo, RECORD_PATH), join(out, 'tpch', RECORD_PATH))
+  const tpch = { name: 'tpch', stages: [], evidence: ['ledgers'] }
+  const verify = (shard: typeof tpch & { mayStand?: string[] }) => verifyShards(run, [shard], (name) => join(out, name))
+  expect(verify(tpch)).toEqual(['shard tpch: ledgers was not written by this run'])
+  expect(verify({ ...tpch, mayStand: ['ledgers'] })).toEqual([])
 })
 
 test('a shard refuses settings inherited from a reproduction', () => {

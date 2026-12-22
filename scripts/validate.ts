@@ -343,6 +343,8 @@ const STAGES: Stage[] = [
     stallMinutes: 30,
     command: ['bash', '-c', 'bun install --frozen-lockfile && bun run upgrade.ts'],
     cwd: join(repository, 'tests', 'e2e'),
+    // Always this tree's image, whatever a reproduction left in the shell.
+    env: { PINTAIL_UPGRADE_IMAGE: '' },
   },
   {
     // The second-major MySQL leg: the same full gate against mysql:8.0 on
