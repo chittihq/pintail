@@ -2506,7 +2506,13 @@ async fn apply_ddl_actions(
                     (None, None) => {
                         if old.is_some()
                             || owed.remove(&table.to_ascii_lowercase())
-                            || drop_owed_table(metadata, database_id, targets, &table)?
+                            || drop_owed_table(
+                                metadata,
+                                database_id,
+                                targets,
+                                &table,
+                                options.new_table_root.as_deref(),
+                            )?
                         {
                             owed.insert(new_name.to_ascii_lowercase());
                         }
@@ -3319,7 +3325,7 @@ fn retire_table(
     target_indexes.remove(&name.to_ascii_lowercase());
     snapshot_fences.remove(&index);
     read_to.remove(&index);
-    drop_table(metadata, database_id, targets, &name)?;
+    drop_table(metadata, database_id, targets, &name, None)?;
     // Gone from the stored probe as well, as a table a DROP took is.
     forget_missed_table(metadata, database_id, &name)
 }
@@ -3332,6 +3338,7 @@ fn drop_owed_table(
     database_id: &str,
     targets: &mut [CdcTarget],
     table: &str,
+    root: Option<&Path>,
 ) -> Result<bool, CdcError> {
     let row = metadata
         .tables(database_id)?
@@ -3342,7 +3349,7 @@ fn drop_owed_table(
             if row.last_error.as_deref() == Some(SOURCE_LACKS_TABLE)
                 || row.orphaned_at.is_none() && row.state != "excluded" =>
         {
-            drop_table(metadata, database_id, targets, &row.name)?;
+            drop_table(metadata, database_id, targets, &row.name, root)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -3357,20 +3364,33 @@ fn drop_table(
     database_id: &str,
     targets: &mut [CdcTarget],
     name: &str,
+    root: Option<&Path>,
 ) -> Result<(), CdcError> {
-    let Some(root) = targets
+    // Where an open table lies, or else where the stream makes new ones. A
+    // stream with neither has no files of the table to remove: failing here
+    // failed every cycle at the same statement, for good.
+    let root = targets
         .iter()
         .find_map(|target| target.store.directory().parent().map(Path::to_path_buf))
-    else {
-        return Err(CdcError::Ddl("table directory has no parent".to_owned()));
-    };
+        .or_else(|| root.map(Path::to_path_buf));
     metadata.mark_table_orphaned(
         database_id,
         name,
         "the source renamed this table",
         &Utc::now().to_rfc3339(),
     )?;
-    remove_generation_files(&root, targets, &BTreeSet::new(), name)?;
+    if let Some(root) = root {
+        remove_generation_files(&root, targets, &BTreeSet::new(), name)?;
+    } else {
+        // No open table and no root for new ones says where the data
+        // directory keeps tables: its files stay, and the line says under
+        // which name there.
+        pintail_log::log_info!(
+            "cdc table dropped db={database_id} table={name}: no open table says where the \
+             tables are kept, so its files stay in the tables directory under {}",
+            pintail_store::table_directory(Path::new(""), name).display()
+        );
+    }
     metadata.remove_table(database_id, name)?;
     Ok(())
 }
