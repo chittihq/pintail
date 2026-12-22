@@ -33,7 +33,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   column or key names. Each failure class sends a stable code
   (`wire.timeout`, `tls.handshake`, `schema.quarantine`, ...) as its
   fingerprint, so one cause is one issue, with statement and database sent
-  as hashes; repeats of one cause are held back and counted. Client
+  as hashes. Repeats are held back and counted per affected database or
+  table, so several databases failing at once are each reported, and a
+  recovery always follows an interruption that was sent. At most 60 events
+  leave per minute, apart from panics and those recoveries; what is dropped
+  is counted in a `telemetry.held_back` event. Client
   mistakes (unknown table, database or column, syntax errors) are no longer
   reported, and a client's TLS mismatch is info. The environment comes from
   `PINTAIL_ENVIRONMENT` or `[telemetry] environment` and defaults to
@@ -44,7 +48,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   chain and the shard driver all read it, and it refuses to load if a
   profile stage has no shard or is missing from a larger profile. Its
   `collect` command fails a gate run whose shards did not all pass or whose
-  evidence is incomplete. It also merges the sharded replicated-suite
+  evidence is incomplete, or whose shards cannot prove they judged one
+  clean commit under one release definition: each seals its commit,
+  verdicts and evidence checksums. It also merges the sharded replicated-suite
   ledgers into one; these had never been banked since the stage was
   sharded. The stable profile gains the schema migrations stage it had
   dropped, and the release chain now banks the migrations and replicated-suite
