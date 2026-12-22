@@ -812,12 +812,42 @@ pub(crate) fn declared_columns(statement: &str) -> Option<Vec<AddedColumn>> {
     ddl::added_columns(statement)
 }
 
-/// Whether the catalogue still shows the default `written` declared.
+/// Whether the catalogue still shows the default `written` declared: an
+/// expression as an expression (the catalogue marks it generated), a
+/// literal as a literal of the same value.
 fn catalogue_shows(written: &str, column: &SourceColumn) -> bool {
-    column
-        .default_value
-        .as_deref()
-        .is_some_and(|printed| same_expression(written, printed))
+    let Some(printed) = column.default_value.as_deref() else {
+        return false;
+    };
+    let expression = written.trim_start().starts_with('(');
+    if expression != column.default_generated {
+        return false;
+    }
+    if !expression
+        && let (Some(declared), Some(shown)) = (literal_number(written), literal_number(printed))
+    {
+        return declared == shown;
+    }
+    same_expression(written, printed)
+}
+
+/// The value of a bit, hex or decimal integer literal: `b'00000001'`,
+/// `x'0A'`, `0x10`, `16`. The catalogue prints such a default in the
+/// column's own form, which is not the statement's.
+fn literal_number(text: &str) -> Option<u128> {
+    let text = text.trim().to_ascii_lowercase();
+    let quoted = |prefix: &str| {
+        text.strip_prefix(prefix)
+            .and_then(|inner| inner.strip_suffix('\''))
+            .map(str::to_owned)
+    };
+    if let Some(bits) = quoted("b'") {
+        return u128::from_str_radix(if bits.is_empty() { "0" } else { &bits }, 2).ok();
+    }
+    if let Some(hex) = quoted("x'").or_else(|| text.strip_prefix("0x").map(str::to_owned)) {
+        return u128::from_str_radix(if hex.is_empty() { "0" } else { &hex }, 16).ok();
+    }
+    text.parse::<u128>().ok()
 }
 
 /// Whether a declared default and the catalogue's rendering of it are one
