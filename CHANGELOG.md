@@ -12,7 +12,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   warn what it was doing (statement and plan fingerprints, phase times,
   executor time by kind, rows scanned, peak memory, spill, statements
   running at the same time, and per table its memtable rows and blocks read
-  and skipped), and attaches the same facts to its error report.
+  and skipped), and attaches the same facts to its error report. One that
+  was cancelled is reported as `wire.cancelled` instead of `wire.timeout`,
+  and the kind tells a request from the server freeing memory.
 
 ### Security
 
