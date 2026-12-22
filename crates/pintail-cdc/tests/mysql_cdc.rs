@@ -399,6 +399,16 @@ async fn ddl_evolution_add_drop_rename_create_truncate_and_orphan() {
     )
     .await
     .expect("DDL initial snapshot");
+    // What every copy path does once its copy is done.
+    let mut metadata = MetaStore::open(&metadata_path).expect("DDL generations");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+        pintail_cdc::record_table_charset(&pool, &metadata, DATABASE_ID, "app", &source.name)
+            .await
+            .expect("record the copy's default");
+    }
+    drop(metadata);
     let mut targets = snapshot
         .targets
         .into_iter()
@@ -607,12 +617,13 @@ async fn ddl_evolution_add_drop_rename_create_truncate_and_orphan() {
         1
     );
     let metadata = MetaStore::open(&metadata_path).expect("inspect DDL metadata");
+    // The first generation the copy recorded, the ADD and the DROP.
     assert_eq!(
         metadata
             .schema_history(DATABASE_ID, "add_drop")
             .unwrap()
             .len(),
-        2
+        3
     );
     assert_eq!(
         metadata
