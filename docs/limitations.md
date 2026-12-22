@@ -951,6 +951,11 @@ stays readable as a list of things to fix.
   read as the same table with other rows. One that a poll found gone is
   copied again at the next reconciliation after it is back, and answers with
   its old rows until then.
+- Foreign keys and a table's engine are known from the latest probe, not from
+  the statements in the stream. One that was changed further on in the log
+  counts from the probe on: rows that a cascade dropped there still changed
+  before are not repaired by it, and the bounds of a statement on a table
+  without transactions follow the engine the table has now.
 - A per-table pause applies from the next supervisor cycle, not the
   instant the request is answered; a row event already in the cycle's
   batch still lands. Changes skipped while a table is paused are not
