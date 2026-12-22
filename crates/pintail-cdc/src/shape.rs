@@ -443,8 +443,23 @@ fn kept_differs(
                 .iter()
                 .position(|size| size.eq_ignore_ascii_case(data_type))
         };
+        // The size is the proof: a set with more bytes a character always
+        // moves the type up exactly one size, and one with no more keeps it.
+        // A TEXT type the probe shows at another size was changed again by
+        // a later statement, which may have truncated rows in between.
+        let wider = kept
+            .character_set
+            .as_deref()
+            .is_some_and(|before| charset_bytes(charset) > charset_bytes(before));
         let kept_declaration = match (size(&kept.mysql_data_type), size(&probed.mysql_data_type)) {
-            (Some(before), Some(after)) => after == before || after == before + 1,
+            (Some(before), Some(after)) => {
+                after
+                    == if wider {
+                        (before + 1).min(TEXT_SIZES.len() - 1)
+                    } else {
+                        before
+                    }
+            }
             (None, None) => {
                 same(&kept.mysql_data_type, &probed.mysql_data_type)
                     && same(&kept.mysql_column_type, &probed.mysql_column_type)
@@ -591,6 +606,20 @@ fn declared_differs(
         return Some("changed AUTO_INCREMENT".to_owned());
     }
     None
+}
+
+/// Widest encoding of one character in a character set; an unknown one is
+/// read as the widest, which never hides a growth.
+fn charset_bytes(name: &str) -> u8 {
+    match name.to_ascii_lowercase().as_str() {
+        "ascii" | "latin1" | "latin2" | "latin5" | "latin7" | "binary" | "cp1250" | "cp1251"
+        | "cp1256" | "cp1257" | "cp850" | "cp852" | "cp866" | "dec8" | "greek" | "hebrew"
+        | "hp8" | "keybcs2" | "koi8r" | "koi8u" | "macce" | "macroman" | "swe7" | "tis620"
+        | "geostd8" | "armscii8" => 1,
+        "ucs2" | "big5" | "cp932" | "euckr" | "gb2312" | "gbk" | "sjis" => 2,
+        "utf8" | "utf8mb3" | "ujis" | "eucjpms" => 3,
+        _ => 4,
+    }
 }
 
 /// The `TEXT` types from smallest to largest.
