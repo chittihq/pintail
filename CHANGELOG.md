@@ -88,8 +88,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `--get-server-public-key`.
 - A source restart, stop or crash is reported as one interrupted warning
   and one recovered event (codes `cdc.reconnect`, `cdc.reprobe` or
-  `cdc.resnapshot`, with down time, failed cycles, peak lag and whether the
-  replica caught up) instead of an error on every replication cycle. An
+  `cdc.resnapshot`) instead of an error on every replication cycle. The
+  recovery says the replica has caught up only when what was applied
+  reached the end of the source's log and every table is complete; when it
+  has not, it counts the incomplete tables and a `replication.caught_up`
+  event follows once it has. Down time, lag from the source's own event
+  times, backlog, checkpoint age and catch-up time are reported separately,
+  each only when measured. The API and dashboard show the same, and a cycle
+  that quarantines a table is recorded as failed instead of successful. An
   outage longer than five minutes (`PINTAIL_SOURCE_OUTAGE_ERROR_SECONDS`) is
   still reported once as an error. A table copy cut short by a source
   restart releases the database's other tables at once and is copied again
