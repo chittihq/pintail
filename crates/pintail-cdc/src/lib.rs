@@ -3246,12 +3246,10 @@ async fn refuse_unless_statement_left(
         table_charset: charset.as_deref(),
         default_known,
     };
-    let Err(reason) = shape::statement_left(&targets[index].source, probed, statement, &context)
-    else {
-        return Ok(false);
-    };
     // A restart between a change and its checkpoint reads the statement
-    // again with the change already recorded. The generation names the
+    // again with the change already recorded. Asked first: a statement that
+    // leaves the shape it found - two columns exchanging names in place -
+    // would pass the comparison below and be applied a second time. The generation names the
     // source position of the statement that made it: the same position is
     // the same statement, where the same text can be a new one.
     let replayed = metadata
@@ -3265,6 +3263,10 @@ async fn refuse_unless_statement_left(
         );
         return Ok(true);
     }
+    let Err(reason) = shape::statement_left(&targets[index].source, probed, statement, &context)
+    else {
+        return Ok(false);
+    };
     quarantine_schema_change(
         metadata,
         database_id,
