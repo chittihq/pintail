@@ -110,22 +110,26 @@ impl LocalDatabase {
             .incomplete_local_tables(&self.database_id)
             .map_err(internal)?;
         for table in &incomplete {
-            // Directory first, then the row: a directory with no row is
-            // invisible, while a row with no directory fails every read.
-            let directory = table_directory(&self.tables_root, table);
-            if directory.exists() {
-                std::fs::remove_dir_all(&directory).map_err(internal)?;
-                pintail_store::publish_changes_under(&directory);
-            }
-            metadata
-                .remove_local_table(&self.database_id, table)
-                .map_err(internal)?;
+            self.remove_incomplete(&metadata, table)?;
         }
         // Published unconditionally: this is the one entry point that makes
         // the catalog match reality, so it also initializes a brand-new
         // database's empty catalog and repairs one a crash left behind.
         self.publish_catalog(&metadata)?;
         Ok(incomplete)
+    }
+
+    fn remove_incomplete(&self, metadata: &MetaStore, table: &str) -> Result<(), WriteError> {
+        // Directory first, then the row: a directory with no row is
+        // invisible, while a row with no directory fails every read.
+        let directory = table_directory(&self.tables_root, table);
+        if directory.exists() {
+            std::fs::remove_dir_all(&directory).map_err(internal)?;
+            pintail_store::publish_changes_under(&directory);
+        }
+        metadata
+            .remove_local_table(&self.database_id, table)
+            .map_err(internal)
     }
 
     fn create_table(&self, statement: &Statement) -> Result<WriteOutcome, WriteError> {
@@ -175,7 +179,9 @@ impl LocalDatabase {
         if let Err(error) = published {
             // Leave nothing half-built behind: recovery would also clean
             // this up, but the client is being told the statement failed.
-            let _ = self.recover();
+            // This table only: another one mid-creation is another
+            // connection's, which is about to publish it.
+            let _ = self.remove_incomplete(&metadata, &name);
             return Err(error);
         }
 

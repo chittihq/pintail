@@ -193,6 +193,41 @@ fn creating_the_same_table_twice_is_1050_unless_if_not_exists() {
     assert_eq!(fixture.database.catalog().unwrap().len(), 1);
 }
 
+/// Two connections create a table each, and the first one's statement
+/// fails while the second's table is still being made.
+#[test]
+fn a_create_that_fails_leaves_the_table_another_connection_is_creating() {
+    let fixture = fixture();
+    let root = fixture
+        .data_dir
+        .join("databases")
+        .join("db-local")
+        .join("tables");
+    let metadata = MetaStore::open(&fixture.metadata_path).expect("metadata");
+    metadata
+        .begin_local_table("db-local", "theirs", r#"["id"]"#)
+        .expect("their row");
+    let theirs = table_directory(&root, "theirs");
+    std::fs::create_dir_all(&theirs).expect("their directory");
+    // Files in the way fail the statement once its own row is written.
+    let ours = table_directory(&root, "ours");
+    std::fs::create_dir_all(&ours).expect("our directory");
+    std::fs::write(ours.join("manifest.ptm"), b"not a manifest").expect("damage");
+
+    run(&fixture, "CREATE TABLE ours (id BIGINT PRIMARY KEY)").expect_err("the create fails");
+    assert!(!ours.exists());
+    assert!(theirs.exists());
+    assert_eq!(
+        metadata
+            .incomplete_local_tables("db-local")
+            .expect("incomplete"),
+        ["theirs"]
+    );
+    metadata
+        .finish_local_table("db-local", "theirs")
+        .expect("their create ends as if alone");
+}
+
 #[test]
 fn a_table_left_mid_creation_is_removed_by_recovery() {
     let fixture = fixture();
