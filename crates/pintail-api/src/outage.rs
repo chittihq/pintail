@@ -31,7 +31,7 @@
 //! as an error every time it happens.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt::Write as _,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -40,6 +40,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use pintail_cdc::Watermark;
 use pintail_meta::{DatabaseRecord, MetaStore};
+use pintail_probe::ProbeReport;
 use serde::Serialize;
 
 /// Open source outages and last cycles, by database.
@@ -128,8 +129,7 @@ impl IncompleteTables {
             missing_tables: crate::upstream::stored_drift(metadata, database)?.len(),
             ..Self::default()
         };
-        let queued = metadata.tables_awaiting_cascade(&database.id)?;
-        let unswept = crate::supervisor::cascade_sweeps_owed(&database.id);
+        let queued = repairs_queued(metadata, database)?;
         for table in metadata.tables(&database.id)? {
             if table.orphaned_at.is_some() || table.state == "excluded" {
                 continue;
@@ -146,11 +146,7 @@ impl IncompleteTables {
                     counts.paused_tables += 1;
                     counts.paused_stale_tables += usize::from(paused.skipped_changes);
                 }
-                if queued.contains(&table.name)
-                    || unswept.contains(&table.name.to_ascii_lowercase())
-                {
-                    counts.pending_repair_tables += 1;
-                }
+                counts.pending_repair_tables += usize::from(queued.contains(&table.name));
             }
         }
         Ok(counts)
@@ -168,6 +164,31 @@ impl IncompleteTables {
     pub(crate) const fn settled(&self) -> bool {
         self.total() == 0 && self.pending_repair_tables == 0
     }
+}
+
+/// The tables whose queued cascade repair is still to come. Only change
+/// capture repairs from the queue: a polled table is compared with its source
+/// instead, and one that lost its cascading foreign key is not repaired at
+/// all, so what either left in the queue is not outstanding.
+fn repairs_queued(
+    metadata: &MetaStore,
+    database: &DatabaseRecord,
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut queued = metadata.tables_awaiting_cascade(&database.id)?;
+    if !queued.is_empty()
+        && let Some(report) = database
+            .probe_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<ProbeReport>(json).ok())
+    {
+        let cdc = crate::snapshot::effective_mode(database, &report) == "cdc";
+        queued.retain(|queued| {
+            cdc && report.tables.iter().any(|table| {
+                table.requires_reconciliation && table.name.eq_ignore_ascii_case(queued)
+            })
+        });
+    }
+    Ok(queued)
 }
 
 /// Where a database's replication stands, for the control-plane API.
@@ -304,15 +325,29 @@ pub(crate) struct Outages {
 impl Outages {
     /// Forgets `database_id`: it was deleted, or its mode was set, and what
     /// was known of it no longer holds. It is not caught up again until a
-    /// cycle proves it.
+    /// cycle proves it. An incident still open is reported as over.
     pub(crate) fn forget(&self, database_id: &str) {
+        if let Some(report) = self.take(database_id) {
+            report.hashed("database", database_id).emit(&format!(
+                "replication db={database_id} was changed or removed; its source outage is no \
+                 longer followed"
+            ));
+        }
+    }
+
+    /// Removes what is known of `database_id`, and returns the end of the
+    /// incident this leaves unfinished.
+    pub(crate) fn take(&self, database_id: &str) -> Option<pintail_log::Report> {
         let mut databases = self
             .databases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        databases.open.remove(database_id);
-        databases.catching_up.remove(database_id);
         databases.last.remove(database_id);
+        let catching = databases.catching_up.remove(database_id);
+        let open = databases.open.remove(database_id);
+        open.map(|outage| outage.code)
+            .or(catching.map(|catching| catching.code))
+            .map(|code| pintail_log::Report::abandoned(code).module(module_path!()))
     }
 
     /// Drops what the last cycle proved, once the tables are to be copied
@@ -341,7 +376,12 @@ impl Outages {
             .databases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        databases.catching_up.remove(database_id);
+        // Lost again before it caught up: one incident, under one code, or
+        // the first would never be reported as over.
+        let code = databases
+            .catching_up
+            .remove(database_id)
+            .map_or(code, |catching| catching.code);
         let outage = databases
             .open
             .entry(database_id.to_owned())
@@ -953,6 +993,36 @@ mod tests {
             )
             .expect("queue");
         assert_eq!(of(&metadata).pending_repair_tables, 1);
+    }
+
+    #[test]
+    fn an_outage_nobody_follows_any_more_is_reported_as_over() {
+        let outages = Outages::default();
+        let now = Instant::now();
+        assert!(outages.take(DB).is_none(), "nothing was open");
+        lose(&outages, now);
+        let over = outages.take(DB).expect("the outage was open");
+        assert_eq!(
+            (over.code(), over.kind_name()),
+            ("cdc.reconnect", Some("abandoned"))
+        );
+        assert!(outages.take(DB).is_none(), "said once");
+        // The source came back and the catch-up was still to be reported.
+        lose(&outages, now);
+        cycle(&outages, now, &CycleOutcome::default(), COMPLETE);
+        assert!(outages.take(DB).is_some());
+    }
+
+    #[test]
+    fn an_outage_before_the_catch_up_continues_the_same_incident() {
+        let outages = Outages::default();
+        let now = Instant::now();
+        outages.source_unavailable(DB, "cdc.reprobe", "refused", now, ESCALATE_AFTER);
+        cycle(&outages, now, &CycleOutcome::default(), COMPLETE).expect("back, not caught up");
+        lose(&outages, now);
+        let ended = cycle(&outages, now, &at_the_end(), COMPLETE).expect("caught up");
+        assert_eq!(ended.report.code(), "cdc.reprobe");
+        assert!(!ended.report.awaits_end());
     }
 
     /// The database starts caught up, so each `false` below comes from the

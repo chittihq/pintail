@@ -392,7 +392,8 @@ mod tests {
     fn an_escalation_is_sent_past_a_full_ceiling() {
         let mut limiter = Limiter::default();
         let start = Instant::now();
-        assert_eq!(limiter.admit(&interrupted("db_one"), start), Some(0));
+        // Its first warning was itself dropped, so only the escalation opens
+        // the incident that the recovery has to end.
         let minute = start + seconds(300);
         for n in 0..CEILING {
             assert_eq!(limiter.admit(&failed(&format!("db_{n}")), minute), Some(0));
@@ -405,6 +406,19 @@ mod tests {
         assert_eq!(limiter.admit(&escalated, minute), Some(0));
         assert_eq!(limiter.admit(&escalated, minute), None, "a repeat is held");
         assert_eq!(limiter.admit(&recovered("db_one"), minute), Some(0));
+    }
+
+    #[test]
+    fn an_abandoned_incident_is_closed() {
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        let abandoned = event(Report::abandoned("cdc.reconnect").hashed("database", "db_one"));
+        assert_eq!(limiter.admit(&interrupted("db_one"), start), Some(0));
+        for n in 0..CEILING {
+            limiter.admit(&failed(&format!("db_{n}")), start);
+        }
+        assert_eq!(limiter.admit(&abandoned, start), Some(0));
+        assert!(limiter.open.is_empty(), "nothing is left to wait for");
     }
 
     #[test]

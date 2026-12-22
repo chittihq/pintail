@@ -422,9 +422,15 @@ pub struct CascadePending {
     pub through: i64,
     /// The queue outgrew its cap: the child must be compared in full.
     pub full: bool,
+    /// A parent was recopied, so the child is owed a sweep.
+    pub sweep: bool,
     /// (parent table, key JSON) pairs, oldest first, possibly repeated.
     pub keys: Vec<(String, String)>,
 }
+
+/// Queued in place of a key by [`MetaStore::queue_cascade_sweep`]. No key is
+/// written this way, and a version that does not know it skips it.
+const CASCADE_SWEEP: &str = "sweep";
 
 /// Queued keys one child table may hold before its queue is replaced by a
 /// full compare: a mass delete of parents is cheaper to repair by reading
@@ -1700,6 +1706,30 @@ impl MetaStore {
             .context("failed to commit queued cascade keys")
     }
 
+    /// Queues a sweep of `children`, whose parent `parent` was recopied: the
+    /// copy left out the rows the source had deleted and no key was queued
+    /// for them, so the children that went with them may still be here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sweep cannot be stored.
+    pub fn queue_cascade_sweep(
+        &mut self,
+        database_id: &str,
+        parent: &str,
+        children: Vec<String>,
+    ) -> Result<()> {
+        let sweeps = children
+            .into_iter()
+            .map(|child| CascadeKeyRecord {
+                child,
+                parent: parent.to_owned(),
+                key_json: CASCADE_SWEEP.to_owned(),
+            })
+            .collect::<Vec<_>>();
+        self.queue_cascade_keys(database_id, &sweeps)
+    }
+
     /// The tables with parent keys still queued for their cascade pass: the
     /// source has changed or deleted rows of theirs that the mirror still
     /// serves as they were.
@@ -1748,6 +1778,7 @@ impl MetaStore {
             let (seq, parent, key) = row.context("failed to read a queued cascade key")?;
             pending.through = pending.through.max(seq);
             match key {
+                Some(key) if key == CASCADE_SWEEP => pending.sweep = true,
                 Some(key) => pending.keys.push((parent, key)),
                 None => pending.full = true,
             }
@@ -2489,6 +2520,14 @@ impl MetaStore {
                 [format!("cdc_snapshot_fence:{database_id}:{name}")],
             )
             .context("failed to clear the snapshot fence of an orphaned table")?;
+        transaction
+            .execute(
+                "DELETE FROM cascade_pending WHERE db_id = ?1 AND child = ?2 COLLATE NOCASE",
+                (database_id, &name),
+            )
+            .with_context(|| {
+                format!("failed to clear the cascade queue of {database_id}.{name}")
+            })?;
         transaction
             .execute(
                 "UPDATE tables SET orphaned_at = NULL, last_error = NULL, copy_complete = 0, \

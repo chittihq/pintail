@@ -29,8 +29,8 @@ use pintail_types::{KeyMode, PrimaryKey, SchemaError, StoredRow, Value};
 use thiserror::Error;
 
 pub use crate::cascade::{
-    CascadePlan, CascadeQueues, CascadeTable, apply_cascade_plan, plan_cascade_pass,
-    read_cascade_queues,
+    CascadePlan, CascadeQueues, CascadeTable, apply_cascade_plan, flagged_children,
+    plan_cascade_pass, read_cascade_queues,
 };
 use crate::{
     checksum::{SourceChunk, replica_checksum, source_chunks},

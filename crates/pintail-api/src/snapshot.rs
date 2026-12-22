@@ -691,7 +691,7 @@ async fn run_snapshot_job(
         } else {
             "streaming"
         };
-        let metadata = state.metadata().map_err(display)?;
+        let mut metadata = state.metadata().map_err(display)?;
         for target in &result.targets {
             let name = target.source().name.clone();
             if failed.iter().any(|failure| failure.table == name) {
@@ -704,6 +704,9 @@ async fn run_snapshot_job(
                 &result.captured_position,
                 mode == "cdc",
             )?;
+            if mode == "cdc" {
+                queue_child_sweeps(&mut metadata, database_id, &report, &name)?;
+            }
             metadata
                 .finish_table_resnapshot(database_id, &name, table_state)
                 .map_err(display)?;
@@ -833,6 +836,27 @@ pub(crate) fn fence_table_after_copy(
         ),
         None => Ok(()),
     }
+}
+
+/// Leaves the tables whose rows cascade from `table_name`, just recopied,
+/// owing a sweep. A parent the source deleted before the copy is not in the
+/// copy, and its delete lies behind the fence, where the stream queues no
+/// key for it. A table's own rows came with it.
+///
+/// # Errors
+///
+/// Returns the metadata error.
+pub(crate) fn queue_child_sweeps(
+    metadata: &mut MetaStore,
+    database_id: &str,
+    report: &ProbeReport,
+    table_name: &str,
+) -> Result<(), String> {
+    let mut children = pintail_poll::flagged_children(report.tables.iter(), table_name);
+    children.retain(|child| !child.eq_ignore_ascii_case(table_name));
+    metadata
+        .queue_cascade_sweep(database_id, table_name, children)
+        .map_err(display)
 }
 
 async fn handoff_replication(

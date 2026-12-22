@@ -378,6 +378,7 @@ the pass.
 | `poll-delete-before-reconcile` | none | a row under a cursor table's boundary is deleted between two reconciliations | while the mirror still serves the row, no pass is reported as caught up; exact |
 | `cdc-cascade-awaiting-repair` | none | a parent row whose children cascade is deleted | while the mirror still serves the children, the database is not caught up; exact |
 | `operator-paused-table-is-stale` | churn | a table is paused under writes, then resumed | the table counts as incomplete until it is recopied; exact |
+| `operator-recopied-parent-sweeps-children` | none | a parent row whose children cascade is deleted while an operator's recopy of the parent waits for its position | while the mirror still serves the children, the database is not caught up; the next pass removes them; exact |
 | `outage-large-backlog` | churn | source unreachable while 3,000 transactions of 200 rows are written, cycles cut to 100 ms | the first recovered cycle reports the backlog and the lag, `replication.caught_up` the whole catch-up; exact |
 
 The pause/disconnect target is always the run's own container name.

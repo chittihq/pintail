@@ -14,9 +14,10 @@
 //! events rather than from parents that are now absent is what finds the
 //! children of a parent key that exists again - deleted and inserted, or
 //! replaced, or moved away and then reused. A sweep, run for a child the
-//! first time a process repairs it, adds the children whose parent the
-//! replica no longer holds, which covers parent events from before the
-//! queue existed. The parent replica is read once in key order and merged
+//! first time a process repairs it and after each recopy of a parent, adds
+//! the children whose parent the replica no longer holds, which covers
+//! parent events from before the queue existed and those a copy already
+//! held. The parent replica is read once in key order and merged
 //! with the sorted references, not probed a key at a time.
 //!
 //! **Applying** runs inside the replication cycle, on the same open store
@@ -215,7 +216,8 @@ pub(crate) fn cascade_order(names: &[String], sources: &[&SourceTable]) -> Vec<S
 }
 
 /// The flagged child tables with a cascading foreign key on `parent`.
-fn flagged_children<'a>(
+#[must_use]
+pub fn flagged_children<'a>(
     sources: impl Iterator<Item = &'a SourceTable>,
     parent: &str,
 ) -> Vec<String> {
@@ -241,8 +243,8 @@ const SWEEP_BATCH: usize = 500_000;
 const CANDIDATE_CAP: usize = 2_000_000;
 
 /// Plans one cascade pass over `due`, reading replica snapshots only.
-/// Children named in `sweep` also take the children whose parent the
-/// replica no longer holds.
+/// Children named in `sweep`, or whose queue asks for one, also take the
+/// children whose parent the replica no longer holds.
 #[must_use]
 pub fn plan_cascade_pass(
     tables: &[CascadeTable],
@@ -263,7 +265,7 @@ pub fn plan_cascade_pass(
             .get(&name.to_ascii_lowercase())
             .cloned()
             .unwrap_or_default();
-        let sweeping = sweep.iter().any(|swept| swept.eq_ignore_ascii_case(&name));
+        let sweeping = pending.sweep || sweep.iter().any(|swept| swept.eq_ignore_ascii_case(&name));
         let mut table = PlannedTable {
             name: name.clone(),
             through: pending.through,

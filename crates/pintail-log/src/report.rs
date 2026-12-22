@@ -127,6 +127,9 @@ const RECOVERED: &str = "recovered";
 /// The kind of [`Report::caught_up`].
 const CAUGHT_UP: &str = "caught_up";
 
+/// The kind of [`Report::abandoned`].
+const ABANDONED: &str = "abandoned";
+
 /// The kind of [`Report::escalated`].
 const ESCALATED: &str = "outage";
 
@@ -217,6 +220,13 @@ impl Report {
     #[must_use]
     pub const fn caught_up(code: &'static str) -> Self {
         Self::new(crate::INFO, code, "caught up after an outage").kind(CAUGHT_UP)
+    }
+
+    /// The last word on a failure nobody will see the end of: what `code`
+    /// struck was removed or changed meanwhile. Info level, kind `abandoned`.
+    #[must_use]
+    pub const fn abandoned(code: &'static str) -> Self {
+        Self::new(crate::INFO, code, "no longer followed").kind(ABANDONED)
     }
 
     /// Marks an incident whose end will be reported under the same code and
@@ -335,11 +345,12 @@ impl Report {
             .collect()
     }
 
-    /// Whether this reports the end of a failure ([`Self::recovered`]), or of
-    /// what the failure left behind ([`Self::caught_up`]).
+    /// Whether this reports the end of a failure ([`Self::recovered`]), of
+    /// what the failure left behind ([`Self::caught_up`]), or of following it
+    /// ([`Self::abandoned`]).
     #[must_use]
     pub fn is_recovery(&self) -> bool {
-        matches!(self.kind, Some(RECOVERED | CAUGHT_UP))
+        matches!(self.kind, Some(RECOVERED | CAUGHT_UP | ABANDONED))
     }
 
     /// Whether this reports a failure that has lasted past its limit. It is

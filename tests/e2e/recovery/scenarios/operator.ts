@@ -29,6 +29,39 @@ export const operatorScenarios: Scenario[] = [
     await until('caught up once the table is recopied',async()=>(await standing()).caught_up)
     await ctx.startChurn()
   } },
+  { slug:'operator-recopied-parent-sweeps-children',area:'operator',promise:'crates/pintail-api/src/snapshot.rs: a recopied parent leaves its children owed a sweep',run:async ctx=>{
+    await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16));
+      CREATE TABLE basket_lines(id BIGINT PRIMARY KEY, basket_id BIGINT NOT NULL, KEY(basket_id),
+        CONSTRAINT line_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE);
+      INSERT INTO baskets VALUES(1,'a'),(2,'b'); INSERT INTO basket_lines VALUES(1,1),(2,2)`)
+    await ctx.stopChurn()
+    await ctx.converge('cascade-tables')
+    const standing = async () => (await ctx.status() as unknown as { replication: { caught_up: boolean; pending_repair_tables: number } }).replication
+    const swept = () => ctx.pollStates().find(s=>s.table_name==='basket_lines')?.last_reconcile_at
+    const held = async (table: string) => (await ctx.replicaRows(`SELECT id FROM ${table} WHERE id=1`)).length === 1
+    // The first pass of a process sweeps every child by itself.
+    const before = swept()
+    await until('the children had their first sweep',async()=>!!swept()&&swept()!==before)
+    // The copy waits for these locks before it captures its position, so the
+    // delete always falls between the last cycle and the copy.
+    await ctx.sql('LOCK TABLES baskets WRITE, basket_lines WRITE')
+    await post(ctx,'/tables/baskets/resync')
+    await ctx.sql('DELETE FROM baskets WHERE id=1; UNLOCK TABLES')
+    await until('the parent is recopied without the row',async()=>
+      (await ctx.status()).tables.some(t=>t.name==='baskets'&&t.state==='streaming')&&!await held('baskets'))
+    let witnesses = 0
+    const wrong: string[] = []
+    const deadline = Date.now() + 60_000
+    while (await held('basket_lines') && Date.now() < deadline) {
+      const now = await standing()
+      if (await held('basket_lines')) { witnesses++; if (now.caught_up) wrong.push(JSON.stringify(now)) }
+      await Bun.sleep(50)
+    }
+    ctx.check('operator:stale-child-is-not-caught-up',wrong.length===0,`${wrong.length}/${witnesses}: ${wrong[0] ?? ''}`)
+    ctx.check('operator:stale-child-is-swept',!await held('basket_lines'),`${witnesses} samples`)
+    await until('caught up once the sweep has run',async()=>(await standing()).caught_up)
+    await ctx.startChurn()
+  } },
   { slug:'operator-poll-keyless-schema-quarantine',area:'operator',mode:'polling',promise:'crates/pintail-api/src/supervisor.rs: quarantine contains schema drift to one table',run:async ctx=>{
     await operatorApi(ctx,ctx.path,{method:'PUT',body:{name:ctx.schema,mode:'polling',keyless_policy:'quarantine',poll_interval_seconds:1,reconcile_interval_seconds:5}})
     await ctx.sql('ALTER TABLE audit MODIFY payload VARCHAR(128)')

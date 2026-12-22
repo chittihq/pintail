@@ -533,7 +533,7 @@ async fn run_table_resnapshot_job(
         .iter()
         .map(|outcome| outcome.rows)
         .sum::<u64>();
-    let metadata = state.metadata().map_err(display)?;
+    let mut metadata = state.metadata().map_err(display)?;
     if let Some(checkpoint) = preserved_checkpoint
         && metadata.snapshot_checkpoint(database_id).map_err(display)? != Some(checkpoint.clone())
         // Only gtid and filepos can be restored; a 'polling' checkpoint is not
@@ -558,6 +558,9 @@ async fn run_table_resnapshot_job(
         &snapshot.captured_position,
         effective_mode(&database) == "cdc",
     )?;
+    if effective_mode(&database) == "cdc" {
+        snapshot::queue_child_sweeps(&mut metadata, database_id, &report, table_name)?;
+    }
     Ok(rows)
 }
 

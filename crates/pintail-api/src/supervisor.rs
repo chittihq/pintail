@@ -528,16 +528,10 @@ async fn supervise_database(
             report_failed_cycle(state, &database.id, error, unavailable);
         }
     }
-    // Deleted while its last cycle ran: nothing else will clear what that
-    // cycle recorded.
-    if matches!(
-        state
-            .metadata()
-            .map(|metadata| metadata.database(&database.id)),
-        Ok(Ok(None))
-    ) {
-        OUTAGES.forget(&database.id);
-        crate::controls::forget_copy_outages(&database.id);
+    // Deleted or changed while the cycle ran: nothing else will clear what
+    // it recorded after the change did.
+    if superseded(state, database) {
+        forget_replication(&database.id);
     }
     followed
 }
@@ -570,6 +564,24 @@ fn finish_cycle(
     state.record_replication_cycle(outcome.rows, quarantined.is_none());
 }
 
+/// Whether a database is no longer the one a cycle started on: deleted, or
+/// given another mode or connection since. What the cycle proved is about the
+/// earlier one. Every such change is stored before it calls
+/// [`forget_replication`], so a cycle that records and then finds none
+/// cannot outlive one.
+fn superseded(state: &ApiState, started_on: &DatabaseRecord) -> bool {
+    let stored = state
+        .metadata()
+        .map(|metadata| metadata.database(&started_on.id));
+    match stored {
+        Ok(Ok(Some(now))) => {
+            now.mode != started_on.mode || now.encrypted_dsn != started_on.encrypted_dsn
+        }
+        Ok(Ok(None)) => true,
+        _ => false,
+    }
+}
+
 /// Tells the outage tracker what the cycle proved, with the tables read after
 /// the cycle recorded itself, and publishes what follows from it.
 fn report_reached_source(
@@ -578,6 +590,9 @@ fn report_reached_source(
     started: std::time::Instant,
     outcome: &CycleOutcome,
 ) {
+    if superseded(state, database) {
+        return;
+    }
     crate::controls::forget_copy_outages(&database.id);
     let read = state.metadata().map_err(display).and_then(|metadata| {
         let tables = IncompleteTables::of(&metadata, database).map_err(display)?;
@@ -1150,20 +1165,12 @@ struct CascadeSchedule {
     /// the replica no longer holds, which covers parent changes from before
     /// the queue of parent keys existed or while it was not being written.
     swept: HashSet<(String, String)>,
-    /// Tables whose parent was recopied, or is about to be, since their last
-    /// sweep: the recopy dropped parent rows without queueing their keys, so
-    /// children the source deleted with them may still be here.
-    owed: HashSet<(String, String)>,
-    /// How many times each database's sweeps were forgotten: a pass planned
-    /// before one is not taken as the sweep that followed it.
-    forgotten: HashMap<String, u64>,
 }
 
 /// A pass whose planning half is running off the replication cycle.
 struct CascadeInFlight {
     handle: tokio::task::JoinHandle<CascadePlan>,
     sweep: BTreeSet<String>,
-    forgotten: u64,
     started: std::time::Instant,
 }
 
@@ -1173,15 +1180,20 @@ fn cascade_schedule() -> std::sync::MutexGuard<'static, CascadeSchedule> {
     CASCADE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The tables of `database_id`, in lower case, owed a sweep since a parent of
-/// theirs was recopied.
-pub(crate) fn cascade_sweeps_owed(database_id: &str) -> HashSet<String> {
-    cascade_schedule()
-        .owed
-        .iter()
-        .filter(|(database, _)| database == database_id)
-        .map(|(_, table)| table.clone())
-        .collect()
+/// Forgets what cycles have learnt of a database that was deleted, or that
+/// is to be replicated another way from now on. A cascade pass still being
+/// planned is not applied.
+pub(crate) fn forget_replication(database_id: &str) {
+    OUTAGES.forget(database_id);
+    crate::controls::forget_copy_outages(database_id);
+    let mut schedule = cascade_schedule();
+    schedule.in_flight.remove(database_id);
+    schedule
+        .last_ms
+        .retain(|(database, _), _| database != database_id);
+    schedule
+        .swept
+        .retain(|(database, _)| database != database_id);
 }
 
 /// The shortest a flagged table's repair interval adapts down to.
@@ -1251,7 +1263,7 @@ fn cascade_reconciliation_due(
     metadata_path: &Path,
     database: &DatabaseRecord,
     report: &ProbeReport,
-    schedule: &mut CascadeSchedule,
+    schedule: &CascadeSchedule,
 ) -> Result<Vec<String>, String> {
     let flagged = report
         .tables
@@ -1264,28 +1276,6 @@ fn cascade_reconciliation_due(
     }
     let metadata = MetaStore::open(metadata_path).map_err(display)?;
     let records = metadata.tables(&database.id).map_err(display)?;
-    // A parent the stream is not following - quarantined, paused, or being
-    // copied - has its deletes applied by a recopy, which queues no keys.
-    // Its children are swept again on the first pass after it is back.
-    for record in records.iter().filter(|record| {
-        record.state == "needs_resync" || record.paused.is_some() || !record.copy_complete
-    }) {
-        for child in report.tables.iter().filter(|child| {
-            child.requires_reconciliation
-                && child
-                    .foreign_keys
-                    .iter()
-                    .any(|key| key.referenced_table.eq_ignore_ascii_case(&record.name))
-        }) {
-            let key = (database.id.clone(), child.name.to_ascii_lowercase());
-            schedule.swept.remove(&key);
-            // A pause alone has missed nothing yet.
-            if record.paused.is_none_or(|paused| paused.skipped_changes) {
-                schedule.owed.insert(key);
-            }
-            *schedule.forgotten.entry(database.id.clone()).or_default() += 1;
-        }
-    }
     let last_ms = &schedule.last_ms;
     Ok(records
         .into_iter()
@@ -1331,10 +1321,11 @@ fn start_cascade_plan(
     targets: &[CdcTarget],
 ) {
     let mut schedule = cascade_schedule();
-    // Read every cycle, even with a pass in flight: it also notices parents
-    // the stream stopped following.
-    let due = match cascade_reconciliation_due(metadata_path, database, report, &mut schedule) {
-        Ok(due) if !due.is_empty() && !schedule.in_flight.contains_key(&database.id) => due,
+    if schedule.in_flight.contains_key(&database.id) {
+        return;
+    }
+    let due = match cascade_reconciliation_due(metadata_path, database, report, &schedule) {
+        Ok(due) if !due.is_empty() => due,
         Ok(_) => return,
         Err(error) => {
             pintail_log::log_error!(
@@ -1390,7 +1381,6 @@ fn start_cascade_plan(
         })
         .collect::<Vec<_>>();
     let planned_sweep = sweep.clone();
-    let forgotten = schedule.forgotten.get(&database.id).copied().unwrap_or(0);
     let handle = tokio::task::spawn_blocking(move || {
         plan_cascade_pass(&tables, &queues, &due, &planned_sweep)
     });
@@ -1399,7 +1389,6 @@ fn start_cascade_plan(
         CascadeInFlight {
             handle,
             sweep,
-            forgotten,
             started: std::time::Instant::now(),
         },
     );
@@ -1513,14 +1502,11 @@ async fn finish_cascade_pass(
                 if table.error.is_none() {
                     let key = (database.id.clone(), table.table.to_ascii_lowercase());
                     schedule.last_ms.insert(key.clone(), table.elapsed_ms);
-                    if schedule.forgotten.get(&database.id).copied().unwrap_or(0)
-                        == in_flight.forgotten
-                        && in_flight
-                            .sweep
-                            .iter()
-                            .any(|swept| swept.eq_ignore_ascii_case(&table.table))
+                    if in_flight
+                        .sweep
+                        .iter()
+                        .any(|swept| swept.eq_ignore_ascii_case(&table.table))
                     {
-                        schedule.owed.remove(&key);
                         schedule.swept.insert(key);
                     }
                 }
@@ -1704,10 +1690,204 @@ fn restore_tables_after_restart(state: &ApiState, metadata: &MetaStore) {
 #[cfg(test)]
 mod tests {
     use super::{
-        eligible, first_snapshots_never_handed_off, open_targets, restore_tables_after_restart,
+        CycleOutcome, Duration, IncompleteTables, OUTAGES, ProbeReport, Watermark, eligible,
+        first_snapshots_never_handed_off, open_targets, report_reached_source,
+        restore_tables_after_restart, superseded,
     };
+    use crate::test_support::Node;
     use pintail_meta::{DatabaseRecord, MetaStore};
 
+    const NOW: &str = "2026-07-30T00:00:00Z";
+
+    /// A source of two tables, the second of which references the first.
+    fn baskets(delete_rule: &str) -> ProbeReport {
+        let table = |name: &str, foreign_keys: serde_json::Value| {
+            serde_json::json!({
+                "name": name,
+                "engine": "InnoDB",
+                "estimated_rows": 0,
+                "columns": [],
+                "key": {"mode": "primary", "index_name": "PRIMARY", "columns": ["id"]},
+                "unique_keys": [],
+                "requires_reconciliation": name == "basket_lines" && delete_rule == "CASCADE",
+                "foreign_keys": foreign_keys,
+                "warnings": [],
+            })
+        };
+        let reference = serde_json::json!([{
+            "name": "line_basket",
+            "columns": ["basket_id"],
+            "referenced_table": "baskets",
+            "referenced_columns": ["id"],
+            "unique_constraint_name": "PRIMARY",
+            "update_rule": "RESTRICT",
+            "delete_rule": delete_rule,
+        }]);
+        serde_json::from_value(serde_json::json!({
+            "database": "shop",
+            "server": {"version": "8.4.0", "version_comment": "", "flavor": "mysql"},
+            "variables": {},
+            "grants": [],
+            "capabilities": {
+                "log_bin": true,
+                "row_binlog": true,
+                "full_row_image": true,
+                "full_row_metadata": true,
+                "replication_grants": true,
+                "global_read_lock": true,
+                "gtid_available": true,
+                "recommended_mode": "cdc",
+                "reasons": [],
+            },
+            "tables": [
+                table("baskets", serde_json::json!([])),
+                table("basket_lines", reference),
+            ],
+            "warnings": [],
+        }))
+        .expect("probe report")
+    }
+
+    /// Gives `id` the source [`baskets`] describes, copied and streaming.
+    fn stream_baskets(metadata: &MetaStore, id: &str) {
+        let report = serde_json::to_string(&baskets("CASCADE")).expect("report");
+        metadata
+            .update_database_probe(id, &report, "cdc", NOW)
+            .expect("probe");
+        for name in ["baskets", "basket_lines"] {
+            metadata
+                .upsert_snapshot_table(id, name, Some("[\"id\"]"), Some("[\"id\"]"))
+                .expect("register");
+            metadata.complete_snapshot_table(id, name).expect("copy");
+        }
+        metadata
+            .set_database_replication_state(id, "cdc", NOW)
+            .expect("streaming");
+    }
+
+    /// A parent recopied between two cycles leaves its children owed a sweep.
+    /// That is outstanding for exactly as long as a pass will come to do it.
+    #[test]
+    fn a_recopied_parent_leaves_its_children_owed_while_a_pass_will_come() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let mut metadata =
+            MetaStore::open(&directory.path().join("pintail-meta.db")).expect("metadata");
+        metadata
+            .upsert_database("db-owed", "shop", b"secret", NOW)
+            .expect("database");
+        stream_baskets(&metadata, "db-owed");
+        let outstanding = |metadata: &MetaStore| {
+            let database = metadata.database("db-owed").unwrap().unwrap();
+            IncompleteTables::of(metadata, &database)
+                .expect("tables")
+                .pending_repair_tables
+        };
+        assert_eq!(outstanding(&metadata), 0);
+        // An unrelated table's pause has no say in it.
+        metadata.pause_table("db-owed", "baskets").expect("pause");
+        crate::snapshot::queue_child_sweeps(
+            &mut metadata,
+            "db-owed",
+            &baskets("CASCADE"),
+            "Baskets",
+        )
+        .expect("owe the children");
+        assert_eq!(outstanding(&metadata), 1);
+        let pending = metadata.cascade_pending("db-owed", "basket_lines").unwrap();
+        assert!(pending.sweep && pending.keys.is_empty(), "{pending:?}");
+
+        // A polled table is compared with its source, not repaired by a pass.
+        metadata
+            .set_database_mode("db-owed", "polling", NOW)
+            .expect("poll");
+        assert_eq!(outstanding(&metadata), 0);
+        metadata
+            .set_database_mode("db-owed", "cdc", NOW)
+            .expect("stream");
+        assert_eq!(outstanding(&metadata), 1);
+        // The foreign key no longer cascades.
+        let set_probe = |rule: &str| {
+            let report = serde_json::to_string(&baskets(rule)).expect("report");
+            metadata
+                .update_database_probe("db-owed", &report, "cdc", NOW)
+                .expect("probe");
+        };
+        set_probe("RESTRICT");
+        assert_eq!(outstanding(&metadata), 0);
+        set_probe("CASCADE");
+        assert_eq!(outstanding(&metadata), 1);
+        // The table was dropped and made again.
+        metadata
+            .supersede_table_generation("db-owed", "basket_lines", false)
+            .expect("supersede");
+        let pending = metadata.cascade_pending("db-owed", "basket_lines").unwrap();
+        assert_eq!(pending, pintail_meta::CascadePending::default());
+    }
+
+    /// Through the endpoints an operator uses: whatever a cycle proved before
+    /// a change is not claimed after it, whichever of the two finishes last.
+    #[tokio::test]
+    async fn a_change_of_mode_or_connection_outlives_the_cycle_it_interrupted() {
+        let node = Node::new().await;
+        let id = node.database(&node.admin, "shop").await;
+        stream_baskets(&node.metadata(), &id);
+        let path = format!("/api/databases/{id}");
+        let record = || node.metadata().database(&id).unwrap().unwrap();
+        let caught_up = || {
+            crate::outage::ReplicationStatus::of(&node.metadata(), &record())
+                .expect("status")
+                .expect("replicated")
+                .caught_up
+        };
+        let finish = |started_on: &DatabaseRecord| {
+            let outcome = CycleOutcome {
+                watermark: Watermark::Reached,
+                ..CycleOutcome::default()
+            };
+            report_reached_source(&node.state, started_on, std::time::Instant::now(), &outcome);
+        };
+        let update = |mode: &str, dsn: &str| {
+            serde_json::json!({
+                "name": "shop", "mode": mode, "dsn": dsn,
+                "poll_interval_seconds": 5, "reconcile_interval_seconds": 60,
+            })
+            .to_string()
+        };
+        finish(&record());
+        assert!(caught_up(), "a cycle proved it");
+
+        let mode = format!("{path}/mode");
+        for (method, uri, body) in [
+            ("POST", &mode, r#"{"mode":"cdc"}"#.to_owned()),
+            (
+                "PUT",
+                &path,
+                update("auto", "mysql://pintail:secret@db/shop"),
+            ),
+            (
+                "PUT",
+                &path,
+                update("auto", "mysql://pintail:secret@other/shop"),
+            ),
+            ("POST", &mode, r#"{"mode":"polling"}"#.to_owned()),
+        ] {
+            let started_on = record();
+            finish(&started_on);
+            assert!(caught_up(), "before {body}");
+            let (status, answer) = node.call(method, uri, Some(&node.admin), Some(&body)).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{answer}");
+            assert!(!caught_up(), "forgotten by {body}");
+            finish(&started_on);
+            assert!(!caught_up(), "the earlier cycle ended after {body}");
+        }
+
+        let (last, now) = (record(), std::time::Instant::now());
+        OUTAGES.source_unavailable(&id, "cdc.reconnect", "refused", now, Duration::MAX);
+        let (status, _) = node.call("DELETE", &path, Some(&node.admin), None).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT);
+        assert!(OUTAGES.take(&id).is_none(), "nothing is kept of it");
+        assert!(superseded(&node.state, &last));
+    }
     /// A first copy that stored its position and finished every table but
     /// never handed off is resumed at restart; one that handed off, or never
     /// captured a position, is left alone.
