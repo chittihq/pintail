@@ -5,6 +5,7 @@ mod layer;
 mod layer_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+mod merge_inputs;
 mod scan;
 pub(crate) mod side_index;
 mod snapshot;
@@ -34,6 +35,8 @@ use std::{
 
 use fs2::FileExt;
 use pintail_types::{KeyMode, KeyPart, PrimaryKey, StoredRow, TableSchema};
+
+use merge_inputs::MergeInputs;
 
 use crate::{
     StoreError,
@@ -2384,19 +2387,12 @@ impl TableStore {
         let full_merge = plan.indices.len() == self.manifest.segments.len();
         let drop_tombstones = merge_drops_tombstones(&self.manifest.segments, &plan.indices);
         let _published = self.publication.publishing();
-        let mut streams = Vec::with_capacity(plan.indices.len());
-        for index in &plan.indices {
-            let meta = &self.manifest.segments[*index];
-            streams.push(segment::SegmentRowStream::open(
-                &self.directory,
-                meta,
-                &self.schema,
-            )?);
-        }
-        let mut heads = streams
-            .iter_mut()
-            .map(segment::SegmentRowStream::next_row)
-            .collect::<Result<Vec<_>, _>>()?;
+        let input_metas = plan
+            .indices
+            .iter()
+            .map(|index| self.manifest.segments[*index].clone())
+            .collect::<Vec<_>>();
+        let mut inputs = MergeInputs::new(&self.directory, &self.schema, input_metas)?;
 
         let mut next_manifest = self.manifest.as_ref().clone();
         next_manifest.layer_index = LayerIndexSlot::default();
@@ -2430,37 +2426,10 @@ impl TableStore {
         let mut output_path = None;
         let window = plan.window.as_ref();
         let mut was_inside = false;
-        while let Some(minimum) = heads
-            .iter()
-            .filter_map(|row| row.as_ref().map(StoredRow::key))
-            .min()
-            .cloned()
-        {
-            let mut winner = None;
-            for (stream, head) in streams.iter_mut().zip(&mut heads) {
-                while head.as_ref().is_some_and(|row| row.key() == &minimum) {
-                    let Some(candidate) = head.take() else {
-                        return Err(StoreError::FormatLimit(
-                            "matching compaction head disappeared".into(),
-                        ));
-                    };
-                    if winner
-                        .as_ref()
-                        .is_none_or(|current: &StoredRow| candidate.version() >= current.version())
-                    {
-                        winner = Some(candidate);
-                    }
-                    *head = stream.next_row()?;
-                }
-            }
-            let Some(winner) = winner else {
-                return Err(StoreError::FormatLimit(
-                    "compaction minimum has no winning row".into(),
-                ));
-            };
+        while let Some(winner) = inputs.next_winner()? {
             // A windowed merge closes its output at each boundary of the
             // window and drops deletes only inside it.
-            let inside = in_merge_window(window, &minimum);
+            let inside = in_merge_window(window, winner.key());
             if window.is_some() && inside != was_inside && !rows.is_empty() {
                 let path = write_compaction_chunk(
                     &self.directory,
@@ -3321,14 +3290,7 @@ fn run_background_merge(
     yield_flag: &std::sync::atomic::AtomicBool,
     ticket: &mut crate::maintenance::MergeTicket,
 ) -> Result<Vec<segment::SegmentMeta>, StoreError> {
-    let mut streams = Vec::with_capacity(input_metas.len());
-    for meta in input_metas {
-        streams.push(segment::SegmentRowStream::open(directory, meta, schema)?);
-    }
-    let mut heads = streams
-        .iter_mut()
-        .map(segment::SegmentRowStream::next_row)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut inputs = MergeInputs::new(directory, schema, input_metas.to_vec())?;
     let output_row_limit = usize::try_from(options.max_compaction_rows).unwrap_or(usize::MAX);
     let mut rows = Vec::with_capacity(output_row_limit.min(64 * 1024));
     let mut buffered_bytes = 0_usize;
@@ -3354,41 +3316,14 @@ fn run_background_merge(
         outputs.push(output);
         Ok(written)
     };
-    while let Some(minimum) = heads
-        .iter()
-        .filter_map(|row| row.as_ref().map(StoredRow::key))
-        .min()
-        .cloned()
-    {
+    while let Some(winner) = inputs.next_winner()? {
         if yield_flag.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(merge_yielded());
         }
         ticket.pace_row();
-        let mut winner = None;
-        for (stream, head) in streams.iter_mut().zip(&mut heads) {
-            while head.as_ref().is_some_and(|row| row.key() == &minimum) {
-                let Some(candidate) = head.take() else {
-                    return Err(StoreError::FormatLimit(
-                        "matching compaction head disappeared".into(),
-                    ));
-                };
-                if winner
-                    .as_ref()
-                    .is_none_or(|current: &StoredRow| candidate.version() >= current.version())
-                {
-                    winner = Some(candidate);
-                }
-                *head = stream.next_row()?;
-            }
-        }
-        let Some(winner) = winner else {
-            return Err(StoreError::FormatLimit(
-                "compaction minimum has no winning row".into(),
-            ));
-        };
         // A windowed merge closes its output at each boundary of the window
         // and drops deletes only inside it.
-        let inside = in_merge_window(window, &minimum);
+        let inside = in_merge_window(window, winner.key());
         if window.is_some() && inside != was_inside && !rows.is_empty() {
             let written = write_chunk(&rows, &mut next_id)?;
             ticket.pace(written);
