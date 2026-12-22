@@ -1715,7 +1715,47 @@ async fn run_cdc_inner(
                         && (query.schema().is_empty()
                             || query.schema().eq_ignore_ascii_case(&report.database)
                             || parsed.names_tracked_schema);
-                    let actions = parsed.actions;
+                    // A statement at or before a table's copy position is
+                    // already in the copy: the copy read the table after the
+                    // source had run it. Applied again, a TRUNCATE emptied
+                    // the fresh copy and the rows after it were skipped as
+                    // copied; a DROP and ADD of a column replaced the copied
+                    // values with the added column's fill.
+                    let actions = parsed
+                        .actions
+                        .into_iter()
+                        .filter(|action| {
+                            let (DdlAction::Truncate { table }
+                            | DdlAction::Alter {
+                                table,
+                                kind:
+                                    AlterKind::AddOrDropColumns { .. }
+                                    | AlterKind::RenameColumns(_)
+                                    | AlterKind::ModifyColumns(_)
+                                    | AlterKind::RenameAndModifyColumns(_)
+                                    | AlterKind::IndexOnly
+                                    | AlterKind::RequiresResnapshot,
+                            }) = action
+                            else {
+                                return true;
+                            };
+                            let copied = target_indexes
+                                .get(&table.to_ascii_lowercase())
+                                .and_then(|index| snapshot_fences.get(index))
+                                .is_some_and(|(fence_file, fence_pos)| {
+                                    position.file.as_str() < fence_file.as_str()
+                                        || (position.file == *fence_file
+                                            && event_position <= *fence_pos)
+                                });
+                            if copied {
+                                pintail_log::log_info!(
+                                    "cdc schema change already in the table's copy \
+                                     db={database_id} table={table}: {statement}"
+                                );
+                            }
+                            !copied
+                        })
+                        .collect::<Vec<_>>();
                     if tracks_schema && pending.has_mutations() {
                         seal!();
                     }
