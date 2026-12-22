@@ -1113,11 +1113,16 @@ async fn remove_absent_table(
         std::fs::remove_dir_all(&retired).map_err(ApiError::internal)?;
         pintail_store::sync_directory(&root).map_err(ApiError::internal)?;
     }
-    state
-        .metadata()?
+    let metadata = state.metadata()?;
+    metadata
         .remove_table(database_id, table)
         .map_err(ApiError::internal)?;
-    Ok(())
+    // While it was tracked the stored probe kept it.
+    let probe = pintail_cdc::live_probe_json(&metadata, database_id, &report)
+        .map_err(ApiError::internal)?;
+    metadata
+        .refresh_database_probe_json(database_id, &probe, &Utc::now().to_rfc3339())
+        .map_err(ApiError::internal)
 }
 
 /// The tracked table a pause or resume names, spelled as metadata has it.

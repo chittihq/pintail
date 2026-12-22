@@ -1022,6 +1022,19 @@ async fn upstream_tables_report_drift_and_add_tables_to_the_mirror() {
     let view =
         json_response(request(&app, Method::GET, &uri, Some(&authorization), None).await).await;
     assert_eq!(statuses(&view)[1], pair("extras", "dropped-upstream"));
+
+    // Removed while it still counts as whole: no probe keeps it for the drift
+    // repair to look for.
+    let gone = format!("/api/databases/{database_id}/tables/extras");
+    let gone = request(&app, Method::DELETE, &gone, Some(&authorization), None).await;
+    assert_eq!(gone.status(), StatusCode::NO_CONTENT);
+    let probe = MetaStore::open(&metadata_path)
+        .expect("metadata")
+        .database(&database_id)
+        .expect("read")
+        .and_then(|database| database.probe_json)
+        .expect("a probe");
+    assert!(!probe.contains("\"extras\""), "{probe}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
