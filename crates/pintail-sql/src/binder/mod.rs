@@ -5916,9 +5916,14 @@ fn bind_unary(
         ) => (expr, Some(DataType::Int64)),
         data_type => (expr, data_type),
     };
-    // `+x` is `x` in `MySQL`, whatever its type: text stays the text it was.
+    // `+x` is `x` in `MySQL`, whatever its type: text stays the text it was,
+    // and a truth value the truth value (a BOOLEAN has no numeric identity
+    // to evaluate, so binding one failed at execution).
     if operator == UnaryOperator::Plus
-        && matches!(expr.data_type, Some(DataType::Utf8 | DataType::Binary))
+        && matches!(
+            expr.data_type,
+            Some(DataType::Utf8 | DataType::Binary | DataType::Boolean)
+        )
     {
         return Ok(expr);
     }

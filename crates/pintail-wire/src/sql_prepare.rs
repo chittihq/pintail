@@ -198,6 +198,54 @@ mod tests {
         ));
     }
 
+    /// An alias of a comparison read back in HAVING (with and without GROUP
+    /// BY) and in ORDER BY answers as MySQL 8.4 does, prepared too; the
+    /// HAVING forms failed at execution ("invalid physical type").
+    #[tokio::test]
+    async fn a_truth_alias_reads_back_in_having_and_order_by() {
+        let (_directory, mut backend) = local_backend();
+        for sql in [
+            "CREATE TABLE scores (id INT PRIMARY KEY, grp INT, total INT)",
+            "INSERT INTO scores VALUES (1, 1, 10), (2, 1, 30), (3, 2, 50)",
+            "PREPARE above FROM 'SELECT id, total > ? AS p FROM scores HAVING p ORDER BY id'",
+            "SET @floor = 20",
+        ] {
+            assert!(
+                !matches!(backend.query(sql.as_bytes()).await, Response::Error(..)),
+                "{sql}"
+            );
+        }
+        for (sql, rows) in [
+            (
+                "SELECT id, total > 20 AS p FROM scores HAVING p ORDER BY id",
+                2,
+            ),
+            (
+                "SELECT id, total > 20 AS p FROM scores HAVING p > 0 ORDER BY id",
+                2,
+            ),
+            (
+                "SELECT id, NOT total > 20 AS p FROM scores HAVING p ORDER BY id",
+                1,
+            ),
+            (
+                "SELECT grp, COUNT(*) > 1 AS p FROM scores GROUP BY grp HAVING p",
+                1,
+            ),
+            ("SELECT id, total > 20 AS p FROM scores ORDER BY p, id", 3),
+        ] {
+            let answer = backend
+                .execute(sql)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(answer.rows.len(), rows, "{sql}");
+        }
+        assert!(!matches!(
+            backend.query(b"EXECUTE above USING @floor").await,
+            Response::Error(..)
+        ));
+    }
+
     /// Measured against MySQL 8.4: as a LIMIT count, `EXECUTE ... USING`
     /// refuses a string, DECIMAL or floating-point variable with 1210 and
     /// reads NULL as 0; an integer variable is the count.

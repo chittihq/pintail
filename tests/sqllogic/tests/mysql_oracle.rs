@@ -50,7 +50,7 @@ const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 const FUZZ_MYSQL_BATCH_CASES: usize = 1_000;
 /// Generated parametric loops + hand-written edges + typed multi-table diversify cases.
 /// Prefer `bun run scripts/oracle-coverage.ts` over this count when judging diversity.
-const EXPECTED_CASES: usize = 4442;
+const EXPECTED_CASES: usize = 4466;
 /// orders.status declaration order - deliberately disagrees with the
 /// alphabetical order at every adjacent pair.
 const ENUM_LABELS: [&str; 5] = ["pending", "processing", "shipped", "delivered", "cancelled"];
@@ -1544,6 +1544,33 @@ fn hand_written_cases() -> Vec<OracleCase> {
         ordered: false,
     };
     vec![
+        // An alias of a truth value - a comparison, IN, LIKE, IS NULL, AND,
+        // OR, NOT - read back in HAVING (with and without GROUP BY) and in
+        // ORDER BY, with no JSON anywhere.
+        ordered("truth alias", "SELECT id, total > 20 AS p FROM orders HAVING p ORDER BY id"),
+        ordered("truth alias", "SELECT id, total = 25.5 AS p FROM orders HAVING p > 0 ORDER BY id"),
+        ordered("truth alias", "SELECT id, total < 20 AS p FROM orders HAVING p = 1 ORDER BY id"),
+        ordered("truth alias", "SELECT id, user_id IN (1, 3) AS p FROM orders HAVING p ORDER BY id"),
+        ordered("truth alias", "SELECT id, status LIKE 's%' AS p FROM orders HAVING NOT p ORDER BY id"),
+        ordered("truth alias", "SELECT id, meta IS NULL AS p FROM orders HAVING p ORDER BY id"),
+        ordered("truth alias", "SELECT id, total > 20 AND user_id > 2 AS p FROM orders HAVING p ORDER BY id"),
+        ordered("truth alias", "SELECT id, total > 50 OR user_id = 1 AS p FROM orders HAVING p ORDER BY id"),
+        ordered("truth alias", "SELECT id, NOT total > 20 AS p FROM orders HAVING p ORDER BY id"),
+        ordered("truth alias", "SELECT id, label, label = BINARY 'stra\u{df}e' AS t FROM events HAVING t > 0 ORDER BY id"),
+        ordered("truth alias", "SELECT id, label, label = 'strasse' AS t FROM events HAVING t > 0 ORDER BY id"),
+        ordered("truth alias", "SELECT user_id, COUNT(*) > 1 AS p FROM orders GROUP BY user_id HAVING p ORDER BY user_id"),
+        ordered("truth alias", "SELECT user_id, MAX(total) < 50 AS p FROM orders GROUP BY user_id HAVING p > 0 ORDER BY user_id"),
+        ordered("truth alias", "SELECT user_id, user_id IN (1, 2) AS p FROM orders GROUP BY user_id HAVING NOT p ORDER BY user_id"),
+        ordered("truth alias", "SELECT user_id, MAX(status) LIKE 'p%' AS p FROM orders GROUP BY user_id HAVING p ORDER BY user_id"),
+        ordered("truth alias", "SELECT user_id, MAX(meta) IS NULL AS p FROM orders GROUP BY user_id HAVING p = 0 ORDER BY user_id"),
+        ordered("truth alias", "SELECT user_id, COUNT(*) > 1 AND SUM(total) > 50 AS p FROM orders GROUP BY user_id HAVING p ORDER BY user_id"),
+        ordered("truth alias", "SELECT user_id, COUNT(*) > 2 OR MIN(total) < 20 AS p FROM orders GROUP BY user_id HAVING p ORDER BY user_id"),
+        ordered("truth alias", "SELECT user_id, NOT COUNT(*) > 1 AS p FROM orders GROUP BY user_id HAVING p ORDER BY user_id"),
+        ordered("truth alias", "SELECT id, total > 20 AS p FROM orders ORDER BY p, id"),
+        ordered("truth alias", "SELECT id, user_id IN (1, 3) AS p FROM orders ORDER BY p DESC, id"),
+        ordered("truth alias", "SELECT id, status LIKE 's%' AS p FROM orders ORDER BY NOT p, id"),
+        ordered("truth alias", "SELECT id, meta IS NULL AS p FROM orders ORDER BY p, id"),
+        ordered("truth alias", "SELECT id, total > 20 AND user_id > 2 AS p FROM orders ORDER BY p DESC, id"),
         // JSON string results collate utf8mb4_bin in MySQL - case-SENSITIVE
         // comparison and grouping, losing only to a real column's collation.
         // The customer's repro plus the coercibility ladder, measured live.
