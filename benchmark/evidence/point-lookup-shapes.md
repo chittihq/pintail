@@ -109,6 +109,7 @@ measured time, and the warn line read back. Times are executor self time.
    union of the candidate row ranges per segment, and evaluate the whole
    OR over those candidates only, so the answer is exact by construction.
    Expected cost: the sum of the single lookups, a few milliseconds.
+   Done since: [or-index-union.md](or-index-union.md).
 2. **A small grouped join pays for a whole-table dimension scan and a
    slow small aggregate.** e reads every block of the 200k-row `accounts`
    table for 400 matching rows (an integer equality on a column whose

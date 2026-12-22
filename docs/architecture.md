@@ -169,7 +169,11 @@ values its rows can hold asks it for their rows and decodes only those, and
 the scan's own predicates, the memtable overlay and tombstones still decide
 every row, so the index chooses candidates and never answers. A probe
 naming more than a quarter of a slice's rows declines and the slice scans
-as before. Column choice is automatic: a scan builds postings the first
+as before. An OR whose every branch is such a test, on one column or
+several, is looked up in each column's postings and read at the union of
+the rows they name, provided the postings of all its columns fit the cache
+beside those other lookups used in the last ten minutes; otherwise it
+scans. Column choice is automatic: a scan builds postings the first
 time it probes a column, and a column the index was used on gets a
 postings section written by the table's next flush and compaction (segment
 format 6), so a restart loads rather than rebuilds them.
