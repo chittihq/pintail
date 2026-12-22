@@ -1146,9 +1146,24 @@ pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, Cd
     if normalized.starts_with("ALTER TABLE")
         && let Some(rest) = without_conversion(statement)
     {
-        return parse_ddl(&rest, database);
+        // A table renamed and converted in one statement keeps none of its
+        // text columns' sets: followed as a rename alone, its rows would be
+        // read in the old one.
+        let mut parsed = parse_ddl(&rest, database)?;
+        parsed.actions = parsed
+            .actions
+            .into_iter()
+            .flat_map(copied_under_new_name)
+            .collect();
+        return Ok(parsed);
     }
-    let statements = parse_source_ddl(statement)?;
+    let statements = match parse_source_ddl(statement) {
+        Ok(statements) => statements,
+        // Not read whole, but it renames the table: it is followed to its
+        // new name and copied there, never set aside under a name the source
+        // no longer has.
+        Err(error) => return renamed_and_not_read(statement, database).ok_or(error),
+    };
     let mut parsed = ParsedDdl::default();
     for statement in statements {
         match statement {
@@ -1175,6 +1190,50 @@ pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, Cd
                 // a copy its source no longer has a table for and retained
                 // as dropped, and a table renamed away and back kept that
                 // dropped row under its own name, so nothing mirrored it.
+                // Beside anything else this does not follow completely, the
+                // table is followed to its new name and copied there.
+                let renamed_to = alter
+                    .operations
+                    .iter()
+                    .find_map(|operation| match operation {
+                        AlterTableOperation::RenameTable { table_name } => Some(table_name.clone()),
+                        _ => None,
+                    });
+                if let Some(table_name) = &renamed_to
+                    && alter.operations.iter().any(|operation| {
+                        !matches!(
+                            operation,
+                            AlterTableOperation::RenameTable { .. }
+                                | AlterTableOperation::Algorithm { .. }
+                                | AlterTableOperation::Lock { .. }
+                        )
+                    })
+                {
+                    let (RenameTableNameKind::As(new_name) | RenameTableNameKind::To(new_name)) =
+                        table_name;
+                    match table_in_schema(new_name, database, &mut parsed)? {
+                        Some(new_name) => {
+                            parsed
+                                .actions
+                                .extend(copied_under_new_name(DdlAction::Alter {
+                                    table,
+                                    kind: AlterKind::RenameTable { new_name },
+                                }));
+                        }
+                        None => parsed.actions.push(DdlAction::Drop { table }),
+                    }
+                    continue;
+                }
+                // How the source carries a rename out changes nothing here.
+                if renamed_to.is_some() {
+                    alter.operations.retain(|operation| {
+                        !matches!(
+                            operation,
+                            AlterTableOperation::Algorithm { .. }
+                                | AlterTableOperation::Lock { .. }
+                        )
+                    });
+                }
                 if let [AlterTableOperation::RenameTable { table_name }] =
                     alter.operations.as_slice()
                 {
@@ -1308,6 +1367,159 @@ pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, Cd
         }
     }
     Ok(parsed)
+}
+
+/// Objects a schema statement can name that hold no mirrored rows.
+const OBJECTS_WITHOUT_ROWS: &[&str] = &[
+    "DATABASE",
+    "SCHEMA",
+    "USER",
+    "ROLE",
+    "VIEW",
+    "TRIGGER",
+    "FUNCTION",
+    "PROCEDURE",
+    "EVENT",
+    "SERVER",
+    "TABLESPACE",
+    "LOGFILE",
+    "RESOURCE",
+    "SPATIAL",
+    "INSTANCE",
+    "SEQUENCE",
+    "TEMPORARY",
+];
+
+/// A statement opening with CREATE, ALTER, DROP, RENAME or TRUNCATE that is
+/// none of the table statements read above. One about an object without
+/// rows, or a temporary table, changes nothing mirrored; an index statement
+/// is read as one on the table it names. Anything else is not read: the
+/// caller logs it and copies again every mirrored table it names.
+fn other_schema_statement(
+    statement: &str,
+    normalized: &str,
+    database: &str,
+) -> Result<ParsedDdl, CdcError> {
+    let words = normalized
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    if !words
+        .first()
+        .is_some_and(|verb| ["CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE"].contains(verb))
+    {
+        return Ok(ParsedDdl::default());
+    }
+    // The object named after the verb and its modifiers.
+    let object = words
+        .iter()
+        .skip(1)
+        .take(8)
+        .find(|word| {
+            OBJECTS_WITHOUT_ROWS.contains(word) || matches!(**word, "INDEX" | "TABLE" | "TABLES")
+        })
+        .copied();
+    match object {
+        Some("INDEX") => {
+            // `... INDEX name ON [schema.]table ...`
+            let table = statement
+                .split_whitespace()
+                .skip_while(|word| !word.eq_ignore_ascii_case("ON"))
+                .nth(1)
+                .map(|name| name.split('(').next().unwrap_or(name).trim_end_matches(';'));
+            let Some(table) = table else {
+                return Err(CdcError::Ddl(format!("statement not read: {statement}")));
+            };
+            let (schema, table) = match table.rsplit_once('.') {
+                Some((schema, table)) => (Some(schema.trim_matches('`')), table),
+                None => (None, table),
+            };
+            if schema.is_some_and(|schema| !schema.eq_ignore_ascii_case(database)) {
+                return Ok(ParsedDdl::default());
+            }
+            Ok(ParsedDdl {
+                actions: vec![DdlAction::Alter {
+                    table: table.trim_matches('`').to_owned(),
+                    kind: AlterKind::IndexOnly,
+                }],
+                names_tracked_schema: schema.is_some(),
+            })
+        }
+        Some(object) if OBJECTS_WITHOUT_ROWS.contains(&object) => Ok(ParsedDdl::default()),
+        _ => Err(CdcError::Ddl(format!("statement not read: {statement}"))),
+    }
+}
+
+/// An `ALTER TABLE` this cannot read whole that has a `RENAME [TO | AS]`
+/// clause, as a rename followed by a copy under the new name.
+fn renamed_and_not_read(statement: &str, database: &str) -> Option<ParsedDdl> {
+    let (schema, table, clauses) = alter_table_parts(statement)?;
+    if schema
+        .as_deref()
+        .is_some_and(|schema| !schema.eq_ignore_ascii_case(database))
+    {
+        return None;
+    }
+    let new_name = top_level_clauses(clauses.trim().trim_end_matches(';'))
+        .iter()
+        .find_map(|clause| {
+            let mut words = clause.split_whitespace();
+            if !words.next()?.eq_ignore_ascii_case("RENAME") {
+                return None;
+            }
+            let word = words.next()?;
+            let name = if word.eq_ignore_ascii_case("TO") || word.eq_ignore_ascii_case("AS") {
+                words.next()?
+            } else if ["COLUMN", "INDEX", "KEY"]
+                .iter()
+                .any(|kind| word.eq_ignore_ascii_case(kind))
+            {
+                return None;
+            } else {
+                word
+            };
+            let (schema, name) = match name.rsplit_once('.') {
+                Some((schema, name)) => (Some(schema.trim_matches('`')), name),
+                None => (None, name),
+            };
+            Some((schema.map(str::to_owned), name.trim_matches('`').to_owned()))
+        })?;
+    let actions = match new_name {
+        (Some(schema), _) if !schema.eq_ignore_ascii_case(database) => {
+            vec![DdlAction::Drop { table }]
+        }
+        (_, new_name) => copied_under_new_name(DdlAction::Alter {
+            table,
+            kind: AlterKind::RenameTable { new_name },
+        }),
+    };
+    Some(ParsedDdl {
+        actions,
+        names_tracked_schema: schema.is_some(),
+    })
+}
+
+/// A rename, then a copy of the table under its new name: for a statement
+/// that renames a table and does more to it than this follows.
+fn copied_under_new_name(action: DdlAction) -> Vec<DdlAction> {
+    match action {
+        DdlAction::Alter {
+            table,
+            kind: AlterKind::RenameTable { new_name },
+        } => vec![
+            DdlAction::Alter {
+                table,
+                kind: AlterKind::RenameTable {
+                    new_name: new_name.clone(),
+                },
+            },
+            DdlAction::Alter {
+                table: new_name,
+                kind: AlterKind::RequiresResnapshot,
+            },
+        ],
+        other => vec![other],
+    }
 }
 
 /// Resolves a DDL object name against the tracked schema.
@@ -2014,19 +2226,109 @@ mod tests {
                 table: "events".to_owned(),
             }]
         );
-        // Beside another change, the rows do not stay as they are.
-        assert_eq!(
-            parse_ddl(
-                "ALTER TABLE events RENAME AS archived_events, DROP note",
-                "app"
-            )
-            .unwrap()
-            .actions,
-            vec![DdlAction::Alter {
+        // Beside another change the rows do not stay as they are: the table
+        // follows its new name and is copied there, whatever stands beside
+        // the rename that this does not follow completely.
+        let renamed_and_copied = vec![
+            DdlAction::Alter {
                 table: "events".to_owned(),
+                kind: AlterKind::RenameTable {
+                    new_name: "archived_events".to_owned(),
+                },
+            },
+            DdlAction::Alter {
+                table: "archived_events".to_owned(),
                 kind: AlterKind::RequiresResnapshot,
-            }]
+            },
+        ];
+        for ddl in [
+            // Columns.
+            "ALTER TABLE events RENAME AS archived_events, DROP note",
+            "ALTER TABLE events ADD COLUMN x INT, RENAME TO archived_events",
+            "ALTER TABLE events MODIFY note TEXT, RENAME TO archived_events",
+            "ALTER TABLE events CHANGE note body TEXT, RENAME TO archived_events",
+            // Keys that identify rows.
+            "ALTER TABLE events ADD UNIQUE KEY u (note), RENAME TO archived_events",
+            "ALTER TABLE events DROP PRIMARY KEY, RENAME TO archived_events",
+            // Every text column's set.
+            "ALTER TABLE events CONVERT TO CHARACTER SET utf8mb4, RENAME TO archived_events",
+            "ALTER TABLE events RENAME TO archived_events, CONVERT TO CHARSET latin1",
+            // Table options.
+            "ALTER TABLE events DEFAULT CHARSET latin1, RENAME TO archived_events",
+            "ALTER TABLE events ENGINE=InnoDB, RENAME TO archived_events",
+            "ALTER TABLE events COMMENT 'x', RENAME TO archived_events",
+        ] {
+            assert_eq!(
+                parse_ddl(ddl, "app").unwrap().actions,
+                renamed_and_copied,
+                "{ddl}"
+            );
+        }
+        // How the source carries it out, or a plain index beside it, leave
+        // the rows as they are.
+        for ddl in [
+            "ALTER TABLE events RENAME TO archived_events, ALGORITHM=INPLACE",
+            "ALTER TABLE events RENAME TO archived_events, LOCK=NONE",
+            "ALTER TABLE events ADD INDEX ix (note), RENAME TO archived_events",
+        ] {
+            assert_eq!(
+                parse_ddl(ddl, "app").unwrap().actions,
+                renamed_and_copied[..1],
+                "{ddl}"
+            );
+        }
+    }
+
+    #[test]
+    fn statements_beside_the_table_statements_are_read_or_refused() {
+        // MariaDB's CREATE OR REPLACE drops the table first.
+        assert_eq!(
+            parse_ddl("CREATE OR REPLACE TABLE events (id INT PRIMARY KEY)", "app")
+                .unwrap()
+                .actions,
+            vec![
+                DdlAction::Drop {
+                    table: "events".to_owned()
+                },
+                DdlAction::Create {
+                    table: "events".to_owned()
+                },
+            ]
         );
+        // Index statements are read on the table they name.
+        for ddl in [
+            "CREATE INDEX ix ON events (note)",
+            "CREATE UNIQUE INDEX ix ON events(note)",
+            "DROP INDEX ix ON app.events",
+        ] {
+            assert_eq!(
+                parse_ddl(ddl, "app").unwrap().actions,
+                vec![DdlAction::Alter {
+                    table: "events".to_owned(),
+                    kind: AlterKind::IndexOnly,
+                }],
+                "{ddl}"
+            );
+        }
+        // Objects without mirrored rows, and temporary tables.
+        for ddl in [
+            "CREATE VIEW v AS SELECT 1",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "CREATE DEFINER=`app`@`%` TRIGGER t BEFORE INSERT ON events FOR EACH ROW SET @x = 1",
+            "DROP TEMPORARY TABLE IF EXISTS scratch",
+            "CREATE USER 'u'@'%'",
+            "ALTER DATABASE app CHARACTER SET utf8mb4",
+            "DROP PROCEDURE p",
+        ] {
+            assert_eq!(parse_ddl(ddl, "app").unwrap().actions, vec![], "{ddl}");
+        }
+        // Anything else is not read, so the tables it names are copied.
+        for ddl in [
+            "CREATE PACKAGE pkg AS FUNCTION f RETURN INT; END",
+            "ALTER STUFF events",
+        ] {
+            assert!(parse_ddl(ddl, "app").is_err(), "{ddl}");
+        }
     }
 
     #[test]
