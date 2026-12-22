@@ -463,10 +463,8 @@ impl TableSnapshot {
                     memtable.apply(&row);
                 }
             }
-            let verification = manifest
-                .segments
-                .iter()
-                .try_for_each(|meta| segment::verify(&directory, meta, &schema));
+            let verification =
+                segment::verify_all(&directory, &manifest.segments, &schema, lineage);
             if let Err(error) = verification {
                 let current = manifest::load(&directory, &schema)?;
                 if current.generation != manifest.generation || current.epoch != manifest.epoch {

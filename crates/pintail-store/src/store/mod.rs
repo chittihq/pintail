@@ -739,14 +739,15 @@ impl TableStore {
         let opening = publication.publishing();
         let mut changed = false;
 
+        let lineage = crate::publication::lineage(&directory);
         let mut manifest = manifest::load(&directory, &schema)?;
         let schema_upgrade = manifest.schema_version < schema.version();
-        for meta in &manifest.segments {
-            if schema_upgrade {
+        if schema_upgrade {
+            for meta in &manifest.segments {
                 segment::read(&directory, meta, &schema)?;
-            } else {
-                segment::verify(&directory, meta, &schema)?;
             }
+        } else {
+            segment::verify_all(&directory, &manifest.segments, &schema, lineage)?;
         }
         let (mut wal, mut recovery) = Wal::open(wal_path, options.wal_sync)?;
         refuse_a_lost_manifest(&directory, truncate_wal_on_flush, &recovery, table_id)?;

@@ -19,7 +19,7 @@ use encoding::{
 };
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -343,7 +343,7 @@ fn reserve_scan_memory(
 /// their blocks.
 #[derive(Clone, Debug)]
 pub(crate) struct SegmentMeta {
-    facts: std::sync::Arc<SegmentFacts>,
+    entry: std::sync::Arc<SegmentEntry>,
     /// The scan this copy of the entry is read in, when it is read in
     /// one, and the segment's place among that scan's files.
     scan: Option<(std::sync::Arc<ScanFiles>, usize)>,
@@ -352,7 +352,10 @@ pub(crate) struct SegmentMeta {
 impl SegmentMeta {
     pub(crate) fn new(facts: SegmentFacts) -> Self {
         Self {
-            facts: std::sync::Arc::new(facts),
+            entry: std::sync::Arc::new(SegmentEntry {
+                facts,
+                verified: std::sync::Mutex::new(None),
+            }),
             scan: None,
         }
     }
@@ -362,7 +365,7 @@ impl SegmentMeta {
     /// slice.
     pub(crate) fn reading_in(&self, scan: &std::sync::Arc<ScanFiles>, place: usize) -> Self {
         Self {
-            facts: std::sync::Arc::clone(&self.facts),
+            entry: std::sync::Arc::clone(&self.entry),
             scan: Some((std::sync::Arc::clone(scan), place)),
         }
     }
@@ -371,6 +374,22 @@ impl SegmentMeta {
     /// the manifest: of rows of one key and version the later place's wins.
     pub(crate) fn scan_place(&self) -> usize {
         self.scan.as_ref().map_or(0, |(_, place)| *place)
+    }
+
+    fn verified(&self) -> Option<Verified> {
+        *self
+            .entry
+            .verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_verified(&self, verified: Verified) {
+        *self
+            .entry
+            .verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verified);
     }
 
     fn seen(&self) -> Option<&SeenFile> {
@@ -443,7 +462,7 @@ impl SegmentMeta {
         Self::new(SegmentFacts {
             id,
             file_name,
-            ..(*self.facts).clone()
+            ..self.entry.facts.clone()
         })
     }
 }
@@ -452,7 +471,7 @@ impl std::ops::Deref for SegmentMeta {
     type Target = SegmentFacts;
 
     fn deref(&self) -> &SegmentFacts {
-        &self.facts
+        &self.entry.facts
     }
 }
 
@@ -506,7 +525,35 @@ static HELD_SEGMENT_FILES: AtomicUsize = AtomicUsize::new(0);
 /// every read once did.
 const MAX_HELD_SEGMENT_FILES: usize = 128;
 
-/// What [`SegmentMeta`] shares.
+/// What [`SegmentMeta`] shares: the segment as the manifest records it, and
+/// what this process last found its file to be.
+#[derive(Debug)]
+struct SegmentEntry {
+    facts: SegmentFacts,
+    /// The last successful verification of the file. Kept with the entry,
+    /// which consecutive manifests share, so it is there for as long as the
+    /// segment is in the table and goes when the segment does. A set of its
+    /// own, emptied at a number of files, forgot every file of every table
+    /// on each pass over a table that had more.
+    verified: std::sync::Mutex<Option<Verified>>,
+}
+
+/// One successful verification of a segment's file.
+#[derive(Clone, Copy, Debug)]
+struct Verified {
+    /// The file's length and modification time (see [`file_identity`]).
+    identity: (u64, i128),
+    /// The oldest schema version it was verified under.
+    schema_version: u32,
+    /// The table's lineage ([`crate::publication::lineage`]), taken before
+    /// the file was looked at; `None` when this process did not hold the
+    /// table's lock, or the file was looked at by a read.
+    lineage: Option<u64>,
+    /// When an open last looked at the file.
+    looked: std::time::Instant,
+}
+
+/// A segment as the manifest records it.
 #[derive(Clone, Debug)]
 pub(crate) struct SegmentFacts {
     pub(crate) id: u64,
@@ -2501,16 +2548,10 @@ fn read_column_directory_entry(
     Ok((id, logical_type, block_count))
 }
 
-/// Identity of one successful footer verification: the file as it existed
-/// on disk (length + mtime) checked against one schema generation. Any
-/// on-disk change or schema evolution changes the key and re-verifies.
+/// Identity of a segment file as it exists on disk (length + mtime) under
+/// one schema generation. Any on-disk change or schema evolution changes
+/// the key, and what was kept under it is read again.
 type VerifiedKey = (PathBuf, u64, i128, u32, u64);
-
-fn verified_segments() -> &'static std::sync::Mutex<HashSet<VerifiedKey>> {
-    static VERIFIED: std::sync::OnceLock<std::sync::Mutex<HashSet<VerifiedKey>>> =
-        std::sync::OnceLock::new();
-    VERIFIED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
-}
 
 /// The file at `path` as it exists on disk now: its length and its
 /// modification time in nanoseconds. A table dropped and created again, or
@@ -2647,22 +2688,136 @@ fn verified_key(path: &Path, meta: &SegmentMeta, schema: &TableSchema) -> Option
     ))
 }
 
+/// Checks that a segment's file is the one the manifest describes: its
+/// header and footer read and checksummed the first time, and after that
+/// its length and modification time, unless either moved. Every read of a
+/// segment starts here; block payloads still checksum individually at
+/// decode.
 pub(crate) fn verify(
     directory: &Path,
     meta: &SegmentMeta,
     schema: &TableSchema,
 ) -> Result<(), StoreError> {
-    let path = directory.join(&meta.file_name);
-    // Segments are immutable once published: one successful verification per
-    // on-disk identity and schema generation covers every later read (block
-    // payloads still checksum individually at decode).
-    let key = verified_key(&path, meta, schema);
-    if let Some(key) = &key
-        && verified_segments()
+    verify_in(directory, meta, schema, None)
+}
+
+/// How long opens pass over a file verified in an unbroken lineage before
+/// one looks at it again.
+const LOOK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// The most files one open looks at again for that reason.
+const LOOKED_AT_AGAIN: usize = 512;
+/// Files from which an open spreads looking at them over threads.
+const VERIFIED_BY_ONE_THREAD: usize = 512;
+/// The most threads one open looks at files with.
+const VERIFY_THREADS: usize = 8;
+
+/// Verifies the segments of a table being opened, looking only at the files
+/// that can have changed since they were verified.
+///
+/// `lineage` is the table's, taken before its manifest was. While it
+/// stands, this process has held the table's writer lock throughout and
+/// only its writers have changed the files, which they never do to a
+/// published segment: one verified under the same lineage is passed over
+/// without asking the file system. A directory replaced or let go of starts
+/// another lineage, and every one of its files is looked at.
+///
+/// A file replaced or removed from outside while the lock was held is still
+/// found: by any read of it, since each starts with [`verify`], and by the
+/// opens, each of which looks again at some of the files that none has
+/// looked at for [`LOOK_AGAIN_AFTER`].
+pub(crate) fn verify_all(
+    directory: &Path,
+    segments: &[SegmentMeta],
+    schema: &TableSchema,
+    lineage: Option<u64>,
+) -> Result<(), StoreError> {
+    let mut again = 0;
+    let unproven = segments
+        .iter()
+        .filter(|meta| {
+            let proven = meta.verified().filter(|known| {
+                lineage.is_some()
+                    && known.lineage == lineage
+                    && known.schema_version <= schema.version()
+            });
+            let Some(known) = proven else {
+                return true;
+            };
+            let due = again < LOOKED_AT_AGAIN && known.looked.elapsed() >= LOOK_AGAIN_AFTER;
+            again += usize::from(due);
+            due
+        })
+        .collect::<Vec<_>>();
+    let check = |metas: &[&SegmentMeta]| {
+        metas
+            .iter()
+            .try_for_each(|meta| verify_in(directory, meta, schema, lineage))
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(VERIFY_THREADS);
+    if unproven.len() <= VERIFIED_BY_ONE_THREAD || threads == 1 {
+        return check(&unproven);
+    }
+    std::thread::scope(|scope| {
+        let workers = unproven
+            .chunks(unproven.len().div_ceil(threads))
+            .map(|metas| scope.spawn(|| check(metas)))
+            .collect::<Vec<_>>();
+        workers.into_iter().try_for_each(|worker| {
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    })
+}
+
+/// Makes every verification of `segments` as old as an open looks again at.
+#[cfg(test)]
+pub(crate) fn age_verifications(segments: &[SegmentMeta]) {
+    for meta in segments {
+        if let Some(known) = meta.verified()
+            && let Some(looked) = known.looked.checked_sub(LOOK_AGAIN_AFTER)
+        {
+            meta.set_verified(Verified { looked, ..known });
+        }
+    }
+}
+
+/// Files looked at by the threads of this process, by table directory.
+#[cfg(test)]
+pub(crate) static LOOKED_AT: std::sync::Mutex<BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn verify_in(
+    directory: &Path,
+    meta: &SegmentMeta,
+    schema: &TableSchema,
+    lineage: Option<u64>,
+) -> Result<(), StoreError> {
+    #[cfg(test)]
+    {
+        *LOOKED_AT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(key)
+            .entry(directory.to_path_buf())
+            .or_default() += 1;
+    }
+    let path = directory.join(&meta.file_name);
+    let looked = std::time::Instant::now();
+    let identity = meta.file_identity(&path);
+    if let Some(known) = meta.verified()
+        && identity == Some(known.identity)
+        && known.schema_version <= schema.version()
     {
+        // A read knows no lineage and leaves the one an open recorded.
+        if lineage.is_some() {
+            meta.set_verified(Verified {
+                lineage,
+                looked,
+                ..known
+            });
+        }
         return Ok(());
     }
     let (footer, footer_offset, header) = read_verified_footer(&path)?;
@@ -2698,16 +2853,13 @@ pub(crate) fn verify(
             actual: segment_fingerprint,
         });
     }
-    if let Some(key) = key {
-        let mut verified = verified_segments()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Unbounded growth guard: re-verification is harmless, so a rare
-        // full reset beats tracking recency.
-        if verified.len() >= 8192 {
-            verified.clear();
-        }
-        verified.insert(key);
+    if let Some(identity) = identity {
+        meta.set_verified(Verified {
+            identity,
+            schema_version: schema.version(),
+            lineage,
+            looked,
+        });
     }
     Ok(())
 }

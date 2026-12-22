@@ -61,12 +61,12 @@ fn manifests_decoded(work: impl FnOnce()) -> usize {
     manifest::DECODED.get() - before
 }
 
-/// Rewrites the file at `path` in place with one byte in its middle
-/// changed; its length and its file number stay.
-fn damage(path: &Path) {
+/// Rewrites the file at `path` in place with one byte changed, `from_end`
+/// bytes before its end; its length and its file number stay.
+fn damage(path: &Path, from_end: usize) {
     let mut bytes = std::fs::read(path).unwrap();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 0x20;
+    let place = bytes.len() - from_end;
+    bytes[place] ^= 0x20;
     std::fs::write(path, bytes).unwrap();
 }
 
@@ -135,7 +135,7 @@ fn a_manifest_damaged_in_place_is_refused() {
             std::thread::sleep(std::time::Duration::from_millis(50));
             assert_eq!(read(scratch.path()).unwrap().len(), 6);
         }
-        damage(&scratch.path().join(manifest::FILE_NAME));
+        damage(&scratch.path().join(manifest::FILE_NAME), 100);
         for _ in 0..2 {
             let refused = read(scratch.path()).unwrap_err();
             assert!(refused.to_string().contains("checksum mismatch"));
@@ -255,4 +255,149 @@ fn a_reader_opening_during_flushes_sees_every_acknowledged_row() {
             assert!(reader.join().unwrap() > 0);
         }
     });
+}
+
+/// How many segment files `work` had looked at in `directory`.
+fn files_looked_at(directory: &Path, work: impl FnOnce()) -> usize {
+    let directory = std::fs::canonicalize(directory).unwrap();
+    let count = || {
+        let looked = segment::LOOKED_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        looked.get(&directory).copied().unwrap_or(0)
+    };
+    let before = count();
+    work();
+    count() - before
+}
+
+/// A place in a segment's footer, before its 16-byte trailer.
+const FOOTER: usize = 20;
+
+fn segment_path(directory: &Path, table: &TableStore, index: usize) -> PathBuf {
+    directory.join(&table.manifest.segments[index].file_name)
+}
+
+/// More segments than one thread looks at, so the threads are taken too.
+#[test]
+fn an_open_looks_only_at_the_segments_new_since_the_last() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut table = open(scratch.path());
+    flush_segments(&mut table, 0, 600, "a");
+    let open_reader = || {
+        TableSnapshot::open(scratch.path(), schema(1)).unwrap();
+    };
+    assert_eq!(files_looked_at(scratch.path(), open_reader), 600);
+    assert_eq!(files_looked_at(scratch.path(), open_reader), 0);
+    flush_segments(&mut table, 600, 2, "a");
+    assert_eq!(files_looked_at(scratch.path(), open_reader), 2);
+    // The lock is let go and taken again: anything may have happened.
+    drop(table);
+    let table = &mut None;
+    let open_writer = || *table = Some(open(scratch.path()));
+    assert_eq!(files_looked_at(scratch.path(), open_writer), 602);
+    assert_eq!(files_looked_at(scratch.path(), open_reader), 0);
+}
+
+#[test]
+fn a_segment_damaged_or_removed_under_the_lock_is_found_by_the_read() {
+    for remove in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut table = open(scratch.path());
+        flush_segments(&mut table, 0, 3, "a");
+        assert_eq!(read(scratch.path()).unwrap().len(), 6);
+        let path = segment_path(scratch.path(), &table, 1);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        if remove {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            damage(&path, FOOTER);
+        }
+        assert!(read(scratch.path()).is_err());
+        assert!(table.snapshot().scan().is_err());
+    }
+}
+
+/// Another table's segment of the same shape, whole and valid, under the
+/// name of one of this table's.
+#[test]
+fn a_segment_replaced_under_the_lock_is_found_by_the_read() {
+    let other = tempfile::tempdir().unwrap();
+    let mut table = open(other.path());
+    flush_segments(&mut table, 40, 1, "other");
+    let foreign = segment_path(other.path(), &table, 0);
+    let scratch = tempfile::tempdir().unwrap();
+    let mut table = open(scratch.path());
+    table.ingest(rows(0..5, "a")).unwrap();
+    table.flush().unwrap();
+    assert_eq!(read(scratch.path()).unwrap().len(), 5);
+    std::fs::rename(&foreign, segment_path(scratch.path(), &table, 0)).unwrap();
+    assert!(read(scratch.path()).is_err());
+}
+
+/// Files none has looked at for a while are looked at again, some at each
+/// open, so one lost while nothing reads it is still reported.
+#[test]
+fn opens_look_again_at_files_left_alone_for_a_while() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut table = open(scratch.path());
+    flush_segments(&mut table, 0, 700, "a");
+    let open_reader = || TableSnapshot::open(scratch.path(), schema(1)).map(|_| ());
+    open_reader().unwrap();
+    segment::age_verifications(&table.manifest.segments);
+    let looked = |opens| {
+        files_looked_at(scratch.path(), || {
+            (0..opens).for_each(|_| open_reader().unwrap())
+        })
+    };
+    assert_eq!(looked(1), 512);
+    assert_eq!(looked(1), 188);
+    assert_eq!(looked(1), 0);
+    std::fs::remove_file(segment_path(scratch.path(), &table, 650)).unwrap();
+    open_reader().unwrap();
+    segment::age_verifications(&table.manifest.segments);
+    open_reader().unwrap();
+    assert!(open_reader().is_err());
+}
+
+/// The directory is replaced by a copy whose segments carry the names, and
+/// one of them the damage, the lock never let go of by this process.
+#[test]
+fn a_replaced_directory_has_every_segment_looked_at_again() {
+    let scratch = tempfile::tempdir().unwrap();
+    let live = scratch.path().join("live");
+    let mut table = open(&live);
+    flush_segments(&mut table, 0, 4, "a");
+    let reader = || {
+        TableSnapshot::open(&live, schema(1)).unwrap();
+    };
+    reader();
+    assert_eq!(files_looked_at(&live, reader), 0);
+    crate::publish_changes_under(&live);
+    assert_eq!(files_looked_at(&live, reader), 4);
+    damage(&segment_path(&live, &table, 2), FOOTER);
+    crate::publish_changes_under(&live);
+    assert!(TableSnapshot::open(&live, schema(1)).is_err());
+}
+
+/// A file verified under a newer schema is not thereby good under an older
+/// one that cannot read it.
+#[test]
+fn a_verification_does_not_stand_for_an_older_schema() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut table = TableStore::open(scratch.path(), schema(2), options()).unwrap();
+    flush_segments(&mut table, 0, 1, "a");
+    let lineage = crate::publication::lineage(&table.directory);
+    let verify = |version| {
+        segment::verify_all(
+            &table.directory,
+            &table.manifest.segments,
+            &schema(version),
+            lineage,
+        )
+    };
+    verify(2).unwrap();
+    verify(3).unwrap();
+    assert!(matches!(verify(1), Err(StoreError::SchemaMismatch { .. })));
+    assert!(segment::verify(&table.directory, &table.manifest.segments[0], &schema(1)).is_err());
 }
