@@ -654,7 +654,9 @@ fn tombstone_values(
 /// Verifies `candidates` against the source: a candidate the source still
 /// holds is refreshed with the source's row, one it no longer holds is
 /// tombstoned. Returns (refreshed, tombstoned) after ingesting both, and
-/// adds every key it wrote to `written` when given one.
+/// adds every key it wrote to `written` when given one. `before_tombstones`
+/// is called before a batch that holds any is stored.
+#[allow(clippy::too_many_arguments)]
 async fn repair_candidates(
     connection: &mut Conn,
     source_database: &str,
@@ -663,6 +665,7 @@ async fn repair_candidates(
     candidates: &[PrimaryKey],
     version: u64,
     mut written: Option<&mut Vec<PrimaryKey>>,
+    mut before_tombstones: Option<BeforeRepair<'_>>,
 ) -> Result<(usize, usize), PollError> {
     let mut refreshed = 0;
     let mut tombstoned = 0;
@@ -701,6 +704,11 @@ async fn repair_candidates(
                     true,
                 ));
             }
+        }
+        if repairs.iter().any(StoredRow::is_deleted)
+            && let Some(before_tombstones) = &mut before_tombstones
+        {
+            before_tombstones()?;
         }
         if !repairs.is_empty() {
             target.store.ingest(repairs)?;
@@ -1823,25 +1831,20 @@ async fn tombstone_absent_keys(
             .iter()
             .filter_map(|values| key_at(values, &positions))
             .collect::<Vec<_>>();
-        // A batch at a time, so that nothing waits between the tombstones and
-        // the word of them. The rows still at the source are written again as
-        // they are, which is no repair.
-        for keys in keys.chunks(MEMBERSHIP_BATCH) {
-            let (_, tombstoned) = repair_candidates(
-                connection,
-                source_database,
-                target,
-                snapshot,
-                keys,
-                version,
-                None,
-            )
-            .await?;
-            if tombstoned > 0 {
-                before_repair()?;
-            }
-            count += tombstoned;
-        }
+        // The rows still at the source are written again as they are, which
+        // is no repair.
+        let (_, tombstoned) = repair_candidates(
+            connection,
+            source_database,
+            target,
+            snapshot,
+            &keys,
+            version,
+            None,
+            Some(&mut *before_repair),
+        )
+        .await?;
+        count += tombstoned;
     }
     Ok(count)
 }

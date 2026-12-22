@@ -1288,6 +1288,71 @@ async fn a_compare_cut_short_leaves_the_tables_below_it_owed() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// A table keyed by text is compared by another road, which removes the rows
+/// the source lacks last. The tables below it are owed theirs before that:
+/// when that cannot be recorded, the rows are still there to be found.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn no_row_is_removed_before_the_tables_below_are_owed_a_compare() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (pool, report, targets) = streamed(
+        &mysql,
+        workspace.path(),
+        "CREATE TABLE crate_code (code VARCHAR(8) PRIMARY KEY);\
+         CREATE TABLE slip (id INT PRIMARY KEY, code VARCHAR(8),\
+           FOREIGN KEY (code) REFERENCES crate_code(code) ON DELETE CASCADE);\
+         INSERT INTO crate_code VALUES ('a'), ('b'); INSERT INTO slip VALUES (1, 'a'), (2, 'b');",
+    )
+    .await;
+    mysql
+        .query_batch("DELETE FROM crate_code WHERE code = 'a';")
+        .expect("delete");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let target = targets
+        .into_iter()
+        .find(|target| target.source().name == "crate_code")
+        .expect("the table");
+    let source = target.source().clone();
+    let compare = |store: TableStore| {
+        run_cdc_reconciliation(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            vec![PollTarget::new(source.clone(), store).expect("target")],
+            CdcReconcileScope::Full,
+            10_000,
+        )
+    };
+    let control = Connection::open(&metadata_path).expect("control");
+    control
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON cascade_pending \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("refuse");
+    assert!(compare(target.into_store()).await.is_err());
+    control
+        .execute_batch("DROP TRIGGER refuse;")
+        .expect("allow");
+    let directory =
+        pintail_store::table_directory(&workspace.path().join("auto-created"), "crate_code");
+    let schema = source.table_schema().expect("schema");
+    let store = TableStore::open(directory, schema, StoreOptions::default()).expect("store");
+    assert_eq!(
+        store.snapshot().scan().expect("scan").len(),
+        2,
+        "nothing yet"
+    );
+    let done = compare(store).await.expect("compare");
+    assert_eq!(done.tables[0].tombstones, 1);
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let owed = metadata.cascade_pending(DATABASE_ID, "slip");
+    assert!(owed.expect("queue").full);
+    pool.disconnect().await.expect("disconnect");
+}
+
 /// A table that exists only between two catch-up cycles - created and
 /// dropped, or created and renamed - is gone from the source by the time its
 /// CREATE is replayed. Neither may stop the stream, and a table renamed into
