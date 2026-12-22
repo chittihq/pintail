@@ -1282,8 +1282,14 @@ pub(crate) fn open_tracked_store(
     let history = metadata
         .schema_history(database_id, &source.name)
         .map_err(display)?;
-    let attempted =
-        open_store_with_history(metadata, database_id, source, directory.clone(), &history);
+    let attempted = open_store_with_history(
+        metadata,
+        database_id,
+        source,
+        directory.clone(),
+        &history,
+        copy.is_some(),
+    );
     let opened = match attempted {
         Err(message)
             if wipe_on_schema_mismatch
@@ -1425,6 +1431,7 @@ fn open_store_with_history(
     source: &mut pintail_probe::SourceTable,
     directory: std::path::PathBuf,
     history: &[pintail_meta::SchemaHistoryRecord],
+    copying: bool,
 ) -> Result<pintail_store::TableStore, String> {
     let Some(record) = history.last() else {
         return TableStore::open(
@@ -1446,6 +1453,16 @@ fn open_store_with_history(
             StoreOptions::default(),
         )
         .map_err(display);
+    }
+    // A table reconciled in place keeps the stream's position: its backlog
+    // was written under the shape the history holds, and a new generation
+    // here would have the stream read it under the source's later one.
+    if !copying {
+        return Err(format!(
+            "{} no longer has the shape the stream holds for it: a schema change the \
+             stream has not read yet. Resync the table instead of reconciling it.",
+            source.name
+        ));
     }
     // The source's schema moved while nothing was streaming - a migration
     // during downtime, or DDL whose binlog was purged before it replayed.
@@ -1493,17 +1510,19 @@ fn columns_equivalent(
 ) -> bool {
     stored.len() == fresh.len()
         && stored.iter().zip(fresh).all(|(left, right)| {
-            // The character set and collation decide how text is decoded
-            // and compared, and the ordinal where a column sits among ones
-            // the mirror does not hold: a copy that kept the stored ones
-            // read the source's new bytes with the old description.
-            left.name.eq_ignore_ascii_case(&right.name)
-                && left.mysql_column_type == right.mysql_column_type
-                && left.pintail_type == right.pintail_type
-                && left.nullable == right.nullable
-                && left.character_set == right.character_set
-                && left.collation == right.collation
-                && left.ordinal == right.ordinal
+            // Every probed field but the stable ID and the fill the mirror
+            // keeps for itself: a copy that kept a stored description the
+            // source no longer has - a character set, a generated
+            // expression, AUTO_INCREMENT, a default - was judged against
+            // it by the next statement and copied again, every time.
+            let comparable = |column: &pintail_probe::SourceColumn| {
+                let mut column = column.clone();
+                column.id = 0;
+                column.absent_fill = None;
+                column.name = column.name.to_ascii_lowercase();
+                column
+            };
+            comparable(left) == comparable(right)
         })
 }
 
