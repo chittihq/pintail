@@ -2621,6 +2621,7 @@ dependencies = [
  "mysql_async",
  "pintail-log",
  "pintail-types",
+ "rustls",
  "serde",
  "thiserror",
  "tokio",

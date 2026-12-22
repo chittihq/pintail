@@ -114,32 +114,21 @@ fn read_length_encoded(cursor: &mut &[u8]) -> Option<u64> {
 }
 
 /// Tells a stream that lost its connection, which is returned to be resumed,
-/// from one that delivered an event nobody can read, which is an error.
-///
-/// Both can be an unexpected end of data: the connection's, or an event's
-/// whose bytes stop short of what its header promises. The second is the
-/// same on every retry, and filed as an unreachable source it would be
-/// retried in silence for as long as an outage may last. A connection's end
-/// is recognised by what the client and its TLS layer call it; anything else
-/// is taken for the event's.
+/// from one that delivered an event nobody can read, which is an error. What
+/// counts as a lost connection is [`pintail_probe::source_unavailable`]'s to
+/// say, here as everywhere else.
 ///
 /// # Errors
 ///
 /// Returns [`CdcError::Decode`] for an event that cannot be read.
 pub(crate) fn stream_error(error: mysql_async::Error) -> Result<mysql_async::Error, CdcError> {
     use std::io::ErrorKind;
-    let unreadable = match &error {
-        mysql_async::Error::Io(mysql_async::IoError::Io(io)) => match io.kind() {
-            ErrorKind::InvalidData => true,
-            ErrorKind::UnexpectedEof => {
-                let text = io.to_string();
-                !text.contains("connection closed") && !text.contains("close_notify")
-            }
-            _ => false,
-        },
-        _ => false,
-    };
-    if unreadable {
+    let unreadable = matches!(
+        &error,
+        mysql_async::Error::Io(mysql_async::IoError::Io(io))
+            if matches!(io.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof)
+    );
+    if unreadable && !pintail_probe::source_unavailable(&error) {
         return Err(CdcError::Decode(error.to_string()));
     }
     Ok(error)
@@ -169,10 +158,9 @@ mod tests {
                 "can't parse: buf doesn't have enough data",
             ),
         ] {
-            assert!(matches!(
-                stream_error(error.into()),
-                Err(CdcError::Decode(_))
-            ));
+            let error = mysql_async::Error::from(error);
+            assert!(!pintail_probe::source_unavailable(&error), "{error}");
+            assert!(matches!(stream_error(error), Err(CdcError::Decode(_))));
         }
         // As the client reports a source that went away.
         for error in [
@@ -180,6 +168,10 @@ mod tests {
             Error::new(
                 ErrorKind::UnexpectedEof,
                 "peer closed connection without sending TLS close_notify",
+            ),
+            Error::new(
+                ErrorKind::InvalidData,
+                "received fatal alert: InternalError",
             ),
             Error::new(ErrorKind::ConnectionReset, "connection reset by peer"),
         ] {

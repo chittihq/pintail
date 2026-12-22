@@ -402,6 +402,66 @@ impl ProbeError {
     }
 }
 
+/// Whether `error` says the connection itself ended, as opposed to bytes that
+/// arrived and could not be read.
+///
+/// Both come as an unexpected end or as invalid data: the connection's, or a
+/// packet's whose contents stop short of what it promises. The second is the
+/// same on every retry, and filed as an unreachable source it would be
+/// retried in silence for as long as an outage may last. A connection's end is
+/// recognised by what the client and its TLS layer call it; anything else is
+/// taken for the packet's.
+fn connection_lost(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::NotConnected
+        | ErrorKind::BrokenPipe
+        | ErrorKind::TimedOut
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::NetworkDown
+        | ErrorKind::AddrNotAvailable => true,
+        // The client between packets and on a closed socket, and the TLS
+        // layer after and during its handshake.
+        ErrorKind::UnexpectedEof => {
+            let text = error.to_string();
+            [
+                "connection closed",
+                "server is closed",
+                "close_notify",
+                "handshake eof",
+            ]
+            .iter()
+            .any(|end| text.contains(end))
+        }
+        // A TLS peer that gives up says why. These are about the connection;
+        // the others refuse a certificate, a name or a protocol, and will
+        // again.
+        ErrorKind::InvalidData => {
+            let text = error.to_string();
+            text.strip_prefix("received fatal alert: ")
+                .is_some_and(|alert| {
+                    matches!(
+                        alert,
+                        "InternalError"
+                            | "UserCanceled"
+                            | "UnexpectedMessage"
+                            | "BadRecordMac"
+                            | "RecordOverflow"
+                            | "DecodeError"
+                    )
+                })
+        }
+        // The connection closed part-way through a packet. The client's
+        // framing layer reports that with no kind of its own.
+        ErrorKind::Other => error.to_string() == "bytes remaining on stream",
+        _ => false,
+    }
+}
+
 /// Whether `error` says the source server went away or is not accepting
 /// connections yet: refused, reset or closed connections, and the server
 /// errors a restarting or overloaded server answers with. Such a failure says
@@ -411,29 +471,8 @@ impl ProbeError {
 /// is not one.
 #[must_use]
 pub fn source_unavailable(error: &mysql_async::Error) -> bool {
-    use std::io::ErrorKind;
     match error {
-        // The connection closed part-way through a packet. The client's
-        // framing layer reports that with no kind of its own.
-        mysql_async::Error::Io(mysql_async::IoError::Io(io))
-            if io.kind() == ErrorKind::Other && io.to_string() == "bytes remaining on stream" =>
-        {
-            true
-        }
-        mysql_async::Error::Io(mysql_async::IoError::Io(io)) => matches!(
-            io.kind(),
-            ErrorKind::ConnectionRefused
-                | ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::NotConnected
-                | ErrorKind::BrokenPipe
-                | ErrorKind::UnexpectedEof
-                | ErrorKind::TimedOut
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::NetworkDown
-                | ErrorKind::AddrNotAvailable
-        ),
+        mysql_async::Error::Io(mysql_async::IoError::Io(io)) => connection_lost(io),
         mysql_async::Error::Driver(
             mysql_async::DriverError::ConnectionClosed | mysql_async::DriverError::PoolDisconnected,
         ) => true,
@@ -2459,6 +2498,12 @@ mod availability_tests {
         })
     }
 
+    /// As the TLS layer hands on an alert its peer sent.
+    fn alert(description: rustls::AlertDescription) -> Error {
+        let error = rustls::Error::AlertReceived(description);
+        IoErr::new(ErrorKind::InvalidData, error).into()
+    }
+
     #[test]
     fn a_restarting_or_unreachable_source_is_unavailable() {
         for kind in [
@@ -2472,6 +2517,15 @@ mod availability_tests {
         }
         assert!(source_unavailable(&Error::Driver(
             DriverError::ConnectionClosed
+        )));
+        // A socket the client had already closed, and a TLS peer that gave up.
+        let closed = IoErr::new(
+            ErrorKind::UnexpectedEof,
+            Error::from(DriverError::ConnectionClosed),
+        );
+        assert!(source_unavailable(&closed.into()));
+        assert!(source_unavailable(&alert(
+            rustls::AlertDescription::InternalError
         )));
         // Server shutdown in progress, connection killed, too many connections.
         for code in [1053, 1927, 1040] {
@@ -2490,5 +2544,13 @@ mod availability_tests {
             "bad packet",
         )));
         assert!(!source_unavailable(&corrupt));
+        let refused = alert(rustls::AlertDescription::BadCertificate);
+        assert!(!source_unavailable(&refused), "refused again next time");
+        // A packet that promises more than it holds, wherever it is read.
+        let short = IoErr::new(
+            ErrorKind::UnexpectedEof,
+            "can't parse: buf doesn't have enough data",
+        );
+        assert!(!source_unavailable(&short.into()));
     }
 }
