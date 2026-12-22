@@ -1,9 +1,10 @@
 import { Database } from 'bun:sqlite'
-import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import mysql from 'mysql2/promise'
-import { docker, dockerHost, dsnHost, publishedPort, freePort } from '../lib'
+import { docker, dockerHost, dsnHost, publishedPort } from '../lib'
 import { assertAutomaticRequest, exactDiff } from './policy'
 import { seedStandard, transfer } from './schema'
 import { SourceProxy } from './proxy'
@@ -11,6 +12,29 @@ import { SourceProxy } from './proxy'
 
 /** The reason the engine gives a table whose name the source no longer has. */
 export const SOURCE_LACKS_TABLE = 'the source no longer has this table'
+
+/**
+ * A port of this process's own. Below the range the system hands out by
+ * itself, and claimed by a file, so that scenarios side by side do not pick
+ * the same one between asking for it and listening on it.
+ */
+async function freePort(): Promise<number> {
+  const claims = join(tmpdir(), 'pintail-recovery-ports')
+  mkdirSync(claims, { recursive: true })
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000), claim = join(claims, String(port))
+    try { writeFileSync(claim, String(process.pid), { flag: 'wx' }) } catch {
+      // Left by a process that is gone: free again for the next one to ask.
+      try { process.kill(Number(readFileSync(claim, 'utf8')), 0) } catch { rmSync(claim, { force: true }) }
+      continue
+    }
+    const free = await new Promise<boolean>(resolve => {
+      const server = createServer().once('error', () => resolve(false)).listen(port, '0.0.0.0', () => server.close(() => resolve(true)))
+    })
+    if (free) return port
+  }
+  throw new Error('no free port for a scenario')
+}
 
 /** Whether `name` stands among `tables` retired: excluded, for exactly that reason. */
 export function retiredAsExpected(tables: Array<{ name: string; state: string; last_error?: string | null }>, name: string): boolean {
