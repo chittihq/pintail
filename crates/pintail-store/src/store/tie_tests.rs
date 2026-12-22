@@ -138,7 +138,8 @@ fn a_delete_at_the_version_of_the_row_it_deletes_survives_merges() {
 }
 
 /// Five segments of like size, of which a pass takes the four smallest: the
-/// one it leaves is the last, then one in the middle.
+/// one it leaves is the last, then one in the middle. Key 500 is only in the
+/// first and the third, so the third's row must not be passed by the first's.
 #[test]
 fn a_merge_of_some_segments_does_not_pass_the_one_it_leaves() {
     for sizes in [[100, 101, 102, 103, 104], [100, 101, 130, 102, 103]] {
@@ -148,6 +149,7 @@ fn a_merge_of_some_segments_does_not_pass_the_one_it_leaves() {
             .enumerate()
             .map(|(batch, rows)| {
                 (0..*rows)
+                    .chain((batch % 2 == 0 && batch < 4).then_some(500))
                     .map(|id| row(id, &format!("batch {batch}"), 5, false))
                     .collect::<Vec<_>>()
             })
@@ -235,6 +237,117 @@ fn run(table: &mut TableStore, indices: &[usize]) {
         .map(|meta| meta.file_name.clone())
         .collect::<Vec<_>>();
     table.publish_merge(&files, vec![outputs], None).unwrap();
+}
+
+/// A copy in four segments side by side and, over all four, two segments of
+/// changes at one later version, the second taking back some of the first's.
+fn copy_and_changes_of_one_later_version() -> Vec<Vec<StoredRow>> {
+    let mut batches = (0..4)
+        .map(|part| {
+            (part * 100..(part + 1) * 100)
+                .map(|id| row(id, "copied", 1, false))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    for (body, step) in [("again", 5), ("last", 10)] {
+        batches.push(
+            (step..400)
+                .step_by(usize::try_from(step).unwrap())
+                .map(|id| row(id, body, 5, (id / 10) % 2 == u64::from(body == "last")))
+                .collect(),
+        );
+    }
+    batches
+}
+
+#[test]
+fn a_merge_of_one_key_range_keeps_the_later_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let batches = copy_and_changes_of_one_later_version();
+    let mut table = table(directory.path(), KeyMode::Primary, &batches);
+    // Room for two of the four beside the changes, never for all, and none
+    // merged only for being of one size.
+    table.options.max_compaction_input_rows = 300;
+    table.options.compaction_fan_in = 1_000;
+    let plan = table.compaction_step().unwrap().expect("a merge");
+    assert!(plan.window.is_some(), "the merge takes a range of keys");
+    let expected = written(&batches);
+    assert_reads(&table, &expected, "before any merge");
+    merge_to_the_end(&mut table, &expected);
+}
+
+#[test]
+fn background_merges_keep_the_later_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let batches = [
+        (0..500).map(|id| row(id, "copied", 5, false)).collect(),
+        vec![row(0, "copied", 5, true), row(3, "again", 5, false)],
+        (0..90).map(|id| row(id, "third", 5, id == 7)).collect(),
+        (2..95).map(|id| row(id, "fourth", 5, id == 9)).collect(),
+        (400..500)
+            .map(|id| row(id, "fifth", 5, id == 450))
+            .collect::<Vec<_>>(),
+    ];
+    let mut table = table(directory.path(), KeyMode::Primary, &batches);
+    table.options.background_compaction = true;
+    let expected = written(&batches);
+    let before = table.manifest.segments.len();
+    for pass in 0..20 {
+        if !table.maintain().unwrap() {
+            break;
+        }
+        table.settle_background_merge();
+        assert_reads(&table, &expected, &format!("after background merge {pass}"));
+    }
+    assert!(table.background.is_none(), "merges that never settle");
+    assert!(table.manifest.segments.len() < before, "nothing was merged");
+}
+
+#[test]
+fn an_upgrade_of_old_segments_keeps_the_later_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let batches = copy_and_changes_of_one_later_version();
+    segment::write_format_version_for_test(7);
+    let mut table = table(directory.path(), KeyMode::Primary, &batches);
+    segment::write_format_version_for_test(segment::CURRENT_FORMAT_VERSION);
+    // Nothing for the planner, so that upgrades start.
+    table.options = StoreOptions {
+        max_compaction_input_rows: 1,
+        ..options(1_000)
+    };
+    let expected = written(&batches);
+    let mut upgrades = 0;
+    while table.start_segment_upgrade().unwrap() {
+        table.settle_background_merge();
+        upgrades += 1;
+        assert_reads(&table, &expected, &format!("after upgrade {upgrades}"));
+        assert!(upgrades < 20, "upgrades that never settle");
+    }
+    assert!(upgrades > 0, "nothing was upgraded");
+    assert!(
+        table
+            .segment_formats()
+            .unwrap()
+            .keys()
+            .all(|version| *version == segment::CURRENT_FORMAT_VERSION)
+    );
+}
+
+/// The check that drops a polled row equal to the stored one compares it
+/// with the row reads answer.
+#[test]
+fn a_polled_row_is_compared_with_the_later_of_two() {
+    let directory = tempfile::tempdir().unwrap();
+    let batches = [
+        vec![row(1, "first", 5, false), row(2, "first", 5, false)],
+        vec![row(1, "second", 5, false), row(2, "first", 5, true)],
+    ];
+    let mut table = table(directory.path(), KeyMode::Primary, &batches);
+    let polled =
+        |table: &mut TableStore, row| table.ingest_scan(vec![row]).unwrap().accepted_rows();
+    assert_eq!(polled(&mut table, row(1, "second", 6, false)), 0);
+    assert_eq!(polled(&mut table, row(1, "first", 6, false)), 1);
+    assert_eq!(polled(&mut table, row(2, "first", 6, false)), 1);
 }
 
 struct Dice(u64);
