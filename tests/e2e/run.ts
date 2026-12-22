@@ -4031,6 +4031,16 @@ async function tableListed(table: string): Promise<boolean> {
   return Number(rows[0][0]) > 0
 }
 
+async function leavesTheCatalog(phase: string, table: string, how: string) {
+  const gone = await waitUntil(async () => !(await tableListed(table)), 60_000)
+  record(
+    phase,
+    `drop-table:one ${how} leaves the catalog`,
+    gone ? 'PASS' : 'FAIL',
+    gone ? undefined : `information_schema.tables still lists ${table}`,
+  )
+}
+
 async function sourceCount(table: string): Promise<number> {
   const rows = await mysqlRows(`SELECT COUNT(*) FROM \`${table}\``)
   return Number(rows[0][0])
@@ -4353,6 +4363,9 @@ async function phaseDropTablePolling() {
         recovered ? 'PASS' : 'FAIL',
         recovered ? undefined : `still stalled: ${JSON.stringify(status)}`,
       )
+      // Here, and not after the way back: the full copy and the next probe
+      // each replace what is stored.
+      await leavesTheCatalog(phase, dropped, 'dropped under polling')
     } finally {
       // Leaving the database in polling mode would cascade into every later
       // phase, exactly as the control-plane mode check guards against.
@@ -4395,7 +4408,13 @@ async function phaseDropTablePolling() {
           )
         }
         if (Date.now() > rebuilt) {
-          throw new Error('the CDC handoff rebuild never ran after the polling switch')
+          record(
+            phase,
+            'polling:the way back to change capture copies the tables again',
+            'FAIL',
+            `no snapshot completed within 240 s: ${await replicationDiagnostics()}`,
+          )
+          break
         }
         await Bun.sleep(POLL_MS)
       }
@@ -4404,17 +4423,12 @@ async function phaseDropTablePolling() {
     await sql(`DROP TABLE IF EXISTS ${dropped}`)
     await sql(`DROP TABLE IF EXISTS ${truncated}`)
     // At once: the probe runs beside the DROP the stream is reading. Whichever
-    // is first, the table leaves the catalog without another probe.
+    // is first, the table leaves the catalog without another probe. Not
+    // before the DROP is done: a table that the probe still saw stays listed
+    // until the next one. One try at a race, so a guard and no proof: its
+    // orders are forced in the tests of crates/pintail-api/src/databases.rs.
     await reprobe()
-    for (const table of [dropped, truncated]) {
-      const gone = await waitUntil(async () => !(await tableListed(table)), 60_000)
-      record(
-        phase,
-        `drop-table:${table === dropped ? 'dropped under polling' : 'dropped beside a probe'} leaves the catalog`,
-        gone ? 'PASS' : 'FAIL',
-        gone ? undefined : `information_schema.tables still lists ${table}`,
-      )
-    }
+    await leavesTheCatalog(phase, truncated, 'dropped beside a probe')
   }
 }
 
