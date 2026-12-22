@@ -1,4 +1,6 @@
 use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
     fs,
     io::Write as _,
     path::Path,
@@ -6,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use mysql_async::{Opts, Pool};
+use mysql_async::{Opts, Pool, prelude::Queryable as _};
 use pintail_meta::MetaStore;
 use pintail_poll::{
     CdcReconcileScope, PollOptions, PollStrategy, PollTarget, run_cdc_reconciliation,
@@ -560,6 +562,475 @@ fn with_child_row(target: PollTarget, (id, parent): (u64, u64), version: u64) ->
     PollTarget::new(source, store).expect("target")
 }
 
+/// A pass writes the rows it found changed and no other: one that is as it
+/// was keeps its version, between two that changed, and one that comes back
+/// after its deletion is a row again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_pass_writes_only_the_rows_that_changed() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let columns = "id INT PRIMARY KEY, body VARCHAR(20)";
+    mysql
+        .query_batch(&format!(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE summed ({columns}); INSERT INTO summed VALUES (1,'a'),(2,'b'),(3,'c');\
+             CREATE TABLE timed ({columns}, updated_at TIMESTAMP NOT NULL);\
+             INSERT INTO timed SELECT id, body, '2026-07-01 10:00:00' FROM summed;"
+        ))
+        .expect("polling schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let mut targets = Vec::new();
+    for source in &report.tables {
+        metadata
+            .upsert_snapshot_table(DATABASE_ID, &source.name, None, None)
+            .expect("register the table");
+        let store = TableStore::open(
+            workspace.path().join(&source.name),
+            source.table_schema().expect("schema"),
+            StoreOptions::default(),
+        )
+        .expect("store");
+        targets.push(PollTarget::new(source.clone(), store).expect("target"));
+    }
+    let steps = [
+        "SELECT 1;",
+        "UPDATE summed SET body = 'x' WHERE id <> 2; UPDATE timed SET body = 'x' WHERE id <> 2;",
+        "DELETE FROM summed WHERE id = 1; DELETE FROM timed WHERE id = 1;",
+        "INSERT INTO summed VALUES (1,'a'); INSERT INTO timed VALUES (1,'a','2026-07-01 10:00:00');",
+    ];
+    let mut first = BTreeMap::new();
+    for (step, sql) in steps.into_iter().enumerate() {
+        mysql.query_batch(sql).expect(sql);
+        let polled = run_poll_cycle(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            PollOptions {
+                reconcile: true,
+                source_defaults_agree: true,
+                ..PollOptions::default()
+            },
+        )
+        .await
+        .expect("poll");
+        for name in ["summed", "timed"] {
+            let outcome = outcome(&polled, name);
+            assert_eq!(
+                (outcome.ingested, outcome.tombstones),
+                [(3, 0), (2, 0), (0, 1), (1, 0)][step],
+                "{name} after {sql}"
+            );
+            let rows = table(&polled.targets, name)
+                .store()
+                .snapshot()
+                .scan()
+                .expect("scan");
+            assert_eq!(
+                rows.len(),
+                if step == 2 { 2 } else { 3 },
+                "{name} after {sql}"
+            );
+            let unchanged = &rows[rows.len() - 2];
+            let version = *first.entry(name).or_insert(unchanged.version());
+            assert_eq!(unchanged.version(), version, "{name} row 2 after {sql}");
+        }
+        targets = polled.targets;
+    }
+    pool.disconnect().await.expect("disconnect");
+}
+
+/// The polling state as an earlier release left it: it knew no session, and
+/// noted none.
+fn as_left_by_an_earlier_release(metadata_path: &Path, tables: &[&str]) {
+    let mut metadata = MetaStore::open(metadata_path).expect("metadata");
+    for name in tables {
+        let state = metadata
+            .poll_state(DATABASE_ID, name)
+            .expect("state")
+            .expect("polled");
+        let mut token: serde_json::Value =
+            serde_json::from_str(state.source_token_json.as_deref().expect("token"))
+                .expect("token JSON");
+        token.as_object_mut().expect("object").remove("session");
+        let (token, cursor) = (token.to_string(), token["maximum"].to_string());
+        metadata
+            .commit_poll_state(
+                DATABASE_ID,
+                name,
+                &pintail_meta::PollStateUpdate {
+                    cursor_column: state.cursor_column.as_deref(),
+                    cursor_json: state.cursor_column.as_ref().map(|_| cursor.as_str()),
+                    source_token_json: Some(&token),
+                    source_count: state.source_count,
+                    version: state.version,
+                    reconciled: false,
+                },
+                "2026-07-01T00:00:00Z",
+            )
+            .expect("state of the earlier release");
+    }
+}
+
+/// Every row of a table as text, in key order, from either side.
+fn shown(targets: &[PollTarget], name: &str) -> Vec<String> {
+    let mut rows = table(targets, name)
+        .store()
+        .snapshot()
+        .scan()
+        .expect("scan")
+        .into_iter()
+        .map(|row| {
+            row.values()
+                .iter()
+                .map(|value| match value {
+                    Value::Boolean(value) => u8::from(*value).to_string(),
+                    Value::Int64(value) => value.to_string(),
+                    Value::UInt64(value) => value.to_string(),
+                    Value::Utf8(value) => value.clone(),
+                    Value::Binary(value) => value.iter().fold(String::new(), |mut hex, byte| {
+                        write!(hex, "{byte:02X}").expect("write to a string");
+                        hex
+                    }),
+                    Value::Null => "NULL".to_owned(),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+/// The one full comparison after an upgrade, in pages of two rows: for each
+/// kind of key both sides order alike, with rows gone, new and changed at a
+/// page's edge, before the first key and past the last. A text key and a
+/// soft-delete column are compared the other way, which pages by offset; the
+/// source's own log says which way was taken.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_comparison_streamed_by_key_ends_as_the_source_is() {
+    // Name, key columns, key, how a key is shown, the first keys, the later.
+    let kinds = [
+        (
+            "signed",
+            "k INT",
+            "k",
+            "k",
+            "(-9),(-5),(-1),(0),(3),(7),(8)",
+            "(-20),(-6),(1),(2),(90)",
+        ),
+        (
+            "large",
+            "k BIGINT UNSIGNED",
+            "k",
+            "k",
+            "(1),(5),(9223372036854775807),(9223372036854775808),(18446744073709551613)",
+            "(0),(6),(9223372036854775809),(18446744073709551615)",
+        ),
+        (
+            "pair",
+            "k INT, l INT",
+            "k, l",
+            "k, l",
+            "(1,-1),(1,5),(1,6),(2,0),(2,1),(3,9)",
+            "(0,1),(1,0),(1,7),(2,-3),(4,0)",
+        ),
+        (
+            "bytes",
+            "k VARBINARY(4)",
+            "k",
+            "HEX(k)",
+            "(x'00'),(x'0000'),(x'7F'),(x'80'),(x'FF'),(x'FF01')",
+            "(x'000001'),(x'7F00'),(x'81'),(x'FFFF')",
+        ),
+        (
+            "words",
+            "k VARCHAR(8)",
+            "k",
+            "k",
+            "('B'),('a'),('c'),('D'),('z')",
+            "('A1'),('b2'),('zz')",
+        ),
+        // Read as a boolean, and other numbers in it all the same.
+        (
+            "flags",
+            "k TINYINT(1), l INT",
+            "k, l",
+            "IF(k, 1, 0), l",
+            "(-1,1),(-1,2),(0,1),(0,2),(2,3),(2,4),(2,5),(2,6)",
+            "(-1,7),(0,9),(1,8)",
+        ),
+        (
+            "marked",
+            "k INT",
+            "k",
+            "k",
+            "(1),(2),(3),(4),(5),(6)",
+            "(0),(7),(8)",
+        ),
+    ];
+    let mysql = MysqlContainer::start_in("+05:30").unwrap_or_else(|error| panic!("{error}"));
+    let mut sql = "SET time_zone = '+00:00';\
+         CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';"
+        .to_owned();
+    for (name, columns, key, _, first, _) in kinds {
+        write!(
+            sql,
+            "CREATE TABLE {name} ({columns}, body VARCHAR(20) DEFAULT 'first', deleted_at DATETIME, \
+               updated_at TIMESTAMP NOT NULL DEFAULT '2026-07-01 10:00:00', PRIMARY KEY ({key}));\
+             INSERT INTO {name} ({key}) VALUES {first};"
+        )
+        .expect("write to a string");
+    }
+    mysql.query_batch(&sql).expect("polling schema");
+    let before = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let now = Pool::new(
+        mysql_async::OptsBuilder::from_opts(Opts::from_url(&mysql.dsn()).expect("DSN"))
+            .setup(vec!["SET NAMES utf8mb4", "SET time_zone = '+00:00'"]),
+    );
+    let report = probe(&now, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let mut targets = Vec::new();
+    for source in &report.tables {
+        metadata
+            .upsert_snapshot_table(DATABASE_ID, &source.name, None, None)
+            .expect("register the table");
+        let store = TableStore::open(
+            workspace.path().join(&source.name),
+            source.table_schema().expect("schema"),
+            StoreOptions::default(),
+        )
+        .expect("store");
+        targets.push(PollTarget::new(source.clone(), store).expect("target"));
+    }
+    let options = |source_defaults_agree, reconcile| PollOptions {
+        chunk_rows: 2,
+        reconcile,
+        source_defaults_agree,
+        soft_delete_columns: [("marked".to_owned(), "deleted_at".to_owned())]
+            .into_iter()
+            .collect(),
+        ..PollOptions::default()
+    };
+    let source_rows = |name: &str, shown: &str| {
+        let kept = if name == "marked" {
+            "WHERE deleted_at IS NULL"
+        } else {
+            ""
+        };
+        let rows = mysql
+            .query_batch(&format!(
+                "SET time_zone = '+00:00'; SELECT CONCAT_WS('|', {shown}, body, \
+                   IFNULL(deleted_at,'NULL'), updated_at) FROM {name} {kept};"
+            ))
+            .expect("source rows");
+        let mut rows = rows.lines().map(str::to_owned).collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    let polled = run_poll_cycle(
+        &before,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        options(true, false),
+    )
+    .await
+    .expect("the earlier release");
+    as_left_by_an_earlier_release(&metadata_path, &kinds.map(|kind| kind.0));
+    // Gone: the first row, one in the middle and the last. No cursor moves.
+    let mut sql = String::new();
+    for (name, _, key, _, _, later) in kinds {
+        for order in ["ASC", "DESC"] {
+            let by = key.replace(',', &format!(" {order},"));
+            write!(sql, "DELETE FROM {name} ORDER BY {by} {order} LIMIT 1;").expect("write");
+        }
+        write!(
+            sql,
+            "UPDATE {name} SET body = 'changed' ORDER BY {key} LIMIT 2; \
+             INSERT INTO {name} ({key}) VALUES {later};"
+        )
+        .expect("write to a string");
+    }
+    sql.push_str(
+        "UPDATE marked SET deleted_at = '2026-07-02 00:00:00' WHERE k IN (3,7);\
+         SET GLOBAL log_output = 'TABLE'; SET GLOBAL general_log = ON;",
+    );
+    mysql
+        .query_batch(&sql)
+        .expect("changes while the mirror is down");
+    let polled = run_poll_cycle(
+        &now,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        polled.targets,
+        options(false, false),
+    )
+    .await
+    .expect("the comparison");
+    mysql
+        .query_batch("SET GLOBAL general_log = OFF;")
+        .expect("log");
+    for (name, _, _, key, _, _) in kinds {
+        assert_eq!(
+            shown(&polled.targets, name),
+            source_rows(name, key),
+            "{name}"
+        );
+        assert!(outcome(&polled, name).compared_in_full, "{name}");
+        let by_offset = mysql
+            .query_batch(&format!(
+                "SELECT COUNT(*) FROM mysql.general_log WHERE command_type = 'Execute' \
+                   AND argument LIKE '%FROM `app`.`{name}`%LIMIT 2 OFFSET 2%';"
+            ))
+            .expect("the source's log");
+        assert_eq!(
+            by_offset.trim() != "0",
+            matches!(name, "words" | "marked" | "flags"),
+            "{name} read {by_offset} pages by offset"
+        );
+    }
+    before.disconnect().await.expect("disconnect");
+    now.disconnect().await.expect("disconnect");
+}
+
+/// Rows that change while the pages are read: their cursor moves past where
+/// the comparison began, so the next cycle has them, on whichever side of
+/// the page they were.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn rows_that_change_during_the_comparison_are_right_after_the_next_cycle() {
+    let mysql = MysqlContainer::start_in("+05:30").unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "SET time_zone = '+00:00'; SET SESSION cte_max_recursion_depth = 10000;\
+             CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE notes (id INT PRIMARY KEY, body VARCHAR(20), updated_at TIMESTAMP NOT NULL);\
+             INSERT INTO notes WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < 6000)\
+               SELECT n * 10, 'first', '2026-07-01 10:00:00' FROM d;",
+        )
+        .expect("polling schema");
+    let before = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let now = Pool::new(
+        mysql_async::OptsBuilder::from_opts(Opts::from_url(&mysql.dsn()).expect("DSN"))
+            .setup(vec!["SET NAMES utf8mb4", "SET time_zone = '+00:00'"]),
+    );
+    let report = probe(&now, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    metadata
+        .upsert_snapshot_table(DATABASE_ID, "notes", None, None)
+        .expect("register the table");
+    let source = report.tables[0].clone();
+    let store = TableStore::open(
+        workspace.path().join("notes"),
+        source.table_schema().expect("schema"),
+        StoreOptions::default(),
+    )
+    .expect("store");
+    let targets = vec![PollTarget::new(source, store).expect("target")];
+    let options = |chunk_rows, agree| PollOptions {
+        chunk_rows,
+        source_defaults_agree: agree,
+        ..PollOptions::default()
+    };
+    let polled = run_poll_cycle(
+        &before,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        options(10_000, true),
+    )
+    .await
+    .expect("the earlier release");
+    as_left_by_an_earlier_release(&metadata_path, &["notes"]);
+    let comparing = run_poll_cycle(
+        &now,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        polled.targets,
+        options(2, false),
+    );
+    let changing = async {
+        let mut connection = mysql_async::Conn::from_url(format!(
+            "mysql://root:pintail-root@{}:{}/app",
+            dsn_host(&mysql.host),
+            mysql.port
+        ))
+        .await
+        .expect("root");
+        let mut rounds = 0_u32;
+        // From both ends towards the middle, so the reader passes them.
+        for step in 0..60_u32 {
+            let (low, high) = (step * 100 + 10, 60_000 - step * 100);
+            for sql in [
+                format!(
+                    "UPDATE notes SET body = 'during', updated_at = NOW() WHERE id IN ({low},{high})"
+                ),
+                format!(
+                    "INSERT INTO notes VALUES ({},'new',NOW()),({},'new',NOW())",
+                    low + 1,
+                    high + 1
+                ),
+            ] {
+                connection.query_drop(sql).await.expect("a change");
+            }
+            rounds += 1;
+        }
+        connection.disconnect().await.expect("disconnect");
+        rounds
+    };
+    let (polled, rounds) = tokio::join!(comparing, changing);
+    assert_eq!(rounds, 60);
+    let polled = run_poll_cycle(
+        &now,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        polled.expect("the comparison").targets,
+        options(10_000, false),
+    )
+    .await
+    .expect("the next cycle");
+    assert!(!outcome(&polled, "notes").compared_in_full);
+    let source = mysql
+        .query_batch(
+            "SET time_zone = '+00:00'; SELECT CONCAT_WS('|', id, body, updated_at) FROM notes;",
+        )
+        .expect("source rows");
+    let mut source = source.lines().map(str::to_owned).collect::<Vec<_>>();
+    source.sort();
+    assert_eq!(source.len(), 6_120);
+    assert!(shown(&polled.targets, "notes") == source, "the rows differ");
+    before.disconnect().await.expect("disconnect");
+    now.disconnect().await.expect("disconnect");
+}
+
 /// A release before 0.1.8 read a source in the server's own time zone, and
 /// left its cursor in it. East of UTC that cursor is hours ahead: what
 /// changed while the mirror was being upgraded lies behind it.
@@ -624,7 +1095,6 @@ async fn a_cursor_left_in_the_servers_time_zone_passes_over_nothing() {
             )
             .await
             .expect("poll")
-            .targets
         }
     };
     let times = |targets: &[PollTarget], name: &str| {
@@ -640,38 +1110,8 @@ async fn a_cursor_left_in_the_servers_time_zone_passes_over_nothing() {
             })
             .collect::<Vec<_>>()
     };
-    // As the earlier release left it: it knew no session, and noted none.
-    let as_left_before = || {
-        let mut metadata = MetaStore::open(&metadata_path).expect("metadata");
-        for name in ["notes", "plain"] {
-            let state = metadata
-                .poll_state(DATABASE_ID, name)
-                .expect("state")
-                .expect("polled");
-            let mut token: serde_json::Value =
-                serde_json::from_str(state.source_token_json.as_deref().expect("token"))
-                    .expect("token JSON");
-            token.as_object_mut().expect("object").remove("session");
-            let (token, cursor) = (token.to_string(), token["maximum"].to_string());
-            metadata
-                .commit_poll_state(
-                    DATABASE_ID,
-                    name,
-                    &pintail_meta::PollStateUpdate {
-                        cursor_column: state.cursor_column.as_deref(),
-                        cursor_json: state.cursor_column.as_ref().map(|_| cursor.as_str()),
-                        source_token_json: Some(&token),
-                        source_count: state.source_count,
-                        version: state.version,
-                        reconciled: false,
-                    },
-                    "2026-07-01T00:00:00Z",
-                )
-                .expect("state of the earlier release");
-        }
-    };
-    let targets = cycle(before.clone(), targets, true).await;
-    as_left_before();
+    let targets = cycle(before.clone(), targets, true).await.targets;
+    as_left_by_an_earlier_release(&metadata_path, &["notes", "plain"]);
     assert_eq!(
         times(&targets, "notes"),
         ["2026-07-01 15:30:00", "2026-07-01 16:30:00"]
@@ -682,7 +1122,9 @@ async fn a_cursor_left_in_the_servers_time_zone_passes_over_nothing() {
              UPDATE notes SET body = 'changed', updated_at = '2026-07-01 12:00:00' WHERE id = 1;",
         )
         .expect("a change while the mirror is down");
-    let targets = cycle(now.clone(), targets, false).await;
+    let polled = cycle(now.clone(), targets, false).await;
+    assert!(outcome(&polled, "notes").compared_in_full);
+    let targets = polled.targets;
     assert_eq!(
         times(&targets, "notes"),
         ["2026-07-01 12:00:00", "2026-07-01 11:00:00"]
@@ -705,7 +1147,9 @@ async fn a_cursor_left_in_the_servers_time_zone_passes_over_nothing() {
              INSERT INTO notes VALUES (3,'three','2026-07-01 13:00:00');",
         )
         .expect("changes on both sides of the cursor");
-    let targets = cycle(now.clone(), targets, false).await;
+    let polled = cycle(now.clone(), targets, false).await;
+    assert!(!outcome(&polled, "notes").compared_in_full);
+    let targets = polled.targets;
     assert_eq!(
         times(&targets, "notes"),
         [

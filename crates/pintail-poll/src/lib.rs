@@ -837,6 +837,19 @@ fn keys_order_like_mysql(table: &SourceTable) -> bool {
     })
 }
 
+/// Which columns of the key are `TINYINT(1)`. Those are read as booleans, so
+/// a source that holds other numbers there orders its rows by what the key no
+/// longer says.
+fn flags_in_key(table: &SourceTable) -> Vec<bool> {
+    let flag = |name: &String| {
+        table.columns.iter().any(|column| {
+            column.name.eq_ignore_ascii_case(name)
+                && column.pintail_type == pintail_types::DataType::Boolean
+        })
+    };
+    table.key.columns.iter().map(flag).collect()
+}
+
 /// A replica row with its key already built.
 type KeyedRow = (PrimaryKey, Vec<Value>);
 
@@ -1159,28 +1172,58 @@ async fn poll_table(
     let mut cursor_json = previous
         .as_ref()
         .and_then(|state| state.cursor_json.clone());
-    let sync = match strategy {
+    // After an upgrade every row can differ, in a table of any size, and the
+    // tables after it wait. Both sides are streamed by key then, a page at a
+    // time; paging by offset over a table held in memory is for what that
+    // cannot do. The checksums below find the rows right already.
+    let streamed = if read_otherwise
+        && strategy != PollStrategy::AppendRebuild
+        && soft_delete.is_none()
+        && keys_order_like_mysql(&target.source)
+        && !flags_in_key(&target.source).contains(&true)
+    {
+        let snapshot = target.store.snapshot();
+        let (ingested, gone, _) = reconcile_by_merge(
+            connection,
+            source_database,
+            target,
+            &snapshot,
+            version,
+            options.chunk_rows,
+            // Polling owes no cascade: it reads each table below by itself.
+            &mut || Ok(()),
+        )
+        .await?;
+        Some((ingested, gone))
+    } else {
+        None
+    };
+    let mut sync = match strategy {
         PollStrategy::Cursor => {
             let cursor = cursor.as_ref().expect("cursor strategy");
             // The inclusive boundary only sees rows whose cursor has kept
             // pace. Reconciliation must also repair unchanged or backdated
             // cursor values, using the same value/soft-delete comparison.
-            let previous_cursor = if reconcile_requested {
-                None
+            let (ingested, soft_tombstones) = if streamed.is_some() {
+                (0, 0)
             } else {
-                previous_cursor(previous.as_ref(), previous_token.as_ref(), cursor)?
+                let previous_cursor = if reconcile_requested {
+                    None
+                } else {
+                    previous_cursor(previous.as_ref(), previous_token.as_ref(), cursor)?
+                };
+                sync_cursor_rows(
+                    connection,
+                    source_database,
+                    target,
+                    cursor,
+                    previous_cursor,
+                    soft_delete.as_ref(),
+                    version,
+                    options.chunk_rows,
+                )
+                .await?
             };
-            let (ingested, soft_tombstones) = sync_cursor_rows(
-                connection,
-                source_database,
-                target,
-                cursor,
-                previous_cursor,
-                soft_delete.as_ref(),
-                version,
-                options.chunk_rows,
-            )
-            .await?;
             // An earlier release, started again on this directory, would read
             // the cursor in the source's own time zone and pass over hours of
             // changes. Without one it reads the table from the start.
@@ -1193,7 +1236,7 @@ async fn poll_table(
             let repaired =
                 repair_unique_collisions(connection, source_database, target, &collisions, version)
                     .await?;
-            let missing = if reconcile_requested {
+            let missing = if reconcile_requested && streamed.is_none() {
                 reconcile_missing_keys(
                     connection,
                     source_database,
@@ -1230,7 +1273,7 @@ async fn poll_table(
                 version,
                 options.chunk_rows,
                 &previous_chunks,
-                reconcile_requested,
+                reconcile_requested && streamed.is_none(),
             )
             .await?
         }
@@ -1254,6 +1297,10 @@ async fn poll_table(
             }
         }
     };
+    if let Some((ingested, gone)) = streamed {
+        sync.ingested += ingested;
+        sync.tombstones += gone;
+    }
     if sync.ingested > 0 || sync.tombstones > 0 {
         pintail_failpoint::hit("poll.after_ingest").map_err(|source| StoreError::Io {
             action: "recovery failpoint".to_owned(),
@@ -1553,7 +1600,9 @@ async fn sync_cursor_rows(
         let stored = current.get(decoded.key());
         changes.read(decoded, deleted, stored);
     }
-    target.store.ingest_scan(changes.rows)?;
+    // Compared with the stored rows already: looking each up again took longer
+    // than reading them where most of a table changed.
+    target.store.ingest(changes.rows)?;
     Ok((changes.ingested, changes.tombstones))
 }
 
@@ -1676,7 +1725,8 @@ async fn sync_checksum_table(
         mut tombstones,
         ..
     } = changes;
-    target.store.ingest_scan(rows)?;
+    // As in `sync_cursor_rows`: only rows that differ are left.
+    target.store.ingest(rows)?;
     let reconcile = redumped > 0 || reconcile_requested;
     if reconcile {
         tombstones +=
@@ -1931,9 +1981,17 @@ async fn fetch_source_keys(
 ) -> Result<BTreeSet<PrimaryKey>, PollError> {
     let order = poll_order(table, None);
     let mut output = BTreeSet::new();
-    let mut last_key = None;
+    let mut last_key: Option<(PrimaryKey, Vec<MysqlValue>)> = None;
+    let flags = flags_in_key(table);
     loop {
-        let (condition, parameters) = keyset_condition(table, last_key.as_ref());
+        let (condition, mut parameters) =
+            keyset_condition(table, last_key.as_ref().map(|(key, _)| key));
+        // The next page begins after the number the source has there.
+        for (index, flag) in flags.iter().enumerate() {
+            if let Some((_, read)) = last_key.as_ref().filter(|_| *flag) {
+                parameters[index].clone_from(&read[index]);
+            }
+        }
         let sql = format!(
             "SELECT {} FROM {}.{}{}{} LIMIT {}",
             key_projection(table),
@@ -1946,8 +2004,9 @@ async fn fetch_source_keys(
         let rows: Vec<Row> = connection.exec(sql, Params::Positional(parameters)).await?;
         let fetched = rows.len();
         for row in rows {
+            let read = row.clone().unwrap();
             let key = decode_key(table, row)?;
-            last_key = Some(key.clone());
+            last_key = Some((key.clone(), read));
             output.insert(key);
         }
         if fetched < chunk_rows {
