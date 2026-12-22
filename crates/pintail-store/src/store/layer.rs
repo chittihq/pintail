@@ -549,9 +549,9 @@ impl LayerIndex {
         key_range(self.len(), |index| self.key(index), lo, hi)
     }
 
-    /// Reads the headers of `segments` (oldest first) and resolves them to
-    /// one entry per key: the greater version wins, and of equal versions
-    /// the one met first, in the older segment. `None` when a segment holds
+    /// Reads the headers of `segments` (in manifest order) and resolves them
+    /// to one entry per key: the greater version wins, and of equal versions
+    /// the one in the later segment. `None` when a segment holds
     /// more rows than an entry can name.
     ///
     /// The headers are read a few blocks per task, so a table whose newer
@@ -605,7 +605,7 @@ impl LayerIndex {
         }))
     }
 
-    /// The headers of `segments` (oldest first) as one entry per key, each
+    /// The headers of `segments` (in manifest order) as one entry per key, each
     /// naming its segment by its place in the list plus `first_source`.
     fn read_resolved(
         directory: &std::path::Path,
@@ -677,7 +677,7 @@ impl LayerIndex {
                 for row in 0..piece.len() {
                     let last = run.len().checked_sub(1);
                     if last.is_some_and(|last| run.key(last).compare(piece.key(row)).is_eq()) {
-                        if piece.versions[row] > run.versions[run.len() - 1] {
+                        if piece.versions[row] >= run.versions[run.len() - 1] {
                             run.replace_last(&piece, row);
                         }
                     } else {
@@ -691,8 +691,8 @@ impl LayerIndex {
     }
 }
 
-/// Runs of one entry per key, oldest first, as one: a key several hold
-/// resolves to its greatest version, and to the oldest run's among equals.
+/// Runs of one entry per key, in manifest order, as one: a key several hold
+/// resolves to its greatest version, and to the last run's among equals.
 /// The runs are merged as a tree, its two halves at once, so every entry is
 /// copied once per level of the tree rather than once per run that follows
 /// its own.
@@ -709,7 +709,7 @@ fn merge_runs(mut runs: Vec<Headers>) -> Headers {
 }
 
 /// `older` and `newer`, each one entry per key in key order, as one: of a
-/// key both hold, the greater version, and `older`'s when they are equal.
+/// key both hold, the greater version, and `newer`'s when they are equal.
 fn merge_headers(older: &Headers, newer: &Headers) -> Headers {
     let mut out = Headers::default();
     out.keys.reserve_for(&older.keys, &newer.keys);
@@ -725,7 +725,7 @@ fn merge_headers(older: &Headers, newer: &Headers) -> Headers {
                 right += 1;
             }
             std::cmp::Ordering::Equal => {
-                if newer.versions[right] > older.versions[left] {
+                if newer.versions[right] >= older.versions[left] {
                     out.push_from(newer, right);
                 } else {
                     out.push_from(older, left);
@@ -989,7 +989,7 @@ impl LayerIndexSlot {
 
 /// The rows an overlay reads over a segment, one per key in key order: the
 /// memtable's, and under them a layered cluster's newer segments. Of a key
-/// both hold the greater version wins, and the segments' on a tie.
+/// both hold the greater version wins, and the memtable's on a tie.
 #[derive(Clone)]
 pub(super) struct LayerRows {
     memtable: Arc<MemtableRows>,
@@ -999,7 +999,7 @@ pub(super) struct LayerRows {
     layer: Option<Layer>,
 }
 
-/// A layered cluster's newer segments, oldest first, and their index once
+/// A layered cluster's newer segments, in manifest order, and their index once
 /// a scan has reached the cluster.
 #[derive(Clone)]
 pub(super) struct Layer {
@@ -1068,7 +1068,7 @@ impl LayerRows {
         }
     }
 
-    /// The rows of `segments` (oldest first) under the memtable's.
+    /// The rows of `segments` (in manifest order) under the memtable's.
     pub(super) fn layered(
         segments: Vec<segment::SegmentMeta>,
         memtable: Arc<MemtableRows>,
@@ -1280,7 +1280,7 @@ impl<'a> LayerCursor<'a> {
             std::cmp::Ordering::Equal => {
                 Self::advance(&mut self.memtable);
                 range.next();
-                if version > index.version(entry) {
+                if version >= index.version(entry) {
                     (key, row)
                 } else {
                     (SpanKey::Index(entry), index.row(entry))

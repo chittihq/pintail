@@ -891,7 +891,8 @@ impl TableSnapshot {
             }
         }
         // What this scan learns of its segments' files, once for all of
-        // its slices: a place for each segment it may read.
+        // its slices: a place for each segment it may read, in the order of
+        // the manifest.
         let files = Arc::new(segment::ScanFiles::for_segments(segments.len()));
         for (place, meta) in segments.iter_mut().enumerate() {
             *meta = meta.reading_in(&files, place);
@@ -1005,7 +1006,9 @@ impl TableSnapshot {
                 needs_visibility_resolution = true;
                 let lo = std::ops::Bound::Included(part_lo);
                 let hi = std::ops::Bound::Included(part_hi.clone());
-                let cluster = segments[index..next].to_vec();
+                // In manifest order, which decides between equal versions.
+                let mut cluster = segments[index..next].to_vec();
+                cluster.sort_by_key(segment::SegmentMeta::scan_place);
                 parts.push_back(match self.layer_cluster(&cluster, &lo, &hi, start, end) {
                     Some((bases, rows)) => ScanPart::Layered {
                         segments: cluster,
@@ -1076,8 +1079,9 @@ impl TableSnapshot {
     /// Sound: every base has unique keys, no two bases overlap, each lies
     /// wholly inside the scanned range, and every row that can share a key
     /// with a base - in a segment whose key span overlaps it, or in the
-    /// memtable - is at least as new as anything that base holds, so the
-    /// newest such row for a key always wins over the base's. A base is
+    /// memtable - is at least as new as anything that base holds, and comes
+    /// later in the manifest where it may be exactly as new, so the newest
+    /// such row for a key always wins over the base's. A base is
     /// judged against what overlaps it, not against the whole cluster: a
     /// merge that folded the changes into the bases of one key range leaves
     /// output newer than the bases of every other range, which it never
@@ -1101,9 +1105,15 @@ impl TableSnapshot {
         end: &PrimaryKey,
     ) -> Option<(Vec<segment::SegmentMeta>, super::layer::LayerRows)> {
         let mut by_age = cluster.iter().collect::<Vec<_>>();
-        by_age.sort_by_key(|meta| (meta.min_version, meta.max_version));
+        by_age.sort_by_key(|meta| (meta.min_version, meta.max_version, meta.scan_place()));
         let overlap = |left: &segment::SegmentMeta, right: &segment::SegmentMeta| {
             left.min_key <= right.max_key && left.max_key >= right.min_key
+        };
+        // Whether no row of `base` wins over one of `over` for the same key:
+        // of equal versions a read takes the later segment's.
+        let lies_over = |over: &segment::SegmentMeta, base: &segment::SegmentMeta| {
+            over.min_version > base.max_version
+                || (over.min_version == base.max_version && over.scan_place() > base.scan_place())
         };
         // Oldest first, so of two segments of one version that overlap the
         // first is the base and the other lies over it.
@@ -1111,9 +1121,7 @@ impl TableSnapshot {
         let mut newer: Vec<segment::SegmentMeta> = Vec::new();
         for (index, meta) in by_age.iter().enumerate() {
             let under_everything = by_age.iter().enumerate().all(|(other_index, other)| {
-                other_index == index
-                    || !overlap(meta, other)
-                    || other.min_version >= meta.max_version
+                other_index == index || !overlap(meta, other) || lies_over(other, meta)
             });
             if meta.unique_keys
                 && *start <= meta.min_key
@@ -1132,8 +1140,10 @@ impl TableSnapshot {
         let sound = newer.iter().all(|meta| {
             bases
                 .iter()
-                .all(|base| !overlap(base, meta) || meta.min_version >= base.max_version)
+                .all(|base| !overlap(base, meta) || lies_over(meta, base))
         });
+        // Their index resolves equal versions by their order.
+        newer.sort_by_key(segment::SegmentMeta::scan_place);
         let newer_rows = newer.iter().map(|meta| meta.row_count).sum::<u64>();
         if bases.is_empty() || !sound {
             log_unlayered_cluster(&by_age);

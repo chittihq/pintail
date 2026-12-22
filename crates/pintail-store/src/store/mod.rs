@@ -9,6 +9,8 @@ mod scan;
 pub(crate) mod side_index;
 mod snapshot;
 mod statistics;
+#[cfg(test)]
+mod tie_tests;
 
 pub(crate) use layer::{LayerIndexSlot, MemtableImage};
 pub use scan::{
@@ -1956,10 +1958,33 @@ impl TableStore {
                 }
             }
         } else {
-            next_manifest
+            let places = next_manifest
                 .segments
-                .retain(|meta| !inputs.contains(&meta.file_name));
-            next_manifest.segments.extend(groups.into_iter().flatten());
+                .iter()
+                .enumerate()
+                .filter(|(_, meta)| inputs.contains(&meta.file_name))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            // Planned so, and segments only ever join the manifest behind
+            // these. Checked again because publishing past this would change
+            // what the table answers; the inputs still answer correctly, and
+            // the next open sweeps the output.
+            if places.len() != input_files.len()
+                || !passed_by(&next_manifest.segments, &places).is_empty()
+            {
+                pintail_log::log_error!(
+                    "pintail store table {} discarded a merge of {} segments: its output would \
+                     change the order rows of one version are read in",
+                    self.directory.display(),
+                    input_files.len()
+                );
+                return Ok(());
+            }
+            replace_inputs(
+                &mut next_manifest.segments,
+                &places,
+                groups.into_iter().flatten().collect(),
+            );
         }
         let upgraded = retired_paths.len();
         let _published = self.publication.publishing();
@@ -2209,7 +2234,7 @@ impl TableStore {
     /// IDs come from a range reserved here so concurrent flushes never
     /// collide with them.
     fn spawn_background_merge(&mut self) -> Result<(), StoreError> {
-        let Some(plan) = self.compaction_plan()? else {
+        let Some(plan) = self.compaction_step()? else {
             return Ok(());
         };
         if !self.merge_fits_on_disk(&plan)? {
@@ -2323,7 +2348,7 @@ impl TableStore {
                 });
             }
         }
-        let Some(plan) = self.compaction_plan()? else {
+        let Some(plan) = self.compaction_step()? else {
             return Ok(CompactionOutcome {
                 input_segments: 0,
                 output_rows: 0,
@@ -2369,25 +2394,14 @@ impl TableStore {
             .epoch
             .checked_add(1)
             .ok_or(StoreError::SequenceOverflow)?;
-        let selected = plan
+        let retired_paths = plan
             .indices
             .iter()
-            .copied()
-            .collect::<std::collections::HashSet<_>>();
-        let retired_paths = next_manifest
-            .segments
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| selected.contains(index))
-            .map(|(_, meta)| self.directory.join(&meta.file_name))
+            .map(|index| {
+                self.directory
+                    .join(&self.manifest.segments[*index].file_name)
+            })
             .collect::<Vec<_>>();
-        next_manifest.segments = next_manifest
-            .segments
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| !selected.contains(index))
-            .map(|(_, meta)| meta)
-            .collect();
 
         let compression = if full_merge {
             segment::Compression::Zstd
@@ -2484,6 +2498,10 @@ impl TableStore {
             )?;
             output_path.get_or_insert(path);
         }
+        let outputs = next_manifest
+            .segments
+            .split_off(self.manifest.segments.len());
+        replace_inputs(&mut next_manifest.segments, &plan.indices, outputs);
         manifest::publish(&self.directory, &next_manifest)?;
 
         let previous = std::mem::replace(&mut self.manifest, Arc::new(next_manifest));
@@ -2779,6 +2797,40 @@ impl TableStore {
         Ok(self.fewer_files_plan(&candidates))
     }
 
+    /// The planned merge in the order reads resolve ties by.
+    ///
+    /// Of two rows of one key at one version a read takes the one whose
+    /// segment comes later in the manifest: it was written later. (A polling
+    /// cycle writes all its rows at one version, a row and its delete among
+    /// them.) So a merge reads its inputs in manifest order, and its output
+    /// takes the place of its last input. That moves the rows of the inputs
+    /// before it past every segment in between, which one of them may tie
+    /// with: such a segment joins the merge. A plan so widened may pass the
+    /// row budget and still runs, as one catching up: left smaller, a table
+    /// whose segments all share versions would never merge.
+    fn compaction_step(&self) -> Result<Option<CompactionPlan>, StoreError> {
+        let Some(mut plan) = self.compaction_plan()? else {
+            return Ok(None);
+        };
+        let planned = plan.indices.len();
+        widen_for_ties(&self.manifest.segments, &mut plan.indices);
+        if plan.indices.len() > planned {
+            let mut rows = 0_u64;
+            plan.debt_bytes = 0;
+            for index in &plan.indices {
+                let meta = &self.manifest.segments[*index];
+                rows = rows.saturating_add(meta.row_count);
+                plan.debt_bytes = plan.debt_bytes.saturating_add(
+                    std::fs::metadata(self.directory.join(&meta.file_name))
+                        .map_err(|error| StoreError::io("inspect segment for compaction", error))?
+                        .len(),
+                );
+            }
+            plan.catching_up |= rows > self.options.max_compaction_input_rows;
+        }
+        Ok(Some(plan))
+    }
+
     /// A merge of neighbours in key order, taken for fewer files alone:
     /// nothing in `candidates`, sorted by key, overlaps.
     fn fewer_files_plan(&self, candidates: &[CompactionCandidate]) -> Option<CompactionPlan> {
@@ -2993,6 +3045,64 @@ impl TableStore {
 /// that instant would; otherwise nothing.
 fn crash_point(site: &'static str) -> Result<(), StoreError> {
     pintail_failpoint::hit(site).map_err(|error| StoreError::io("recovery failpoint", error))
+}
+
+/// The segments between the first and the last of `selected` (indices in
+/// manifest order) that a row of an earlier selected one may tie with: they
+/// share keys and versions with it, and the merge's output, which takes the
+/// last one's place, would carry that row past them.
+fn passed_by(segments: &[segment::SegmentMeta], selected: &[usize]) -> Vec<usize> {
+    let Some(last) = selected.last() else {
+        return Vec::new();
+    };
+    (selected[0]..*last)
+        .filter(|index| selected.binary_search(index).is_err())
+        .filter(|index| {
+            let between = &segments[*index];
+            selected
+                .iter()
+                .take_while(|earlier| *earlier < index)
+                .map(|earlier| &segments[*earlier])
+                .any(|earlier| {
+                    earlier.min_key <= between.max_key
+                        && earlier.max_key >= between.min_key
+                        && earlier.min_version <= between.max_version
+                        && earlier.max_version >= between.min_version
+                })
+        })
+        .collect()
+}
+
+/// Puts `selected` in manifest order and adds every segment its output
+/// would otherwise pass (see [`passed_by`]), until there is none.
+fn widen_for_ties(segments: &[segment::SegmentMeta], selected: &mut Vec<usize>) {
+    selected.sort_unstable();
+    loop {
+        let passed = passed_by(segments, selected);
+        if passed.is_empty() {
+            return;
+        }
+        selected.extend(passed);
+        selected.sort_unstable();
+    }
+}
+
+/// Takes the segments at `inputs` (in manifest order) out of `segments` and
+/// puts `outputs` where the last of them was.
+fn replace_inputs(
+    segments: &mut Vec<segment::SegmentMeta>,
+    inputs: &[usize],
+    outputs: Vec<segment::SegmentMeta>,
+) {
+    let place = inputs.last().map_or(segments.len(), |last| last + 1);
+    segments.splice(place..place, outputs);
+    let mut index = 0;
+    segments.retain(|_| {
+        let keep = inputs.binary_search(&index).is_err();
+        index += 1;
+        // The outputs just put in are past every input.
+        keep
+    });
 }
 
 fn plan_for(window: &[&CompactionCandidate]) -> CompactionPlan {

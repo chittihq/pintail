@@ -367,6 +367,12 @@ impl SegmentMeta {
         }
     }
 
+    /// The segment's place among its scan's files, which is their order in
+    /// the manifest: of rows of one key and version the later place's wins.
+    pub(crate) fn scan_place(&self) -> usize {
+        self.scan.as_ref().map_or(0, |(_, place)| *place)
+    }
+
     fn seen(&self) -> Option<&SeenFile> {
         let (scan, place) = self.scan.as_ref()?;
         scan.seen
