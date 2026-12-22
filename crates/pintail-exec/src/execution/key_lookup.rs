@@ -65,7 +65,7 @@ pub(super) fn integer_key(value: &Value) -> Option<i128> {
 }
 
 /// Whether `key` is the scan's whole primary key, as one integer column.
-fn found_by_key(scan: &Scan, key: &BoundExpr) -> bool {
+pub(super) fn found_by_key(scan: &Scan, key: &BoundExpr) -> bool {
     let [key_column] = scan.table.key_column_ids.as_slice() else {
         return false;
     };

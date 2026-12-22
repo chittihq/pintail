@@ -104,6 +104,9 @@ pub struct ExecCounters {
     /// Right rows a join's grouped `COUNT`s were taken from. Of an equality
     /// join with a small left side, those that carry one of its keys.
     pub counted_join_right_rows: u64,
+    /// Left sides of such joins read for their keys and let go, to be read
+    /// again.
+    pub counted_join_looks_dropped: u64,
     /// Left rows of a join with no hashable equality key whose candidate
     /// right rows came from a search of the sorted right input.
     pub range_join_searches: u64,
@@ -188,6 +191,7 @@ thread_local! {
             join_pairs_counted: 0,
             counted_join_declined_rows: 0,
             counted_join_right_rows: 0,
+            counted_join_looks_dropped: 0,
             range_join_searches: 0,
             range_join_second_bounds: 0,
             range_join_pairs_tested: 0,

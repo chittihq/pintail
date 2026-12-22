@@ -997,3 +997,236 @@ fn a_counted_expression_that_warns_is_counted() {
         assert_eq!(tried.warnings(), warnings, "{sql}");
     }
 }
+
+const POINTS: u64 = 3_000;
+
+/// A row of `points`: keys at both ends of their types, text under two
+/// collations, and a text wide enough to be worth not holding.
+#[derive(Clone)]
+struct Point {
+    id: u64,
+    signed: Option<i64>,
+    big: Option<u64>,
+    text: String,
+}
+
+fn point(id: u64, shift: u64) -> Point {
+    let step = id / 6 + shift;
+    let keyed = !id.is_multiple_of(11);
+    let small = i64::try_from(step).expect("small");
+    Point {
+        id,
+        signed: keyed.then(|| match id % 3 {
+            0 => i64::MIN + small,
+            1 => -small,
+            _ => small,
+        }),
+        big: keyed.then(|| {
+            if id.is_multiple_of(2) {
+                u64::MAX - step
+            } else {
+                step
+            }
+        }),
+        text: format!(
+            "{} {step}",
+            if id.is_multiple_of(2) { "KEY" } else { "key" }
+        ),
+    }
+}
+
+fn point_row(point: &Point, version: u64, deleted: bool) -> StoredRow {
+    StoredRow::new(
+        PrimaryKey::new(vec![KeyPart::UInt64(point.id)]).expect("key"),
+        vec![
+            Value::UInt64(point.id),
+            point.signed.map_or(Value::Null, Value::Int64),
+            point.big.map_or(Value::Null, Value::UInt64),
+            Value::Utf8(point.text.clone()),
+            Value::Utf8(point.text.clone()),
+            Value::Utf8(format!("{} {}", point.id, "x".repeat(200))),
+        ],
+        version,
+        deleted,
+    )
+}
+
+/// `points` once every fifth row was replaced and every seventh deleted,
+/// by changes still in memory; and what `sql` answers under `ceiling`.
+fn over_points(
+    sql: &str,
+    ceiling: usize,
+) -> (Vec<Point>, Result<Vec<Vec<Value>>, String>, ExecCounters) {
+    let text = |id, name: &str, collation: &str| {
+        Column::new(id, name, DataType::Utf8, false).with_collation(Some(collation.to_owned()))
+    };
+    let schema = TableSchema::new(
+        1,
+        vec![
+            Column::new(1, "id", DataType::UInt64, false),
+            Column::new(2, "signed", DataType::Int64, true),
+            Column::new(3, "big", DataType::UInt64, true),
+            text(4, "ai", "utf8mb4_0900_ai_ci"),
+            text(5, "ci", "utf8mb4_general_ci"),
+            Column::new(6, "wide", DataType::Utf8, false),
+        ],
+    )
+    .expect("schema");
+    let directory = tempfile::tempdir().expect("directory");
+    let mut table =
+        TableStore::open(directory.path(), schema.clone(), StoreOptions::default()).expect("table");
+    let rows = (0..POINTS).map(|id| point_row(&point(id, 0), 1, false));
+    table.bulk_ingest_snapshot(rows.collect()).expect("ingest");
+    let mut now = Vec::new();
+    let mut changes = Vec::new();
+    for id in 0..POINTS {
+        let replaced = id.is_multiple_of(5);
+        let row = point(id, if replaced { 40 } else { 0 });
+        if id.is_multiple_of(7) {
+            changes.push(point_row(&row, 2, true));
+            continue;
+        }
+        if replaced {
+            changes.push(point_row(&row, 2, false));
+        }
+        now.push(row);
+    }
+    table.ingest(changes).expect("changes");
+    let snapshot = table.snapshot();
+    let entry = TableEntry::new(
+        TableId::new(1),
+        "points",
+        schema,
+        TableStatistics::with_row_count(200_000),
+    )
+    .expect("entry")
+    .with_key_columns([1])
+    .expect("key");
+    let catalog = CatalogSnapshot::new([
+        DatabaseEntry::new(DatabaseId::new(1), "app", [entry]).expect("database")
+    ])
+    .expect("catalog");
+    let provider = SnapshotScanProvider::new([(DatabaseId::new(1), TableId::new(1), &snapshot)])
+        .expect("provider");
+    let bound = Binder::new(&catalog, Some("app"))
+        .bind(&parse_statement(sql).expect("parse"))
+        .unwrap_or_else(|error| panic!("bind {sql}: {error}"));
+    let plan = PhysicalPlanner::plan(
+        Optimizer::optimize(LogicalPlanner::plan(bound)),
+        Collation::default(),
+    )
+    .expect("plan");
+    let _ = take_exec_counters();
+    let answer = Execution::start(plan, &provider, ceiling, Collation::default())
+        .and_then(|mut execution| {
+            let mut answer = Vec::new();
+            while let Some(batch) = execution.next_batch()? {
+                for row in batch.selection().selected_rows() {
+                    let values = batch.columns().iter().map(|column| column.value_owned(row));
+                    answer.push(values.map(|value| value.expect("value")).collect());
+                }
+            }
+            Ok(answer)
+        })
+        .map_err(|error| error.to_string());
+    (now, answer, take_exec_counters())
+}
+
+/// Keys at the ends of their types, over rows replaced and deleted since:
+/// what the keys leave out of the right side pairs with nothing.
+#[test]
+fn changed_rows_and_extreme_keys_are_read_through() {
+    type Pairs = fn(&Point, &Point) -> bool;
+    let cases: [(&str, Pairs, bool); 5] = [
+        (
+            "a.signed = b.signed",
+            |a, b| a.signed.is_some() && a.signed == b.signed,
+            true,
+        ),
+        (
+            "a.big = b.big",
+            |a, b| a.big.is_some() && a.big == b.big,
+            true,
+        ),
+        (
+            "a.signed = b.big",
+            |a, b| match (a.signed, b.big) {
+                (Some(signed), Some(big)) => u64::try_from(signed) == Ok(big),
+                _ => false,
+            },
+            true,
+        ),
+        (
+            "a.ai = b.ai",
+            |a, b| a.text.eq_ignore_ascii_case(&b.text),
+            true,
+        ),
+        // One side under another collation is read whole.
+        (
+            "a.ai = b.ci COLLATE utf8mb4_0900_ai_ci",
+            |a, b| a.text.eq_ignore_ascii_case(&b.text),
+            false,
+        ),
+    ];
+    for (on, pairs_up, through) in cases {
+        let sql = format!(
+            "SELECT a.id, COUNT(b.id) FROM points a LEFT JOIN points b ON {on} \
+             WHERE a.id < 400 GROUP BY a.id ORDER BY a.id"
+        );
+        let (now, answer, counters) = over_points(&sql, 256 << 20);
+        let lefts = now.iter().filter(|row| row.id < 400).collect::<Vec<_>>();
+        let expected = lefts
+            .iter()
+            .map(|a| {
+                let count = now.iter().filter(|b| pairs_up(a, b)).count() as u64;
+                vec![Value::UInt64(a.id), Value::UInt64(count)]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(answer.expect("runs"), expected, "{sql}");
+        let reached = now
+            .iter()
+            .filter(|b| lefts.iter().any(|a| pairs_up(a, b)))
+            .count() as u64;
+        assert_eq!(counters.counted_join_looks_dropped, 0, "{sql}");
+        if through {
+            assert_eq!(counters.counted_join_right_rows, reached, "{sql}");
+        } else {
+            assert_ne!(counters.counted_join_right_rows, reached, "{sql}");
+        }
+    }
+}
+
+/// Whatever the ceiling, a statement whose left side is looked at finishes
+/// where the same statement does whose key does not allow a look.
+#[test]
+fn a_look_never_costs_a_statement_its_memory() {
+    let numbered = "(SELECT signed, ROW_NUMBER() OVER (ORDER BY id) AS id, wide FROM points)";
+    for (right, on, filter) in [
+        // Nothing pairs, and no left row has a key.
+        ("points", "a.big = b.signed", "a.big > 5000000"),
+        ("points", "a.signed = b.signed", "a.signed IS NULL"),
+        ("points", "a.signed = b.signed", "a.id >= 0"),
+        // The window holds all of its one partition and cannot spill it.
+        (numbered, "a.signed = b.signed", "a.id >= 0"),
+        (numbered, "a.signed = b.signed", "a.id < 300"),
+    ] {
+        let statement = |on: &str| {
+            format!(
+                "SELECT a.id, a.wide, COUNT(b.id) FROM points a LEFT JOIN {right} b ON {on} \
+                 WHERE {filter} GROUP BY a.id, a.wide ORDER BY a.id"
+            )
+        };
+        let (looked, plain) = (statement(on), statement(&format!("{on} + 0")));
+        let mut finished = 0;
+        for ceiling in (1..=24).map(|step| step * (512 << 10)) {
+            let (_, answer, counters) = over_points(&looked, ceiling);
+            let (_, expected, _) = over_points(&plain, ceiling);
+            assert!(counters.counted_join_looks_dropped <= 1, "{looked}");
+            if let Ok(expected) = expected {
+                assert_eq!(answer, Ok(expected), "{looked} under {ceiling} bytes");
+                finished += 1;
+            }
+        }
+        assert!(finished > 0, "{looked}");
+    }
+}

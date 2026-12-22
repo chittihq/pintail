@@ -1989,7 +1989,7 @@ pub(super) fn prefetch_probe(
 
 /// Probe rows a join that did not read ahead by estimate still peeks at
 /// before building, to find a probe side that turned out small.
-pub(super) const PROBE_PEEK_ROWS: u64 = 8_192;
+const PROBE_PEEK_ROWS: u64 = 8_192;
 
 /// Reads the probe side's first batches, up to [`PROBE_PEEK_ROWS`], ahead of
 /// the build. The batches are kept for the probe in order. When the probe
@@ -2059,7 +2059,7 @@ pub(super) fn peek_small_probe(
 
 /// The distinct normalized values of `key` over the held probe batches,
 /// charging each new one to `reserved`.
-fn probe_key_set(
+pub(super) fn probe_key_set(
     batches: &VecDeque<(RecordBatch, usize)>,
     key: &CompiledExpr,
     key_mode: JoinKeyMode,
