@@ -3682,18 +3682,27 @@ async fn mark_end_on(connection: &mut mysql_async::Conn) -> Option<String> {
 /// The server a log position belongs to: its UUID, or its server ID where
 /// it has none (`MariaDB`). `None` when the source does not say.
 async fn connection_identity(connection: &mut mysql_async::Conn) -> Option<String> {
-    if let Ok(Some(uuid)) = connection
-        .query_first::<Option<String>, _>("SELECT @@server_uuid")
+    server_identity(connection).await.0
+}
+
+/// The server's identity as [`connection_identity`] gives it, and its
+/// number, asked in one query so that both are one server's.
+async fn server_identity(connection: &mut mysql_async::Conn) -> (Option<String>, Option<u32>) {
+    if let Ok(Some((uuid, id))) = connection
+        .query_first::<(Option<String>, u32), _>("SELECT @@server_uuid, @@server_id")
         .await
-        && let Some(uuid) = uuid.filter(|uuid| !uuid.is_empty())
     {
-        return Some(uuid);
+        let uuid = uuid.filter(|uuid| !uuid.is_empty());
+        return (
+            Some(uuid.unwrap_or_else(|| format!("server_id={id}"))),
+            Some(id),
+        );
     }
-    let id = connection
-        .query_first::<u64, _>("SELECT @@server_id")
-        .await
-        .ok()??;
-    Some(format!("server_id={id}"))
+    // A server without UUIDs (MariaDB) refuses the first query.
+    match connection.query_first::<u32, _>("SELECT @@server_id").await {
+        Ok(Some(id)) => (Some(format!("server_id={id}")), Some(id)),
+        _ => (None, None),
+    }
 }
 
 /// The server and the log a mark's end was read from.
@@ -4706,14 +4715,9 @@ async fn open_stream(
     let request = position.request(server_id, blocking)?;
     // The server this stream reads, asked on its own connection before the
     // dump starts: an end a mark carries counts only against it.
-    let server = connection_identity(&mut connection).await;
     // The server's number as well: the dump's first events carry the number
     // of the server that sends them, which may be another behind a proxy.
-    let server_id = connection
-        .query_first::<u32, _>("SELECT @@server_id")
-        .await
-        .ok()
-        .flatten();
+    let (server, server_id) = server_identity(&mut connection).await;
     let stream = connection
         .get_binlog_stream(request)
         .await
