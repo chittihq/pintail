@@ -633,6 +633,123 @@ async fn a_mirror_is_the_same_whatever_the_servers_defaults_are() {
 /// tables whose copy never reached its end - the shape a restart leaves -
 /// and keeps every other table live; asked again with nothing to copy, it
 /// completes without touching the source.
+/// A text column added without a character set right after a database's
+/// first copy is taken in place: the copy records its tables' first
+/// generations and their defaults before it hands them to the stream, so the
+/// statement past the copy is judged, not copied again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_text_column_added_after_the_first_copy_is_not_copied_again() {
+    let mysql = MysqlContainer::start_with_binlog(true).unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%';\
+             CREATE TABLE notes (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, \
+               body VARCHAR(255) NULL) ENGINE=InnoDB;\
+             INSERT INTO notes VALUES (1, 'first');",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let data = tempfile::tempdir().expect("API data directory");
+    let metadata_path = data.path().join("pintail-meta.db");
+    let state = pintail_api::ApiState::new(
+        data.path(),
+        &metadata_path,
+        b"test-jwt-secret-with-enough-entropy",
+        &"42".repeat(32),
+    )
+    .expect("configured API state");
+    let app = pintail_api::router_with_state(state.clone());
+    let setup = json_response(
+        request(
+            &app,
+            Method::POST,
+            "/api/auth/setup",
+            None,
+            Some(json!({"email": "admin@example.com", "password": "correct horse battery"})),
+        )
+        .await,
+    )
+    .await;
+    let authorization = format!("Bearer {}", setup["token"].as_str().expect("setup token"));
+    let created = json_response(
+        request(
+            &app,
+            Method::POST,
+            "/api/databases",
+            Some(&authorization),
+            Some(json!({"name": "analytics", "dsn": mysql.dsn(), "mode": "cdc"})),
+        )
+        .await,
+    )
+    .await;
+    let database_id = created["id"].as_str().expect("database ID").to_owned();
+    request(
+        &app,
+        Method::GET,
+        &format!("/api/databases/{database_id}/probe"),
+        Some(&authorization),
+        None,
+    )
+    .await;
+    let snapshot = json_response(
+        request(
+            &app,
+            Method::POST,
+            &format!("/api/databases/{database_id}/snapshot"),
+            Some(&authorization),
+            Some(json!({"force": false})),
+        )
+        .await,
+    )
+    .await;
+    let run = snapshot["run_id"]
+        .as_str()
+        .expect("snapshot run")
+        .to_owned();
+    wait_for_run(&app, &authorization, &database_id, &run, "completed").await;
+    wait_for_database_state(data.path(), &database_id, "streaming").await;
+    mysql
+        .query_batch(
+            "ALTER TABLE notes ADD COLUMN tag VARCHAR(20) NULL;\
+             INSERT INTO notes VALUES (2, 'second', 'kept');",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let supervisor = pintail_api::spawn_supervisor(state, shutdown.subscribe());
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let mut outcome = String::new();
+    for _ in 0..600 {
+        let notes = metadata
+            .tables(&database_id)
+            .expect("tables")
+            .into_iter()
+            .find(|table| table.name == "notes")
+            .expect("notes");
+        let added = metadata
+            .schema_history(&database_id, "notes")
+            .expect("history")
+            .last()
+            .is_some_and(|generation| generation.columns_json.contains("\"tag\""));
+        if notes.state != "streaming" {
+            outcome = format!("{}: {}", notes.state, notes.last_error.unwrap_or_default());
+            break;
+        }
+        if added {
+            outcome = "in place".to_owned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shutdown.send(()).expect("stop");
+    let _ = tokio::time::timeout(Duration::from_secs(30), supervisor).await;
+    assert_eq!(
+        outcome, "in place",
+        "the ADD after the first copy was copied again"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
