@@ -470,6 +470,30 @@ pub struct CascadePending {
 /// opposed to one a `DROP` in its log took away.
 pub const SOURCE_LACKS_TABLE: &str = "the source no longer has this table";
 
+/// A fact kept beside a table's schema generation, in the settings table so
+/// that a release which does not know it opens the metadata as before and
+/// simply leaves it stale; see [`MetaStore::generation_mark`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenerationMark {
+    /// The source position of the statement that made the generation.
+    StatementPosition,
+    /// The table's default character set as of the generation.
+    TableCharset,
+}
+
+impl GenerationMark {
+    /// The settings key of this mark for one table. Table names are
+    /// compared without case, so the key holds the lower-cased name.
+    #[must_use]
+    pub fn key(self, database_id: &str, table_name: &str) -> String {
+        let kind = match self {
+            Self::StatementPosition => "schema_statement_position",
+            Self::TableCharset => "schema_table_charset",
+        };
+        format!("{kind}:{database_id}:{}", table_name.to_ascii_lowercase())
+    }
+}
+
 /// Queued in place of a key by [`MetaStore::queue_cascade_sweep`]. No key is
 /// written this way, and a version that does not know it skips it.
 const CASCADE_SWEEP: &str = "sweep";
@@ -2532,11 +2556,54 @@ impl MetaStore {
         columns_json: &str,
         applied_at: &str,
     ) -> Result<()> {
+        self.record_schema_history_marked(
+            database_id,
+            table_name,
+            version,
+            ddl_text,
+            columns_json,
+            applied_at,
+            &[],
+        )
+    }
+
+    /// [`MetaStore::record_schema_history`] with facts about the generation
+    /// written beside it in the same transaction, as generation marks: the
+    /// source position of the statement that made it, the table's default
+    /// character set as of it. See [`MetaStore::generation_mark`].
+    ///
+    /// # Errors
+    ///
+    /// As [`MetaStore::record_schema_history`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_schema_history_marked(
+        &mut self,
+        database_id: &str,
+        table_name: &str,
+        version: u32,
+        ddl_text: Option<&str>,
+        columns_json: &str,
+        applied_at: &str,
+        marks: &[(GenerationMark, &str)],
+    ) -> Result<()> {
+        let stamp = format!("{version} {applied_at}");
         let version = i64::from(version);
         let transaction = self
             .connection
             .transaction()
             .context("failed to begin schema-history update")?;
+        for (mark, value) in marks {
+            transaction
+                .execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (
+                        mark.key(database_id, table_name),
+                        format!("{stamp} {value}"),
+                    ),
+                )
+                .context("failed to record a generation mark")?;
+        }
         transaction
             .execute(
                 "INSERT INTO schema_history (\
@@ -2617,6 +2684,54 @@ impl MetaStore {
             )
             .context("failed to forget a refused schema generation")?;
         Ok(())
+    }
+
+    /// A fact recorded with a table's latest schema generation, or `None`
+    /// when the latest generation was written without it - by a release that
+    /// does not record it, by a path that does not know it, or after the mark
+    /// was written. A mark names the version and time of the generation it
+    /// was written with, and counts only while that is still the latest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the history or the setting cannot be read.
+    pub fn generation_mark(
+        &self,
+        database_id: &str,
+        table_name: &str,
+        mark: GenerationMark,
+    ) -> Result<Option<String>> {
+        let Some(value) = self.setting(&mark.key(database_id, table_name))? else {
+            return Ok(None);
+        };
+        let Some(latest) = self.schema_history(database_id, table_name)?.pop() else {
+            return Ok(None);
+        };
+        let stamp = format!("{} {} ", latest.version, latest.applied_at);
+        Ok(value.strip_prefix(&stamp).map(str::to_owned))
+    }
+
+    /// Rewrites a mark on a table's latest generation, for a fact a statement
+    /// changes without writing a generation: a new table default character
+    /// set. Does nothing when the table has no history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the history or the setting cannot be accessed.
+    pub fn set_generation_mark(
+        &self,
+        database_id: &str,
+        table_name: &str,
+        mark: GenerationMark,
+        value: &str,
+    ) -> Result<()> {
+        let Some(latest) = self.schema_history(database_id, table_name)?.pop() else {
+            return Ok(());
+        };
+        self.set_setting(
+            &mark.key(database_id, table_name),
+            &format!("{} {} {value}", latest.version, latest.applied_at),
+        )
     }
 
     /// Returns a table's persisted schema generations in version order.

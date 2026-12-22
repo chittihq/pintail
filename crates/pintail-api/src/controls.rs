@@ -447,8 +447,19 @@ async fn run_table_resnapshot_job(
     // "polling checkpoint cannot start CDC". Measured: the control-plane gate
     // passes at 138 checks without this and fails four with it.
     let preserved_checkpoint = metadata.snapshot_checkpoint(database_id).map_err(display)?;
-    let mut store =
-        snapshot::open_tracked_store(&mut metadata, database_id, &mut source, directory, true)?;
+    let table_charset = snapshot::table_charsets(&pool, &database.name)
+        .await
+        .remove(&source.name.to_ascii_lowercase());
+    let mut store = snapshot::open_tracked_store(
+        &mut metadata,
+        database_id,
+        &mut source,
+        directory,
+        true,
+        Some(snapshot::TableCopy {
+            table_charset: table_charset.as_deref(),
+        }),
+    )?;
     // Drop what is there before recopying, so the snapshot is the table rather
     // than the table merged onto its own stale rows.
     store.reset_for_resnapshot().map_err(display)?;
@@ -852,8 +863,14 @@ pub(crate) async fn run_reconcile_job(
     let mut source = source;
     // Reconcile repairs rows in place and never wipes, so a schema mismatch
     // here must fail loudly and point at resync rather than rebuild the store.
-    let store =
-        snapshot::open_tracked_store(&mut metadata, database_id, &mut source, directory, false)?;
+    let store = snapshot::open_tracked_store(
+        &mut metadata,
+        database_id,
+        &mut source,
+        directory,
+        false,
+        None,
+    )?;
     let target = PollTarget::new(source, store).map_err(display)?;
     let metadata_path = state.metadata_path().map_err(display)?.to_path_buf();
     drop(metadata);

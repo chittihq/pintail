@@ -54,7 +54,8 @@ use mysql_async::{
     prelude::Queryable as _,
 };
 use pintail_meta::{
-    CascadeKeyRecord, CdcApplyIntent, MetaStore, SOURCE_LACKS_TABLE, SnapshotCheckpointRecord,
+    CascadeKeyRecord, CdcApplyIntent, GenerationMark, MetaStore, SOURCE_LACKS_TABLE,
+    SnapshotCheckpointRecord,
 };
 use pintail_probe::{
     ProbeReport, RowCounts, SourceFlavor, SourceTable, probe as probe_source, probe_with,
@@ -1781,7 +1782,7 @@ async fn run_cdc_inner(
                             &mut snapshot_fences,
                             &mut metadata,
                             &options,
-                            &statement,
+                            (&statement, &format!("{}:{event_position}", position.file)),
                             &clock,
                             actions,
                         ))
@@ -2143,7 +2144,7 @@ async fn apply_ddl_actions(
     snapshot_fences: &mut HashMap<usize, (String, u64)>,
     metadata: &mut MetaStore,
     options: &CdcOptions,
-    statement: &str,
+    (statement, statement_position): (&str, &str),
     clock: &added_fill::StatementClock,
     actions: Vec<DdlAction>,
 ) -> Result<(), CdcError> {
@@ -2188,7 +2189,7 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    statement,
+                    (statement, statement_position),
                     &source,
                     every_column_tracked,
                 )
@@ -2211,7 +2212,7 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    statement,
+                    (statement, statement_position),
                     source,
                     &fills,
                 )?;
@@ -2346,7 +2347,7 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    statement,
+                    (statement, statement_position),
                     &source,
                     every_column_tracked,
                 )
@@ -2375,14 +2376,15 @@ async fn apply_ddl_actions(
                 let version = next_schema_version(targets[index].store.schema().version())?;
                 let schema = source.table_schema_with_version(version)?;
                 let name = targets[index].source.name.clone();
-                if let Err(error) = evolve_tracked_schema(
+                if let Err(error) = evolve_for_statement(
                     metadata,
                     database_id,
                     &name,
                     &mut targets[index].store,
                     &source.columns,
                     schema,
-                    Some(statement),
+                    statement,
+                    statement_position,
                 )? {
                     quarantine_schema_change(
                         metadata,
@@ -2445,7 +2447,7 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    statement,
+                    (statement, statement_position),
                     &source,
                     every_column_tracked,
                 )
@@ -2496,14 +2498,15 @@ async fn apply_ddl_actions(
                 let version = next_schema_version(targets[index].store.schema().version())?;
                 let schema = source.table_schema_with_version(version)?;
                 let name = targets[index].source.name.clone();
-                if let Err(error) = evolve_tracked_schema(
+                if let Err(error) = evolve_for_statement(
                     metadata,
                     database_id,
                     &name,
                     &mut targets[index].store,
                     &source.columns,
                     schema,
-                    Some(statement),
+                    statement,
+                    statement_position,
                 )? {
                     quarantine_schema_change(
                         metadata,
@@ -2555,7 +2558,7 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    statement,
+                    (statement, statement_position),
                     &source,
                     every_column_tracked,
                 )
@@ -2579,14 +2582,15 @@ async fn apply_ddl_actions(
                                 next_schema_version(targets[index].store.schema().version())?;
                             let schema = source.table_schema_with_version(version)?;
                             let name = targets[index].source.name.clone();
-                            if let Err(error) = evolve_tracked_schema(
+                            if let Err(error) = evolve_for_statement(
                                 metadata,
                                 database_id,
                                 &name,
                                 &mut targets[index].store,
                                 &source.columns,
                                 schema,
-                                Some(statement),
+                                statement,
+                                statement_position,
                             )? {
                                 quarantine_schema_change(
                                     metadata,
@@ -2601,6 +2605,16 @@ async fn apply_ddl_actions(
                             }
                         }
                         targets[index].source = source;
+                        // A new table default with no column change writes
+                        // no generation; the one there takes the new value.
+                        if let Some(charset) = ddl::table_default_charset(statement) {
+                            metadata.set_generation_mark(
+                                database_id,
+                                &targets[index].source.name,
+                                GenerationMark::TableCharset,
+                                &charset,
+                            )?;
+                        }
                         let probe_json = live_probe_json(metadata, database_id, &refreshed)?;
                         metadata.refresh_database_probe_json(
                             database_id,
@@ -3129,27 +3143,40 @@ async fn refuse_unless_statement_left(
     targets: &[CdcTarget],
     index: usize,
     blocked_targets: &mut BTreeSet<usize>,
-    statement: &str,
+    (statement, statement_position): (&str, &str),
     probed: &SourceTable,
     every_column_tracked: bool,
 ) -> Result<bool, CdcError> {
-    let charset = table_charset(pool, database, &probed.name).await;
+    let name = targets[index].source.name.clone();
+    // The table's default character set as of this statement: its own, or
+    // the one recorded with the generation it is read against. Without
+    // either, the source's current default stands in, which a later
+    // statement may already have changed.
+    let known = match ddl::table_default_charset(statement) {
+        Some(charset) => Some(charset),
+        None => metadata.generation_mark(database_id, &name, GenerationMark::TableCharset)?,
+    };
+    let default_known = known.is_some();
+    let charset = match known {
+        Some(charset) => Some(charset),
+        None => table_charset(pool, database, &probed.name).await,
+    };
     let context = shape::Context {
         every_column_tracked,
         table_charset: charset.as_deref(),
+        default_known,
     };
     let Err(reason) = shape::statement_left(&targets[index].source, probed, statement, &context)
     else {
         return Ok(false);
     };
     // A restart between a change and its checkpoint reads the statement
-    // again with the change already recorded: the history's last generation
-    // came from this very statement, and the source still shows exactly the
-    // table it left.
+    // again with the change already recorded. The generation names the
+    // source position of the statement that made it: the same position is
+    // the same statement, where the same text can be a new one.
     let replayed = metadata
-        .schema_history(database_id, &targets[index].source.name)?
-        .last()
-        .is_some_and(|record| record.ddl_text.as_deref() == Some(statement))
+        .generation_mark(database_id, &name, GenerationMark::StatementPosition)?
+        .is_some_and(|position| position == statement_position)
         && shape::same_table(&targets[index].source, probed, &context).is_ok();
     if replayed {
         pintail_log::log_info!(
@@ -3262,16 +3289,47 @@ pub fn evolve_tracked_schema(
     schema: pintail_types::TableSchema,
     statement: Option<&str>,
 ) -> Result<Result<(), StoreError>, CdcError> {
+    evolve_tracked_schema_marked(
+        metadata,
+        database_id,
+        table_name,
+        store,
+        columns,
+        schema,
+        statement,
+        &[],
+    )
+}
+
+/// [`evolve_tracked_schema`] with marks recorded beside the generation in
+/// the same transaction: what made it and what the table's default
+/// character set is as of it.
+///
+/// # Errors
+///
+/// As [`evolve_tracked_schema`].
+#[allow(clippy::too_many_arguments)]
+pub fn evolve_tracked_schema_marked(
+    metadata: &mut MetaStore,
+    database_id: &str,
+    table_name: &str,
+    store: &mut TableStore,
+    columns: &[pintail_probe::SourceColumn],
+    schema: pintail_types::TableSchema,
+    statement: Option<&str>,
+    marks: &[(GenerationMark, &str)],
+) -> Result<Result<(), StoreError>, CdcError> {
     let version = schema.version();
     let columns_json =
         serde_json::to_string(columns).map_err(|error| CdcError::Ddl(error.to_string()))?;
-    metadata.record_schema_history(
+    metadata.record_schema_history_marked(
         database_id,
         table_name,
         version,
         statement,
         &columns_json,
         &Utc::now().to_rfc3339(),
+        marks,
     )?;
     recovery_point("cdc.ddl.after_history")?;
     if let Err(error) = store.evolve_schema(schema) {
@@ -3280,6 +3338,43 @@ pub fn evolve_tracked_schema(
     }
     recovery_point("cdc.ddl.after_evolve")?;
     Ok(Ok(()))
+}
+
+/// [`evolve_tracked_schema_marked`] for a generation one schema statement
+/// made: marked with the statement's source position, so a restart that
+/// reads it again knows it for applied, and with the table's default
+/// character set as of it - the statement's own, or the one recorded with
+/// the generation before. The marks are read before the new generation
+/// replaces the one they belong to.
+#[allow(clippy::too_many_arguments)]
+fn evolve_for_statement(
+    metadata: &mut MetaStore,
+    database_id: &str,
+    table_name: &str,
+    store: &mut TableStore,
+    columns: &[pintail_probe::SourceColumn],
+    schema: pintail_types::TableSchema,
+    statement: &str,
+    statement_position: &str,
+) -> Result<Result<(), StoreError>, CdcError> {
+    let charset = match ddl::table_default_charset(statement) {
+        Some(charset) => Some(charset),
+        None => metadata.generation_mark(database_id, table_name, GenerationMark::TableCharset)?,
+    };
+    let mut marks = vec![(GenerationMark::StatementPosition, statement_position)];
+    if let Some(charset) = charset.as_deref() {
+        marks.push((GenerationMark::TableCharset, charset));
+    }
+    evolve_tracked_schema_marked(
+        metadata,
+        database_id,
+        table_name,
+        store,
+        columns,
+        schema,
+        Some(statement),
+        &marks,
+    )
 }
 
 /// What the columns `statement` adds to `tracked` are filled from: the
@@ -3337,7 +3432,7 @@ fn apply_column_change(
     targets: &mut [CdcTarget],
     index: usize,
     blocked_targets: &mut BTreeSet<usize>,
-    statement: &str,
+    (statement, statement_position): (&str, &str),
     source: SourceTable,
     fills: &added_fill::FillContext,
 ) -> Result<(), CdcError> {
@@ -3376,14 +3471,15 @@ fn apply_column_change(
     let version = next_schema_version(targets[index].store.schema().version())?;
     let schema = source.table_schema_with_version(version)?;
     let name = targets[index].source.name.clone();
-    if let Err(error) = evolve_tracked_schema(
+    if let Err(error) = evolve_for_statement(
         metadata,
         database_id,
         &name,
         &mut targets[index].store,
         &source.columns,
         schema,
-        Some(statement),
+        statement,
+        statement_position,
     )? {
         return quarantine_schema_change(
             metadata,

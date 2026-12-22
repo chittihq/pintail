@@ -37,6 +37,10 @@ pub(crate) struct Context<'a> {
     /// The table's default character set, which a text column redeclared
     /// without one takes.
     pub(crate) table_charset: Option<&'a str>,
+    /// Whether `table_charset` is the default as of the statement - its own,
+    /// or the one recorded with the tracked generation - rather than the
+    /// source's current default, which a later statement may have changed.
+    pub(crate) default_known: bool,
 }
 
 /// One source column in the table the statement leaves.
@@ -520,7 +524,29 @@ fn declared_differs(
         // in for. A later default change would make the two agree on the
         // wrong set, so a column the table already had must also keep the
         // set it was tracked in.
+        // Known as of the statement, the default decides alone. Otherwise
+        // the current default stands in, and that is sound only where the
+        // table has no text in another set for a later default change to
+        // have come from.
         if explicit.is_none()
+            && !context.default_known
+            && tracked.columns.iter().any(|column| {
+                text_family(&column.mysql_data_type)
+                    && !column
+                        .character_set
+                        .as_deref()
+                        .zip(context.table_charset)
+                        .is_some_and(|(column, table)| same_charset(column, table))
+            })
+        {
+            return Some(
+                "takes the table's default character set as it was when the statement ran, \
+                 which is not recorded, and the table holds text in another set"
+                    .to_owned(),
+            );
+        }
+        if explicit.is_none()
+            && !context.default_known
             && let Some(before) = before
             && !before
                 .character_set

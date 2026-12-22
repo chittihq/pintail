@@ -494,6 +494,41 @@ pub(crate) fn column_statement(statement: &str) -> Option<ColumnStatement> {
     })
 }
 
+/// The table default character set `statement` gives the table, from a
+/// `CONVERT TO CHARACTER SET`, a `[DEFAULT] CHARACTER SET` or `CHARSET`
+/// table option, or a `[DEFAULT] COLLATE` one. The last such clause wins,
+/// as it does at the source.
+pub(crate) fn table_default_charset(statement: &str) -> Option<String> {
+    let readable = readable_ddl(statement);
+    let (_, _, clauses) = alter_table_parts(&readable)?;
+    let mut charset = None;
+    for part in top_level_clauses(clauses.trim().trim_end_matches(';')) {
+        let words = clause_words(part);
+        let words = words.strip_prefix("DEFAULT ").unwrap_or(&words);
+        let after = |prefix: &str| {
+            words
+                .strip_prefix(prefix)
+                .filter(|rest| rest.is_empty() || rest.starts_with([' ', '=']))
+                .and_then(|rest| {
+                    rest.trim_start_matches([' ', '='])
+                        .split_whitespace()
+                        .next()
+                        .map(|name| name.trim_matches(['`', '\'', '"']).to_ascii_lowercase())
+                })
+        };
+        if let Some(name) = after("CONVERT TO CHARACTER SET")
+            .or_else(|| after("CONVERT TO CHARSET"))
+            .or_else(|| after("CHARACTER SET"))
+            .or_else(|| after("CHARSET"))
+        {
+            charset = Some(name);
+        } else if let Some(collation) = after("COLLATE") {
+            charset = collation.split('_').next().map(str::to_owned);
+        }
+    }
+    charset
+}
+
 /// Whether a clause changes indexes or constraints and no column.
 pub(crate) fn changes_no_column(operation: &AlterTableOperation) -> bool {
     index_only(operation)

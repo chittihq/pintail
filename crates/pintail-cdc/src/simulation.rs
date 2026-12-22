@@ -618,7 +618,7 @@ impl Simulation {
                     &mut self.targets,
                     *table,
                     &mut self.blocked,
-                    &statement,
+                    (&statement, &format!("simulated:{}", transaction.sequence)),
                     // The live source, as the refreshed probe would read it.
                     self.sources[*table].clone(),
                     &crate::added_fill::FillContext {

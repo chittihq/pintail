@@ -824,6 +824,7 @@ async fn run_snapshot_job(
     let root = data_dir.join("databases").join(database_id).join("tables");
     std::fs::create_dir_all(&root).map_err(display)?;
     let mut targets = Vec::with_capacity(sources.len());
+    let charsets = table_charsets(&pool, &database.name).await;
     if !handed_off {
         metadata
             .begin_resnapshot(database_id, &Utc::now().to_rfc3339())
@@ -838,8 +839,17 @@ async fn run_snapshot_job(
     for source in sources {
         let mut source = source;
         let directory = table_directory(&root, &source.name);
-        let mut store =
-            open_tracked_store(&mut metadata, database_id, &mut source, directory, true)?;
+        let table_charset = charsets.get(&source.name.to_ascii_lowercase()).cloned();
+        let mut store = open_tracked_store(
+            &mut metadata,
+            database_id,
+            &mut source,
+            directory,
+            true,
+            Some(TableCopy {
+                table_charset: table_charset.as_deref(),
+            }),
+        )?;
         if handed_off && tracked.contains(&source.name.to_ascii_lowercase()) {
             metadata
                 .begin_table_resnapshot(database_id, &source.name)
@@ -1267,6 +1277,7 @@ pub(crate) fn open_tracked_store(
     source: &mut pintail_probe::SourceTable,
     directory: std::path::PathBuf,
     wipe_on_schema_mismatch: bool,
+    copy: Option<TableCopy<'_>>,
 ) -> Result<pintail_store::TableStore, String> {
     let history = metadata
         .schema_history(database_id, &source.name)
@@ -1356,7 +1367,56 @@ pub(crate) fn open_tracked_store(
     if history.is_empty() && opened.is_ok() {
         pintail_cdc::freeze_first_generation(metadata, database_id, source).map_err(display)?;
     }
+    // The table's default character set as of the copy, beside the shape
+    // the copy fills, for the statements the stream reads after it.
+    if opened.is_ok()
+        && let Some(TableCopy {
+            table_charset: Some(charset),
+        }) = copy
+    {
+        metadata
+            .set_generation_mark(
+                database_id,
+                &source.name,
+                pintail_meta::GenerationMark::TableCharset,
+                charset,
+            )
+            .map_err(display)?;
+    }
     opened
+}
+
+/// A table about to be copied, as opposed to one reconciled in place: what
+/// the copy knows of the source beyond the probe.
+#[derive(Clone, Copy)]
+pub(crate) struct TableCopy<'a> {
+    /// The table's default character set at the source.
+    pub(crate) table_charset: Option<&'a str>,
+}
+
+/// Each table's default character set at the source, by lower-cased name.
+pub(crate) async fn table_charsets(
+    pool: &mysql_async::Pool,
+    database: &str,
+) -> std::collections::BTreeMap<String, String> {
+    use mysql_async::prelude::Queryable as _;
+    let Ok(mut connection) = pool.get_conn().await else {
+        return std::collections::BTreeMap::new();
+    };
+    let rows: Vec<(String, Option<String>)> = connection
+        .exec(
+            "SELECT TABLE_NAME, TABLE_COLLATION FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ?",
+            (database,),
+        )
+        .await
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|(name, collation)| {
+            let charset = collation?.split('_').next()?.to_owned();
+            Some((name.to_ascii_lowercase(), charset))
+        })
+        .collect()
 }
 
 fn open_store_with_history(
@@ -1676,6 +1736,7 @@ mod tests {
             &mut probed,
             store_directory,
             false,
+            None,
         );
         assert!(
             opened.is_err(),
