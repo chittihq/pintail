@@ -23,6 +23,8 @@ export interface DifferentialQuery {
   /// MySQL's defaults answer it wrongly. Pintail runs the statement as
   /// written; the reference is MySQL answering the same statement correctly.
   mysqlOptimizerSwitch?: string
+  /// Parameters of the statement, which then runs prepared on both sides.
+  values?: (string | number | null)[]
 }
 
 /// The storefront report (seedStorefrontSales in run.ts): flash sales
@@ -79,6 +81,36 @@ const storefrontPerSale =
   "AND fs.starts_at >= '2025-12-31 14:30:00' AND fs.starts_at < '2026-09-30 14:30:00' " +
   `AND fs.seller_id IN (${storefrontSellers}) ` +
   'GROUP BY fs.sale_id, fs.seller_id, fs.storefront_id, year, month'
+
+/// A call looked up by either side at once: the shape MySQL answers from two
+/// indexes. `held` is the number a contact holds, which a statement reads
+/// with a subquery beside each side.
+const held = '(SELECT CONCAT(prefix, local_no) FROM phone_contacts WHERE id = ?)'
+const eitherSide = `from_no = ${held} OR to_no = ${held}`
+const callTables = ['phone_calls', 'phone_contacts']
+const callsByEitherSide: DifferentialQuery[] = (
+  [
+    ['one contact', `SELECT id FROM phone_calls WHERE ${eitherSide} ORDER BY id`, [1, 1]],
+    ['two contacts', `SELECT id, to_no FROM phone_calls WHERE ${eitherSide} ORDER BY id`, [1, 2]],
+    ['a name in every spelling', `SELECT id FROM phone_calls WHERE ${eitherSide} ORDER BY id`, [4, 5]],
+    ['a name with trailing spaces', `SELECT id FROM phone_calls WHERE ${eitherSide} ORDER BY id`, [6, 6]],
+    ['a contact without a number', `SELECT id FROM phone_calls WHERE ${eitherSide} ORDER BY id`, [3, 1]],
+    ['no such contact', `SELECT id FROM phone_calls WHERE ${eitherSide} ORDER BY id`, [1, 99]],
+    ['neither contact', `SELECT id FROM phone_calls WHERE ${eitherSide} ORDER BY id`, [3, 99]],
+    ['a number nobody called', `SELECT id FROM phone_calls WHERE ${eitherSide} ORDER BY id`, [7, 7]],
+    ['text parameters', 'SELECT id, from_no FROM phone_calls WHERE from_no = ? OR to_no = ? ORDER BY id', ['+15550001', 'Zoe']],
+    ['a NULL parameter', 'SELECT id FROM phone_calls WHERE from_no = ? OR to_no = ? ORDER BY id', [null, 'moved']],
+    ['a number against text', 'SELECT COUNT(*), SUM(id) FROM phone_calls WHERE from_no = ? OR to_no = ?', [15550001, 15550003]],
+    ['lists on both sides', 'SELECT id FROM phone_calls WHERE from_no IN (?, ?, ?) OR to_no IN (?, ?) ORDER BY id', ['+15550001', '+15550001', null, 'zoe', '']],
+    ['a third column of another collation', `SELECT id FROM phone_calls WHERE ${eitherSide} OR alias = ? ORDER BY id`, [1, 2, 'ZOE ']],
+    ['a third column of integers', `SELECT id FROM phone_calls WHERE ${eitherSide} OR line_id = ? ORDER BY id`, [1, 2, 5]],
+    ['or neither side known', `SELECT COUNT(*), SUM(id) FROM phone_calls WHERE ${eitherSide} OR to_no IS NULL`, [1, 2]],
+    ['a filter beside', `SELECT id FROM phone_calls WHERE (${eitherSide}) AND seconds < ? AND from_no IS NOT NULL ORDER BY id`, [1, 4, 300]],
+    ['the last few', `SELECT id, seconds FROM phone_calls WHERE ${eitherSide} ORDER BY seconds DESC, id LIMIT 5 OFFSET 2`, [1, 4]],
+    ['the last by key', `SELECT id FROM phone_calls WHERE ${eitherSide} ORDER BY id DESC LIMIT 5`, [1, 4]],
+    ['everyone else', 'SELECT COUNT(*), SUM(id) FROM phone_calls WHERE NOT (from_no = ? OR to_no = ?)', ['+15550001', 'zoe']],
+  ] as [string, string, (string | number | null)[]][]
+).map(([name, sql, values]) => ({ name: `calls by either side: ${name}`, sql, tables: callTables, values }))
 
 export const differentialQueries: DifferentialQuery[] = [
   // composite keys: an all-integer pair (overlay path) and a text-led triple
@@ -1966,5 +1998,14 @@ export const differentialQueries: DifferentialQuery[] = [
       "SELECT COUNT(*) AS n, SUM(DATABASE() = 'e2e_db') AS here, SUM(SCHEMA() = DATABASE()) AS same " +
       'FROM orders WHERE DATABASE() IS NOT NULL',
     tables: ['orders'],
+  },
+  ...callsByEitherSide,
+  {
+    name: 'calls by either side: as plain text',
+    sql:
+      'SELECT id, from_no, to_no FROM phone_calls ' +
+      'WHERE from_no = (SELECT CONCAT(prefix, local_no) FROM phone_contacts WHERE id = 1) ' +
+      'OR to_no = (SELECT CONCAT(prefix, local_no) FROM phone_contacts WHERE id = 5) ORDER BY id',
+    tables: callTables,
   },
 ]

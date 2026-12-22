@@ -141,7 +141,11 @@ let mysqlServerVersion = ''
 /// Wire queries that met a table mid-copy and waited for it.
 let notReadyWaits = 0
 
-async function pintailQuery(sql: string, metadata?: (fields: mysql.FieldPacket[]) => void): Promise<unknown[][]> {
+async function pintailQuery(
+  sql: string,
+  metadata?: (fields: mysql.FieldPacket[]) => void,
+  values?: (string | number | null)[],
+): Promise<unknown[][]> {
   for (let attempt = 0; ; attempt += 1) {
     if (!pintailWire) {
       pintailWire = await mysql.createConnection({
@@ -166,7 +170,9 @@ async function pintailQuery(sql: string, metadata?: (fields: mysql.FieldPacket[]
     }
     const connection = pintailWire
     try {
-      const [rows, fields] = await connection.query<mysql.RowDataPacket[]>({ sql, rowsAsArray: true })
+      const [rows, fields] = values
+        ? await connection.execute<mysql.RowDataPacket[]>({ sql, values, rowsAsArray: true })
+        : await connection.query<mysql.RowDataPacket[]>({ sql, rowsAsArray: true })
       metadata?.(fields)
       return rows as unknown as unknown[][]
     } catch (error) {
@@ -239,8 +245,13 @@ function sourceSql(query: { sql: string; mysqlOptimizerSwitch?: string }): strin
 }
 
 async function poolRows(
-sql: string, metadata?: (fields: mysql.FieldPacket[]) => void): Promise<unknown[][]> {
-  const [rows, fields] = await corpusPool().query<mysql.RowDataPacket[]>({ sql, rowsAsArray: true })
+  sql: string,
+  metadata?: (fields: mysql.FieldPacket[]) => void,
+  values?: (string | number | null)[],
+): Promise<unknown[][]> {
+  const [rows, fields] = values
+    ? await corpusPool().execute<mysql.RowDataPacket[]>({ sql, values, rowsAsArray: true })
+    : await corpusPool().query<mysql.RowDataPacket[]>({ sql, rowsAsArray: true })
   metadata?.(fields)
   return rows as unknown as unknown[][]
 }
@@ -444,7 +455,7 @@ async function verifyCorpus(phase: string) {
     let expected: unknown[][]
     let expectedFields: mysql.FieldPacket[] = []
     try {
-      expected = await poolRows(sourceSql(query), (fields) => { expectedFields = fields })
+      expected = await poolRows(sourceSql(query), (fields) => { expectedFields = fields }, query.values)
     } catch (error) {
       settled[index] = {
         phase,
@@ -456,7 +467,7 @@ async function verifyCorpus(phase: string) {
     }
     try {
       let actualFields: mysql.FieldPacket[] = []
-      const actual = await pintailQuery(query.sql, (fields) => { actualFields = fields })
+      const actual = await pintailQuery(query.sql, (fields) => { actualFields = fields }, query.values)
       const diff = [diffRows(expected, actual, { csvColumns: query.csvColumns }), diffColumnMetadata(expectedFields, actualFields)].filter(Boolean).join('\n') || undefined
       const failure = query.documentedGap ? ('WARN' as const) : ('FAIL' as const)
       settled[index] = {
@@ -777,6 +788,7 @@ async function phaseSeed() {
   )
   await sql(`INSERT INTO documents VALUES ${awkwardDocuments(1, 'copied')}`)
   await seedStorefrontSales()
+  await seedPhoneCalls()
 }
 
 /// Five rows of JSON no client would write tidily, numbered from `first`.
@@ -940,6 +952,49 @@ async function seedStorefrontSales() {
   )
 }
 
+/// Calls between numbers, each number held in one text column of the callers
+/// and one of the callees: what a statement looks up by either side at once.
+/// The spellings of one name differ by case, an accent and trailing spaces,
+/// both columns hold NULLs, and `alias` compares under a collation that
+/// ignores trailing spaces where the others do not.
+async function seedPhoneCalls() {
+  await sql(`CREATE TABLE phone_contacts (
+    id INT PRIMARY KEY,
+    prefix VARCHAR(4) NOT NULL,
+    local_no VARCHAR(16) NULL
+  ) DEFAULT CHARACTER SET utf8mb4`)
+  await sql(`INSERT INTO phone_contacts VALUES
+    (1, '+1', '5550001'), (2, '+1', '5550002'), (3, '+1', NULL),
+    (4, 'zo', 'e'), (5, 'ZO', 'Ë'), (6, 'zoe', '  '), (7, 'no', 'body')`)
+  await sql(`CREATE TABLE phone_calls (
+    id BIGINT UNSIGNED PRIMARY KEY,
+    from_no VARCHAR(20) NULL,
+    to_no VARCHAR(20) NULL,
+    alias VARCHAR(20) COLLATE utf8mb4_general_ci NULL,
+    line_id INT NULL,
+    seconds INT NOT NULL,
+    KEY (from_no), KEY (to_no)
+  ) DEFAULT CHARACTER SET utf8mb4`)
+  const spellings = ['zoe', 'ZOE', 'Zoë', 'zoe  ', ' zoe', '']
+  const number = (value: number, every: number) =>
+    value % every === 0
+      ? 'NULL'
+      : value % 50 < spellings.length
+        ? `'${spellings[value % 50]}'`
+        : `'+1555${String((value * 7919) % 400).padStart(4, '0')}'`
+  for (let first = 0; first < 6000; first += 1000) {
+    await sql(
+      `INSERT INTO phone_calls VALUES ${Array.from({ length: 1000 }, (_, offset) => {
+        const id = first + offset + 1
+        return (
+          `(${id * 2}, ${number(id, 97)}, ${number(id + 13, 89)}, ${number(id + 29, 83)}, ` +
+          `${id % 31 === 0 ? 'NULL' : id % 700}, ${(id * 37) % 600})`
+        )
+      }).join(', ')}`,
+    )
+  }
+}
+
 async function phaseCrud() {
   // Point updates, bulk updates, deletes, and an explicit rollback.
   await sql(`UPDATE customers SET balance = balance + 10.55, tier = 'pro' WHERE id = 3`)
@@ -969,6 +1024,16 @@ async function phaseCrud() {
     `INSERT INTO product_reviews VALUES (501, 5, 44, 'published', 4, 'en'), (502, 9, NULL, 'published', 2, 'fr')`,
   )
   await sql(`UPDATE flash_sales SET status = 'completed' WHERE sale_id = 9`)
+  // Calls move into and out of the numbers looked up by either side, to NULL,
+  // and away; new ones land between and past the copied keys.
+  await sql(`UPDATE phone_calls SET from_no = '+15550001', to_no = NULL WHERE id % 401 = 1`)
+  await sql(`UPDATE phone_calls SET from_no = NULL, to_no = 'ZOË' WHERE id % 409 = 2`)
+  await sql(`UPDATE phone_calls SET from_no = 'moved', to_no = 'moved' WHERE from_no = '+15550002'`)
+  await sql(`DELETE FROM phone_calls WHERE to_no = '+15550002' AND id % 4 = 0`)
+  await sql(
+    `INSERT INTO phone_calls SELECT id + 1, to_no, from_no, alias, line_id, seconds FROM phone_calls WHERE id % 100 = 2`,
+  )
+  await sql(`INSERT INTO phone_calls VALUES (900001, '+15550001', 'zoe', 'zoe ', 5, 1), (900002, NULL, NULL, NULL, NULL, 2)`)
   await sql(`INSERT INTO audit_log VALUES ('crud complete')`)
 }
 
@@ -1024,6 +1089,8 @@ async function phaseDdl() {
   await sql(`ALTER TABLE documents ADD COLUMN revision INT NULL`)
   await sql(`UPDATE documents SET body = '{"q":2.50,"p":{"b":1e3,"a":2}}', revision = 2 WHERE id IN (2, 12)`)
   await sql(`ALTER TABLE customers DROP COLUMN latin_note`)
+  await sql(`ALTER TABLE phone_calls ADD COLUMN flag INT NULL AFTER id`)
+  await sql(`UPDATE phone_calls SET flag = 1, to_no = '+15550001' WHERE id % 503 = 3`)
   await sql(`UPDATE customers SET balance = balance + 1 WHERE id = 1`)
   // A VIRTUAL generated column added to a live table cannot evolve in
   // place: every row already copied would read NULL where the source
@@ -1244,9 +1311,9 @@ async function liveQueryConverges(
   const deadline = Date.now() + deadlineMs
   let last: string | undefined = 'never compared'
   while (Date.now() < deadline) {
-    const expected = await mysqlRows(sourceSql(query))
+    const expected = await poolRows(sourceSql(query), undefined, query.values)
     try {
-      const actual = await pintailQuery(query.sql)
+      const actual = await pintailQuery(query.sql, undefined, query.values)
       last = diffRows(expected, actual, { csvColumns: query.csvColumns })
       if (last === undefined) return undefined
     } catch (error) {
