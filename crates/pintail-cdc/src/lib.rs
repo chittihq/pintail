@@ -3117,8 +3117,9 @@ async fn table_charset(pool: &Pool, database: &str, table: &str) -> Option<Strin
 }
 
 /// Quarantines the table unless the source shows exactly the table
-/// `statement` leaves of the tracked one - see [`shape`]. `true` when it
-/// did.
+/// `statement` leaves of the tracked one - see [`shape`] - or the statement
+/// is one already applied and read again. `true` when the caller has
+/// nothing more to do.
 #[allow(clippy::too_many_arguments)]
 async fn refuse_unless_statement_left(
     pool: &Pool,
@@ -3141,6 +3142,22 @@ async fn refuse_unless_statement_left(
     else {
         return Ok(false);
     };
+    // A restart between a change and its checkpoint reads the statement
+    // again with the change already recorded: the history's last generation
+    // came from this very statement, and the source still shows exactly the
+    // table it left.
+    let replayed = metadata
+        .schema_history(database_id, &targets[index].source.name)?
+        .last()
+        .is_some_and(|record| record.ddl_text.as_deref() == Some(statement))
+        && shape::same_table(&targets[index].source, probed, &context).is_ok();
+    if replayed {
+        pintail_log::log_info!(
+            "cdc schema change already applied db={database_id} table={}: {statement}",
+            targets[index].source.name
+        );
+        return Ok(true);
+    }
     quarantine_schema_change(
         metadata,
         database_id,

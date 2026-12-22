@@ -123,6 +123,17 @@ pub(crate) fn statement_left(
     compare(&slots, tracked, probed, context)
 }
 
+/// `Ok` when `probed` is exactly the tracked table: a statement read again
+/// after it was applied, as a restart between the change and its
+/// checkpoint does, finds nothing left to do.
+pub(crate) fn same_table(
+    tracked: &SourceTable,
+    probed: &SourceTable,
+    context: &Context<'_>,
+) -> Result<(), String> {
+    compare(&tracked_slots(tracked, context)?, tracked, probed, context)
+}
+
 /// The tracked table as source columns in order.
 fn tracked_slots(tracked: &SourceTable, context: &Context<'_>) -> Result<Vec<Slot>, String> {
     let kept = |column: &SourceColumn| Slot::Kept {
@@ -511,9 +522,11 @@ fn declared_differs(
         // set it was tracked in.
         if explicit.is_none()
             && let Some(before) = before
-            && !before.character_set.as_deref().zip(probed.character_set.as_deref()).is_some_and(
-                |(before, probed)| same_charset(before, probed),
-            )
+            && !before
+                .character_set
+                .as_deref()
+                .zip(probed.character_set.as_deref())
+                .is_some_and(|(before, probed)| same_charset(before, probed))
         {
             return Some("is in another character set than before".to_owned());
         }
@@ -553,8 +566,6 @@ fn declared_differs(
     }
     None
 }
-
-
 
 /// The `TEXT` types from smallest to largest.
 const TEXT_SIZES: [&str; 4] = ["tinytext", "text", "mediumtext", "longtext"];
