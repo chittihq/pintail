@@ -1219,14 +1219,21 @@ mod segment_check_tests {
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
             let given = Arc::clone(&given);
             async move {
-                if method != Method::PUT {
-                    return StatusCode::NOT_FOUND.into_response();
+                let mut given = given.lock().expect("objects");
+                let headers = [
+                    (header::ETAG, "\"stored\""),
+                    (header::LAST_MODIFIED, "Fri, 11 Sep 2026 00:00:00 GMT"),
+                ];
+                if method == Method::PUT {
+                    given.insert(uri.path().to_owned(), body);
+                    return (StatusCode::OK, headers).into_response();
                 }
-                given
-                    .lock()
-                    .expect("objects")
-                    .insert(uri.path().to_owned(), body);
-                (StatusCode::OK, [(header::ETAG, "\"stored\"")]).into_response()
+                match given.get(uri.path()) {
+                    Some(stored) if method == Method::GET => {
+                        (StatusCode::OK, headers, stored.clone()).into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1351,6 +1358,7 @@ mod segment_check_tests {
     /// The process holds the table's lock from the first check of its
     /// segments on, so the backup's own open looks at none of them again.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one table's history, step by step
     async fn a_backup_refuses_a_segment_damaged_since_the_table_was_opened() {
         pintail_store::retain_writer_locks();
         let data = tempfile::tempdir().expect("data directory");
@@ -1411,6 +1419,59 @@ mod segment_check_tests {
             .await
             .expect("a table made whole");
         assert!(published("repaired"));
+
+        // An earlier release copied a damaged segment as it was. The next
+        // backup finds the file its parent has, and does not take it over.
+        let name = format!("/backups/nightly/{DATABASE}/repaired/backup.json");
+        let digest = |bytes: &[u8]| {
+            use sha2::Digest as _;
+            let digest = sha2::Sha256::digest(bytes);
+            digest.iter().fold(String::new(), |mut hex, byte| {
+                use std::fmt::Write as _;
+                write!(hex, "{byte:02x}").expect("write to a string");
+                hex
+            })
+        };
+        {
+            let mut objects = objects.lock().expect("objects");
+            let parent = std::str::from_utf8(&objects[&name])
+                .expect("JSON")
+                .to_owned();
+            assert!(parent.contains(&digest(&whole)));
+            let parent = parent.replace(&digest(&whole), &digest(&flipped));
+            objects.insert(name, Bytes::from(parent));
+        }
+        let metadata = state.metadata().expect("metadata");
+        let (now, later) = ("2026-09-11T01:00:00Z", "2026-09-11T01:00:01Z");
+        metadata
+            .start_backup(&pintail_meta::NewBackup {
+                id: "repaired",
+                database_id: DATABASE,
+                kind: "full",
+                parent_id: None,
+                object_prefix: "nightly",
+                started_at: now,
+            })
+            .expect("started");
+        metadata
+            .finish_backup("repaired", "completed", 1, 1, None, later)
+            .expect("finished");
+        std::fs::write(segment.path(), &flipped).expect("damage");
+        let refused = run_backup_job(&state, DATABASE, "next", "incremental")
+            .await
+            .expect_err("refused");
+        let refused = format!("{refused:?}");
+        assert!(refused.contains(segment.file_name()), "{refused}");
+        assert!(!published("next"));
+        std::fs::write(segment.path(), &whole).expect("repair");
+        let whole_again = run_backup_job(&state, DATABASE, "next", "incremental")
+            .await
+            .expect("a table made whole");
+        assert!(published("next"));
+        assert!(
+            whole_again.uploaded_objects > 0,
+            "the damaged copy is not kept"
+        );
     }
 }
 
