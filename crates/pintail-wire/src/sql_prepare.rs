@@ -1,6 +1,6 @@
 use super::{
-    Backend, parameter_literal, placeholder_preview_literals, record_prepared_refused,
-    substitute_parameters,
+    Backend, pagination_placeholders, parameter_literal, placeholder_offsets,
+    placeholder_preview_literals, record_prepared_refused, substitute_parameters,
 };
 use pintail_protocol::{BinaryValue, ErrorKind, OkPacket, Response};
 use pintail_sql::{ParseMode, PreparedCommand, PreparedSource, with_parse_mode};
@@ -68,18 +68,7 @@ impl Backend {
                 };
                 let parameters = match self.session.lock() {
                     Ok(session) => with_parse_mode(statement.mode, || {
-                        variables
-                            .iter()
-                            .map(|name| {
-                                match session.user_variables.get(name).unwrap_or(&Value::Null) {
-                                    Value::SingleQuotedString(text)
-                                    | Value::DoubleQuotedString(text) => parameter_literal(
-                                        &BinaryValue::Bytes(text.as_bytes().to_vec()),
-                                    ),
-                                    value => Ok(value.to_string()),
-                                }
-                            })
-                            .collect::<Result<Vec<_>, String>>()
+                        variable_literals(&statement.sql, &variables, &session.user_variables)
                     }),
                     Err(error) => Err(error.to_string()),
                 };
@@ -117,6 +106,37 @@ fn unknown_statement(name: &str) -> Response {
         ErrorKind::ErUnknownStmtHandler,
         format!("Unknown prepared statement handler ({name})"),
     )
+}
+
+/// The `USING` variables of `EXECUTE` as the SQL text substituted for its
+/// parameters. `MySQL` refuses a string variable as a LIMIT or OFFSET count
+/// here, where the binary protocol reads a number from the same text.
+fn variable_literals(
+    sql: &str,
+    variables: &[String],
+    values: &std::collections::HashMap<String, Value>,
+) -> Result<Vec<String>, String> {
+    let pagination = pagination_placeholders(sql);
+    let offsets = placeholder_offsets(sql);
+    variables
+        .iter()
+        .enumerate()
+        .map(
+            |(index, name)| match values.get(name).unwrap_or(&Value::Null) {
+                Value::SingleQuotedString(_) | Value::DoubleQuotedString(_)
+                    if offsets
+                        .get(index)
+                        .is_some_and(|offset| pagination.contains(offset)) =>
+                {
+                    Err("Incorrect arguments to EXECUTE".to_owned())
+                }
+                Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
+                    parameter_literal(&BinaryValue::Bytes(text.as_bytes().to_vec()))
+                }
+                value => Ok(value.to_string()),
+            },
+        )
+        .collect()
 }
 
 #[cfg(test)]

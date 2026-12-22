@@ -5121,63 +5121,63 @@ fn placeholder_count(sql: &str) -> usize {
 /// prepare time. Track clause context at each nesting depth so only pagination
 /// placeholders receive a zero preview.
 fn placeholder_preview_literals(sql: &str) -> Vec<String> {
-    let code = sql_code_only(sql);
-    let mut previews = Vec::new();
-    let mut limit_context = vec![false];
-    let mut word_start = None;
-    for index in 0..=code.len() {
-        let byte = code.get(index).copied();
-        if byte.is_some_and(|value| value.is_ascii_alphanumeric() || value == b'_') {
-            word_start.get_or_insert(index);
-            continue;
-        }
-        if let Some(start) = word_start.take() {
-            let word = String::from_utf8_lossy(&code[start..index]).to_ascii_lowercase();
-            let context = limit_context.last_mut().expect("root preview context");
-            // A word after a qualifier's dot is a name (`t.offset`), and
-            // OFFSET is a keyword only after LIMIT, which already opened the
-            // pagination context: a column called `offset` opens nothing.
-            let qualified = code[..start].trim_ascii_end().last() == Some(&b'.');
-            if qualified {
-                // A name, whatever it spells.
-            } else if word == "limit" {
-                *context = true;
-            } else if matches!(
-                word.as_str(),
-                "select"
-                    | "from"
-                    | "where"
-                    | "group"
-                    | "having"
-                    | "order"
-                    | "union"
-                    | "intersect"
-                    | "except"
-                    | "on"
-                    | "window"
-                    | "qualify"
-            ) {
-                *context = false;
+    let pagination = pagination_placeholders(sql);
+    placeholder_offsets(sql)
+        .into_iter()
+        .map(|offset| {
+            if pagination.contains(&offset) {
+                "0"
+            } else {
+                "NULL"
             }
-        }
-        match byte {
-            Some(b'(') => limit_context.push(false),
-            Some(b')') if limit_context.len() > 1 => {
-                limit_context.pop();
-            }
-            Some(b'?') => previews.push(
-                if *limit_context.last().expect("root preview context") {
-                    "0"
-                } else {
-                    "NULL"
+            .to_owned()
+        })
+        .collect()
+}
+
+/// The byte offsets of the placeholders that are a LIMIT or OFFSET count,
+/// read from the parsed statement's own LIMIT and OFFSET nodes, in every
+/// query block. A name that spells a pagination keyword (`t.offset`,
+/// `AS offset`, `docs.limit`) is never one; a statement that does not parse
+/// has none.
+fn pagination_placeholders(sql: &str) -> Vec<usize> {
+    use sqlparser::ast::{Expr, LimitClause, Query, Value, Visit, Visitor};
+    struct Pagination<'a> {
+        sql: &'a str,
+        offsets: Vec<usize>,
+    }
+    impl Visitor for Pagination<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> std::ops::ControlFlow<()> {
+            let counts: Vec<&Expr> = match &query.limit_clause {
+                Some(LimitClause::LimitOffset { limit, offset, .. }) => limit
+                    .iter()
+                    .chain(offset.as_ref().map(|offset| &offset.value))
+                    .collect(),
+                Some(LimitClause::OffsetCommaLimit { offset, limit }) => vec![offset, limit],
+                None => Vec::new(),
+            };
+            for count in counts {
+                if let Expr::Value(value) = count
+                    && matches!(value.value, Value::Placeholder(_))
+                    && let Some(at) =
+                        byte_offset(self.sql, value.span.start.line, value.span.start.column)
+                {
+                    self.offsets.push(at);
                 }
-                .to_owned(),
-            ),
-            None => break,
-            _ => {}
+            }
+            std::ops::ControlFlow::Continue(())
         }
     }
-    previews
+    let Ok(statement) = pintail_sql::parse_statement(sql) else {
+        return Vec::new();
+    };
+    let mut pagination = Pagination {
+        sql,
+        offsets: Vec::new(),
+    };
+    let _ = statement.visit(&mut pagination);
+    pagination.offsets
 }
 
 /// The width `MySQL` gives a string parameter it has no declared type for:
@@ -6722,6 +6722,14 @@ mod tests {
         );
         assert_eq!(
             placeholder_preview_literals("SELECT t.limit, ? FROM t LIMIT ? OFFSET ?"),
+            vec!["NULL", "0", "0"]
+        );
+        assert_eq!(
+            placeholder_preview_literals("SELECT id FROM t WHERE offset = ? AND code = ?"),
+            vec!["NULL", "NULL"]
+        );
+        assert_eq!(
+            placeholder_preview_literals("SELECT id FROM docs WHERE docs.limit = ? LIMIT ?, ?"),
             vec!["NULL", "0", "0"]
         );
     }
