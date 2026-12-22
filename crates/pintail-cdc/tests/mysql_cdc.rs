@@ -3230,6 +3230,131 @@ async fn a_default_read_after_the_copy_does_not_judge_statements_before_it() {
     );
 }
 
+/// A directory an older release wrote has generations and no marks. The
+/// stream marks them when it starts, as a copy does, so the most ordinary
+/// ALTER - a VARCHAR added without a character set - stays in place once the
+/// stream is past the log end it read; one before that end is copied.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_table_an_older_release_copied_is_marked_when_the_stream_starts() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%';\
+             CREATE TABLE early (id BIGINT PRIMARY KEY, v INT NULL);\
+             CREATE TABLE late (id BIGINT PRIMARY KEY, v INT NULL);\
+             INSERT INTO early VALUES (1,5);\
+             INSERT INTO late VALUES (1,5);",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("upgrade DSN"));
+    let report = probe(&pool, "app").await.expect("probe upgrade source");
+    let workspace = tempfile::tempdir().expect("upgrade workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    MetaStore::open(&metadata_path)
+        .expect("upgrade metadata")
+        .upsert_database(
+            DATABASE_ID,
+            "app",
+            mysql.dsn().as_bytes(),
+            "2026-12-22T00:00:00Z",
+        )
+        .expect("register upgrade source");
+    let snapshot_targets = report
+        .tables
+        .iter()
+        .map(|source| {
+            let store = TableStore::open(
+                workspace.path().join(&source.name),
+                source.table_schema().expect("upgrade table schema"),
+                StoreOptions::default(),
+            )
+            .expect("upgrade table store");
+            SnapshotTarget::new(source.clone(), store).expect("upgrade snapshot target")
+        })
+        .collect();
+    let snapshot = run_snapshot(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        snapshot_targets,
+        SnapshotOptions::default(),
+    )
+    .await
+    .expect("upgrade baseline snapshot");
+    // What an older release leaves: generations, no marks.
+    let mut metadata = MetaStore::open(&metadata_path).expect("upgrade generations");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+    }
+    drop(metadata);
+    // A busy source: writes and one ALTER land before the stream starts.
+    mysql
+        .query_batch(
+            "INSERT INTO late VALUES (2,6);\
+             ALTER TABLE early ADD COLUMN note VARCHAR(20) NULL;\
+             INSERT INTO early VALUES (2,6,'x');",
+        )
+        .expect("writes before the start");
+    let targets = snapshot
+        .targets
+        .into_iter()
+        .map(|target| {
+            let source = target.source().clone();
+            CdcTarget::new(source, target.into_store()).expect("upgrade CDC target")
+        })
+        .collect::<Vec<_>>();
+    let result = finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("first pass");
+    mysql
+        .query_batch(
+            "INSERT INTO late VALUES (3,7);\
+             ALTER TABLE late ADD COLUMN note VARCHAR(20) NULL;\
+             INSERT INTO late VALUES (4,8,'y');",
+        )
+        .expect("writes after the start");
+    let result = finite_catch_up(&pool, &metadata_path, &report, result.targets)
+        .await
+        .expect("second pass");
+    let metadata = MetaStore::open(&metadata_path).expect("upgrade outcome");
+    let flagged = metadata
+        .tables(DATABASE_ID)
+        .expect("upgrade tables")
+        .into_iter()
+        .filter(|table| table.state == "needs_resync")
+        .map(|table| table.name)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        flagged,
+        vec!["early".to_owned()],
+        "only the ALTER before the log end read at the start is copied"
+    );
+    assert_eq!(
+        metadata
+            .schema_history(DATABASE_ID, "late")
+            .expect("late history")
+            .len(),
+        2,
+        "the ADD COLUMN after the start is a generation of its own"
+    );
+    let late = cdc_target(&result.targets, "late")
+        .store()
+        .snapshot()
+        .scan()
+        .expect("late scan");
+    assert_eq!(late.len(), 4);
+    assert!(
+        late.iter()
+            .any(|row| row.values()[2] == Value::Utf8("y".to_owned()))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]

@@ -625,6 +625,15 @@ async fn run_cdc_inner(
             "cdc schema marks dropped db={database_id}: the stream moved without them"
         );
     }
+    mark_table_defaults(
+        pool,
+        &metadata,
+        database_id,
+        report,
+        &targets,
+        &blocked_targets,
+    )
+    .await?;
     let checkpoint = metadata
         .snapshot_checkpoint(database_id)?
         .ok_or_else(|| CdcError::InvalidCheckpoint("snapshot position is absent".to_owned()))?;
@@ -3571,6 +3580,73 @@ pub async fn record_table_charset(
         table,
         &format!("{charset}{READ_BEFORE}{}:{}", end.file, end.pos),
     )
+}
+
+/// Marks the default of every table that has a generation and no mark - a
+/// directory written by an older release, or a default set in a way not
+/// read - as a copy does: one read of the defaults, then the log end, and the
+/// marks carry it. Statements up to that end, which the stream has yet to
+/// read, are copied rather than judged; the stream reads every default
+/// change past the checkpoint, so past the end the mark holds. A table
+/// without a complete copy is left to the copy, which records its own.
+async fn mark_table_defaults(
+    pool: &Pool,
+    metadata: &MetaStore,
+    database_id: &str,
+    report: &ProbeReport,
+    targets: &[CdcTarget],
+    blocked: &BTreeSet<usize>,
+) -> Result<(), CdcError> {
+    let incomplete = metadata.tables_without_complete_copy(database_id)?;
+    let mut unmarked = Vec::new();
+    for (index, target) in targets.iter().enumerate() {
+        let name = &target.source.name;
+        if !blocked.contains(&index)
+            && !incomplete
+                .iter()
+                .any(|table| table.eq_ignore_ascii_case(name))
+            && !metadata.schema_history(database_id, name)?.is_empty()
+            && metadata
+                .generation_mark(database_id, name, GenerationMark::TableCharset)?
+                .is_none()
+        {
+            unmarked.push(name.as_str());
+        }
+    }
+    if unmarked.is_empty() {
+        return Ok(());
+    }
+    let Ok(mut connection) = pool.get_conn().await else {
+        return Ok(());
+    };
+    let Ok(rows) = connection
+        .exec::<(String, Option<String>), _, _>(
+            "SELECT TABLE_NAME, TABLE_COLLATION FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ?",
+            (report.database.as_str(),),
+        )
+        .await
+    else {
+        return Ok(());
+    };
+    drop(connection);
+    let Some(end) = read_source_log_end(pool).await else {
+        return Ok(());
+    };
+    for (table, collation) in rows {
+        let Some(name) = unmarked
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(&table))
+        else {
+            continue;
+        };
+        if let Some(charset) = collation.as_deref().and_then(|c| c.split('_').next()) {
+            let mark = format!("{charset}{READ_BEFORE}{}:{}", end.file, end.pos);
+            record_copied_table_charset(metadata, database_id, name, &mark)?;
+        }
+    }
+    metadata.follow_generation_marks(database_id)?;
+    Ok(())
 }
 
 /// Separates a default read after a copy from the log end read after it.
