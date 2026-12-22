@@ -966,7 +966,15 @@ async fn run_cycle(
                     })
                 })
                 .collect::<Vec<_>>();
-            let reconcile = reconciliation_due(database, &records);
+            // Of what is polled only: a table that is paused, set aside or not
+            // at the source is not reconciled, so its last time stays old and
+            // would make every cycle a reconciliation of all the others.
+            let polled_records = records.iter().filter(|record| {
+                targets
+                    .iter()
+                    .any(|target| target.source().name.eq_ignore_ascii_case(&record.name))
+            });
+            let reconcile = reconciliation_due(database, polled_records);
             if reconcile || look_due(database) {
                 // Polling has no DDL stream. A projection that still names
                 // only the old columns can keep succeeding forever after an
@@ -1806,23 +1814,22 @@ fn take_tables_back(
     Ok(back)
 }
 
-fn reconciliation_due(database: &DatabaseRecord, records: &[TableRecord]) -> bool {
-    records
-        .iter()
-        // A retired table is not reconciled, so its last time says nothing.
-        .filter(|table| table.state != "needs_resync" && table.orphaned_at.is_none())
-        .any(|table| {
-            table
-                .last_reconcile_at
-                .as_deref()
-                .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
-                .is_none_or(|last| {
-                    Utc::now()
-                        .signed_duration_since(last.with_timezone(&Utc))
-                        .num_seconds()
-                        >= i64::try_from(database.reconcile_interval_seconds).unwrap_or(i64::MAX)
-                })
-        })
+fn reconciliation_due<'a>(
+    database: &DatabaseRecord,
+    mut polled: impl Iterator<Item = &'a TableRecord>,
+) -> bool {
+    polled.any(|table| {
+        table
+            .last_reconcile_at
+            .as_deref()
+            .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
+            .is_none_or(|last| {
+                Utc::now()
+                    .signed_duration_since(last.with_timezone(&Utc))
+                    .num_seconds()
+                    >= i64::try_from(database.reconcile_interval_seconds).unwrap_or(i64::MAX)
+            })
+    })
 }
 
 /// When a polled database's tables were last compared with the source's own

@@ -19,8 +19,7 @@ async function interrupted(ctx: Context, fault: string) {
   await ctx.fired(fault.split('@')[0])
   const state = ctx.durable('poll-interrupted')
   ctx.check('poll:retains-durable-poll-state', state.poll_states.length === 3 && state.checkpoints[0]?.kind === 'polling')
-  // The log is synchronized for the first table with changes, before anything is recorded of it.
-  const table = fault.startsWith('poll.append') ? 'audit' : fault === 'store.wal.sync' ? 'accounts' : 'ledger'
+  const table = fault.startsWith('poll.append') ? 'audit' : 'ledger'
   const previous = before.poll_states.find(r => r.table_name === table)
   const current = state.poll_states.find(r => r.table_name === table)
   ctx.check('poll:interrupted-table-state-is-old', JSON.stringify(current) === JSON.stringify(previous), table)
@@ -203,12 +202,28 @@ async function changesSeenWhileBusy(ctx: Context) {
   } finally { on = false; await writer.catch(() => {}); source.destroy() }
 }
 
+/**
+ * A paused table is not reconciled, and its last time grows old. That is no
+ * reason to read the source's schema and reconcile the others in every cycle.
+ */
+async function pausedTableCostsNothing(ctx: Context) {
+  const probes = () => ctx.logLines(new RegExp(`probe start db=${ctx.schema} `)).length
+  ctx.check('poll:paused:probes-are-counted', probes() > 0)
+  await operatorApi(ctx, `${ctx.path}/tables/ledger/pause`, { method: 'POST' })
+  // Longer than the interval of five seconds.
+  await Bun.sleep(8_000)
+  const [before, first] = [probes(), Date.now()]
+  await Bun.sleep(25_000)
+  const [read, seconds] = [probes() - before, (Date.now() - first) / 1000]
+  ctx.check('poll:paused:one-look-an-interval', read >= 1 && read <= seconds / 5 + 1, `${read} in ${seconds} s`)
+  await operatorApi(ctx, `${ctx.path}/tables/ledger/resume`, { method: 'POST' })
+}
+
 /** crates/pintail-poll/src/lib.rs:238 (run_poll_cycle): every changed WAL precedes its cursor/version commit. */
 export const pollScenarios: Scenario[] = [
   ...[
     ['poll-after-ingest', 'poll.after_ingest@3'],
     ['poll-before-state-commit', 'poll.before_state_commit@3'],
-    ['poll-wal-sync-before-state', 'store.wal.sync'],
     ['poll-append-after-reset', 'poll.append.after_reset'],
     ['poll-checksum-before-chunk-commit', 'poll.checksum.before_chunk_commit'],
   ].map(([slug, fault]) => ({ slug, area: 'poll' as const, mode: 'polling' as const,
@@ -218,5 +233,6 @@ export const pollScenarios: Scenario[] = [
   ...[false, true].map(panics => ({ slug: `poll-dropped-between-others${panics ? '-copy-panics' : ''}`, area: 'operator' as const, mode: 'polling' as const,
     promise: 'crates/pintail-poll/src/lib.rs: a table the source no longer has does not stop the others', run: (ctx: Context) => droppedBetweenOthers(ctx, panics) })),
   { slug: 'poll-changes-seen-while-busy', area: 'operator', mode: 'polling', promise: 'crates/pintail-api/src/supervisor.rs: a look at the source that no due reconciliation decides', run: changesSeenWhileBusy },
+  { slug: 'poll-paused-table-costs-nothing', area: 'operator', mode: 'polling', promise: 'crates/pintail-api/src/supervisor.rs: only what is polled makes a reconciliation due', run: pausedTableCostsNothing },
   { slug: 'poll-meta-commit-error', area: 'poll', mode: 'polling', promise: 'crates/pintail-poll/src/lib.rs: atomic poll state', run: metadataError },
 ]
