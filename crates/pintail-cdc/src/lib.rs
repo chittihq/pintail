@@ -704,6 +704,8 @@ async fn run_cdc_inner(
     let mut reconnect_attempts = 0_usize;
     // When the stream first lost its source, while it is reconnecting: the
     // reopened stream reports how long that took.
+    // The server the open stream reads; none until it is asked.
+    let mut stream_server: Option<String>;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
     let resnapshot_context = AutoResnapshotContext {
@@ -860,7 +862,8 @@ async fn run_cdc_inner(
             ))
         });
         let mut stream = match opened {
-            Ok(stream) => {
+            Ok((stream, server)) => {
+                stream_server = server;
                 if observed.answered_at.is_none() || reconnecting_since.is_some() {
                     observed.answered_at = Some(Instant::now());
                 }
@@ -1828,6 +1831,7 @@ async fn run_cdc_inner(
                                 file: &position.file,
                                 pos: event_position,
                             },
+                            stream_server.as_deref(),
                             &clock,
                             actions,
                             &mut batch.settings,
@@ -2213,6 +2217,7 @@ async fn apply_ddl_actions(
     options: &CdcOptions,
     statement: &str,
     place: &EventPlace<'_>,
+    stream_server: Option<&str>,
     clock: &added_fill::StatementClock,
     actions: Vec<DdlAction>,
     deferred_settings: &mut Vec<(String, String)>,
@@ -2275,7 +2280,7 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    (statement, statement_position),
+                    (statement, statement_position, stream_server),
                     &source,
                     every_column_tracked,
                 )
@@ -2399,6 +2404,7 @@ async fn apply_ddl_actions(
                             statement,
                             &format!("{statement_name}#{renames}"),
                             &refreshed,
+                            (statement_position, stream_server),
                         )?;
                     }
                     // The old name's copy is of a table that took the name
@@ -2458,7 +2464,7 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    (statement, statement_position),
+                    (statement, statement_position, stream_server),
                     &source,
                     every_column_tracked,
                 )
@@ -2558,7 +2564,7 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    (statement, statement_position),
+                    (statement, statement_position, stream_server),
                     &source,
                     every_column_tracked,
                 )
@@ -2669,7 +2675,7 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    (statement, statement_position),
+                    (statement, statement_position, stream_server),
                     &source,
                     every_column_tracked,
                 )
@@ -3115,7 +3121,16 @@ fn follow_rename(
     statement: &str,
     step: &str,
     refreshed: &ProbeReport,
+    (statement_position, stream_server): (&str, Option<&str>),
 ) -> Result<(), CdcError> {
+    // A default read under today's names, before this rename was read, may
+    // be the other table's: it moves with the table only if it counts here.
+    let old = &targets[index].source.name;
+    if let Some(mark) = metadata.generation_mark(database_id, old, GenerationMark::TableCharset)?
+        && table_default_as_of(&mark, statement_position, stream_server).is_none()
+    {
+        metadata.delete_setting(&GenerationMark::TableCharset.key(database_id, old))?;
+    }
     let root = targets[index]
         .store
         .directory()
@@ -3610,6 +3625,11 @@ async fn read_mark_end(pool: &Pool) -> Option<String> {
 /// it has none (`MariaDB`). `None` when the source does not say.
 async fn source_identity(pool: &Pool) -> Option<String> {
     let mut connection = pool.get_conn().await.ok()?;
+    connection_identity(&mut connection).await
+}
+
+/// [`source_identity`] on a connection already open.
+async fn connection_identity(connection: &mut mysql_async::Conn) -> Option<String> {
     if let Ok(Some(uuid)) = connection
         .query_first::<Option<String>, _>("SELECT @@server_uuid")
         .await
@@ -3630,6 +3650,13 @@ fn mark_end_source(mark: &str) -> Option<(&str, &str)> {
     let (server, position) = end.split_once(' ')?;
     let (file, _) = position.rsplit_once(':')?;
     Some((server, log_base_name(file)))
+}
+
+/// The base name of the log a `file:pos` position is in.
+fn position_log(position: &str) -> Option<&str> {
+    position
+        .rsplit_once(':')
+        .map(|(file, _)| log_base_name(file))
 }
 
 fn log_base_name(file: &str) -> &str {
@@ -3737,14 +3764,21 @@ const READ_BEFORE: &str = " read before ";
 /// default read after a copy may come from a statement between the copy and
 /// the log end read with it, so it counts only past that end; positions in
 /// logs that cannot be ordered against it - renumbered ones - do not count.
-fn table_default_as_of(mark: &str, statement_position: &str) -> Option<String> {
+fn table_default_as_of(
+    mark: &str,
+    statement_position: &str,
+    stream_server: Option<&str>,
+) -> Option<String> {
     let Some((charset, end)) = mark.split_once(READ_BEFORE) else {
         return Some(mark.to_owned());
     };
-    // Which server and log the end belongs to was checked when this pass of
-    // the stream began (`mark_table_defaults`); a mark without it is
-    // another release's or a damaged one.
-    let (_, end) = end.split_once(' ')?;
+    // Only on the server the stream reads and in the log the end was read
+    // from: positions of another server or log cannot be ordered against
+    // it. A server not known counts as another.
+    let (writer, end) = end.split_once(' ')?;
+    if stream_server != Some(writer) || position_log(statement_position)? != position_log(end)? {
+        return None;
+    }
     let order = |position: &str| {
         let (file, pos) = position.rsplit_once(':')?;
         Some((file.len(), file.to_owned(), pos.parse::<u64>().ok()?))
@@ -3782,7 +3816,7 @@ async fn refuse_unless_statement_left(
     targets: &[CdcTarget],
     index: usize,
     blocked_targets: &mut BTreeSet<usize>,
-    (statement, statement_position): (&str, &str),
+    (statement, statement_position, stream_server): (&str, &str, Option<&str>),
     probed: &SourceTable,
     every_column_tracked: bool,
 ) -> Result<bool, CdcError> {
@@ -3795,7 +3829,7 @@ async fn refuse_unless_statement_left(
         ddl::TableDefault::Set(charset) => Some(charset),
         ddl::TableDefault::Unchanged => metadata
             .generation_mark(database_id, &name, GenerationMark::TableCharset)?
-            .and_then(|mark| table_default_as_of(&mark, statement_position)),
+            .and_then(|mark| table_default_as_of(&mark, statement_position, stream_server)),
         ddl::TableDefault::Unknown => None,
     };
     let default_known = known.is_some();
@@ -4511,7 +4545,7 @@ async fn open_stream(
     position: &StreamPosition,
     server_id: u32,
     blocking: bool,
-) -> Result<BinlogStream, CdcError> {
+) -> Result<(BinlogStream, Option<String>), CdcError> {
     let mut connection = pool.get_conn().await?;
     if matches!(position.kind, PositionKind::FilePosition) {
         let logs = connection
@@ -4533,10 +4567,14 @@ async fn open_stream(
         }
     }
     let request = position.request(server_id, blocking)?;
-    connection
+    // The server this stream reads, asked on its own connection before the
+    // dump starts: an end a mark carries counts only against it.
+    let server = connection_identity(&mut connection).await;
+    let stream = connection
         .get_binlog_stream(request)
         .await
-        .map_err(CdcError::Mysql)
+        .map_err(CdcError::Mysql)?;
+    Ok((stream, server))
 }
 
 async fn reconnect_from_checkpoint(
@@ -6787,34 +6825,40 @@ mod table_default_as_of_tests {
     #[test]
     fn a_default_read_after_a_copy_counts_only_past_the_log_end_read_with_it() {
         let mark = "latin1 read before 3e11fa47-71ca-11e1-9e33-c80aa9429562 binlog.000012:900";
+        let server = Some("3e11fa47-71ca-11e1-9e33-c80aa9429562");
         assert_eq!(
-            table_default_as_of("utf8mb4", "binlog.000001:4"),
+            table_default_as_of("utf8mb4", "binlog.000001:4", None),
             Some("utf8mb4".to_owned())
         );
-        assert_eq!(table_default_as_of(mark, "binlog.000012:400"), None);
-        assert_eq!(table_default_as_of(mark, "binlog.000012:900"), None);
+        assert_eq!(table_default_as_of(mark, "binlog.000012:400", server), None);
+        assert_eq!(table_default_as_of(mark, "binlog.000012:900", server), None);
         assert_eq!(
-            table_default_as_of(mark, "binlog.000012:901"),
+            table_default_as_of(mark, "binlog.000012:901", server),
             Some("latin1".to_owned())
         );
         assert_eq!(
-            table_default_as_of(mark, "binlog.000013:4"),
+            table_default_as_of(mark, "binlog.000013:4", server),
             Some("latin1".to_owned())
         );
         // A log number that outgrew its padding is the later one.
         assert_eq!(
             table_default_as_of(
                 "latin1 read before server_id=1 binlog.999999:900",
-                "binlog.1000000:4"
+                "binlog.1000000:4",
+                Some("server_id=1")
             ),
             Some("latin1".to_owned())
         );
         // Renumbered logs start again below the end.
-        assert_eq!(table_default_as_of(mark, "binlog.000001:4"), None);
-        assert_eq!(table_default_as_of(mark, "not a position"), None);
+        assert_eq!(table_default_as_of(mark, "binlog.000001:4", server), None);
+        assert_eq!(table_default_as_of(mark, "not a position", server), None);
         // An end without the server it was read from counts for nothing.
         assert_eq!(
-            table_default_as_of("latin1 read before binlog.000012:900", "binlog.000013:4"),
+            table_default_as_of(
+                "latin1 read before binlog.000012:900",
+                "binlog.000013:4",
+                server
+            ),
             None
         );
         assert_eq!(
@@ -6822,6 +6866,14 @@ mod table_default_as_of_tests {
             Some(("3e11fa47-71ca-11e1-9e33-c80aa9429562", "binlog"))
         );
         assert_eq!(super::mark_end_source("latin1"), None);
+        // Only on the server the stream reads, and in the log the end was
+        // read from; a server not known counts as another.
+        assert_eq!(
+            table_default_as_of(mark, "binlog.000013:4", Some("server_id=7")),
+            None
+        );
+        assert_eq!(table_default_as_of(mark, "binlog.000013:4", None), None);
+        assert_eq!(table_default_as_of(mark, "relay.000013:4", server), None);
     }
 }
 

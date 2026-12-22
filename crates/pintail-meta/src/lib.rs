@@ -493,7 +493,8 @@ fn checkpoint_text(checkpoint: &SnapshotCheckpointRecord) -> String {
 /// names it), only while `schema_marks_followed:<db>` equals the database's
 /// checkpoint, and - for a table default read from the source after a copy
 /// or at a stream's start - only for statements past the log end it
-/// carries, on the server and log that end names.
+/// carries, read by a stream whose own connection answered as the server
+/// that end names, from a log of the same base name.
 ///
 /// **Who writes one.** The stream, in the checkpoint transaction of the
 /// statement that establishes it, together with the followed record;
@@ -507,7 +508,9 @@ fn checkpoint_text(checkpoint: &SnapshotCheckpointRecord) -> String {
 /// stream that starts at a checkpoint its marks did not follow - another
 /// release moved it, or the followed record is missing - drops all of the
 /// database's; a pass that finds a default's end on another server or log
-/// drops that default; a statement that sets the default in a way not read
+/// drops that default, for every table, paused and blocked ones too; a
+/// RENAME drops a default that does not count at the rename's own position,
+/// since it was read under names the rename has not yet changed; a statement that sets the default in a way not read
 /// leaves it absent; a generation written without it leaves it stale, which
 /// reads as absent.
 ///
