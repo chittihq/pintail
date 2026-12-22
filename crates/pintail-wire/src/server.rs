@@ -2861,9 +2861,6 @@ fn user_variable_item(item: &str) -> Option<(String, String)> {
         .then(|| (name.to_ascii_lowercase(), expression.to_owned()))
 }
 
-/// The literal a user variable keeps for a value: a query reading it binds
-/// as if this had been written in its place, so a DECIMAL stays exact and a
-/// double stays a double.
 /// Records whether a user variable now holds a DECIMAL or floating-point
 /// value (see `Session::inexact_variables`).
 fn note_inexact(
@@ -2884,6 +2881,9 @@ fn note_inexact(
     }
 }
 
+/// The literal a user variable keeps for a value: a query reading it binds
+/// as if this had been written in its place, so a DECIMAL stays exact and a
+/// double stays a double.
 fn user_variable_literal(value: Value, data_type: Option<DataType>) -> sqlparser::ast::Value {
     use sqlparser::ast::Value as Literal;
     match value {

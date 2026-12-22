@@ -4263,14 +4263,6 @@ fn projection_subquery_aliases(
     query
 }
 
-/// Resolves HAVING names against grouping columns, then SELECT aliases.
-///
-/// A grouping column is resolved only at the expression's own level. A
-/// subquery inside it binds its names in its own scope, where an outer
-/// grouping column is reached by correlation; qualifying the name there
-/// pointed it at a relation that scope does not hold, and
-/// `HAVING (SELECT c)` over an outer `GROUP BY c` failed with an unknown
-/// column.
 /// [`substitute_projection_aliases`] for HAVING. An alias names the value
 /// of its expression, not the expression: a truth value reached through
 /// one is an integer to `MySQL` (`HAVING json = p` compares JSON with 1).
@@ -4300,6 +4292,14 @@ fn substitute_having_aliases(
     substitute_projection_aliases(expr, &projection, group_by)
 }
 
+/// Resolves HAVING names against grouping columns, then SELECT aliases.
+///
+/// A grouping column is resolved only at the expression's own level. A
+/// subquery inside it binds its names in its own scope, where an outer
+/// grouping column is reached by correlation; qualifying the name there
+/// pointed it at a relation that scope does not hold, and
+/// `HAVING (SELECT c)` over an outer `GROUP BY c` failed with an unknown
+/// column.
 fn substitute_projection_aliases(
     expr: &Expr,
     projection: &[SelectItem],
