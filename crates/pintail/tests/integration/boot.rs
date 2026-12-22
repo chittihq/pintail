@@ -1,9 +1,8 @@
 use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
     path::Path,
-    process::{Child, Command, Stdio},
-    thread,
+    process::{Child, ChildStderr, Command, Stdio},
     time::Duration,
 };
 
@@ -68,16 +67,14 @@ fn a_start_removes_a_local_table_left_half_created() {
 #[test]
 fn a_second_server_on_one_data_directory_is_refused_and_a_killed_owner_leaves_no_lock() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let address = unused_address();
-    let mut owner = ProcessGuard(spawn(data_dir.path(), address));
-    let health = wait_for_health(&mut owner.0, address);
-    assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+    let mut owner = Server::start(data_dir.path());
+    owner.assert_healthy();
 
     let second = Command::new(env!("CARGO_BIN_EXE_pintail"))
         .arg("--data-dir")
         .arg(data_dir.path())
         .arg("--http-bind")
-        .arg(unused_address().to_string())
+        .arg("127.0.0.1:0")
         .arg("--wire-bind")
         .arg("127.0.0.1:0")
         .env("PINTAIL_DATA_DIR_LOCK_WAIT_SECONDS", "0.5")
@@ -94,109 +91,99 @@ fn a_second_server_on_one_data_directory_is_refused_and_a_killed_owner_leaves_no
 
     // SIGKILL gives the owner no chance to clean up; the kernel still drops
     // its lock, so the next boot takes the directory without waiting.
-    owner.0.kill().expect("kill the owner");
-    owner.0.wait().expect("reap the owner");
-    let address = unused_address();
-    let mut next = ProcessGuard(spawn(data_dir.path(), address));
-    let health = wait_for_health(&mut next.0, address);
-    assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+    owner.kill();
+    Server::start(data_dir.path()).assert_healthy();
 }
 
-fn spawn(data_dir: &Path, address: SocketAddr) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_pintail"))
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--http-bind")
-        .arg(address.to_string())
-        .arg("--wire-bind")
-        .arg("127.0.0.1:0")
-        .env("PINTAIL_DATA_DIR_LOCK_WAIT_SECONDS", "0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start pintail")
-}
-
+/// Boots on `data_dir`, stops once healthy, and returns what was printed.
 fn run_until_healthy(data_dir: &Path) -> String {
-    let address = unused_address();
-    let child = Command::new(env!("CARGO_BIN_EXE_pintail"))
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--http-bind")
-        .arg(address.to_string())
-        .arg("--wire-bind")
-        .arg("127.0.0.1:0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start pintail");
-    let mut process = ProcessGuard(child);
-
-    let response = wait_for_health(&mut process.0, address);
-    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-    assert!(response.contains(r#"{"status":"ok"}"#), "{response}");
-
-    process.0.kill().expect("stop pintail");
-    let status = process.0.wait().expect("wait for pintail");
-    assert!(!status.success(), "test terminates the running server");
-
-    let mut stderr = String::new();
-    process
-        .0
+    let mut server = Server::start(data_dir);
+    server.assert_healthy();
+    server.kill();
+    server
         .stderr
-        .take()
-        .expect("pintail stderr")
-        .read_to_string(&mut stderr)
+        .read_to_string(&mut server.printed)
         .expect("read pintail stderr");
-    stderr
+    std::mem::take(&mut server.printed)
 }
 
-fn wait_for_health(process: &mut Child, address: SocketAddr) -> String {
-    for _ in 0..400 {
-        if let Some(status) = process.try_wait().expect("inspect pintail process") {
-            let mut stderr = String::new();
-            process
-                .stderr
-                .take()
-                .expect("pintail stderr")
-                .read_to_string(&mut stderr)
-                .expect("read failed pintail stderr");
-            panic!("pintail exited with {status} before listening on {address}:\n{stderr}");
-        }
-        match TcpStream::connect_timeout(&address, Duration::from_millis(50)) {
-            Ok(mut stream) => {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("read timeout");
-                stream
-                    .write_all(
-                        b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    )
-                    .expect("health request");
-                let mut response = String::new();
-                stream
-                    .read_to_string(&mut response)
-                    .expect("health response");
-                return response;
+/// A running server on a port it took itself. A port picked here and handed
+/// over could be taken by another process before the server binds it.
+struct Server {
+    process: Child,
+    stderr: BufReader<ChildStderr>,
+    /// What the server printed so far.
+    printed: String,
+    address: SocketAddr,
+}
+
+impl Server {
+    /// Starts a server on `data_dir` and waits for the address it prints
+    /// once it has bound its listeners.
+    fn start(data_dir: &Path) -> Self {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_pintail"))
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("--http-bind")
+            .arg("127.0.0.1:0")
+            .arg("--wire-bind")
+            .arg("127.0.0.1:0")
+            .env("PINTAIL_DATA_DIR_LOCK_WAIT_SECONDS", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start pintail");
+        let stderr = BufReader::new(process.stderr.take().expect("pintail stderr"));
+        let mut server = Self {
+            process,
+            stderr,
+            printed: String::new(),
+            address: SocketAddr::from(([127, 0, 0, 1], 0)),
+        };
+        loop {
+            let mut line = String::new();
+            let read = server.stderr.read_line(&mut line).expect("read stderr");
+            server.printed.push_str(&line);
+            assert!(
+                read > 0,
+                "pintail ended before it listened:\n{}",
+                server.printed
+            );
+            if let Some(address) = line.trim().strip_prefix("pintail listening on http://") {
+                server.address = address.parse().expect("the printed address");
+                return server;
             }
-            Err(_) => thread::sleep(Duration::from_millis(25)),
         }
     }
-    panic!("pintail did not listen on {address}");
+
+    fn assert_healthy(&self) {
+        let mut stream = TcpStream::connect(self.address).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("health request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("health response");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains(r#"{"status":"ok"}"#), "{response}");
+    }
+
+    fn kill(&mut self) {
+        self.process.kill().expect("kill pintail");
+        let status = self.process.wait().expect("reap pintail");
+        assert!(!status.success(), "the test ends the running server");
+    }
 }
 
-fn unused_address() -> SocketAddr {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral listener");
-    listener.local_addr().expect("ephemeral address")
-}
-
-struct ProcessGuard(Child);
-
-impl Drop for ProcessGuard {
+impl Drop for Server {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if self.process.try_wait().ok().flatten().is_none() {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
         }
     }
 }
