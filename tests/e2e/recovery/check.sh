@@ -13,5 +13,5 @@ recovery_cargo="${CARGO:-${HOME}/.cargo/bin/cargo}"
 "$recovery_cargo" test --doc -p pintail-failpoint -p pintail-store -p pintail-meta --all-features
 cd tests/e2e
 bunx --no-install tsc --project recovery/tsconfig.json
-bun test recovery/policy.test.ts recovery/proxy.test.ts recovery/harness.test.ts
+bun test recovery/policy.test.ts recovery/proxy.test.ts recovery/harness.test.ts recovery/matrix.test.ts
 bun run recovery/run.ts "$@"

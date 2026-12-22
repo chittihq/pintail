@@ -1,0 +1,104 @@
+import { createConnection, createServer, type Socket } from 'node:net'
+
+type Verdict = 'forward' | 'cut' | Promise<void>
+
+/**
+ * Stands between one mirrored database and its source, and shows a scenario
+ * every statement at the moment it is executed. Unlike `SourceProxy` it follows
+ * prepared statements to their executions, because the pages of one table's copy
+ * share a statement, and it can slow a binary log down to a pace at which a
+ * scenario can end the connection between two batches.
+ */
+export class FaultProxy {
+  private sockets = new Set<Socket>()
+  private blocked = false
+  localPort = 0
+  /** Sees every executed statement. `cut` drops all connections until `restore`; a promise holds this one. */
+  onExecute: (sql: string) => Verdict = () => 'forward'
+  /** Bytes of binary log handed over every 50 ms, while set. */
+  streamPace?: number
+  /** Binary log streams opened since the pace was set. */
+  streams = 0
+  /** While set, a stream that opens gets nothing until it resolves: the mirror stands still, its queries do not. */
+  streamGate?: Promise<void>
+  /** Streams that wait at the gate, or did. */
+  heldStreams = 0
+  private server = createServer(client => {
+    if (this.blocked) { client.destroy(); return }
+    const upstream = createConnection({ host: this.host, port: this.port })
+    this.sockets.add(client); this.sockets.add(upstream)
+    let paced = false
+    const dispose = () => { client.destroy(); upstream.destroy(); this.sockets.delete(client); this.sockets.delete(upstream) }
+    for (const socket of [client, upstream]) { socket.on('error', dispose); socket.on('close', dispose) }
+    let pending: Buffer = Buffer.alloc(0)
+    let prepared = ''
+    const statements = new Map<number, string>()
+    const requests: Buffer[] = []
+    let busy = false
+    const pump = async () => {
+      if (busy) return
+      busy = true
+      try {
+        while (requests.length) {
+          const frame = requests.shift()!
+          const packet = frame.subarray(4)
+          let sql: string | undefined
+          // A command starts a packet sequence; COM_QUERY, COM_STMT_PREPARE and
+          // COM_STMT_EXECUTE are the ones that name a statement.
+          if (frame[3] === 0) {
+            if (packet[0] === 0x03) sql = packet.subarray(1).toString('utf8')
+            else if (packet[0] === 0x16) prepared = packet.subarray(1).toString('utf8')
+            else if (packet[0] === 0x17) {
+              const id = packet.readUInt32LE(1)
+              // A statement is executed for the first time right after it is prepared.
+              if (!statements.has(id)) statements.set(id, prepared)
+              sql = statements.get(id)
+            } else if (packet[0] === 0x12 || packet[0] === 0x1e) {
+              if (this.streamPace) { paced = true; this.streams++ }
+              if (this.streamGate) { this.heldStreams++; await this.streamGate }
+            }
+          }
+          if (sql !== undefined) {
+            const verdict = this.onExecute(sql)
+            if (verdict === 'cut') { this.cut(); return }
+            if (verdict !== 'forward') await verdict
+          }
+          if (!upstream.destroyed) upstream.write(frame)
+        }
+      } finally { busy = false }
+    }
+    client.on('data', data => {
+      pending = Buffer.concat([pending, Buffer.isBuffer(data) ? data : Buffer.from(data)])
+      while (pending.length >= 4) {
+        const length = pending.readUIntLE(0, 3) + 4
+        if (pending.length < length) break
+        requests.push(pending.subarray(0, length))
+        pending = pending.subarray(length)
+      }
+      void pump()
+    })
+    upstream.on('data', data => {
+      const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data)
+      if (!paced || !this.streamPace) { if (!client.write(bytes)) { upstream.pause(); client.once('drain', () => upstream.resume()) } return }
+      upstream.pause()
+      let offset = 0
+      const drip = () => {
+        if (client.destroyed) return
+        const pace = this.streamPace ?? bytes.length
+        client.write(bytes.subarray(offset, offset + pace)); offset += pace
+        if (offset < bytes.length) setTimeout(drip, 50)
+        else setTimeout(() => upstream.resume(), 50)
+      }
+      drip()
+    })
+  })
+  constructor(private host: string, private port: number) {}
+  async start() {
+    await new Promise<void>((resolve, reject) => { this.server.once('error', reject); this.server.listen(0, '127.0.0.1', resolve) })
+    this.localPort = (this.server.address() as { port: number }).port
+  }
+  /** Drops every connection and refuses new ones until `restore`. */
+  cut() { this.blocked = true; for (const socket of this.sockets) socket.destroy(); this.sockets.clear() }
+  restore() { this.blocked = false }
+  async close() { this.cut(); await new Promise<void>(resolve => this.server.close(() => resolve())) }
+}

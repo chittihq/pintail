@@ -31,6 +31,8 @@ export interface Scenario {
   ownSource?: boolean
   /** Receive the process's log exporter output, with levels, in `Context.reports`. */
   collectReports?: boolean
+  /** Not in the recovery stage: runs with `--long`, or when `--only` names it. */
+  long?: boolean
   seed?: (ctx: Context) => Promise<void>
   run: (ctx: Context) => Promise<void>
 }
