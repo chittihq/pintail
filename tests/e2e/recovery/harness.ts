@@ -31,6 +31,8 @@ export interface Scenario {
   ownSource?: boolean
   /** Receive the process's log exporter output, with levels, in `Context.reports`. */
   collectReports?: boolean
+  /** Starts on the earlier release PINTAIL_RECOVERY_EARLIER names; `ctx.upgrade()` puts the build under test in its place. */
+  earlier?: boolean
   /** Not in the recovery stage: runs with `--long`, or when `--only` names it. */
   long?: boolean
   seed?: (ctx: Context) => Promise<void>
@@ -71,16 +73,20 @@ export class Source {
    * and come back as the same source at the same address. The default keeps
    * everything in memory, which a restart would wipe.
    */
-  constructor(readonly persistent = false) {}
+  constructor(readonly persistent = false, private readonly serverArgs: string[] = [], private readonly image = 'mysql:8.4') {}
   /** `disk` sizes the in-memory volume that holds the tables and the binary logs. */
   async start(disk = '2g') {
     this.host = await dockerHost()
     const publish = this.persistent ? `${await freePort()}:3306` : '0:3306'
     const storage = this.persistent ? [] : ['--tmpfs', `/var/lib/mysql:rw,size=${disk}`]
     await docker('run', '--detach', '--name', this.name, '--publish', publish, ...storage,
-      '--env', 'MYSQL_ROOT_PASSWORD=pintail-root', 'mysql:8.4', '--server-id=953', '--log-bin=mysql-bin',
-      '--binlog-format=ROW', '--binlog-row-image=FULL', '--binlog-row-metadata=MINIMAL', '--gtid-mode=ON',
-      '--enforce-gtid-consistency=ON', '--default-time-zone=+00:00', '--sql-mode=NO_ENGINE_SUBSTITUTION')
+      '--env', 'MYSQL_ROOT_PASSWORD=pintail-root', this.image, '--server-id=953', '--log-bin=mysql-bin',
+      '--binlog-format=ROW', '--binlog-row-image=FULL', '--gtid-mode=ON',
+      // 5.7 has no such setting, and writes what MINIMAL means.
+      ...(this.image.includes(':5.7') ? [] : ['--binlog-row-metadata=MINIMAL']),
+      '--enforce-gtid-consistency=ON', '--default-time-zone=+00:00', '--sql-mode=NO_ENGINE_SUBSTITUTION',
+      // Last, so that they win over the ones above.
+      ...this.serverArgs)
     this.created = true
     this.port = await publishedPort(this.name, 3306)
     await this.ready()
@@ -172,7 +178,7 @@ export class Context {
   gap?: { table: string; pattern: RegExp; promise: string }
   /** Tables the scenario expects retired, as the source no longer has them: every convergence holds them to it. */
   retired: string[] = []
-  constructor(readonly source: Source, readonly binary: string, readonly scenario: Scenario, runDir: string) {
+  constructor(readonly source: Source, private readonly candidate: string, readonly scenario: Scenario, runDir: string) {
     if (!Number.isSafeInteger(this.seed) || this.seed < 0) throw new Error('recovery seed must be a nonnegative safe integer')
     this.schema = `rec_${scenario.slug.replaceAll('-', '_')}_${crypto.randomUUID().slice(0, 6)}`
     this.dataDir = mkdtempSync(join(tmpdir(), 'pintail-recovery-'))
@@ -233,7 +239,7 @@ export class Context {
     const env = { ...process.env, ...this.env, PINTAIL_FAILPOINT: failpoint, PINTAIL_SUPERVISOR_INTERVAL_MS: '250',
       PINTAIL_SNAPSHOT_WORKERS: '1', PINTAIL_LOG: 'debug',
       ...(this.collector ? { PINTAIL_LOGTAIL_ENDPOINT: `http://127.0.0.1:${this.collector.port}/`, PINTAIL_LOGTAIL_TOKEN: 'recovery-suite' } : {}) }
-    this.process = Bun.spawn([this.binary, '--data-dir', this.dataDir, '--http-bind', `127.0.0.1:${this.httpPort}`,
+    this.process = Bun.spawn([this.earlier ?? this.candidate, '--data-dir', this.dataDir, '--http-bind', `127.0.0.1:${this.httpPort}`,
       '--wire-bind', `127.0.0.1:${this.wirePort}`], { cwd: repository, stdout: 'pipe', stderr: 'pipe', env })
     const capture = async (stream: ReadableStream<Uint8Array>, kind: string) => {
       const decoder = new TextDecoder()
@@ -285,8 +291,14 @@ export class Context {
     }
     await this.eventPump
   }
+  async upgrade() {
+    await this.stop(); this.earlier = undefined; this.restartCount++; await this.start()
+  }
   async restart(failpoint = '') { await this.stop(); this.restartCount++; await this.start(failpoint) }
+  /** What `start` runs, if it is not the build under test. */
+  private earlier?: string
   async setup() {
+    if (this.scenario.earlier) this.earlier = process.env.PINTAIL_RECOVERY_EARLIER
     this.httpPort = await freePort(); this.wirePort = await freePort()
     if (this.scenario.collectReports) this.collector = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async request => {
       const body = await request.json().catch(() => [])

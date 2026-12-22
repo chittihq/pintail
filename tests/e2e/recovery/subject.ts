@@ -16,7 +16,7 @@ export const PAGE = 100_000
 const SETTLE = Number(process.env.PINTAIL_RECOVERY_SETTLE_MS) || 90_000
 const LIVE = ['streaming', 'polling']
 
-interface TableStatus { name: string; state: string; last_error?: string }
+interface TableStatus { name: string; state: string; last_error?: string; resync_advised?: { reason: string; columns: { name: string; defect: string }[] } }
 export interface Status {
   state: string
   tables: TableStatus[]
@@ -64,6 +64,8 @@ export class Subject {
   private quietAt = Infinity
   written = 0
   reconcileSeconds = 5
+  /** Tables the database is told to leave out. */
+  leftOut: string[] = []
   /** Samples in which a table read as healthy and could not have been right. */
   readonly violations: string[] = []
   readonly seen: string[] = []
@@ -90,6 +92,8 @@ export class Subject {
       database: this.schema, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true, connectTimeout: 3_000 })
     try {
       const [rows] = await connection.query({ sql: statement, rowsAsArray: true, timeout: 30_000 })
+      // A SET answers without rows.
+      if (!Array.isArray(rows)) return []
       return (rows as unknown[][]).map(row => row.map(String))
     } catch (error) { connection.destroy(); this.replicas[reader] = undefined; throw error }
   }
@@ -132,7 +136,8 @@ export class Subject {
   dsn(port = this.proxy.localPort) { return `mysql://pintail:pintail@127.0.0.1:${port}/${this.schema}` }
   directDsn(source: Source) { return `mysql://pintail:pintail@${dsnHost(source.host)}:${source.port}/${this.schema}` }
   settings(change: Record<string, unknown> = {}) {
-    return { mode: this.mode, keyless_policy: 'auto_resync', poll_interval_seconds: 1, reconcile_interval_seconds: this.reconcileSeconds, ...change }
+    return { mode: this.mode, keyless_policy: 'auto_resync', poll_interval_seconds: 1, reconcile_interval_seconds: this.reconcileSeconds,
+      ...(this.leftOut.length ? { exclude_tables: this.leftOut } : {}), ...change }
   }
   async configure(change: Record<string, unknown>) { await this.api(this.path, 'PUT', { name: this.schema, ...this.settings(change) }) }
   /** Asks again while a cycle holds the job slot; a copy the supervisor began by itself counts. */
