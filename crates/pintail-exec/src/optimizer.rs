@@ -3012,8 +3012,9 @@ fn and_expr(left: BoundExpr, right: BoundExpr) -> BoundExpr {
 /// as a filter over every row: the subquery's value is not known until the
 /// execution runs it. When it has run, the conjunct is the literal
 /// comparison the optimizer would have pushed, and the same rule pushes it
-/// now: free of subqueries and reading this scan's table alone. Anything
-/// else, a dependent subquery among it, stays in the filter.
+/// now: free of subqueries, deterministic, and reading this scan's table
+/// alone. Anything else, a dependent subquery among it, stays in the
+/// filter.
 pub(crate) fn sink_resolved_conjuncts(scan: &mut Scan, predicate: BoundExpr) -> Option<BoundExpr> {
     // Recursive working tables replay in-memory deltas that never see
     // storage predicates, as `push_conjunct` says.
@@ -3026,7 +3027,13 @@ pub(crate) fn sink_resolved_conjuncts(scan: &mut Scan, predicate: BoundExpr) -> 
     let mut residual = Vec::new();
     for conjunct in split_conjunction(predicate) {
         let tables = referenced_tables(&conjunct);
-        if !expression_contains_subquery(&conjunct) && tables.len() == 1 && tables.contains(&table)
+        // A conjunct that answers differently on each evaluation stays in
+        // the filter: two equal-looking `RAND()` conjuncts are two draws,
+        // and the scan's duplicate check would keep one of them.
+        if !expression_contains_subquery(&conjunct)
+            && !is_volatile(&conjunct)
+            && tables.len() == 1
+            && tables.contains(&table)
         {
             if !scan.predicates.contains(&conjunct) {
                 scan.predicates.push(conjunct);
@@ -4799,6 +4806,49 @@ mod tests {
             .bind(&statement)
             .expect("bind");
         Optimizer::optimize(LogicalPlanner::plan(query))
+    }
+
+    /// Two `RAND()` conjuncts that bind alike are still two draws: sinking
+    /// resolved conjuncts into a scan must neither merge them nor move them.
+    #[test]
+    fn sinking_keeps_every_volatile_conjunct_in_the_filter() {
+        fn first_predicate(plan: &LogicalPlan) -> Option<pintail_sql::BoundExpr> {
+            match plan {
+                LogicalPlan::Filter { predicate, .. } => Some(predicate.clone()),
+                LogicalPlan::Scan(scan) => scan.predicates.first().cloned(),
+                LogicalPlan::Project { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. } => first_predicate(input),
+                _ => None,
+            }
+        }
+        fn first_scan(plan: &LogicalPlan) -> Option<crate::logical::Scan> {
+            match plan {
+                LogicalPlan::Scan(scan) => Some(scan.clone()),
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Project { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. } => first_scan(input),
+                _ => None,
+            }
+        }
+        let plan = optimized("SELECT id FROM events WHERE RAND() + id < 0.5");
+        let draw = first_predicate(&plan).expect("the RAND() conjunct");
+        let mut scan = first_scan(&plan).expect("a scan");
+        scan.predicates.clear();
+        let residual =
+            super::sink_resolved_conjuncts(&mut scan, super::and_expr(draw.clone(), draw.clone()));
+        assert!(
+            scan.predicates.is_empty(),
+            "a volatile conjunct was sunk into the scan"
+        );
+        assert_eq!(
+            residual
+                .map(super::split_conjunction)
+                .map(|conjuncts| conjuncts.len()),
+            Some(2),
+            "both draws stay in the filter"
+        );
     }
 
     fn table(id: u64, name: &str, rows: u64) -> TableEntry {
