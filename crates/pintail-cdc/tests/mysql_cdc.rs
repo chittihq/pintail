@@ -4126,6 +4126,40 @@ async fn a_table_converted_and_renamed_in_one_statement_is_not_read_in_its_old_s
     );
 }
 
+/// A table created, then renamed beside another change before the stream
+/// mirrored it: the stream copies it under its new name, past the
+/// statement, and that copy is not set aside again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_copied_at_its_rename_is_not_copied_again() {
+    let (mysql, pool, report, _workspace, metadata_path, targets) =
+        copied_without_marks("CREATE TABLE a (id INT PRIMARY KEY);").await;
+    mysql
+        .query_batch(
+            "CREATE TABLE s (id INT PRIMARY KEY, v INT NULL); INSERT INTO s VALUES (1, 1);\
+             ALTER TABLE s ADD COLUMN x INT NULL, RENAME TO t;",
+        )
+        .expect("made and renamed");
+    let result = finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("read both");
+    let state = MetaStore::open(&metadata_path)
+        .expect("outcome")
+        .tables(DATABASE_ID)
+        .expect("tables")
+        .into_iter()
+        .find(|table| table.name == "t")
+        .map(|table| table.state);
+    assert_eq!(state.as_deref(), Some("streaming"), "t was set aside again");
+    let rows = result
+        .targets
+        .iter()
+        .rev()
+        .find(|target| target.source().name == "t")
+        .map(|target| target.store().snapshot().scan().expect("scan").len());
+    assert_eq!(rows, Some(1));
+}
+
 /// MariaDB's CREATE OR REPLACE TABLE replaces a table and its rows; the
 /// mirror must not keep the old ones.
 #[tokio::test(flavor = "multi_thread")]
