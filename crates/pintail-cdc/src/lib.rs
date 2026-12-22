@@ -2379,6 +2379,13 @@ async fn apply_ddl_actions(
                 kind: AlterKind::RenameTable { new_name },
             } => {
                 renames += 1;
+                // Followed until this statement, which gives its name to a
+                // table renamed in: that one is followed too.
+                if target_indexes.contains_key(&table.to_ascii_lowercase())
+                    && made_later(&queue, &table)
+                {
+                    owed.insert(table.to_ascii_lowercase());
+                }
                 if renames <= renames_done {
                     // Applied already: a swap done twice is undone. The
                     // tables are opened from the stored probe, which names
@@ -2892,6 +2899,18 @@ async fn apply_ddl_actions(
             }
             DdlAction::Drop { table } => {
                 let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) else {
+                    // Set aside by this very statement in a run that died
+                    // before the table made under its name was copied: that
+                    // one is owed still.
+                    if made_later(&queue, &table)
+                        && metadata.tables(database_id)?.into_iter().any(|row| {
+                            row.name.eq_ignore_ascii_case(&table)
+                                && row.orphaned_at.is_some()
+                                && row.last_error.as_deref() == Some(statement)
+                        })
+                    {
+                        owed.insert(table.to_ascii_lowercase());
+                    }
                     continue;
                 };
                 let version = next_schema_version(targets[index].store.schema().version())?;
@@ -2912,9 +2931,7 @@ async fn apply_ddl_actions(
                 read_to.remove(&index);
                 // Followed until this statement, which gives the name to
                 // another table: that one is followed too.
-                if queue.iter().any(|next| {
-                    matches!(next, DdlAction::Create { table: made } if made.eq_ignore_ascii_case(&table))
-                }) {
+                if made_later(&queue, &table) {
                     owed.insert(table.to_ascii_lowercase());
                 }
             }
@@ -3328,6 +3345,13 @@ fn retire_table(
     drop_table(metadata, database_id, targets, &name, None)?;
     // Gone from the stored probe as well, as a table a DROP took is.
     forget_missed_table(metadata, database_id, &name)
+}
+
+/// Whether a later action of the statement makes a table under `name`.
+fn made_later(queue: &VecDeque<DdlAction>, name: &str) -> bool {
+    queue
+        .iter()
+        .any(|next| matches!(next, DdlAction::Create { table } if table.eq_ignore_ascii_case(name)))
 }
 
 /// Removes the row of a table that is mirrored but not followed - its copy
