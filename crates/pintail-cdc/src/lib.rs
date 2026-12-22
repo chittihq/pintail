@@ -2564,11 +2564,42 @@ async fn apply_ddl_actions(
                     continue;
                 }
                 // Indexes have no storage representation here; adopt the
-                // refreshed key metadata (unique keys, reconciliation flag)
-                // without a schema generation. A changed key strategy fails
-                // stabilization and quarantines like any other reshape.
+                // refreshed key metadata (unique keys, reconciliation flag).
+                // A changed key strategy fails stabilization and quarantines
+                // like any other reshape.
                 match pintail_probe::stabilize_source_table(&targets[index].source, source) {
                     Ok(source) => {
+                        // A conversion re-describes text columns: their
+                        // character set, collation and type. That is a new
+                        // generation of the table, recorded as any other, or
+                        // the next open reads the history's old description
+                        // and decodes the new bytes with it.
+                        if source.columns != targets[index].source.columns {
+                            let version =
+                                next_schema_version(targets[index].store.schema().version())?;
+                            let schema = source.table_schema_with_version(version)?;
+                            let name = targets[index].source.name.clone();
+                            if let Err(error) = evolve_tracked_schema(
+                                metadata,
+                                database_id,
+                                &name,
+                                &mut targets[index].store,
+                                &source.columns,
+                                schema,
+                                Some(statement),
+                            )? {
+                                quarantine_schema_change(
+                                    metadata,
+                                    database_id,
+                                    &targets[index],
+                                    index,
+                                    blocked_targets,
+                                    &format!("{statement}; {error}"),
+                                    Some(&source),
+                                )?;
+                                continue;
+                            }
+                        }
                         targets[index].source = source;
                         let probe_json = live_probe_json(metadata, database_id, &refreshed)?;
                         metadata.refresh_database_probe_json(

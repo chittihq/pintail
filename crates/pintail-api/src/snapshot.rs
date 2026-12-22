@@ -1433,10 +1433,17 @@ fn columns_equivalent(
 ) -> bool {
     stored.len() == fresh.len()
         && stored.iter().zip(fresh).all(|(left, right)| {
+            // The character set and collation decide how text is decoded
+            // and compared, and the ordinal where a column sits among ones
+            // the mirror does not hold: a copy that kept the stored ones
+            // read the source's new bytes with the old description.
             left.name.eq_ignore_ascii_case(&right.name)
                 && left.mysql_column_type == right.mysql_column_type
                 && left.pintail_type == right.pintail_type
                 && left.nullable == right.nullable
+                && left.character_set == right.character_set
+                && left.collation == right.collation
+                && left.ordinal == right.ordinal
         })
 }
 
