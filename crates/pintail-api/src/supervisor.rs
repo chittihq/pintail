@@ -665,7 +665,11 @@ fn report_reached_source(
     }
     crate::controls::forget_copy_outages(&database.id);
     let read = state.metadata().map_err(display).and_then(|metadata| {
-        let tables = IncompleteTables::of(&metadata, database).map_err(display)?;
+        // As the cycle left it: a table it copied can have made others wait
+        // for a repair that the probe before it knew no reason for.
+        let now = metadata.database(&database.id).map_err(display)?;
+        let now = now.ok_or_else(|| "the database is gone".to_owned())?;
+        let tables = IncompleteTables::of(&metadata, &now).map_err(display)?;
         let age = checkpoint_age(&metadata, &database.id).map_err(display)?;
         Ok((tables, age))
     });
@@ -2350,6 +2354,37 @@ mod tests {
         assert!(OUTAGES.take(&id).is_none(), "nothing is kept of it");
         assert!(superseded(&node.state, &last));
     }
+
+    /// The cycle that ends an outage can copy a parent, and leave a child owed
+    /// a repair that the probe it began with knew no reason for.
+    #[tokio::test]
+    async fn an_outage_is_not_over_while_a_repair_its_cycle_brought_is_owed() {
+        let node = Node::new().await;
+        let id = node.database(&node.admin, "shop").await;
+        let mut metadata = node.metadata();
+        stream_baskets(&metadata, &id);
+        let store = |rule: &str| {
+            let probe = serde_json::to_string(&baskets(rule)).expect("probe");
+            node.metadata()
+                .refresh_database_probe_json(&id, &probe, NOW)
+                .expect("stored");
+        };
+        store("RESTRICT");
+        let started_on = metadata.database(&id).unwrap().unwrap();
+        let now = std::time::Instant::now();
+        OUTAGES.source_unavailable(&id, "cdc.reconnect", "refused", now, Duration::MAX);
+        store("CASCADE");
+        metadata
+            .queue_cascade_sweep(&id, "baskets", vec!["basket_lines".to_owned()])
+            .expect("owed");
+        let outcome = CycleOutcome {
+            watermark: Watermark::Reached,
+            ..CycleOutcome::default()
+        };
+        report_reached_source(&node.state, &started_on, now, &outcome);
+        assert!(OUTAGES.take(&id).is_some(), "it still catches up");
+    }
+
     /// A first copy that stored its position and finished every table but
     /// never handed off is resumed at restart; one that handed off, or never
     /// captured a position, is left alone.
