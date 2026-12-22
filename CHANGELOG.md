@@ -127,6 +127,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   or by a drop and an add. It is now adopted in place only when the table's
   columns are still where the statement left them, and copied again
   otherwise. On MariaDB a DECIMAL narrowed and widened back is noticed too.
+- A source that requires TLS (`require_ssl=true`) can be mirrored. The first
+  encrypted connection panicked, in every release so far.
+- Rows a cascade deleted at the source are removed after their parent table
+  is recopied; they could stay for good.
 - Renaming a key or indexed column copies the table again instead of failing
   its reads, and swapping two names in one `RENAME COLUMN` no longer stops
   the database's stream.

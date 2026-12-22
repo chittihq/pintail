@@ -1083,6 +1083,10 @@ but may be wrong.
   with different data, so it copies rather than risk a change losing to the
   stored row it replaces.
 
+- A source's TLS certificate is checked only against public authorities. One
+  signed by a private authority needs `verify_ca=false`, which also turns off
+  the host name check.
+
 - In file-position mode, which every MariaDB source uses, a failover to
   another server is not detected: positions from the two servers are compared
   as if they were one log, so `caught_up` can be claimed wrongly after one.
