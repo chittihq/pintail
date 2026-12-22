@@ -823,7 +823,24 @@ fn catalogue_shows(written: &str, column: &SourceColumn) -> bool {
     if expression != column.default_generated {
         return false;
     }
+    // A bit or hex literal is a number on a number column, printed in the
+    // column's form; on any other column it is bytes, and 0x0001 and 0x01
+    // are different values. There the spelling is compared.
+    let numeric = matches!(
+        column.mysql_data_type.to_ascii_lowercase().as_str(),
+        "bit"
+            | "tinyint"
+            | "smallint"
+            | "mediumint"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "decimal"
+            | "float"
+            | "double"
+    );
     if !expression
+        && numeric
         && let (Some(declared), Some(shown)) = (literal_number(written), literal_number(printed))
     {
         return declared == shown;
@@ -861,6 +878,14 @@ fn same_expression(written: &str, printed: &str) -> bool {
             "_utf8mb4", "_utf8mb3", "_utf8", "_latin1", "_binary", "_ascii",
         ] {
             text = text.replace(introducer, "");
+        }
+        // A string literal with an introducer keeps its quotes in the
+        // statement; the catalogue prints the bare text.
+        if let Some(inner) = text
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+        {
+            text = inner.to_owned();
         }
         text.retain(|character| {
             !character.is_whitespace() && character != '\\' && character != '`'
@@ -900,6 +925,68 @@ fn same_expression(written: &str, printed: &str) -> bool {
         depth == 0
     }
     canonical(written) == canonical(printed)
+}
+
+#[cfg(test)]
+mod catalogue_default_tests {
+    use super::catalogue_shows;
+    use pintail_probe::{DeclaredColumn, SourceColumn, declared_column};
+
+    fn column(data_type: &str, column_type: &str, default: &str, generated: bool) -> SourceColumn {
+        let mut column = declared_column(&DeclaredColumn {
+            ordinal: 1,
+            name: "v",
+            data_type,
+            column_type,
+            numeric_precision: None,
+            numeric_scale: None,
+            datetime_precision: None,
+            nullable: true,
+            collation: None,
+        })
+        .expect("declared column");
+        column.default_value = Some(default.to_owned());
+        column.default_generated = generated;
+        column
+    }
+
+    #[test]
+    fn a_default_is_shown_by_the_catalogue_in_kind_and_value() {
+        // A number column prints a bit or hex literal as its number.
+        assert!(catalogue_shows(
+            "b'00000001'",
+            &column("bit", "bit(8)", "b'1'", false)
+        ));
+        assert!(catalogue_shows("0x10", &column("int", "int", "16", false)));
+        assert!(catalogue_shows(
+            "b'0'",
+            &column("tinyint", "tinyint", "0", false)
+        ));
+        // Bytes are bytes: 0x0001 is not 0x01.
+        assert!(!catalogue_shows(
+            "0x0001",
+            &column("varbinary", "varbinary(4)", "0x01", false)
+        ));
+        assert!(catalogue_shows(
+            "0x0001",
+            &column("varbinary", "varbinary(4)", "0x0001", false)
+        ));
+        // An expression meets an expression, never its text as a literal.
+        let expression = column(
+            "varchar",
+            "varchar(40)",
+            "concat(_utf8mb4\\'t\\',_utf8mb4\\'x\\')",
+            true,
+        );
+        assert!(catalogue_shows("(CONCAT('t', 'x'))", &expression));
+        let literal = column("varchar", "varchar(40)", "concat('t','x')", false);
+        assert!(!catalogue_shows("(CONCAT('t', 'x'))", &literal));
+        // A literal with an introducer is the text it quotes.
+        assert!(catalogue_shows(
+            "_utf8mb4'x'",
+            &column("varchar", "varchar(5)", "x", false)
+        ));
+    }
 }
 
 #[cfg(test)]
