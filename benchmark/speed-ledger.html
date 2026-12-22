@@ -84,6 +84,7 @@ th[role=button]:hover{color:var(--ink)}
 .badge{display:inline-block;padding:1px 6px;border-radius:9px;font-size:.64rem;font-family:var(--mono)}
 .b-err{background:var(--loss-soft);color:var(--loss)}
 .b-diff{background:var(--ch-soft);color:var(--ch)}
+#changes th.q{white-space:normal}
 @media (max-width:560px){ th.q,td.q{min-width:150px} td.sql{max-width:260px} }
 </style>
 </head>
@@ -102,7 +103,7 @@ th[role=button]:hover{color:var(--ink)}
 
 <section>
   <h2>Analytical suite &mdash; 20M orders</h2>
-  <p>Eight queries, one column per banked release. The headline is Pintail's engine median: the query executed with the settled-result memo off, to 0.1&nbsp;ms. Beneath it, the memo cell (a repeat answered from the memo, in whole milliseconds), the multiple against MySQL on the same host and rows, and ClickHouse's median, which has no memo. Read the engine figure for speed; the multiple against MySQL rests on a one-millisecond reading and moves with MySQL's own host-to-host swings.</p>
+  <p>Eight queries, one column per banked release. The headline is Pintail's engine median: the query executed with the settled-result memo off, to 0.1&nbsp;ms. Beneath it, the memo cell (a repeat answered from the memo, in whole milliseconds up to <code>v0.1.7</code> and to 0.1&nbsp;ms since), the multiple against MySQL on the same host and rows, and ClickHouse's median, which has no memo. Read the engine figure for speed; the multiple against MySQL rests on a memo reading of about a millisecond or less and moves with MySQL's own host-to-host swings.</p>
   <figure>
     <svg class="chart" id="trend" viewBox="0 0 900 240" role="img" aria-label="Sum of the eight engine medians per release, Pintail against ClickHouse"></svg>
     <figcaption>Sum of the eight engine medians per release (log scale). Solid: Pintail, memo off. Dashed: ClickHouse plain MergeTree. Releases without a fresh benchmark of their own are skipped.</figcaption>
@@ -242,7 +243,7 @@ const ems=v=>v==null?"—":(v<10?v.toFixed(1):Math.round(v).toLocaleString())+" 
   BENCH.cols.forEach((col,ci)=>{
     const td=el("td"),e=ENGINE[ci],ch=BENCH.rows.reduce((t,r)=>t+(r.cells[ci]&&r.cells[ci].c!=null?r.cells[ci].c:NaN),0);
     if(e){td.appendChild(el("span","ms",ems(e.reduce((t,v)=>t+v,0))));
-      if(!isNaN(ch))td.appendChild(el("span","x ch","CH "+ch+" ms"));}
+      if(!isNaN(ch))td.appendChild(el("span","x ch","CH "+ems(ch)));}
     else{td.className="na";td.textContent="—";}
     tf.appendChild(td);
   });
@@ -346,7 +347,7 @@ const ems=v=>v==null?"—":(v<10?v.toFixed(1):Math.round(v).toLocaleString())+" 
   const li=BENCH.cols.length-1,eng=ENGINE[li]||[],chs=BENCH.rows.reduce((t,r)=>t+(r.cells[li]?r.cells[li].c:0),0);
   const etot=eng.reduce((t,v)=>t+v,0),ahead=BENCH.rows.filter((r,ri)=>r.cells[li]&&eng[ri]!=null&&eng[ri]<r.cells[li].c).length;
   [["Latest release",latest.release,latest.date],
-   ["Engine, 8 queries",ems(etot),"ClickHouse "+chs+" ms; ahead on "+ahead+" of 8"],
+   ["Engine, 8 queries",ems(etot),"ClickHouse "+ems(chs)+"; ahead on "+ahead+" of 8"],
    ["Corpus vs MySQL",L.ratio+"×","was "+F.ratio+"× on "+F.date],
    ["Corpus vs ClickHouse",L.three.vs_ch+"×","was "+F.three.vs_ch+"×, shared cases only"],
    ["Cases Pintail answered",(CASES.filter(c=>c.ps==="ok").length).toLocaleString()+" / "+CASES.length.toLocaleString(),
