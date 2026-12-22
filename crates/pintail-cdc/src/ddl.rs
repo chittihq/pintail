@@ -1103,12 +1103,13 @@ pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, Cd
         "DROP TABLE",
         "CREATE TABLE",
         "CREATE TEMPORARY TABLE",
+        "CREATE OR REPLACE TABLE",
         "RENAME TABLE",
     ]
     .iter()
     .any(|prefix| normalized.starts_with(prefix))
     {
-        return Ok(ParsedDdl::default());
+        return other_schema_statement(statement, &normalized, database);
     }
     // `ALTER TABLE ... CONVERT TO CHARACTER SET ...` is valid MySQL that
     // sqlparser 0.62 cannot parse, so it arrived here as a hard error and
@@ -1344,6 +1345,12 @@ pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, Cd
                 let Some(table) = table_in_schema(&create.name, database, &mut parsed)? else {
                     continue;
                 };
+                // MariaDB's CREATE OR REPLACE drops the table first.
+                if create.or_replace {
+                    parsed.actions.push(DdlAction::Drop {
+                        table: table.clone(),
+                    });
+                }
                 parsed.actions.push(DdlAction::Create { table });
             }
             Statement::RenameTable(renames) => {
@@ -1387,6 +1394,7 @@ const OBJECTS_WITHOUT_ROWS: &[&str] = &[
     "SPATIAL",
     "INSTANCE",
     "SEQUENCE",
+    "PACKAGE",
     "TEMPORARY",
 ];
 
@@ -2323,10 +2331,7 @@ mod tests {
             assert_eq!(parse_ddl(ddl, "app").unwrap().actions, vec![], "{ddl}");
         }
         // Anything else is not read, so the tables it names are copied.
-        for ddl in [
-            "CREATE PACKAGE pkg AS FUNCTION f RETURN INT; END",
-            "ALTER STUFF events",
-        ] {
+        for ddl in ["CREATE STUFF events (id INT)", "ALTER STUFF events"] {
             assert!(parse_ddl(ddl, "app").is_err(), "{ddl}");
         }
     }
