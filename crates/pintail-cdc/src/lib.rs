@@ -52,7 +52,9 @@ use mysql_async::{
     },
     prelude::Queryable as _,
 };
-use pintail_meta::{CascadeKeyRecord, CdcApplyIntent, MetaStore, SnapshotCheckpointRecord};
+use pintail_meta::{
+    CascadeKeyRecord, CdcApplyIntent, MetaStore, SOURCE_LACKS_TABLE, SnapshotCheckpointRecord,
+};
 use pintail_probe::{
     ProbeReport, RowCounts, SourceFlavor, SourceTable, probe as probe_source, probe_with,
 };
@@ -830,6 +832,7 @@ async fn run_cdc_inner(
                     .recover(
                         error,
                         &mut targets,
+                        &mut target_indexes,
                         &mut blocked_targets,
                         &paused_targets,
                         &mut resnapshot_attempted,
@@ -858,6 +861,7 @@ async fn run_cdc_inner(
                             .recover(
                                 error,
                                 &mut targets,
+                                &mut target_indexes,
                                 &mut blocked_targets,
                                 &paused_targets,
                                 &mut resnapshot_attempted,
@@ -1822,6 +1826,7 @@ async fn run_cdc_inner(
                 .recover(
                     error,
                     &mut targets,
+                    &mut target_indexes,
                     &mut blocked_targets,
                     &paused_targets,
                     &mut resnapshot_attempted,
@@ -1855,6 +1860,7 @@ async fn run_cdc_inner(
                         .recover(
                             error,
                             &mut targets,
+                            &mut target_indexes,
                             &mut blocked_targets,
                             &paused_targets,
                             &mut resnapshot_attempted,
@@ -1931,6 +1937,7 @@ impl AutoResnapshotContext<'_> {
         &self,
         error: CdcError,
         targets: &mut Vec<CdcTarget>,
+        target_indexes: &mut BTreeMap<String, usize>,
         blocked_targets: &mut BTreeSet<usize>,
         paused_targets: &BTreeSet<usize>,
         attempted: &mut bool,
@@ -1949,7 +1956,8 @@ impl AutoResnapshotContext<'_> {
             self.database_id
         );
         let owned_targets = std::mem::take(targets);
-        *targets = resnapshot_targets(
+        let gone;
+        (*targets, gone) = resnapshot_targets(
             self.pool,
             self.metadata_path,
             self.database_id,
@@ -1977,11 +1985,17 @@ impl AutoResnapshotContext<'_> {
         // operator holds still, and then flag it for a second recopy.
         blocked_targets.clear();
         blocked_targets.extend(paused_targets.iter().copied());
+        // As after a DROP: a CREATE that reuses the name is another table.
+        blocked_targets.extend(&gone);
+        target_indexes.retain(|_, index| !gone.contains(index));
         *attempted = true;
         StreamPosition::from_checkpoint(checkpoint, self.report.server.flavor)
     }
 }
 
+/// Copies every target anew. Returns them in the order they came in, which
+/// is what the stream finds them by, and which of them the source no longer
+/// has: those are retired and keep their rows.
 async fn resnapshot_targets(
     pool: &Pool,
     metadata_path: &Path,
@@ -1989,7 +2003,12 @@ async fn resnapshot_targets(
     report: &ProbeReport,
     targets: Vec<CdcTarget>,
     snapshot_options: SnapshotOptions,
-) -> Result<Vec<CdcTarget>, CdcError> {
+) -> Result<(Vec<CdcTarget>, BTreeSet<usize>), CdcError> {
+    let order = targets
+        .iter()
+        .enumerate()
+        .map(|(index, target)| (target.source.name.clone(), index))
+        .collect::<HashMap<_, _>>();
     // The copy below rebuilds every target from the source as it IS, not as
     // it was when the stream started. The position was usually lost because
     // binlogs were purged, and purged binlogs may contain DDL this stream
@@ -1998,6 +2017,18 @@ async fn resnapshot_targets(
     // unstick the stream becomes the thing that keeps it stuck.
     let refreshed = probe_source(pool, &report.database).await?;
     let mut metadata = MetaStore::open(metadata_path)?;
+    // A table whose DROP was purged too. There is nothing to copy, and the
+    // others must not fail for it.
+    let (targets, retired): (Vec<_>, Vec<_>) = targets
+        .into_iter()
+        .partition(|target| find_source_table(&refreshed, &target.source.name).is_some());
+    for target in &retired {
+        let (name, now) = (&target.source.name, Utc::now().to_rfc3339());
+        metadata.mark_table_orphaned(database_id, name, SOURCE_LACKS_TABLE, &now)?;
+        pintail_log::log_info!(
+            "cdc.resnapshot db={database_id} table={name} is retired: {SOURCE_LACKS_TABLE}"
+        );
+    }
     // Before a store is emptied: from here on no table reads as whole, and a
     // database that was paused meanwhile keeps all of its rows.
     metadata.begin_resnapshot(database_id, &Utc::now().to_rfc3339())?;
@@ -2066,14 +2097,19 @@ async fn resnapshot_targets(
         &table_names,
         &Utc::now().to_rfc3339(),
     )?;
-    snapshot
+    let place = |target: &CdcTarget| order.get(&target.source.name).copied();
+    let gone = retired.iter().filter_map(place).collect();
+    let mut targets = snapshot
         .targets
         .into_iter()
         .map(|target| {
             let source = target.source().clone();
             CdcTarget::new(source, target.into_store())
         })
-        .collect()
+        .chain(retired.into_iter().map(Ok))
+        .collect::<Result<Vec<_>, _>>()?;
+    targets.sort_by_key(place);
+    Ok((targets, gone))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

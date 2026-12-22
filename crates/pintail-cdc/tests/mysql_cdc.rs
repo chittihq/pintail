@@ -1491,6 +1491,46 @@ async fn a_renamed_table_is_known_until_its_drop_is_read() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// The log that dropped a table is purged with the position, and the copy that
+/// is to put the others right has nothing to read under its name.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_purge_recovery_goes_on_without_a_table_that_is_gone() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (pool, report, targets) = streamed(
+        &mysql,
+        workspace.path(),
+        "CREATE TABLE a_gone (id INT PRIMARY KEY); CREATE TABLE stays (id INT PRIMARY KEY);\
+         INSERT INTO a_gone VALUES (1), (2); INSERT INTO stays VALUES (1);",
+    )
+    .await;
+    mysql
+        .query_batch("DROP TABLE a_gone; INSERT INTO stays VALUES (2); FLUSH BINARY LOGS;")
+        .expect("drop");
+    let active = mysql.query_batch("SHOW BINARY LOG STATUS;").expect("log");
+    let active = active.split_whitespace().next().expect("file").to_owned();
+    mysql
+        .query_batch(&format!("PURGE BINARY LOGS TO '{active}';"))
+        .expect("purge");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let recovered = finite_catch_up(&pool, &metadata_path, &report, targets).await;
+    let targets = recovered.expect("the recovery").targets;
+    let rows = |targets: &[CdcTarget], name: &str| {
+        let rows = cdc_target(targets, name).store().snapshot().scan();
+        rows.expect("scan").len()
+    };
+    assert_eq!((rows(&targets, "stays"), rows(&targets, "a_gone")), (2, 2));
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let standing = metadata.tables(DATABASE_ID).expect("tables");
+    let standing = standing
+        .iter()
+        .map(|table| (table.name.as_str(), table.orphaned_at.is_some()))
+        .collect::<Vec<_>>();
+    assert_eq!(standing, [("a_gone", true), ("stays", false)]);
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn find<'a>(report: &'a ProbeReport, name: &str) -> &'a pintail_probe::SourceTable {
     let mut tables = report.tables.iter();
     tables.find(|table| table.name == name).expect(name)
