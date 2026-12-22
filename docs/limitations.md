@@ -947,6 +947,10 @@ stays readable as a list of things to fix.
   carry it): the next poll finds the old name gone and retires it, and the
   next probe that is stored adopts the new name as a table the source
   added and copies it afresh.
+- In polling mode a table that is new at the source is not mirrored by
+  itself. The next probe that is stored brings it in: an operator's, or the
+  one that a copy takes. It is copied after the poll that follows, or up to
+  ten minutes later when tables were brought in this way just before.
 - In polling mode a table that is dropped and made again between two polls is
   read as the same table with other rows. One that a poll found gone is
   copied again at the next reconciliation after it is back, and answers with
