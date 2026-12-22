@@ -22,6 +22,7 @@
 /// Run: `bun run tests/e2e/migrations.ts`. `PINTAIL_E2E_BINARY` points it at an
 /// already-built binary, which is how one source container serves a before and
 /// after comparison of the same cases.
+import { Database } from 'bun:sqlite'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -2311,11 +2312,58 @@ async function sourceRow(statement: string): Promise<string> {
   return ((await mysqlRows(statement))[0] ?? []).map(sourceValue).join('|')
 }
 
-/// Compares one table against the source until they agree or the window runs
-/// out, and returns the surviving difference.
+/// A log position ordered within one server's log: a log's number outgrows
+/// its zero padding, and only the longer name is then the later one.
+type LogPosition = [number, string, number]
+
+function laterOrSame(left: LogPosition, right: LogPosition): boolean {
+  for (const index of [0, 1, 2] as const) {
+    if (left[index] !== right[index]) return left[index] > right[index]
+  }
+  return true
+}
+
+/// The end of the source's log now.
+async function sourceLogEnd(): Promise<LogPosition | undefined> {
+  for (const statement of ['SHOW BINARY LOG STATUS', 'SHOW MASTER STATUS']) {
+    try {
+      const [row] = await mysqlRows(statement)
+      if (row) return [String(row[0]).length, String(row[0]), Number(row[1])]
+    } catch {
+      // The other spelling.
+    }
+  }
+  return undefined
+}
+
+/// Where the mirror's stream has durably read to, from its own metadata.
+function streamPosition(): LogPosition | undefined {
+  const meta = new Database(join(pintailDataDir, 'pintail-meta.db'), { readonly: true })
+  try {
+    const row = meta
+      .query('SELECT binlog_file, binlog_pos FROM checkpoints WHERE db_id = ?1')
+      .get(databaseId) as { binlog_file: string | null; binlog_pos: number | null } | null
+    if (!row?.binlog_file || row.binlog_pos === null) return undefined
+    return [row.binlog_file.length, row.binlog_file, row.binlog_pos]
+  } catch {
+    return undefined
+  } finally {
+    meta.close()
+  }
+}
+
+/// Compares one table against the source until they agree, and returns the
+/// surviving difference. The window counts from the moment the stream has
+/// read past everything the source held when the check began: before that,
+/// the check waits as long as the stream keeps moving, so a slow host is no
+/// failure, and fails once it has stood still for a window, so a stopped
+/// stream is one.
 async function converge(table: string, columns: string, deadlineMs = CONVERGE_MS): Promise<string | undefined> {
   const statement = `SELECT ${columns} FROM ${table} ORDER BY id`
-  const deadline = Date.now() + deadlineMs
+  const target = await sourceLogEnd()
+  let passedAt: number | undefined = target ? undefined : Date.now()
+  let seen = streamPosition()
+  let movedAt = Date.now()
   let last: string | undefined = 'never compared'
   for (;;) {
     const expected = await mysqlRows(statement)
@@ -2325,7 +2373,17 @@ async function converge(table: string, columns: string, deadlineMs = CONVERGE_MS
     } catch (error) {
       last = String(error)
     }
-    if (Date.now() > deadline) return last
+    const now = Date.now()
+    const position = streamPosition()
+    if (position && (!seen || !laterOrSame(seen, position))) {
+      seen = position
+      movedAt = now
+    }
+    if (passedAt === undefined && position && target && laterOrSame(position, target)) passedAt = now
+    if (passedAt !== undefined && now > passedAt + deadlineMs) return last
+    if (passedAt === undefined && now > movedAt + deadlineMs) {
+      return `${last} (the stream stood still at ${seen?.[1]}:${seen?.[2]} before ${target?.[1]}:${target?.[2]})`
+    }
     await Bun.sleep(1000)
   }
 }
