@@ -1044,6 +1044,9 @@ stays readable as a list of things to fix.
   stream - the runner's connections fail before the binlog event could be
   read - so no table is orphaned and the replica keeps serving the retained
   rows as current until an operator acts.
+- A partition statement that moves rows (DROP, TRUNCATE, EXCHANGE, DISCARD
+  or IMPORT PARTITION) copies the whole table again: the mirror keeps no
+  partitions of its own.
 
 ## HTTP API and dashboard
 

@@ -25,6 +25,7 @@ const ROTATE_EVENT: u8 = 0x04;
 const FORMAT_DESCRIPTION_EVENT: u8 = 0x0f;
 mod fence;
 mod gtid;
+mod head;
 mod narrowing;
 mod rowimage;
 mod shape;
@@ -71,7 +72,7 @@ use serde_json::json;
 use thiserror::Error;
 
 use crate::{
-    ddl::{AlterKind, DdlAction, parse_ddl},
+    ddl::{AlterKind, DdlAction},
     decoder::{RowAlignment, UnknownColumn, decode_row, image_ordinals, insert_key, physical_key},
     fence::{EventPlace, Fence, Fences},
     gtid::MysqlGtidSet,
@@ -1660,7 +1661,11 @@ async fn run_cdc_inner(
                     // naming it, so this misses none, and over-quarantining
                     // costs a resync rather than a wrong answer - and the
                     // stream moves on.
-                    let parsed = match parse_ddl(&statement, &report.database) {
+                    let parsed = match ddl::parse_ddl_in(
+                        &statement,
+                        &report.database,
+                        &query.schema(),
+                    ) {
                         Ok(parsed) => parsed,
                         Err(error) => {
                             pintail_log::log_error!(
@@ -1703,8 +1708,11 @@ async fn run_cdc_inner(
                             // and the repair copies it from a fresh probe - which
                             // reads the source's own catalogue, not this text.
                             if !named_any
-                                && let Some(table) =
-                                    created_table_name(&statement, &report.database)
+                                && let Some(table) = created_table_name(
+                                    &statement,
+                                    &report.database,
+                                    &query.schema(),
+                                )
                             {
                                 // A dropped table of the same name gives it up, as
                                 // it does to a readable CREATE: left in place, the
@@ -2711,6 +2719,8 @@ async fn apply_ddl_actions(
                     )?;
                     continue;
                 };
+                // A DROP INDEX is checked as the ALTER it is.
+                let as_alter = ddl::index_drop_as_alter(statement);
                 if refuse_unless_statement_left(
                     pool,
                     &report.database,
@@ -3454,64 +3464,19 @@ fn find_source_table<'a>(report: &'a ProbeReport, table: &str) -> Option<&'a Sou
 /// statement's head without parsing the rest - for a CREATE the parser
 /// rejects. `None` for any other statement, a temporary table (which row
 /// events never carry), or a table in another schema.
-fn created_table_name(statement: &str, database: &str) -> Option<String> {
-    fn word<'a>(text: &mut &'a str) -> Option<&'a str> {
-        *text = text.trim_start();
-        let end = text
-            .find(|ch: char| ch.is_whitespace() || ch == '(')
-            .unwrap_or(text.len());
-        let (head, tail) = text.split_at(end);
-        *text = tail;
-        (!head.is_empty()).then_some(head)
+fn created_table_name(statement: &str, database: &str, session: &str) -> Option<String> {
+    let tokens = head::Tokens::of(statement);
+    if let Some(statement) = tokens.after_set_statement(statement) {
+        return created_table_name(statement, database, session);
     }
-    fn identifier(text: &str) -> String {
-        text.strip_prefix('`')
-            .and_then(|inner| inner.strip_suffix('`'))
-            .map_or_else(|| text.to_owned(), |inner| inner.replace("``", "`"))
-    }
-    let mut rest = statement;
-    if !word(&mut rest)?.eq_ignore_ascii_case("create") {
+    let head = tokens.head();
+    if head.verb != "CREATE" || head.object != "TABLE" || head.temporary {
         return None;
     }
-    let mut next = word(&mut rest)?;
-    // MariaDB's CREATE OR REPLACE makes a table as a CREATE does.
-    if next.eq_ignore_ascii_case("or") {
-        if !word(&mut rest)?.eq_ignore_ascii_case("replace") {
-            return None;
-        }
-        next = word(&mut rest)?;
-    }
-    if next.eq_ignore_ascii_case("temporary") {
-        return None;
-    }
-    if !next.eq_ignore_ascii_case("table") {
-        return None;
-    }
-    next = word(&mut rest)?;
-    if next.eq_ignore_ascii_case("if") {
-        word(&mut rest)?;
-        word(&mut rest)?;
-        next = word(&mut rest)?;
-    }
-    // `schema.table`, either part optionally quoted; a quoted part may hold
-    // a dot, so the split is at a dot outside backticks.
-    let mut quoted = false;
-    let split = next.char_indices().find_map(|(at, ch)| {
-        if ch == '`' {
-            quoted = !quoted;
-        }
-        (ch == '.' && !quoted).then_some(at)
-    });
-    let table = match split {
-        Some(at) => {
-            if !identifier(&next[..at]).eq_ignore_ascii_case(database) {
-                return None;
-            }
-            identifier(&next[at + 1..])
-        }
-        None => identifier(next),
-    };
-    (!table.is_empty()).then_some(table)
+    head.names
+        .first()
+        .filter(|name| name.in_database(database, session) && !name.table.is_empty())
+        .map(|name| name.table.clone())
 }
 
 fn statement_names_table(statement: &str, table: &str) -> bool {
@@ -7278,7 +7243,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_create_still_names_its_table() {
-        let name = |sql: &str| super::created_table_name(sql, "app");
+        let name = |sql: &str| super::created_table_name(sql, "app", "");
         assert_eq!(
             name("CREATE TABLE t2 (\n  fld1 int(6) unsigned zerofill) charset utf8mb4"),
             Some("t2".to_owned())
@@ -7304,6 +7269,17 @@ mod tests {
         );
         assert_eq!(name("ALTER TABLE t2 ADD COLUMN b int"), None);
         assert_eq!(name("CREATE INDEX i ON t2 (a)"), None);
+        // As MariaDB logs a CREATE OR REPLACE its client wrote that way.
+        assert_eq!(
+            name("CREATE /*M!100005 OR REPLACE */ TABLE t6 (a int)"),
+            Some("t6".to_owned())
+        );
+        assert_eq!(name("CREATE TABLE`t7`(a int)"), Some("t7".to_owned()));
+        assert_eq!(
+            super::created_table_name("CREATE TABLE t8 (a int)", "app", "other"),
+            None,
+            "made in another database's session"
+        );
     }
 
     /// Which tables an unreadable DDL quarantines. Saying yes too often
