@@ -50,7 +50,7 @@ const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 const FUZZ_MYSQL_BATCH_CASES: usize = 1_000;
 /// Generated parametric loops + hand-written edges + typed multi-table diversify cases.
 /// Prefer `bun run scripts/oracle-coverage.ts` over this count when judging diversity.
-const EXPECTED_CASES: usize = 4438;
+const EXPECTED_CASES: usize = 4440;
 /// orders.status declaration order - deliberately disagrees with the
 /// alphabetical order at every adjacent pair.
 const ENUM_LABELS: [&str; 5] = ["pending", "processing", "shipped", "delivered", "cancelled"];
@@ -2137,6 +2137,17 @@ fn hand_written_cases() -> Vec<OracleCase> {
             "json comparison",
             "SELECT id FROM events \
              ORDER BY JSON_EXTRACT(CONCAT('{\"n\":', id * 7 % 5, '}'), '$.n'), id",
+        ),
+        // The written form decides a truth value beside JSON, not the shape
+        // it binds to: `x IS TRUE` and `a <=> b` are JSON booleans, a
+        // COALESCE written out to the same shape is an integer.
+        ordered(
+            "json comparison",
+            "SELECT id, JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (user_id > 2 IS TRUE), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (user_id > 2 IS FALSE), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (meta IS NOT NULL IS NOT TRUE), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (user_id IS NOT FALSE) FROM orders ORDER BY id",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = COALESCE((meta IS NULL AND meta IS NULL) OR id = user_id, FALSE), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = (id <=> user_id), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') = ISNULL(meta), JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', IF(id % 3 = 1, 'false', '1')), '}'), '$.f') IN (user_id > 2 IS TRUE, 0) FROM orders ORDER BY id",
         ),
         // JSON compared with a truth value: TRUE, FALSE and every predicate
         // are JSON booleans, a BOOLEAN column and IF/COALESCE over truth

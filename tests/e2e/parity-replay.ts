@@ -165,6 +165,10 @@ for (const profile of profiles) {
       ['SELECT CAST(? AS DECIMAL(20,3))', ['1.005']], ['SELECT HEX(?)', [Buffer.from([0,255,254])]],
       ['SELECT id,frac FROM bounds WHERE id=?', [5]], ['SELECT CAST(? AS DATETIME(6))', ['2024-02-29 23:59:59.999999']],
       ['SELECT id FROM bounds ORDER BY id LIMIT ?', [2]],
+      // A text parameter keeps its text after a name that spells a pagination keyword.
+      ['SELECT id AS offset, ? AS code FROM bounds ORDER BY id', ['001']],
+      // A text LIMIT or OFFSET is the count MySQL reads from it.
+      ['SELECT id FROM bounds ORDER BY id LIMIT ? OFFSET ?', [' 2 ', '1abc']],
       // A bound JSON path beside a truth value: the value compares as a JSON boolean.
       ["SELECT status, SUM(JSON_EXTRACT(CONCAT('{\"f\":', IF(id % 3 = 0, 'true', id % 2), '}'), ?) = TRUE) FROM orders GROUP BY status ORDER BY status", ['$.f']],
       ["SELECT id FROM orders WHERE JSON_EXTRACT(meta, ?) IN (?, 0) ORDER BY id", ['$.score', null]],
