@@ -1,4 +1,11 @@
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
+};
+
+use anyhow::Context as _;
 
 use axum::{
     Extension, Json,
@@ -7,15 +14,15 @@ use axum::{
 };
 use chrono::Utc;
 use pintail_backup::{
-    BackupSource, S3Destination, SourceSegment, SourceTable, build_s3, create_backup,
-    load_manifest, restore_backup, validate_prefix,
+    BackupSource, S3Destination, SegmentCheck, SourceSegment, SourceTable, build_s3,
+    create_backup_checked, load_manifest, restore_backup, validate_prefix,
 };
 use pintail_meta::{
     BackupConfigRecord, BackupRecord, NewBackup, NewBackupConfig, RestoredCheckpoint,
     RestoredDatabase, RestoredSchemaVersion, RestoredTable, TableRecord,
 };
 use pintail_probe::ProbeReport;
-use pintail_store::{StoreOptions, TableSnapshot, TableStore};
+use pintail_store::{BackupSegment, StoreOptions, TableSnapshot, TableStore};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -761,7 +768,11 @@ async fn run_backup_job(
     };
     drop(metadata);
 
-    let (tables, _pins) = pinned_tables(state, database_id, &report, &records, &control)?;
+    let PinnedTables {
+        tables,
+        pins: _pins,
+        segments,
+    } = pinned_tables(state, database_id, &report, &records, &control)?;
     let source = BackupSource {
         database_id: database_id.to_owned(),
         backup_id: backup_id.to_owned(),
@@ -769,10 +780,72 @@ async fn run_backup_job(
         control_plane: serde_json::to_value(control).map_err(ApiError::internal)?,
         tables,
     };
-    let (_, summary) = create_backup(object_store, &config.prefix, source, parent.as_ref())
-        .await
-        .map_err(unavailable)?;
+    let (_, summary) = create_backup_checked(
+        object_store,
+        &config.prefix,
+        source,
+        parent.as_ref(),
+        segment_check(segments),
+    )
+    .await
+    .map_err(unavailable)?;
     Ok(summary)
+}
+
+/// The tables a backup copies, each pinned at one generation.
+#[derive(Default)]
+struct PinnedTables {
+    tables: Vec<SourceTable>,
+    /// Keeps the segments from being reclaimed while they are copied.
+    pins: Vec<TableSnapshot>,
+    segments: HashMap<PathBuf, BackupSegment>,
+}
+
+impl PinnedTables {
+    fn pin(
+        &mut self,
+        name: &str,
+        directory_name: String,
+        mut store: TableStore,
+    ) -> Result<(), ApiError> {
+        store.flush().map_err(unavailable)?;
+        let snapshot = store.snapshot();
+        let artifacts = snapshot.backup_artifacts().map_err(ApiError::internal)?;
+        let segments = artifacts
+            .segments()
+            .iter()
+            .map(|segment| SourceSegment {
+                file_name: segment.file_name().to_owned(),
+                path: segment.path().to_path_buf(),
+            })
+            .collect();
+        self.segments.extend(
+            artifacts
+                .segments()
+                .iter()
+                .map(|segment| (segment.path().to_path_buf(), segment.clone())),
+        );
+        self.tables.push(SourceTable {
+            name: name.to_owned(),
+            directory_name,
+            manifest: artifacts.manifest().to_vec(),
+            segments,
+        });
+        self.pins.push(snapshot);
+        Ok(())
+    }
+}
+
+/// Has every segment a backup copies read in full and held to its own
+/// checksums. Opening the table does not do that: it checks no block, and
+/// passes over a file it checked before.
+fn segment_check(segments: HashMap<PathBuf, BackupSegment>) -> SegmentCheck {
+    Arc::new(move |path| {
+        let segment = segments
+            .get(path)
+            .with_context(|| format!("{} was not pinned for this backup", path.display()))?;
+        Ok(segment.check()?)
+    })
 }
 
 fn pinned_tables(
@@ -781,7 +854,7 @@ fn pinned_tables(
     report: &ProbeReport,
     records: &[TableRecord],
     control: &ControlPlane,
-) -> Result<(Vec<SourceTable>, Vec<TableSnapshot>), ApiError> {
+) -> Result<PinnedTables, ApiError> {
     let history_by_name = control
         .tables
         .iter()
@@ -796,8 +869,7 @@ fn pinned_tables(
         .join("databases")
         .join(database_id)
         .join("tables");
-    let mut tables = Vec::new();
-    let mut pins = Vec::new();
+    let mut pinned = PinnedTables::default();
     for source in &report.tables {
         if !by_name.contains_key(&source.name.to_ascii_lowercase()) {
             continue;
@@ -820,7 +892,7 @@ fn pinned_tables(
             source.columns =
                 serde_json::from_str(&record.columns_json).map_err(ApiError::internal)?;
         }
-        let mut store = TableStore::open(
+        let store = TableStore::open(
             &directory,
             source
                 .table_schema_with_version(version)
@@ -828,26 +900,9 @@ fn pinned_tables(
             StoreOptions::default(),
         )
         .map_err(unavailable)?;
-        store.flush().map_err(unavailable)?;
-        let snapshot = store.snapshot();
-        let artifacts = snapshot.backup_artifacts().map_err(ApiError::internal)?;
-        let segments = artifacts
-            .segments()
-            .iter()
-            .map(|segment| SourceSegment {
-                file_name: segment.file_name().to_owned(),
-                path: segment.path().to_path_buf(),
-            })
-            .collect();
-        tables.push(SourceTable {
-            name: source.name.clone(),
-            directory_name,
-            manifest: artifacts.manifest().to_vec(),
-            segments,
-        });
-        pins.push(snapshot);
+        pinned.pin(&source.name, directory_name, store)?;
     }
-    Ok((tables, pins))
+    Ok(pinned)
 }
 
 fn control_plane(
@@ -1133,6 +1188,78 @@ pub(crate) fn restored_data_age(
     }
     let created = chrono::DateTime::parse_from_rfc3339(created_at?).ok()?;
     u64::try_from(now.signed_duration_since(created).num_seconds().max(0)).ok()
+}
+
+#[cfg(test)]
+mod segment_check_tests {
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory};
+    use pintail_types::{Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchema, Value};
+
+    use super::*;
+
+    fn open(directory: &std::path::Path) -> TableStore {
+        let schema = TableSchema::new(1, vec![Column::new(1, "note", DataType::Utf8, false)])
+            .expect("schema");
+        TableStore::open(directory, schema, StoreOptions::default()).expect("store")
+    }
+
+    /// A backup of a table whose lock the process has held since it checked
+    /// the segments, so opening it looks at none of them.
+    async fn back_up(directory: &std::path::Path, to: &Arc<dyn ObjectStore>) -> anyhow::Result<()> {
+        let mut pinned = PinnedTables::default();
+        pinned
+            .pin("notes", "table-notes".to_owned(), open(directory))
+            .expect("the open passes over the files it checked before");
+        let source = BackupSource {
+            database_id: "db".to_owned(),
+            backup_id: "backup".to_owned(),
+            parent_id: None,
+            control_plane: serde_json::json!({}),
+            tables: pinned.tables,
+        };
+        let check = segment_check(pinned.segments);
+        create_backup_checked(Arc::clone(to), "backups", source, None, check).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_backup_refuses_a_segment_damaged_since_the_table_was_opened() {
+        pintail_store::retain_writer_locks();
+        let scratch = tempfile::tempdir().expect("scratch");
+        let mut store = open(scratch.path());
+        for id in 0..3 {
+            let key = PrimaryKey::new(vec![KeyPart::UInt64(id)]).expect("key");
+            let note = Value::Utf8("a note of some length".repeat(20));
+            store
+                .ingest(vec![StoredRow::new(key, vec![note], 1, false)])
+                .expect("ingest");
+            store.flush().expect("flush");
+        }
+        let snapshot = store.snapshot();
+        let artifacts = snapshot.backup_artifacts().expect("artifacts");
+        drop(store);
+        drop(open(scratch.path()));
+
+        let segment = &artifacts.segments()[1];
+        let whole = std::fs::read(segment.path()).expect("segment");
+        let mut flipped = whole.clone();
+        // In a block, which only its own checksum covers.
+        flipped[whole.len() / 3] ^= 1;
+        for damaged in [&whole[..whole.len() / 2], &flipped] {
+            std::fs::write(segment.path(), damaged).expect("damage");
+            let to: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let refused = back_up(scratch.path(), &to).await.expect_err("refused");
+            assert!(
+                refused.to_string().contains(segment.file_name()),
+                "{refused}"
+            );
+            let manifest = object_store::path::Path::from("backups/db/backup/backup.json");
+            assert!(to.head(&manifest).await.is_err(), "no backup is published");
+        }
+        std::fs::write(segment.path(), &whole).expect("repair");
+        let to: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        back_up(scratch.path(), &to).await.expect("a whole table");
+    }
 }
 
 #[cfg(test)]

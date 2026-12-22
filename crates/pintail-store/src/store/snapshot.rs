@@ -118,7 +118,7 @@ pub struct GroupedFoldSpan {
 }
 
 /// Immutable files pinned by a reader snapshot for native backup.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct BackupArtifacts {
     generation: u64,
     manifest: Vec<u8>,
@@ -146,10 +146,11 @@ impl BackupArtifacts {
 }
 
 /// One immutable storage segment pinned for backup.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct BackupSegment {
     file_name: String,
     path: PathBuf,
+    entry: segment::SegmentMeta,
 }
 
 impl BackupSegment {
@@ -163,6 +164,18 @@ impl BackupSegment {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Reads the whole file and checks it against the checksums it carries
+    /// and the manifest entry it was pinned under. An open does not vouch
+    /// for that: it checks no block, and passes over a file it checked
+    /// before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the file when it is missing or damaged.
+    pub fn check(&self) -> Result<(), StoreError> {
+        segment::check_every_byte(&self.path, &self.entry)
     }
 }
 
@@ -535,6 +548,7 @@ impl TableSnapshot {
             .map(|segment| BackupSegment {
                 file_name: segment.file_name.clone(),
                 path: self.directory.join(&segment.file_name),
+                entry: segment.clone(),
             })
             .collect();
         Ok(BackupArtifacts {

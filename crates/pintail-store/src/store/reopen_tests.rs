@@ -484,6 +484,49 @@ fn a_file_found_bad_is_refused_by_every_open_after() {
     assert_eq!(open_reader().unwrap().scan().unwrap().len(), 6);
 }
 
+/// The check a backup makes: every part of the file, in every format the
+/// store reads, one damaged byte anywhere in it, and nothing trusted from
+/// an earlier look.
+#[test]
+fn a_whole_file_check_finds_a_byte_changed_anywhere() {
+    for version in 1..=segment::CURRENT_FORMAT_VERSION {
+        let scratch = tempfile::tempdir().unwrap();
+        segment::write_format_version_for_test(version);
+        let mut table = open(scratch.path());
+        table.ingest(rows(0..40, &"text ".repeat(9))).unwrap();
+        table.flush().unwrap();
+        segment::write_format_version_for_test(segment::CURRENT_FORMAT_VERSION);
+        let artifacts = table.snapshot().backup_artifacts().unwrap();
+        let [pinned] = artifacts.segments() else {
+            panic!("one segment");
+        };
+        pinned.check().unwrap();
+        let whole = std::fs::read(pinned.path()).unwrap();
+        let mut missed = Vec::new();
+        for place in 0..whole.len() {
+            let mut bytes = whole.clone();
+            bytes[place] ^= 1;
+            std::fs::write(pinned.path(), &bytes).unwrap();
+            if pinned.check().is_ok() {
+                missed.push(place);
+            }
+        }
+        // Before version 4 nothing covers the header's counts and the
+        // column descriptors' types.
+        if version >= 4 {
+            assert_eq!(missed, [0_usize; 0], "version {version}");
+        } else {
+            assert!(missed.len() < 60, "version {version}: {missed:?}");
+        }
+        for length in [0, 17, whole.len() / 2, whole.len() - 1] {
+            std::fs::write(pinned.path(), &whole[..length]).unwrap();
+            assert!(pinned.check().is_err());
+        }
+        std::fs::write(pinned.path(), &whole).unwrap();
+        pinned.check().unwrap();
+    }
+}
+
 /// Has `replacement` take the place of `live` in the middle of this
 /// thread's next open, once it has read the manifest and before the log.
 fn swap_before_the_log(live: &Path, replacement: &Path, announced: bool) {

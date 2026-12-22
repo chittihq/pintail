@@ -2855,37 +2855,11 @@ fn verify_in(
     // so one that is refused stays unproven: every open looks at it, not
     // only the one that found it.
     meta.set_verified(None);
-    let (footer, footer_offset, header) = read_verified_footer(&path)?;
-    if &header[..MAGIC.len()] != MAGIC {
-        return Err(corrupt(&path, 0, "invalid segment header"));
-    }
-    if !format_version_supported(header[MAGIC.len()]) {
-        return Err(unsupported_format(&path, header[MAGIC.len()]));
-    }
-    let layout = parse_footer_body(&path, &footer, footer_offset, meta, header[MAGIC.len()])?;
-    if let Some(expected) = layout.descriptor_digest {
-        verify_descriptors(&path, &layout.column_offsets, expected)?;
-    }
-    let segment_schema_version = u32::from_le_bytes(
-        header[6..10]
-            .try_into()
-            .map_err(|_| corrupt(&path, 6, "invalid schema version"))?,
-    );
-    if segment_schema_version > schema.version() {
+    let checked = check_footer(&path, meta)?;
+    if checked.schema_version > schema.version() {
         return Err(StoreError::SchemaMismatch {
             expected_version: schema.version(),
-            actual_version: segment_schema_version,
-        });
-    }
-    let segment_fingerprint = u64::from_le_bytes(
-        header[10..18]
-            .try_into()
-            .map_err(|_| corrupt(&path, 10, "invalid schema fingerprint"))?,
-    );
-    if meta.schema_fingerprint != segment_fingerprint {
-        return Err(StoreError::SchemaFingerprintMismatch {
-            expected: meta.schema_fingerprint,
-            actual: segment_fingerprint,
+            actual_version: checked.schema_version,
         });
     }
     if let Some(identity) = identity {
@@ -2895,6 +2869,128 @@ fn verify_in(
             lineage,
             looked,
         }));
+    }
+    Ok(())
+}
+
+/// What a segment's file says of itself, held to its manifest entry.
+struct CheckedFooter {
+    layout: FooterLayout,
+    footer_offset: usize,
+    /// The schema version the segment was written under.
+    schema_version: u32,
+}
+
+/// Reads the header, the footer and the column descriptors of the segment
+/// at `path` and checks them against their checksums and `meta`. The blocks
+/// are left to the reads that decode them, and to [`check_every_byte`].
+fn check_footer(path: &Path, meta: &SegmentMeta) -> Result<CheckedFooter, StoreError> {
+    let (footer, footer_offset, header) = read_verified_footer(path)?;
+    if &header[..MAGIC.len()] != MAGIC {
+        return Err(corrupt(path, 0, "invalid segment header"));
+    }
+    if !format_version_supported(header[MAGIC.len()]) {
+        return Err(unsupported_format(path, header[MAGIC.len()]));
+    }
+    let layout = parse_footer_body(path, &footer, footer_offset, meta, header[MAGIC.len()])?;
+    if let Some(expected) = layout.descriptor_digest {
+        verify_descriptors(path, &layout.column_offsets, expected)?;
+    }
+    let schema_version = u32::from_le_bytes(
+        header[6..10]
+            .try_into()
+            .map_err(|_| corrupt(path, 6, "invalid schema version"))?,
+    );
+    let fingerprint = u64::from_le_bytes(
+        header[10..18]
+            .try_into()
+            .map_err(|_| corrupt(path, 10, "invalid schema fingerprint"))?,
+    );
+    if meta.schema_fingerprint != fingerprint {
+        return Err(StoreError::SchemaFingerprintMismatch {
+            expected: meta.schema_fingerprint,
+            actual: fingerprint,
+        });
+    }
+    Ok(CheckedFooter {
+        layout,
+        footer_offset,
+        schema_version,
+    })
+}
+
+/// Reads the whole segment at `path` and checks every part of it against
+/// the checksum it carries, whatever is remembered of the file: the footer
+/// and the header as [`check_footer`] does, then each block of each column
+/// and each postings section, which together leave no byte between the
+/// header and the footer unread. Nothing is decoded.
+pub(crate) fn check_every_byte(path: &Path, meta: &SegmentMeta) -> Result<(), StoreError> {
+    let CheckedFooter {
+        layout,
+        footer_offset,
+        ..
+    } = check_footer(path, meta)?;
+    let section_start = |offset: u64| {
+        usize::try_from(offset).map_err(|_| corrupt(path, 0, "section offset does not fit usize"))
+    };
+    let after_columns = layout
+        .postings
+        .first()
+        .map_or(Ok(footer_offset), |entry| section_start(entry.offset))?;
+    let mut decoder = FileDecoder::open(path)?;
+    // A length no checksum covers sizes what is read for it.
+    let checked = |decoder: &mut FileDecoder, length: usize, expected: Option<u64>| {
+        let start = decoder.position;
+        let room = footer_offset.saturating_sub(start);
+        if length > room {
+            return Err(corrupt(path, start, "a section reaches into the footer"));
+        }
+        let bytes = decoder
+            .raw(length)
+            .map_err(|reason| corrupt_here(path, decoder, reason))?;
+        let expected = match expected {
+            Some(expected) => expected,
+            None => decoder
+                .u64()
+                .map_err(|reason| corrupt_here(path, decoder, reason))?,
+        };
+        if xxh3_64(&bytes) != expected {
+            return Err(corrupt(path, start, "checksum mismatch"));
+        }
+        Ok(())
+    };
+    for (index, offset) in layout.column_offsets.iter().enumerate() {
+        let (_, _, blocks) = read_column_directory_entry(path, &mut decoder, *offset)?;
+        for _ in 0..blocks {
+            let length = decoder
+                .u32()
+                .map_err(|reason| corrupt_here(path, &decoder, reason))?;
+            checked(&mut decoder, length as usize, None)?;
+        }
+        let end = layout
+            .column_offsets
+            .get(index + 1)
+            .map_or(Ok(after_columns), |next| section_start(*next))?;
+        if decoder.position != end {
+            return Err(corrupt_here(path, &decoder, "a column ends out of place"));
+        }
+    }
+    for entry in &layout.postings {
+        if decoder.position != section_start(entry.offset)? {
+            return Err(corrupt_here(path, &decoder, "postings start out of place"));
+        }
+        checked(
+            &mut decoder,
+            section_start(entry.length)?,
+            Some(entry.checksum),
+        )?;
+    }
+    if decoder.position != footer_offset {
+        return Err(corrupt_here(
+            path,
+            &decoder,
+            "the footer starts out of place",
+        ));
     }
     Ok(())
 }

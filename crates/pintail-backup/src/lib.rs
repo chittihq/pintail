@@ -85,6 +85,11 @@ pub struct SourceTable {
     pub segments: Vec<SourceSegment>,
 }
 
+/// Checks one local segment file against what the file says of itself. A
+/// backup records digests of the bytes it copied: they prove that a restore
+/// got those bytes back, not that the bytes were good.
+pub type SegmentCheck = Arc<dyn Fn(&FsPath) -> Result<()> + Send + Sync>;
+
 /// A complete pinned database view passed to the uploader.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackupSource {
@@ -245,6 +250,24 @@ pub async fn create_backup(
     create_backup_with_options(store, prefix, source, parent, TransferOptions::default()).await
 }
 
+/// Creates a backup as [`create_backup`] does, and has `check` pass every
+/// segment once it is copied or taken over from the parent. The manifest is
+/// published last, so a segment refused leaves no backup behind it.
+///
+/// # Errors
+/// Returns an error naming the segment that `check` refused, or for any
+/// backup failure.
+pub async fn create_backup_checked(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    source: BackupSource,
+    parent: Option<&BackupManifest>,
+    check: SegmentCheck,
+) -> Result<(BackupManifest, BackupSummary)> {
+    let options = TransferOptions::default();
+    upload_backup(store, prefix, source, parent, options, Some(&check)).await
+}
+
 /// Creates a backup with bounded segment transfer concurrency.
 ///
 /// # Errors
@@ -255,6 +278,17 @@ pub async fn create_backup_with_options(
     source: BackupSource,
     parent: Option<&BackupManifest>,
     options: TransferOptions,
+) -> Result<(BackupManifest, BackupSummary)> {
+    upload_backup(store, prefix, source, parent, options, None).await
+}
+
+async fn upload_backup(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    source: BackupSource,
+    parent: Option<&BackupManifest>,
+    options: TransferOptions,
+    check: Option<&SegmentCheck>,
 ) -> Result<(BackupManifest, BackupSummary)> {
     options.validate()?;
     validate_prefix(prefix)?;
@@ -290,13 +324,13 @@ pub async fn create_backup_with_options(
         let mut pending = Vec::with_capacity(table.segments.len());
         for segment in &table.segments {
             let key = format!("{root}/tables/{table_key}/segments/{}", segment.file_name);
-            let logical = format!("{}/{}", table.name, segment.file_name);
-            pending.push(transfer_segment(
+            pending.push(transfer_checked(
                 store.as_ref(),
                 segment,
                 key,
                 &source.backup_id,
-                inherited.get(&logical).copied(),
+                parent_copy(&inherited, &table.name, segment),
+                check,
             ));
         }
         let transfers = stream::iter(pending)
@@ -634,6 +668,43 @@ async fn hash_file(path: &FsPath) -> Result<(String, u64)> {
             .context("backup byte counter overflow")?;
     }
     Ok((digest_hex(&digest.finalize()), bytes))
+}
+
+fn parent_copy<'a>(
+    inherited: &BTreeMap<String, &'a ObjectReference>,
+    table: &str,
+    segment: &SourceSegment,
+) -> Option<&'a ObjectReference> {
+    let logical = format!("{table}/{}", segment.file_name);
+    inherited.get(&logical).copied()
+}
+
+async fn check_segment(check: &SegmentCheck, segment: &SourceSegment) -> Result<()> {
+    let (check, path) = (Arc::clone(check), segment.path.clone());
+    // It reads and checksums a file: work for a thread that may block.
+    tokio::task::spawn_blocking(move || check(&path))
+        .await?
+        .map_err(|error| {
+            let name = &segment.file_name;
+            anyhow::anyhow!("segment {name} is not fit to back up: {error:#}")
+        })
+}
+
+/// [`transfer_segment`], then `check` of the file it copied or took over
+/// from the parent: after the copy, so damage done while it ran is seen.
+async fn transfer_checked(
+    store: &dyn ObjectStore,
+    segment: &SourceSegment,
+    key: String,
+    backup_id: &str,
+    inherited: Option<&ObjectReference>,
+    check: Option<&SegmentCheck>,
+) -> Result<(ObjectReference, bool)> {
+    let transferred = transfer_segment(store, segment, key, backup_id, inherited).await?;
+    if let Some(check) = check {
+        check_segment(check, segment).await?;
+    }
+    Ok(transferred)
 }
 
 async fn transfer_segment(

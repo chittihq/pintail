@@ -2464,6 +2464,7 @@ dependencies = [
  "jsonwebtoken",
  "mime_guess",
  "mysql_async",
+ "object_store",
  "pintail-backup",
  "pintail-catalog",
  "pintail-cdc",
