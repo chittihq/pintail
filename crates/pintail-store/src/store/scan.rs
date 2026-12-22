@@ -4289,7 +4289,8 @@ impl ProjectedScanStream {
     /// Adds a request answered by several lookups together: every row the
     /// scan wants is named by at least one of `lookups`. A segment is read
     /// by it only when each of them answers for the segment. Left out when
-    /// the postings cache could not hold what the request needs.
+    /// the postings cache has no room for what the scan's requests of this
+    /// kind need beside the postings other statements use.
     pub fn add_index_union(&mut self, lookups: Vec<super::side_index::IndexLookup>) {
         let rows = self
             .snapshot
@@ -4298,11 +4299,15 @@ impl ProjectedScanStream {
             .iter()
             .map(|segment| segment.row_count)
             .sum::<u64>();
-        if super::side_index::union_fits_cache(&lookups, rows) {
-            self.index_unions.push(lookups);
-        } else {
+        self.index_unions.push(lookups);
+        if !super::side_index::union_fits_cache(
+            &self.snapshot.directory,
+            &self.index_unions.concat(),
+            rows,
+        ) {
+            self.index_unions.pop();
             super::side_index::side_index_note(|| {
-                format!("union left out: the cache cannot hold {rows} rows of its columns")
+                format!("union left out: no room in the cache for {rows} rows of its columns")
             });
         }
     }

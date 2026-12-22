@@ -30,7 +30,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, atomic::AtomicUsize},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use pintail_types::{StoredRow, TableSchema, Value};
@@ -568,7 +568,12 @@ struct CacheEntry {
     /// Heap bytes of the built postings; zero until the build finishes.
     bytes: usize,
     last_used: u64,
+    used_at: Instant,
 }
+
+/// How long postings keep their room in the cache against a request that
+/// needs several columns' at once, counted from their last use.
+const CLAIM_LASTS: Duration = Duration::from_secs(600);
 
 /// The postings cache, bounded by bytes and evicted least recently used
 /// first. An evicted entry stays alive for the scans already holding it and
@@ -585,12 +590,15 @@ impl Cache {
     fn slot(&mut self, key: CacheKey) -> Slot {
         self.clock += 1;
         let clock = self.clock;
+        let now = Instant::now();
         let entry = self.entries.entry(key).or_insert_with(|| CacheEntry {
             slot: Slot::default(),
             bytes: 0,
             last_used: clock,
+            used_at: now,
         });
         entry.last_used = clock;
+        entry.used_at = now;
         Arc::clone(&entry.slot)
     }
 
@@ -625,6 +633,39 @@ impl Cache {
                 self.evictions += 1;
             }
         }
+    }
+
+    /// Whether `needed` bytes for `lookups` on the table in `directory` fit
+    /// beside the postings other lookups used in the last [`CLAIM_LASTS`].
+    /// Older ones are the first evicted, so they make no claim.
+    fn has_room(
+        &self,
+        directory: &Path,
+        lookups: &[IndexLookup],
+        needed: usize,
+        limit: usize,
+        now: Instant,
+    ) -> bool {
+        let Some(spare) = limit.checked_sub(needed) else {
+            return false;
+        };
+        if self.resident <= spare {
+            return true;
+        }
+        let claimed = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.bytes > 0 && now.saturating_duration_since(entry.used_at) < CLAIM_LASTS
+            })
+            .filter(|(key, _)| {
+                !lookups.iter().any(|lookup| {
+                    key.column_id == lookup.column_id && key.key_id == lookup.key.cache_id()
+                }) || key.path.parent() != Some(directory)
+            })
+            .map(|(_, entry)| entry.bytes)
+            .sum::<usize>();
+        claimed <= spare
     }
 
     fn forget(&mut self, key: &CacheKey) {
@@ -782,15 +823,21 @@ pub(crate) fn order_bound(
     Ok(Some((i128::from(bound), nulls)))
 }
 
-/// Whether the postings `lookups` need over `rows` segment rows can be held
-/// by the cache together. A request answered by several columns' postings at
-/// once is worth building only then: otherwise each statement would evict
-/// what the one before built, and build it again.
-pub(crate) fn union_fits_cache(lookups: &[IndexLookup], rows: u64) -> bool {
-    union_fits(lookups, rows, cache_limit())
+/// Whether the postings `lookups` need over `rows` segment rows of the table
+/// in `directory` can stay in the cache together, beside those other
+/// statements are using. A request answered by several columns' postings at
+/// once is worth building only then: otherwise it and the lookups that need
+/// the same room would evict each other's postings and build them again,
+/// statement after statement, and a single lookup that was a few
+/// milliseconds would pay for this one.
+pub(crate) fn union_fits_cache(directory: &Path, lookups: &[IndexLookup], rows: u64) -> bool {
+    union_bytes(lookups, rows).is_some_and(|needed| {
+        lock_cache().has_room(directory, lookups, needed, cache_limit(), Instant::now())
+    })
 }
 
-fn union_fits(lookups: &[IndexLookup], rows: u64, limit: usize) -> bool {
+/// The most heap the postings of `lookups` over `rows` rows take.
+fn union_bytes(lookups: &[IndexLookup], rows: u64) -> Option<usize> {
     let entry_bytes = lookups
         .iter()
         .filter(|lookup| !lookup.names_nothing())
@@ -799,10 +846,7 @@ fn union_fits(lookups: &[IndexLookup], rows: u64, limit: usize) -> bool {
             IndexKey::Text(_) => 2 * size_of::<u32>(),
         })
         .sum::<usize>();
-    usize::try_from(rows)
-        .ok()
-        .and_then(|rows| rows.checked_mul(entry_bytes))
-        .is_some_and(|bytes| bytes <= limit)
+    usize::try_from(rows).ok()?.checked_mul(entry_bytes)
 }
 
 /// Columns, per table directory, whose index a scan found selective enough
@@ -1769,24 +1813,23 @@ mod tests {
             rows as usize,
         );
         let wide = Postings::from_pairs(
-            (0..rows).map(|row| (i64::MAX - i64::from(row), row)).collect(),
+            (0..rows)
+                .map(|row| (i64::MAX - i64::from(row), row))
+                .collect(),
             rows as usize,
         );
         for (postings, key) in [(texts, IndexKey::Text(keyer)), (wide, IndexKey::Integer)] {
             let bytes = postings.heap_bytes();
-            assert!(
-                union_fits(&lookup(key.clone()), u64::from(rows), bytes),
-                "{key:?} postings of {rows} rows are sized at more than {bytes} bytes"
-            );
-            assert!(
-                !union_fits(&lookup(key.clone()), u64::from(rows), bytes - 1),
-                "{key:?} postings of {rows} rows hold {bytes} bytes, more than they are sized at"
+            assert_eq!(
+                union_bytes(&lookup(key.clone()), u64::from(rows)),
+                Some(bytes),
+                "{key:?} postings of {rows} rows"
             );
         }
     }
 
     #[test]
-    fn a_union_is_asked_only_when_its_postings_fit_the_cache() {
+    fn a_union_is_sized_by_the_columns_it_looks_up() {
         let keyer = TextKeyer::new(1, Arc::new(|_, _| {}));
         let lookup = |key: IndexKey, values: Vec<i128>| IndexLookup {
             column_id: 1,
@@ -1797,21 +1840,72 @@ mod tests {
             lookup(IndexKey::Text(keyer.clone()), vec![1]),
             lookup(IndexKey::Text(keyer.clone()), vec![2]),
         ];
-        assert!(union_fits(&texts, 1_000, 16_000));
-        assert!(!union_fits(&texts, 1_001, 16_000));
+        assert_eq!(union_bytes(&texts, 1_000), Some(16_000));
         let mixed = [
             lookup(IndexKey::Integer, vec![1]),
             lookup(IndexKey::Text(keyer), vec![]),
         ];
-        assert!(union_fits(&mixed, 1_000, 12_000));
-        assert!(!union_fits(&mixed, 1_001, 12_000));
-        assert!(!union_fits(&mixed, u64::MAX, usize::MAX));
+        assert_eq!(union_bytes(&mixed, 1_000), Some(12_000));
+        assert_eq!(union_bytes(&mixed, u64::MAX), None);
+    }
+
+    #[test]
+    fn a_union_leaves_the_postings_other_lookups_use_in_the_cache() {
+        let table = Path::new("/tables/calls");
+        let held = |directory: &Path, segment_id: u64, column_id: u32| CacheKey {
+            path: directory.join(format!("segment-{segment_id}")),
+            file: crate::file_identity::FileIdentity::numbered(0),
+            segment_id,
+            row_count: 10,
+            versions: (1, 1),
+            schema_fingerprint: 0,
+            column_id,
+            data_type: None,
+            key_id: 0,
+        };
+        let mut cache = Cache::default();
+        let mut charge = |key: CacheKey| {
+            let _ = cache.slot(key.clone());
+            cache.charge(&key, 40, 200);
+        };
+        // The union's own two columns, one of them in another table too, and
+        // a third column of its table.
+        charge(held(table, 1, 1));
+        charge(held(table, 1, 2));
+        charge(held(Path::new("/tables/other"), 1, 1));
+        charge(held(table, 1, 3));
+        let union = [1, 2].map(|column_id| IndexLookup {
+            column_id,
+            key: IndexKey::Integer,
+            probe: IndexProbe::Values(vec![1]),
+        });
+        let now = Instant::now();
+        // 80 bytes are other lookups'; the union's own 80 are no obstacle.
+        assert!(cache.has_room(table, &union, 120, 200, now));
+        assert!(!cache.has_room(table, &union, 121, 200, now));
+        assert!(!cache.has_room(table, &union, 201, 200, now));
+        // Unused for long enough, they are there to be evicted.
+        assert!(cache.has_room(table, &union, 200, 200, now + CLAIM_LASTS));
+        assert!(!cache.has_room(table, &union, 201, 200, now + CLAIM_LASTS));
+        // One of them in use again claims its own bytes only.
+        let later = now + CLAIM_LASTS;
+        cache
+            .entries
+            .get_mut(&held(table, 1, 3))
+            .expect("held")
+            .used_at = later;
+        assert!(cache.has_room(table, &union, 160, 200, later));
+        assert!(!cache.has_room(table, &union, 161, 200, later));
     }
 
     #[test]
     fn union_ranges_merge_overlapping_and_adjacent_rows() {
         assert_eq!(
-            union_ranges(vec![vec![1..2, 8..12, 20..21], vec![], vec![2..3, 9..10, 11..15]]),
+            union_ranges(vec![
+                vec![1..2, 8..12, 20..21],
+                vec![],
+                vec![2..3, 9..10, 11..15]
+            ]),
             vec![1..3, 8..15, 20..21]
         );
         assert!(union_ranges(vec![vec![], vec![]]).is_empty());
