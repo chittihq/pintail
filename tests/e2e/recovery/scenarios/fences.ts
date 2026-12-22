@@ -1,5 +1,5 @@
 import mysql from 'mysql2/promise'
-import { operatorApi, until, type Context, type Scenario } from '../harness'
+import { operatorApi, retiredAsExpected, until, type Context, type Scenario } from '../harness'
 import { seedStandard } from '../schema'
 import { post } from './operator'
 
@@ -8,12 +8,14 @@ const pair = `CREATE TABLE bin_live(id BIGINT PRIMARY KEY,value VARCHAR(32)); IN
   CREATE TABLE bin_spare(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO bin_spare VALUES(1,'was spare'),(2,'was spare')`
 const swap = 'RENAME TABLE bin_live TO bin_between, bin_spare TO bin_live, bin_between TO bin_spare'
 
-/** Every table right, and no table of the mirror's own: a name given away inside a statement must not stay behind. */
-async function settled(ctx: Context, label: string) {
+/** Every table right, and no table of the mirror's own: a name given away inside a statement must not stay behind. A name in `retired` is expected retired, by name and reason, as the source no longer has it. */
+async function settled(ctx: Context, label: string, retired: string[] = ctx.retired) {
   await ctx.stopChurn()
-  await ctx.converge(label)
+  await ctx.converge(label, retired)
   const source = (await ctx.rows(`SELECT table_name FROM information_schema.tables WHERE table_schema='${ctx.schema}' ORDER BY 1`)).map(r => String(r[0]))
-  const mirror = (await ctx.status()).tables.map(t => t.name).sort()
+  const tables = (await ctx.status()).tables
+  for (const name of retired) ctx.check(`tables:retired:${name}:${label}`, retiredAsExpected(tables, name), JSON.stringify(tables.find(t => t.name === name)))
+  const mirror = tables.map(t => t.name).filter(name => !retired.includes(name)).sort()
   ctx.check(`tables:only-the-sources:${label}`, JSON.stringify(source.sort()) === JSON.stringify(mirror), mirror.join(','))
   await ctx.startChurn()
 }
@@ -117,6 +119,11 @@ async function firstCopySwappedWhileDown(ctx: Context, form: 'database' | 'new-t
   proxy.releaseQuery()
   await ctx.sql('RENAME TABLE fresh TO fresh_old, fresh_new TO fresh')
   await ctx.start()
+  // The full copy taken up again probes first and retires fresh_new, which
+  // the source no longer has. The new table's form has no such row: there the
+  // stream follows fresh_new's rename to fresh, so the list check holds it.
+  // Held to it by every convergence after this one as well.
+  ctx.retired = form === 'database' ? ['fresh_new'] : []
   await settled(ctx, 'after-the-copy')
   const starts = ctx.logLines(/snapshot table start /)
   ctx.check('copy:starts-from-nothing', starts.length > 0 && starts.every(line => / completed_chunks=0 /.test(line)), starts.at(-1))

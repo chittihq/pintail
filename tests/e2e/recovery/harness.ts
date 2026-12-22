@@ -8,6 +8,15 @@ import { assertAutomaticRequest, exactDiff } from './policy'
 import { seedStandard, transfer } from './schema'
 import { SourceProxy } from './proxy'
 
+
+/** The reason the engine gives a table whose name the source no longer has. */
+export const SOURCE_LACKS_TABLE = 'the source no longer has this table'
+
+/** Whether `name` stands among `tables` retired: excluded, for exactly that reason. */
+export function retiredAsExpected(tables: Array<{ name: string; state: string; last_error?: string | null }>, name: string): boolean {
+  const table = tables.find(t => t.name === name)
+  return !!table && table.state === 'excluded' && table.last_error === SOURCE_LACKS_TABLE
+}
 export const repository = resolve(import.meta.dir, '../../..')
 export type Area = 'baseline' | 'mode' | 'cdc' | 'purge' | 'schema' | 'poll' | 'boundaries' | 'outage' | 'operator'
 export type Mode = 'cdc' | 'polling'
@@ -159,6 +168,8 @@ export class Context {
   env: Record<string, string> = {}
   /** A named stale state only; rows, metadata and DLQ still compare fully. */
   gap?: { table: string; pattern: RegExp; promise: string }
+  /** Tables the scenario expects retired, as the source no longer has them: every convergence holds them to it. */
+  retired: string[] = []
   constructor(readonly source: Source, readonly binary: string, readonly scenario: Scenario, runDir: string) {
     if (!Number.isSafeInteger(this.seed) || this.seed < 0) throw new Error('recovery seed must be a nonnegative safe integer')
     this.schema = `rec_${scenario.slug.replaceAll('-', '_')}_${crypto.randomUUID().slice(0, 6)}`
@@ -411,7 +422,8 @@ export class Context {
     const metadata = `SELECT table_name,column_name,ordinal_position,data_type,column_type,is_nullable,character_maximum_length,character_octet_length,numeric_precision,numeric_scale,datetime_precision,column_default,extra,generation_expression FROM information_schema.columns WHERE table_schema='${this.schema}' ORDER BY table_name,ordinal_position`
     return exactDiff(await this.rows(metadata), await this.replicaRows(metadata))
   }
-  async converge(label: string) {
+  /** `retired` names tables expected to be retired as the source lacks them. */
+  async converge(label: string, retired: string[] = this.retired) {
     let last = ''
     await until(`convergence ${label}`, async () => {
       last = await this.compareExact() ?? ''
@@ -420,7 +432,9 @@ export class Context {
       const dlq = await this.api<any[]>(`/api/dlq?db=${this.databaseId}`)
       if (dlq.length) { last = `DLQ not yet repaired: ${JSON.stringify(dlq)}`; return false }
       const healthy = ['streaming', 'polling'].includes(status.state)
-        && status.tables.every(table => ['streaming', 'polling', 'completed'].includes(table.state)
+        && retired.every(name => retiredAsExpected(status.tables, name))
+        && status.tables.every(table => retired.includes(table.name)
+          || ['streaming', 'polling', 'completed'].includes(table.state)
           || (table.name === this.gap?.table && this.gap.pattern.test(table.state)))
       if (!healthy) last = `states: ${JSON.stringify(status)}`
       return healthy
