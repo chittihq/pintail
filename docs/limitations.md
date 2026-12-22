@@ -133,6 +133,20 @@ stays readable as a list of things to fix.
   number, JSON and regex notes, optimizer notes - are not recorded. Where a statement repeats a warning, the count follows how
   often Pintail evaluates the expression, which can differ from `MySQL`'s
   (an `ORDER BY` over a computed column makes `MySQL` warn twice per row).
+- A `LATERAL` body that puts an outer column beside an aggregate is refused:
+  `LATERAL (SELECT DATEDIFF(o.d, MAX(p.d)) FROM p ...)` fails with "neither
+  grouped nor aggregated", where MySQL answers.
+- `CHAR(... USING ...)` over a column can reserve far more memory than it
+  needs: `HEX(CHAR(id, 300 USING utf32))` over 100,000 rows asks for 13 GB and
+  fails at a 4 GB limit.
+- `FORMAT` clamps a decimals argument past 32 bits, where MySQL wraps it
+  first: `FORMAT(12.3456, 2147483648)` is `12` in MySQL and shows 30 decimals
+  here. `FORMAT` of a division shows only the quotient's declared scale: for a
+  DECIMAL(10,2) holding 198.82, `FORMAT(total / 3, 30)` begins
+  `66.273333333` in MySQL and `66.273333` here, then zeros.
+- `EXTRACT` of a clock field from text with an over-long year is NULL:
+  `EXTRACT(MINUTE FROM '2001000001-01-01T')` is 59 in MySQL. `MINUTE()` of
+  the same text agrees.
 - `JSON_TYPE` matches MySQL for JSON parsed from text — `DOUBLE`, `INTEGER`,
   `STRING`, `BOOLEAN`, `NULL`, `ARRAY`, `OBJECT` all agree, measured. It
   diverges only for a value carrying a SQL type into the document, where MySQL

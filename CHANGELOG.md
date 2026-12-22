@@ -81,6 +81,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A one-key aggregate with few groups over computed arguments, such as
   `GROUP BY YEAR(d)` with `SUM(price * (1 - rate))`, decodes, filters and
   projects its input on the worker pool instead of the query thread.
+- A `UNION` of plain text columns copies each column once per branch, about
+  10 ms per 100,000 rows, since 0.1.8-rc3.
 
 ### Fixed
 
