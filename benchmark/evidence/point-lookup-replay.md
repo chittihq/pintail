@@ -153,5 +153,9 @@ Shape 3 alone fell from 2.2 - 3.0 s to 66 - 106 ms (p50, one client). In the
 mix it is not a clear gain: at 32 clients the first dev run timed out ten
 times and the second not once, a wider spread than the difference between
 the builds, and at 8 clients the experiment added three shape 2 timeouts. It
-was left out of 0.1.8. What the mix needs first is side-index postings that
-do not have to fit in memory together, or a rebuild that costs less.
+was left out of 0.1.8.
+
+A later measurement of shape 2 at 32 clients put about 15.5 s of its 17.7 s
+median in waiting for the shared scan pool, in sixteen rounds a statement,
+against about 0.3 CPU-seconds of decoding. Postings rebuilds were not its
+main cost in that run.
