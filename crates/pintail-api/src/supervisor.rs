@@ -484,6 +484,7 @@ fn fail_cycle(
             let _ = metadata.fail_database_job(&database.id, &message, &now);
         }
     }
+    state.record_replication_cycle(0, false);
     report_failed_cycle(state, &database.id, message, unavailable);
 }
 

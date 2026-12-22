@@ -146,7 +146,7 @@ fn probed(report: &ProbeReport, name: &str) -> bool {
 fn auto_resync_candidate(
     metadata: &pintail_meta::MetaStore,
     database: &DatabaseRecord,
-) -> Option<(String, bool, bool)> {
+) -> Option<String> {
     let database_id = &database.id;
     let mut quarantined = metadata
         .tables_needing_auto_resync_under(database_id, database.keyless_policy == "auto_resync")
@@ -154,8 +154,8 @@ fn auto_resync_candidate(
         .into_iter()
         .filter(|name| !snapshot::copy_has_to_wait(database_id, name))
         .collect::<Vec<_>>();
-    // One is copied at a time: never failed first, then failed longest ago,
-    // so that no table takes every turn, whatever it waits for. Among equals
+    // One is copied at a time: never tried first, then tried longest ago, so
+    // that no table takes every turn, whatever it waits for. Among equals
     // an interrupted copy goes first, and then a name the last probe knows: a
     // probe may retire an old name after RENAME/DROP, whose quarantine record
     // stays visible. A name it does not know is still repaired - a table
@@ -172,13 +172,36 @@ fn auto_resync_candidate(
             .table_copy_pending(database_id, name)
             .unwrap_or(false)
     };
-    quarantined.sort_by_cached_key(|name| {
-        let failed = snapshot::last_copy_failure(database_id, name);
-        (failed, !is_pending(name), !is_known(name))
+    let mut tried = auto_resync_cooldown()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Expired entries leave on every pass, including entries for dropped
+    // tables and deleted databases - the map is process-lifetime and must not
+    // grow monotonically.
+    tried.retain(|_, (stamped, _)| stamped.elapsed() < Duration::from_secs(300));
+    let last_try = |name: &str| tried.get(&(database_id.to_owned(), name.to_owned()));
+    // One that was copied and set aside again for the same reason rests, and
+    // the others go on meanwhile. A failed copy is unfinished work, not
+    // repeated source drift: it resumes at supervisor cadence, including under
+    // keyless quarantine. A keyless table reaches here only under the
+    // auto_resync policy, and each quarantine is a new source change the
+    // operator chose to have repaired, so it is repaired at cadence too - but
+    // only while the source still has it.
+    quarantined.retain(|name| {
+        let same_cause = last_try(name).is_some_and(|(_, answered)| {
+            *answered == table_last_error(metadata, database_id, name)
+        });
+        !same_cause
+            || is_pending(name)
+            || (is_known(name) && table_is_keyless(metadata, database_id, name))
     });
-    let table_name = quarantined.into_iter().next()?;
-    let (copy_pending, known) = (is_pending(&table_name), is_known(&table_name));
-    Some((table_name, copy_pending, known))
+    quarantined.sort_by_cached_key(|name| {
+        let copied = last_try(name).map(|(stamped, _)| *stamped);
+        let tried = copied.max(snapshot::last_copy_failure(database_id, name));
+        (tried, !is_pending(name), !is_known(name))
+    });
+    drop(tried);
+    quarantined.into_iter().next()
 }
 
 /// Why the control plane last flagged `table_name`, if it recorded a reason.
@@ -248,37 +271,12 @@ pub(crate) fn auto_resync_quarantined(state: &ApiState, database_id: &str) {
     let Ok(Some(database)) = metadata.database(database_id) else {
         return;
     };
-    let Some((table_name, copy_pending, known)) = auto_resync_candidate(&metadata, &database)
-    else {
+    let Some(table_name) = auto_resync_candidate(&metadata, &database) else {
         return;
     };
-    // Only while the source still has it: a keyless name the last probe no
-    // longer knows would otherwise be retried every cycle.
-    let keyless = known && table_is_keyless(&metadata, database_id, &table_name);
     let reason = table_last_error(&metadata, database_id, &table_name);
     if database.mode == "paused" {
         return;
-    }
-    {
-        let mut cooldown = auto_resync_cooldown()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Expired entries leave on every pass, including entries for
-        // dropped tables and deleted databases - the map is
-        // process-lifetime and must not grow monotonically.
-        cooldown.retain(|_, (stamped, _)| stamped.elapsed() < Duration::from_secs(300));
-        let key = (database_id.to_owned(), table_name.clone());
-        // A failed copy is unfinished work, not repeated source drift.
-        // Resume it at supervisor cadence, including under keyless quarantine.
-        // A keyless table reaches here only under the auto_resync policy, and
-        // each quarantine is a new source change the operator chose to have
-        // repaired, not drift recurring - so it is repaired at cadence too.
-        let same_cause = cooldown
-            .get(&key)
-            .is_some_and(|(_, answered)| *answered == reason);
-        if !copy_pending && !keyless && same_cause {
-            return;
-        }
     }
     let Ok(claim) = state.acquire_automatic_job(database_id, "an automatic table resnapshot")
     else {

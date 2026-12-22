@@ -1552,7 +1552,8 @@ impl MetaStore {
                      AND (state IN ('error', 'streaming', 'polling', 'snapshotting') \
                        OR (state = 'paused' AND mode != 'paused'))) \
                    AND NOT EXISTS (SELECT 1 FROM checkpoints WHERE db_id = ?1) \
-                   AND NOT EXISTS (SELECT 1 FROM tables WHERE db_id = ?1 AND copy_complete = 1)",
+                   AND NOT EXISTS (SELECT 1 FROM tables \
+                     WHERE db_id = ?1 AND state != 'excluded' AND copy_complete = 1)",
                 [id],
                 |row| row.get(0),
             )

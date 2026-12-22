@@ -134,6 +134,8 @@ async fn a_cycle_that_panics_is_a_failed_cycle_and_the_next_one_runs() {
         let error = tables[0].last_error.as_deref().unwrap_or_default();
         assert!(error.contains("panicked"), "{tables:?}");
         assert!(resumed.try_recv().is_err(), "it waits for the cadence");
+        let counted = node.state.runtime_metrics();
+        assert_eq!(counted.replication_errors, 1, "{mode}");
         // The next tick starts the next cycle by itself.
         supervisor::supervise_once(&node.state, &resume, None);
         wait_until_free(&node, &id).await;
@@ -783,6 +785,16 @@ async fn a_copy_cut_short_by_a_restart_stays_owed_while_the_source_is_away() {
     let node = Node::new().await;
     let id = streaming(&node, "cdc").await;
     let metadata = node.metadata();
+    // One the source dropped long ago is kept, and is no table of this copy.
+    metadata
+        .upsert_snapshot_table(&id, "coupons", Some("[\"id\"]"), Some("[\"id\"]"))
+        .expect("register");
+    metadata
+        .complete_snapshot_table(&id, "coupons")
+        .expect("copy");
+    metadata
+        .mark_table_orphaned(&id, "coupons", "dropped", NOW)
+        .expect("retain");
     metadata.begin_resnapshot(&id, NOW).expect("begin");
     metadata
         .insert_snapshot_checkpoint_if_absent(&id, "gtid", Some("a:1-5"), None, None, NOW)
@@ -801,10 +813,9 @@ async fn a_copy_cut_short_by_a_restart_stays_owed_while_the_source_is_away() {
     supervisor.await.expect("supervisor");
     assert!(metadata.full_copy_owed(&id).expect("read"));
     let tables = metadata.tables(&id).expect("tables");
-    assert!(
-        tables.iter().all(|table| !table.copy_complete),
-        "{tables:?}"
-    );
+    let whole =
+        |table: &pintail_meta::TableRecord| table.copy_complete && table.state != "excluded";
+    assert!(!tables.iter().any(whole), "{tables:?}");
     // And it is what starts next, once its wait is over.
     crate::snapshot::end_waits(&id);
     let before = metadata.sync_runs(Some(&id), 50).expect("runs").len();
@@ -814,4 +825,45 @@ async fn a_copy_cut_short_by_a_restart_stays_owed_while_the_source_is_away() {
         runs.len() > before && runs.iter().all(|run| run.kind == "snapshot"),
         "{runs:?}"
     );
+}
+
+/// A table that was copied, and set aside again for the same reason, rests
+/// for a while. The others are not held up by it, though it never failed.
+#[tokio::test]
+async fn a_table_at_rest_does_not_hold_up_the_next() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let metadata = node.metadata();
+    let set_aside = |table: &str| {
+        metadata
+            .upsert_snapshot_table(&id, table, Some("[\"id\"]"), Some("[\"id\"]"))
+            .expect("register");
+        metadata.complete_snapshot_table(&id, table).expect("copy");
+        metadata
+            .mark_table_needs_resync(&id, table, "ALTER")
+            .expect("flag");
+    };
+    let hour = Duration::from_secs(3600);
+    for table in ["baskets", "basket_lines"] {
+        set_aside(table);
+        crate::controls::auto_resync_quarantined(&node.state, &id);
+        wait_until_free(&node, &id).await;
+        if table == "baskets" {
+            // Its copy lands after all, and it is set aside again.
+            crate::snapshot::table_copy_landed(&id, table);
+            set_aside(table);
+        } else {
+            crate::snapshot::table_copy_failed(&id, table, hour, false);
+            crate::snapshot::end_waits(&id);
+        }
+    }
+    crate::controls::auto_resync_quarantined(&node.state, &id);
+    wait_until_free(&node, &id).await;
+    let mut runs = metadata.sync_runs(Some(&id), 50).expect("runs");
+    runs.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    let tried = runs
+        .iter()
+        .filter_map(|run| run.table_name.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(tried, ["baskets", "basket_lines", "basket_lines"]);
 }
