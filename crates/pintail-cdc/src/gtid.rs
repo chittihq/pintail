@@ -63,6 +63,19 @@ impl MysqlGtidSet {
         Ok(())
     }
 
+    /// Whether the set names this transaction.
+    pub(crate) fn contains(&self, sid: [u8; 16], tag: Option<&str>, sequence: u64) -> bool {
+        let mut key = format_uuid(sid);
+        if let Some(tag) = tag {
+            write!(key, ":{tag}").expect("writing to a string cannot fail");
+        }
+        self.entries.get(&key).is_some_and(|intervals| {
+            intervals
+                .iter()
+                .any(|&(start, end)| (start..=end).contains(&sequence))
+        })
+    }
+
     pub(crate) fn to_sids(&self) -> Result<Vec<Sid<'static>>, CdcError> {
         self.entries
             .iter()
@@ -159,7 +172,7 @@ fn format_entry(key: &str, intervals: &[(u64, u64)]) -> String {
     value
 }
 
-fn format_uuid(bytes: [u8; 16]) -> String {
+pub(crate) fn format_uuid(bytes: [u8; 16]) -> String {
     let mut output = String::with_capacity(36);
     for (index, byte) in bytes.into_iter().enumerate() {
         if matches!(index, 4 | 6 | 8 | 10) {

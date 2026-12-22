@@ -22,6 +22,7 @@ pub use event::{TRANSACTION_PAYLOAD_EVENT, check_transaction_payload_header};
 
 const ROTATE_EVENT: u8 = 0x04;
 const FORMAT_DESCRIPTION_EVENT: u8 = 0x0f;
+mod fence;
 mod gtid;
 mod narrowing;
 mod rowimage;
@@ -55,7 +56,7 @@ use mysql_async::{
 };
 use pintail_meta::{
     CascadeKeyRecord, CdcApplyIntent, GenerationMark, MetaStore, SOURCE_LACKS_TABLE,
-    SnapshotCheckpointRecord,
+    SnapshotCheckpointRecord, TableRename,
 };
 use pintail_probe::{
     ProbeReport, RowCounts, SourceFlavor, SourceTable, probe as probe_source, probe_with,
@@ -71,6 +72,7 @@ use thiserror::Error;
 use crate::{
     ddl::{AlterKind, DdlAction, parse_ddl},
     decoder::{RowAlignment, UnknownColumn, decode_row, image_ordinals, insert_key, physical_key},
+    fence::{EventPlace, Fence, Fences},
     gtid::MysqlGtidSet,
     rowimage::RowPlan,
 };
@@ -589,20 +591,13 @@ async fn run_cdc_inner(
     // of the stream; row events at or before that position are already in
     // the snapshot and must not replay (append-row-id tables would
     // duplicate — keyed tables merely upsert, but the fence is exact for
-    // both).
-    let mut snapshot_fences: HashMap<usize, (String, u64)> = HashMap::new();
+    // both). Read at the head of the loop below, with the checkpoint they
+    // are measured against.
+    let mut snapshot_fences: Fences;
     // Tables whose drift heal already failed once. A source that keeps
     // disagreeing must not be re-probed per row: one attempt, then the
     // decoder's quarantine path owns it.
     let mut drift_heals: BTreeSet<(usize, usize)> = BTreeSet::new();
-    for (name, &index) in &target_indexes {
-        if let Some(stored) = metadata.setting(&fence_key(database_id, name))?
-            && let Some((file, position_text)) = stored.rsplit_once(':')
-            && let Ok(fence_position) = position_text.parse::<u64>()
-        {
-            snapshot_fences.insert(index, (file.to_owned(), fence_position));
-        }
-    }
     // A paused table is blocked the same way a quarantined one is: its row
     // events are passed over, the position still advances, and nothing is
     // queued for it. The events it misses are gone for good, which is why
@@ -722,6 +717,27 @@ async fn run_cdc_inner(
         if batch.is_empty() {
             position.carry = metadata.cdc_version_carry(database_id)?;
         }
+        snapshot_fences = fence::load(&metadata, database_id, &target_indexes, &position)?;
+        if snapshot_fences.values().any(Fence::unnamed)
+            && let Some(end) =
+                source_log_end(pool, database_id, options.stream_stall, &position).await
+        {
+            recopy_where_the_fence_is_lost(
+                &metadata,
+                database_id,
+                &targets,
+                &mut snapshot_fences,
+                &mut blocked_targets,
+                |fence| fence.past_the_end(&end),
+            )?;
+        }
+        // A full copy above may have left tables behind, flagged.
+        blocked_targets.extend(
+            metadata
+                .tables_needing_resync(database_id)?
+                .iter()
+                .filter_map(|name| target_indexes.get(&name.to_ascii_lowercase()).copied()),
+        );
         durable = DurablePoint {
             file: position.file.clone(),
             pos: position.pos,
@@ -741,17 +757,13 @@ async fn run_cdc_inner(
                 commits += flushed.transactions;
                 mutations += flushed.mutations;
                 observed.applied(flushed.oldest_event);
-                for index in flushed.passed_fences {
-                    // The durable position is past the snapshot's; the
-                    // fence has done its job across however many cycles
-                    // it took.
-                    if snapshot_fences.remove(&index).is_some() {
-                        metadata.delete_setting(&fence_key(
-                            database_id,
-                            &targets[index].source.name.to_ascii_lowercase(),
-                        ))?;
-                    }
-                }
+                fence::lift_passed(
+                    &metadata,
+                    database_id,
+                    &mut snapshot_fences,
+                    &flushed.checkpoint,
+                    |index| &targets[index].source.name,
+                )?;
                 progress(CdcProgress {
                     commits,
                     mutations,
@@ -1429,7 +1441,16 @@ async fn run_cdc_inner(
                         // A GTID resume names no file; the source picks one,
                         // and this preamble is the only place it says which.
                         // MySQL's carries a clean name.
-                        position.file = sanitize_binlog_filename(&rotate.name())?;
+                        let resumed = sanitize_binlog_filename(&rotate.name())?;
+                        recopy_where_the_fence_is_lost(
+                            &metadata,
+                            database_id,
+                            &targets,
+                            &mut snapshot_fences,
+                            &mut blocked_targets,
+                            |fence| fence.off_the_way(&position.file, &resumed),
+                        )?;
+                        position.file = resumed;
                     }
                 }
                 EventData::RowsEvent(rows_event) => {
@@ -1455,19 +1476,9 @@ async fn run_cdc_inner(
                         .engine
                         .as_deref()
                         .is_some_and(|engine| !engine.eq_ignore_ascii_case("InnoDB"));
-                    let fenced = snapshot_fences.get(&target_index).is_some_and(
-                        |(fence_file, fence_pos)| {
-                            position.file.as_str() < fence_file.as_str()
-                                || (position.file == *fence_file && event_position <= *fence_pos)
-                        },
-                    );
-                    if !fenced && snapshot_fences.contains_key(&target_index) {
-                        // The stream passed the snapshot position. The fence
-                        // goes once the checkpoint has passed it too: lifted
-                        // here, a replay from a checkpoint still behind the
-                        // snapshot would apply rows the snapshot holds.
-                        pending.passed_fences.insert(target_index);
-                    }
+                    let fenced = snapshot_fences
+                        .get(&target_index)
+                        .is_some_and(|fence| fence.holds(&position.place(event_position)));
                     // Placing the row image against the tracked schema is what
                     // detects a missed schema change: it succeeds for every
                     // row a caught-up stream sees, and the ways it fails are
@@ -1728,12 +1739,15 @@ async fn run_cdc_inner(
                     // source had run it. Applied again, a TRUNCATE emptied
                     // the fresh copy and the rows after it were skipped as
                     // copied; a DROP and ADD of a column replaced the copied
-                    // values with the added column's fill.
+                    // values with the added column's fill; a DROP set aside
+                    // the table created after it. A rename concerns two
+                    // names, and is told apart where it is applied.
                     let actions = parsed
                         .actions
                         .into_iter()
                         .filter(|action| {
                             let (DdlAction::Truncate { table }
+                            | DdlAction::Drop { table }
                             | DdlAction::Alter {
                                 table,
                                 kind:
@@ -1750,11 +1764,7 @@ async fn run_cdc_inner(
                             let copied = target_indexes
                                 .get(&table.to_ascii_lowercase())
                                 .and_then(|index| snapshot_fences.get(index))
-                                .is_some_and(|(fence_file, fence_pos)| {
-                                    position.file.as_str() < fence_file.as_str()
-                                        || (position.file == *fence_file
-                                            && event_position <= *fence_pos)
-                                });
+                                .is_some_and(|fence| fence.holds(&position.place(event_position)));
                             if copied {
                                 pintail_log::log_info!(
                                     "cdc schema change already in the table's copy \
@@ -1764,6 +1774,9 @@ async fn run_cdc_inner(
                             !copied
                         })
                         .collect::<Vec<_>>();
+                    let renames = actions.iter().any(renames_a_table);
+                    // Sealing takes the transaction's name with it.
+                    let gtid = position.pending_gtid.clone();
                     if tracks_schema && pending.has_mutations() {
                         seal!();
                     }
@@ -1789,12 +1802,19 @@ async fn run_cdc_inner(
                             &mut snapshot_fences,
                             &mut metadata,
                             &options,
-                            (&statement, &format!("{}:{event_position}", position.file)),
+                            &statement,
+                            &EventPlace {
+                                kind: position.kind,
+                                gtid: gtid.as_ref(),
+                                file: &position.file,
+                                pos: event_position,
+                            },
                             &clock,
                             actions,
                             &mut batch.settings,
                         ))
                         .await?;
+                        recovery_point("cdc.ddl.before_checkpoint")?;
                     }
                     position.pos = event_position;
                     seal!();
@@ -1803,6 +1823,9 @@ async fn run_cdc_inner(
                         // next transaction is read, so a restart never
                         // applies it twice.
                         flush!();
+                        if renames {
+                            metadata.forget_table_renames(database_id)?;
+                        }
                     }
                 }
                 // A connection replays its preamble before any replication
@@ -1982,6 +2005,14 @@ impl AutoResnapshotContext<'_> {
             "cdc.resnapshot db={} rebuilding after unavailable source position: {error}",
             self.database_id
         );
+        // The copy hands the tables back by name, and everything here knows
+        // them by index: one renamed or included since the stream opened
+        // would answer to another table's rows.
+        let order = targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| (target.source.name.clone(), index))
+            .collect::<HashMap<_, _>>();
         let owned_targets = std::mem::take(targets);
         let gone;
         (*targets, gone) = resnapshot_targets(
@@ -1993,6 +2024,7 @@ impl AutoResnapshotContext<'_> {
             self.snapshot_options.clone(),
         )
         .await?;
+        targets.sort_by_key(|target| order.get(&target.source.name).copied());
         pintail_failpoint::hit("cdc.resnapshot.after_targets").map_err(|source| {
             StoreError::Io {
                 action: "recovery failpoint".to_owned(),
@@ -2156,10 +2188,11 @@ async fn apply_ddl_actions(
     targets: &mut Vec<CdcTarget>,
     target_indexes: &mut BTreeMap<String, usize>,
     blocked_targets: &mut BTreeSet<usize>,
-    snapshot_fences: &mut HashMap<usize, (String, u64)>,
+    snapshot_fences: &mut Fences,
     metadata: &mut MetaStore,
     options: &CdcOptions,
-    (statement, statement_position): (&str, &str),
+    statement: &str,
+    place: &EventPlace<'_>,
     clock: &added_fill::StatementClock,
     actions: Vec<DdlAction>,
     deferred_settings: &mut Vec<(String, String)>,
@@ -2176,6 +2209,22 @@ async fn apply_ddl_actions(
     // schema is handled as the creation of its new name, which runs after the
     // rename in the same statement's order.
     let mut queue = VecDeque::from(actions);
+    // Names whose table was mirrored under another one: they are copied
+    // whatever the settings say of tables that are new.
+    let mut owed = BTreeSet::new();
+    // The renames of this statement a run that died before its checkpoint
+    // had applied.
+    let statement_name = place.name();
+    let mut renames = 0_usize;
+    let renames_done = metadata
+        .last_table_rename(database_id)?
+        .and_then(|step| {
+            let (done, count) = step.rsplit_once('#')?;
+            (done == statement_name)
+                .then(|| count.parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
     while let Some(action) = queue.pop_front() {
         match action {
             DdlAction::Alter {
@@ -2237,89 +2286,84 @@ async fn apply_ddl_actions(
                 table,
                 kind: AlterKind::RenameTable { new_name },
             } => {
-                let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) else {
-                    // The old name was never mirrored - typically a table
-                    // created and filled under a staging name and swapped in
-                    // - so the new name is a table this schema has not seen.
-                    queue.push_front(DdlAction::Create { table: new_name });
+                renames += 1;
+                if renames <= renames_done {
+                    // Applied already: a swap done twice is undone. The
+                    // tables are opened from the stored probe, which names
+                    // only what the whole statement left, so one that died
+                    // half-way through a chain is copied under its last name.
                     continue;
+                }
+                let holds = |index: usize| {
+                    snapshot_fences
+                        .get(&index)
+                        .is_some_and(|fence| fence.holds(place))
                 };
-                if target_indexes.contains_key(&new_name.to_ascii_lowercase()) {
-                    quarantine_schema_change(
-                        metadata,
-                        database_id,
-                        &targets[index],
-                        index,
-                        blocked_targets,
-                        &format!("{statement}; {new_name} is already tracked"),
-                        None,
-                    )?;
-                    continue;
+                let old = target_indexes.get(&table.to_ascii_lowercase()).copied();
+                let new = target_indexes.get(&new_name.to_ascii_lowercase()).copied();
+                let old_moves = old.filter(|&index| !holds(index));
+                rename_referenced_table(targets, &holds, &table, &new_name);
+                sweep_children(metadata, database_id, targets, &new_name)?;
+                match (old_moves, new) {
+                    // The new name's copy was made after this statement, so
+                    // it is the renamed table already. What the old name
+                    // still holds is the same table from before.
+                    (moved, Some(taken)) if holds(taken) => {
+                        if let Some(index) = moved {
+                            retire_table(
+                                metadata,
+                                database_id,
+                                targets,
+                                target_indexes,
+                                blocked_targets,
+                                snapshot_fences,
+                                index,
+                            )?;
+                        }
+                    }
+                    // What the new name holds is not the table this
+                    // statement gave it, and no statement said why.
+                    (moved, Some(taken)) => {
+                        for index in BTreeSet::from([moved.unwrap_or(taken), taken]) {
+                            quarantine_schema_change(
+                                metadata,
+                                database_id,
+                                &targets[index],
+                                index,
+                                blocked_targets,
+                                &format!("{statement}; {new_name} is already tracked"),
+                                None,
+                            )?;
+                        }
+                    }
+                    (Some(index), None) => {
+                        follow_rename(
+                            metadata,
+                            database_id,
+                            targets,
+                            target_indexes,
+                            blocked_targets,
+                            index,
+                            &new_name,
+                            statement,
+                            &format!("{statement_name}#{renames}"),
+                            &refreshed,
+                        )?;
+                    }
+                    // The old name's copy is of a table that took the name
+                    // later, or there is none: a table created and filled
+                    // under a staging name and swapped in, or one whose own
+                    // copy is still owed. The new name needs its own.
+                    (None, None) => {
+                        if old.is_some()
+                            || owed.remove(&table.to_ascii_lowercase())
+                            || drop_owed_table(metadata, database_id, targets, &table)?
+                        {
+                            owed.insert(new_name.to_ascii_lowercase());
+                        }
+                        queue.push_front(DdlAction::Create { table: new_name });
+                    }
                 }
-                // A dropped table still holding the new name gives it up, as
-                // it does to a CREATE; the renamed table then takes its row.
-                if let Some(root) = targets[index]
-                    .store
-                    .directory()
-                    .parent()
-                    .map(Path::to_path_buf)
-                    && let Some(orphan) = supersede_generation(
-                        metadata,
-                        database_id,
-                        &root,
-                        targets,
-                        target_indexes,
-                        &new_name,
-                        true,
-                    )?
-                {
-                    metadata.remove_local_table(database_id, &orphan)?;
-                }
-                // Metadata first, then the directory: a crash between the
-                // two leaves a row whose directory is missing, which the
-                // restart sweep flags for resync; the reverse would leave a
-                // directory no row names.
-                metadata.rename_table(database_id, &table, &new_name)?;
-                let root = targets[index]
-                    .store
-                    .directory()
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .ok_or_else(|| CdcError::Ddl("table directory has no parent".to_owned()))?;
-                let new_directory = pintail_store::table_directory(&root, &new_name);
-                if let Err(error) = targets[index].store.rename_directory(&new_directory) {
-                    quarantine_schema_change(
-                        metadata,
-                        database_id,
-                        &targets[index],
-                        index,
-                        blocked_targets,
-                        &format!("{statement}; {error}"),
-                        None,
-                    )?;
-                    continue;
-                }
-                target_indexes.remove(&table.to_ascii_lowercase());
-                target_indexes.insert(new_name.to_ascii_lowercase(), index);
-                targets[index].source.name = new_name;
-                // The replica lists tables from the stored probe report;
-                // the refreshed report already carries the new name, so
-                // storing it leaves no window in which the table is absent.
-                // Unless the source has dropped or renamed it again since.
-                // The stored one knows it by its old name, so it is named
-                // here, or its DROP would find no table later on.
-                let mut known = refreshed.clone();
-                if find_source_table(&known, &targets[index].source.name).is_none() {
-                    let mut renamed = targets[index].source.clone();
-                    renamed.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
-                    known.tables.push(renamed);
-                }
-                let probe_json = live_probe_json(metadata, database_id, &known)?;
-                metadata.refresh_database_probe_json(
-                    database_id,
-                    &probe_json,
-                    &Utc::now().to_rfc3339(),
-                )?;
             }
             DdlAction::Alter {
                 table,
@@ -2704,10 +2748,32 @@ async fn apply_ddl_actions(
                 snapshot_fences.remove(&index);
             }
             DdlAction::Create { table } => {
-                if !options.auto_include_new_tables
-                    || !new_table_matches(&table, options)
-                    || target_indexes.contains_key(&table.to_ascii_lowercase())
-                {
+                let wanted = owed.contains(&table.to_ascii_lowercase())
+                    || options.auto_include_new_tables && new_table_matches(&table, options);
+                if let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) {
+                    // Followed already, and yet this is the first time its
+                    // CREATE is passed: the copy made here was cut short,
+                    // and a probe stored since lists the table. A half with
+                    // a fence would pass over the rows it does not have.
+                    let name = &targets[index].source.name;
+                    if !blocked_targets.contains(&index)
+                        && metadata
+                            .tables_without_complete_copy(database_id)?
+                            .contains(name)
+                    {
+                        let reason = "its first copy was cut short";
+                        metadata.fail_table_copy(database_id, name, reason, true)?;
+                        blocked_targets.insert(index);
+                        pintail_log::report!(
+                            pintail_log::ERROR,
+                            "schema.quarantine",
+                            database = database_id, table = name;
+                            "table quarantined db={database_id} table={name}: {reason}"
+                        );
+                    }
+                    continue;
+                }
+                if !wanted {
                     continue;
                 }
                 // The probe reads the source as it is now, not as it was at
@@ -2745,7 +2811,7 @@ async fn apply_ddl_actions(
                     true,
                 )?;
                 let directory = new_table_directory(&root, &table);
-                let store = match TableStore::open(
+                let mut store = match TableStore::open(
                     &directory,
                     source.table_schema()?,
                     StoreOptions::default(),
@@ -2773,6 +2839,13 @@ async fn apply_ddl_actions(
                     }
                     Err(error) => return Err(error.into()),
                 };
+                // A cycle cancelled, or a process killed, during this copy
+                // left rows and a journal of them, and this CREATE is read
+                // again. Going on from those would keep every row the source
+                // has changed since under a fence that hides the changes.
+                store.reset_for_resnapshot()?;
+                metadata.upsert_snapshot_table(database_id, &source.name, None, None)?;
+                metadata.begin_table_resnapshot(database_id, &source.name)?;
                 let snapshot_target = SnapshotTarget::new(source.clone(), store)?;
                 let snapshot = match run_snapshot(
                     pool,
@@ -2780,7 +2853,10 @@ async fn apply_ddl_actions(
                     database_id,
                     &refreshed,
                     vec![snapshot_target],
-                    options.resnapshot_options.clone(),
+                    SnapshotOptions {
+                        completed_by_caller: true,
+                        ..options.resnapshot_options.clone()
+                    },
                 )
                 .await
                 {
@@ -2827,31 +2903,11 @@ async fn apply_ddl_actions(
                 let index = targets.len();
                 targets.push(target);
                 target_indexes.insert(table.to_ascii_lowercase(), index);
-                // The fence must be the position captured under THIS
-                // snapshot's read lock: the result's handoff position is
-                // preserved from the original snapshot and sits far behind
-                // the data actually copied. Durable because each supervisor
-                // cadence is a fresh runner: an in-memory fence alone would
-                // replay the next cycle.
-                let fence = match &snapshot.captured_position {
-                    SnapshotPosition::Gtid {
-                        file: Some(file),
-                        position: Some(fence_position),
-                        ..
-                    }
-                    | SnapshotPosition::FilePosition {
-                        file,
-                        position: fence_position,
-                    } => Some((file.clone(), *fence_position)),
-                    SnapshotPosition::Gtid { .. } | SnapshotPosition::Unavailable => None,
-                };
-                if let Some((file, fence_position)) = fence {
-                    metadata.set_setting(
-                        &fence_key(database_id, &table.to_ascii_lowercase()),
-                        &format!("{file}:{fence_position}"),
-                    )?;
-                    snapshot_fences.insert(index, (file, fence_position));
+                // Stored by the copy itself, before it read a row.
+                if let Some(stored) = metadata.snapshot_fence(database_id, &table)? {
+                    snapshot_fences.insert(index, Fence::new(stored, place.kind));
                 }
+                recovery_point("cdc.create.after_copy")?;
                 // The children of a new table can be older than it, and what
                 // it deleted before this copy is behind the fence.
                 pintail_poll::settle_cascades(
@@ -2863,6 +2919,15 @@ async fn apply_ddl_actions(
                 )
                 .map_err(|error| CdcError::Ddl(error.to_string()))?;
                 record_target_schema(metadata, database_id, &targets[index], 1, statement)?;
+                // Whole once it is fenced and described, and listed only
+                // then: a run that dies before the list below reads the
+                // CREATE again and copies the table anew, where one listed
+                // unfinished would be followed as it is.
+                metadata.finish_table_resnapshot(
+                    database_id,
+                    &targets[index].source.name,
+                    "streaming",
+                )?;
                 // The stored probe report is the table inventory for both the
                 // supervisor's next cycle and the query engine's catalog;
                 // without this refresh the auto-included table vanishes from
@@ -2873,6 +2938,9 @@ async fn apply_ddl_actions(
                     &probe_json,
                     &Utc::now().to_rfc3339(),
                 )?;
+                // Parents the source deleted before the copy are not in it,
+                // and their deletes lie behind its fence.
+                sweep_children(metadata, database_id, targets, &table)?;
             }
         }
     }
@@ -2977,6 +3045,235 @@ pub fn forget_missed_table(
     Ok(())
 }
 
+const fn renames_a_table(action: &DdlAction) -> bool {
+    matches!(
+        action,
+        DdlAction::Alter {
+            kind: AlterKind::RenameTable { .. },
+            ..
+        }
+    )
+}
+
+/// Moves the tracked table `index` to `new_name`: its rows in the control
+/// plane, then its files.
+#[allow(clippy::too_many_arguments)]
+fn follow_rename(
+    metadata: &mut MetaStore,
+    database_id: &str,
+    targets: &mut [CdcTarget],
+    target_indexes: &mut BTreeMap<String, usize>,
+    blocked_targets: &mut BTreeSet<usize>,
+    index: usize,
+    new_name: &str,
+    statement: &str,
+    step: &str,
+    refreshed: &ProbeReport,
+) -> Result<(), CdcError> {
+    let root = targets[index]
+        .store
+        .directory()
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| CdcError::Ddl("table directory has no parent".to_owned()))?;
+    // A dropped table still holding the new name gives it up, as it does to
+    // a CREATE; the renamed table then takes its row.
+    if let Some(orphan) = supersede_generation(
+        metadata,
+        database_id,
+        &root,
+        targets,
+        target_indexes,
+        new_name,
+        true,
+    )? {
+        metadata.remove_local_table(database_id, &orphan)?;
+    }
+    let old_name = std::mem::replace(&mut targets[index].source.name, new_name.to_owned());
+    target_indexes.remove(&old_name.to_ascii_lowercase());
+    target_indexes.insert(new_name.to_ascii_lowercase(), index);
+    // As stored for a live database: the stream's own statement moves this
+    // table's entry, and a source that renamed or dropped it again since
+    // still has it listed under the new name until that is read.
+    let mut known = refreshed.clone();
+    if find_source_table(&known, new_name).is_none() {
+        let mut renamed = targets[index].source.clone();
+        renamed.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
+        known.tables.push(renamed);
+    }
+    let mut stored: ProbeReport =
+        serde_json::from_str(&live_probe_json(metadata, database_id, &known)?)
+            .map_err(|error| CdcError::Ddl(error.to_string()))?;
+    stored
+        .tables
+        .retain(|table| !table.name.eq_ignore_ascii_case(&old_name) || table.warnings.is_empty());
+    let probe_json =
+        serde_json::to_string(&stored).map_err(|error| CdcError::Ddl(error.to_string()))?;
+    // The rows first, then the directory. Until it has moved the table is
+    // set aside: a crash between the two leaves files under a name nobody
+    // looks at, and the new name would open empty.
+    let standing = metadata.rename_table(
+        database_id,
+        &old_name,
+        new_name,
+        &TableRename {
+            step,
+            probe_json: &probe_json,
+            now: &Utc::now().to_rfc3339(),
+        },
+    )?;
+    recovery_point("cdc.rename.after_metadata")?;
+    let directory = pintail_store::table_directory(&root, new_name);
+    if let Err(error) = targets[index].store.rename_directory(&directory) {
+        return quarantine_schema_change(
+            metadata,
+            database_id,
+            &targets[index],
+            index,
+            blocked_targets,
+            &format!("{statement}; {error}"),
+            None,
+        );
+    }
+    metadata.finish_table_rename(database_id, new_name, &standing)?;
+    recovery_point("cdc.rename.after_directory")
+}
+
+/// Removes a table whose name the source gave away, and whose rows another
+/// name's copy already holds.
+fn retire_table(
+    metadata: &MetaStore,
+    database_id: &str,
+    targets: &mut [CdcTarget],
+    target_indexes: &mut BTreeMap<String, usize>,
+    blocked_targets: &mut BTreeSet<usize>,
+    snapshot_fences: &mut Fences,
+    index: usize,
+) -> Result<(), CdcError> {
+    let name = targets[index].source.name.clone();
+    blocked_targets.insert(index);
+    target_indexes.remove(&name.to_ascii_lowercase());
+    snapshot_fences.remove(&index);
+    drop_table(metadata, database_id, targets, &name)
+}
+
+/// Removes the row of a table that is mirrored but not followed - its copy
+/// is still owed - and that the source renamed. Whether there was one.
+fn drop_owed_table(
+    metadata: &MetaStore,
+    database_id: &str,
+    targets: &mut [CdcTarget],
+    table: &str,
+) -> Result<bool, CdcError> {
+    let row = metadata
+        .tables(database_id)?
+        .into_iter()
+        .find(|row| row.name.eq_ignore_ascii_case(table));
+    match row {
+        Some(row) if row.orphaned_at.is_none() && row.state != "excluded" => {
+            drop_table(metadata, database_id, targets, &row.name)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Removes a table's files, then everything the control plane holds of it.
+/// Marked as dropped before that, so a crash in between leaves a dropped
+/// table, never a live one without its files.
+fn drop_table(
+    metadata: &MetaStore,
+    database_id: &str,
+    targets: &mut [CdcTarget],
+    name: &str,
+) -> Result<(), CdcError> {
+    let Some(root) = targets
+        .iter()
+        .find_map(|target| target.store.directory().parent().map(Path::to_path_buf))
+    else {
+        return Err(CdcError::Ddl("table directory has no parent".to_owned()));
+    };
+    metadata.mark_table_orphaned(
+        database_id,
+        name,
+        "the source renamed this table",
+        &Utc::now().to_rfc3339(),
+    )?;
+    remove_generation_files(&root, targets, &BTreeSet::new(), name)?;
+    metadata.remove_table(database_id, name)?;
+    Ok(())
+}
+
+/// The foreign keys that referenced `table` follow it to `new_name`, as they
+/// do at the source. A table whose copy already holds the rename was
+/// described after it.
+fn rename_referenced_table(
+    targets: &mut [CdcTarget],
+    holds: &impl Fn(usize) -> bool,
+    table: &str,
+    new_name: &str,
+) {
+    for (index, target) in targets.iter_mut().enumerate() {
+        if holds(index) {
+            continue;
+        }
+        for key in &mut target.source.foreign_keys {
+            if key.referenced_table.eq_ignore_ascii_case(table) {
+                new_name.clone_into(&mut key.referenced_table);
+            }
+        }
+    }
+}
+
+/// Leaves the tables whose rows cascade from `parent` owing a sweep. The
+/// stored probe can name a parent as the source calls it now, before the
+/// stream has reached the rename: a delete read until then queued no key.
+fn sweep_children(
+    metadata: &mut MetaStore,
+    database_id: &str,
+    targets: &[CdcTarget],
+    parent: &str,
+) -> Result<(), CdcError> {
+    let children = targets
+        .iter()
+        .map(|target| &target.source)
+        .filter(|child| !child.name.eq_ignore_ascii_case(parent) && cascades_from(child, parent))
+        .map(|child| child.name.clone())
+        .collect();
+    Ok(metadata.queue_cascade_sweep(database_id, parent, children)?)
+}
+
+/// Flags the tables whose fence cannot be placed in the source's log, for
+/// the reason `lost` gives. A copy whose place is not known neither takes
+/// the stream's changes nor passes them over: it is made again.
+fn recopy_where_the_fence_is_lost(
+    metadata: &MetaStore,
+    database_id: &str,
+    targets: &[CdcTarget],
+    fences: &mut Fences,
+    blocked_targets: &mut BTreeSet<usize>,
+    lost: impl Fn(&Fence) -> Option<String>,
+) -> Result<(), CdcError> {
+    let reasons = fences
+        .iter()
+        .filter_map(|(&index, fence)| lost(fence).map(|reason| (index, reason)))
+        .collect::<Vec<_>>();
+    for (index, reason) in reasons {
+        let name = &targets[index].source.name;
+        metadata.mark_table_needs_resync(database_id, name, &reason)?;
+        metadata.clear_snapshot_fence(database_id, name)?;
+        fences.remove(&index);
+        blocked_targets.insert(index);
+        pintail_log::report!(
+            pintail_log::ERROR,
+            "schema.quarantine",
+            database = database_id, table = name;
+            "table quarantined db={database_id} table={name}: {reason}"
+        );
+    }
+    Ok(())
+}
+
 /// Settings key persisting a mid-stream snapshot fence across runner cycles.
 ///
 /// Public because a single-table resnapshot is performed outside this crate
@@ -2985,10 +3282,6 @@ pub fn forget_missed_table(
 #[must_use]
 pub fn snapshot_fence_key(database_id: &str, table: &str) -> String {
     format!("cdc_snapshot_fence:{database_id}:{table}")
-}
-
-fn fence_key(database_id: &str, table: &str) -> String {
-    snapshot_fence_key(database_id, table)
 }
 
 fn find_source_table<'a>(report: &'a ProbeReport, table: &str) -> Option<&'a SourceTable> {
@@ -3753,8 +4046,26 @@ fn supersede_generation(
     if orphaned_only && stored_name.is_none() {
         return Ok(None);
     }
-    let directory = new_table_directory(root, stored_name.as_deref().unwrap_or(table));
     let tracked = target_indexes.values().copied().collect::<BTreeSet<_>>();
+    remove_generation_files(
+        root,
+        targets,
+        &tracked,
+        stored_name.as_deref().unwrap_or(table),
+    )?;
+    let reset = metadata.supersede_table_generation(database_id, table, orphaned_only)?;
+    Ok(reset)
+}
+
+/// Removes the files stored under a table's name. A store still open on them
+/// is moved aside first, unless it is `tracked`.
+fn remove_generation_files(
+    root: &Path,
+    targets: &mut [CdcTarget],
+    tracked: &BTreeSet<usize>,
+    table: &str,
+) -> Result<(), CdcError> {
+    let directory = new_table_directory(root, table);
     let canonical = std::fs::canonicalize(&directory).ok();
     for (index, target) in targets.iter_mut().enumerate() {
         if tracked.contains(&index) || Some(target.store.directory()) != canonical.as_deref() {
@@ -3784,8 +4095,7 @@ fn supersede_generation(
     if root.exists() {
         pintail_store::sync_directory(root)?;
     }
-    let reset = metadata.supersede_table_generation(database_id, table, orphaned_only)?;
-    Ok(reset)
+    Ok(())
 }
 
 /// Whether a store refused to open because its files were written for a
@@ -4107,8 +4417,6 @@ struct PendingTransaction {
     discarded_targets: BTreeSet<usize>,
     retained_bytes: usize,
     ordinal: u64,
-    /// Targets whose snapshot fence this transaction's events are past.
-    passed_fences: BTreeSet<usize>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -4916,7 +5224,6 @@ struct ApplyBatch {
     /// checkpoint records.
     file: String,
     pos: u64,
-    passed_fences: BTreeSet<usize>,
     /// Targets holding staged pieces of a spilled transaction. Storing the
     /// batch publishes them, and the batch is due as soon as it has any.
     staged: BTreeSet<usize>,
@@ -5011,6 +5318,15 @@ fn cascade_watchers(targets: &[CdcTarget]) -> Vec<Vec<String>> {
     )
 }
 
+/// Whether rows of `child` change with `parent`'s without an event.
+fn cascades_from(child: &SourceTable, parent: &str) -> bool {
+    child.requires_reconciliation
+        && child.foreign_keys.iter().any(|key| {
+            key.referenced_table.eq_ignore_ascii_case(parent)
+                && (invisible_fk_rule(&key.delete_rule) || invisible_fk_rule(&key.update_rule))
+        })
+}
+
 /// [`cascade_watchers`] over the tables' descriptions alone.
 fn source_watchers(sources: &[&SourceTable]) -> Vec<Vec<String>> {
     sources
@@ -5018,14 +5334,7 @@ fn source_watchers(sources: &[&SourceTable]) -> Vec<Vec<String>> {
         .map(|parent| {
             sources
                 .iter()
-                .filter(|child| {
-                    child.requires_reconciliation
-                        && child.foreign_keys.iter().any(|key| {
-                            key.referenced_table.eq_ignore_ascii_case(&parent.name)
-                                && (invisible_fk_rule(&key.delete_rule)
-                                    || invisible_fk_rule(&key.update_rule))
-                        })
-                })
+                .filter(|child| cascades_from(child, &parent.name))
                 .map(|child| child.name.clone())
                 .collect()
         })
@@ -5198,7 +5507,6 @@ struct FlushedBatch {
     mutations: usize,
     oldest_event: Option<u32>,
     checkpoint: CdcCheckpoint,
-    passed_fences: BTreeSet<usize>,
 }
 
 /// The end of a source's log, as the source reported it.
@@ -5490,7 +5798,6 @@ fn seal_transaction(
             oldest.min(position.event_time)
         }));
     }
-    batch.passed_fences.append(&mut pending.passed_fences);
     *pending = PendingTransaction::default();
     Ok(())
 }
@@ -5686,7 +5993,6 @@ fn flush_batch(
         mutations: batch.mutations,
         oldest_event: batch.oldest_event,
         checkpoint,
-        passed_fences: std::mem::take(&mut batch.passed_fences),
     };
     *batch = ApplyBatch::default();
     Ok(flushed)
@@ -6009,6 +6315,16 @@ impl StreamPosition {
             kind => Err(CdcError::InvalidCheckpoint(format!(
                 "unsupported checkpoint kind {kind}"
             ))),
+        }
+    }
+
+    /// Where an event of the open transaction that ends at `pos` stands.
+    fn place(&self, pos: u64) -> EventPlace<'_> {
+        EventPlace {
+            kind: self.kind,
+            gtid: self.pending_gtid.as_ref(),
+            file: &self.file,
+            pos,
         }
     }
 

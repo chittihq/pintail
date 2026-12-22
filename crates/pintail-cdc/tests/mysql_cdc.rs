@@ -23,6 +23,9 @@ use pintail_store::{StoreOptions, TableSnapshot, TableStore};
 use pintail_types::{Column, Value};
 use rusqlite::Connection;
 
+/// Copies, their fences, and the statements around them.
+mod fences;
+
 const DATABASE_ID: &str = "m4-source";
 const RESTART_WRITER_GATE: &str = "pintail-cdc-restart-writer";
 

@@ -1,8 +1,13 @@
 //! Renaming a tracked table moves every row the metadata store keys by its
 //! name, in one transaction, and refuses a name already tracked.
-use pintail_meta::MetaStore;
+use pintail_meta::{MetaStore, SnapshotFence, TableRename};
 
 const NOW: &str = "2026-09-07T00:00:00Z";
+const RENAME: TableRename<'static> = TableRename {
+    step: "server:7#1",
+    probe_json: "{}",
+    now: NOW,
+};
 
 #[test]
 fn a_rename_moves_the_table_its_history_and_its_fence() {
@@ -29,7 +34,7 @@ fn a_rename_moves_the_table_its_history_and_its_fence() {
     meta.set_setting("cdc_snapshot_fence:db:events", "binlog.000003:1234")
         .unwrap();
 
-    meta.rename_table("db", "events", "archived_events")
+    meta.rename_table("db", "events", "archived_events", &RENAME)
         .unwrap();
 
     let names = meta
@@ -54,8 +59,91 @@ fn a_rename_moves_the_table_its_history_and_its_fence() {
     );
 
     // The old name is gone, the new one is taken.
-    assert!(meta.rename_table("db", "events", "elsewhere").is_err());
-    assert!(meta.rename_table("db", "other", "archived_events").is_err());
+    assert!(
+        meta.rename_table("db", "events", "elsewhere", &RENAME)
+            .is_err()
+    );
+    assert!(
+        meta.rename_table("db", "other", "archived_events", &RENAME)
+            .is_err()
+    );
     // Case-insensitive like the source: a spelling variant is the same name.
-    assert!(meta.rename_table("db", "other", "Archived_Events").is_err());
+    assert!(
+        meta.rename_table("db", "other", "Archived_Events", &RENAME)
+            .is_err()
+    );
+}
+
+/// A fence follows its table however either name is spelled, and takes
+/// nothing of the table that had the new name before.
+#[test]
+fn a_fence_follows_a_rename_in_any_spelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+    meta.create_local_database("db", "scratch", NOW).unwrap();
+    let fence = SnapshotFence {
+        file: "binlog.000003".to_owned(),
+        position: 1234,
+        gtid_set: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-9".to_owned()),
+    };
+    for (old, new) in [("Orders", "ArchivedOrders"), ("events", "Old_Events")] {
+        meta.upsert_snapshot_table("db", old, None, None).unwrap();
+        meta.set_snapshot_fence("db", old, &fence).unwrap();
+        meta.set_setting(
+            &format!("cdc_snapshot_fence:db:{}", new.to_ascii_lowercase()),
+            "binlog.000009:9",
+        )
+        .unwrap();
+        meta.rename_table("db", old, new, &RENAME).unwrap();
+        assert_eq!(meta.snapshot_fence("db", old).unwrap(), None);
+        assert_eq!(
+            meta.snapshot_fence("db", &new.to_ascii_lowercase())
+                .unwrap(),
+            Some(fence.clone())
+        );
+        // As every release looks it up.
+        let key = format!("cdc_snapshot_fence:db:{}", new.to_ascii_lowercase());
+        assert_eq!(
+            meta.setting(&key).unwrap().as_deref(),
+            Some("binlog.000003:1234")
+        );
+    }
+}
+
+/// Between the rows' move and the files' the table is set aside, and it
+/// gets back exactly the standing it had.
+#[test]
+fn a_renamed_table_is_not_whole_until_its_files_have_moved() {
+    let directory = tempfile::tempdir().unwrap();
+    let meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+    meta.create_local_database("db", "scratch", NOW).unwrap();
+    for (table, whole) in [("orders", true), ("broken", false)] {
+        meta.upsert_snapshot_table("db", table, None, None).unwrap();
+        meta.finish_table_resnapshot("db", table, "streaming")
+            .unwrap();
+        if !whole {
+            meta.mark_table_needs_resync("db", table, "a change it could not take")
+                .unwrap();
+        }
+        let named = |name: &str| {
+            meta.tables("db")
+                .unwrap()
+                .into_iter()
+                .find(|row| row.name == name)
+                .map(|row| (row.state, row.last_error, row.copy_complete))
+                .unwrap()
+        };
+        let before = named(table);
+        let renamed = format!("{table}_2");
+        let standing = meta.rename_table("db", table, &renamed, &RENAME).unwrap();
+        assert!(meta.tables_needing_resync("db").unwrap().contains(&renamed));
+        assert_eq!(
+            meta.last_table_rename("db").unwrap().as_deref(),
+            Some(RENAME.step)
+        );
+        meta.finish_table_rename("db", &renamed, &standing).unwrap();
+        assert_eq!(named(&renamed), before);
+    }
+    meta.forget_table_renames("db").unwrap();
+    assert_eq!(meta.last_table_rename("db").unwrap(), None);
 }

@@ -624,6 +624,30 @@ pub struct CdcApplyIntent {
     pub binlog_pos: u64,
 }
 
+/// What a table rename stores beside the moved rows.
+#[derive(Clone, Copy, Debug)]
+pub struct TableRename<'a> {
+    /// Names the source statement and which of its renames this is.
+    pub step: &'a str,
+    /// The source as probed after the statement: the inventory a later run
+    /// opens its tables from, which must know the new name from now on.
+    pub probe_json: &'a str,
+    /// When.
+    pub now: &'a str,
+}
+
+/// How a table stood before it was set aside for the time of its rename.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableStanding {
+    state: String,
+    last_error: Option<String>,
+    copy_complete: bool,
+}
+
+fn table_rename_key(database_id: &str) -> String {
+    format!("cdc_table_rename:{database_id}")
+}
+
 fn cdc_apply_intent_key(database_id: &str) -> String {
     format!("cdc.apply_intent.{database_id}")
 }
@@ -2135,13 +2159,24 @@ impl MetaStore {
     /// state and checksums, dead letters, sync runs and the CDC snapshot
     /// fence. One transaction, with the foreign keys that reference the
     /// name deferred to commit so the parent and its children can move
-    /// together.
+    /// together, and with the record that this step of the statement is
+    /// done: read again after a crash, a swap would be swapped back.
+    ///
+    /// The table is set aside until [`Self::finish_table_rename`] says its
+    /// files have moved too, with the standing this returns.
     ///
     /// # Errors
     ///
     /// Returns an error when the old name is not tracked, the new name is
     /// already tracked, or a row cannot be updated.
-    pub fn rename_table(&self, database_id: &str, old_name: &str, new_name: &str) -> Result<()> {
+    #[allow(clippy::too_many_lines)] // one transaction over every table keyed by the name
+    pub fn rename_table(
+        &self,
+        database_id: &str,
+        old_name: &str,
+        new_name: &str,
+        rename: &TableRename<'_>,
+    ) -> Result<TableStanding> {
         let transaction = self
             .connection
             .unchecked_transaction()
@@ -2206,8 +2241,93 @@ impl MetaStore {
         }
         fences::rename(&transaction, database_id, old_name, new_name)?;
         transaction
+            .execute(
+                "UPDATE databases SET probe_json = ?2, updated_at = ?3 WHERE id = ?1",
+                (database_id, rename.probe_json, rename.now),
+            )
+            .context("failed to store the probe that names the renamed table")?;
+        transaction
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (table_rename_key(database_id), rename.step),
+            )
+            .context("failed to record the rename")?;
+        // The files move after this commit. Until they have, the table must
+        // not read as whole: opened where nothing is, it would be empty.
+        let whole = transaction
+            .query_row(
+                "SELECT state, last_error, copy_complete FROM tables \
+                 WHERE db_id = ?1 AND name = ?2",
+                (database_id, new_name),
+                |row| {
+                    Ok(TableStanding {
+                        state: row.get(0)?,
+                        last_error: row.get(1)?,
+                        copy_complete: row.get(2)?,
+                    })
+                },
+            )
+            .context("failed to read the renamed table")?;
+        transaction
+            .execute(
+                "UPDATE tables SET state = 'needs_resync', copy_complete = 0, \
+                   last_error = 'it was renamed, and its files had not moved yet' \
+                 WHERE db_id = ?1 AND name = ?2 AND state != 'needs_resync'",
+                (database_id, new_name),
+            )
+            .context("failed to set the renamed table aside")?;
+        transaction
             .commit()
-            .context("failed to commit table rename")
+            .context("failed to commit table rename")?;
+        Ok(whole)
+    }
+
+    /// Gives a renamed table its standing back, once its files are where its
+    /// name says.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state cannot be persisted.
+    pub fn finish_table_rename(
+        &self,
+        database_id: &str,
+        table: &str,
+        standing: &TableStanding,
+    ) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE tables SET state = ?3, last_error = ?4, copy_complete = ?5 \
+                 WHERE db_id = ?1 AND name = ?2",
+                (
+                    database_id,
+                    table,
+                    &standing.state,
+                    &standing.last_error,
+                    standing.copy_complete,
+                ),
+            )
+            .with_context(|| format!("failed to finish renaming {database_id}.{table}"))?;
+        Ok(())
+    }
+
+    /// The last rename a stream applied whose checkpoint may not have
+    /// followed: [`TableRename::step`], until [`Self::forget_table_renames`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn last_table_rename(&self, database_id: &str) -> Result<Option<String>> {
+        self.setting(&table_rename_key(database_id))
+    }
+
+    /// Forgets the renames of a statement the checkpoint has passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be written.
+    pub fn forget_table_renames(&self, database_id: &str) -> Result<()> {
+        self.delete_setting(&table_rename_key(database_id))
     }
 
     /// Puts one table into `snapshotting`, leaving the rest of the database
@@ -4018,11 +4138,16 @@ mod tests {
                 }],
             )
             .expect("queue");
+        let rename = super::TableRename {
+            step: "server:7#1",
+            probe_json: "{}",
+            now: "2026-12-22T00:00:00Z",
+        };
         store
-            .rename_table("db-1", "order_lines", "lines")
+            .rename_table("db-1", "order_lines", "lines", &rename)
             .expect("rename child");
         store
-            .rename_table("db-1", "orders", "purchases")
+            .rename_table("db-1", "orders", "purchases", &rename)
             .expect("rename parent");
         assert!(
             store
