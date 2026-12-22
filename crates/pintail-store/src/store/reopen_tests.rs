@@ -347,7 +347,7 @@ fn opens_look_again_at_files_left_alone_for_a_while() {
     segment::age_verifications(&table.manifest.segments);
     let looked = |opens| {
         files_looked_at(scratch.path(), || {
-            (0..opens).for_each(|_| open_reader().unwrap())
+            (0..opens).for_each(|_| open_reader().unwrap());
         })
     };
     assert_eq!(looked(1), 512);
