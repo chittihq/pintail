@@ -3532,6 +3532,12 @@ fn defer_table_default(
 ) -> Result<(), CdcError> {
     match ddl::table_default_charset(statement) {
         ddl::TableDefault::Unchanged => {}
+        // No generation yet - the hand-over after a first copy: a default
+        // the copy staged no longer holds. The stream marks the table again
+        // once it has a generation.
+        _ if metadata.schema_history(database_id, table)?.is_empty() => {
+            metadata.delete_setting(&first_generation_charset_key(database_id, table))?;
+        }
         ddl::TableDefault::Set(charset) => {
             if let Some(entry) = metadata.stamped_generation_mark(
                 database_id,
@@ -6678,6 +6684,32 @@ fn generated_server_id(database_id: &str) -> u32 {
 #[cfg(test)]
 mod table_default_as_of_tests {
     use super::table_default_as_of;
+
+    #[test]
+    fn a_default_changed_before_the_first_generation_drops_the_staged_one() {
+        use pintail_meta::MetaStore;
+        let directory = tempfile::tempdir().expect("directory");
+        let store = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        store
+            .create_local_database("db-1", "app", "2026-12-22T00:00:00Z")
+            .expect("database");
+        store
+            .begin_local_table("db-1", "orders", "[\"id\"]")
+            .expect("table");
+        let staged = super::first_generation_charset_key("db-1", "orders");
+        store.set_setting(&staged, "latin1").expect("staged");
+        let mut deferred = Vec::new();
+        super::defer_table_default(
+            &store,
+            "db-1",
+            "orders",
+            "ALTER TABLE orders DEFAULT CHARSET utf8mb4",
+            &mut deferred,
+        )
+        .expect("deferred");
+        assert_eq!(store.setting(&staged).expect("read"), None);
+        assert!(deferred.is_empty());
+    }
 
     #[test]
     fn a_default_read_after_a_copy_counts_only_past_the_log_end_read_with_it() {
