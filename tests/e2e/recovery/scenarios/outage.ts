@@ -109,7 +109,8 @@ async function quarantineAfterOutage(ctx: Context) {
   await line(ctx, /replication\.interrupted\b/)
   const before = ctx.commits
   await until('writer commits while the source is unreachable', async () => ctx.commits >= before + 10)
-  const known = new Set((await ctx.activity()).map(run => run.id))
+  // Not the cycle that is running: it can still be the one that finds the source.
+  const known = new Set((await ctx.activity()).filter(run => run.status !== 'running').map(run => run.id))
   proxy.holdOnQuery(/^SELECT (?!COUNT).+ FROM [^ ]+\.`(accounts|ledger|audit)`/i)
   try {
     proxy.restore()
