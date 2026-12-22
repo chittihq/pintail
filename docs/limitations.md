@@ -782,13 +782,9 @@ stays readable as a list of things to fix.
   reinterpreted at their declared width because MINIMAL row events omit the
   SIGNEDNESS field. `binlog_format=ROW` and `binlog_row_image=FULL` are hard
   requirements; a non-FULL row image demotes the source to polling.
-- A schema change that never reaches the stream as DDL is repaired by
-  re-probing the source, but under MINIMAL metadata that repair only covers a
-  stream lagging a single change. The row images written before it are
-  narrower than the refreshed schema and MINIMAL names no columns, so there is
-  nothing to place them against; the table is flagged for resync instead.
-  Under FULL metadata the table map names its own columns and any lag is
-  repaired without one.
+- A schema change that never reaches the stream as DDL copies the table
+  again, by itself: the source's present shape is no evidence of the shape
+  the row images were written in, so none is read by a guess.
 - File/position versions support a 16-bit numeric file suffix, a 32-bit
   event offset and a 16-bit intra-transaction mutation ordinal; a source
   transaction above 65,535 physical mutations fails explicitly in that mode.

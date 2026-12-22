@@ -1583,15 +1583,11 @@ async fn run_cdc_inner(
                             // operator needs to see that rather than a bare
                             // "needs resync".
                             let reason = error.to_string();
-                            // The end of the line for this table, and the only
-                            // place that says so. A heal that was skipped
-                            // because its width had already been tried logs
-                            // nothing of its own, so without this the table
-                            // just stops replicating with no stated cause.
-                            pintail_log::log_error!(
-                                database = database_id, table = &targets[target_index].source.name;
-                                "cdc drift unrecoverable db={database_id} table={} at {}:{}: \
-                                 {reason}",
+                            // Said once above, as the warning of a copy the
+                            // mirror makes by itself; here at debug, with the
+                            // place, for one who follows a single row.
+                            pintail_log::log_debug!(
+                                "cdc drift db={database_id} table={} at {}:{}: {reason}",
                                 targets[target_index].source.name,
                                 position.file,
                                 event_position
@@ -2743,7 +2739,11 @@ async fn apply_ddl_actions(
                     targets,
                     index,
                     blocked_targets,
-                    (statement, statement_position, stream_server),
+                    (
+                        as_alter.as_deref().unwrap_or(statement),
+                        statement_position,
+                        stream_server,
+                    ),
                     &source,
                     every_column_tracked,
                 )
@@ -4960,10 +4960,15 @@ fn decline_schema_drift(
 ) {
     let table = &target.source.name;
     let row_columns = usize::try_from(table_map.columns_count()).unwrap_or(usize::MAX);
-    pintail_log::log_error!(
+    // A repair the mirror makes by itself: a warning, once. A copy that
+    // cannot be started is the error, where it is started.
+    pintail_log::report!(
+        pintail_log::WARN,
+        "schema.drift",
         database = database_id, table = table;
-        "cdc drift declined db={database_id} table={table} schema={} row image \
-         {row_columns}: no schema statement says what changed, so the table is copied again",
+        "table copied again db={database_id} table={table}: a row image of {row_columns} \
+         columns meets a tracked table of {} and no schema statement says what changed; \
+         the source's present shape is no evidence of the shape the row was written in",
         target.source.columns.len()
     );
 }

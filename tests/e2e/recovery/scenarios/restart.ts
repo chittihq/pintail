@@ -261,12 +261,12 @@ const restartAfterDdl: Fault = async (ctx, measure) => {
 }
 
 /**
- * Restart the source while the stream re-probes a table whose row images
- * outgrew its schema. The ALTER is kept out of the binary log, so the stream
- * meets the wider row with no statement to explain it and heals the drift by
- * re-probing; the proxy holds that probe while the server stops under it. A
- * probe the outage cut short says nothing about the table: the stream must
- * retry it, not quarantine the table for a full recopy.
+ * Restart the source while a table whose row images outgrew its schema is
+ * dealt with. The ALTER is kept out of the binary log, so the stream meets
+ * the wider row with no statement to explain it. The source's present shape
+ * is no evidence of the shape the row was written in, so the table is
+ * copied again rather than read by a guess; the proxy holds the next look at
+ * the source's catalogue while the server stops under it.
  */
 const restartDuringDriftReprobe: Fault = async (ctx, measure) => {
   ctx.proxy!.holdOnQuery(/information_schema\.(TABLES|COLUMNS)/i)
@@ -312,10 +312,15 @@ export const restartScenarios: Scenario[] = [
       measure.sourceBackAt = Date.now()
     }) },
   { slug: 'source-restart-during-drift-reprobe', area: 'outage', ownSource: true, proxy: true, collectReports: true, seed: seedLifecycle,
-    promise: 'crates/pintail-cdc/src/lib.rs: a drift re-probe the source shut down under is retried, not quarantined',
+    promise: 'crates/pintail-cdc/src/lib.rs: a row image no schema statement explains is never read by a guess at its shape: the table is copied again, once and by itself, also when the source restarts under it, and that is reported as one warning',
     run: async ctx => {
+      const copies = () => ctx.logLines(/snapshot table start .*table=widgets /).length
+      const before = copies()
       await lifecycle(ctx, 'restart-during-drift-reprobe', restartDuringDriftReprobe)
-      const quarantined = ctx.logLines(/table quarantined|drift declined/i)
-      ctx.check('lifecycle:restart-during-drift-reprobe:no-quarantine', quarantined.length === 0, quarantined.slice(0, 3).join(' | '))
+      // lifecycle: no error reported, the other tables go on, every table
+      // ends with the source's rows.
+      ctx.check('lifecycle:restart-during-drift-reprobe:copied-once', copies() - before === 1, `${copies() - before} copies of widgets`)
+      const warned = ctx.reports.filter(r => r.level === 'warn' && /^table copied again .*table=widgets:/.test(r.message))
+      ctx.check('lifecycle:restart-during-drift-reprobe:one-warning', warned.length === 1, warned.map(r => r.message.slice(0, 200)).join(' | ') || 'none')
     } },
 ]
