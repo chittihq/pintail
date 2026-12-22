@@ -2303,6 +2303,12 @@ pub trait ScanProvider {
     fn rows_at_most(&self, _database_id: DatabaseId, _table_id: TableId) -> Option<u64> {
         None
     }
+
+    /// Whether opening a scan of the table already reads all of its rows and
+    /// holds them, where any other scan reads as it is pulled.
+    fn reads_when_opened(&self, _database_id: DatabaseId, _table_id: TableId) -> bool {
+        false
+    }
 }
 
 /// A provider whose scans compare pushed text under one execution's plan
@@ -2354,6 +2360,10 @@ where
 
     fn rows_at_most(&self, database_id: DatabaseId, table_id: TableId) -> Option<u64> {
         self.inner.rows_at_most(database_id, table_id)
+    }
+
+    fn reads_when_opened(&self, database_id: DatabaseId, table_id: TableId) -> bool {
+        self.inner.reads_when_opened(database_id, table_id)
     }
 }
 

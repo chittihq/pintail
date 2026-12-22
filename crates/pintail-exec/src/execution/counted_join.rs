@@ -160,6 +160,8 @@ struct Scanned {
     /// Whether a filter reads the table's key in a way that may leave most
     /// of those rows unread.
     fewer: bool,
+    /// Whether they are all read when the scan is opened.
+    at_once: bool,
 }
 
 /// What reading `plan`, a table under filters, scans at most: the rows of
@@ -197,6 +199,7 @@ fn rows_scanned(plan: &PhysicalPlan, provider: &dyn ScanProvider) -> Option<Scan
         .cloned()
         .collect::<Vec<_>>();
     Some(Scanned {
+        at_once: provider.reads_when_opened(scan.table.database_id, scan.table.table_id),
         rows: named.map_or(rows, |named| named.min(rows)),
         fewer: named.is_none()
             && conjuncts
@@ -245,14 +248,15 @@ fn key_rows(scan: &Scan, predicate: &BoundExpr) -> Option<u64> {
 
 /// Whether the left side may be looked at before the right one is read:
 /// what that scans is certain, and little beside the scan of the right
-/// side. One that may itself be cut short is taken for nothing.
+/// side. One that may itself be cut short is taken for nothing. A look let
+/// go opens the left side again, so not one that is read by being opened.
 fn may_look(left: &PhysicalPlan, right: &PhysicalPlan, provider: &dyn ScanProvider) -> bool {
     let beside = rows_scanned(right, provider)
         .filter(|right| !right.fewer)
         .map_or(0, |right| right.rows / LOOK_SCAN_SHARE);
     plan_is_plain(left)
         && rows_scanned(left, provider)
-            .is_some_and(|left| left.rows <= beside.max(PROBE_PREFETCH_ROWS))
+            .is_some_and(|left| !left.at_once && left.rows <= beside.max(PROBE_PREFETCH_ROWS))
 }
 
 /// Counts the right rows an equality join took before it kept its own path,
@@ -1969,77 +1973,114 @@ mod tests {
         assert!(looks("WHERE a.id IN (2, 8)", 50_000_000, 10));
     }
 
-    /// What is charged after a count is what its rows take, whether the
-    /// look at the left side was kept, dropped or never taken; also where
-    /// opening a scan reads the table and charges for it.
+    /// After a count as much is charged as where no look was taken, whether
+    /// the look was kept or dropped. None is taken where opening a scan
+    /// reads the table and charges for all of it.
     #[test]
     fn a_look_leaves_no_charge_behind() {
+        // What is charged beside the counted rows, and the looks dropped.
+        let charged = |key: &str, limit: usize, unique: bool| {
+            let sql = format!(
+                "SELECT a.id, a.note, COUNT(b.id) FROM readings a LEFT JOIN readings b \
+                 ON a.few = {key} WHERE a.note + 0 >= 0 GROUP BY a.id, a.note"
+            );
+            with_provider(&sql, 100 * ROWS, unique, |mut plan, provider| {
+                let PhysicalPlan::HashAggregate {
+                    input,
+                    group_by,
+                    aggregates,
+                } = aggregate(&mut plan)
+                else {
+                    unreachable!("an aggregate was found")
+                };
+                let memory = MemoryTracker::new(limit);
+                let _ = crate::take_session_conversion_warnings();
+                let _ = take_exec_counters();
+                let counted = super::plan(
+                    input,
+                    group_by,
+                    aggregates,
+                    provider,
+                    &memory,
+                    Collation::default(),
+                )
+                .expect("runs")
+                .expect("counted");
+                let super::PullOperator::Rows { rows, .. } = &counted.input else {
+                    panic!("the counts are rows")
+                };
+                let bytes = rows
+                    .iter()
+                    .map(|row| super::estimated_row_payload_bytes(row))
+                    .sum::<usize>();
+                // Every note warns once, however often it was read.
+                assert_eq!(crate::take_session_conversion_warnings().1, ROWS, "{sql}");
+                (
+                    memory.used().checked_sub(bytes),
+                    take_exec_counters().counted_join_looks_dropped,
+                )
+            })
+        };
         for unique in [false, true] {
-            for (key, estimate, dropped) in [
-                ("b.few", 100 * ROWS, 0),
-                ("b.few", 3 * ROWS, 1),
-                ("b.few + 0", 100 * ROWS, 0),
-            ] {
-                let sql = format!(
-                    "SELECT a.id, a.note, COUNT(b.id) FROM readings a LEFT JOIN readings b \
-                     ON a.few = {key} WHERE a.note + 0 >= 0 GROUP BY a.id, a.note"
+            for (limit, dropped) in [(1 << 28, 0), (16 << 20, 1)] {
+                let (without, none) = charged("b.few + 0", limit, unique);
+                assert!(without.is_some() && none == 0);
+                let dropped = if unique { 0 } else { dropped };
+                assert_eq!(
+                    charged("b.few", limit, unique),
+                    (without, dropped),
+                    "under {limit} bytes, unique: {unique}"
                 );
-                with_provider(&sql, estimate, unique, |mut plan, provider| {
-                    let PhysicalPlan::HashAggregate {
-                        input,
-                        group_by,
-                        aggregates,
-                    } = aggregate(&mut plan)
-                    else {
-                        unreachable!("an aggregate was found")
-                    };
-                    let built = {
-                        let memory = MemoryTracker::new(1 << 28);
-                        let PhysicalPlan::HashJoin { left, right, .. } = &**input else {
-                            unreachable!("a hash join was found")
-                        };
-                        for side in [left, right] {
-                            let _ = super::build_operator(
-                                (**side).clone(),
-                                provider,
-                                &memory,
-                                Collation::default(),
-                            )
-                            .expect("builds");
-                        }
-                        memory.used()
-                    };
-                    let memory = MemoryTracker::new(1 << 28);
-                    let _ = crate::take_session_conversion_warnings();
-                    let _ = take_exec_counters();
-                    let counted = super::plan(
-                        input,
-                        group_by,
-                        aggregates,
-                        provider,
-                        &memory,
-                        Collation::default(),
-                    )
-                    .expect("runs")
-                    .expect("counted");
-                    assert_eq!(take_exec_counters().counted_join_looks_dropped, dropped);
-                    let super::PullOperator::Rows { rows, .. } = &counted.input else {
-                        panic!("the counts are rows")
-                    };
-                    let bytes = rows
-                        .iter()
-                        .map(|row| super::estimated_row_payload_bytes(row))
-                        .sum::<usize>();
-                    let used = memory.used();
-                    assert!(
-                        (bytes..=bytes + built).contains(&used),
-                        "{sql}: {used} for {bytes} and {built}"
-                    );
-                    // Every note warns once, however often it was read.
-                    assert_eq!(crate::take_session_conversion_warnings().1, ROWS, "{sql}");
-                });
             }
         }
+    }
+
+    /// A side read by being opened is not opened a second time beside what
+    /// the other one holds: under any ceiling the statement ends as it does
+    /// where its key allows no look.
+    #[test]
+    fn a_side_read_when_opened_is_opened_once() {
+        // The unique text is read of the left side too, though not asked for.
+        let sql = |key: &str| {
+            format!(
+                "SELECT a.id, COUNT(b.note) FROM readings a LEFT JOIN readings b \
+                 ON a.few = {key} GROUP BY a.id"
+            )
+        };
+        let outcome = |key: &str, limit: usize| {
+            with_provider(&sql(key), 100 * ROWS, true, |mut plan, provider| {
+                let PhysicalPlan::HashAggregate {
+                    input,
+                    group_by,
+                    aggregates,
+                } = aggregate(&mut plan)
+                else {
+                    unreachable!("an aggregate was found")
+                };
+                let memory = MemoryTracker::new(limit);
+                let _ = take_exec_counters();
+                let counted = super::plan(
+                    input,
+                    group_by,
+                    aggregates,
+                    provider,
+                    &memory,
+                    Collation::default(),
+                );
+                assert_eq!(take_exec_counters().counted_join_looks_dropped, 0);
+                counted.map(|counted| counted.is_some()).ok()
+            })
+        };
+        let mut ends = std::collections::BTreeSet::new();
+        for limit in (2..=40).map(|step| step * (512 << 10)) {
+            let plain = outcome("b.few + 0", limit);
+            assert_eq!(outcome("b.few", limit), plain, "under {limit} bytes");
+            ends.insert(plain);
+        }
+        assert!(
+            ends.contains(&None) && ends.contains(&Some(true)),
+            "{ends:?}"
+        );
     }
 
     /// The rows a filter turned away are not held with those it passed.

@@ -325,6 +325,12 @@ impl ScanProvider for SnapshotScanProvider<'_> {
             .map(|snapshot| snapshot.physical_row_upper_bound())
     }
 
+    fn reads_when_opened(&self, database_id: DatabaseId, table_id: TableId) -> bool {
+        // Which of two rows with one unique value is visible takes all rows.
+        self.unique_visibility
+            .contains_key(&(database_id, table_id))
+    }
+
     fn table_provider(
         &self,
         database_id: DatabaseId,
