@@ -302,6 +302,14 @@ impl Wal {
         self.unsynced
     }
 
+    /// The log's length on disk.
+    pub(crate) fn length(&self) -> Result<u64, StoreError> {
+        self.file
+            .metadata()
+            .map(|metadata| metadata.len())
+            .map_err(|error| StoreError::io("inspect WAL", error))
+    }
+
     pub(crate) fn reset(&mut self) -> Result<(), StoreError> {
         self.file
             .set_len(HEADER_LENGTH as u64)

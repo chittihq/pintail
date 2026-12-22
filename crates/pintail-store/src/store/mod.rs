@@ -1811,6 +1811,17 @@ impl TableStore {
         self.memtable.estimated_bytes()
     }
 
+    /// Bytes of this table's log: what its next open replays. More than
+    /// [`Self::unflushed_bytes`] where the same rows were written again and
+    /// again, since memory holds a row once and the log every version of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the log cannot be inspected.
+    pub fn log_bytes(&self) -> Result<u64, StoreError> {
+        self.wal.length()
+    }
+
     pub(crate) fn has_pending_rows(&self) -> bool {
         !self.memtable.is_empty()
     }

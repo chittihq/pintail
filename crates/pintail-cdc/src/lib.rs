@@ -169,6 +169,17 @@ impl CdcTarget {
 /// idle one alike, until the memtables happened to fill. Flushed down to a
 /// small remainder when a cycle ends, the next one opens in milliseconds.
 ///
+/// Tables that change now and then come to fill the limit between them, and
+/// one written all the time is then flushed every few cycles for the little
+/// it gained since: files of a few kilobytes, which merges for fewer files
+/// take up. Flushing further down than the limit makes those files larger
+/// and is worse for the stream: the other tables are then flushed more often
+/// and all in one cycle, a hundred and more at a time, and the stream waits.
+///
+/// A table whose log alone is past `keep_bytes` is flushed too, however few
+/// rows it holds: one that writes the same rows over and over keeps them
+/// once in memory and every version of them in its log.
+///
 /// # Errors
 ///
 /// Returns the table and the reason when a flush fails.
@@ -182,14 +193,16 @@ pub fn settle_memtables(targets: &mut [CdcTarget], keep_bytes: usize) -> Result<
     held.sort_unstable();
     let mut total = held.iter().map(|(bytes, _)| *bytes).sum::<usize>();
     let mut flushed = 0;
-    while total > keep_bytes
-        && let Some((bytes, index)) = held.pop()
-    {
+    while let Some((bytes, index)) = held.pop() {
         let target = &mut targets[index];
-        target
-            .store
-            .flush()
-            .map_err(|error| CdcError::from(error).for_table(&target.source.name))?;
+        let in_table = |error: StoreError| CdcError::from(error).for_table(&target.source.name);
+        if total <= keep_bytes {
+            let log = target.store.log_bytes().map_err(in_table)?;
+            if log <= u64::try_from(keep_bytes).unwrap_or(u64::MAX) {
+                continue;
+            }
+        }
+        target.store.flush().map_err(in_table)?;
         total -= bytes;
         flushed += 1;
     }
@@ -8189,5 +8202,64 @@ mod tests {
         assert_eq!(mutations.len(), 1);
         assert_eq!(mutations[0].target_index, 2);
         assert_eq!(mutations[0].row, row);
+    }
+
+    /// `count` tables of one key column, each in a directory of its own.
+    fn small_targets(directory: &std::path::Path, count: usize) -> Vec<CdcTarget> {
+        (0..count)
+            .map(|index| {
+                let mut source = source_table(KeyMode::Primary);
+                source.name = format!("table_{index:03}");
+                let store = TableStore::open(
+                    directory.join(&source.name),
+                    source.table_schema().expect("schema"),
+                    StoreOptions::default(),
+                )
+                .expect("store");
+                CdcTarget::new(source, store).expect("target")
+            })
+            .collect()
+    }
+
+    fn numbered(ids: std::ops::Range<i64>, version: u64) -> Vec<StoredRow> {
+        ids.map(|id| {
+            StoredRow::new(
+                PrimaryKey::new(vec![KeyPart::Int64(id)]).expect("key"),
+                vec![Value::Int64(id)],
+                version,
+                false,
+            )
+        })
+        .collect()
+    }
+
+    /// A table that writes one row over and over holds next to nothing in
+    /// memory, so nothing flushed it and its log only grew.
+    #[test]
+    fn settling_flushes_a_table_whose_log_outgrew_its_rows() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut targets = small_targets(directory.path(), 2);
+        let keep = 20_000;
+        for version in 1..=1_000 {
+            targets[0]
+                .store
+                .ingest_cdc(numbered(0..1, version))
+                .expect("ingest");
+        }
+        targets[1]
+            .store
+            .ingest_cdc(numbered(0..5, 1))
+            .expect("ingest");
+        assert!(targets[0].store.log_bytes().expect("log") > 20_000);
+        assert_eq!(
+            super::settle_memtables(&mut targets, keep).expect("flush"),
+            1
+        );
+        assert!(targets[0].store.log_bytes().expect("log") < 100);
+        assert_eq!(
+            targets[0].store.snapshot().scan().expect("scan"),
+            numbered(0..1, 1_000)
+        );
+        assert!(targets[1].store.unflushed_bytes() > 0, "the other is left");
     }
 }
