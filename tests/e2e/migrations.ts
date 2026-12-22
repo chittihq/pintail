@@ -2356,12 +2356,43 @@ function streamPosition(): LogPosition | undefined {
   }
 }
 
+/// A table's standing in the metadata store, and the queue of automatic
+/// copies as one text: the tables set aside and the ones being copied. The
+/// queue moved when that text changed.
+function copyStanding(table: string): { waiting: boolean; reason: string | null; queue: string; entries: string[] } | undefined {
+  const meta = new Database(join(pintailDataDir, 'pintail-meta.db'), { readonly: true })
+  try {
+    const rows = meta
+      .query('SELECT name, state, last_error FROM tables WHERE db_id = ?1 AND orphaned_at IS NULL ORDER BY name')
+      .all(databaseId) as { name: string; state: string; last_error: string | null }[]
+    const waits = (state: string) => state === 'needs_resync' || state === 'snapshotting'
+    const own = rows.find((row) => row.name.toLowerCase() === table.toLowerCase())
+    return {
+      waiting: !!own && waits(own.state),
+      reason: own?.last_error ?? null,
+      queue: rows.filter((row) => waits(row.state)).map((row) => `${row.name}:${row.state}`).join(','),
+      // Who waits, and why: a table that leaves the queue and comes back for
+      // the same reason goes round.
+      entries: rows.filter((row) => waits(row.state)).map((row) => `${row.name}: ${row.last_error ?? ''}`),
+    }
+  } catch {
+    return undefined
+  } finally {
+    meta.close()
+  }
+}
+
 /// Compares one table against the source until they agree, and returns the
 /// surviving difference. The window counts from the moment the stream has
 /// read past everything the source held when the check began: before that,
 /// the check waits as long as the stream keeps moving, so a slow host is no
 /// failure, and fails once it has stood still for a window, so a stopped
-/// stream is one.
+/// stream is one. A table set aside for an automatic copy waits as long as
+/// the queue of copies moves, and its window counts from the end of its own
+/// copy; it fails when the queue stands still for a window, when another
+/// table comes back into it for the same reason while this one waits (the
+/// queue then moves without coming nearer), or when the table is set aside
+/// again for the same reason after its copy.
 async function converge(table: string, columns: string, deadlineMs = CONVERGE_MS): Promise<string | undefined> {
   const statement = `SELECT ${columns} FROM ${table} ORDER BY id`
   const target = await sourceLogEnd()
@@ -2369,6 +2400,8 @@ async function converge(table: string, columns: string, deadlineMs = CONVERGE_MS
   let seen = streamPosition()
   let movedAt = Date.now()
   let last: string | undefined = 'never compared'
+  let waited: { reason: string | null; queue: string; movedAt: number; inside: Set<string>; left: Set<string> } | undefined
+  let copied: { reason: string | null } | undefined
   for (;;) {
     const expected = await mysqlRows(statement)
     try {
@@ -2384,6 +2417,32 @@ async function converge(table: string, columns: string, deadlineMs = CONVERGE_MS
       movedAt = now
     }
     if (passedAt === undefined && position && target && laterOrSame(position, target)) passedAt = now
+    const standing = copyStanding(table)
+    if (standing?.waiting) {
+      if (copied && standing.reason === copied.reason) {
+        return `${last} (set aside again after its copy, for the same reason: ${standing.reason})`
+      }
+      waited ??= { reason: standing.reason, queue: standing.queue, movedAt: now, inside: new Set(standing.entries), left: new Set() }
+      const back = standing.entries.find((entry) => waited!.left.has(entry))
+      if (back) return `${last} (waits for its copy while another table goes round: ${back})`
+      for (const entry of waited.inside) if (!standing.entries.includes(entry)) waited.left.add(entry)
+      waited.inside = new Set(standing.entries)
+      if (waited.queue !== standing.queue) {
+        waited.queue = standing.queue
+        waited.movedAt = now
+      }
+      if (now > waited.movedAt + deadlineMs) {
+        return `${last} (waits for its copy, and the queue of copies stood still: ${standing.queue})`
+      }
+      await Bun.sleep(1000)
+      continue
+    }
+    if (waited) {
+      // Its own copy has ended: the window starts again from here.
+      copied = { reason: waited.reason }
+      waited = undefined
+      passedAt = now
+    }
     if (passedAt !== undefined && now > passedAt + deadlineMs) return last
     if (passedAt === undefined && now > movedAt + deadlineMs) {
       return `${last} (the stream stood still at ${seen?.[1]}:${seen?.[2]} before ${target?.[1]}:${target?.[2]})`
