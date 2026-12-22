@@ -4081,6 +4081,160 @@ async fn a_virtual_column_added_on_mariadb_stays_in_place_in_the_next_cycle() {
     assert_eq!(rows.len(), 3);
 }
 
+/// A table converted and renamed in one statement: followed as a rename
+/// alone, its text column kept the old set and a row written after it was
+/// read in that set. It is followed to its new name and copied there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_converted_and_renamed_in_one_statement_is_not_read_in_its_old_set() {
+    let (mysql, pool, report, _workspace, metadata_path, targets) = copied_without_marks(
+        "CREATE TABLE a (id INT PRIMARY KEY, c VARCHAR(50) NULL) DEFAULT CHARSET=latin1;\
+         INSERT INTO a VALUES (1, 'one');",
+    )
+    .await;
+    mysql
+        .query_batch(
+            "ALTER TABLE a CONVERT TO CHARACTER SET utf8mb4, RENAME TO b;\
+             INSERT INTO b VALUES (2, 'caf\u{e9}');",
+        )
+        .expect("converted and renamed");
+    let result = finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("read the statement");
+    let copied = MetaStore::open(&metadata_path)
+        .expect("outcome")
+        .tables(DATABASE_ID)
+        .expect("tables")
+        .into_iter()
+        .any(|table| table.name == "b" && table.state == "needs_resync");
+    if copied {
+        return;
+    }
+    let rows = cdc_target(&result.targets, "b")
+        .store()
+        .snapshot()
+        .scan()
+        .expect("scan");
+    let value = rows
+        .iter()
+        .find(|row| row.values()[0] == Value::Int64(2))
+        .map(|row| row.values()[1].clone());
+    assert_eq!(
+        value,
+        Some(Value::Utf8("caf\u{e9}".to_owned())),
+        "the row was read in the table's old character set"
+    );
+}
+
+/// MariaDB's CREATE OR REPLACE TABLE replaces a table and its rows; the
+/// mirror must not keep the old ones.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MariaDB 11 on the configured Docker host"]
+#[allow(clippy::too_many_lines)]
+async fn a_table_replaced_by_create_or_replace_keeps_none_of_its_old_rows() {
+    for (label, replace) in [
+        (
+            "plain",
+            "CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, c VARCHAR(20) NULL);\
+             INSERT INTO t VALUES (1, 'new');",
+        ),
+        (
+            "select",
+            "CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, c VARCHAR(20) NULL) \
+               SELECT 1 AS id, 'new' AS c;",
+        ),
+    ] {
+        let mysql = MysqlContainer::start_variant(
+            &format!("replace-{label}"),
+            "mariadb:11",
+            "mariadb",
+            &[
+                "--server-id=312",
+                "--log-bin=mysql-bin",
+                "--binlog-format=ROW",
+                "--binlog-row-image=FULL",
+            ],
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        mysql
+            .query_batch(
+                "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+                 GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+                   ON *.* TO 'pintail'@'%';\
+                 CREATE TABLE t (id INT PRIMARY KEY, c VARCHAR(20) NULL);\
+                 INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');",
+            )
+            .unwrap_or_else(|error| panic!("{error}"));
+        let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+        let report = probe(&pool, "app").await.expect("probe");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let metadata_path = workspace.path().join("pintail-meta.db");
+        MetaStore::open(&metadata_path)
+            .expect("metadata")
+            .upsert_database(
+                DATABASE_ID,
+                "app",
+                mysql.dsn().as_bytes(),
+                "2026-12-22T00:00:00Z",
+            )
+            .expect("register source");
+        let snapshot_targets = report
+            .tables
+            .iter()
+            .map(|source| {
+                let store = TableStore::open(
+                    workspace.path().join(&source.name),
+                    source.table_schema().expect("table schema"),
+                    StoreOptions::default(),
+                )
+                .expect("table store");
+                SnapshotTarget::new(source.clone(), store).expect("snapshot target")
+            })
+            .collect();
+        let snapshot = run_snapshot(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            snapshot_targets,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("snapshot");
+        let targets = snapshot
+            .targets
+            .into_iter()
+            .map(|target| {
+                let source = target.source().clone();
+                CdcTarget::new(source, target.into_store()).expect("CDC target")
+            })
+            .collect::<Vec<_>>();
+        mysql.query_batch(replace).expect("replace the table");
+        let result = finite_catch_up(&pool, &metadata_path, &report, targets)
+            .await
+            .expect("read the statement");
+        let state = MetaStore::open(&metadata_path)
+            .expect("outcome")
+            .tables(DATABASE_ID)
+            .expect("tables")
+            .into_iter()
+            .find(|table| table.name == "t")
+            .map(|table| table.state);
+        // The last target under the name: a replaced table's own comes after
+        // the one it replaced.
+        let rows = result
+            .targets
+            .iter()
+            .rev()
+            .find(|target| target.source().name == "t")
+            .map(|target| target.store().snapshot().scan().expect("scan").len());
+        assert!(
+            state.as_deref() == Some("needs_resync") || rows == Some(1),
+            "{label}: the mirror keeps {rows:?} rows of the replaced table ({state:?})"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]
