@@ -130,6 +130,29 @@ fn parse_backtrace(rendered: &str) -> Vec<Frame> {
     frames
 }
 
+/// The module a panic came from: the path of the newest frame that belongs to
+/// neither the panic machinery nor the standard library, without its
+/// function. `None` when the build kept no symbols.
+fn panicking_module(backtrace: &str) -> Option<String> {
+    parse_backtrace(backtrace)
+        .into_iter()
+        .map(|frame| frame.function)
+        .skip_while(|function| !function.contains("panicking::"))
+        .find(|function| {
+            let path = function.trim_start_matches('<');
+            !["std::", "core::", "alloc::", "__", "rust_"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        })
+        .map(|function| {
+            let path = function.split("::{").next().unwrap_or_default();
+            path.rsplit_once("::")
+                .map_or(path, |(module, _)| module)
+                .trim_start_matches('<')
+                .to_owned()
+        })
+}
+
 /// Whether Sentry receives this event at all: a panic, anything that
 /// carries a report, and an error line that somehow carries none.
 pub(crate) fn forwarded(event: &Event) -> bool {
@@ -142,8 +165,9 @@ const WITHHELD: &str = "an error was logged without a report; its text stays in 
 
 /// Builds the JSON body of a Sentry envelope for one event.
 ///
-/// A panic carries its message and stack. Anything else carries only its
-/// [`pintail_log::Report`]: the line itself never leaves through here.
+/// A panic carries where it was raised and its stack, never its message.
+/// Anything else carries only its [`pintail_log::Report`]: the line itself
+/// never leaves through here.
 pub(crate) fn envelope(
     event: &Event,
     context: &BTreeMap<String, String>,
@@ -164,7 +188,16 @@ pub(crate) fn envelope(
     let mut tags = context.clone();
     tags.insert("environment".to_owned(), environment.to_owned());
     let (message, fingerprint) = match (&event.report, event.fatal) {
-        (_, true) => (event.message.clone(), None),
+        (_, true) => {
+            let location = event.location.as_deref().unwrap_or("an unknown location");
+            if let Some(module) = event.backtrace.as_deref().and_then(panicking_module) {
+                tags.insert("module".to_owned(), module);
+            }
+            (
+                format!("panic at {location}; its message stays in the node's log"),
+                None,
+            )
+        }
         (Some(report), false) => {
             tags.insert("code".to_owned(), report.code().to_owned());
             if let Some(kind) = report.kind_name() {
@@ -190,7 +223,7 @@ pub(crate) fn envelope(
         "release": context.get("release"),
         "environment": environment,
         "server_name": context.get("server_name"),
-        "message": { "formatted": message },
+        "message": { "formatted": &message },
         "tags": tags,
     });
     if let Some(fingerprint) = fingerprint {
@@ -242,7 +275,7 @@ pub(crate) fn envelope(
         payload["exception"] = serde_json::json!({
             "values": [{
                 "type": if event.fatal { "panic" } else { "error" },
-                "value": event.message,
+                "value": message,
                 "stacktrace": { "frames": frames },
             }]
         });
@@ -289,6 +322,7 @@ mod tests {
                 .to_owned(),
             backtrace: None,
             fatal: false,
+            location: None,
             report,
             delivered: None,
         }

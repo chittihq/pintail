@@ -42,7 +42,8 @@
 //! tables or statements it strikes. Repeats are held back per cause and
 //! affected resource, by its hash, so one database's outage does not hide
 //! another's; a ceiling on events per minute bounds the total. Logtail, the
-//! operator's own log shipping, receives the full lines.
+//! operator's own log shipping, receives the full lines. A panic reaches
+//! Sentry as its location, module and stack, without its message.
 
 mod limiter;
 mod sentry;
@@ -92,6 +93,9 @@ pub(crate) struct Event {
     pub(crate) message: String,
     pub(crate) backtrace: Option<String>,
     pub(crate) fatal: bool,
+    /// Where a panic was raised, as `file:line:column`. With the stack, all
+    /// Sentry is told of it: `message` holds whatever the panic formatted.
+    pub(crate) location: Option<String>,
     /// What Sentry may receive about this line. A line without one reaches
     /// Sentry only if it is an error, and then with its text withheld.
     pub(crate) report: Option<pintail_log::Report>,
@@ -181,6 +185,7 @@ fn sink(line: &pintail_log::Line<'_>) {
         message: line.message.to_owned(),
         backtrace: None,
         fatal: false,
+        location: None,
         report: line.report.cloned(),
         delivered: None,
     };
@@ -324,13 +329,17 @@ fn install_panic_hook() {
         // in production, and a crash report without a stack is the reason this
         // exists at all.
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-        report_panic(&format!("panic at {location}: {payload}"), backtrace);
+        report_panic(&payload, location, backtrace);
         previous(info);
     }));
 }
 
 /// Queues a fatal event and waits, briefly, for it to be delivered.
-fn report_panic(message: &str, backtrace: String) {
+///
+/// The message goes to log shipping, which receives the node's own lines, and
+/// not to Sentry: an assertion can format identifiers and row values into it.
+/// The default hook, called after this one, writes it to stderr.
+fn report_panic(payload: &str, location: String, backtrace: String) {
     let Some(sender) = SENDER.get() else {
         return;
     };
@@ -339,9 +348,10 @@ fn report_panic(message: &str, backtrace: String) {
         id: identifier(),
         at: Utc::now(),
         level: pintail_log::ERROR,
-        message: message.to_owned(),
+        message: format!("panic at {location}: {payload}"),
         backtrace: Some(backtrace),
         fatal: true,
+        location: Some(location),
         report: None,
         delivered: Some(acknowledged),
     };
@@ -453,6 +463,7 @@ async fn flush(
                 message: String::new(),
                 backtrace: None,
                 fatal: false,
+                location: None,
                 report: Some(report),
                 delivered: None,
             };

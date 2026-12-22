@@ -30,8 +30,9 @@ const NOTICE_INTERVAL: Duration = Duration::from_secs(600);
 
 /// How many events may be sent in any [`CEILING_WINDOW`], over all causes
 /// and resources. Outside it are only panics, the end of an incident whose
-/// start was sent (so at most one per event already counted), and the one
-/// report a window of what the ceiling dropped.
+/// start was sent (so at most one per event already counted), the escalation
+/// of an outage (one per database however long it lasts, and never repeated
+/// if lost), and the one report a window of what the ceiling dropped.
 const CEILING: usize = 60;
 
 /// The share of [`CEILING`] open to an event whose cause already reported
@@ -86,7 +87,7 @@ struct Lost {
 #[derive(Default)]
 pub(crate) struct Limiter {
     causes: HashMap<Cause, Seen>,
-    /// Incidents whose start was sent and whose end was not, by when.
+    /// Incidents whose start was sent and whose end is still to come, by when.
     open: HashMap<Incident, Instant>,
     /// When each event counted against the ceiling was sent, oldest first.
     window: VecDeque<Instant>,
@@ -127,7 +128,8 @@ impl Limiter {
             resource: resource.clone(),
         };
         // An incident whose start was sent must be seen to end: its recovery
-        // passes both the interval and the ceiling.
+        // passes both the interval and the ceiling, and so does the catch-up
+        // that a recovery said is still to come.
         let ends_open = report.is_recovery() && self.open.remove(&incident).is_some();
         let cause = Cause {
             grouping: report.grouping(),
@@ -149,13 +151,17 @@ impl Limiter {
                 return None;
             }
             let news = !report.is_recovery() && quiet.is_none_or(|quiet| quiet >= NOTICE_INTERVAL);
-            if !self.under_ceiling(if news { CEILING } else { REPEAT_CEILING }, now) {
+            if !report.is_escalation()
+                && !self.under_ceiling(if news { CEILING } else { REPEAT_CEILING }, now)
+            {
                 self.dropped(report.level(), now);
                 self.seen(cause, now).held += 1;
                 return None;
             }
         }
-        if !report.is_recovery() {
+        // Only what will be reported to end is remembered: a failed statement
+        // never is, and enough of them would push a real outage out.
+        if report.awaits_end() {
             if !self.open.contains_key(&incident) {
                 make_room(&mut self.open, |opened| *opened);
             }
@@ -250,6 +256,7 @@ mod tests {
             message: String::new(),
             backtrace: None,
             fatal: false,
+            location: None,
             report: Some(report),
             delivered: None,
         }
@@ -258,6 +265,7 @@ mod tests {
     fn interrupted(database: &str) -> Event {
         event(
             Report::new(pintail_log::WARN, "cdc.reconnect", "source unavailable")
+                .awaiting_end()
                 .hashed("database", database),
         )
     }
@@ -340,9 +348,7 @@ mod tests {
         // An escalation has a kind of its own; its recovery ends it as well.
         assert_eq!(limiter.admit(&interrupted("db_one"), at(610)), None);
         let escalated = event(
-            Report::new(pintail_log::ERROR, "cdc.reconnect", "still unavailable")
-                .kind("outage")
-                .hashed("database", "db_one"),
+            Report::escalated("cdc.reconnect", "still unavailable").hashed("database", "db_one"),
         );
         assert_eq!(limiter.admit(&escalated, at(910)), Some(0));
         assert_eq!(limiter.admit(&recovered("db_one"), at(911)), Some(0));
@@ -380,6 +386,68 @@ mod tests {
             limiter.admit(&interrupted("db_299"), start + CEILING_WINDOW),
             Some(1)
         );
+    }
+
+    #[test]
+    fn an_escalation_is_sent_past_a_full_ceiling() {
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        assert_eq!(limiter.admit(&interrupted("db_one"), start), Some(0));
+        let minute = start + seconds(300);
+        for n in 0..CEILING {
+            assert_eq!(limiter.admit(&failed(&format!("db_{n}")), minute), Some(0));
+        }
+        assert_eq!(limiter.admit(&failed("db_late"), minute), None, "full");
+        // The tracker says this once per outage, so there is no later one.
+        let escalated = event(
+            Report::escalated("cdc.reconnect", "still unavailable").hashed("database", "db_one"),
+        );
+        assert_eq!(limiter.admit(&escalated, minute), Some(0));
+        assert_eq!(limiter.admit(&escalated, minute), None, "a repeat is held");
+        assert_eq!(limiter.admit(&recovered("db_one"), minute), Some(0));
+    }
+
+    #[test]
+    fn a_catch_up_follows_the_recovery_that_promised_it() {
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        let at = |second| start + seconds(second);
+        let behind = event(
+            Report::recovered("cdc.reconnect", seconds(4))
+                .awaiting_end()
+                .hashed("database", "db_one"),
+        );
+        let caught_up = || event(Report::caught_up("cdc.reconnect").hashed("database", "db_one"));
+        for outage in [0, 700] {
+            assert!(limiter.admit(&interrupted("db_one"), at(outage)).is_some());
+            assert!(limiter.admit(&behind, at(outage + 1)).is_some());
+            for n in 0..CEILING {
+                limiter.admit(&failed(&format!("db_{n}")), at(outage + 2));
+            }
+            assert!(limiter.admit(&caught_up(), at(outage + 3)).is_some());
+            assert!(limiter.open.is_empty(), "nothing is left to wait for");
+        }
+        assert!(
+            limiter.admit(&caught_up(), at(710)).is_none(),
+            "unasked for"
+        );
+    }
+
+    #[test]
+    fn failures_that_never_end_do_not_crowd_out_an_open_outage() {
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        assert_eq!(limiter.admit(&interrupted("db_out"), start), Some(0));
+        let mut now = start;
+        for n in 0..=REMEMBERED {
+            now += seconds(1);
+            assert!(limiter.admit(&failed(&format!("db_{n}")), now).is_some());
+        }
+        assert_eq!(limiter.open.len(), 1);
+        for n in 0..CEILING {
+            limiter.admit(&failed(&format!("late_{n}")), now);
+        }
+        assert_eq!(limiter.admit(&recovered("db_out"), now), Some(0));
     }
 
     #[test]

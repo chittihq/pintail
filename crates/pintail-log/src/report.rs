@@ -124,6 +124,12 @@ pub trait Context {
 /// The kind [`Report::recovered`] files under.
 const RECOVERED: &str = "recovered";
 
+/// The kind of [`Report::caught_up`].
+const CAUGHT_UP: &str = "caught_up";
+
+/// The kind of [`Report::escalated`].
+const ESCALATED: &str = "outage";
+
 /// The fields that name what a failure struck rather than what it was.
 const RESOURCE_FIELDS: [&str; 2] = ["database", "table"];
 
@@ -136,6 +142,7 @@ pub struct Report {
     summary: &'static str,
     module: &'static str,
     classified: bool,
+    awaits_end: bool,
     fields: Vec<(&'static str, Value)>,
 }
 
@@ -153,6 +160,7 @@ impl Report {
             summary,
             module: "",
             classified: true,
+            awaits_end: false,
             fields: Vec::new(),
         }
     }
@@ -178,6 +186,7 @@ impl Report {
             summary: template,
             module,
             classified: false,
+            awaits_end: false,
             fields: Vec::new(),
         }
     }
@@ -192,6 +201,37 @@ impl Report {
         Self::new(crate::INFO, code, "recovered")
             .kind(RECOVERED)
             .field("after_ms", after)
+    }
+
+    /// A failure of `code` that has lasted past its limit: an error, kind
+    /// `outage`, sent once however many retries follow.
+    #[must_use]
+    pub const fn escalated(code: &'static str, summary: &'static str) -> Self {
+        Self::new(crate::ERROR, code, summary)
+            .kind(ESCALATED)
+            .awaiting_end()
+    }
+
+    /// The last word on a failure whose recovery left work behind: `code`
+    /// has now caught up. Info level, kind `caught_up`.
+    #[must_use]
+    pub const fn caught_up(code: &'static str) -> Self {
+        Self::new(crate::INFO, code, "caught up after an outage").kind(CAUGHT_UP)
+    }
+
+    /// Marks an incident whose end will be reported under the same code and
+    /// resource: a sink that passes this on must pass that on too. Most
+    /// failures have no such end and are not marked.
+    #[must_use]
+    pub const fn awaiting_end(mut self) -> Self {
+        self.awaits_end = true;
+        self
+    }
+
+    /// Whether a later report ends this incident ([`Self::awaiting_end`]).
+    #[must_use]
+    pub const fn awaits_end(&self) -> bool {
+        self.awaits_end
     }
 
     /// Sets a coarse kind that splits one code into a few issues, such as
@@ -295,10 +335,19 @@ impl Report {
             .collect()
     }
 
-    /// Whether this reports the end of a failure ([`Self::recovered`]).
+    /// Whether this reports the end of a failure ([`Self::recovered`]), or of
+    /// what the failure left behind ([`Self::caught_up`]).
     #[must_use]
     pub fn is_recovery(&self) -> bool {
-        self.kind == Some(RECOVERED)
+        matches!(self.kind, Some(RECOVERED | CAUGHT_UP))
+    }
+
+    /// Whether this reports a failure that has lasted past its limit. It is
+    /// said once per failure, so a sink that drops it hears nothing more
+    /// until the end.
+    #[must_use]
+    pub fn is_escalation(&self) -> bool {
+        self.kind == Some(ESCALATED)
     }
 
     /// What groups this report with others of the same cause: the code and

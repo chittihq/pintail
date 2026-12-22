@@ -91,11 +91,13 @@ fn sentry_event(captured: &Captured) -> serde_json::Value {
 }
 
 /// Two databases interrupted at once file two events under one fingerprint,
-/// and both recoveries follow, with neither database named.
+/// and both recoveries follow, with neither database named. The repeats in
+/// between arrive nowhere: each would be out of place in the sequence below.
 fn two_databases_losing_their_source_are_told_apart(sentry: &Receiver<Captured>) {
     const DATABASES: [&str; 2] = ["db_storefront", "db_warehouse"];
-    for database in DATABASES {
+    for database in DATABASES.repeat(3) {
         pintail_log::Report::new(pintail_log::WARN, "cdc.reconnect", "source unavailable")
+            .awaiting_end()
             .hashed("database", database)
             .emit(&format!("source unavailable db={database}"));
     }
@@ -213,7 +215,9 @@ fn errors_and_panics_reach_both_exporters_with_a_stack_trace() {
 
     // The crash path. A panic on another thread must produce a fatal event
     // carrying real frames, and must be delivered before the panic returns.
-    let panicked = std::thread::spawn(|| panic!("deliberate test panic"));
+    // Its message can hold anything an assertion formats: names, row values.
+    let row = "customer_email=ada@example.com";
+    let panicked = std::thread::spawn(move || panic!("decoders disagree on orders: {row}"));
     assert!(panicked.join().is_err(), "the thread should have panicked");
 
     let crash = sentry_rx
@@ -223,7 +227,25 @@ fn errors_and_panics_reach_both_exporters_with_a_stack_trace() {
         crash.body.contains("\"level\":\"fatal\""),
         "a panic is fatal, not an ordinary error",
     );
-    assert!(crash.body.contains("deliberate test panic"));
+    for private in ["decoders disagree", "orders", "ada@example.com"] {
+        assert!(
+            !crash.body.contains(private),
+            "a panic's message stays in the node's log: {}",
+            crash.body,
+        );
+    }
+    let event = sentry_event(&crash);
+    let location = "tests/exporters.rs:";
+    for text in [
+        &event["message"]["formatted"],
+        &event["exception"]["values"][0]["value"],
+    ] {
+        assert!(
+            text.as_str().is_some_and(|text| text.contains(location)),
+            "a crash names where it happened: {event}"
+        );
+    }
+    assert_eq!(event["tags"]["module"], "exporters", "{event}");
     assert!(
         crash.body.contains("\"type\":\"panic\""),
         "the exception must be typed as a panic: {}",
