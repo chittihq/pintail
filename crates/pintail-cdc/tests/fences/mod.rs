@@ -619,6 +619,51 @@ async fn a_copy_of_transactions_the_source_lost_is_made_again() {
     mirror.assert_exact("busy");
 }
 
+/// The same for the mark of where a copy read a table up to: after a
+/// failover to a server that lacks those transactions, the copy may hold
+/// another table's rows that a rename the new server never saw put there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_copy_read_to_transactions_the_source_lost_is_made_again() {
+    use pintail_meta::CopyMark;
+    let mirror = Mirror::of(
+        "CREATE TABLE kept (id INT PRIMARY KEY, v INT); INSERT INTO kept VALUES (1,1);\
+         CREATE TABLE busy (id INT PRIMARY KEY);",
+    )
+    .await;
+    let applied = mirror.checkpoint().gtid_set.expect("a GTID set");
+    mirror.source("INSERT INTO kept VALUES (2,2);");
+    let now = mirror.probe().await;
+    mirror.recopy(&now, "kept").await.expect("recopy");
+    // Only the mark of where the copy read the table up to.
+    let metadata = mirror.metadata();
+    let held = metadata
+        .copy_mark(CopyMark::Holds, DATABASE_ID, "kept")
+        .expect("read the fence")
+        .expect("a fence");
+    metadata
+        .set_copy_mark(CopyMark::ReadTo, DATABASE_ID, "kept", &held)
+        .expect("a read-to mark");
+    metadata
+        .clear_copy_mark(CopyMark::Holds, DATABASE_ID, "kept")
+        .expect("no fence");
+    drop(metadata);
+    mirror.source(&format!(
+        "SET sql_log_bin = 0; DELETE FROM kept WHERE id = 2; SET sql_log_bin = 1;\
+         RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged = '{applied}';\
+         SET gtid_next = 'e1d2c3b4-a5f6-4789-8abc-0000000009a1:900'; INSERT INTO busy VALUES (1); SET gtid_next = 'AUTOMATIC';"
+    ));
+    mirror.cycle().await;
+    assert!(mirror.flagged("kept"), "{:?}", mirror.mirrored("kept"));
+    assert_eq!(
+        mirror
+            .metadata()
+            .copy_mark(CopyMark::ReadTo, DATABASE_ID, "kept")
+            .expect("read the mark"),
+        None
+    );
+}
+
 /// A name the server keeps in lower case is logged as it was typed.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
