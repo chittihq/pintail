@@ -1177,6 +1177,75 @@ pub(super) fn bind_scalar_function(
         args.push(first);
         args.push(second);
     }
+    let json = |arg: &BoundExpr| arg.data_type == Some(DataType::Json);
+    if args.iter().any(json) {
+        let written = |index: usize| match arguments.args.get(index) {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(written))) => Some(written),
+            _ => None,
+        };
+        match scalar {
+            // NULLIF compares by MySQL's JSON comparison, as `=` does.
+            ScalarFunction::NullIf if args.len() == 2 => {
+                if let (Some(left), Some(right)) = (written(0), written(1)) {
+                    return super::json_null_if(std::mem::take(&mut args), left, right, tables);
+                }
+            }
+            // Measured against MySQL 8.4: with a JSON argument, GREATEST and
+            // LEAST compare every argument as text - a JSON value as its JSON
+            // text, a number as its digits - under utf8mb4_bin, the JSON
+            // text's own implicit collation, or under a collation an
+            // argument names explicitly; and answer that text
+            // (`GREATEST(json '"b"', 'a')` is `a`). Beside a date or time a
+            // JSON value that holds none is the smallest date: GREATEST
+            // answers the date, LEAST the JSON value, both as text.
+            ScalarFunction::Greatest { .. } | ScalarFunction::Least { .. } => {
+                if args.iter().any(super::temporal) {
+                    return json_beside_date_extreme(
+                        std::mem::take(&mut args),
+                        matches!(scalar, ScalarFunction::Greatest { .. }),
+                        &function_name,
+                    );
+                }
+                args = std::mem::take(&mut args)
+                    .into_iter()
+                    .map(|arg| {
+                        if arg.data_type == Some(DataType::Json) {
+                            let nullable = arg.nullable;
+                            return BoundExpr {
+                                data_type: Some(DataType::Utf8),
+                                nullable,
+                                kind: BoundExprKind::Scalar {
+                                    function: ScalarFunction::JsonText,
+                                    args: vec![arg],
+                                },
+                            };
+                        }
+                        let arg = if arg.data_type == Some(DataType::Boolean) {
+                            super::cast_to(arg, DataType::Int64)
+                        } else {
+                            arg
+                        };
+                        if arg.data_type == Some(DataType::Utf8) {
+                            return arg;
+                        }
+                        // A number is compared as its digits, under the
+                        // JSON text's collation as the JSON value is.
+                        let text = super::cast_to(arg, DataType::Utf8);
+                        let nullable = text.nullable;
+                        BoundExpr {
+                            data_type: Some(DataType::Utf8),
+                            nullable,
+                            kind: BoundExprKind::Scalar {
+                                function: ScalarFunction::JsonText,
+                                args: vec![text],
+                            },
+                        }
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+    }
     if scalar == ScalarFunction::BitCount
         && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(written))) = arguments.args.first()
     {
@@ -2514,7 +2583,7 @@ pub(super) fn bind_in_list(
                 if !comparable(left.data_type, right.data_type) {
                     return Err(BindError::InvalidScalarFunction("IN".to_owned()));
                 }
-                let equality = equality_expr(left, right)?;
+                let equality = equality_expr_converting(left, right, None)?;
                 conjunction = Some(match conjunction {
                     None => equality,
                     Some(existing) => BoundExpr {
@@ -2589,7 +2658,23 @@ pub(super) fn bind_in_list(
     } else {
         args
     };
-    in_list_of(args, negated)
+    in_list_of(args, negated, tables)
+}
+
+/// `expr`, or `NOT expr`.
+fn not_if(expr: BoundExpr, negated: bool) -> BoundExpr {
+    if negated {
+        BoundExpr {
+            nullable: expr.nullable,
+            data_type: Some(DataType::Boolean),
+            kind: BoundExprKind::Unary {
+                op: crate::bound::UnaryOp::Not,
+                expr: Box::new(expr),
+            },
+        }
+    } else {
+        expr
+    }
 }
 
 /// `args[0] IN (args[1..])` over bound operands, compared under the one
@@ -2597,7 +2682,18 @@ pub(super) fn bind_in_list(
 /// constant subquery produces - `x IN ((SELECT 1))` - go through the same
 /// settling, so a TIME or text `x` meets a number there the way it meets
 /// one written in the list.
-pub(super) fn in_list_of(args: Vec<BoundExpr>, negated: bool) -> Result<BoundExpr, BindError> {
+pub(super) fn in_list_of(
+    args: Vec<BoundExpr>,
+    negated: bool,
+    tables: &[BoundTable],
+) -> Result<BoundExpr, BindError> {
+    // One item is the equality, as MySQL rewrites it: a JSON constant
+    // beside an integer column is stored into the column's type there too.
+    if let [subject, item] = args.as_slice()
+        && let Some(equal) = super::json_column_comparison(BinaryOp::Equal, subject, item, tables)
+    {
+        return Ok(not_if(equal, negated));
+    }
     let args = super::unify_temporal_list(args);
     let args = super::unify_time_list(args);
     let subject = args[0].clone();
@@ -2630,6 +2726,7 @@ pub(super) fn in_list_of(args: Vec<BoundExpr>, negated: bool) -> Result<BoundExp
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)] // MySQL's BETWEEN rules over JSON, in order
 pub(super) fn bind_between(
     expr: &Expr,
     low: &Expr,
@@ -2657,10 +2754,109 @@ pub(super) fn bind_between(
             Ok(bound)
         }
     };
-    // A truth value meeting a JSON bound is refused (by the JSON ladder's
-    // own check below): which of the three operands MySQL reads as a JSON
-    // boolean there is not followed here.
+    let (written_low, written_high) = (low, high);
     let (low, high) = (bound(low)?, bound(high)?);
+    // Measured: beside a NULL bound, integers compare as doubles
+    // (`9007199254740992 BETWEEN 9007199254740993 AND NULL` is NULL, not 0).
+    let (subject, low, high) = if (low.data_type.is_none() || high.data_type.is_none())
+        && [&subject, &low, &high].iter().all(|operand| {
+            matches!(
+                operand.data_type,
+                None | Some(
+                    DataType::Int8
+                        | DataType::UInt8
+                        | DataType::Int16
+                        | DataType::UInt16
+                        | DataType::Int32
+                        | DataType::UInt32
+                        | DataType::Int64
+                        | DataType::UInt64
+                )
+            )
+        })
+        && subject.data_type.is_some()
+    {
+        let double = |operand: BoundExpr| {
+            if operand.data_type.is_none() {
+                operand
+            } else {
+                super::cast_to(operand, DataType::Float64)
+            }
+        };
+        (double(subject), double(low), double(high))
+    } else {
+        (subject, low, high)
+    };
+    let json = |operand: &BoundExpr| operand.data_type == Some(DataType::Json);
+    // Measured against MySQL 8.4: between two equal JSON bounds BETWEEN is
+    // `=` with that bound (`2 BETWEEN json '"2"' AND json '"2"'` is 0, as
+    // `2 = json '"2"'` is, where unequal bounds compare as doubles). NOT
+    // BETWEEN is not rewritten: it compares as unequal bounds do.
+    if !negated && json(&low) && written_low == written_high && super::row_independent(&low) {
+        let equal = Expr::BinaryOp {
+            left: Box::new(expr.clone()),
+            op: sqlparser::ast::BinaryOperator::Eq,
+            right: Box::new(written_low.clone()),
+        };
+        let equal = bind_expr_inner(&equal, tables, aggregates, windows, subqueries)?;
+        return Ok(not_if(equal, negated));
+    }
+    // A BIGINT or YEAR column between two JSON constants: MySQL stores both
+    // bounds into the column's type when both convert, else compares all
+    // three as doubles - one executor function.
+    if let Some(between) = super::json_column_between(&subject, &low, &high, tables) {
+        return Ok(not_if(between, negated));
+    }
+    // Otherwise MySQL's BETWEEN never compares by the JSON ladder: with a
+    // JSON bound beside numbers or truth values it compares all three as
+    // doubles (`1 BETWEEN json true AND json 2` is 1, a JSON value as the
+    // double it converts to). Beside anything else - text, a date - the
+    // common type it picks is not followed here, so that mix is refused.
+    // JSON bounds around JSON keep the ladder.
+    // A derived table's BIGINT column not on the list of stored columns
+    // (`converting_field`) keeps rc4's path, the JSON order.
+    let derived = |operand: &BoundExpr| {
+        matches!(&operand.kind, BoundExprKind::Column(column)
+            if column.database_id == pintail_catalog::DatabaseId::new(u64::MAX)
+                && matches!(column.data_type, DataType::Int64 | DataType::UInt64))
+            && !super::converting_field(operand, tables)
+    };
+    let (subject, low, high) = if (json(&low) || json(&high))
+        && !derived(&subject)
+        && [&subject, &low, &high]
+            .iter()
+            .any(|operand| operand.data_type.is_some() && !json(operand))
+    {
+        let numeric = |operand: &BoundExpr| {
+            operand.data_type.is_none()
+                || json(operand)
+                || super::compares_as_number(operand)
+                || operand.data_type == Some(DataType::Boolean)
+        };
+        if ![&subject, &low, &high]
+            .iter()
+            .all(|operand| numeric(operand))
+        {
+            return Err(BindError::InvalidScalarFunction("BETWEEN".to_owned()));
+        }
+        // Integers too: 9007199254740993 and ...992 are one double, as in
+        // MySQL (`9007199254740993 BETWEEN json 1 AND 9007199254740992` is 1).
+        let double = |operand: BoundExpr| {
+            if matches!(
+                operand.data_type,
+                None | Some(DataType::Float64 | DataType::Float32)
+            ) {
+                operand
+            } else if json(&operand) {
+                super::json_as_number(operand)
+            } else {
+                super::cast_to(operand, DataType::Float64)
+            }
+        };
+        (double(subject), double(low), double(high))
+    } else {
+        (subject, low, high)
+    };
     let args = super::unify_temporal_list(vec![subject, low, high]);
     let args = super::unify_time_list(args);
     let [subject, low, high]: [BoundExpr; 3] = args
@@ -2888,6 +3084,7 @@ pub(super) fn bind_cast(
 ) -> Result<BoundExpr, BindError> {
     let target = cast_data_type(data_type)
         .ok_or_else(|| BindError::InvalidScalarFunction(format!("CAST AS {data_type}")))?;
+
     // MySQL's prefix BINARY operator binds tightest, but sqlparser parses
     // its operand at minimal precedence - `BINARY 'A' = BINARY 'a'` arrives
     // as CAST(('A' = BINARY 'a') AS BINARY), which both answered the wrong
@@ -3763,8 +3960,11 @@ pub(super) fn bind_scalar(
         ScalarFunction::FloatString | ScalarFunction::FixedFloatString(_) | ScalarFunction::RawText(_, _) | ScalarFunction::TextCharset(_, _) | ScalarFunction::DecodeText(_) | ScalarFunction::CoerceText(_) | ScalarFunction::ConcatWs
         | ScalarFunction::JsonQuote
         | ScalarFunction::CalendarBound { .. }
-        | ScalarFunction::JsonPretty => (Some(DataType::Utf8), args[0].nullable),
-        ScalarFunction::JsonBoolean => (Some(DataType::Json), args[0].nullable),
+        | ScalarFunction::JsonPretty
+        | ScalarFunction::JsonText => (Some(DataType::Utf8), args[0].nullable),
+        ScalarFunction::JsonBoolean | ScalarFunction::JsonColumnValue { .. } => {
+            (Some(DataType::Json), args[0].nullable)
+        }
         ScalarFunction::Reverse
         | ScalarFunction::Repeat
         | ScalarFunction::Insert
@@ -3908,7 +4108,7 @@ pub(super) fn bind_scalar(
             Some(DataType::Int64),
             args.iter().any(|argument| argument.nullable),
         ),
-        ScalarFunction::RegexpLike { .. } | ScalarFunction::DecimalComparison { .. } | ScalarFunction::FixedFloatComparison { .. } => (
+        ScalarFunction::RegexpLike { .. } | ScalarFunction::DecimalComparison { .. } | ScalarFunction::JsonColumnCompare { .. } | ScalarFunction::JsonColumnBetween | ScalarFunction::FixedFloatComparison { .. } => (
             Some(DataType::Boolean),
             args.iter().any(|argument| argument.nullable),
         ),
@@ -4746,8 +4946,129 @@ pub(super) fn wrap_json_scalar(value: &mut BoundExpr) {
 /// `<=>`, a simple `CASE`, a row-constructor `IN`. It must type the pair
 /// exactly as a written `=` does. It once skipped the DECIMAL scale
 /// unification, so those forms compared `0.0000` with `0.00` as different
+/// `GREATEST` or `LEAST` of one date or time and one JSON value that holds
+/// none, as `MySQL` answers it (measured): the JSON value is the smallest
+/// date, so GREATEST is the date and LEAST the JSON value, as text, and
+/// The JSON text of `JSON_EXTRACT('<literal document>', '$.<member>')`, or
+/// `None` for any other expression.
+fn constant_member(json: &BoundExpr) -> Option<String> {
+    let BoundExprKind::Scalar {
+        function: ScalarFunction::JsonExtract { unquote: false },
+        args,
+    } = &json.kind
+    else {
+        return None;
+    };
+    let [document, path] = args.as_slice() else {
+        return None;
+    };
+    let (BoundExprKind::Literal(Value::Utf8(document)), BoundExprKind::Literal(Value::Utf8(path))) =
+        (&document.kind, &path.kind)
+    else {
+        return None;
+    };
+    let member = path.strip_prefix("$.")?;
+    if member.is_empty()
+        || !member
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    let document: serde_json::Value = serde_json::from_str(document).ok()?;
+    document.get(member).map(serde_json::Value::to_string)
+}
+
+/// NULL where either is. Any other mix beside a date is refused.
+fn json_beside_date_extreme(
+    args: Vec<BoundExpr>,
+    greatest: bool,
+    function_name: &str,
+) -> Result<BoundExpr, BindError> {
+    let refused = || BindError::InvalidScalarFunction(function_name.to_owned());
+    let [first, second]: [BoundExpr; 2] = args.try_into().map_err(|_| refused())?;
+    let (date, json) = if super::temporal(&first) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let written = match &json.kind {
+        BoundExprKind::Scalar {
+            function:
+                ScalarFunction::Cast(DataType::Json)
+                | ScalarFunction::DeclaredCast {
+                    target: DataType::Json,
+                    ..
+                },
+            args,
+        } => match args.first().map(|arg| &arg.kind) {
+            Some(BoundExprKind::Literal(Value::Utf8(text))) => Some(text.trim()),
+            _ => None,
+        },
+        _ => None,
+    };
+    // Measured: GREATEST answers the date beside a JSON string, object or
+    // number; LEAST answers a JSON string. A truth value, and a number or
+    // object in LEAST, compare otherwise and are refused.
+    // The kind is read from the statement: a JSON literal, or a member of
+    // a literal document read by a plain path. Any other JSON value - a
+    // column, a cast date - is of a kind not known here, and refused.
+    let extracted = constant_member(&json);
+    let written = written.or(extracted.as_deref());
+    let measured = match written {
+        Some(text) if greatest => !text.starts_with(['t', 'f', 'n', '[']),
+        Some(text) => text.starts_with('"'),
+        None => false,
+    };
+    if !super::temporal(&date) || json.data_type != Some(DataType::Json) || !measured {
+        return Err(refused());
+    }
+    let is_null = |expr: &BoundExpr| BoundExpr {
+        data_type: Some(DataType::Boolean),
+        nullable: false,
+        kind: BoundExprKind::IsNull {
+            expr: Box::new(expr.clone()),
+            negated: false,
+        },
+    };
+    let either_null = BoundExpr {
+        data_type: Some(DataType::Boolean),
+        nullable: false,
+        kind: BoundExprKind::Binary {
+            op: BinaryOp::Or,
+            left: Box::new(is_null(&date)),
+            right: Box::new(is_null(&json)),
+        },
+    };
+    let answer = super::cast_to(if greatest { date } else { json }, DataType::Utf8);
+    let null = BoundExpr {
+        kind: BoundExprKind::Literal(Value::Null),
+        data_type: Some(DataType::Utf8),
+        nullable: true,
+    };
+    bind_scalar(ScalarFunction::If, vec![either_null, null, answer])
+}
+
 /// text on the row path while `=` called them equal.
 pub(super) fn equality_expr(left: BoundExpr, right: BoundExpr) -> Result<BoundExpr, BindError> {
+    equality_expr_converting(left, right, None)
+}
+
+/// [`equality_expr`], storing a JSON constant into a column's type as
+/// `MySQL` does (see `json_column_comparison`) when `tables` are given - the
+/// relations a derived column is looked up in. `None` stores nothing, as
+/// `MySQL` does for a simple CASE and a row compared as a whole.
+pub(super) fn equality_expr_converting(
+    left: BoundExpr,
+    right: BoundExpr,
+    tables: Option<&[BoundTable]>,
+) -> Result<BoundExpr, BindError> {
+    if let Some(tables) = tables
+        && let Some(compared) =
+            super::json_column_comparison(BinaryOp::Equal, &left, &right, tables)
+    {
+        return Ok(compared);
+    }
     let (left, right) = super::unify_temporal_operands(left, right);
     let (left, right) = super::unify_time_operands(left, right);
     let right = super::canonical_literal_operand(&left, right)?;

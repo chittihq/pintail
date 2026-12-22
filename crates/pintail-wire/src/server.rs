@@ -2534,10 +2534,14 @@ impl Backend {
         {
             Some(variable) => match session.user_variables.get(&variable.to_ascii_lowercase()) {
                 // A DECIMAL or double variable (its literal has a point or an
-                // exponent) is refused by every integer setting, as in MySQL;
-                // `timestamp` takes fractional seconds.
+                // exponent) is refused by every setting but the ones `MySQL`
+                // holds as doubles, and `timestamp`, which takes fractional
+                // seconds.
                 Some(sqlparser::ast::Value::Number(text, _))
-                    if name != "timestamp" && text.contains(['.', 'e', 'E']) =>
+                    if !matches!(
+                        name,
+                        "timestamp" | "long_query_time" | "secondary_engine_cost_threshold"
+                    ) && text.contains(['.', 'e', 'E']) =>
                 {
                     return Err(format!("Incorrect argument type to variable '{name}'"));
                 }
@@ -2882,6 +2886,9 @@ fn user_variable_literal(value: Value, data_type: Option<DataType>) -> sqlparser
     };
     match value {
         Value::Null => Literal::Null,
+        Value::Boolean(flag) if matches!(data_type, Some(DataType::Decimal { .. })) => {
+            Literal::Number(decimal(u8::from(flag).to_string()), false)
+        }
         Value::Boolean(flag) => Literal::Number(u8::from(flag).to_string(), false),
         // A whole number typed DECIMAL is a DECIMAL.
         Value::Int64(number) if matches!(data_type, Some(DataType::Decimal { .. })) => {

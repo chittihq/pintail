@@ -2083,6 +2083,7 @@ fn fold_expr(expr: BoundExpr) -> BoundExpr {
             }
         }
     };
+    let folded = fold_json_column(folded);
 
     match evaluate_constant(&folded) {
         // The fold keeps the expression's DECLARED type: NULL = NULL is a
@@ -2130,6 +2131,92 @@ fn statement_invariant_text(expr: &BoundExpr) -> bool {
             ) && args.iter().all(statement_invariant_text)
         }
         _ => false,
+    }
+}
+
+/// An integer column compared with a JSON constant that has folded to a
+/// literal, decided once for the statement by `json_field`'s rule: an
+/// ordinary comparison with the integer the constant converts to (which
+/// pruning, key lookups and the packed kernels read like any other), or the
+/// JSON-order comparison where it does not convert.
+fn fold_json_column(expr: BoundExpr) -> BoundExpr {
+    let BoundExprKind::Scalar { function, args } = &expr.kind else {
+        return expr;
+    };
+    let integer = |column: &BoundExpr, json: &BoundExpr| match (&json.kind, column.data_type) {
+        (BoundExprKind::Literal(Value::Utf8(text)), Some(data_type)) => {
+            Some(crate::json_field::json_constant_for_column(text, data_type))
+        }
+        _ => None,
+    };
+    let literal = |value: Value, data_type: Option<DataType>| BoundExpr {
+        kind: BoundExprKind::Literal(value),
+        data_type: data_type.map(DataType::storage_type),
+        nullable: false,
+    };
+    let compare = |op: BinaryOp, left: BoundExpr, right: BoundExpr| BoundExpr {
+        nullable: left.nullable || right.nullable,
+        data_type: Some(DataType::Boolean),
+        kind: BoundExprKind::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+    };
+    match (function, args.as_slice()) {
+        (ScalarFunction::JsonColumnCompare { op }, [column, json]) => {
+            match integer(column, json) {
+                Some(Some(value)) => compare(*op, column.clone(), literal(value, column.data_type)),
+                // Not converted: the JSON order, both sides keyed.
+                Some(None) => {
+                    let key = |expr: BoundExpr| BoundExpr {
+                        nullable: expr.nullable,
+                        data_type: Some(DataType::Binary),
+                        kind: BoundExprKind::Scalar {
+                            function: ScalarFunction::JsonSortKey,
+                            args: vec![expr],
+                        },
+                    };
+                    let as_json = BoundExpr {
+                        nullable: column.nullable,
+                        data_type: Some(DataType::Json),
+                        kind: BoundExprKind::Scalar {
+                            function: ScalarFunction::Cast(DataType::Json),
+                            args: vec![column.clone()],
+                        },
+                    };
+                    fold_expr(compare(*op, key(as_json), key(json.clone())))
+                }
+                None => expr,
+            }
+        }
+        (ScalarFunction::JsonColumnBetween, [column, low, high]) => {
+            let bound = |bound: &BoundExpr| match &bound.kind {
+                BoundExprKind::Literal(Value::Utf8(_))
+                    if bound.data_type == Some(DataType::Json) =>
+                {
+                    integer(column, bound).flatten()
+                }
+                _ => None,
+            };
+            match (bound(low), bound(high)) {
+                (Some(low), Some(high)) => {
+                    let lower = compare(
+                        BinaryOp::GreaterOrEqual,
+                        column.clone(),
+                        literal(low, column.data_type),
+                    );
+                    let upper = compare(
+                        BinaryOp::LessOrEqual,
+                        column.clone(),
+                        literal(high, column.data_type),
+                    );
+                    compare(BinaryOp::And, lower, upper)
+                }
+                _ => expr,
+            }
+        }
+        _ => expr,
     }
 }
 

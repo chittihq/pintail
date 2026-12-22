@@ -70,6 +70,7 @@ mod join_key_value_cost;
 mod join_order;
 mod join_probe_rounds;
 mod json_bin_collation;
+mod json_constant_key_bench;
 mod json_double_spelling;
 mod json_table;
 mod key_lookup_join;

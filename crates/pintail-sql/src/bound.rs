@@ -1032,6 +1032,7 @@ fn json_text_producer(function: ScalarFunction) -> bool {
     matches!(
         function,
         ScalarFunction::JsonUnquote
+            | ScalarFunction::JsonText
             | ScalarFunction::JsonExtract { unquote: true }
             | ScalarFunction::JsonValue
             | ScalarFunction::JsonType
@@ -1194,6 +1195,13 @@ impl BoundExpr {
                 // collations must not leak into the expression's tier.
                 if let ScalarFunction::Collate { collation } = function {
                     collations.push(collation.as_str().to_owned());
+                    return;
+                }
+                // A JSON value read as text in GREATEST or LEAST is
+                // utf8mb4_bin at a column's level, and wins beside one
+                // (measured: COLLATION(GREATEST(name, json)) is utf8mb4_bin).
+                if *function == ScalarFunction::JsonText {
+                    collations.push(BIN_TEXT_COLLATION.to_owned());
                     return;
                 }
                 if json_text_producer(*function) {
@@ -1494,6 +1502,28 @@ pub enum ScalarFunction {
     DecimalComparison {
         /// Relational comparison to apply after exact scale alignment.
         op: BinaryOp,
+    },
+    /// An integer column (first argument) compared with a JSON constant
+    /// (second) as `MySQL` compares them: the constant stored into the
+    /// column's type, else the JSON order. The executor's `json_field`
+    /// module holds the rule.
+    JsonColumnCompare {
+        /// The comparison, column first.
+        op: BinaryOp,
+    },
+    /// `column BETWEEN low AND high` with a JSON constant among the bounds:
+    /// both bounds stored into the column's type when both convert, else
+    /// all three compared as doubles, as `MySQL` does.
+    JsonColumnBetween,
+    /// A JSON value read as its JSON text, compared under that text's own
+    /// implicit `utf8mb4_bin` (`GREATEST` and `LEAST` beside JSON): an
+    /// explicit `COLLATE` beside it wins, and two that conflict are an
+    /// error, as in `MySQL`.
+    JsonText,
+    /// `NULLIF(json, column)`'s answer; see `json_null_if`.
+    JsonColumnValue {
+        /// The type of the column the constant is stored into.
+        column: DataType,
     },
     /// Round a numeric value to an optional decimal precision. `decimal`
     /// marks a canonical-decimal-text operand with a bind-time digit count,

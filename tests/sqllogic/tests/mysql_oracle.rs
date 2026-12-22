@@ -15,8 +15,12 @@ mod oracle_boundaries;
 mod oracle_calendar;
 #[path = "support/oracle_candidates.rs"]
 mod oracle_candidates;
+#[path = "support/oracle_json_review.rs"]
+mod oracle_json_review;
 #[path = "support/oracle_json_table.rs"]
 mod oracle_json_table;
+#[path = "support/oracle_json_truth.rs"]
+mod oracle_json_truth;
 #[path = "support/oracle_lateral.rs"]
 mod oracle_lateral;
 #[path = "support/oracle_ledger.rs"]
@@ -43,6 +47,7 @@ const USERS_ID: TableId = TableId::new(2);
 const ORDERS_ID: TableId = TableId::new(3);
 /// Dates no calendar holds; see `oracle_calendar`.
 const CALENDAR_ID: TableId = TableId::new(5);
+const NUMS_ID: TableId = TableId::new(9);
 const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 /// Keep each mysql-client stdin/stdout exchange below pipe backpressure.
 /// The database instance remains shared; only the lightweight client process
@@ -50,7 +55,7 @@ const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 const FUZZ_MYSQL_BATCH_CASES: usize = 1_000;
 /// Generated parametric loops + hand-written edges + typed multi-table diversify cases.
 /// Prefer `bun run scripts/oracle-coverage.ts` over this count when judging diversity.
-const EXPECTED_CASES: usize = 4466;
+const EXPECTED_CASES: usize = 4500;
 /// orders.status declaration order - deliberately disagrees with the
 /// alphabetical order at every adjacent pair.
 const ENUM_LABELS: [&str; 5] = ["pending", "processing", "shipped", "delivered", "cancelled"];
@@ -764,6 +769,47 @@ fn execute_mysql_cases(
     cases: &[OracleCase],
 ) -> Result<Vec<Vec<Vec<OracleValue>>>, String> {
     oracle_transport::execute(mysql, cases)
+}
+
+/// The names and type classes (see `oracle_transport::type_class`) of the
+/// columns Pintail answers `sql` with, as the wire would describe them.
+fn pintail_shape(
+    sql: &str,
+    catalog: &CatalogSnapshot,
+) -> Result<Vec<(String, &'static str)>, String> {
+    let statement = parse_statement(sql).map_err(|error| format!("parse: {error}"))?;
+    let bound = pintail_sql::with_source_indexes(catalog, &oracle_calendar::indexes(), || {
+        Binder::new(catalog, Some("app")).bind(&statement)
+    })
+    .map_err(|error| format!("bind: {error}"))?;
+    let visible = bound.projection.len() - bound.hidden_sort_columns;
+    Ok(bound.projection[..visible]
+        .iter()
+        .map(|column| {
+            let class = match column.expr.data_type {
+                Some(
+                    DataType::Boolean
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64,
+                ) => "integer",
+                Some(DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64) => {
+                    "unsigned integer"
+                }
+                Some(DataType::Year) => "year",
+                Some(DataType::Decimal { .. }) => "decimal",
+                Some(DataType::Float32 | DataType::Float64) => "double",
+                Some(DataType::Json) => "json",
+                Some(DataType::Date32) => "date",
+                Some(DataType::DateTime64 { .. }) => "datetime",
+                Some(DataType::Time64 { .. }) => "time",
+                None => "null",
+                _ => "text",
+            };
+            (column.name.clone(), class)
+        })
+        .collect())
 }
 
 fn execute_pintail(
@@ -1544,6 +1590,23 @@ fn hand_written_cases() -> Vec<OracleCase> {
         ordered: false,
     };
     vec![
+        // Nested rows beside a row subquery, compared as wholes and by =.
+        ordered("row and extreme forms", "SELECT ((1, 2), 3) < ((SELECT 1, 2), 4)"),
+        ordered("row and extreme forms", "SELECT ((1, 2), 3) <> ((SELECT 1, 2), 4)"),
+        ordered("row and extreme forms", "SELECT ((SELECT 1, 2), 3) < ((1, 2), 4)"),
+        ordered("row and extreme forms", "SELECT (1, 2) < (SELECT 1, 3)"),
+        ordered("row and extreme forms", "SELECT ((1, 2), 3) = ((SELECT 1, 2), 3)"),
+        ordered("row and extreme forms", "SELECT id FROM orders WHERE ((id, user_id), 1) > ((SELECT 3, 0), 0) ORDER BY id"),
+        // Rows compared as wholes, with hex and bit literals, nested rows
+        // and truth values; GREATEST and LEAST under an explicit utf8mb4_bin.
+        ordered("row and extreme forms", "SELECT (5, 1) < (0x0A, 0)"),
+        ordered("row and extreme forms", "SELECT (5, 1) > (b'1010', 0)"),
+        ordered("row and extreme forms", "SELECT ((1, 2), 3) <> ((1, 3), 3)"),
+        ordered("row and extreme forms", "SELECT ((1, 2), 3) < ((1, 2), 4)"),
+        ordered("row and extreme forms", "SELECT id FROM orders WHERE (id, user_id) > (0x03, 0) ORDER BY id"),
+        ordered("row and extreme forms", "SELECT id, (id > 1, id) < (TRUE, 5) FROM orders ORDER BY id"),
+        ordered("row and extreme forms", "SELECT GREATEST('a' COLLATE utf8mb4_bin, 'B' COLLATE utf8mb4_bin)"),
+        ordered("row and extreme forms", "SELECT LEAST('a' COLLATE utf8mb4_bin, 'B' COLLATE utf8mb4_bin, 'c')"),
         // An alias of a truth value - a comparison, IN, LIKE, IS NULL, AND,
         // OR, NOT - read back in HAVING (with and without GROUP BY) and in
         // ORDER BY, with no JSON anywhere.
@@ -2174,6 +2237,106 @@ fn hand_written_cases() -> Vec<OracleCase> {
         ordered(
             "json comparison",
             "SELECT id, CASE 'premium' WHEN meta->'$.tags[0]' THEN 'text' ELSE 'other' END, CASE '\"premium\"' WHEN meta->'$.tags[0]' THEN 'json text' ELSE 'other' END, CASE 1 WHEN meta->'$.items[0]' THEN 'one' ELSE 'other' END, CASE TRUE WHEN meta->'$.items[0]' THEN 'true' ELSE 'other' END FROM orders ORDER BY id",
+        ),
+        // BETWEEN with a JSON bound beside numbers or truth values compares
+        // all three as doubles, as MySQL does.
+        ordered(
+            "json comparison",
+            "SELECT CAST('true' AS JSON) BETWEEN CAST('false' AS JSON) AND TRUE, \
+                    FALSE BETWEEN TRUE AND CAST('true' AS JSON), \
+                    CAST('true' AS JSON) BETWEEN CAST('false' AS JSON) AND JSON_VALID('1'), \
+                    CAST('\\\"5\\\"' AS JSON) BETWEEN CAST('1' AS JSON) AND 9, \
+                    5 BETWEEN CAST('1' AS JSON) AND CAST('9' AS JSON)",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, total BETWEEN meta->'$.items[0]' AND meta->'$.score' FROM orders ORDER BY id",
+        ),
+        // A truth-valued select alias in HAVING, with no JSON anywhere:
+        // bare, compared, negated, combined, grouped, NULL, constant, and
+        // inside an EXISTS that reads its HAVING as a value.
+        ordered(
+            "truth alias in having",
+            "SELECT user_id, COUNT(*) > 1 AS p FROM orders GROUP BY user_id HAVING p ORDER BY user_id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, total > 20 AS big FROM orders HAVING big = 1 ORDER BY id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, status LIKE 's%' AS s FROM orders HAVING NOT s ORDER BY id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, meta IS NULL AS n, total > 50 AS t FROM orders HAVING n OR t ORDER BY id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, meta IS NULL AS n, total > 50 AS t FROM orders HAVING n AND NOT t ORDER BY id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT total > 20 AS p, COUNT(*) FROM orders GROUP BY p HAVING p ORDER BY p",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, meta->'$.score' > 2 AS p FROM orders HAVING p IS NULL ORDER BY id",
+        ),
+        // The collation functions read an expanded alias as its expression.
+        ordered(
+            "truth alias in having",
+            "SELECT id, id > 1 AS p FROM orders HAVING COLLATION(p) = 'binary' ORDER BY id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, id > 1 AS p FROM orders HAVING COERCIBILITY(p) = 5 ORDER BY id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, id > 1 AS p FROM orders ORDER BY CHARSET(p), id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, id > 1 AS p FROM orders HAVING COLLATION(CONCAT(p, 'x')) = 'utf8mb4_0900_ai_ci' ORDER BY id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, meta->'$.score' > 2 AS p FROM orders HAVING NOT p ORDER BY id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, meta->'$.score' > 2 AS p FROM orders HAVING p <=> NULL OR p ORDER BY id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT TRUE AS p, COUNT(*) FROM orders HAVING p",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT id, user_id > 2 AS p FROM orders ORDER BY p, id",
+        ),
+        ordered(
+            "truth alias in having",
+            "SELECT EXISTS (SELECT COUNT(*) > 1 AS p FROM orders HAVING p), \
+                    EXISTS (SELECT COUNT(*) > 99 AS p FROM orders HAVING p)",
+        ),
+        // The IS_* predicates bind as integers and are truth values beside
+        // JSON all the same.
+        ordered(
+            "json comparison",
+            "SELECT CAST('true' AS JSON) = IS_IPV4('1.2.3.4'), CAST('1' AS JSON) = IS_IPV4('1.2.3.4'), \
+                    CAST('true' AS JSON) = IS_IPV6('::1'), \
+                    CAST('true' AS JSON) = IS_IPV4_COMPAT(INET6_ATON('::1.2.3.4')), \
+                    CAST('true' AS JSON) = IS_IPV4_MAPPED(INET6_ATON('::ffff:1.2.3.4')), \
+                    CAST('true' AS JSON) = IS_UUID('6ccd780c-baba-1026-9564-5b8c656024db'), \
+                    CAST('false' AS JSON) = IS_UUID('x')",
+        ),
+        // A predicate that binds as an integer, reached through an alias,
+        // is the integer: MySQL compares JSON 1 with it.
+        ordered(
+            "json comparison",
+            "SELECT id, JSON_VALID(status) AS p FROM orders HAVING CAST('0' AS JSON) = p ORDER BY id",
         ),
         // The written form decides a truth value beside JSON, not the shape
         // it binds to: `x IS TRUE` and `a <=> b` are JSON booleans. (A
@@ -8583,27 +8746,27 @@ fn documented_rejects_stay_explicit() {
 fn reject_cases() -> Vec<(&'static str, &'static str, &'static str)> {
     // A truth value beside JSON that is not written there as one: MySQL
     // decides its JSON type by rules not followed here, so it is refused
-    // rather than compared as a JSON number.
+    // rather than compared as a JSON number. (A table-less subquery, an
+    // alias and GREATEST beside JSON are answered now, held to MySQL by the
+    // JSON truth sweep.)
     const JSON_TRUTH: &str = "does not accept|invalid scalar function";
     vec![
-        (
-            "reject json beside an indirect truth value",
-            "SELECT meta = (SELECT TRUE) FROM orders",
-            JSON_TRUTH,
-        ),
         (
             "reject json beside an indirect truth value",
             "SELECT meta = (SELECT user_id > 2 FROM orders LIMIT 1) FROM orders",
             JSON_TRUTH,
         ),
         (
+            // A JSON bound beside text: MySQL's common type there is not
+            // followed.
             "reject json beside an indirect truth value",
-            "SELECT meta IN (SELECT TRUE) FROM orders",
+            "SELECT CAST('5' AS JSON) BETWEEN CAST('1' AS JSON) AND '9'",
             JSON_TRUTH,
         ),
         (
+            // NULLIF over JSON reads its first argument twice.
             "reject json beside an indirect truth value",
-            "SELECT meta = ANY (SELECT TRUE) FROM orders",
+            "SELECT NULLIF(CAST(RAND() > 2 AS JSON), TRUE)",
             JSON_TRUTH,
         ),
         (
@@ -8633,11 +8796,6 @@ fn reject_cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "reject json beside an indirect truth value",
-            "SELECT COUNT(*) > 0 AS p FROM orders HAVING CAST('1' AS JSON) = p",
-            JSON_TRUTH,
-        ),
-        (
-            "reject json beside an indirect truth value",
             "SELECT meta = IF(user_id > 2, TRUE, FALSE) FROM orders",
             JSON_TRUTH,
         ),
@@ -8649,16 +8807,6 @@ fn reject_cases() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "reject json beside an indirect truth value",
             "SELECT meta = COALESCE((meta IS NULL AND meta IS NULL) OR id = user_id, FALSE) FROM orders",
-            JSON_TRUTH,
-        ),
-        (
-            "reject json beside an indirect truth value",
-            "SELECT CAST('true' AS JSON) BETWEEN CAST('false' AS JSON) AND TRUE",
-            JSON_TRUTH,
-        ),
-        (
-            "reject json beside an indirect truth value",
-            "SELECT FALSE BETWEEN TRUE AND CAST('true' AS JSON)",
             JSON_TRUTH,
         ),
         (
@@ -9042,10 +9190,19 @@ fn catalog(
     .map_err(|e| e.to_string())?
     .with_key_columns([1])
     .map_err(|e| e.to_string())?;
+    let nums = TableEntry::new(
+        NUMS_ID,
+        "nums",
+        oracle_json_truth::nums_schema(),
+        TableStatistics::with_row_count(8),
+    )
+    .map_err(|e| e.to_string())?
+    .with_key_columns([1])
+    .map_err(|e| e.to_string())?;
     let database = DatabaseEntry::new(
         DATABASE_ID,
         "app",
-        [events, users, orders, bounds, calendar],
+        [events, users, orders, bounds, calendar, nums],
     )
     .map_err(|error| error.to_string())?;
     CatalogSnapshot::new([database]).map_err(|error| error.to_string())
@@ -9310,6 +9467,365 @@ fn user_row(id: u64) -> StoredRow {
 #[ignore = "requires Docker and the mysql:8.4 image; run explicitly as documented"]
 fn fuzzes_against_configured_mysql() {
     run_fuzz().unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+#[ignore = "requires Docker and the mysql:8.4 image; run explicitly as documented"]
+fn json_beside_truth_values_answers_as_mysql_or_refuses() {
+    run_json_truth().unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// The generated sweep of [`oracle_json_truth`]: every statement `MySQL`
+/// answers is answered the same by Pintail, or refused with the documented
+/// error - never answered differently. The function sweep admits no
+/// refusal: it measures which functions are truth values.
+#[allow(clippy::too_many_lines)]
+fn run_json_truth() -> Result<(), String> {
+    let _ = pintail_exec::init_parallel_pool();
+    let mysql = MysqlContainer::start()?;
+    mysql.query_batch(FIXTURE_SQL)?;
+    mysql.query_batch(oracle_json_truth::NUMS_SQL)?;
+    let directory = tempfile::tempdir().map_err(|error| format!("tempdir: {error}"))?;
+    let (events_schema, users_schema, orders_schema) =
+        (events_schema()?, users_schema()?, orders_schema()?);
+    let open = |name: &str, schema: &TableSchema| {
+        TableStore::open(
+            directory.path().join(name),
+            schema.clone(),
+            StoreOptions::default(),
+        )
+        .map_err(|error| format!("open {name}: {error}"))
+    };
+    let mut events = open("events", &events_schema)?;
+    let mut users = open("users", &users_schema)?;
+    let mut orders = open("orders", &orders_schema)?;
+    let mut nums = open("nums", &oracle_json_truth::nums_schema())?;
+    events
+        .ingest((1..=10).map(event_row).collect())
+        .map_err(|error| format!("ingest events: {error}"))?;
+    users
+        .ingest((1..=8).map(user_row).collect())
+        .map_err(|error| format!("ingest users: {error}"))?;
+    orders
+        .ingest(order_rows())
+        .map_err(|error| format!("ingest orders: {error}"))?;
+    nums.ingest(oracle_json_truth::nums_rows())
+        .map_err(|error| format!("ingest nums: {error}"))?;
+    let (events_snapshot, users_snapshot, orders_snapshot, nums_snapshot) = (
+        events.snapshot(),
+        users.snapshot(),
+        orders.snapshot(),
+        nums.snapshot(),
+    );
+    let catalog = catalog(events_schema, users_schema, orders_schema)?;
+    let provider = SnapshotScanProvider::new([
+        (DATABASE_ID, EVENTS_ID, &events_snapshot),
+        (DATABASE_ID, USERS_ID, &users_snapshot),
+        (DATABASE_ID, ORDERS_ID, &orders_snapshot),
+        (DATABASE_ID, NUMS_ID, &nums_snapshot),
+    ])
+    .map_err(|error| format!("create snapshot provider: {error}"))?;
+
+    let generated = oracle_json_truth::cases()
+        .into_iter()
+        .chain(oracle_json_truth::function_cases())
+        .chain(oracle_json_truth::column_cases())
+        .chain(oracle_json_review::cases())
+        .map(|case| OracleCase {
+            sql_mode: "",
+            family: case.family,
+            sql: case.sql,
+            ordered: true,
+        })
+        .collect::<Vec<_>>();
+    let mut expected = Vec::with_capacity(generated.len());
+    for cases in generated.chunks(FUZZ_MYSQL_BATCH_CASES) {
+        expected.extend(oracle_transport::execute_all_shaped(&mysql, cases)?);
+    }
+    json_truth_verdict(&generated, &expected, &catalog, &provider)
+}
+
+/// What the sweep holds Pintail to, statement by statement: `MySQL`'s
+/// values, column names and type classes; never less than rc4 answered
+/// (`oracle_json_truth::RC4_MATCHED`); and exactly the refusals - Pintail's
+/// and `MySQL`'s own - pinned by statement in `oracle_json_truth`.
+#[allow(clippy::too_many_lines)]
+fn json_truth_verdict(
+    generated: &[OracleCase],
+    expected: &[oracle_transport::ShapedResult],
+    catalog: &CatalogSnapshot,
+    provider: &SnapshotScanProvider<'_>,
+) -> Result<(), String> {
+    let exceptions = oracle_json_truth::pinned(oracle_json_truth::FLOOR_EXCEPTIONS);
+    let rc4_matched: std::collections::BTreeSet<&str> = oracle_json_truth::rc4_matched()
+        .into_iter()
+        .filter(|hash| !exceptions.contains(hash))
+        .collect();
+    let typed = oracle_json_truth::pinned(oracle_json_truth::PINNED_TYPE_DIFFERENCES);
+    let mut type_differences: BTreeMap<String, &str> = BTreeMap::new();
+    let known = oracle_json_truth::as_rc4();
+    let mut as_rc4: BTreeMap<String, &str> = BTreeMap::new();
+    let refusal = |error: &str| {
+        let error = error.to_ascii_lowercase();
+        error.contains("does not accept")
+            || error.contains("invalid scalar function")
+            || error.contains("stored type in mysql is not known")
+    };
+    let (mut answered, mut rc4_kept) = (0_usize, 0_usize);
+    let mut refused: BTreeMap<String, &str> = BTreeMap::new();
+    let mut mysql_refused: BTreeMap<String, &str> = BTreeMap::new();
+    let mut refusals = Vec::new();
+    let (mut failures, mut worse, mut statements) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen = std::collections::BTreeSet::new();
+    for (case, expected) in generated.iter().zip(expected) {
+        let hash = oracle_json_truth::statement_hash(&case.sql);
+        seen.insert(hash.clone());
+        statements.push(serde_json::json!({"hash": hash, "family": case.family, "sql": case.sql}));
+        let rc4 = rc4_matched.contains(hash.as_str());
+        let (expected, shape) = match expected {
+            Ok(answer) => answer,
+            Err(error) => {
+                if rc4 {
+                    worse.push(format!(
+                        "{}: rc4 answered as MySQL, and MySQL now refuses it\nSQL: {}\n{error}",
+                        case.family, case.sql
+                    ));
+                }
+                mysql_refused.insert(hash, case.family);
+                continue;
+            }
+        };
+        let strict = case.family == "json beside every function";
+        let actual = execute_pintail(&case.sql, catalog, provider);
+        let values = actual
+            .as_ref()
+            .is_ok_and(|actual| oracle_rows_equal(actual, expected, true));
+        if rc4 {
+            if values {
+                rc4_kept += 1;
+            } else {
+                worse.push(format!(
+                    "{}: rc4 answered as MySQL\nSQL: {}\nMySQL: {expected:?}\nPintail: {actual:?}",
+                    case.family, case.sql
+                ));
+                continue;
+            }
+        }
+        match actual {
+            Ok(_) if values => {
+                // Same values: the columns' kinds must agree too (a JSON `2`
+                // and a BIGINT 2 print alike). Names are compared over the
+                // wire by json-truth-baseline.ts: the wire names a column by
+                // its written text, which the bound statement here no longer
+                // holds.
+                let ours = pintail_shape(&case.sql, catalog)?;
+                let same = ours.len() == shape.len()
+                    && ours
+                        .iter()
+                        .zip(shape)
+                        .all(|((_, class), (_, their_class))| {
+                            class == their_class || *class == "null" || *their_class == "null"
+                        });
+                if same {
+                    answered += 1;
+                } else if typed.contains(hash.as_str()) {
+                    // A documented difference of kind, values the same.
+                    answered += 1;
+                    type_differences.insert(hash, case.family);
+                } else {
+                    failures.push(format!(
+                        "{}: a different column type or name\nSQL: {}\nMySQL: {shape:?}\nPintail: {ours:?}",
+                        case.family, case.sql
+                    ));
+                }
+            }
+            Ok(actual)
+                if known.get(hash.as_str()).is_some_and(|rc4| {
+                    *rc4 == oracle_json_truth::rows_text(actual.iter().map(|row| {
+                        row.iter()
+                            .map(|value| match value {
+                                OracleValue::Null => None,
+                                OracleValue::Exact(text) | OracleValue::Float(text) => {
+                                    Some(text.clone())
+                                }
+                                OracleValue::Binary(bytes) => Some(format!("{bytes:x?}")),
+                            })
+                            .collect()
+                    }))
+                }) =>
+            {
+                // Answered exactly as rc4 answers it, by a documented
+                // limitation (rc4's rows are pinned beside the statement).
+                as_rc4.insert(hash, case.family);
+            }
+            Ok(actual) => failures.push(format!(
+                "{}: a different answer\nSQL: {}\nMySQL: {expected:?}\nPintail: {actual:?}",
+                case.family, case.sql
+            )),
+            Err(error) if !strict && refusal(&error) => {
+                refusals.push(format!("{hash} {}: {}\n  {error}", case.family, case.sql));
+                refused.insert(hash, case.family);
+            }
+            Err(error) => failures.push(format!(
+                "{}: MySQL answered\nSQL: {}\nPintail: {error}",
+                case.family, case.sql
+            )),
+        }
+    }
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../validate-out");
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let write =
+        |name: &str, text: String| std::fs::write(out.join(name), text).map_err(|e| e.to_string());
+    write(
+        "oracle-json-truth.txt",
+        worse
+            .iter()
+            .chain(&failures)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    )?;
+    write("oracle-json-truth-refusals.txt", refusals.join("\n"))?;
+    let listing = |set: &BTreeMap<String, &str>| {
+        set.iter().fold(String::new(), |mut text, (hash, family)| {
+            let _ = writeln!(text, "{hash} {family}");
+            text
+        })
+    };
+    // Written in the form the pinned lists take, so a deliberate change is
+    // a copy of these files over them.
+    write("oracle-json-truth-refused.txt", listing(&refused))?;
+    write(
+        "oracle-json-truth-mysql-refused.txt",
+        listing(&mysql_refused),
+    )?;
+    write(
+        "oracle-json-truth-type-differences.txt",
+        listing(&type_differences),
+    )?;
+    write("oracle-json-truth-as-rc4.txt", listing(&as_rc4))?;
+    // The statements and fixture, for replaying the sweep on a release
+    // through the wire (tests/sqllogic/json-truth-baseline.ts).
+    write(
+        "oracle-json-truth-statements.json",
+        serde_json::json!({
+            "fixture": [FIXTURE_SQL, oracle_json_truth::NUMS_SQL],
+            "statements": statements,
+        })
+        .to_string(),
+    )?;
+    println!(
+        "json truth sweep: {} statements, {answered} answered as MySQL, {} refused, {} refused \
+         by MySQL itself, {} divergent; rc4 answered {} as MySQL, {rc4_kept} of them still \
+         answered, {} now worse",
+        generated.len(),
+        refused.len(),
+        mysql_refused.len(),
+        failures.len(),
+        rc4_matched.len(),
+        worse.len(),
+    );
+    let mut errors = Vec::new();
+    // The floor's exceptions: exactly the pinned count, each a statement of
+    // the sweep that uses the one number they are excepted for.
+    let sql_of: BTreeMap<String, &str> = generated
+        .iter()
+        .map(|case| {
+            (
+                oracle_json_truth::statement_hash(&case.sql),
+                case.sql.as_str(),
+            )
+        })
+        .collect();
+    if exceptions.len() != oracle_json_truth::FLOOR_EXCEPTION_COUNT {
+        errors.push(format!(
+            "the floor's exceptions hold {} statements, pinned at {}",
+            exceptions.len(),
+            oracle_json_truth::FLOOR_EXCEPTION_COUNT
+        ));
+    }
+    for hash in &exceptions {
+        if !sql_of
+            .get(*hash)
+            .is_some_and(|sql| sql.contains(oracle_json_truth::FLOOR_EXCEPTION_NUMBER))
+        {
+            errors.push(format!(
+                "floor exception {hash} is not a statement of the sweep using {}",
+                oracle_json_truth::FLOOR_EXCEPTION_NUMBER
+            ));
+        }
+    }
+    let missing = rc4_matched
+        .iter()
+        .filter(|hash| !seen.contains(**hash))
+        .count();
+    if missing > 0 {
+        errors.push(format!(
+            "{missing} statement(s) of the rc4 floor are no longer generated"
+        ));
+    }
+    if !worse.is_empty() {
+        errors.push(format!(
+            "{} statement(s) rc4 answered as MySQL are now answered differently or refused, \
+             showing at most 20:\n{}",
+            worse.len(),
+            worse[..worse.len().min(20)].join("\n\n")
+        ));
+    }
+    if !failures.is_empty() {
+        errors.push(format!(
+            "{} statement(s) neither answered as MySQL nor refused, showing at most 20:\n{}",
+            failures.len(),
+            failures[..failures.len().min(20)].join("\n\n")
+        ));
+    }
+    for (what, now, pinned) in [
+        (
+            "refused by Pintail",
+            &refused,
+            oracle_json_truth::PINNED_REFUSED,
+        ),
+        (
+            "refused by MySQL",
+            &mysql_refused,
+            oracle_json_truth::PINNED_MYSQL_REFUSED,
+        ),
+        (
+            "answered with another kind of column",
+            &type_differences,
+            oracle_json_truth::PINNED_TYPE_DIFFERENCES,
+        ),
+        (
+            "answered differently from MySQL, as rc4 does",
+            &as_rc4,
+            oracle_json_truth::PINNED_AS_RC4,
+        ),
+    ] {
+        let pinned = oracle_json_truth::pinned(pinned);
+        let added: Vec<&String> = now
+            .keys()
+            .filter(|hash| !pinned.contains(hash.as_str()))
+            .collect();
+        let gone: Vec<&&str> = pinned
+            .iter()
+            .filter(|hash| !now.contains_key(**hash))
+            .collect();
+        if !added.is_empty() || !gone.is_empty() {
+            errors.push(format!(
+                "statements {what} changed: {} new ({:?}...), {} no longer ({:?}...); see \
+                 validate-out/oracle-json-truth-refusals.txt",
+                added.len(),
+                &added[..added.len().min(5)],
+                gone.len(),
+                &gone[..gone.len().min(5)],
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n\n"))
+    }
 }
 
 #[allow(clippy::too_many_lines)]

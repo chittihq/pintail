@@ -1,0 +1,3 @@
+# Statements of the floor (rc4's or dev's answers) taken out of it, as <hash> <family>, each
+# using FLOOR_EXCEPTION_NUMBER. Empty: MySQL's reading of JSON numbers is followed
+# (pintail_sql::json_field::mysql_json_double), so no floor statement is excepted.

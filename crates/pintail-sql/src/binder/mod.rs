@@ -1027,7 +1027,7 @@ impl<'catalog> Binder<'catalog> {
         let having_expr = select
             .having
             .as_ref()
-            .map(|expr| substitute_having_aliases(expr, &select.projection, &group_by));
+            .map(|expr| substitute_projection_aliases(expr, &select.projection, &group_by));
         let having = having_expr
             .as_ref()
             .map(|expr| {
@@ -4259,37 +4259,64 @@ fn projection_subquery_aliases(
         debug_assert!(flow.is_continue());
         Some(SelectItem::ExprWithAlias { expr, alias: alias.clone() })
     }).collect::<Vec<_>>();
-    *having = substitute_having_aliases(having, &aliases, &[]);
+    *having = substitute_projection_aliases(having, &aliases, &[]);
     query
 }
 
-/// [`substitute_projection_aliases`] for HAVING. An alias names the value
-/// of its expression, not the expression: a truth value reached through
-/// one is an integer to `MySQL` (`HAVING json = p` compares JSON with 1).
-/// Expanded as written it would read as a truth value beside JSON, so it
-/// expands under a unary plus, which keeps its value and type but not its
-/// written form.
-fn substitute_having_aliases(
-    expr: &Expr,
-    projection: &[SelectItem],
-    group_by: &[BoundExpr],
-) -> Expr {
-    let projection = projection
-        .iter()
-        .map(|item| match item {
-            SelectItem::ExprWithAlias { expr, alias } if written_truth_value(expr) => {
-                SelectItem::ExprWithAlias {
-                    expr: Expr::UnaryOp {
-                        op: UnaryOperator::Plus,
-                        expr: Box::new(Expr::Nested(Box::new(expr.clone()))),
-                    },
-                    alias: alias.clone(),
-                }
-            }
-            other => other.clone(),
-        })
-        .collect::<Vec<_>>();
-    substitute_projection_aliases(expr, &projection, group_by)
+/// The name of the marker an alias expansion is wrapped in: a name no
+/// query can write, carried by a node the `MySQL` grammar never produces.
+pub(super) const ALIAS_MARK: &str = "\u{1}alias";
+
+/// The marker an element of a row compared as a whole (`<`, `<>`, ...) is
+/// wrapped in when the row is rewritten into element comparisons: `MySQL`
+/// stores no JSON constant into a column's type there, so
+/// [`json_column_comparison`] does not apply to those pairs.
+pub(super) const ROW_MARK: &str = "\u{1}row";
+
+/// `expr` without the marker: the operand as it was written, for every
+/// helper that reads the written form (a hex literal, a truth value).
+fn unmarked(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Named { expr, name } if name.value == ROW_MARK => unmarked(expr),
+        other => other,
+    }
+}
+
+/// Whether `expr` (in any parentheses) is such an element.
+pub(super) fn row_pair(expr: &Expr) -> bool {
+    match expr {
+        Expr::Named { name, .. } => name.value == ROW_MARK,
+        Expr::Nested(inner) => row_pair(inner),
+        _ => false,
+    }
+}
+
+/// A select-list expression expanded in place of an alias (in HAVING or
+/// ORDER BY). An alias names the value of its expression, not the
+/// expression: to `MySQL` a truth value reached through one is an integer,
+/// so beside JSON it must not read as the truth value it is written as.
+/// A written truth value is therefore expanded inside a marker node, which
+/// [`bind_expr_inner`] binds straight through: the bound expression is the
+/// same as without it, and only [`expanded_alias`] looks at the marker.
+fn alias_expansion(expr: &Expr) -> Expr {
+    if written_truth_value(expr) || table_less_truth_subquery(expr) {
+        Expr::Named {
+            expr: Box::new(expr.clone()),
+            name: Ident::new(ALIAS_MARK),
+        }
+    } else {
+        expr.clone()
+    }
+}
+
+/// Whether `expr`, or the expression inside its parentheses, is an alias
+/// expansion (see [`alias_expansion`]).
+fn expanded_alias(expr: &Expr) -> bool {
+    match expr {
+        Expr::Named { name, .. } => name.value == ALIAS_MARK,
+        Expr::Nested(inner) => expanded_alias(inner),
+        _ => false,
+    }
 }
 
 /// Resolves HAVING names against grouping columns, then SELECT aliases.
@@ -4355,7 +4382,7 @@ fn substitute_projection_aliases(
                     _ => None,
                 })
             {
-                *node = aliased.clone();
+                *node = alias_expansion(aliased);
             }
             std::ops::ControlFlow::Continue(())
         }
@@ -4539,6 +4566,9 @@ fn bind_expr_inner(
         return bind_literal(&value);
     }
     match expr {
+        Expr::Named { expr, name } if name.value == ALIAS_MARK || name.value == ROW_MARK => {
+            bind_expr_inner(expr, tables, aggregates, windows, subqueries)
+        }
         Expr::Identifier(identifier)
             if identifier.quote_style.is_none()
                 && let Some(value) = crate::user_variables::user_variable(&identifier.value) =>
@@ -5219,7 +5249,7 @@ fn having_as_value(
             if let Expr::Identifier(ident) = candidate
                 && let Some(Ok(item)) = item_named(&ident.value)
             {
-                *candidate = Expr::Nested(Box::new(item.clone()));
+                *candidate = Expr::Nested(Box::new(alias_expansion(item)));
             }
             std::ops::ControlFlow::<()>::Continue(())
         });
@@ -5432,7 +5462,7 @@ fn bind_in_subquery(
     {
         return Err(BindError::InvalidScalarFunction("IN subquery".to_owned()));
     }
-    function::in_list_of(args, negated)
+    function::in_list_of(args, negated, tables)
 }
 
 /// The two sides of `x IN (SELECT y ...)` as the values `x = y` compares.
@@ -6065,6 +6095,10 @@ fn bind_binary(
     windows: &mut Option<&mut Vec<BoundWindow>>,
     subqueries: Option<&SubqueryResolver<'_>>,
 ) -> Result<BoundExpr, BindError> {
+    // An element of a row compared as a whole stores no JSON constant; past
+    // that, it is the operand as written.
+    let whole_row = row_pair(left) || row_pair(right);
+    let (left, right) = (unmarked(left), unmarked(right));
     // MySQL's inline interval arithmetic (`expr ± INTERVAL n unit`,
     // `INTERVAL n unit + expr`) is DATE_ADD/DATE_SUB spelled as an operator.
     if matches!(operator, BinaryOperator::Plus | BinaryOperator::Minus) {
@@ -6212,6 +6246,21 @@ fn bind_binary(
         return bind_scalar(ScalarFunction::Concat, vec![left, right]);
     }
     ensure_binary_collation(operator, &left, &right)?;
+    let comparison = match operator {
+        BinaryOperator::Eq => Some(BinaryOp::Equal),
+        BinaryOperator::NotEq => Some(BinaryOp::NotEqual),
+        BinaryOperator::Lt => Some(BinaryOp::Less),
+        BinaryOperator::LtEq => Some(BinaryOp::LessOrEqual),
+        BinaryOperator::Gt => Some(BinaryOp::Greater),
+        BinaryOperator::GtEq => Some(BinaryOp::GreaterOrEqual),
+        _ => None,
+    };
+    if let Some(op) = comparison
+        && !whole_row
+        && let Some(compared) = json_column_comparison(op, &left, &right, tables)
+    {
+        return Ok(compared);
+    }
     // MySQL's null-safe equality: 1 when both are NULL, 0 when exactly one
     // is, the plain comparison otherwise - and never NULL itself. Desugared
     // to COALESCE((l IS NULL AND r IS NULL) OR l = r, FALSE) so every
@@ -6249,7 +6298,7 @@ fn bind_binary(
         ) {
             fixed_float_comparison(BinaryOp::Equal, left, right, decimals)
         } else {
-            function::equality_expr(left, right)?
+            function::equality_expr_converting(left, right, Some(tables))?
         };
         let either = BoundExpr {
             data_type: Some(DataType::Boolean),
@@ -8791,6 +8840,420 @@ fn has_json_projection(query: &BoundQuery) -> bool {
         .any(|item| item.expr.data_type == Some(DataType::Json))
 }
 
+/// Whether `expr` is a column `MySQL` stores a JSON constant into before
+/// comparing (see `ScalarFunction::JsonColumnCompare`), for the shapes
+/// measured against `MySQL` 8.4 exactly as written here - each one held by
+/// the JSON truth sweep with its variants. This is the one question `=`,
+/// `IN`, BETWEEN and NULLIF ask; any other shape takes rc4's path for that
+/// operator, so it can be wrong only where rc4 was (recorded in
+/// `docs/limitations.md`). The measured shapes:
+///
+/// - a table's own BIGINT, BIGINT UNSIGNED or YEAR column, and a
+///   `JSON_TABLE` BIGINT column;
+/// - through a derived table or CTE `MySQL` merges, a column it selects;
+/// - a recursive CTE's column widened to BIGINT;
+/// - a set operation's BIGINT column when one branch is such a column on
+///   its own and no branch is an integer of the other sign; not under
+///   ROLLUP, which is one grouped query in `MySQL`;
+/// - in a table `MySQL` materializes, a BIGINT or YEAR column read from a
+///   table, or from a merged derived table's `bigint_column + literal`; an
+///   integer aggregate or window; a user variable typed BIGINT;
+///   `bigint_column + - * literal`; an integer literal of nine digits or
+///   more.
+fn converting_field(expr: &BoundExpr, tables: &[BoundTable]) -> bool {
+    let BoundExprKind::Column(column) = &expr.kind else {
+        return false;
+    };
+    stored_column(column, tables)
+}
+
+/// The item a derived column selects, with the query it comes from.
+fn selected_item<'a>(
+    column: &BoundColumn,
+    tables: &'a [BoundTable],
+) -> Option<(&'a BoundTable, &'a BoundQuery, &'a BoundExpr)> {
+    let table = tables.iter().find(|table| {
+        table.table_id == column.table_id && table.relation_name == column.relation_name
+    })?;
+    let query = table.input.as_deref()?;
+    let selected = usize::try_from(column.column_id)
+        .ok()
+        .and_then(|id| id.checked_sub(1))
+        .and_then(|index| query.projection.get(index))?;
+    Some((table, query, &selected.expr))
+}
+
+fn materializes(table: &BoundTable, query: &BoundQuery) -> bool {
+    table.lateral
+        || query.tables.is_empty()
+        || !query.union_all.is_empty()
+        || !query.set_ops.is_empty()
+        || query.recursive.is_some()
+        || query.distinct
+        || !query.group_by.is_empty()
+        || !query.aggregates.is_empty()
+        || !query.windows.is_empty()
+        || query.limit.is_some()
+        || query.having.is_some()
+}
+
+fn wide(data_type: Option<DataType>) -> bool {
+    matches!(
+        data_type,
+        Some(DataType::Int64 | DataType::UInt64 | DataType::Year)
+    )
+}
+
+/// A table's own BIGINT or YEAR column, read directly.
+fn base_wide_column(expr: &BoundExpr) -> bool {
+    matches!(&expr.kind, BoundExprKind::Column(column)
+        if column.database_id != pintail_catalog::DatabaseId::new(u64::MAX)
+            && wide(Some(column.data_type)))
+}
+
+/// A table's own BIGINT column, read directly: arithmetic on it stays
+/// BIGINT (on a YEAR it is a narrower integer).
+fn base_bigint_column(expr: &BoundExpr) -> bool {
+    base_wide_column(expr) && matches!(expr.data_type, Some(DataType::Int64 | DataType::UInt64))
+}
+
+/// Whether an integer aggregate is BIGINT in `MySQL`: not `ANY_VALUE` (an
+/// ordinary function there, as wide as its argument), and not `MIN` or
+/// `MAX` of a column that is narrower (a grouping column, a narrower
+/// table column or derived column).
+fn bigint_aggregate(aggregate: &BoundAggregate, query: &BoundQuery) -> bool {
+    match aggregate.function {
+        AggregateFunction::AnyValue => false,
+        AggregateFunction::Minimum | AggregateFunction::Maximum => aggregate
+            .expr
+            .as_ref()
+            .is_none_or(|expr| bigint_source(expr, query)),
+        _ => true,
+    }
+}
+
+/// The aggregate a bound query numbers after its grouping keys.
+fn aggregate_of(query: &BoundQuery, index: usize) -> Option<&BoundAggregate> {
+    index
+        .checked_sub(query.group_by.len())
+        .and_then(|index| query.aggregates.get(index))
+}
+
+/// Whether a value `query` selects is BIGINT in `MySQL` by where it comes
+/// from: a column only when it is a stored BIGINT, a grouping key as the
+/// expression it groups, an aggregate as above; an integer expression or
+/// literal is (measured).
+fn bigint_source(expr: &BoundExpr, query: &BoundQuery) -> bool {
+    match &uncast(expr).kind {
+        BoundExprKind::Column(column) => {
+            matches!(column.data_type, DataType::Int64 | DataType::UInt64)
+                && stored_column(column, &query.tables)
+        }
+        BoundExprKind::GroupKey(index) => query
+            .group_by
+            .get(*index)
+            .is_some_and(|key| bigint_source(key, query)),
+        BoundExprKind::Aggregate(index) => {
+            aggregate_of(query, *index).is_some_and(|aggregate| bigint_aggregate(aggregate, query))
+        }
+        BoundExprKind::Window(_) => false,
+        _ => true,
+    }
+}
+
+/// An expression without the casts a set operation wraps its branches in.
+fn uncast(expr: &BoundExpr) -> &BoundExpr {
+    match &expr.kind {
+        BoundExprKind::Scalar {
+            function: ScalarFunction::Cast(_),
+            args,
+        } if args.len() == 1 => uncast(&args[0]),
+        _ => expr,
+    }
+}
+
+/// A set operation built by the ROLLUP rewrite.
+fn rollup_union(query: &BoundQuery) -> bool {
+    query
+        .projection
+        .iter()
+        .any(|item| item.name.starts_with("<rollup-"))
+}
+
+fn stored_column(column: &BoundColumn, tables: &[BoundTable]) -> bool {
+    if column.database_id != pintail_catalog::DatabaseId::new(u64::MAX) {
+        return wide(Some(column.data_type));
+    }
+    let Some(table) = tables.iter().find(|table| {
+        table.table_id == column.table_id && table.relation_name == column.relation_name
+    }) else {
+        return false;
+    };
+    if table.json_table.is_some() || table.input.is_none() {
+        // `JSON_TABLE`, or a recursive CTE's working table.
+        return matches!(column.data_type, DataType::Int64 | DataType::UInt64);
+    }
+    let Some((table, query, item)) = selected_item(column, tables) else {
+        return false;
+    };
+    if !materializes(table, query) {
+        return match &item.kind {
+            BoundExprKind::Column(inner) => stored_column(inner, &query.tables),
+            _ => false,
+        };
+    }
+    if query.recursive.is_some() {
+        // Measured: a recursive CTE's column is widened to BIGINT.
+        return match &item.kind {
+            BoundExprKind::Literal(Value::Null) => false,
+            _ => wide(Some(column.data_type)),
+        };
+    }
+    if !query.union_all.is_empty() || !query.set_ops.is_empty() {
+        return set_operation_column(column, query);
+    }
+    match &item.kind {
+        BoundExprKind::Column(inner) => {
+            base_wide_column(item)
+                || selected_item(inner, &query.tables).is_some_and(
+                    |(inner_table, inner_query, inner_item)| {
+                        !materializes(inner_table, inner_query) && wide_arithmetic(inner_item)
+                    },
+                )
+        }
+        BoundExprKind::Aggregate(index) => {
+            matches!(item.data_type, Some(DataType::Int64 | DataType::UInt64))
+                && aggregate_of(query, *index)
+                    .is_some_and(|aggregate| bigint_aggregate(aggregate, query))
+        }
+        // A ranking or an aggregate over a window; a value read from another
+        // row (`FIRST_VALUE(1)`, `LAG`) keeps its own narrower type.
+        BoundExprKind::Window(index) => {
+            matches!(item.data_type, Some(DataType::Int64 | DataType::UInt64))
+                && query.windows.get(*index).is_some_and(|window| {
+                    matches!(
+                        window.function,
+                        WindowFunction::RowNumber
+                            | WindowFunction::Rank
+                            | WindowFunction::DenseRank
+                    ) || matches!(&window.function,
+                        WindowFunction::Aggregate(aggregate) if bigint_aggregate(aggregate, query))
+                })
+        }
+        BoundExprKind::Scalar {
+            function: ScalarFunction::UserVariableRead,
+            ..
+        } => matches!(item.data_type, Some(DataType::Int64)),
+        BoundExprKind::Literal(Value::Int64(value)) => value.unsigned_abs() >= 100_000_000,
+        _ => wide_arithmetic(item),
+    }
+}
+
+/// `bigint_column + - * literal` (either side): BIGINT wherever stored.
+fn wide_arithmetic(expr: &BoundExpr) -> bool {
+    let BoundExprKind::Binary {
+        op: BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply,
+        left,
+        right,
+    } = &expr.kind
+    else {
+        return false;
+    };
+    let literal = |side: &BoundExpr| matches!(side.kind, BoundExprKind::Literal(Value::Int64(_)));
+    (base_bigint_column(left) && literal(right)) || (literal(left) && base_bigint_column(right))
+}
+
+/// A set operation's column (measured): BIGINT or YEAR when one branch is
+/// such a column on its own (stored into as one) and no branch is an
+/// integer of the other sign, which `MySQL` widens past BIGINT; narrow
+/// branches widened together (TINYINT UNSIGNED with TINYINT, YEAR with INT)
+/// stay narrower in `MySQL`. Also BIGINT: integer literals alone (a
+/// table-less union, `VALUES`); integer expressions, truth values and
+/// literals with no column among them, NULLs beside them. Not under
+/// ROLLUP, which is one grouped query in `MySQL`.
+fn set_operation_column(column: &BoundColumn, query: &BoundQuery) -> bool {
+    if rollup_union(query) {
+        return false;
+    }
+    let Some(index) = usize::try_from(column.column_id)
+        .ok()
+        .and_then(|id| id.checked_sub(1))
+    else {
+        return false;
+    };
+    let branches = || {
+        std::iter::once(query)
+            .chain(query.union_all.iter())
+            .chain(query.set_ops.iter().map(|(_, branch)| branch))
+            .map(|branch| (branch, branch.projection.get(index).map(|item| &item.expr)))
+    };
+    let other_sign = |data_type: Option<DataType>| match column.data_type {
+        DataType::UInt64 => matches!(
+            data_type,
+            Some(DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64)
+        ),
+        _ => data_type == Some(DataType::UInt64),
+    };
+    let literal = |item: &BoundExpr| matches!(item.kind, BoundExprKind::Literal(Value::Int64(_)));
+    let null = |item: &BoundExpr| matches!(item.kind, BoundExprKind::Literal(Value::Null));
+    let truth = |item: &BoundExpr| {
+        item.data_type == Some(DataType::Boolean)
+            && !matches!(
+                item.kind,
+                BoundExprKind::Column(_) | BoundExprKind::Literal(Value::Null)
+            )
+    };
+    if column.data_type == DataType::Boolean {
+        return branches().all(|(_, item)| item.is_some_and(|item| truth(item) || null(item)))
+            && branches().any(|(_, item)| item.is_some_and(truth));
+    }
+    if !wide(Some(column.data_type)) {
+        return false;
+    }
+    if column.data_type == DataType::Int64
+        && branches().all(|(branch, item)| branch.tables.is_empty() && item.is_some_and(literal))
+    {
+        return true;
+    }
+    // Integer expressions and literals, NULLs beside them, and no column.
+    if column.data_type == DataType::Int64
+        && branches().all(|(branch, item)| {
+            item.is_some_and(|item| {
+                !matches!(uncast(item).kind, BoundExprKind::Column(_))
+                    && bigint_source(item, branch)
+                    && (null(item)
+                        || matches!(
+                            item.data_type,
+                            Some(
+                                DataType::Int8
+                                    | DataType::Int16
+                                    | DataType::Int32
+                                    | DataType::Int64
+                                    | DataType::Boolean
+                            )
+                        ))
+            })
+        })
+        && branches().any(|(_, item)| item.is_some_and(|item| !null(item)))
+    {
+        return true;
+    }
+    branches().all(|(_, item)| item.is_some_and(|item| !other_sign(item.data_type)))
+        && branches().any(|(branch, item)| {
+            matches!(item.map(|item| &item.kind), Some(BoundExprKind::Column(inner))
+                if inner.data_type == column.data_type
+                    && stored_column(inner, &branch.tables))
+        })
+}
+
+/// `column BETWEEN low AND high` for a column a JSON constant is stored into
+/// (see `converting_field`), with JSON constants for both bounds:
+/// `ScalarFunction::JsonColumnBetween`. Measured: with one JSON bound and an
+/// integer, `MySQL` compares all three as doubles instead. `None` where it
+/// does not apply.
+pub(super) fn json_column_between(
+    column: &BoundExpr,
+    low: &BoundExpr,
+    high: &BoundExpr,
+    tables: &[BoundTable],
+) -> Option<BoundExpr> {
+    let json = |expr: &BoundExpr| expr.data_type == Some(DataType::Json) && row_independent(expr);
+    if !json(low) || !json(high) || !converting_field(column, tables) {
+        return None;
+    }
+    Some(BoundExpr {
+        nullable: column.nullable || low.nullable || high.nullable,
+        data_type: Some(DataType::Boolean),
+        kind: BoundExprKind::Scalar {
+            function: ScalarFunction::JsonColumnBetween,
+            args: vec![stored_operand(column.clone()), low.clone(), high.clone()],
+        },
+    })
+}
+
+/// `left op right` where one side is a table's integer column and the other
+/// a JSON constant: the comparison `MySQL` makes, storing the constant into
+/// the column's type (`ScalarFunction::JsonColumnCompare`, whose executor
+/// holds the rule and whose literal form the optimizer folds to an
+/// ordinary integer comparison). `None` where it does not apply.
+pub(super) fn json_column_comparison(
+    op: BinaryOp,
+    left: &BoundExpr,
+    right: &BoundExpr,
+    tables: &[BoundTable],
+) -> Option<BoundExpr> {
+    let constant =
+        |expr: &BoundExpr| expr.data_type == Some(DataType::Json) && row_independent(expr);
+    let (column, json, op) = if constant(right) && converting_field(left, tables) {
+        (left, right, op)
+    } else if constant(left) && converting_field(right, tables) {
+        let mirrored = match op {
+            BinaryOp::Less => BinaryOp::Greater,
+            BinaryOp::LessOrEqual => BinaryOp::GreaterOrEqual,
+            BinaryOp::Greater => BinaryOp::Less,
+            BinaryOp::GreaterOrEqual => BinaryOp::LessOrEqual,
+            other => other,
+        };
+        (right, left, mirrored)
+    } else {
+        return None;
+    };
+    if !matches!(
+        op,
+        BinaryOp::Equal
+            | BinaryOp::NotEqual
+            | BinaryOp::Less
+            | BinaryOp::LessOrEqual
+            | BinaryOp::Greater
+            | BinaryOp::GreaterOrEqual
+    ) {
+        return None;
+    }
+    Some(BoundExpr {
+        nullable: column.nullable || json.nullable,
+        data_type: Some(DataType::Boolean),
+        kind: BoundExprKind::Scalar {
+            function: ScalarFunction::JsonColumnCompare { op },
+            args: vec![stored_operand(column.clone()), json.clone()],
+        },
+    })
+}
+
+/// A stored column as the executor's rule reads it: a truth value a
+/// materialized table stored as a BIGINT is read as one.
+fn stored_operand(column: BoundExpr) -> BoundExpr {
+    if column.data_type == Some(DataType::Boolean) {
+        cast_to(column, DataType::Int64)
+    } else {
+        column
+    }
+}
+
+/// Whether an expression reads nothing from a row: literals and functions
+/// of them.
+pub(super) fn row_independent(expr: &BoundExpr) -> bool {
+    match &expr.kind {
+        BoundExprKind::Literal(_) => true,
+        BoundExprKind::Scalar { function, args } => {
+            !matches!(
+                function,
+                ScalarFunction::Rand
+                    | ScalarFunction::Uuid
+                    | ScalarFunction::UuidShort
+                    | ScalarFunction::UserVariableRead
+                    | ScalarFunction::UserVariableAssign
+            ) && args.iter().all(row_independent)
+        }
+        BoundExprKind::Unary { expr, .. } | BoundExprKind::IsNull { expr, .. } => {
+            row_independent(expr)
+        }
+        BoundExprKind::Binary { left, right, .. } => {
+            row_independent(left) && row_independent(right)
+        }
+        _ => false,
+    }
+}
+
 fn rewrite_json_comparison(left: BoundExpr, right: BoundExpr) -> (BoundExpr, BoundExpr) {
     let json = |data_type| data_type == Some(DataType::Json);
     if json(left.data_type) && joins_json(&right) || json(right.data_type) && joins_json(&left) {
@@ -8954,7 +9417,12 @@ fn json_comparand(expr: BoundExpr) -> BoundExpr {
 /// also have written itself and meant as integers.
 pub(super) fn written_truth_value(expr: &Expr) -> bool {
     match expr {
-        Expr::Nested(inner) => written_truth_value(inner),
+        // `+x` is `x` in MySQL.
+        Expr::Nested(inner)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr: inner,
+        } => written_truth_value(inner),
         Expr::Value(value) => matches!(value.value, SqlValue::Boolean(_)),
         Expr::BinaryOp { op, .. } => matches!(
             op,
@@ -8987,21 +9455,363 @@ pub(super) fn written_truth_value(expr: &Expr) -> bool {
         | Expr::Exists { .. }
         | Expr::MemberOf(_) => true,
         Expr::Function(function) => object_name_parts(&function.name).is_ok_and(|parts| {
-            matches!(parts.as_slice(), [name] if [
-                "ISNULL",
-                "REGEXP_LIKE",
-                "STRCMP",
-                "JSON_CONTAINS",
-                "JSON_CONTAINS_PATH",
-                "JSON_OVERLAPS",
-                "JSON_VALID",
-            ]
-            .iter()
-            .any(|truth| name.eq_ignore_ascii_case(truth)))
+            matches!(parts.as_slice(), [name] if TRUTH_FUNCTIONS
+                .iter()
+                .any(|truth| name.eq_ignore_ascii_case(truth)))
         }),
         // A subquery, `IN (SELECT ...)` and `= ANY`/`ALL` are not read as
         // truth values here: beside JSON they are refused.
         _ => false,
+    }
+}
+
+/// The functions `MySQL` 8.4 types as truth values of their own: beside JSON
+/// they are JSON booleans, whatever they bind to here (most bind as
+/// integers, and `STRCMP` answers -1). Measured: `MySQL` was asked
+/// `CAST('true' AS JSON) = f(...)` and `CAST('1' AS JSON) = f(...)` for
+/// every function Pintail binds, and the oracle's "json beside every
+/// function" family holds each answer, so a name missing here fails there.
+const TRUTH_FUNCTIONS: &[&str] = &[
+    "ISNULL",
+    "IS_IPV4",
+    "IS_IPV4_COMPAT",
+    "IS_IPV4_MAPPED",
+    "IS_IPV6",
+    "IS_UUID",
+    "JSON_CONTAINS",
+    "JSON_CONTAINS_PATH",
+    "JSON_OVERLAPS",
+    "JSON_VALID",
+    "MBRCONTAINS",
+    "MBRDISJOINT",
+    "MBREQUALS",
+    "MBRINTERSECTS",
+    "MBRWITHIN",
+    "REGEXP_LIKE",
+    "STRCMP",
+    "ST_CONTAINS",
+    "ST_DISJOINT",
+    "ST_INTERSECTS",
+    "ST_ISCLOSED",
+    "ST_ISEMPTY",
+    "ST_WITHIN",
+];
+
+/// A scalar subquery with no table (no FROM, or `FROM DUAL`, in any
+/// parentheses) that selects a truth value, written or itself such a
+/// subquery, or a unary plus over one. `MySQL` reads a table-less subquery
+/// as the item it selects and `+x` as `x`, so it is a truth value too; a
+/// subquery that reads a table is the integer it answers.
+fn table_less_truth_subquery(expr: &Expr) -> bool {
+    fn body_item(body: &SetExpr) -> Option<&Expr> {
+        match body {
+            SetExpr::Query(query) => body_item(&query.body),
+            SetExpr::Select(select) => {
+                let table_less = match select.from.as_slice() {
+                    [] => true,
+                    [only] => {
+                        only.joins.is_empty()
+                            && matches!(&only.relation, TableFactor::Table { name, alias: None, args: None, .. }
+                                if name.to_string().eq_ignore_ascii_case("DUAL"))
+                    }
+                    _ => false,
+                };
+                match select.projection.as_slice() {
+                    [
+                        SelectItem::UnnamedExpr(item)
+                        | SelectItem::ExprWithAlias { expr: item, .. },
+                    ] if table_less => Some(item),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    match expr {
+        Expr::Nested(inner)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr: inner,
+        } => table_less_truth_subquery(inner),
+        Expr::Subquery(query) => body_item(&query.body)
+            .is_some_and(|item| written_truth_value(item) || table_less_truth_subquery(item)),
+        _ => false,
+    }
+}
+
+/// `NULLIF(a, b)` beside JSON: NULL where `a = b` holds by `MySQL`'s JSON
+/// comparison (the same rule as `=`, truth values included), else `a`.
+/// Bound as `IF(a = b, NULL, a)`, which reads `a` twice, so an `a` that can
+/// answer differently each time (`RAND()`, a user variable, a subquery) is
+/// refused rather than read twice.
+#[allow(clippy::too_many_lines)] // MySQL's NULLIF beside JSON, case by case
+pub(super) fn json_null_if(
+    mut args: Vec<BoundExpr>,
+    written_left: &Expr,
+    written_right: &Expr,
+    tables: &[BoundTable],
+) -> Result<BoundExpr, BindError> {
+    fn reads_once(expr: &BoundExpr) -> bool {
+        match &expr.kind {
+            // An aggregate, window or grouping result is a stored value.
+            BoundExprKind::Column(_)
+            | BoundExprKind::Literal(_)
+            | BoundExprKind::Aggregate(_)
+            | BoundExprKind::Window(_)
+            | BoundExprKind::GroupKey(_) => true,
+            BoundExprKind::Scalar { function, args } => {
+                !matches!(
+                    function,
+                    ScalarFunction::Rand
+                        | ScalarFunction::Uuid
+                        | ScalarFunction::UuidShort
+                        | ScalarFunction::UserVariableRead
+                        | ScalarFunction::UserVariableAssign
+                ) && args.iter().all(reads_once)
+            }
+            BoundExprKind::Unary { expr, .. } | BoundExprKind::IsNull { expr, .. } => {
+                reads_once(expr)
+            }
+            BoundExprKind::Binary { left, right, .. } => reads_once(left) && reads_once(right),
+            _ => false,
+        }
+    }
+    let (Some(right), Some(left)) = (args.pop(), args.pop()) else {
+        return Err(BindError::InvalidScalarFunction("NULLIF".to_owned()));
+    };
+    let json = |expr: &BoundExpr| expr.data_type == Some(DataType::Json);
+    // A DECIMAL with a fraction cast to JSON loses its scale through NULLIF
+    // here (2.50 answers 2.5): refused.
+    let decimal_json = |expr: &BoundExpr| match &expr.kind {
+        BoundExprKind::Scalar {
+            function:
+                ScalarFunction::Cast(DataType::Json)
+                | ScalarFunction::DeclaredCast {
+                    target: DataType::Json,
+                    ..
+                },
+            args,
+        } => matches!(args[0].data_type, Some(DataType::Decimal { scale, .. }) if scale > 0),
+        _ => false,
+    };
+    // Negative zero beside a YEAR prints as 0 in MySQL, by rules not
+    // followed here.
+    let negative_zero = json_literal_text(&left)
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .is_some_and(|value| value.to_bits() == (-0.0_f64).to_bits());
+    if !reads_once(&left)
+        || decimal_json(&left)
+        || (negative_zero && right.data_type == Some(DataType::Year))
+    {
+        return Err(BindError::InvalidScalarFunction("NULLIF".to_owned()));
+    }
+    // A derived table's integer column not on the list of stored columns
+    // (`converting_field`) takes rc4's NULLIF.
+    let unlisted = |expr: &BoundExpr| {
+        matches!(&expr.kind, BoundExprKind::Column(column)
+            if column.database_id == pintail_catalog::DatabaseId::new(u64::MAX)
+                && matches!(column.data_type, DataType::Int64 | DataType::UInt64))
+            && !converting_field(expr, tables)
+    };
+    if (json(&left) && unlisted(&right)) || (json(&right) && unlisted(&left)) {
+        return function::bind_scalar(ScalarFunction::NullIf, vec![left, right]);
+    }
+    let null = BoundExpr {
+        kind: BoundExprKind::Literal(Value::Null),
+        data_type: left.data_type,
+        nullable: true,
+    };
+    // A JSON constant compared with a column it is stored into (see
+    // `json_column_comparison`) answers as the stored value.
+    if json(&left)
+        && let Some(equal) = json_column_comparison(BinaryOp::Equal, &left, &right, tables)
+    {
+        let column = stored_operand(right.clone())
+            .data_type
+            .unwrap_or(DataType::Int64);
+        // A constant written in the statement is stored now, and NULLIF
+        // answers it in the column's type, as `MySQL` types it: a BIGINT,
+        // or text beside a YEAR.
+        // A value past BIGINT's range keeps the JSON type (measured).
+        // A JSON double from 2^53 inside BIGINT's signed range is stored, or
+        // clamped, by rounding rules not followed here: refused. Outside it
+        // (below zero or from 2^63 beside BIGINT UNSIGNED) it stays JSON, and
+        // a YEAR never stores a double.
+        let big_double = json_literal_text(&left).is_some_and(|text| {
+            !decimal_cast_to_json(&left)
+                && crate::json_field::mysql_json_double(text.trim()).is_some_and(|value| {
+                    value.abs() >= 9_007_199_254_740_992.0
+                        && match column {
+                            DataType::Int64 => (-9_223_372_036_854_775_808.0
+                                ..=9_223_372_036_854_775_808.0)
+                                .contains(&value),
+                            // Measured: from 2^63 a double stays JSON beside
+                            // a BIGINT UNSIGNED too.
+                            DataType::UInt64 => (0.0..9_223_372_036_854_775_808.0).contains(&value),
+                            _ => false,
+                        }
+                })
+        });
+        if big_double {
+            return Err(BindError::InvalidScalarFunction("NULLIF".to_owned()));
+        }
+        // Measured: a JSON double from 2^63 below 2^64 beside a BIGINT
+        // UNSIGNED is not stored; rc4's NULLIF answers it.
+        if column == DataType::UInt64
+            && json_literal_text(&left).is_some_and(|text| {
+                !decimal_cast_to_json(&left)
+                    && crate::json_field::mysql_json_double(text.trim()).is_some_and(|value| {
+                        (9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&value)
+                    })
+            })
+        {
+            return function::bind_scalar(ScalarFunction::NullIf, vec![left, right]);
+        }
+        if let Some(stored) = json_literal_text(&left)
+            .and_then(|text| {
+                // JSON text is read as MySQL's parser reads it; a DECIMAL
+                // cast to JSON keeps its digits.
+                let reading = if decimal_cast_to_json(&left) {
+                    std::borrow::Cow::Borrowed(text)
+                } else {
+                    crate::json_field::with_mysql_numbers(text)
+                };
+                crate::json_field::json_constant_for_column(&reading, column)
+            })
+            .filter(
+                |stored| !matches!(stored, Value::UInt64(value) if i64::try_from(*value).is_err()),
+            )
+        {
+            let data_type = match stored {
+                Value::UInt64(_) => DataType::UInt64,
+                _ => DataType::Int64,
+            };
+            let stored = BoundExpr {
+                kind: BoundExprKind::Literal(stored),
+                data_type: Some(data_type),
+                nullable: false,
+            };
+            let null = BoundExpr {
+                kind: BoundExprKind::Literal(Value::Null),
+                data_type: Some(data_type),
+                nullable: true,
+            };
+            return Ok(year_as_text(
+                function::bind_scalar(ScalarFunction::If, vec![equal, null, stored])?,
+                column,
+            ));
+        }
+        let stored = function::bind_scalar(ScalarFunction::JsonColumnValue { column }, vec![left])?;
+        return function::bind_scalar(ScalarFunction::If, vec![equal, null, stored]);
+    }
+    // The column first: the same comparison, answering the column's value.
+    if json(&right)
+        && let Some(equal) = json_column_comparison(BinaryOp::Equal, &left, &right, tables)
+    {
+        let column = left.data_type.unwrap_or(DataType::Int64);
+        return Ok(year_as_text(
+            function::bind_scalar(ScalarFunction::If, vec![equal, null, left])?,
+            column,
+        ));
+    }
+    // A date or time beside a JSON value that holds none: never equal, and
+    // `MySQL` answers the date as text.
+    if json(&right) && temporal(&left) && !holds_temporal(&right) {
+        return Ok(cast_to(left, DataType::Utf8));
+    }
+    // Beside a date or time, a JSON value that holds no date or time never
+    // compares equal: `MySQL` compares them as JSON, where a date is a type
+    // of its own.
+    if json(&left) && temporal(&right) && !holds_temporal(&left) {
+        let unequal = BoundExpr {
+            kind: BoundExprKind::Literal(Value::Boolean(false)),
+            data_type: Some(DataType::Boolean),
+            nullable: false,
+        };
+        return function::bind_scalar(ScalarFunction::If, vec![unequal, null, left]);
+    }
+    // Beside JSON, NULLIF's comparison reads a truth value the way `=`
+    // does, and any other BOOLEAN-typed operand (IF, COALESCE, an alias, a
+    // derived column) as the integer it is: measured against MySQL 8.4,
+    // which compares those as JSON numbers here.
+    let as_number = |expr: BoundExpr, written: &Expr| {
+        if expr.data_type == Some(DataType::Boolean) && !table_less_truth_subquery(written) {
+            cast_to(expr, DataType::Int64)
+        } else {
+            expr
+        }
+    };
+    let compared_right = if json(&left) {
+        as_number(json_truth_operand(right, written_right), written_right)
+    } else {
+        right
+    };
+    let compared_left = if json(&compared_right) {
+        as_number(json_truth_operand(left.clone(), written_left), written_left)
+    } else {
+        left.clone()
+    };
+    let equal = function::equality_expr_converting(compared_left, compared_right, Some(tables))
+        .map_err(|_| BindError::InvalidScalarFunction("NULLIF".to_owned()))?;
+    function::bind_scalar(ScalarFunction::If, vec![equal, null, left])
+}
+
+/// The text of a JSON constant written in the statement (`CAST('2' AS
+/// JSON)`), or `None`.
+fn json_literal_text(expr: &BoundExpr) -> Option<&str> {
+    match &expr.kind {
+        BoundExprKind::Scalar {
+            function:
+                ScalarFunction::Cast(DataType::Json)
+                | ScalarFunction::DeclaredCast {
+                    target: DataType::Json,
+                    ..
+                },
+            args,
+        } => match args.first().map(|arg| &arg.kind) {
+            Some(BoundExprKind::Literal(Value::Utf8(text))) => Some(text.as_str()),
+            _ => None,
+        },
+        BoundExprKind::Literal(Value::Utf8(text)) if expr.data_type == Some(DataType::Json) => {
+            Some(text.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// `CAST(<decimal> AS JSON)`: a JSON decimal with its own digits.
+fn decimal_cast_to_json(expr: &BoundExpr) -> bool {
+    matches!(&expr.kind, BoundExprKind::Scalar {
+        function: ScalarFunction::Cast(DataType::Json) | ScalarFunction::DeclaredCast { target: DataType::Json, .. },
+        args,
+    } if matches!(args[0].data_type, Some(DataType::Decimal { .. })))
+}
+
+/// `NULLIF` over a YEAR beside JSON: `MySQL` answers it as text (measured).
+fn year_as_text(answer: BoundExpr, column: DataType) -> BoundExpr {
+    if column == DataType::Year {
+        cast_to(answer, DataType::Utf8)
+    } else {
+        answer
+    }
+}
+
+/// A date, time or timestamp operand.
+pub(super) fn temporal(expr: &BoundExpr) -> bool {
+    matches!(
+        expr.data_type,
+        Some(DataType::Date32 | DataType::DateTime64 { .. } | DataType::Time64 { .. })
+    )
+}
+
+/// Whether a JSON expression may hold a date or time: anything but
+/// constants and functions over constants of other types (a JSON column can,
+/// as can a cast of a date).
+pub(super) fn holds_temporal(expr: &BoundExpr) -> bool {
+    match &expr.kind {
+        BoundExprKind::Literal(_) => temporal(expr),
+        BoundExprKind::Scalar { args, .. } => temporal(expr) || args.iter().any(holds_temporal),
+        _ => true,
     }
 }
 
@@ -9011,10 +9821,26 @@ pub(super) fn written_truth_value(expr: &Expr) -> bool {
 /// anything else is left to [`json_comparand`]. Some of those functions
 /// (`JSON_CONTAINS`, `STRCMP`, `MEMBER OF`) bind as integers and are truth
 /// values all the same: `STRCMP('a', 'b')` beside JSON is `true`.
+///
+/// An operand reached through an alias is the alias's value, never a
+/// written truth value: `MySQL` compares the number it holds, a truth value
+/// as 1 or 0. A table-less subquery
+/// selecting a truth value is a truth value to `MySQL` (measured: `json
+/// 'true' = (SELECT TRUE FROM DUAL)` is 1 and `json '1' < (SELECT TRUE FROM
+/// DUAL)` is 1), as a written one is.
 pub(super) fn json_truth_operand(expr: BoundExpr, written: &Expr) -> BoundExpr {
+    // An alias names a value, not the written truth value: beside JSON it
+    // is the integer it holds (measured: `(SELECT TRUE FROM DUAL) AS p ...
+    // HAVING p = json 'true'` keeps no row, `p = json '1'` keeps them all).
+    if expanded_alias(written) && expr.data_type == Some(DataType::Boolean) {
+        return cast_to(expr, DataType::Int64);
+    }
     if !matches!(expr.data_type, Some(DataType::Boolean | DataType::Int64))
-        || !written_truth_value(written)
+        || expanded_alias(written)
     {
+        return expr;
+    }
+    if !written_truth_value(written) && !table_less_truth_subquery(written) {
         return expr;
     }
     if let BoundExprKind::Literal(Value::Boolean(value)) = expr.kind {
@@ -11725,67 +12551,84 @@ pub enum BindError {
 }
 
 impl fmt::Display for BindError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // An alias expanded in HAVING or ORDER BY carries an internal
+        // marker (`ALIAS_MARK`) that a message quoting the expression must
+        // not show.
+        let text = Rendered(self).to_string();
+        formatter.write_str(
+            &text
+                .replace(&format!(" AS {ALIAS_MARK}"), "")
+                .replace(&format!(" AS {ROW_MARK}"), ""),
+        )
+    }
+}
+
+/// A [`BindError`]'s message as each variant writes it.
+struct Rendered<'a>(&'a BindError);
+
+impl fmt::Display for Rendered<'_> {
     #[allow(clippy::too_many_lines)] // one arm per variant
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedStatement(value) => {
+        match self.0 {
+            BindError::UnsupportedStatement(value) => {
                 write!(formatter, "unsupported statement: {value}")
             }
-            Self::UnsupportedQueryClause(value) => {
+            BindError::UnsupportedQueryClause(value) => {
                 write!(formatter, "unsupported query clause: {value}")
             }
-            Self::UnsupportedQueryBody(value) => {
+            BindError::UnsupportedQueryBody(value) => {
                 write!(formatter, "unsupported query body: {value}")
             }
-            Self::IncompatibleSetOperation(value) => formatter.write_str(value),
-            Self::UnsupportedTableFactor(value) => {
+            BindError::IncompatibleSetOperation(value) => formatter.write_str(value),
+            BindError::UnsupportedTableFactor(value) => {
                 write!(formatter, "unsupported table expression: {value}")
             }
-            Self::UnsupportedLateral(value) => {
+            BindError::UnsupportedLateral(value) => {
                 write!(formatter, "unsupported LATERAL derived table: {value}")
             }
-            Self::UnsupportedProjection(value) => {
+            BindError::UnsupportedProjection(value) => {
                 write!(formatter, "unsupported projection: {value}")
             }
-            Self::UnsupportedJoinOperator(value) => {
+            BindError::UnsupportedJoinOperator(value) => {
                 write!(formatter, "unsupported join operator: {value}")
             }
-            Self::UnsupportedJoinConstraint(value) => {
+            BindError::UnsupportedJoinConstraint(value) => {
                 write!(formatter, "unsupported join constraint: {value}")
             }
-            Self::UnsupportedExpression(value) => {
+            BindError::UnsupportedExpression(value) => {
                 write!(formatter, "unsupported expression: {value}")
             }
-            Self::UnsupportedSubquery(value) => {
+            BindError::UnsupportedSubquery(value) => {
                 write!(formatter, "unsupported subquery: {value}")
             }
-            Self::UnsupportedAggregate(value) => {
+            BindError::UnsupportedAggregate(value) => {
                 write!(formatter, "unsupported aggregate: {value}")
             }
-            Self::UnsupportedLiteral(value) => {
+            BindError::UnsupportedLiteral(value) => {
                 write!(formatter, "unsupported literal: {value}")
             }
-            Self::NoCurrentDatabase => formatter.write_str("no current database selected"),
-            Self::UnknownDatabase(name) => write!(formatter, "unknown database {name}"),
-            Self::UnknownTable { database, table } => {
+            BindError::NoCurrentDatabase => formatter.write_str("no current database selected"),
+            BindError::UnknownDatabase(name) => write!(formatter, "unknown database {name}"),
+            BindError::UnknownTable { database, table } => {
                 write!(formatter, "unknown table {database}.{table}")
             }
-            Self::UnknownRelation(name) => write!(formatter, "unknown relation {name}"),
-            Self::AmbiguousRelation(name) => write!(formatter, "ambiguous relation {name}"),
-            Self::DuplicateRelation(name) => write!(formatter, "duplicate relation {name}"),
-            Self::UnknownColumn(name) => write!(formatter, "unknown column {name}"),
-            Self::AmbiguousColumn(name) => write!(formatter, "ambiguous column {name}"),
-            Self::InvalidObjectName(name) => write!(formatter, "invalid object name {name}"),
-            Self::WildcardWithoutTable => {
+            BindError::UnknownRelation(name) => write!(formatter, "unknown relation {name}"),
+            BindError::AmbiguousRelation(name) => write!(formatter, "ambiguous relation {name}"),
+            BindError::DuplicateRelation(name) => write!(formatter, "duplicate relation {name}"),
+            BindError::UnknownColumn(name) => write!(formatter, "unknown column {name}"),
+            BindError::AmbiguousColumn(name) => write!(formatter, "ambiguous column {name}"),
+            BindError::InvalidObjectName(name) => write!(formatter, "invalid object name {name}"),
+            BindError::WildcardWithoutTable => {
                 formatter.write_str("cannot expand wildcard without a table")
             }
-            Self::InvalidNumericLiteral(value) => {
+            BindError::InvalidNumericLiteral(value) => {
                 write!(formatter, "numeric literal is out of range: {value}")
             }
-            Self::InvalidUnaryType { operation, actual } => {
+            BindError::InvalidUnaryType { operation, actual } => {
                 write!(formatter, "operator {operation} does not accept {actual:?}")
             }
-            Self::InvalidBinaryTypes {
+            BindError::InvalidBinaryTypes {
                 operation,
                 left,
                 right,
@@ -11793,46 +12636,47 @@ impl fmt::Display for BindError {
                 formatter,
                 "operator {operation} does not accept {left:?} and {right:?}"
             ),
-            Self::InvalidAggregateType { function, actual } => {
+            BindError::InvalidAggregateType { function, actual } => {
                 write!(
                     formatter,
                     "aggregate {function:?} does not accept {actual:?}"
                 )
             }
-            Self::InvalidScalarFunction(function) => {
+            BindError::InvalidScalarFunction(function) => {
                 write!(formatter, "invalid scalar function {function}")
             }
-            Self::InvalidScalarSubqueryRows(rows) => {
+            BindError::InvalidScalarSubqueryRows(rows) => {
                 write!(formatter, "scalar subquery produced {rows} rows")
             }
-            Self::UngroupedSubquery => formatter.write_str(
+            BindError::UngroupedSubquery => formatter.write_str(
                 "a correlated subquery in the select list is neither grouped nor aggregated",
             ),
-            Self::GroupFunctionMisplaced(expression) => {
+            BindError::GroupFunctionMisplaced(expression) => {
                 write!(formatter, "invalid use of group function: {expression}")
             }
-            Self::ParameterCount(name) => write!(
+            BindError::ParameterCount(name) => write!(
                 formatter,
                 "Incorrect parameter count in the call to native function '{name}'"
             ),
-            Self::UngroupedColumn(column) | Self::UngroupedWithoutGroupBy(column) => {
+            BindError::UngroupedColumn(column) | BindError::UngroupedWithoutGroupBy(column) => {
                 write!(
                     formatter,
                     "column {column} is neither grouped nor aggregated"
                 )
             }
-            Self::IllegalCollationMix { message, .. } | Self::InvalidGrouping(message) => {
-                formatter.write_str(message)
-            }
-            Self::IncorrectValue { kind, text } => {
+            BindError::IllegalCollationMix { message, .. }
+            | BindError::InvalidGrouping(message) => formatter.write_str(message),
+            BindError::IncorrectValue { kind, text } => {
                 write!(formatter, "Incorrect {kind} value: '{text}'")
             }
-            Self::ExpectedPredicate { actual } => {
+            BindError::ExpectedPredicate { actual } => {
                 write!(formatter, "row filter has non-boolean type {actual:?}")
             }
-            Self::InvalidLimit(value) => write!(formatter, "invalid LIMIT value {value}"),
-            Self::InvalidOrderBy(value) => write!(formatter, "invalid ORDER BY expression {value}"),
-            Self::AmbiguousOrderBy(value) => {
+            BindError::InvalidLimit(value) => write!(formatter, "invalid LIMIT value {value}"),
+            BindError::InvalidOrderBy(value) => {
+                write!(formatter, "invalid ORDER BY expression {value}")
+            }
+            BindError::AmbiguousOrderBy(value) => {
                 write!(formatter, "ambiguous ORDER BY output {value}")
             }
         }
@@ -12042,6 +12886,7 @@ mod tests {
             "SELECT CAST('true' AS JSON) = (id > 1) FROM events",
             "SELECT CAST('true' AS JSON) = JSON_CONTAINS('[1]', '1') FROM events",
             "SELECT CAST('true' AS JSON) = STRCMP('b', 'a') FROM events",
+            "SELECT CAST('true' AS JSON) = IS_IPV4('1.2.3.4') FROM events",
         ] {
             let query = bind(converted).unwrap_or_else(|error| panic!("{converted}: {error}"));
             assert!(
@@ -12049,16 +12894,54 @@ mod tests {
                 "{converted}"
             );
         }
-        let column = bind("SELECT CAST('1' AS JSON) = active FROM events").expect("bind");
-        assert!(!format!("{:?}", column.projection[0].expr).contains("JsonBoolean"));
+        // Numbers, not converted: a BOOLEAN table column, and an integer
+        // predicate reached through an alias.
+        for number in [
+            "SELECT CAST('1' AS JSON) = active FROM events",
+            "SELECT JSON_VALID('1') AS p FROM events HAVING CAST('1' AS JSON) = p",
+        ] {
+            let query = bind(number).unwrap_or_else(|error| panic!("{number}: {error}"));
+            let bound = format!("{query:?}");
+            assert!(!bound.contains("JsonBoolean"), "{number}");
+        }
         for refused in [
-            "SELECT CAST('true' AS JSON) = (SELECT TRUE) FROM events",
             "SELECT CAST('true' AS JSON) = IF(id > 1, TRUE, FALSE) FROM events",
             "SELECT t.j = t.f FROM (SELECT CAST('1' AS JSON) AS j, id > 1 AS f FROM events) t",
-            "SELECT COUNT(*) > 0 AS p FROM events HAVING CAST('1' AS JSON) = p",
-            "SELECT CAST('true' AS JSON) BETWEEN CAST('false' AS JSON) AND TRUE",
+            "SELECT CAST('5' AS JSON) BETWEEN CAST('1' AS JSON) AND '9'",
         ] {
             assert!(bind(refused).is_err(), "{refused} must be refused");
+        }
+        // An alias is the integer it holds beside JSON, in HAVING and ORDER
+        // BY alike, whatever its expression (REGEXP included); a table-less
+        // subquery selecting a truth value is that truth value.
+        for answered in [
+            "SELECT COUNT(*) > 0 AS p FROM events HAVING CAST('1' AS JSON) = p",
+            "SELECT id > 1 AS p FROM events ORDER BY CAST('1' AS JSON) = p",
+            "SELECT id REGEXP '1' AS p FROM events HAVING CAST('1' AS JSON) = p",
+            "SELECT GREATEST(CAST('2' AS JSON), 1) FROM events",
+            "SELECT CAST('true' AS JSON) = (SELECT TRUE) FROM events",
+            "SELECT CAST('true' AS JSON) = (SELECT JSON_VALID('1') FROM DUAL) FROM events",
+        ] {
+            bind(answered).unwrap_or_else(|error| panic!("{answered}: {error}"));
+        }
+        // Answered: BETWEEN beside numbers and truth values compares doubles,
+        // `+x` is `x`, and an alias whose expression has no source span
+        // (REGEXP) is still the alias.
+        for answered in [
+            "SELECT CAST('true' AS JSON) BETWEEN CAST('false' AS JSON) AND TRUE",
+            "SELECT 5 BETWEEN CAST('1' AS JSON) AND CAST('9' AS JSON)",
+            "SELECT CAST('true' AS JSON) = +JSON_VALID('1') FROM events",
+            "SELECT CAST('true' AS JSON) = (id > 1 IS NULL) FROM events",
+        ] {
+            bind(answered).unwrap_or_else(|error| panic!("{answered}: {error}"));
+        }
+        // The same aliases without JSON bind as they always did: the alias
+        // record changes nothing else.
+        for plain in [
+            "SELECT COUNT(*) > 0 AS p FROM events HAVING p",
+            "SELECT id > 1 AS p FROM events HAVING NOT p ORDER BY p",
+        ] {
+            bind(plain).unwrap_or_else(|error| panic!("{plain}: {error}"));
         }
     }
 

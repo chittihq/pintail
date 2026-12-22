@@ -1622,15 +1622,25 @@ impl CompiledExpr {
                                 // when an earlier assignment changes the stored value.
                                 // Decimal variables retain the newly assigned precision.
                                 if matches!(data_type, None | Some(DataType::Decimal { .. })) {
-                                    // A whole number assigned earlier in the
-                                    // statement is read as the DECIMAL it is
-                                    // typed as: DECIMAL values travel as text.
+                                    // A number or truth value assigned earlier
+                                    // in the statement is read as the DECIMAL
+                                    // it is typed as: DECIMAL values travel as
+                                    // text.
                                     Ok(match (data_type, value) {
                                         (Some(DataType::Decimal { .. }), Value::Int64(number)) => {
                                             Value::Utf8(number.to_string())
                                         }
                                         (Some(DataType::Decimal { .. }), Value::UInt64(number)) => {
                                             Value::Utf8(number.to_string())
+                                        }
+                                        (Some(DataType::Decimal { .. }), Value::Boolean(flag)) => {
+                                            Value::Utf8(u8::from(flag).to_string())
+                                        }
+                                        (
+                                            Some(DataType::Decimal { .. }),
+                                            Value::Float64(number),
+                                        ) if number.get().is_finite() => {
+                                            Value::Utf8(number.get().to_string())
                                         }
                                         (_, value) => value,
                                     })
@@ -1915,6 +1925,7 @@ impl CompiledExpr {
                     | ScalarFunction::Trim
                     | ScalarFunction::Collate { .. }
                     | ScalarFunction::PlainText
+                    | ScalarFunction::JsonText
                     | ScalarFunction::JsonSortKey
                     | ScalarFunction::TrimPattern { .. }
                     | ScalarFunction::Left
@@ -1952,6 +1963,7 @@ impl CompiledExpr {
                         .fold(0_usize, usize::saturating_add)
                         .saturating_add(args.len().saturating_mul(8).saturating_add(2)),
                     ScalarFunction::JsonQuote => first.saturating_mul(2).saturating_add(2),
+                    ScalarFunction::JsonColumnValue { .. } => first.max(24),
                     // Pretty-printing adds an indent per nesting level.
                     ScalarFunction::JsonPretty => first.saturating_mul(8).saturating_add(64),
                     ScalarFunction::JsonExtract { .. } => first
@@ -2048,6 +2060,8 @@ impl CompiledExpr {
                     ScalarFunction::Length
                     | ScalarFunction::CharLength
                     | ScalarFunction::DecimalComparison { .. }
+                    | ScalarFunction::JsonColumnCompare { .. }
+                    | ScalarFunction::JsonColumnBetween
                     | ScalarFunction::FixedFloatComparison { .. }
                     | ScalarFunction::InList { .. }
                     | ScalarFunction::Between { .. }
@@ -2261,6 +2275,7 @@ impl CompiledExpr {
                     | ScalarFunction::Trim
                     | ScalarFunction::Collate { .. }
                     | ScalarFunction::PlainText
+                    | ScalarFunction::JsonText
                     | ScalarFunction::JsonSortKey
                     | ScalarFunction::TrimPattern { .. }
                     | ScalarFunction::Left
@@ -2296,6 +2311,7 @@ impl CompiledExpr {
                         .fold(0_usize, usize::saturating_add)
                         .saturating_add(args.len().saturating_mul(8).saturating_add(2)),
                     ScalarFunction::JsonQuote => first.saturating_mul(2).saturating_add(2),
+                    ScalarFunction::JsonColumnValue { .. } => first.max(24),
                     // Pretty-printing adds an indent per nesting level.
                     ScalarFunction::JsonPretty => first.saturating_mul(8).saturating_add(64),
                     ScalarFunction::JsonExtract { .. } => first
@@ -2377,6 +2393,8 @@ impl CompiledExpr {
                     ScalarFunction::Length
                     | ScalarFunction::CharLength
                     | ScalarFunction::DecimalComparison { .. }
+                    | ScalarFunction::JsonColumnCompare { .. }
+                    | ScalarFunction::JsonColumnBetween
                     | ScalarFunction::FixedFloatComparison { .. }
                     | ScalarFunction::Locate
                     | ScalarFunction::Like { .. }
@@ -2843,6 +2861,14 @@ fn if_result(value: &Value, data_type: Option<DataType>) -> Result<Value, ExecEr
             },
         )));
     }
+    // A JSON branch is already JSON text: re-reading it would lose a
+    // decimal's scale (`2.50`).
+    if data_type == Some(DataType::Json)
+        && let Value::Utf8(text) = value
+        && serde_json::from_str::<serde_json::Value>(text).is_ok()
+    {
+        return Ok(value.clone());
+    }
     cast_scalar(value, data_type)
 }
 
@@ -3107,6 +3133,7 @@ fn evaluate_eager_scalar_inner(
                 // BETWEEN is its two comparisons AND-ed: a NULL bound leaves the
                 // other comparison able to decide it.
                 | ScalarFunction::Between { .. }
+                | ScalarFunction::JsonColumnBetween
                 | ScalarFunction::NullIf
                 // NULL arguments are data, not poison, for these: CONCAT_WS
                 // skips them, ELT/FIELD treat them positionally, CHAR drops
@@ -3665,6 +3692,81 @@ fn evaluate_eager_scalar_inner(
                 _ => return Err(ExecError::InvalidExpressionType),
             }))
         }
+        ScalarFunction::JsonColumnCompare { op } => {
+            let column = argument_types.first().copied().flatten();
+            let Value::Utf8(json) = &values[1] else {
+                return Err(ExecError::InvalidExpressionType);
+            };
+            let ordering = match column
+                .and_then(|column| crate::json_field::json_constant_for_column(json, column))
+            {
+                Some(constant) => crate::json_field::compare_integers(&values[0], &constant),
+                None => crate::json_field::integer_json_text(&values[0])
+                    .and_then(|text| crate::json_order::json_sort_key(&text))
+                    .zip(crate::json_order::json_sort_key(json))
+                    .map(|(left, right)| left.cmp(&right)),
+            }
+            .ok_or(ExecError::InvalidExpressionType)?;
+            Ok(Value::Boolean(
+                crate::json_field::satisfies(op, ordering)
+                    .ok_or(ExecError::InvalidExpressionType)?,
+            ))
+        }
+        ScalarFunction::JsonText => Ok(values[0].clone()),
+        ScalarFunction::JsonColumnValue { column } => match &values[0] {
+            Value::Utf8(json) => Ok(Value::Utf8(crate::json_field::json_constant_as_stored(
+                json, column,
+            ))),
+            _ => Err(ExecError::InvalidExpressionType),
+        },
+        ScalarFunction::JsonColumnBetween => {
+            // The two comparisons AND-ed, each NULL where its bound or the
+            // column is: a NULL bound leaves the other able to decide it.
+            if matches!(values[0], Value::Null) {
+                return Ok(Value::Null);
+            }
+            let column = argument_types.first().copied().flatten();
+            let stored = |index: usize| match (&values[index], argument_types[index]) {
+                (Value::Utf8(json), Some(DataType::Json)) => column
+                    .and_then(|column| crate::json_field::json_constant_for_column(json, column)),
+                _ => None,
+            };
+            let real = |index: usize| match (&values[index], argument_types[index]) {
+                (Value::Utf8(json), Some(DataType::Json)) => crate::json_field::json_real(json),
+                (value, _) => mysql_f64(value).ok(),
+            };
+            // Both bounds stored: integers. Otherwise all three as doubles,
+            // a bound that is stored as what it was stored as (measured:
+            // beside YEAR, json 20 is the year 2020 there too).
+            let real = |index: usize| {
+                stored(index)
+                    .and_then(|bound| mysql_f64(&bound).ok())
+                    .or_else(|| real(index))
+            };
+            let integers = !matches!(values[1], Value::Null)
+                && !matches!(values[2], Value::Null)
+                && stored(1).is_some()
+                && stored(2).is_some();
+            let side = |index: usize, wanted: fn(Ordering) -> bool| -> Result<Value, ExecError> {
+                if matches!(values[index], Value::Null) {
+                    return Ok(Value::Null);
+                }
+                let ordering = if integers {
+                    stored(index)
+                        .and_then(|bound| crate::json_field::compare_integers(&values[0], &bound))
+                } else {
+                    real(0)
+                        .zip(real(index))
+                        .and_then(|(value, bound)| value.partial_cmp(&bound))
+                };
+                ordering
+                    .map(|ordering| Value::Boolean(wanted(ordering)))
+                    .ok_or(ExecError::InvalidExpressionType)
+            };
+            let lower = side(1, Ordering::is_ge)?;
+            let upper = side(2, Ordering::is_le)?;
+            evaluate_logic(BinaryOp::And, &lower, &upper)
+        }
         ScalarFunction::DecimalComparison { op } => {
             let ordering = compare_decimal_values(&values[0], &values[1])?;
             Ok(Value::Boolean(match op {
@@ -3687,6 +3789,12 @@ fn evaluate_eager_scalar_inner(
             values.get(1),
         ),
         ScalarFunction::Cast(target) => {
+            if let Some(decimal) = decimal_as_json(target, values, argument_types) {
+                return Ok(decimal);
+            }
+            if let Some(json) = text_as_json(target, values, argument_types) {
+                return json;
+            }
             if let DataType::Time64 { fsp } = target
                 && let Value::Utf8(text) = &values[0]
                 && matches!(
@@ -3727,6 +3835,12 @@ fn evaluate_eager_scalar_inner(
             }
         }
         ScalarFunction::DeclaredCast { target, characters } => {
+            if let Some(decimal) = decimal_as_json(target, values, argument_types) {
+                return Ok(decimal);
+            }
+            if let Some(json) = text_as_json(target, values, argument_types) {
+                return json;
+            }
             if let DataType::Time64 { fsp } = target
                 && let Value::Utf8(text) = &values[0]
                 && matches!(
@@ -5685,7 +5799,21 @@ fn evaluate_eager_scalar_inner(
             Ok(Value::Utf8(replaced))
         }
         ScalarFunction::JsonExtract { unquote } => {
-            let parsed = read_json_argument(&values[0])?;
+            // A document written as text is read as MySQL's parser reads it.
+            let normalized;
+            let document = match (&values[0], argument_types.first().copied().flatten()) {
+                (Value::Utf8(text), Some(DataType::Utf8)) => {
+                    match pintail_sql::json_field::with_mysql_numbers(text) {
+                        std::borrow::Cow::Owned(text) => {
+                            normalized = Value::Utf8(text);
+                            &normalized
+                        }
+                        std::borrow::Cow::Borrowed(_) => &values[0],
+                    }
+                }
+                (value, _) => value,
+            };
+            let parsed = read_json_argument(document)?;
             // MySQL wraps the result as an array exactly when it COULD hold
             // several values: several paths, or any wildcard/descent/range
             // step - even when only one value actually matched.
@@ -6105,6 +6233,47 @@ fn evaluate_eager_scalar_inner(
 /// 3001-01-18 23:59:59 UTC.
 const UNIX_TIMESTAMP_MAX: i64 = 32_536_771_199;
 const UNIX_TIMESTAMP_MAX_MICROS: i64 = UNIX_TIMESTAMP_MAX * 1_000_000 + 999_999;
+
+/// Text cast to JSON, its numbers read as `MySQL`'s JSON parser reads them
+/// (see `pintail_sql::json_field::mysql_json_double`): the one place text
+/// becomes a JSON document here, so every later reading is `MySQL`'s.
+fn text_as_json(
+    target: DataType,
+    values: &[Value],
+    argument_types: &[Option<DataType>],
+) -> Option<Result<Value, ExecError>> {
+    match (&values[0], argument_types.first().copied().flatten()) {
+        (Value::Utf8(text) | Value::Enum { label: text, .. }, None | Some(DataType::Utf8))
+            if target == DataType::Json =>
+        {
+            let text = pintail_sql::json_field::with_mysql_numbers(text);
+            Some(cast_scalar(
+                &Value::Utf8(text.into_owned()),
+                Some(DataType::Json),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// A DECIMAL cast to JSON is a JSON decimal with its own digits (`2.50`,
+/// `9007199254740993.00`), as `MySQL` prints it, not the double its text
+/// parses to.
+fn decimal_as_json(
+    target: DataType,
+    values: &[Value],
+    argument_types: &[Option<DataType>],
+) -> Option<Value> {
+    match (&values[0], argument_types.first().copied().flatten()) {
+        (Value::Utf8(text), Some(DataType::Decimal { .. }))
+            if target == DataType::Json
+                && serde_json::from_str::<serde_json::Number>(text).is_ok() =>
+        {
+            Some(Value::Utf8(text.clone()))
+        }
+        _ => None,
+    }
+}
 
 fn hex_lower(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * 2);
@@ -7157,8 +7326,13 @@ fn cast_scalar(value: &Value, data_type: Option<DataType>) -> Result<Value, Exec
             if matches!(value, Value::Float64(_)) {
                 return Ok(Value::Utf8(mysql_json_text(&json_value_of(value))));
             }
-            let document = serde_json::from_str(&scalar_string(value)?)
-                .map_err(|_| ExecError::InvalidExpressionType)?;
+            let text = scalar_string(value)?;
+            // `-0` is the integer 0 to MySQL's JSON parser, not a double.
+            if text.trim() == "-0" {
+                return Ok(Value::Utf8("0".to_owned()));
+            }
+            let document =
+                serde_json::from_str(&text).map_err(|_| ExecError::InvalidExpressionType)?;
             return Ok(Value::Utf8(mysql_json_text(&document)));
         }
         _ => {}

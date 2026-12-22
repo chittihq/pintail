@@ -189,12 +189,55 @@ stays readable as a list of things to fix.
   reads the string as a number there, so `'true'` matches nothing in MySQL
   and matches the JSON string `"true"` in Pintail.
 - A truth value compared with JSON is accepted only when written beside it
-  as one (`TRUE`, a comparison, a logical operator, an `IS` or `LIKE`
-  test, `IN (list)`, `EXISTS`, the JSON predicate functions, `STRCMP`) or
-  as a BOOLEAN table column (a JSON number). Any other is refused: a scalar
-  subquery, `IN (SELECT ...)`, `= ANY`/`ALL`, a derived table's or CTE's
-  column, a select alias in `HAVING`, `IF`/`CASE`/`COALESCE` over truth
-  values, and BETWEEN where a JSON bound meets a truth value.
+  as one (`TRUE`, a comparison, a logical operator, an `IS`, `LIKE` or
+  `REGEXP` test, `IN (list)`, `EXISTS`, `+x` over one, or a function
+  `MySQL` types as a truth value - the JSON, IP, UUID and spatial
+  predicates, `STRCMP`), or as a table's BOOLEAN column. Any other
+  BOOLEAN-typed operand is refused: a scalar subquery, `IN (SELECT ...)`,
+  `= ANY`/`ALL`, a derived table's, CTE's or set operation's column,
+  `IF`/`CASE`/`COALESCE` over truth values, and an aggregate of them. (A
+  select alias in `HAVING` or `ORDER BY` is the integer it holds, as in
+  `MySQL`.) Also refused: BETWEEN with a JSON bound beside text; NULLIF
+  over JSON whose first argument is volatile, or a DECIMAL with a fraction
+  cast to JSON (its scale would be lost), or JSON negative zero beside a
+  YEAR, or a JSON double from 2^53 up to 2^63 in size beside a BIGINT or
+  BIGINT UNSIGNED (stored by rounding not followed here); a YEAR column beside JSON in a list `IN`, in a BETWEEN with one
+  JSON bound, as a JSON value's BETWEEN bounds, or in a simple `CASE`;
+  GREATEST and LEAST of a date or time beside a JSON value other than a
+  string written in the statement (or, for GREATEST, an object or number).
+- A JSON constant beside an integer column of a derived table is stored
+  into the column's type only for the shapes measured against `MySQL`
+  (listed with `converting_field` in the binder); beside any other shape
+  (a function, `CASE` or constant arithmetic in a materialized derived
+  table, a nested derived table, a union whose branches are narrower
+  columns, ROLLUP, `ANY_VALUE`, a grouping column or `MIN`/`MAX` of a
+  narrower column, a union of BIGINT with YEAR) `=`, `<`, `IN` and BETWEEN compare by the JSON order
+  and NULLIF compares as rc4's NULLIF does, which differs from `MySQL`
+  where `MySQL` stores the constant (`(SELECT 5000000000 + 1 AS x) d`
+  beside `CAST('"5000000001"' AS JSON)`). The sweep pins each such
+  statement to rc4's own rows: 334 of its 54,975 statements.
+- Of the JSON truth sweep's other statements, 918 answer `MySQL`'s rows
+  with another kind of column, measured over the wire: 884 select a
+  union's column that unites a BIGINT UNSIGNED column with a signed
+  integer (`SELECT id ... UNION ALL SELECT 0`), typed BIGINT UNSIGNED
+  where `MySQL` types it DECIMAL; 18 a `COUNT` (BIGINT UNSIGNED, `MySQL`
+  BIGINT); 16 a `NULLIF` beside JSON typed JSON where `MySQL` types the
+  integer or text it answers.
+- A DECIMAL with a fraction past 2^53 cast to JSON orders by its nearest
+  double in the JSON order (`9007199254740992.50` and `...992.00` compare
+  equal), where `MySQL` compares the decimals.
+- JSON numbers written as text are read as `MySQL`'s parser reads them,
+  not to the nearest double, but only where text becomes JSON in the
+  statement (a cast, `JSON_EXTRACT` of a document written as text); JSON
+  functions other than `JSON_EXTRACT` read a text document's numbers to
+  the nearest double.
+- `NULLIF(json, year_column)` is typed JSON where `MySQL` types it text (the
+  values agree; a WHERE reads the JSON as `MySQL` does), and `NULLIF` of a
+  JSON constant not written as a literal (`CAST(CAST(x AS DECIMAL) AS
+  JSON)`, `JSON_EXTRACT` of a document) beside a BIGINT is typed JSON where
+  `MySQL` types the stored integer. `COUNT` is typed BIGINT UNSIGNED where
+  `MySQL` types it BIGINT, so a union of `COUNT` with a signed integer
+  column is typed DECIMAL.
 - JSON paths support member steps, numeric and `last`-relative indexes,
   ranges (`[M to N]`), wildcards (`.*`, `[*]`) and recursive descent (`**`)
   in the multi-target functions (`JSON_EXTRACT`, `JSON_CONTAINS_PATH`), with

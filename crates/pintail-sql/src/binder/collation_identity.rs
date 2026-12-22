@@ -371,6 +371,10 @@ impl Scope<'_, '_> {
                 op: UnaryOperator::Plus,
                 expr: inner,
             } => self.identity(inner),
+            // An alias expanded in HAVING or ORDER BY is its expression.
+            Expr::Named { expr: inner, name } if name.value == super::ALIAS_MARK => {
+                self.identity(inner)
+            }
             Expr::Collate {
                 expr: inner,
                 collation,

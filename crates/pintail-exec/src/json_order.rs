@@ -31,7 +31,17 @@ const TAG_BOOLEAN: u8 = 0x06;
 pub(crate) fn json_sort_key(text: &str) -> Option<Vec<u8>> {
     let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
     let mut key = Vec::with_capacity(text.len() + 8);
-    encode(&value, &mut key);
+    match (
+        &value,
+        pintail_sql::json_field::integral_decimal(text.trim()),
+    ) {
+        // A whole DECIMAL past 2^53 (`9007199254740993.00`) keeps its exact
+        // integer, as it does written without the fraction.
+        (serde_json::Value::Number(number), Some(exact)) if number.is_f64() => {
+            encode_number(number.as_f64().unwrap_or(0.0), Some(exact), &mut key);
+        }
+        _ => encode(&value, &mut key),
+    }
     Some(key)
 }
 
@@ -52,6 +62,20 @@ pub(crate) fn value_sort_key(value: &serde_json::Value) -> Vec<u8> {
     key
 }
 
+/// A number's key: its double, then how far its exact integer (when it has
+/// one) lies from that double. An integer past 2^53 is not its nearest
+/// double - 9007199254740993 and 9007199254740992 share one - and the
+/// remainder keeps distinct integers distinct and in order; it is zero for
+/// every value a double holds exactly, so 1 still equals 1.0.
+fn encode_number(approximate: f64, exact: Option<i128>, key: &mut Vec<u8>) {
+    key.push(TAG_NUMBER);
+    encode_f64(approximate, key);
+    #[allow(clippy::cast_possible_truncation)] // an integral double within i128
+    let remainder = exact.map_or(0, |exact| exact - approximate as i128);
+    let ordered = u128::from_be_bytes(remainder.to_be_bytes()) ^ (1_u128 << 127);
+    key.extend_from_slice(&ordered.to_be_bytes());
+}
+
 fn encode(value: &serde_json::Value, key: &mut Vec<u8>) {
     match value {
         serde_json::Value::Null => key.push(TAG_NULL),
@@ -60,21 +84,11 @@ fn encode(value: &serde_json::Value, key: &mut Vec<u8>) {
             key.push(u8::from(*flag));
         }
         serde_json::Value::Number(number) => {
-            key.push(TAG_NUMBER);
-            let approximate = number.as_f64().unwrap_or(0.0);
-            encode_f64(approximate, key);
-            // An integer past 2^53 is not its nearest double: 9007199254740993
-            // and 9007199254740992 share one. The remainder from the double
-            // keeps distinct integers distinct and in order, and is zero for
-            // every value a double holds exactly, so 1 still equals 1.0.
             let exact = number
                 .as_i64()
                 .map(i128::from)
                 .or_else(|| number.as_u64().map(i128::from));
-            #[allow(clippy::cast_possible_truncation)] // an integral double within i128
-            let remainder = exact.map_or(0, |exact| exact - approximate as i128);
-            let ordered = u128::from_be_bytes(remainder.to_be_bytes()) ^ (1_u128 << 127);
-            key.extend_from_slice(&ordered.to_be_bytes());
+            encode_number(number.as_f64().unwrap_or(0.0), exact, key);
         }
         serde_json::Value::String(text) => {
             key.push(TAG_STRING);

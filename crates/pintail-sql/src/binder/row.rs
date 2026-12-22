@@ -39,6 +39,8 @@ pub(super) fn columns(expr: &Expr) -> Option<Vec<Expr>> {
     match expr {
         Expr::Tuple(items) => Some(items.clone()),
         Expr::Nested(inner) => columns(inner),
+        // An element of a row compared as a whole may itself be a row.
+        Expr::Named { expr, name } if name.value == super::ROW_MARK => columns(expr),
         Expr::Function(function)
             if function.over.is_none() && function.name.to_string().eq_ignore_ascii_case("ROW") =>
         {
@@ -113,9 +115,35 @@ pub(super) fn comparison(
     if left_columns.len() != right_columns.len() {
         return Err(arity_error(left_columns.len()));
     }
+    // Measured against MySQL 8.4: a row `=` (or `<=>`) is its elements'
+    // equalities, each storing a JSON constant into a column's type as a
+    // plain `=` does; any other row comparison compares the rows as wholes,
+    // and its elements are marked (see `ROW_MARK`) so none is stored - an
+    // element row compared inside it (`((a, b), c) < ...`) included. Only a
+    // row that holds a JSON constant is marked: any other binds exactly as
+    // it did before the mark existed.
+    let marked = super::row_pair(left) || super::row_pair(right);
+    let compares_whole = !matches!(op, BinaryOperator::Eq | BinaryOperator::Spaceship);
+    let whole = marked
+        || (compares_whole
+            && left_columns
+                .iter()
+                .chain(&right_columns)
+                .any(holds_json_constant));
+    let mark = |expr: Expr| {
+        if whole {
+            Expr::Named {
+                expr: Box::new(expr),
+                name: sqlparser::ast::Ident::new(super::ROW_MARK),
+            }
+        } else {
+            expr
+        }
+    };
     let pairs = left_columns
         .into_iter()
         .zip(right_columns)
+        .map(|(left, right)| (mark(left), mark(right)))
         .collect::<Vec<_>>();
     Ok(Some(match op {
         BinaryOperator::Eq | BinaryOperator::Spaceship => all(pairs, op),
@@ -128,10 +156,48 @@ pub(super) fn comparison(
     }))
 }
 
+/// Whether a row element holds anything that makes a JSON value - a cast
+/// or `CONVERT` to JSON, a `JSON_*` function, an arrow - at any depth
+/// (inside `COALESCE`, `IF`, `CASE`, a subquery). Every JSON constant is
+/// written with one of these, so a row without them has no JSON operand of
+/// the kind the mark is for, and binds exactly as it did before the mark.
+fn holds_json_constant(expr: &Expr) -> bool {
+    struct Finder;
+    impl Visitor for Finder {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            let json = match expr {
+                Expr::Cast { data_type, .. }
+                | Expr::Convert {
+                    data_type: Some(data_type),
+                    ..
+                } => data_type.to_string().eq_ignore_ascii_case("JSON"),
+                Expr::Function(function) => function
+                    .name
+                    .to_string()
+                    .to_ascii_uppercase()
+                    .starts_with("JSON_"),
+                Expr::BinaryOp { op, .. } => {
+                    matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow)
+                }
+                _ => false,
+            };
+            if json {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    expr.visit(&mut Finder).is_break()
+}
+
 fn subquery(expr: &Expr) -> Option<&Query> {
     match expr {
         Expr::Subquery(query) => Some(query),
         Expr::Nested(inner) => subquery(inner),
+        Expr::Named { expr, name } if name.value == super::ROW_MARK => subquery(expr),
         _ => None,
     }
 }

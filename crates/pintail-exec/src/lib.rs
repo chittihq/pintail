@@ -23,6 +23,7 @@ mod estimate;
 mod execution;
 mod explain;
 mod expression;
+use pintail_sql::json_field;
 mod json_order;
 mod logical;
 mod optimizer;

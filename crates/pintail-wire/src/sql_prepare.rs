@@ -317,6 +317,30 @@ mod tests {
         }
     }
 
+    /// A DECIMAL variable given a truth value or a double earlier in the
+    /// same statement is still read as the DECIMAL it is typed as, as in
+    /// MySQL 8.4 (`SELECT @a := TRUE, @b := @a` answers 1 and 1).
+    #[tokio::test]
+    async fn a_decimal_variable_reassigned_in_one_statement_keeps_its_type() {
+        let (_directory, mut backend) = local_backend();
+        for (assigned, copied) in [("TRUE", "1."), ("1.5e0", "1.5")] {
+            assert!(matches!(
+                backend.query(b"SET @a = 2.5").await,
+                Response::Ok(..)
+            ));
+            let response = backend
+                .query(format!("SELECT @a := {assigned}, @b := @a").as_bytes())
+                .await;
+            assert!(!matches!(response, Response::Error(..)), "{assigned}");
+            let variables = backend.session.lock().unwrap().user_variables.clone();
+            assert_eq!(
+                variables.get("b"),
+                Some(&sqlparser::ast::Value::Number(copied.to_owned(), false)),
+                "{assigned}"
+            );
+        }
+    }
+
     /// The other readers of a stored variable's text, measured against
     /// MySQL 8.4: a DECIMAL condition number is rounded (a whole DECIMAL
     /// is stored as `1.`), and an integer setting refuses a DECIMAL.
@@ -352,6 +376,17 @@ mod tests {
         ));
         let state = backend.session.lock().unwrap().max_execution_time_ms;
         assert_eq!(state, 0);
+        // A setting MySQL holds as a double takes the fractional value.
+        assert!(matches!(
+            backend.query(b"SET @fraction = 0.5").await,
+            Response::Ok(..)
+        ));
+        assert!(matches!(
+            backend
+                .query(b"SET SESSION long_query_time = @fraction")
+                .await,
+            Response::Ok(..)
+        ));
     }
 
     /// A binary EXECUTE's LIMIT parameter, through the server's own decoding

@@ -2677,6 +2677,7 @@ version = "0.1.0"
 dependencies = [
  "pintail-catalog",
  "pintail-types",
+ "serde_json",
  "sqlparser",
 ]
 

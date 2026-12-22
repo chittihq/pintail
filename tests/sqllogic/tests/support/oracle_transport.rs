@@ -83,10 +83,55 @@ fn endpoint(mysql: &MysqlContainer) -> Result<(String, u16), String> {
 
 type CaseResult = Result<Vec<Vec<OracleValue>>, String>;
 
+/// A result column as `MySQL` describes it: its name and the kind of value
+/// its type code carries (see [`type_class`]).
+pub type ResultShape = Vec<(String, &'static str)>;
+
+/// One case's answer with its shape, or `MySQL`'s refusal.
+pub type ShapedResult = Result<(Vec<Vec<OracleValue>>, ResultShape), String>;
+
+/// The kind of value a `MySQL` column type carries, coarse enough that
+/// widths do not count (`a > b` is BIGINT in `MySQL`, TINYINT on the wire
+/// elsewhere) but a JSON, text, integer, decimal or double answer does.
+pub fn type_class(column: ColumnType) -> &'static str {
+    match column {
+        ColumnType::MYSQL_TYPE_TINY
+        | ColumnType::MYSQL_TYPE_SHORT
+        | ColumnType::MYSQL_TYPE_INT24
+        | ColumnType::MYSQL_TYPE_LONG
+        | ColumnType::MYSQL_TYPE_LONGLONG
+        | ColumnType::MYSQL_TYPE_BIT => "integer",
+        ColumnType::MYSQL_TYPE_YEAR => "year",
+        ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => "decimal",
+        ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE => "double",
+        ColumnType::MYSQL_TYPE_JSON => "json",
+        ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => "date",
+        ColumnType::MYSQL_TYPE_DATETIME
+        | ColumnType::MYSQL_TYPE_DATETIME2
+        | ColumnType::MYSQL_TYPE_TIMESTAMP
+        | ColumnType::MYSQL_TYPE_TIMESTAMP2 => "datetime",
+        ColumnType::MYSQL_TYPE_TIME | ColumnType::MYSQL_TYPE_TIME2 => "time",
+        ColumnType::MYSQL_TYPE_NULL => "null",
+        ColumnType::MYSQL_TYPE_GEOMETRY => "geometry",
+        _ => "text",
+    }
+}
+
 pub fn execute_all(
     mysql: &MysqlContainer,
     cases: &[OracleCase],
 ) -> Result<Vec<CaseResult>, String> {
+    Ok(execute_all_shaped(mysql, cases)?
+        .into_iter()
+        .map(|result| result.map(|(rows, _)| rows))
+        .collect())
+}
+
+/// [`execute_all`], with each answer's column names and type classes.
+pub fn execute_all_shaped(
+    mysql: &MysqlContainer,
+    cases: &[OracleCase],
+) -> Result<Vec<ShapedResult>, String> {
     let (host, port) = endpoint(mysql)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -130,18 +175,48 @@ pub fn execute_all(
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            let rows: Result<Vec<Row>, String> = conn.query(&case.sql).await.map_err(|e| {
+            let rejected = |e: mysql_async::Error| {
                 format!(
                     "MySQL rejected case {index} ({}) `{}`: {e}",
                     case.family, case.sql
                 )
-            });
+            };
+            let answer: Result<(Vec<Row>, ResultShape), String> = async {
+                let mut result = conn.query_iter(&case.sql).await.map_err(rejected)?;
+                let shape = result
+                    .columns()
+                    .map(|columns| {
+                        columns
+                            .iter()
+                            .map(|column| {
+                                let class = type_class(column.column_type());
+                                let unsigned = column
+                                    .flags()
+                                    .contains(mysql_async::consts::ColumnFlags::UNSIGNED_FLAG);
+                                (
+                                    column.name_str().into_owned(),
+                                    if class == "integer" && unsigned {
+                                        "unsigned integer"
+                                    } else {
+                                        class
+                                    },
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rows = result.collect::<Row>().await.map_err(rejected)?;
+                Ok((rows, shape))
+            }
+            .await;
             if switch.is_some() {
                 conn.query_drop("SET SESSION optimizer_switch='default'")
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            results.push(rows.and_then(|rows| rows.iter().map(row).collect::<Result<Vec<_>, _>>()));
+            results.push(answer.and_then(|(rows, shape)| {
+                Ok((rows.iter().map(row).collect::<Result<Vec<_>, _>>()?, shape))
+            }));
         }
         conn.disconnect().await.map_err(|e| e.to_string())?;
         Ok(results)
