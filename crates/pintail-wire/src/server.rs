@@ -922,6 +922,10 @@ struct Session {
     /// `SET @name = expr` values, each the literal its expression evaluated
     /// to, read by every later statement on this connection.
     user_variables: pintail_sql::UserVariables,
+    /// The user variables holding a DECIMAL or floating-point value, which
+    /// `EXECUTE ... USING` refuses as a LIMIT or OFFSET count. Their
+    /// literals alone do not say so: `CAST(2 AS DECIMAL)` stores `2`.
+    inexact_variables: std::collections::HashSet<String>,
     /// What `CONNECTION_ID()` answers: the id the handshake announced.
     connection_id: u32,
     /// The name the connection logged in under, for `USER()` and
@@ -1003,6 +1007,7 @@ impl Default for Session {
             div_precision_increment: pintail_sql::DEFAULT_DIV_PRECISION_INCREMENT,
             sql_select_limit: None,
             user_variables: pintail_sql::UserVariables::default(),
+            inexact_variables: std::collections::HashSet::new(),
             connection_id: 0,
             user: String::new(),
             client_host: "localhost".to_owned(),
@@ -2260,9 +2265,10 @@ impl Backend {
             current.row_count = settled.row_count;
             let writes = settled.variable_writes.take();
             if !writes.is_empty() {
-                let variables = std::sync::Arc::make_mut(&mut current.user_variables);
                 for (name, (value, data_type)) in writes {
-                    variables.insert(name, user_variable_literal(value, data_type));
+                    note_inexact(&mut current.inexact_variables, &name, &value, data_type);
+                    std::sync::Arc::make_mut(&mut current.user_variables)
+                        .insert(name, user_variable_literal(value, data_type));
                 }
             }
         }
@@ -2392,6 +2398,7 @@ impl Backend {
                 .session
                 .lock()
                 .map_err(|error| QueryError::Internal(error.to_string()))?;
+            note_inexact(&mut session.inexact_variables, &name, &value, data_type);
             let mut variables = (*session.user_variables).clone();
             variables.insert(name, user_variable_literal(value, data_type));
             session.user_variables = std::sync::Arc::new(variables);
@@ -2857,6 +2864,26 @@ fn user_variable_item(item: &str) -> Option<(String, String)> {
 /// The literal a user variable keeps for a value: a query reading it binds
 /// as if this had been written in its place, so a DECIMAL stays exact and a
 /// double stays a double.
+/// Records whether a user variable now holds a DECIMAL or floating-point
+/// value (see `Session::inexact_variables`).
+fn note_inexact(
+    inexact: &mut std::collections::HashSet<String>,
+    name: &str,
+    value: &Value,
+    data_type: Option<DataType>,
+) {
+    let exact = matches!(value, Value::Null)
+        || !(matches!(
+            data_type,
+            Some(DataType::Decimal { .. } | DataType::Float32 | DataType::Float64)
+        ) || matches!(value, Value::Float64(_) | Value::DecimalAverage(_)));
+    if exact {
+        inexact.remove(name);
+    } else {
+        inexact.insert(name.to_owned());
+    }
+}
+
 fn user_variable_literal(value: Value, data_type: Option<DataType>) -> sqlparser::ast::Value {
     use sqlparser::ast::Value as Literal;
     match value {
@@ -3293,20 +3320,6 @@ impl Handler for Backend {
         if let Some(entry) = self.prepared.get_mut(&id) {
             entry.parameter_types = Some(types.clone());
         }
-        // MySQL refuses a LIMIT or OFFSET bound to a floating-point value.
-        if statement
-            .limit_parameters
-            .iter()
-            .zip(&values)
-            .any(|(limit, value)| {
-                *limit && matches!(value, BinaryValue::Float(_) | BinaryValue::Double(_))
-            })
-        {
-            return Response::Error(
-                ErrorKind::ErWrongArguments,
-                "Incorrect arguments to mysqld_stmt_execute".to_owned(),
-            );
-        }
         let client_charset = self.client_single_byte_charset().unwrap_or(None);
         let literals = match values
             .iter()
@@ -3316,6 +3329,7 @@ impl Handler for Backend {
                     &statement,
                     index,
                     value,
+                    types[index].column_type,
                     client_charset.filter(|_| matches!(types[index].column_type, 15 | 253 | 254)),
                 )
             })
@@ -5344,13 +5358,28 @@ fn integer_cast_parameters(sql: &str) -> Vec<bool> {
         .collect()
 }
 
-/// One EXECUTE parameter as the SQL text substituted for it.
+/// One EXECUTE parameter as the SQL text substituted for it, from its value
+/// and the wire type the client declared for it.
 fn execute_literal(
     statement: &Prepared,
     index: usize,
     value: &BinaryValue,
+    column_type: u8,
     text_charset: Option<pintail_types::CharacterSet>,
 ) -> Result<String, String> {
+    if statement.limit_parameters.get(index) == Some(&true) {
+        // MySQL refuses a LIMIT or OFFSET bound to a floating-point or
+        // DECIMAL value (DECIMAL arrives as text, so the declared type
+        // tells it apart), and reads NULL as no rows (or no offset).
+        if matches!(value, BinaryValue::Float(_) | BinaryValue::Double(_))
+            || matches!(column_type, 0 | 246)
+        {
+            return Err("Incorrect arguments to mysqld_stmt_execute".to_owned());
+        }
+        if matches!(value, BinaryValue::Null) {
+            return Ok("0".to_owned());
+        }
+    }
     match value {
         BinaryValue::Bytes(bytes)
             if statement.integer_cast_parameters.get(index) == Some(&true) =>
@@ -5369,12 +5398,14 @@ fn execute_literal(
 }
 
 /// The row count `MySQL` reads from a text parameter bound to LIMIT or
-/// OFFSET: blanks skipped, then an optional sign and the digits that
-/// follow, the rest ignored (`' 2 '`, `'2.9'` and `'2abc'` are 2; `''` and
-/// `'abc'` are 0). A negative count wraps to the largest unsigned count and
-/// one past the range saturates there, so both mean every row.
+/// OFFSET: spaces and tabs skipped (any other blank, a line feed among
+/// them, ends the number before it starts), then an optional sign and the
+/// digits that follow, the rest ignored (`' 2 '`, `'2.9'` and `'2abc'` are
+/// 2; `''`, `'abc'` and `'\n2'` are 0). A negative count wraps to the largest
+/// unsigned count and one past the range saturates there, so both mean
+/// every row.
 fn parameter_count(text: &str) -> u64 {
-    let text = text.trim_start_matches(|character: char| character.is_ascii_whitespace());
+    let text = text.trim_start_matches([' ', '\t']);
     let (negative, rest) = match text.as_bytes().first() {
         Some(b'-') => (true, &text[1..]),
         Some(b'+') => (false, &text[1..]),
@@ -6708,9 +6739,49 @@ mod tests {
             ("-0", 0),
             ("-1", u64::MAX),
             ("99999999999999999999999", u64::MAX),
+            ("\t2", 2),
+            ("\n2", 0),
+            ("\r2", 0),
         ] {
             assert_eq!(super::parameter_count(text), count, "{text:?}");
         }
+    }
+
+    /// What EXECUTE substitutes for a binary parameter, by its value and
+    /// declared wire type. Measured against MySQL 8.4: a text count is
+    /// read, a NULL count is 0, a DECIMAL or floating-point count is
+    /// refused, and the same text outside LIMIT stays text.
+    #[test]
+    fn an_execute_parameter_in_limit_is_a_count_or_refused() {
+        use pintail_protocol::BinaryValue;
+        const VARCHAR: u8 = 253;
+        const NEWDECIMAL: u8 = 246;
+        const NULL: u8 = 6;
+        const DOUBLE: u8 = 5;
+        let sql = "SELECT ? AS code FROM t LIMIT ?";
+        let statement = super::Prepared {
+            parse_mode: pintail_sql::ParseMode::default(),
+            sql: sql.to_owned(),
+            parameters: 2,
+            parameter_types: None,
+            used_long_data: false,
+            limit_parameters: placeholder_preview_literals(sql)
+                .iter()
+                .map(|preview| preview == "0")
+                .collect(),
+            integer_cast_parameters: vec![false, false],
+            parameter_columns: Vec::new(),
+            nullable: vec![true],
+        };
+        let literal = |index, value: &BinaryValue, column_type| {
+            super::execute_literal(&statement, index, value, column_type, None)
+        };
+        let text = |value: &str| BinaryValue::Bytes(value.as_bytes().to_vec());
+        assert_eq!(literal(1, &text(" 2 "), VARCHAR), Ok("2".to_owned()));
+        assert_eq!(literal(0, &text("002"), VARCHAR), Ok("'002'".to_owned()));
+        assert_eq!(literal(1, &BinaryValue::Null, NULL), Ok("0".to_owned()));
+        assert!(literal(1, &text("2.5"), NEWDECIMAL).is_err());
+        assert!(literal(1, &BinaryValue::Double(2.0), DOUBLE).is_err());
     }
 
     #[test]

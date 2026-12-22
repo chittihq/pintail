@@ -68,7 +68,12 @@ impl Backend {
                 };
                 let parameters = match self.session.lock() {
                     Ok(session) => with_parse_mode(statement.mode, || {
-                        variable_literals(&statement.sql, &variables, &session.user_variables)
+                        variable_literals(
+                            &statement.sql,
+                            &variables,
+                            &session.user_variables,
+                            &session.inexact_variables,
+                        )
                     }),
                     Err(error) => Err(error.to_string()),
                 };
@@ -109,33 +114,39 @@ fn unknown_statement(name: &str) -> Response {
 }
 
 /// The `USING` variables of `EXECUTE` as the SQL text substituted for its
-/// parameters. `MySQL` refuses a string variable as a LIMIT or OFFSET count
-/// here, where the binary protocol reads a number from the same text.
+/// parameters. As a LIMIT or OFFSET count `MySQL` refuses a string, DECIMAL
+/// or floating-point variable here (where the binary protocol reads a
+/// number from text), and reads NULL or an unset variable as 0.
 fn variable_literals(
     sql: &str,
     variables: &[String],
     values: &std::collections::HashMap<String, Value>,
+    inexact: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>, String> {
     let pagination = pagination_placeholders(sql);
     let offsets = placeholder_offsets(sql);
     variables
         .iter()
         .enumerate()
-        .map(
-            |(index, name)| match values.get(name).unwrap_or(&Value::Null) {
-                Value::SingleQuotedString(_) | Value::DoubleQuotedString(_)
-                    if offsets
-                        .get(index)
-                        .is_some_and(|offset| pagination.contains(offset)) =>
-                {
+        .map(|(index, name)| {
+            let value = values.get(name).unwrap_or(&Value::Null);
+            let count = offsets
+                .get(index)
+                .is_some_and(|offset| pagination.contains(offset));
+            match value {
+                Value::SingleQuotedString(_) | Value::DoubleQuotedString(_) if count => {
                     Err("Incorrect arguments to EXECUTE".to_owned())
                 }
+                _ if count && inexact.contains(name) => {
+                    Err("Incorrect arguments to EXECUTE".to_owned())
+                }
+                Value::Null if count => Ok("0".to_owned()),
                 Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
                     parameter_literal(&BinaryValue::Bytes(text.as_bytes().to_vec()))
                 }
                 value => Ok(value.to_string()),
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -186,6 +197,47 @@ mod tests {
             Response::Error(..)
         ));
     }
+
+    /// Measured against MySQL 8.4: as a LIMIT count, `EXECUTE ... USING`
+    /// refuses a string, DECIMAL or floating-point variable with 1210 and
+    /// reads NULL as 0; an integer variable is the count.
+    #[tokio::test]
+    async fn a_limit_variable_is_a_count_only_when_it_is_an_integer_or_null() {
+        let (_directory, mut backend) = local_backend();
+        for sql in [
+            "CREATE TABLE pages (id INT)",
+            "PREPARE page FROM 'SELECT id FROM pages LIMIT ?'",
+            "SET @whole = 2, @none = NULL, @text = '2'",
+            "SET @exact = CAST(2 AS DECIMAL(3,0)), @approximate = 2e0",
+            "EXECUTE page USING @whole",
+            "EXECUTE page USING @none",
+            "EXECUTE page USING @unset",
+        ] {
+            assert!(
+                !matches!(backend.query(sql.as_bytes()).await, Response::Error(..)),
+                "{sql}"
+            );
+        }
+        for refused in ["@text", "@exact", "@approximate"] {
+            assert!(
+                matches!(
+                    backend
+                        .query(format!("EXECUTE page USING {refused}").as_bytes())
+                        .await,
+                    Response::Error(pintail_protocol::ErrorKind::ErWrongArguments, _)
+                ),
+                "{refused} must be refused"
+            );
+        }
+        let none = super::variable_literals(
+            "SELECT id FROM pages LIMIT ?",
+            &["none".to_owned()],
+            &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(none, Ok(vec!["0".to_owned()]));
+    }
+
     #[tokio::test]
     async fn named_statement_handles_share_limits_and_reset() {
         let (_directory, mut backend) = local_backend();
