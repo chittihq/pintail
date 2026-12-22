@@ -837,6 +837,17 @@ stays readable as a list of things to fix.
   but the pass takes as long as reading the table, runs inside the
   database's replication cycle, and keeps the database's reconcile
   interval rather than the adaptive one.
+- Editing a database's connection does not check that the new server holds the
+  data the mirror was read from. Reset the database after pointing it at a
+  server with other data: the tables already copied keep the old server's rows.
+  Reset it too after pointing it at a server without GTIDs that took over from
+  the old one, because the stored file position means something else there.
+  Until then nothing in the status says that the tables are wrong. A new
+  address for the same server, or a server with GTIDs that took over with
+  everything the old one had executed, needs nothing.
+- A restart in the middle of a first or forced copy of a whole database starts
+  that copy over, the tables it had finished included. Any other end of it - an
+  error at the source, a reset connection - keeps them.
 - Rows removed by an invisible foreign-key cascade stay visible in the replica
   until that reconciliation runs, so the replica reads AHEAD of the source -
   more rows, larger sums - rather than behind it. A full production run with
