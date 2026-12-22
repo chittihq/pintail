@@ -1,6 +1,7 @@
 import { until, type Context, type Scenario } from '../harness'
 import { seedStandard } from '../schema'
 import { purgeWhileDown, partialIsNotHealthy } from './purge'
+import { fenceScenarios } from './fences'
 
 export async function seedBig(ctx: Context) {
   await seedStandard(ctx)
@@ -42,4 +43,5 @@ export const schemaScenarios: Scenario[] = [
     await ctx.sql('ALTER TABLE big ADD COLUMN flag TINYINT NOT NULL DEFAULT 0')
     await ctx.start()
   } },
+  ...fenceScenarios,
 ]

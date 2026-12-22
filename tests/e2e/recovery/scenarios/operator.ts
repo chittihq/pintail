@@ -1,7 +1,7 @@
 import { operatorApi, until, type Context, type Scenario } from '../harness'
 import { partialIsNotHealthy } from './purge'
 
-async function post(ctx: Context, suffix: string) {
+export async function post(ctx: Context, suffix: string) {
   const deadline = Date.now() + 60_000
   while (true) {
     try { await operatorApi(ctx, `${ctx.path}${suffix}`, { method: 'POST' }); return }

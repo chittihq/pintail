@@ -90,6 +90,9 @@ pub fn hit(site: &'static str) -> Result<(), std::io::Error>;
 | `cdc.before_checkpoint_commit` | `commit_pending` | after all `checkpoint()` calls, before `commit_cdc_checkpoint` |
 | `cdc.after_checkpoint_commit` | `commit_pending` | after `commit_cdc_checkpoint`, before `*pending = default` |
 | `cdc.resnapshot.after_targets` | `ResnapshotContext::recover` | after `resnapshot_targets`, before the checkpoint read |
+| `cdc.rename.after_metadata`, `cdc.rename.after_directory` | `follow_rename` | a renamed table's rows have moved and its files have not; both have, and the statement's checkpoint has not |
+| `cdc.create.after_copy` | `apply_ddl_actions`, `Create` | a new table's copy is over; nothing says it is whole, and it is not listed |
+| `cdc.ddl.before_checkpoint` | `run_cdc_inner` | a schema statement is applied, its checkpoint is not stored |
 | `poll.after_ingest` | `pintail-poll/src/lib.rs` `poll_table` | before `target.store.checkpoint()` |
 | `poll.before_state_commit` | `poll_table` | after `checkpoint()`, before `commit_poll_state*` |
 | `poll.append.after_reset` | `sync_append_table` | between `reset_for_resnapshot` and `ingest_scan` |
@@ -293,6 +296,11 @@ it.
 |---|---|---|
 | `renumbered-binlogs-resume` | pintail down; `RESET BINARY LOGS AND GTIDS`, then `gtid_purged` set back to the old history - the files renumber and every transaction survives, as after a major-version upgrade or a restore | the checkpoint's file is gone and the history is intact; the restart resumes by the GTID set with no `cdc.resnapshot` line; exact |
 | `new-source-identity-recopies` | one transaction committed under a fresh server identity at sequence 1, as a source rebuilt with a new UUID writes first | the stream refuses to version it below the stored rows and recopies (`cdc.resnapshot ... at or below`); exact, so the change is not lost |
+| `renumbered-binlogs-quiet-table` | a table included mid-stream and then left alone; the files renumber as above, and it is truncated, written and altered | none of that is taken for something its copy holds; exact, no `cdc.resnapshot` line |
+| `rename-swap-*` | a kill at each step of a three-part swap of two tables | the restart finishes the swap, never undoes it; no table is served without its files; no name of the statement's own stays behind; exact |
+| `new-table-*` | a kill after a new keyless table's rows, its journal, its copy and its statement; rows change before the restart | copied anew behind its own fence; exact, no row twice |
+| `recopy-altered-before-its-lock` | a recopy held just before its lock while the table's `ENUM` and column order change | the copy is refused and made again from a fresh probe; exact |
+| `names-rotated-while-down` | a name created, renamed away and created again, three times over, and a swap, all while down | every name holds its own generation; exact |
 
 "Partial copies never appear healthy": after every kill, read meta.db and
 assert no table with an incomplete chunk journal has `state='streaming'`,
