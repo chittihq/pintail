@@ -2143,6 +2143,22 @@ impl MetaStore {
                     format!("failed to move {table} rows of {database_id}.{old_name}")
                 })?;
         }
+        // Cascade repairs queued for the table follow it, whichever side of
+        // the foreign key it is on: left under the old name, a child's queue
+        // was read by nobody and a parent's keys named a table that is gone.
+        for column in ["child", "parent"] {
+            transaction
+                .execute(
+                    &format!(
+                        "UPDATE cascade_pending SET {column} = ?3 \
+                         WHERE db_id = ?1 AND {column} = ?2 COLLATE NOCASE"
+                    ),
+                    (database_id, old_name, new_name),
+                )
+                .with_context(|| {
+                    format!("failed to move queued cascade repairs of {database_id}.{old_name}")
+                })?;
+        }
         transaction
             .execute(
                 "UPDATE settings SET key = ?2 WHERE key = ?1",
@@ -3657,7 +3673,53 @@ fn migration_v17(transaction: Transaction<'_>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::MetaStore;
+    use super::{CascadeKeyRecord, MetaStore};
+
+    /// A child table renamed with repairs still queued keeps them under its
+    /// new name, and a parent's queued keys name the parent's new name.
+    #[test]
+    fn renaming_a_table_moves_its_queued_cascade_repairs() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut store = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        store
+            .create_local_database("db-1", "app", "2026-12-22T00:00:00Z")
+            .expect("database");
+        for table in ["orders", "order_lines"] {
+            store
+                .begin_local_table("db-1", table, "[\"id\"]")
+                .expect("table");
+        }
+        store
+            .queue_cascade_keys(
+                "db-1",
+                &[CascadeKeyRecord {
+                    child: "order_lines".to_owned(),
+                    parent: "orders".to_owned(),
+                    key_json: "[1]".to_owned(),
+                }],
+            )
+            .expect("queue");
+        store
+            .rename_table("db-1", "order_lines", "lines")
+            .expect("rename child");
+        store
+            .rename_table("db-1", "orders", "purchases")
+            .expect("rename parent");
+        assert!(
+            store
+                .cascade_pending("db-1", "order_lines")
+                .expect("old name")
+                .keys
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .cascade_pending("db-1", "lines")
+                .expect("new name")
+                .keys,
+            vec![("purchases".to_owned(), "[1]".to_owned())]
+        );
+    }
 
     /// A transaction that reads and then writes must not be failed by a
     /// write another connection commits between the two. It holds the write
