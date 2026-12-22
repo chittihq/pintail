@@ -81,6 +81,70 @@ fn read(connection: &Connection, key: &str) -> Result<Option<String>> {
         .with_context(|| format!("failed to read {key}"))
 }
 
+/// Why a table is copied whose copy positions an older release left under
+/// more than one spelling of its name.
+pub const SPELLINGS_REASON: &str = "an older release left this table's copy positions under two \
+     spellings of its name, and which is right cannot be told, so it is copied again";
+
+/// Where a table's copy positions - its fence or its read-to mark - are
+/// stored under more than one spelling of its name, none of them can be
+/// trusted: they all go, and the table is owed a copy, which a keyless
+/// table under any policy is given without an operator. Whether that was
+/// the case.
+pub(crate) fn settle_spellings(
+    connection: &Connection,
+    database_id: &str,
+    table: &str,
+    row: &str,
+) -> Result<bool> {
+    let keys = CopyMark::ALL
+        .into_iter()
+        .flat_map(|mark| {
+            [
+                position_key(mark, database_id, table),
+                transactions_key(mark, database_id, table),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut doubled = false;
+    for key in &keys {
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key = ?1 COLLATE NOCASE",
+                [key],
+                |row| row.get(0),
+            )
+            .with_context(|| format!("failed to count {key}"))?;
+        doubled |= count > 1;
+    }
+    if !doubled {
+        return Ok(false);
+    }
+    // One transaction: the caller's, where it has one.
+    let own = connection
+        .is_autocommit()
+        .then(|| connection.unchecked_transaction())
+        .transpose()
+        .context("failed to begin settling a table's copy positions")?;
+    for key in &keys {
+        connection
+            .execute("DELETE FROM settings WHERE key = ?1 COLLATE NOCASE", [key])
+            .with_context(|| format!("failed to clear {key}"))?;
+    }
+    connection
+        .execute(
+            "UPDATE tables SET state = 'needs_resync', last_error = ?3, copy_complete = 0, \
+               copy_pending = 1 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+            (database_id, row, SPELLINGS_REASON),
+        )
+        .context("failed to owe a table its copy")?;
+    if let Some(own) = own {
+        own.commit()
+            .context("failed to settle a table's copy positions")?;
+    }
+    Ok(true)
+}
+
 /// Removes both marks of a table whose copy goes.
 pub(crate) fn remove(connection: &Connection, database_id: &str, table: &str) -> Result<()> {
     CopyMark::ALL
@@ -145,6 +209,22 @@ pub(crate) fn rename_table_settings(
     connection
         .execute(&format!("DELETE FROM settings WHERE {OF_TABLE}"), [&new])
         .with_context(|| format!("failed to clear the settings of {database_id}.{new_name}"))?;
+    // The table's row already has its new name.
+    settle_spellings(connection, database_id, old_name, new_name)?;
+    // Of two spellings of another setting, the lower case one, or else one:
+    // either says as much, and two would clash below.
+    connection
+        .execute(
+            &format!(
+                "DELETE FROM settings WHERE {OF_TABLE} AND EXISTS (\
+                   SELECT 1 FROM settings AS kept WHERE \
+                     lower(kept.key) = lower(settings.key) AND kept.key != settings.key \
+                     AND (substr(kept.key, -length(?1)) = ?1 \
+                       OR (substr(settings.key, -length(?1)) != ?1 AND kept.key < settings.key)))"
+            ),
+            [&old],
+        )
+        .with_context(|| format!("failed to settle the settings of {database_id}.{old_name}"))?;
     connection
         .execute(
             &format!(
@@ -169,6 +249,11 @@ impl MetaStore {
         database_id: &str,
         table: &str,
     ) -> Result<Option<SnapshotFence>> {
+        // Two spellings of one position: neither counts, and the table is
+        // owed a copy instead.
+        if settle_spellings(&self.connection, database_id, table, table)? {
+            return Ok(None);
+        }
         let Some(stored) = read(&self.connection, &position_key(mark, database_id, table))? else {
             return Ok(None);
         };
