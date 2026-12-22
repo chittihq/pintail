@@ -2043,7 +2043,7 @@ async fn an_unreadable_ddl_with_nothing_after_it_still_advances_the_checkpoint()
     // Valid MySQL that this engine's parser refuses, and the last event in
     // the log.
     mysql
-        .query_batch("ALTER TABLE quarantine_me ALTER INDEX value_idx INVISIBLE;")
+        .query_batch("ALTER TABLE quarantine_me ALTER COLUMN value SET INVISIBLE;")
         .expect("unreadable DDL");
     let result = finite_catch_up(&pool, &metadata_path, &report, targets)
         .await
