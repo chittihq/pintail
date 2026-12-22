@@ -1478,3 +1478,30 @@ async fn a_parent_renamed_before_the_probe_has_its_children_compared_in_full() {
         assert!(queued.full || !queued.keys.is_empty(), "{queued:?}");
     }
 }
+
+/// A table renamed in from another database is a table of this one: in the
+/// statement that moves the table which had its name out, it is followed
+/// in its place and copied, whatever the rules for new tables say.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_renamed_in_from_another_database_takes_the_name() {
+    let mirror = Mirror::of(
+        "CREATE TABLE report (id INT PRIMARY KEY, v VARCHAR(20)); INSERT INTO report VALUES (1,'old');\
+         CREATE DATABASE staging; CREATE DATABASE archive;",
+    )
+    .await;
+    mirror.source(
+        "CREATE TABLE staging.report (id INT PRIMARY KEY, v VARCHAR(20));\
+         INSERT INTO staging.report VALUES (1,'new'),(2,'new');\
+         RENAME TABLE app.report TO archive.report, staging.report TO app.report;\
+         INSERT INTO report VALUES (3,'after');",
+    );
+    mirror.cycle().await;
+    assert_eq!(
+        mirror.states().get("report").map(String::as_str),
+        Some("streaming"),
+        "{:?}",
+        mirror.states()
+    );
+    mirror.assert_exact("report");
+}
