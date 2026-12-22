@@ -3870,6 +3870,60 @@ async fn a_followed_catch_up_waits_for_transactions_not_for_another_servers_offs
     drop(source.workspace);
 }
 
+/// A pause lands after a cycle found its position purged, and before it had
+/// emptied the tables to copy them again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_pause_in_a_purge_recovery_leaves_every_row() {
+    let source = followed_source().await;
+    source
+        .mysql
+        .query_batch(
+            "FLUSH BINARY LOGS; INSERT INTO scrolls VALUES (2,'later'); FLUSH BINARY LOGS;",
+        )
+        .expect("rotate");
+    let active = source
+        .mysql
+        .query_batch("SHOW BINARY LOG STATUS;")
+        .expect("active binlog");
+    let active = active.split_whitespace().next().expect("file").to_owned();
+    source
+        .mysql
+        .query_batch(&format!("PURGE BINARY LOGS TO '{active}';"))
+        .expect("purge");
+    let metadata = MetaStore::open(&source.metadata_path).expect("metadata");
+    metadata
+        .set_database_mode(DATABASE_ID, "paused", "2026-07-30T00:00:01Z")
+        .expect("pause");
+    let pool = Pool::new(Opts::from_url(&source.mysql.dsn()).expect("DSN"));
+    let result = run_cdc(
+        &pool,
+        &source.metadata_path,
+        DATABASE_ID,
+        &source.report,
+        source.targets,
+        CdcOptions {
+            blocking: false,
+            ..CdcOptions::default()
+        },
+    )
+    .await;
+    assert!(result.is_err(), "the recovery is refused");
+    let table = metadata.tables(DATABASE_ID).expect("tables").remove(0);
+    let store = TableStore::open(
+        source.workspace.path().join("scrolls"),
+        source.report.tables[0].table_schema().expect("schema"),
+        StoreOptions::default(),
+    )
+    .expect("store");
+    let rows = store.snapshot().scan().expect("rows").len();
+    assert!(
+        rows > 0 || !table.copy_complete,
+        "{rows} rows in a table that reads as whole: {table:?}"
+    );
+    pool.disconnect().await.expect("disconnect");
+}
+
 /// A source that stops sending in the middle of a transaction ends the
 /// cycle with the reason after the stall bound, and the next cycle applies
 /// the transaction from the checkpoint.

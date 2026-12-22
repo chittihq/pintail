@@ -1993,6 +1993,9 @@ async fn resnapshot_targets(
     // unstick the stream becomes the thing that keeps it stuck.
     let refreshed = probe_source(pool, &report.database).await?;
     let mut metadata = MetaStore::open(metadata_path)?;
+    // Before a store is emptied: from here on no table reads as whole, and a
+    // database that was paused meanwhile keeps all of its rows.
+    metadata.begin_resnapshot(database_id, &Utc::now().to_rfc3339())?;
     let mut snapshot_targets = Vec::with_capacity(targets.len());
     for mut target in targets {
         if let Some(fresh) = find_source_table(&refreshed, &target.source.name) {
@@ -2015,7 +2018,6 @@ async fn resnapshot_targets(
         target.store.reset_for_resnapshot()?;
         snapshot_targets.push(SnapshotTarget::new(target.source, target.store)?);
     }
-    metadata.begin_resnapshot(database_id, &Utc::now().to_rfc3339())?;
     drop(metadata);
     let snapshot = match run_snapshot(
         pool,
