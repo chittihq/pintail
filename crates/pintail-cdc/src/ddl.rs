@@ -615,6 +615,19 @@ const COLUMN_CLAUSES: &[&str] = &[
     "VALIDATION",
     "WITH",
     "WITHOUT",
+    // Partitioning, which comes last and holds no table option.
+    "PARTITION",
+    "REMOVE",
+    "COALESCE",
+    "REORGANIZE",
+    "EXCHANGE",
+    "ANALYZE",
+    "CHECK",
+    "OPTIMIZE",
+    "REBUILD",
+    "REPAIR",
+    "TRUNCATE",
+    "UPGRADE",
 ];
 
 /// What `statement` does to its table's default character set, from every
@@ -624,6 +637,11 @@ const COLUMN_CLAUSES: &[&str] = &[
 /// at the source. A table option list that is not read completely makes
 /// the answer [`TableDefault::Unknown`].
 pub(crate) fn table_default_charset(statement: &str) -> TableDefault {
+    // Text MariaDB runs and MySQL reads as a comment: whichever the source
+    // is, it may set the default.
+    if statement.contains("/*M!") {
+        return TableDefault::Unknown;
+    }
     let readable = readable_ddl(statement);
     let Some((_, _, clauses)) = alter_table_parts(&readable) else {
         return TableDefault::Unchanged;
@@ -663,47 +681,105 @@ pub(crate) fn table_default_charset(statement: &str) -> TableDefault {
             continue;
         }
         // A table option list: [DEFAULT] name [=] value, any number of them.
+        // Unchanged only if every word is read as a known option: a name not
+        // known, or tokens that pair up wrongly, may hide a default.
         let mut at = 0;
         while at < tokens.len() {
             if upper[at] == "DEFAULT" {
                 at += 1;
             }
-            let Some(name) = upper.get(at) else {
+            let Some((option, width)) = table_option(&upper[at..]) else {
                 return TableDefault::Unknown;
-            };
-            let (charset_option, collate_option, width) = match name.as_str() {
-                "CHARACTER" if upper.get(at + 1).is_some_and(|word| word == "SET") => {
-                    (true, false, 2)
-                }
-                "CHARSET" => (true, false, 1),
-                "COLLATE" => (false, true, 1),
-                _ => (false, false, 1),
             };
             at += width;
             if upper.get(at).is_some_and(|token| token == "=") {
                 at += 1;
             }
-            let Some(value) = tokens.get(at) else {
+            let Some(value) = tokens.get(at).filter(|value| *value != "=") else {
                 return TableDefault::Unknown;
             };
             at += 1;
             let value = unquote(value);
-            if charset_option {
-                if value.eq_ignore_ascii_case("default") {
-                    return TableDefault::Unknown;
+            match option {
+                TableOption::Charset if !value.eq_ignore_ascii_case("default") => {
+                    outcome = TableDefault::Set(value.to_ascii_lowercase());
                 }
-                outcome = TableDefault::Set(value.to_ascii_lowercase());
-            } else if collate_option {
-                match collation_charset(&value) {
+                TableOption::Collate => match collation_charset(&value) {
                     Some(charset) => outcome = TableDefault::Set(charset),
                     None => return TableDefault::Unknown,
-                }
-            } else if value == "=" {
-                return TableDefault::Unknown;
+                },
+                TableOption::Charset => return TableDefault::Unknown,
+                TableOption::Other => {}
             }
         }
     }
     outcome
+}
+
+enum TableOption {
+    Charset,
+    Collate,
+    Other,
+}
+
+/// Table options other than the default, one word or two.
+const TABLE_OPTIONS: &[&str] = &[
+    "AUTOEXTEND_SIZE",
+    "AUTO_INCREMENT",
+    "AVG_ROW_LENGTH",
+    "CHECKSUM",
+    "COMMENT",
+    "COMPRESSION",
+    "CONNECTION",
+    "DATA DIRECTORY",
+    "DELAY_KEY_WRITE",
+    "ENCRYPTED",
+    "ENCRYPTION",
+    "ENCRYPTION_KEY_ID",
+    "ENGINE",
+    "ENGINE_ATTRIBUTE",
+    "IETF_QUOTES",
+    "INDEX DIRECTORY",
+    "INSERT_METHOD",
+    "KEY_BLOCK_SIZE",
+    "MAX_ROWS",
+    "MIN_ROWS",
+    "PACK_KEYS",
+    "PAGE_CHECKSUM",
+    "PAGE_COMPRESSED",
+    "PAGE_COMPRESSION_LEVEL",
+    "PASSWORD",
+    "ROW_FORMAT",
+    "SECONDARY_ENGINE",
+    "SECONDARY_ENGINE_ATTRIBUTE",
+    "SEQUENCE",
+    "STATS_AUTO_RECALC",
+    "STATS_PERSISTENT",
+    "STATS_SAMPLE_PAGES",
+    "STORAGE",
+    "TABLESPACE",
+    "TRANSACTIONAL",
+    "UNION",
+];
+
+/// The table option `words` begin with, and how many words its name takes.
+fn table_option(words: &[String]) -> Option<(TableOption, usize)> {
+    let first = words.first()?.as_str();
+    let second = words.get(1).map(String::as_str);
+    match (first, second) {
+        ("CHARACTER" | "CHAR", Some("SET")) => return Some((TableOption::Charset, 2)),
+        ("CHARSET", _) => return Some((TableOption::Charset, 1)),
+        ("COLLATE", _) => return Some((TableOption::Collate, 1)),
+        _ => {}
+    }
+    if let Some(second) = second
+        && TABLE_OPTIONS.contains(&format!("{first} {second}").as_str())
+    {
+        return Some((TableOption::Other, 2));
+    }
+    TABLE_OPTIONS
+        .contains(&first)
+        .then_some((TableOption::Other, 1))
 }
 
 fn unquote(token: &str) -> String {
@@ -1268,7 +1344,18 @@ mod table_default_tests {
                 set("utf8mb4"),
             ),
             ("ALTER TABLE t CONVERT TO CHARSET latin1", set("latin1")),
-            // The last one wins, as at the source.
+            ("ALTER TABLE t ENGINE=InnoDB CHAR SET = utf8mb4", set("utf8mb4")),
+            ("ALTER TABLE t ENGINE=InnoDB DEFAULT CHAR SET latin1", set("latin1")),
+            (
+                "ALTER TABLE t DATA DIRECTORY = '/d' INDEX DIRECTORY '/x' CHARSET=latin1",
+                set("latin1"),
+            ),
+            (
+                "ALTER TABLE t TABLESPACE ts STORAGE DISK, CHARSET latin1",
+                set("latin1"),
+            ),
+            ("ALTER TABLE t ROW_FORMAT=DEFAULT CHARSET=latin1", set("latin1")),
+                        // The last one wins, as at the source.
             (
                 "ALTER TABLE t CHARSET latin1 CHARSET utf8mb4",
                 set("utf8mb4"),
@@ -1284,7 +1371,26 @@ mod table_default_tests {
                 "ALTER TABLE t ADD COLUMN c TEXT COLLATE latin1_bin",
                 TableDefault::Unchanged,
             ),
-            // Set, but not in a way that names the set.
+            (
+                "ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INPLACE, LOCK=NONE",
+                TableDefault::Unchanged,
+            ),
+            ("ALTER TABLE t PARTITION BY HASH(id) PARTITIONS 4", TableDefault::Unchanged),
+            ("ALTER TABLE t TRUNCATE PARTITION p0", TableDefault::Unchanged),
+            // Words that are not read as options, or tokens that pair up
+            // wrongly: what they hide may be a default.
+            ("ALTER TABLE t ENGINE=InnoDB NEW_OPTION=1", TableDefault::Unknown),
+            ("ALTER TABLE t ENGINE=InnoDB 'x' = latin1", TableDefault::Unknown),
+            ("ALTER TABLE t ENGINE = = latin1", TableDefault::Unknown),
+            (
+                "ALTER TABLE t ENGINE=InnoDB PARTITION BY HASH(id)",
+                TableDefault::Unknown,
+            ),
+            (
+                "ALTER TABLE t ENGINE=InnoDB /*M! CHARSET latin1 */",
+                TableDefault::Unknown,
+            ),
+                        // Set, but not in a way that names the set.
             ("ALTER TABLE t CHARACTER SET DEFAULT", TableDefault::Unknown),
             (
                 "ALTER TABLE t DEFAULT COLLATE = uca1400_ai_ci",
