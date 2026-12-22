@@ -166,8 +166,38 @@ impl DecodePosition for Decoder<'_> {
     }
 }
 
+/// A place in an open file that several readers share. A row stream reads
+/// its columns side by side, and a file opened for each would cost a merge
+/// one descriptor per column of every input.
+struct SharedFile {
+    file: std::sync::Arc<File>,
+    offset: u64,
+}
+
+impl Read for SharedFile {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let read = read_at(&self.file, bytes, self.offset)?;
+        self.offset += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for SharedFile {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let (base, by) = match to {
+            SeekFrom::Start(offset) => (offset, 0),
+            SeekFrom::Current(by) => (self.offset, by),
+            SeekFrom::End(by) => (self.file.metadata()?.len(), by),
+        };
+        self.offset = base.checked_add_signed(by).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the file")
+        })?;
+        Ok(self.offset)
+    }
+}
+
 struct FileDecoder {
-    reader: BufReader<File>,
+    reader: BufReader<SharedFile>,
     position: usize,
     format_version: Option<u8>,
 }
@@ -176,11 +206,21 @@ impl FileDecoder {
     fn open(path: &Path) -> Result<Self, StoreError> {
         let file = File::open(path)
             .map_err(|error| StoreError::io(format!("open segment {}", path.display()), error))?;
-        Ok(Self {
-            reader: BufReader::new(file),
+        Ok(Self::over(std::sync::Arc::new(file)))
+    }
+
+    /// A decoder at the start of a file already open, with a position of
+    /// its own and no descriptor of its own.
+    fn over(file: std::sync::Arc<File>) -> Self {
+        Self {
+            reader: BufReader::new(SharedFile { file, offset: 0 }),
             position: 0,
             format_version: None,
-        })
+        }
+    }
+
+    fn file(&self) -> &std::sync::Arc<File> {
+        &self.reader.get_ref().file
     }
 
     fn format_version(&self) -> Result<u8, String> {
@@ -1802,7 +1842,7 @@ impl SegmentRowStream {
             };
 
             if let Some(target) = target {
-                let mut decoder = FileDecoder::open(&path)?;
+                let mut decoder = FileDecoder::over(std::sync::Arc::clone(layout.file()));
                 decoder.format_version = Some(format_version);
                 decoder
                     .seek_to(column_offset)
@@ -4980,7 +5020,7 @@ fn read_projected_pick(
                 layout,
                 header.row_count,
                 format_version,
-                std::sync::Arc::new(decoder.reader.into_inner()),
+                std::sync::Arc::clone(decoder.file()),
             )
         };
     // Blocks arrive through positioned reads of this handle.
@@ -5400,6 +5440,18 @@ thread_local! {
     /// The stored bytes of the run of blocks a scan thread is reading. Its
     /// length is kept between runs, so only growth is ever zeroed.
     static RUN_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reads into `bytes` from `file` at `offset`, whatever the handle's cursor.
+#[cfg(unix)]
+fn read_at(file: &File, bytes: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, bytes, offset)
+}
+
+#[cfg(not(unix))]
+fn read_at(mut file: &File, bytes: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read(bytes)
 }
 
 /// Fills `bytes` from `file` at `offset` without moving the handle's cursor.
@@ -8573,6 +8625,44 @@ mod range_read_tests {
         let meta =
             write(directory, 1, &schema, &rows, 16, Compression::Lz4, true).expect("write segment");
         (schema, meta)
+    }
+
+    /// A merge has many segments open at once: each takes one descriptor,
+    /// not one for every column.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_row_stream_holds_one_descriptor() {
+        let directory = tempfile::tempdir().expect("directory");
+        // Each column is longer than the reader's buffer.
+        let (schema, meta) = numbered_segment(directory.path(), 0..40_000, 0);
+        let path = directory
+            .path()
+            .canonicalize()
+            .expect("directory")
+            .join(&meta.file_name);
+        let mut stream =
+            super::SegmentRowStream::open(directory.path(), &meta, &schema).expect("open");
+        let descriptors = || {
+            std::fs::read_dir("/proc/self/fd")
+                .expect("descriptors")
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| *target == path)
+                .count()
+        };
+        assert_eq!(descriptors(), 1);
+        let mut rows = 0;
+        while let Some(row) = stream.next_row().expect("row") {
+            assert_eq!(row.values()[0], Value::UInt64(rows));
+            assert_eq!(
+                row.values()[2],
+                Value::Int64(i64::try_from(rows * 17).expect("fits"))
+            );
+            rows += 1;
+        }
+        assert_eq!(rows, 40_000);
+        assert_eq!(descriptors(), 1);
+        drop(stream);
+        assert_eq!(descriptors(), 0);
     }
 
     #[test]
