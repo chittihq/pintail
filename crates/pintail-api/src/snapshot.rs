@@ -943,6 +943,11 @@ async fn run_snapshot_job(
     // belonging to successful copies, before CDC resumes and can create new
     // ones. Failed copies must retain their diagnostic evidence.
     let metadata = state.metadata().map_err(display)?;
+    // The copy set the database's position, and the marks it wrote belong
+    // to it.
+    metadata
+        .follow_generation_marks(database_id)
+        .map_err(display)?;
     for target in &result.targets {
         let name = &target.source().name;
         if !failed.iter().any(|failure| &failure.table == name) {
@@ -1375,13 +1380,18 @@ pub(crate) fn open_tracked_store(
     }
     // The table's default character set as of the copy, beside the shape
     // the copy fills, for the statements the stream reads after it.
+    // Anything recorded before the copy describes the table as it was; an
+    // unread default leaves none.
     if opened.is_ok()
-        && let Some(TableCopy {
-            table_charset: Some(charset),
-        }) = copy
+        && let Some(TableCopy { table_charset }) = copy
     {
-        pintail_cdc::record_copied_table_charset(metadata, database_id, &source.name, charset)
+        metadata
+            .forget_generation_marks(database_id, &source.name)
             .map_err(display)?;
+        if let Some(charset) = table_charset {
+            pintail_cdc::record_copied_table_charset(metadata, database_id, &source.name, charset)
+                .map_err(display)?;
+        }
     }
     opened
 }

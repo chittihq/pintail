@@ -531,7 +531,11 @@ impl Simulation {
 
     fn generate_table_default(&mut self) -> Change {
         let table = usize::try_from(self.rng.below(3)).expect("table");
-        let charset = if self.rng.chance(50) { "latin1" } else { "utf8mb4" };
+        let charset = if self.rng.chance(50) {
+            "latin1"
+        } else {
+            "utf8mb4"
+        };
         Change::TableDefault(table, charset)
     }
 
@@ -547,9 +551,7 @@ impl Simulation {
                 .rev()
                 .filter(|transaction| transaction.commit_position() <= resume)
                 .find_map(|transaction| match &transaction.change {
-                    Change::TableDefault(changed, charset) if *changed == table => {
-                        Some(*charset)
-                    }
+                    Change::TableDefault(changed, charset) if *changed == table => Some(*charset),
                     _ => None,
                 });
             let recorded = self

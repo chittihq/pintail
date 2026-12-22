@@ -470,6 +470,17 @@ pub struct CascadePending {
 /// opposed to one a `DROP` in its log took away.
 pub const SOURCE_LACKS_TABLE: &str = "the source no longer has this table";
 
+/// A checkpoint as one comparable string.
+fn checkpoint_text(checkpoint: &SnapshotCheckpointRecord) -> String {
+    format!(
+        "{} {}:{} {}",
+        checkpoint.kind,
+        checkpoint.binlog_file.as_deref().unwrap_or(""),
+        checkpoint.binlog_pos.unwrap_or(0),
+        checkpoint.gtid_set.as_deref().unwrap_or("")
+    )
+}
+
 /// A fact kept beside a table's schema generation, in the settings table so
 /// that a release which does not know it opens the metadata as before and
 /// simply leaves it stale; see [`MetaStore::generation_mark`].
@@ -2750,6 +2761,90 @@ impl MetaStore {
             }))
     }
 
+    /// The settings entry recording that this release's marks follow the
+    /// stream up to `checkpoint`, for the checkpoint's own transaction.
+    #[must_use]
+    pub fn marks_followed_entry(
+        database_id: &str,
+        checkpoint: &SnapshotCheckpointRecord,
+    ) -> (String, String) {
+        (
+            format!("schema_marks_followed:{database_id}"),
+            checkpoint_text(checkpoint),
+        )
+    }
+
+    /// Records that the marks follow the stream up to the database's
+    /// checkpoint as it stands, for a path that sets the checkpoint itself:
+    /// a copy of the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the checkpoint or the setting cannot be
+    /// accessed.
+    pub fn follow_generation_marks(&self, database_id: &str) -> Result<()> {
+        if let Some(checkpoint) = self.snapshot_checkpoint(database_id)? {
+            let (key, value) = Self::marks_followed_entry(database_id, &checkpoint);
+            self.set_setting(&key, &value)?;
+        }
+        Ok(())
+    }
+
+    /// Drops a table's generation marks, for a path that describes the
+    /// table afresh: a copy. What it records next is all that counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be written.
+    pub fn forget_generation_marks(&self, database_id: &str, table_name: &str) -> Result<()> {
+        for mark in [
+            GenerationMark::StatementPosition,
+            GenerationMark::TableCharset,
+        ] {
+            self.delete_setting(&mark.key(database_id, table_name))?;
+        }
+        self.delete_setting(&format!(
+            "schema_table_charset_first:{database_id}:{}",
+            table_name.to_ascii_lowercase()
+        ))
+    }
+
+    /// Drops every generation mark of a database whose checkpoint moved
+    /// without them - another release ran the stream, and statements it
+    /// read may have changed what the marks say. Returns whether it did.
+    /// A database whose marks were never followed keeps them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the checkpoint or the settings cannot be
+    /// accessed.
+    pub fn drop_unfollowed_generation_marks(&self, database_id: &str) -> Result<bool> {
+        let key = format!("schema_marks_followed:{database_id}");
+        let (Some(followed), Some(checkpoint)) =
+            (self.setting(&key)?, self.snapshot_checkpoint(database_id)?)
+        else {
+            return Ok(false);
+        };
+        if followed == checkpoint_text(&checkpoint) {
+            return Ok(false);
+        }
+        for kind in [
+            "schema_statement_position",
+            "schema_table_charset",
+            "schema_table_charset_first",
+        ] {
+            let prefix = format!("{kind}:{database_id}:");
+            self.connection
+                .execute(
+                    "DELETE FROM settings WHERE substr(key, 1, length(?1)) = ?1",
+                    [&prefix],
+                )
+                .context("failed to drop generation marks")?;
+        }
+        self.set_setting(&key, &checkpoint_text(&checkpoint))?;
+        Ok(true)
+    }
+
     /// Rewrites a mark on a table's latest generation, for a fact a statement
     /// changes without writing a generation: a new table default character
     /// set. Does nothing when the table has no history.
@@ -3828,6 +3923,91 @@ fn migration_v17(transaction: Transaction<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{CascadeKeyRecord, MetaStore};
+
+    /// A mark counts only on the generation it was written with, and only
+    /// while the stream that wrote it is the one that moved the checkpoint.
+    #[test]
+    fn a_generation_mark_counts_only_while_nothing_passed_it() {
+        use super::{GenerationMark, SnapshotCheckpointRecord};
+        let directory = tempfile::tempdir().expect("directory");
+        let mut store = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        store
+            .create_local_database("db-1", "app", "2026-12-22T00:00:00Z")
+            .expect("database");
+        store
+            .begin_local_table("db-1", "orders", "[\"id\"]")
+            .expect("table");
+        store
+            .record_schema_history_marked(
+                "db-1",
+                "orders",
+                1,
+                None,
+                "[]",
+                "2026-12-22T00:00:01Z",
+                &[(GenerationMark::TableCharset, "latin1")],
+            )
+            .expect("generation");
+        let charset = |store: &MetaStore| {
+            store
+                .generation_mark("db-1", "orders", GenerationMark::TableCharset)
+                .expect("mark")
+        };
+        assert_eq!(charset(&store).as_deref(), Some("latin1"));
+        // A later generation written without it - another release, a path
+        // that does not know it - leaves it absent.
+        store
+            .record_schema_history("db-1", "orders", 2, None, "[]", "2026-12-22T00:00:02Z")
+            .expect("unmarked generation");
+        assert_eq!(charset(&store), None);
+        store
+            .set_generation_mark("db-1", "orders", GenerationMark::TableCharset, "utf8mb4")
+            .expect("mark again");
+        assert_eq!(charset(&store).as_deref(), Some("utf8mb4"));
+        // A checkpoint this release followed keeps the marks; one moved by
+        // another release drops them.
+        let checkpoint = |pos| SnapshotCheckpointRecord {
+            kind: "filepos".to_owned(),
+            gtid_set: None,
+            binlog_file: Some("binlog.000001".to_owned()),
+            binlog_pos: Some(pos),
+        };
+        store
+            .commit_cdc_checkpoint_recording(
+                "db-1",
+                &checkpoint(100),
+                &[],
+                "2026-12-22T00:00:03Z",
+                None,
+                None,
+                &[],
+                &[MetaStore::marks_followed_entry("db-1", &checkpoint(100))],
+            )
+            .expect("followed checkpoint");
+        assert!(
+            !store
+                .drop_unfollowed_generation_marks("db-1")
+                .expect("check")
+        );
+        assert_eq!(charset(&store).as_deref(), Some("utf8mb4"));
+        store
+            .commit_cdc_checkpoint("db-1", &checkpoint(200), &[], "2026-12-22T00:00:04Z")
+            .expect("a checkpoint another release moved");
+        assert!(
+            store
+                .drop_unfollowed_generation_marks("db-1")
+                .expect("check")
+        );
+        assert_eq!(charset(&store), None);
+        // A copy forgets what was recorded before it.
+        store
+            .set_generation_mark("db-1", "orders", GenerationMark::TableCharset, "latin1")
+            .expect("mark");
+        store
+            .forget_generation_marks("db-1", "orders")
+            .expect("forget");
+        assert_eq!(charset(&store), None);
+    }
 
     /// A child table renamed with repairs still queued keeps them under its
     /// new name, and a parent's queued keys name the parent's new name.

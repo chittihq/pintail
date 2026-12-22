@@ -376,22 +376,8 @@ fn compare(
                 ..
             } => kept_differs(kept, column, converted_to.as_deref()),
             Slot::Declared {
-                data_type,
-                options,
-                original,
-                ..
-            } => declared_differs(
-                column,
-                (data_type, options),
-                original.as_deref().and_then(|original| {
-                    tracked
-                        .columns
-                        .iter()
-                        .find(|column| column.name.eq_ignore_ascii_case(original))
-                }),
-                tracked,
-                context,
-            ),
+                data_type, options, ..
+            } => declared_differs(column, (data_type, options), tracked, context),
         };
         if let Some(detail) = differs {
             return Err(moved_on(format!("column {name} {detail}")));
@@ -495,7 +481,6 @@ fn kept_differs(
 fn declared_differs(
     probed: &SourceColumn,
     (data_type, options): (&str, &[ColumnOptionDef]),
-    before: Option<&SourceColumn>,
     tracked: &SourceTable,
     context: &Context<'_>,
 ) -> Option<String> {
@@ -539,37 +524,16 @@ fn declared_differs(
         // in for. A later default change would make the two agree on the
         // wrong set, so a column the table already had must also keep the
         // set it was tracked in.
-        // Known as of the statement, the default decides alone. Otherwise
-        // the current default stands in, and that is sound only where the
-        // table has no text in another set for a later default change to
-        // have come from.
-        if explicit.is_none()
-            && !context.default_known
-            && tracked.columns.iter().any(|column| {
-                text_family(&column.mysql_data_type)
-                    && !column
-                        .character_set
-                        .as_deref()
-                        .zip(context.table_charset)
-                        .is_some_and(|(column, table)| same_charset(column, table))
-            })
-        {
+        // A column declared without a set takes the table's default as it
+        // was when the statement ran. Only a default recorded as of the
+        // statement says what that was; the source's current one may come
+        // from a later statement. Without one the table is copied again.
+        if explicit.is_none() && !context.default_known {
             return Some(
                 "takes the table's default character set as it was when the statement ran, \
-                 which is not recorded, and the table holds text in another set"
+                 which is not recorded"
                     .to_owned(),
             );
-        }
-        if explicit.is_none()
-            && !context.default_known
-            && let Some(before) = before
-            && !before
-                .character_set
-                .as_deref()
-                .zip(probed.character_set.as_deref())
-                .is_some_and(|(before, probed)| same_charset(before, probed))
-        {
-            return Some("is in another character set than before".to_owned());
         }
         let expected = explicit.or_else(|| context.table_charset.map(str::to_owned));
         let Some(expected) = expected else {

@@ -620,6 +620,13 @@ async fn run_cdc_inner(
         .filter_map(|name| target_indexes.get(&name.to_ascii_lowercase()).copied())
         .chain(paused_targets.iter().copied())
         .collect::<BTreeSet<_>>();
+    // Another release that ran the stream since moved the checkpoint and
+    // not the marks; what they recorded may no longer hold.
+    if metadata.drop_unfollowed_generation_marks(database_id)? {
+        pintail_log::log_info!(
+            "cdc schema marks dropped db={database_id}: the stream moved without them"
+        );
+    }
     let checkpoint = metadata
         .snapshot_checkpoint(database_id)?
         .ok_or_else(|| CdcError::InvalidCheckpoint("snapshot position is absent".to_owned()))?;
@@ -2118,6 +2125,13 @@ async fn resnapshot_targets(
         &table_names,
         &Utc::now().to_rfc3339(),
     )?;
+    // The copies describe each table afresh, its default too; a mark from
+    // before them, or one that could not be read now, must not count.
+    for name in &table_names {
+        metadata.forget_generation_marks(database_id, name)?;
+        record_table_charset(pool, &metadata, database_id, &refreshed.database, name).await?;
+    }
+    metadata.follow_generation_marks(database_id)?;
     let place = |target: &CdcTarget| order.get(&target.source.name).copied();
     let gone = retired.iter().filter_map(place).collect();
     let mut targets = snapshot
@@ -3132,15 +3146,25 @@ fn defer_table_default(
     statement: &str,
     deferred_settings: &mut Vec<(String, String)>,
 ) -> Result<(), CdcError> {
-    if let Some(charset) = ddl::table_default_charset(statement)
-        && let Some(entry) = metadata.stamped_generation_mark(
-            database_id,
-            table,
-            GenerationMark::TableCharset,
-            &charset,
-        )?
-    {
-        deferred_settings.push(entry);
+    match ddl::table_default_charset(statement) {
+        ddl::TableDefault::Unchanged => {}
+        ddl::TableDefault::Set(charset) => {
+            if let Some(entry) = metadata.stamped_generation_mark(
+                database_id,
+                table,
+                GenerationMark::TableCharset,
+                &charset,
+            )? {
+                deferred_settings.push(entry);
+            }
+        }
+        // A default set in a way not read here: the mark goes, as of the
+        // same checkpoint, and the next text column declared without a set
+        // is copied rather than judged.
+        ddl::TableDefault::Unknown => deferred_settings.push((
+            GenerationMark::TableCharset.key(database_id, table),
+            "unread".to_owned(),
+        )),
     }
     Ok(())
 }
@@ -3206,8 +3230,11 @@ async fn refuse_unless_statement_left(
     // either, the source's current default stands in, which a later
     // statement may already have changed.
     let known = match ddl::table_default_charset(statement) {
-        Some(charset) => Some(charset),
-        None => metadata.generation_mark(database_id, &name, GenerationMark::TableCharset)?,
+        ddl::TableDefault::Set(charset) => Some(charset),
+        ddl::TableDefault::Unchanged => {
+            metadata.generation_mark(database_id, &name, GenerationMark::TableCharset)?
+        }
+        ddl::TableDefault::Unknown => None,
     };
     let default_known = known.is_some();
     let charset = match known {
@@ -3454,8 +3481,11 @@ fn evolve_for_statement(
     statement_position: &str,
 ) -> Result<Result<(), StoreError>, CdcError> {
     let charset = match ddl::table_default_charset(statement) {
-        Some(charset) => Some(charset),
-        None => metadata.generation_mark(database_id, table_name, GenerationMark::TableCharset)?,
+        ddl::TableDefault::Set(charset) => Some(charset),
+        ddl::TableDefault::Unchanged => {
+            metadata.generation_mark(database_id, table_name, GenerationMark::TableCharset)?
+        }
+        ddl::TableDefault::Unknown => None,
     };
     let mut marks = vec![(GenerationMark::StatementPosition, statement_position)];
     if let Some(charset) = charset.as_deref() {
@@ -3604,8 +3634,11 @@ fn truncate_target(
     let schema = target.source.table_schema_with_version(version)?;
     // Emptying the table changes nothing of its default character set,
     // which the new generation carries on.
-    let charset =
-        metadata.generation_mark(database_id, &target.source.name, GenerationMark::TableCharset)?;
+    let charset = metadata.generation_mark(
+        database_id,
+        &target.source.name,
+        GenerationMark::TableCharset,
+    )?;
     let marks = charset
         .as_deref()
         .map(|charset| (GenerationMark::TableCharset, charset))
@@ -5605,7 +5638,7 @@ fn flush_batch(
         (position.carry != durable.carry).then_some(position.carry),
         unfinished.as_ref(),
         &[],
-        &batch.settings,
+        &checkpoint_settings(&batch.settings, database_id, &checkpoint_record),
     )?;
     recovery_point("cdc.after_checkpoint_commit")?;
     phases.checkpoint += synchronized.elapsed();
@@ -5623,6 +5656,20 @@ fn flush_batch(
     };
     *batch = ApplyBatch::default();
     Ok(flushed)
+}
+
+/// What a checkpoint writes beside its position: the settings its
+/// statements established, and that the marks follow the stream to it.
+fn checkpoint_settings(
+    settings: &[(String, String)],
+    database_id: &str,
+    checkpoint: &SnapshotCheckpointRecord,
+) -> Vec<(String, String)> {
+    settings
+        .iter()
+        .cloned()
+        .chain([MetaStore::marks_followed_entry(database_id, checkpoint)])
+        .collect()
 }
 
 /// A crash-consistency boundary on the apply path. In a build with

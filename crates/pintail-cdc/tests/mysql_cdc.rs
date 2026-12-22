@@ -2890,6 +2890,13 @@ async fn a_schema_change_read_again_after_it_was_applied_is_not_a_recopy() {
             "2026-12-22T00:00:00Z",
         )
         .expect("register replay source");
+    // The shape the copy fills, recorded first as the copy paths record it.
+    let mut metadata = MetaStore::open(&metadata_path).expect("replay generations");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+    }
+    drop(metadata);
     let snapshot_targets = report
         .tables
         .iter()
@@ -2913,6 +2920,16 @@ async fn a_schema_change_read_again_after_it_was_applied_is_not_a_recopy() {
     )
     .await
     .expect("replay baseline snapshot");
+    // As every copy path does once its copy is done.
+    pintail_cdc::record_table_charset(
+        &pool,
+        &MetaStore::open(&metadata_path).expect("replay marks"),
+        DATABASE_ID,
+        "app",
+        "widgets",
+    )
+    .await
+    .expect("record the copy's default");
     let targets = snapshot
         .targets
         .into_iter()
@@ -2935,10 +2952,7 @@ async fn a_schema_change_read_again_after_it_was_applied_is_not_a_recopy() {
     finite_catch_up(&pool, &metadata_path, &report, targets)
         .await
         .expect("catch up past the change");
-    MetaStore::open(&metadata_path)
-        .expect("rewind state")
-        .commit_cdc_checkpoint(DATABASE_ID, &before, &[], "2026-12-22T00:00:01Z")
-        .expect("rewind the checkpoint");
+    rewind_as_a_crash(&metadata_path, &before);
     let report = probe(&pool, "app").await.expect("probe again");
     let targets = report
         .tables
@@ -3049,10 +3063,7 @@ async fn a_column_swap_read_again_after_it_was_applied_is_not_applied_twice() {
         .schema_history(DATABASE_ID, "widgets")
         .expect("history")
         .len();
-    MetaStore::open(&metadata_path)
-        .expect("rewind state")
-        .commit_cdc_checkpoint(DATABASE_ID, &before, &[], "2026-12-22T00:00:01Z")
-        .expect("rewind the checkpoint");
+    rewind_as_a_crash(&metadata_path, &before);
     let report = probe(&pool, "app").await.expect("probe again");
     let targets = report
         .tables
@@ -3618,6 +3629,26 @@ fn stored_floor(targets: &[CdcTarget]) -> u64 {
         .filter_map(|target| target.store().snapshot().max_row_version())
         .max()
         .unwrap_or(0)
+}
+
+/// Puts the checkpoint back where a death between a schema change and its
+/// checkpoint leaves it. The record that the generation marks follow the
+/// stream is written in the checkpoint's own transaction, so it goes back
+/// with it; a checkpoint moved without it is one another release moved.
+fn rewind_as_a_crash(metadata_path: &Path, before: &pintail_meta::SnapshotCheckpointRecord) {
+    MetaStore::open(metadata_path)
+        .expect("rewind state")
+        .commit_cdc_checkpoint_recording(
+            DATABASE_ID,
+            before,
+            &[],
+            "2026-12-22T00:00:01Z",
+            None,
+            None,
+            &[],
+            &[MetaStore::marks_followed_entry(DATABASE_ID, before)],
+        )
+        .expect("rewind the checkpoint");
 }
 
 async fn finite_catch_up(

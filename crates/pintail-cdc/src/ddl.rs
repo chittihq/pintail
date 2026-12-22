@@ -494,39 +494,223 @@ pub(crate) fn column_statement(statement: &str) -> Option<ColumnStatement> {
     })
 }
 
-/// The table default character set `statement` gives the table, from a
-/// `CONVERT TO CHARACTER SET`, a `[DEFAULT] CHARACTER SET` or `CHARSET`
-/// table option, or a `[DEFAULT] COLLATE` one. The last such clause wins,
-/// as it does at the source.
-pub(crate) fn table_default_charset(statement: &str) -> Option<String> {
-    let readable = readable_ddl(statement);
-    let (_, _, clauses) = alter_table_parts(&readable)?;
-    let mut charset = None;
-    for part in top_level_clauses(clauses.trim().trim_end_matches(';')) {
-        let words = clause_words(part);
-        let words = words.strip_prefix("DEFAULT ").unwrap_or(&words);
-        let after = |prefix: &str| {
-            words
-                .strip_prefix(prefix)
-                .filter(|rest| rest.is_empty() || rest.starts_with([' ', '=']))
-                .and_then(|rest| {
-                    rest.trim_start_matches([' ', '='])
-                        .split_whitespace()
-                        .next()
-                        .map(|name| name.trim_matches(['`', '\'', '"']).to_ascii_lowercase())
-                })
-        };
-        if let Some(name) = after("CONVERT TO CHARACTER SET")
-            .or_else(|| after("CONVERT TO CHARSET"))
-            .or_else(|| after("CHARACTER SET"))
-            .or_else(|| after("CHARSET"))
-        {
-            charset = Some(name);
-        } else if let Some(collation) = after("COLLATE") {
-            charset = collation.split('_').next().map(str::to_owned);
+/// What a statement does to its table's default character set.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TableDefault {
+    /// The statement does not set it.
+    Unchanged,
+    /// The statement sets it to this set.
+    Set(String),
+    /// The statement may set it, and not in a way read here: a table option
+    /// list not read completely, a collation whose set is not plain from
+    /// its name, `CHARACTER SET DEFAULT`.
+    Unknown,
+}
+
+/// Character sets a collation name can begin with, so that the set of a
+/// `COLLATE` option is read from the name only where the name says it.
+const CHARSETS: &[&str] = &[
+    "armscii8", "ascii", "big5", "binary", "cp1250", "cp1251", "cp1256", "cp1257", "cp850",
+    "cp852", "cp866", "cp932", "dec8", "eucjpms", "euckr", "gb18030", "gb2312", "gbk", "geostd8",
+    "greek", "hebrew", "hp8", "keybcs2", "koi8r", "koi8u", "latin1", "latin2", "latin5", "latin7",
+    "macce", "macroman", "sjis", "swe7", "tis620", "ucs2", "ujis", "utf16", "utf16le", "utf32",
+    "utf8", "utf8mb3", "utf8mb4",
+];
+
+/// The set a collation belongs to, where its name begins with one.
+fn collation_charset(collation: &str) -> Option<String> {
+    let collation = collation.to_ascii_lowercase();
+    CHARSETS
+        .iter()
+        .filter(|charset| {
+            collation == **charset
+                || collation
+                    .strip_prefix(**charset)
+                    .is_some_and(|rest| rest.starts_with('_'))
+        })
+        .max_by_key(|charset| charset.len())
+        .map(|charset| (*charset).to_owned())
+}
+
+/// A clause's tokens outside quotes: words, `=`, quoted strings and
+/// parenthesised runs, each one token.
+fn option_tokens(clause: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut characters = clause.chars().peekable();
+    while let Some(&character) = characters.peek() {
+        if character.is_whitespace() {
+            characters.next();
+        } else if character == '=' {
+            characters.next();
+            tokens.push("=".to_owned());
+        } else if matches!(character, '\'' | '"' | '`') {
+            let quote = character;
+            let mut token = String::new();
+            characters.next();
+            loop {
+                let next = characters.next()?;
+                if next == '\\' && quote != '`' {
+                    token.push(characters.next()?);
+                } else if next == quote {
+                    if characters.peek() == Some(&quote) {
+                        characters.next();
+                        token.push(quote);
+                    } else {
+                        break;
+                    }
+                } else {
+                    token.push(next);
+                }
+            }
+            tokens.push(format!("{quote}{token}"));
+        } else if character == '(' {
+            let mut depth = 0_u32;
+            let mut token = String::new();
+            for next in characters.by_ref() {
+                token.push(next);
+                match next {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            tokens.push(token);
+        } else {
+            let mut token = String::new();
+            while let Some(&next) = characters.peek() {
+                if next.is_whitespace() || matches!(next, '=' | '\'' | '"' | '`' | '(') {
+                    break;
+                }
+                token.push(next);
+                characters.next();
+            }
+            tokens.push(token);
         }
     }
-    charset
+    Some(tokens)
+}
+
+/// Clause openings that change columns, indexes or keys rather than
+/// table options; a default never stands in them.
+const COLUMN_CLAUSES: &[&str] = &[
+    "ADD",
+    "DROP",
+    "MODIFY",
+    "CHANGE",
+    "ALTER",
+    "RENAME",
+    "ALGORITHM",
+    "LOCK",
+    "FORCE",
+    "ORDER",
+    "DISABLE",
+    "ENABLE",
+    "DISCARD",
+    "IMPORT",
+    "VALIDATION",
+    "WITH",
+    "WITHOUT",
+];
+
+/// What `statement` does to its table's default character set, from every
+/// form that sets it - `CONVERT TO CHARACTER SET`, `[DEFAULT] CHARACTER
+/// SET`, `CHARSET` and `COLLATE` table options - wherever they stand among
+/// the other options and however they are separated. The last one wins, as
+/// at the source. A table option list that is not read completely makes
+/// the answer [`TableDefault::Unknown`].
+pub(crate) fn table_default_charset(statement: &str) -> TableDefault {
+    let readable = readable_ddl(statement);
+    let Some((_, _, clauses)) = alter_table_parts(&readable) else {
+        return TableDefault::Unchanged;
+    };
+    let mut outcome = TableDefault::Unchanged;
+    for part in top_level_clauses(clauses.trim().trim_end_matches(';')) {
+        let Some(tokens) = option_tokens(part) else {
+            return TableDefault::Unknown;
+        };
+        let upper = tokens
+            .iter()
+            .map(|token| token.to_ascii_uppercase())
+            .collect::<Vec<_>>();
+        let Some(first) = upper.first() else {
+            continue;
+        };
+        if first == "CONVERT" {
+            // CONVERT TO {CHARACTER SET | CHARSET} name [COLLATE name]
+            let name = match upper.get(1..4) {
+                Some([to, character, set])
+                    if to == "TO" && character == "CHARACTER" && set == "SET" =>
+                {
+                    tokens.get(4)
+                }
+                _ => match upper.get(1..3) {
+                    Some([to, charset]) if to == "TO" && charset == "CHARSET" => tokens.get(3),
+                    _ => None,
+                },
+            };
+            outcome = match name.map(|name| unquote(name)) {
+                Some(name) if !name.eq_ignore_ascii_case("default") => TableDefault::Set(name),
+                _ => return TableDefault::Unknown,
+            };
+            continue;
+        }
+        if COLUMN_CLAUSES.contains(&first.as_str()) {
+            continue;
+        }
+        // A table option list: [DEFAULT] name [=] value, any number of them.
+        let mut at = 0;
+        while at < tokens.len() {
+            if upper[at] == "DEFAULT" {
+                at += 1;
+            }
+            let Some(name) = upper.get(at) else {
+                return TableDefault::Unknown;
+            };
+            let (charset_option, collate_option, width) = match name.as_str() {
+                "CHARACTER" if upper.get(at + 1).is_some_and(|word| word == "SET") => {
+                    (true, false, 2)
+                }
+                "CHARSET" => (true, false, 1),
+                "COLLATE" => (false, true, 1),
+                _ => (false, false, 1),
+            };
+            at += width;
+            if upper.get(at).is_some_and(|token| token == "=") {
+                at += 1;
+            }
+            let Some(value) = tokens.get(at) else {
+                return TableDefault::Unknown;
+            };
+            at += 1;
+            let value = unquote(value);
+            if charset_option {
+                if value.eq_ignore_ascii_case("default") {
+                    return TableDefault::Unknown;
+                }
+                outcome = TableDefault::Set(value.to_ascii_lowercase());
+            } else if collate_option {
+                match collation_charset(&value) {
+                    Some(charset) => outcome = TableDefault::Set(charset),
+                    None => return TableDefault::Unknown,
+                }
+            } else if value == "=" {
+                return TableDefault::Unknown;
+            }
+        }
+    }
+    outcome
+}
+
+fn unquote(token: &str) -> String {
+    token
+        .strip_prefix(['\'', '"', '`'])
+        .unwrap_or(token)
+        .to_owned()
 }
 
 /// Whether a clause changes indexes or constraints and no column.
@@ -1045,6 +1229,75 @@ fn table_in_schema(
         parsed.names_tracked_schema = true;
     }
     Ok(Some(table))
+}
+
+#[cfg(test)]
+mod table_default_tests {
+    use super::{TableDefault, table_default_charset};
+
+    #[test]
+    fn every_form_that_sets_a_default_is_read_wherever_it_stands() {
+        let set = |charset: &str| TableDefault::Set(charset.to_owned());
+        for (statement, expected) in [
+            ("ALTER TABLE t DEFAULT CHARACTER SET latin1", set("latin1")),
+            ("ALTER TABLE t CHARACTER SET = latin1", set("latin1")),
+            ("ALTER TABLE t CHARSET=latin1", set("latin1")),
+            ("ALTER TABLE t DEFAULT CHARSET latin1", set("latin1")),
+            (
+                "ALTER TABLE t ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                set("utf8mb4"),
+            ),
+            (
+                "ALTER TABLE t ROW_FORMAT=DYNAMIC DEFAULT COLLATE=latin1_bin",
+                set("latin1"),
+            ),
+            (
+                "ALTER TABLE t COMMENT='a, b' COLLATE utf8mb4_bin",
+                set("utf8mb4"),
+            ),
+            (
+                "ALTER TABLE t ENGINE=InnoDB, DEFAULT CHARSET=latin1",
+                set("latin1"),
+            ),
+            (
+                "ALTER /* tool */ TABLE t ENGINE=InnoDB /* x */ CHARSET latin1",
+                set("latin1"),
+            ),
+            (
+                "ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+                set("utf8mb4"),
+            ),
+            ("ALTER TABLE t CONVERT TO CHARSET latin1", set("latin1")),
+            // The last one wins, as at the source.
+            (
+                "ALTER TABLE t CHARSET latin1 CHARSET utf8mb4",
+                set("utf8mb4"),
+            ),
+            // Not set at all.
+            ("ALTER TABLE t ENGINE=InnoDB", TableDefault::Unchanged),
+            ("ALTER TABLE t ADD INDEX ix (c)", TableDefault::Unchanged),
+            (
+                "ALTER TABLE t MODIFY c VARCHAR(10) CHARACTER SET latin1",
+                TableDefault::Unchanged,
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c TEXT COLLATE latin1_bin",
+                TableDefault::Unchanged,
+            ),
+            // Set, but not in a way that names the set.
+            ("ALTER TABLE t CHARACTER SET DEFAULT", TableDefault::Unknown),
+            (
+                "ALTER TABLE t DEFAULT COLLATE = uca1400_ai_ci",
+                TableDefault::Unknown,
+            ),
+            (
+                "ALTER TABLE t CONVERT TO CHARACTER SET DEFAULT",
+                TableDefault::Unknown,
+            ),
+        ] {
+            assert_eq!(table_default_charset(statement), expected, "{statement}");
+        }
+    }
 }
 
 #[cfg(test)]
