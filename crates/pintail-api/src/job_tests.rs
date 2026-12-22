@@ -867,3 +867,64 @@ async fn a_table_at_rest_does_not_hold_up_the_next() {
         .collect::<Vec<_>>();
     assert_eq!(tried, ["baskets", "basket_lines", "basket_lines"]);
 }
+
+/// The source can come back between a cycle that did not find it and the copy
+/// that would follow. That copy would then hold the slot, and every other
+/// table would wait for it; so it does not start before a cycle has gone on.
+#[tokio::test]
+async fn no_copy_goes_before_the_cycle_that_finds_the_source_again() {
+    let node = Node::new().await;
+    for mode in ["cdc", "polling"] {
+        let id = streaming(&node, mode).await;
+        let metadata = node.metadata();
+        // A cycle that gets as far as the source needs tables to open.
+        let probe = record(&metadata, &id).probe_json.expect("probe");
+        let mut probe = serde_json::from_str::<serde_json::Value>(&probe).expect("JSON");
+        let columns = serde_json::json!([{
+            "id": 1, "name": "id", "mysql_data_type": "bigint",
+            "mysql_column_type": "bigint", "pintail_type": "int64", "nullable": false,
+            "character_set": null, "collation": null, "generated_stored": false,
+            "auto_increment": false, "default_generated": false, "ordinal": 0,
+        }]);
+        for table in probe["tables"].as_array_mut().expect("tables") {
+            table["columns"] = columns.clone();
+        }
+        metadata
+            .refresh_database_probe_json(&id, &probe.to_string(), NOW)
+            .expect("probe");
+        if mode == "cdc" {
+            metadata
+                .insert_snapshot_checkpoint_if_absent(
+                    &id,
+                    "gtid",
+                    Some("3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"),
+                    Some("bin.000001"),
+                    Some(4),
+                    NOW,
+                )
+                .expect("position");
+        }
+        metadata
+            .upsert_snapshot_table(&id, "basket_lines", Some("[\"id\"]"), Some("[\"id\"]"))
+            .expect("register");
+        metadata
+            .fail_table_copy(&id, "basket_lines", "cut short", true)
+            .expect("owe its copy");
+        let copies = || {
+            let runs = metadata.sync_runs(Some(&id), 200).expect("runs");
+            runs.iter().filter(|run| run.kind == "resnapshot").count()
+        };
+        tick(&node, &id, 5).await;
+        assert_eq!(copies(), 0, "{mode}: the source is away");
+        // The outage may be of the stream alone: they get a turn all the same.
+        tick(&node, &id, 55).await;
+        // It starts just after the cycle has let go of the slot.
+        for _ in 0..1_000 {
+            if copies() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(copies(), 1, "{mode}: once in sixty cycles");
+    }
+}

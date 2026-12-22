@@ -418,6 +418,15 @@ fn start_if_due(
     }
 }
 
+/// How a cycle ended, for what comes after it.
+#[derive(Clone, Copy, Default)]
+struct CycleEnd {
+    /// The next cycle should start at once.
+    followed: bool,
+    /// It could not reach its source.
+    source_away: bool,
+}
+
 /// Runs one cycle on a thread and runtime of its own, which hold `claim`
 /// until the cycle has ended, however it ends.
 pub(crate) fn start_cycle(
@@ -437,9 +446,9 @@ pub(crate) fn start_cycle(
                 .enable_all()
                 .build();
             let cycle = supervise_database(&state, &database, claim.signal(), &run_id);
-            let followed = run_job(runtime, cycle).unwrap_or_else(|error| {
+            let ended = run_job(runtime, cycle).unwrap_or_else(|error| {
                 fail_cycle(&state, &database, &run_id, started, error.into());
-                false
+                CycleEnd::default()
             });
             // Deleted or changed while the cycle ran: nothing else will clear
             // what it recorded after the change did.
@@ -447,8 +456,8 @@ pub(crate) fn start_cycle(
                 forget_replication(&database.id);
             }
             drop(claim);
-            after_cycle(&state, &database.id);
-            if followed {
+            after_cycle(&state, &database.id, ended.source_away);
+            if ended.followed {
                 // A supervisor that has shut down is not listening, and
                 // nothing is owed to it.
                 let _ = resume.send(database.id.clone());
@@ -528,7 +537,7 @@ async fn supervise_database(
     database: &DatabaseRecord,
     signal: &JobSignal,
     run_id: &str,
-) -> bool {
+) -> CycleEnd {
     let started = std::time::Instant::now();
     // Derived exactly as run_cycle derives it, so the success path's
     // replication-state write (which insists on cdc|polling) re-persists the
@@ -560,6 +569,8 @@ async fn supervise_database(
         && matches!(result, Some(Ok(_)))
         && !signal.stop().requested()
         && cycle_started.elapsed() >= supervisor_interval();
+    let source_away =
+        matches!(&result, Some(Err(CycleError { unavailable, .. })) if unavailable.is_some());
     match result {
         // The slot was taken mid-cycle. What the cycle had committed stays
         // committed and the rest is read again from the checkpoint; nothing
@@ -589,7 +600,10 @@ async fn supervise_database(
         }
         Some(Err(failure)) => fail_cycle(state, database, run_id, started, failure),
     }
-    followed
+    CycleEnd {
+        followed,
+        source_away,
+    }
 }
 
 /// Records a cycle that reached the source. One that ended by setting a table
@@ -713,19 +727,24 @@ pub(crate) fn report_failed_cycle(
 }
 
 /// What follows every cycle once its job slot is free again.
-fn after_cycle(state: &ApiState, database_id: &str) {
-    // A table CDC quarantined (needs_resync) stays frozen until recopied;
-    // under binlog_row_metadata=MINIMAL that legitimately happens when the
-    // stream falls more than one hidden ALTER behind, so the repair cannot
-    // wait for an operator. The release above is deliberate: the repair
-    // claims the job slot afresh, exactly as the operator endpoint would,
-    // and losing the claim to another claimant in the window costs one
-    // cycle, not correctness.
-    crate::controls::auto_resync_quarantined(state, database_id);
-    // Included tables the catalog lost are never recreated by the stream,
-    // which only adopts tables it sees created; the same non-forced snapshot
-    // an operator would start copies them, on a gap so it cannot loop.
-    crate::upstream::repair_catalog_drift(state, database_id);
+fn after_cycle(state: &ApiState, database_id: &str, source_away: bool) {
+    // Not while the source is away: a copy that then got the slot just as it
+    // came back would keep every other table waiting for its own length. The
+    // cycle that finds the source goes first, and the copies follow it.
+    if !(source_away && OUTAGES.holds_copies(database_id)) {
+        // A table CDC quarantined (needs_resync) stays frozen until recopied;
+        // under binlog_row_metadata=MINIMAL that legitimately happens when the
+        // stream falls more than one hidden ALTER behind, so the repair cannot
+        // wait for an operator. The release above is deliberate: the repair
+        // claims the job slot afresh, exactly as the operator endpoint would,
+        // and losing the claim to another claimant in the window costs one
+        // cycle, not correctness.
+        crate::controls::auto_resync_quarantined(state, database_id);
+        // Included tables the catalog lost are never recreated by the stream,
+        // which only adopts tables it sees created; the same non-forced snapshot
+        // an operator would start copies them, on a gap so it cannot loop.
+        crate::upstream::repair_catalog_drift(state, database_id);
+    }
     if let Err(error) = start_scheduled_if_due(state, database_id) {
         state.publish(ApiEvent::database(
             "backup.schedule.error",

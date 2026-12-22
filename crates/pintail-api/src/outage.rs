@@ -350,6 +350,19 @@ impl Outages {
             .map(|code| pintail_log::Report::abandoned(code).module(module_path!()))
     }
 
+    /// Whether the copies of `database_id` wait for a cycle to find its source
+    /// again. One failed cycle in sixty lets them try all the same: a source
+    /// that answers queries and drops every stream would else never have its
+    /// tables copied.
+    pub(crate) fn holds_copies(&self, database_id: &str) -> bool {
+        self.databases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .open
+            .get(database_id)
+            .is_some_and(|outage| outage.failed_cycles % 60 != 0)
+    }
+
     /// Drops what the last cycle proved, once the tables are to be copied
     /// anew. An outage stays open: a cycle still has to report its end.
     pub(crate) fn unproven(&self, database_id: &str) {
