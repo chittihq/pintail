@@ -89,6 +89,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A background merge no longer brings back an older or deleted row when two
+  writes of a row carry the same version, which polled tables and repairs
+  could produce. A polled cycle after a failed one no longer reuses its
+  version or records its position before the rows are on disk.
 - A MySQL client set to `caching_sha2_password` (for example
   `mysql --default-auth=caching_sha2_password`) can log in: the server
   switches it to that plugin instead of failing the handshake with client
