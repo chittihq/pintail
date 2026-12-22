@@ -2376,12 +2376,67 @@ mod tests {
         );
     }
 
+    /// A polled table of one row at `version`, stored under `directory`.
+    fn polled_table(directory: &std::path::Path, name: &str, version: u64) -> PollTarget {
+        use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, StoredRow, Value};
+        let source = pintail_probe::SourceTable {
+            name: name.to_owned(),
+            engine: Some("InnoDB".to_owned()),
+            estimated_rows: Some(1),
+            rows_are_exact: false,
+            columns: vec![pintail_probe::SourceColumn {
+                id: 1,
+                name: "id".to_owned(),
+                mysql_data_type: "bigint".to_owned(),
+                mysql_column_type: "bigint unsigned".to_owned(),
+                pintail_type: DataType::UInt64,
+                nullable: false,
+                character_set: None,
+                collation: None,
+                generated_stored: false,
+                generation_expression: String::new(),
+                generation_captured: true,
+                extra: String::new(),
+                auto_increment: false,
+                default_value: None,
+                default_generated: false,
+                absent_fill: None,
+                ordinal: 0,
+            }],
+            key: pintail_probe::SourceKey {
+                mode: KeyMode::Primary,
+                index_name: Some("PRIMARY".to_owned()),
+                columns: vec!["id".to_owned()],
+            },
+            unique_keys: Vec::new(),
+            requires_reconciliation: false,
+            foreign_keys: Vec::new(),
+            secondary_indexes: Vec::new(),
+            warnings: Vec::new(),
+            source_column_count: 1,
+        };
+        let mut store = pintail_store::TableStore::open(
+            directory.join(name),
+            source.table_schema().expect("schema"),
+            pintail_store::StoreOptions::default(),
+        )
+        .expect("store");
+        store
+            .ingest_cdc(vec![StoredRow::new(
+                PrimaryKey::new(vec![KeyPart::UInt64(1)]).expect("key"),
+                vec![Value::UInt64(1)],
+                version,
+                false,
+            )])
+            .expect("rows");
+        PollTarget::new(source, store).expect("target")
+    }
+
     /// Of two polled tables one holds rows from a binlog numbered 32768,
     /// above what a poll version can hold: it is marked for a new copy, and
     /// the other goes on to be polled.
     #[test]
     fn a_table_above_the_poll_versions_is_recopied_and_the_others_polled() {
-        use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, StoredRow, Value};
         let directory = tempfile::tempdir().expect("data directory");
         let metadata_path = directory.path().join("pintail-meta.db");
         let state = crate::ApiState::new(
@@ -2403,57 +2458,7 @@ mod tests {
             metadata
                 .complete_snapshot_table("db-1", name)
                 .expect("complete");
-            let source = pintail_probe::SourceTable {
-                name: name.to_owned(),
-                engine: Some("InnoDB".to_owned()),
-                estimated_rows: Some(1),
-                rows_are_exact: false,
-                columns: vec![pintail_probe::SourceColumn {
-                    id: 1,
-                    name: "id".to_owned(),
-                    mysql_data_type: "bigint".to_owned(),
-                    mysql_column_type: "bigint unsigned".to_owned(),
-                    pintail_type: DataType::UInt64,
-                    nullable: false,
-                    character_set: None,
-                    collation: None,
-                    generated_stored: false,
-                    generation_expression: String::new(),
-                    generation_captured: true,
-                    extra: String::new(),
-                    auto_increment: false,
-                    default_value: None,
-                    default_generated: false,
-                    absent_fill: None,
-                    ordinal: 0,
-                }],
-                key: pintail_probe::SourceKey {
-                    mode: KeyMode::Primary,
-                    index_name: Some("PRIMARY".to_owned()),
-                    columns: vec!["id".to_owned()],
-                },
-                unique_keys: Vec::new(),
-                requires_reconciliation: false,
-                foreign_keys: Vec::new(),
-                secondary_indexes: Vec::new(),
-                warnings: Vec::new(),
-                source_column_count: 1,
-            };
-            let mut store = pintail_store::TableStore::open(
-                directory.path().join(name),
-                source.table_schema().expect("schema"),
-                pintail_store::StoreOptions::default(),
-            )
-            .expect("store");
-            store
-                .ingest_cdc(vec![StoredRow::new(
-                    PrimaryKey::new(vec![KeyPart::UInt64(1)]).expect("key"),
-                    vec![Value::UInt64(1)],
-                    version,
-                    false,
-                )])
-                .expect("rows");
-            PollTarget::new(source, store).expect("target")
+            polled_table(directory.path(), name, version)
         };
         let targets = vec![
             target("audit", 32_768 << 48),
