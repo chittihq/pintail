@@ -91,6 +91,20 @@ pub(crate) fn statement_left(
     let read = ddl::column_statement(statement)
         .ok_or_else(|| "the statement cannot be read clause by clause".to_owned())?;
     for operation in &read.operations {
+        if let AlterTableOperation::AddColumn { column_def, .. } = operation
+            && tracked
+                .columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(&column_def.name.value))
+        {
+            // Dropped and added again, or renamed away and added again: the
+            // stable ID follows the name, and the old values would come back
+            // under the new column.
+            return Err(format!(
+                "the statement adds a column {} under a name the table already had",
+                column_def.name.value
+            ));
+        }
         apply(&mut slots, operation)?;
     }
     if let Some(charset) = &read.converted_to {
@@ -347,8 +361,22 @@ fn compare(
                 ..
             } => kept_differs(kept, column, converted_to.as_deref()),
             Slot::Declared {
-                data_type, options, ..
-            } => declared_differs(column, data_type, options, tracked, context),
+                data_type,
+                options,
+                original,
+                ..
+            } => declared_differs(
+                column,
+                (data_type, options),
+                original.as_deref().and_then(|original| {
+                    tracked
+                        .columns
+                        .iter()
+                        .find(|column| column.name.eq_ignore_ascii_case(original))
+                }),
+                tracked,
+                context,
+            ),
         };
         if let Some(detail) = differs {
             return Err(moved_on(format!("column {name} {detail}")));
@@ -384,8 +412,10 @@ fn kept_differs(
     if let Some(charset) = converted_to
         && text_family(&kept.mysql_data_type)
     {
-        // A conversion re-describes the column: its character set, and the
-        // size of a text type that has to hold the wider encoding.
+        // A conversion re-describes the column's character set, and moves a
+        // TEXT type up one size when the wider encoding needs it. Every
+        // other part of the declaration - length, ENUM and SET members in
+        // their order - is the column's own and must be what it was.
         if !probed
             .character_set
             .as_deref()
@@ -393,13 +423,34 @@ fn kept_differs(
         {
             return Some("is not in the character set the statement converted to".to_owned());
         }
-        return (!text_family(&probed.mysql_data_type))
-            .then(|| "is no longer a text column".to_owned());
+        let size = |data_type: &str| {
+            TEXT_SIZES
+                .iter()
+                .position(|size| size.eq_ignore_ascii_case(data_type))
+        };
+        let kept_declaration = match (size(&kept.mysql_data_type), size(&probed.mysql_data_type)) {
+            (Some(before), Some(after)) => after == before || after == before + 1,
+            (None, None) => {
+                same(&kept.mysql_data_type, &probed.mysql_data_type)
+                    && same(&kept.mysql_column_type, &probed.mysql_column_type)
+            }
+            _ => false,
+        };
+        return (!kept_declaration).then(|| format!("is declared {}", probed.mysql_column_type));
     }
-    if !same(&kept.mysql_data_type, &probed.mysql_data_type)
-        || !same(&kept.mysql_column_type, &probed.mysql_column_type)
-        || kept.pintail_type != probed.pintail_type
-    {
+    // The same declaration may be spelled with or without an integer's
+    // display width; read both where the reading is known.
+    let same_type = match (
+        TypeTerms::read(&kept.mysql_column_type),
+        TypeTerms::read(&probed.mysql_column_type),
+    ) {
+        (Some(left), Some(right)) => left.same_type(&right),
+        _ => {
+            same(&kept.mysql_data_type, &probed.mysql_data_type)
+                && same(&kept.mysql_column_type, &probed.mysql_column_type)
+        }
+    };
+    if !same_type || kept.pintail_type != probed.pintail_type {
         return Some(format!("is declared {}", probed.mysql_column_type));
     }
     if !same_option(&kept.character_set, &probed.character_set)
@@ -413,8 +464,8 @@ fn kept_differs(
 /// How a column the statement declares differs from the declaration.
 fn declared_differs(
     probed: &SourceColumn,
-    data_type: &str,
-    options: &[ColumnOptionDef],
+    (data_type, options): (&str, &[ColumnOptionDef]),
+    before: Option<&SourceColumn>,
     tracked: &SourceTable,
     context: &Context<'_>,
 ) -> Option<String> {
@@ -452,11 +503,21 @@ fn declared_differs(
             ),
             _ => None,
         });
-        let expected = declared
-            .charset
-            .clone()
-            .or(named)
-            .or_else(|| context.table_charset.map(str::to_owned));
+        let explicit = declared.charset.clone().or(named);
+        // Without one the column takes the table's default as it was when
+        // the statement ran, which only the source's current default stands
+        // in for. A later default change would make the two agree on the
+        // wrong set, so a column the table already had must also keep the
+        // set it was tracked in.
+        if explicit.is_none()
+            && let Some(before) = before
+            && !before.character_set.as_deref().zip(probed.character_set.as_deref()).is_some_and(
+                |(before, probed)| same_charset(before, probed),
+            )
+        {
+            return Some("is in another character set than before".to_owned());
+        }
+        let expected = explicit.or_else(|| context.table_charset.map(str::to_owned));
         let Some(expected) = expected else {
             return Some("takes a character set not known here".to_owned());
         };
@@ -494,6 +555,9 @@ fn declared_differs(
 }
 
 
+
+/// The `TEXT` types from smallest to largest.
+const TEXT_SIZES: [&str; 4] = ["tinytext", "text", "mediumtext", "longtext"];
 
 fn same_charset(left: &str, right: &str) -> bool {
     let canonical = |name: &str| {
