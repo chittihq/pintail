@@ -120,6 +120,38 @@ th[role=button]:hover{color:var(--ink)}
 </section>
 
 <section>
+  <h2>0.1.8 &mdash; what changed in speed since 0.1.8-rc2</h2>
+  <p>Each row was measured before and after its own change on one machine, so rows do not add up and do not compare with each other. &ldquo;0.1.8&rdquo; marks a change made after the last candidate.</p>
+  <div class="scroller"><table id="changes">
+    <thead><tr><th class="q">Change</th><th>Before</th><th>After</th><th>Measured</th><th>Source</th></tr></thead>
+    <tbody>
+      <tr><th class="q">Decimal products under an aggregate (TPC-H Q1)</th><td>3,353 ms</td><td><span class="ms">136 ms</span></td><td>rc5; SF1, 16 vCPU</td><td>tpch-sf1-xlarge.md</td></tr>
+      <tr><th class="q"><code>AND</code>/<code>OR</code> filters as packed masks (TPC-H Q7)</th><td>853 ms</td><td><span class="ms">278 ms</span></td><td>0.1.8; SF1, 8 vCPU</td><td>packed-truth-filters.md</td></tr>
+      <tr><th class="q">The condition an <code>OR</code> implies for each joined table (Q7)</th><td>314 ms</td><td><span class="ms">43 ms</span></td><td>0.1.8; SF1, 8 vCPU</td><td>or-implied-filters.md</td></tr>
+      <tr><th class="q">A join&rsquo;s keys handed to the scan on its other side (Q8)</th><td>198 ms</td><td><span class="ms">54 ms</span></td><td>0.1.8; SF1, 8 vCPU</td><td>probe-membership.md</td></tr>
+      <tr><th class="q">A join whose build side is empty (Q9 shape)</th><td>811 ms</td><td><span class="ms">444 ms</span></td><td>0.1.8; SF1, 8 vCPU</td><td>join-empty-build.md</td></tr>
+      <tr><th class="q"><code>col = (SELECT &hellip;)</code> applied by the scan</th><td>190 ms</td><td><span class="ms">2 ms</span></td><td>0.1.8; 3M rows, 8 vCPU</td><td>CHANGELOG</td></tr>
+      <tr><th class="q">Range count on a DECIMAL column against a decimal literal</th><td>3.7 s</td><td><span class="ms">6 ms</span></td><td>rc4; 20M rows</td><td>decimal-literal-filters.md</td></tr>
+      <tr><th class="q">First 100 rows from a moment, in time order</th><td>185 ms</td><td><span class="ms">33 ms</span></td><td>rc4</td><td>limited-sort-ordered-input.md</td></tr>
+      <tr><th class="q">Join on a DECIMAL range, no equality</th><td>8,436 ms</td><td><span class="ms">12.4 ms</span></td><td>rc4; 3,000 rows a side</td><td>inequality-join-search.md</td></tr>
+      <tr><th class="q"><code>GROUP_CONCAT</code> over 150,000 groups</th><td>1,651 ms</td><td><span class="ms">489 ms</span></td><td>rc4; in process</td><td>per-row-lanes.md</td></tr>
+      <tr><th class="q"><code>SUM(DISTINCT)</code> per group</th><td>606 ms</td><td><span class="ms">299 ms</span></td><td>rc4; in process</td><td>per-row-lanes.md</td></tr>
+      <tr><th class="q">TIME functions of a TIME column</th><td>1,281 ms</td><td><span class="ms">798 ms</span></td><td>rc4; in process</td><td>per-row-lanes.md</td></tr>
+      <tr><th class="q"><code>EXISTS</code> over an aggregate, per outer row</th><td>4.9 s</td><td><span class="ms">0.23 s</span></td><td>rc3; one corpus case</td><td>CHANGELOG</td></tr>
+      <tr><th class="q">First copy of a 20.7M-row table</th><td>60.2 s</td><td><span class="ms">32.0 s</span></td><td>rc3; 8 vCPU</td><td>ingest-overhead.md</td></tr>
+      <tr><th class="q">Replication lag under light writes, median</th><td>2.5 s</td><td><span class="ms">4 ms</span></td><td>rc3</td><td>CHANGELOG</td></tr>
+      <tr><th class="q"><code>LEFT JOIN</code> counted per left row, two left rows kept</th><td>4.6 ms</td><td><span class="ms behind">74.0 ms</span></td><td>slower since rc3</td><td>corpus-rc2-to-0.1.8.md</td></tr>
+      <tr><th class="q"><code>LEFT JOIN</code> counted per left row, all rows</th><td>84.3 ms</td><td><span class="ms behind">181.8 ms</span></td><td>slower since rc3</td><td>corpus-rc2-to-0.1.8.md</td></tr>
+      <tr><th class="q"><code>UNION</code> of one text column, 100,000 rows a branch</th><td>6.6 ms</td><td><span class="ms behind">19.2 ms</span></td><td>slower since rc3</td><td>corpus-rc2-to-0.1.8.md</td></tr>
+    </tbody>
+  </table></div>
+  <div class="note">
+    <p><b>Slower, not only faster.</b> The first two slower rows read the whole right side to decide whether to count it by key, decline, and then run the join. The third copies a text column once per branch, so that an ENUM reads as text above a <code>UNION</code>, as in MySQL.</p>
+    <p id="preliminary"><b>Preliminary, from dev before the release.</b> At commit <code>3f054605</code> the corpus holds 4,438 cases. None of Pintail&rsquo;s answers differs from MySQL&rsquo;s at the fixture&rsquo;s own size, and 4 do at scale 10,000: two are valid choices among tied rows, two are real and the same in 0.1.7. On one box, the 1,287 statements that had read slower than 0.1.8-rc2 took 118.1&nbsp;s against 120.1&nbsp;s for 0.1.8-rc2. The 0.1.8 column and corpus run come from the release commit.</p>
+  </div>
+</section>
+
+<section>
   <h2>Oracle corpus &mdash; extended coverage</h2>
   <p>The differential corpus is a correctness suite, not a speed benchmark: <span data-n="latest.cases">2,749</span> cases built to be semantically hostile. It measures what MySQL-exact semantics cost. In the latest run the first block covers the <span data-n="latest.both">2,676</span> cases Pintail and MySQL both answer; the three-engine block covers the <span data-n="latest.three">1,725</span> all three answer.</p>
   <div class="scroller"><table id="corpus"></table></div>
