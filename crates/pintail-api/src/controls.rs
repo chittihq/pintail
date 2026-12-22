@@ -48,7 +48,8 @@ pub(crate) async fn resync(
     principal.require_operator()?;
     principal.authorize_database(&database_id)?;
     crate::databases::load_database(&state, &principal, &database_id)?;
-    require_table(&state, &database_id, &table_name)?;
+    // As the catalog spells it: everything below is recorded by name.
+    let table_name = require_table(&state, &database_id, &table_name)?;
     state.require_replicated(&database_id, "a table resnapshot")?;
     let signal = state
         .acquire_operator_job(
@@ -1187,7 +1188,12 @@ fn table_for_pause(
         .ok_or_else(|| ApiError::not_found("table does not exist"))
 }
 
-fn require_table(state: &ApiState, database_id: &str, table_name: &str) -> Result<(), ApiError> {
+/// The catalog's own spelling of `table_name`.
+fn require_table(
+    state: &ApiState,
+    database_id: &str,
+    table_name: &str,
+) -> Result<String, ApiError> {
     let metadata = state.metadata()?;
     if metadata
         .database(database_id)
@@ -1196,16 +1202,13 @@ fn require_table(state: &ApiState, database_id: &str, table_name: &str) -> Resul
     {
         return Err(ApiError::not_found("database does not exist"));
     }
-    if metadata
+    metadata
         .tables(database_id)
         .map_err(ApiError::internal)?
-        .iter()
-        .any(|table| table.name.eq_ignore_ascii_case(table_name))
-    {
-        Ok(())
-    } else {
-        Err(ApiError::not_found("table does not exist"))
-    }
+        .into_iter()
+        .map(|table| table.name)
+        .find(|name| name.eq_ignore_ascii_case(table_name))
+        .ok_or_else(|| ApiError::not_found("table does not exist"))
 }
 
 /// Re-probes the source and persists the fresh report before a repair job
@@ -1252,4 +1255,45 @@ fn duration_ms(started: Instant) -> u64 {
 
 fn display(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod resync_tests {
+    use crate::{events::ApiEvent, test_support::Node};
+
+    /// The endpoint takes a table's name in any letter case. The progress a
+    /// copy draws is kept under the source's spelling, and a copy that is cut
+    /// short has to take that one down.
+    #[tokio::test]
+    async fn a_resync_in_another_letter_case_takes_its_progress_down() {
+        let node = Node::new().await;
+        let id = node.database(&node.admin, "shop").await;
+        let dsn = node
+            .state
+            .encrypt_dsn("mysql://pintail:secret@127.0.0.1:1/shop")
+            .expect("a source nobody listens at");
+        let metadata = node.metadata();
+        metadata
+            .upsert_database(&id, "shop", &dsn, "2026-07-30T00:00:00Z")
+            .expect("database");
+        metadata
+            .upsert_snapshot_table(&id, "Orders", Some("[\"id\"]"), Some("[\"id\"]"))
+            .expect("register");
+        node.state.publish(ApiEvent {
+            table: Some("Orders".to_owned()),
+            rows: Some(10),
+            ..ApiEvent::database("resnapshot.progress", &id, "copying")
+        });
+        assert!(node.state.table_progress(&id, "Orders").is_some());
+        let path = format!("/api/databases/{id}/tables/orders/resync");
+        let (status, accepted) = node.call("POST", &path, Some(&node.admin), None).await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{accepted}");
+        assert_eq!(accepted["table"], "Orders");
+        let started = std::time::Instant::now();
+        while node.state.job_holder(&id).is_some() {
+            assert!(started.elapsed().as_secs() < 30, "the copy never ended");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(node.state.table_progress(&id, "Orders").is_none());
+    }
 }
