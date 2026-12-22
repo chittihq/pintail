@@ -3469,6 +3469,106 @@ async fn a_table_an_older_release_copied_is_marked_when_the_stream_starts() {
     );
 }
 
+/// Another release that ran the stream moved the checkpoint and not the
+/// marks: the stream that starts after it drops what they recorded, and
+/// marks the tables afresh.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn marks_another_release_did_not_follow_are_dropped_when_the_stream_starts() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%';\
+             CREATE TABLE widgets (id BIGINT PRIMARY KEY, v INT NULL);\
+             INSERT INTO widgets VALUES (1,5);",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("gap DSN"));
+    let report = probe(&pool, "app").await.expect("probe gap source");
+    let workspace = tempfile::tempdir().expect("gap workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    MetaStore::open(&metadata_path)
+        .expect("gap metadata")
+        .upsert_database(
+            DATABASE_ID,
+            "app",
+            mysql.dsn().as_bytes(),
+            "2026-12-22T00:00:00Z",
+        )
+        .expect("register gap source");
+    let snapshot_targets = report
+        .tables
+        .iter()
+        .map(|source| {
+            let store = TableStore::open(
+                workspace.path().join(&source.name),
+                source.table_schema().expect("gap table schema"),
+                StoreOptions::default(),
+            )
+            .expect("gap table store");
+            SnapshotTarget::new(source.clone(), store).expect("gap snapshot target")
+        })
+        .collect();
+    let snapshot = run_snapshot(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        snapshot_targets,
+        SnapshotOptions::default(),
+    )
+    .await
+    .expect("gap baseline snapshot");
+    let mut metadata = MetaStore::open(&metadata_path).expect("gap marks");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+    }
+    // A mark this release wrote, followed to a checkpoint another release
+    // has since moved past.
+    metadata
+        .set_generation_mark(
+            DATABASE_ID,
+            "widgets",
+            pintail_meta::GenerationMark::TableCharset,
+            "stale",
+        )
+        .expect("a mark");
+    metadata
+        .set_setting(
+            &format!("schema_marks_followed:{DATABASE_ID}"),
+            "a checkpoint another release moved past",
+        )
+        .expect("followed elsewhere");
+    drop(metadata);
+    let targets = snapshot
+        .targets
+        .into_iter()
+        .map(|target| {
+            let source = target.source().clone();
+            CdcTarget::new(source, target.into_store()).expect("gap CDC target")
+        })
+        .collect::<Vec<_>>();
+    finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("start after the gap");
+    let mark = MetaStore::open(&metadata_path)
+        .expect("gap outcome")
+        .generation_mark(
+            DATABASE_ID,
+            "widgets",
+            pintail_meta::GenerationMark::TableCharset,
+        )
+        .expect("read the mark");
+    assert_ne!(
+        mark.as_deref(),
+        Some("stale"),
+        "a mark from before the gap still counts"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]
