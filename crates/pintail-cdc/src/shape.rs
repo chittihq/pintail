@@ -519,11 +519,6 @@ fn declared_differs(
             _ => None,
         });
         let explicit = declared.charset.clone().or(named);
-        // Without one the column takes the table's default as it was when
-        // the statement ran, which only the source's current default stands
-        // in for. A later default change would make the two agree on the
-        // wrong set, so a column the table already had must also keep the
-        // set it was tracked in.
         // A column declared without a set takes the table's default as it
         // was when the statement ran. Only a default recorded as of the
         // statement says what that was; the source's current one may come
