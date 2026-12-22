@@ -39,9 +39,12 @@
 //! words and hashes. No statement text, database, table or column name, or
 //! key reaches it; those stay in the local log. The code (and a coarse kind)
 //! is the event's fingerprint, so one cause is one issue however many
-//! tables or statements it strikes. Logtail, the operator's own log
-//! shipping, receives the full lines.
+//! tables or statements it strikes. Repeats are held back per cause and
+//! affected resource, by its hash, so one database's outage does not hide
+//! another's; a ceiling on events per minute bounds the total. Logtail, the
+//! operator's own log shipping, receives the full lines.
 
+mod limiter;
 mod sentry;
 
 use std::{
@@ -366,7 +369,7 @@ fn export_forever(config: &Config, receiver: &Receiver<Event>) {
     };
 
     let mut batch: Vec<Event> = Vec::with_capacity(BATCH_SIZE);
-    let mut limiter = crate::sentry::Limiter::default();
+    let mut limiter = crate::limiter::Limiter::default();
     loop {
         // A fatal event short-circuits the batch: its sender is blocked
         // waiting, and the process may not survive to the next tick.
@@ -379,9 +382,9 @@ fn export_forever(config: &Config, receiver: &Receiver<Event>) {
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if !batch.is_empty() {
-                    runtime.block_on(flush(config, &client, &mut batch, &mut limiter));
-                }
+                // Also with nothing to send: the limiter may have a count of
+                // what it held back to report.
+                runtime.block_on(flush(config, &client, &mut batch, &mut limiter));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 runtime.block_on(flush(config, &client, &mut batch, &mut limiter));
@@ -396,13 +399,12 @@ async fn flush(
     config: &Config,
     client: &reqwest::Client,
     batch: &mut Vec<Event>,
-    limiter: &mut crate::sentry::Limiter,
+    limiter: &mut crate::limiter::Limiter,
 ) {
-    if batch.is_empty() {
-        return;
-    }
     let environment = environment();
-    if let (Some(endpoint), Some(token)) = (&config.logtail_endpoint, &config.logtail_token) {
+    if !batch.is_empty()
+        && let (Some(endpoint), Some(token)) = (&config.logtail_endpoint, &config.logtail_token)
+    {
         let lines = batch
             .iter()
             .map(|event| {
@@ -438,20 +440,23 @@ async fn flush(
             let Some(suppressed) = limiter.admit(event, std::time::Instant::now()) else {
                 continue;
             };
-            let body = crate::sentry::envelope(event, &config.context, &environment, suppressed);
-            let sent = client
-                .post(dsn.envelope_url())
-                .header("X-Sentry-Auth", dsn.auth_header())
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-sentry-envelope",
-                )
-                .body(body)
-                .send()
-                .await;
-            if let Err(error) = sent {
-                eprintln!("pintail telemetry: sentry delivery failed: {error}");
-            }
+            deliver(config, client, dsn, event, &environment, suppressed).await;
+        }
+        if let Some(report) = limiter.lost(std::time::Instant::now()) {
+            // On stderr as well, and not through pintail_log, which would
+            // re-enter this exporter.
+            eprintln!("pintail telemetry: {}", report.forwarded_text());
+            let event = Event {
+                id: identifier(),
+                at: Utc::now(),
+                level: report.level(),
+                message: String::new(),
+                backtrace: None,
+                fatal: false,
+                report: Some(report),
+                delivered: None,
+            };
+            deliver(config, client, dsn, &event, &environment, 0).await;
         }
     }
 
@@ -459,6 +464,35 @@ async fn flush(
         if let Some(acknowledged) = event.delivered {
             let _ = acknowledged.try_send(());
         }
+    }
+}
+
+/// Sends one event to Sentry.
+async fn deliver(
+    config: &Config,
+    client: &reqwest::Client,
+    dsn: &Dsn,
+    event: &Event,
+    environment: &str,
+    suppressed: u64,
+) {
+    let sent = client
+        .post(dsn.envelope_url())
+        .header("X-Sentry-Auth", dsn.auth_header())
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-sentry-envelope",
+        )
+        .body(crate::sentry::envelope(
+            event,
+            &config.context,
+            environment,
+            suppressed,
+        ))
+        .send()
+        .await;
+    if let Err(error) = sent {
+        eprintln!("pintail telemetry: sentry delivery failed: {error}");
     }
 }
 

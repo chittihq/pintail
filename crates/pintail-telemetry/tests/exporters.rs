@@ -11,7 +11,7 @@
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{TcpListener, TcpStream},
-    sync::mpsc::{Sender, channel},
+    sync::mpsc::{Receiver, Sender, channel},
     time::Duration,
 };
 
@@ -82,6 +82,53 @@ fn serve_once(stream: &TcpStream) -> Option<Captured> {
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
     })
+}
+
+/// The JSON event inside a captured envelope.
+fn sentry_event(captured: &Captured) -> serde_json::Value {
+    let event = captured.body.lines().nth(2).expect("an event item");
+    serde_json::from_str(event).expect("the event is JSON")
+}
+
+/// Two databases interrupted at once file two events under one fingerprint,
+/// and both recoveries follow, with neither database named.
+fn two_databases_losing_their_source_are_told_apart(sentry: &Receiver<Captured>) {
+    const DATABASES: [&str; 2] = ["db_storefront", "db_warehouse"];
+    for database in DATABASES {
+        pintail_log::Report::new(pintail_log::WARN, "cdc.reconnect", "source unavailable")
+            .hashed("database", database)
+            .emit(&format!("source unavailable db={database}"));
+    }
+    for database in DATABASES {
+        pintail_log::Report::recovered("cdc.reconnect", Duration::from_secs(4))
+            .hashed("database", database)
+            .emit(&format!("recovered db={database}"));
+    }
+    let received = (0..4)
+        .map(|n| {
+            sentry
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("sentry received {n} of 4 events"))
+        })
+        .collect::<Vec<_>>();
+    let events = received.iter().map(sentry_event).collect::<Vec<_>>();
+    for (event, fingerprint) in events.iter().zip([
+        serde_json::json!(["cdc.reconnect"]),
+        serde_json::json!(["cdc.reconnect"]),
+        serde_json::json!(["cdc.reconnect", "recovered"]),
+        serde_json::json!(["cdc.reconnect", "recovered"]),
+    ]) {
+        assert_eq!(event["fingerprint"], fingerprint);
+    }
+    let hash = |event: &serde_json::Value| event["extra"]["database"].clone();
+    assert_ne!(hash(&events[0]), hash(&events[1]));
+    assert_eq!(hash(&events[0]), hash(&events[2]));
+    assert_eq!(hash(&events[1]), hash(&events[3]));
+    for captured in &received {
+        for database in DATABASES {
+            assert!(!captured.body.contains(database), "{}", captured.body);
+        }
+    }
 }
 
 /// Everything is driven through one test: `init` reads the environment once
@@ -161,6 +208,8 @@ fn errors_and_panics_reach_both_exporters_with_a_stack_trace() {
         envelope.body,
     );
     assert!(envelope.body.contains("\"environment\":\"test-suite\""));
+
+    two_databases_losing_their_source_are_told_apart(&sentry_rx);
 
     // The crash path. A panic on another thread must produce a fatal event
     // carrying real frames, and must be delivered before the panic returns.

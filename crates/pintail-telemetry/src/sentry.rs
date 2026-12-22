@@ -5,10 +5,7 @@
 //! codebase does not use - while its cost is a dependency tree in the process
 //! that has to stay running when everything else is failing.
 
-use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
-    time::{Duration, Instant},
-};
+use std::collections::BTreeMap;
 
 use crate::Event;
 
@@ -139,54 +136,6 @@ pub(crate) fn forwarded(event: &Event) -> bool {
     event.fatal || event.report.is_some() || event.level == pintail_log::ERROR
 }
 
-/// How often one cause may send an error event. Repeats in between are
-/// counted, and the next event that is sent carries the count.
-const ERROR_INTERVAL: Duration = Duration::from_secs(10);
-
-/// The same for warnings and info: these are counted rather than paged on,
-/// so a client stuck retrying a bad handshake costs one event in ten
-/// minutes, not one per attempt.
-const NOTICE_INTERVAL: Duration = Duration::from_secs(600);
-
-/// Holds back repeats of one cause, keyed by its grouping. A panic is never
-/// held back.
-#[derive(Default)]
-pub(crate) struct Limiter {
-    last: HashMap<Vec<String>, (Instant, u64)>,
-}
-
-impl Limiter {
-    /// Whether `event` is sent now; if so, how many repeats of its cause
-    /// were held back since the last one sent.
-    pub(crate) fn admit(&mut self, event: &Event, now: Instant) -> Option<u64> {
-        let Some(report) = event.report.as_ref().filter(|_| !event.fatal) else {
-            return Some(0);
-        };
-        let interval = if report.level() == pintail_log::ERROR {
-            ERROR_INTERVAL
-        } else {
-            NOTICE_INTERVAL
-        };
-        match self.last.entry(report.grouping()) {
-            Entry::Vacant(entry) => {
-                entry.insert((now, 0));
-                Some(0)
-            }
-            Entry::Occupied(mut entry) => {
-                let (sent, held) = entry.get_mut();
-                if now.duration_since(*sent) < interval {
-                    *held += 1;
-                    None
-                } else {
-                    let suppressed = *held;
-                    *entry.get_mut() = (now, 0);
-                    Some(suppressed)
-                }
-            }
-        }
-    }
-}
-
 /// What an error line without a report is filed as. Its text is the local
 /// log's, so it is withheld rather than guessed safe.
 const WITHHELD: &str = "an error was logged without a report; its text stays in the node's log";
@@ -309,8 +258,8 @@ pub(crate) fn envelope(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dsn, Limiter, envelope, forwarded, parse_backtrace};
-    use crate::Event;
+    use super::{Dsn, envelope, forwarded, parse_backtrace};
+    use crate::{Event, limiter::Limiter};
     use pintail_log::Report;
     use std::{
         collections::BTreeMap,
@@ -364,6 +313,9 @@ mod tests {
             .kind("internal")
             .hashed("statement", "SELECT customer_email FROM orders")
             .hashed("database", "db_7f3a9c"),
+            Report::unclassified("snapshot failed db={} table={}", "pintail_snapshot")
+                .hashed("database", "db_7f3a9c")
+                .hashed("table", "orders"),
             Report::new(pintail_log::WARN, "wire.timeout", "a statement timed out")
                 .field("elapsed_ms", Duration::from_secs(30)),
             Report::new(pintail_log::INFO, "tls.handshake", "a TLS handshake failed")
@@ -372,8 +324,11 @@ mod tests {
                 pintail_log::ERROR,
                 "schema.quarantine",
                 "table quarantined db={} table={}: {reason}",
-            ),
-            Report::recovered("cdc.reconnect", Duration::from_secs(9)),
+            )
+            .hashed("database", "db_7f3a9c")
+            .hashed("table", "orders"),
+            Report::recovered("cdc.reconnect", Duration::from_secs(9))
+                .hashed("database", "db_7f3a9c"),
             Report::unclassified(
                 "cdc reconnect db={database_id} reason={error}",
                 "pintail_cdc",
