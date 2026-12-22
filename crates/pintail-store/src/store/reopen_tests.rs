@@ -356,8 +356,7 @@ fn opens_look_again_at_files_left_alone_for_a_while() {
     std::fs::remove_file(segment_path(scratch.path(), &table, 650)).unwrap();
     open_reader().unwrap();
     segment::age_verifications(&table.manifest.segments);
-    open_reader().unwrap();
-    assert!(open_reader().is_err());
+    assert!((0..2).any(|_| open_reader().is_err()));
 }
 
 /// The directory is replaced by a copy whose segments carry the names, and
@@ -445,4 +444,42 @@ fn a_segments_length_is_known_without_a_look_at_the_file() {
     );
     let table = open(scratch.path());
     assert_eq!(known(&table), on_disk(&table));
+}
+
+/// A table opened less often than its files come due: the ones left alone
+/// longest go first, so the last ones get their turn as the first do.
+#[test]
+fn every_file_of_a_large_table_is_looked_at_in_turn() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut table = open(scratch.path());
+    flush_segments(&mut table, 0, 700, "a");
+    let segments = &table.manifest.segments;
+    let minute = std::time::Duration::from_secs(60);
+    TableSnapshot::open(scratch.path(), schema(1)).unwrap();
+    for _ in 0..4 {
+        segment::age_verifications(segments);
+        TableSnapshot::open(scratch.path(), schema(1)).unwrap();
+        assert!(segment::longest_left_alone(segments).unwrap() < 2 * minute);
+    }
+}
+
+/// Once a read or an open has found a file bad, every open refuses the
+/// table until the file is good again.
+#[test]
+fn a_file_found_bad_is_refused_by_every_open_after() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut table = open(scratch.path());
+    flush_segments(&mut table, 0, 3, "a");
+    let open_reader = || TableSnapshot::open(scratch.path(), schema(1));
+    open_reader().unwrap();
+    let path = segment_path(scratch.path(), &table, 1);
+    let whole = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+    // Nothing has looked: an open passes over it and the scan refuses.
+    assert!(open_reader().unwrap().scan().is_err());
+    for _ in 0..3 {
+        assert!(open_reader().is_err());
+    }
+    std::fs::write(&path, &whole).unwrap();
+    assert_eq!(open_reader().unwrap().scan().unwrap().len(), 6);
 }

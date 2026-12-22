@@ -400,12 +400,12 @@ impl SegmentMeta {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn set_verified(&self, verified: Verified) {
+    fn set_verified(&self, verified: Option<Verified>) {
         *self
             .entry
             .verified
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verified);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = verified;
     }
 
     fn seen(&self) -> Option<&SeenFile> {
@@ -2747,31 +2747,39 @@ const VERIFY_THREADS: usize = 8;
 ///
 /// A file replaced or removed from outside while the lock was held is still
 /// found: by any read of it, since each starts with [`verify`], and by the
-/// opens, each of which looks again at some of the files that none has
-/// looked at for [`LOOK_AGAIN_AFTER`].
+/// opens, each of which looks again at the files left alone for longest,
+/// once that is [`LOOK_AGAIN_AFTER`].
 pub(crate) fn verify_all(
     directory: &Path,
     segments: &[SegmentMeta],
     schema: &TableSchema,
     lineage: Option<u64>,
 ) -> Result<(), StoreError> {
-    let mut again = 0;
-    let unproven = segments
-        .iter()
-        .filter(|meta| {
-            let proven = meta.verified().filter(|known| {
-                lineage.is_some()
+    let now = std::time::Instant::now();
+    let mut unproven = Vec::new();
+    let mut due = Vec::new();
+    for meta in segments {
+        match meta.verified() {
+            Some(known)
+                if lineage.is_some()
                     && known.lineage == lineage
-                    && known.schema_version <= schema.version()
-            });
-            let Some(known) = proven else {
-                return true;
-            };
-            let due = again < LOOKED_AT_AGAIN && known.looked.elapsed() >= LOOK_AGAIN_AFTER;
-            again += usize::from(due);
-            due
-        })
-        .collect::<Vec<_>>();
+                    && known.schema_version <= schema.version() =>
+            {
+                if now.duration_since(known.looked) >= LOOK_AGAIN_AFTER {
+                    due.push((known.looked, meta));
+                }
+            }
+            _ => unproven.push(meta),
+        }
+    }
+    // The ones left alone for longest: taken in the table's order, the
+    // first files of a large table came due again before its last ones had
+    // had their turn, and those were never looked at.
+    if due.len() > LOOKED_AT_AGAIN {
+        due.select_nth_unstable_by_key(LOOKED_AT_AGAIN, |(looked, _)| *looked);
+        due.truncate(LOOKED_AT_AGAIN);
+    }
+    unproven.extend(due.into_iter().map(|(_, meta)| meta));
     let check = |metas: &[&SegmentMeta]| {
         metas
             .iter()
@@ -2803,9 +2811,20 @@ pub(crate) fn age_verifications(segments: &[SegmentMeta]) {
         if let Some(known) = meta.verified()
             && let Some(looked) = known.looked.checked_sub(LOOK_AGAIN_AFTER)
         {
-            meta.set_verified(Verified { looked, ..known });
+            meta.set_verified(Some(Verified { looked, ..known }));
         }
     }
+}
+
+/// How long ago an open looked at the one of `segments` left alone longest.
+#[cfg(test)]
+pub(crate) fn longest_left_alone(segments: &[SegmentMeta]) -> Option<std::time::Duration> {
+    segments
+        .iter()
+        .map(|meta| meta.verified().map(|known| known.looked.elapsed()))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()
 }
 
 /// Files looked at by the threads of this process, by table directory.
@@ -2836,14 +2855,18 @@ fn verify_in(
     {
         // A read knows no lineage and leaves the one an open recorded.
         if lineage.is_some() {
-            meta.set_verified(Verified {
+            meta.set_verified(Some(Verified {
                 lineage,
                 looked,
                 ..known
-            });
+            }));
         }
         return Ok(());
     }
+    // What was known is of another file. Forgotten before this one is read,
+    // so one that is refused stays unproven: every open looks at it, not
+    // only the one that found it.
+    meta.set_verified(None);
     let (footer, footer_offset, header) = read_verified_footer(&path)?;
     if &header[..MAGIC.len()] != MAGIC {
         return Err(corrupt(&path, 0, "invalid segment header"));
@@ -2878,12 +2901,12 @@ fn verify_in(
         });
     }
     if let Some(identity) = identity {
-        meta.set_verified(Verified {
+        meta.set_verified(Some(Verified {
             identity,
             schema_version: schema.version(),
             lineage,
             looked,
-        });
+        }));
     }
     Ok(())
 }
