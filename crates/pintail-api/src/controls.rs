@@ -447,22 +447,18 @@ async fn run_table_resnapshot_job(
     // "polling checkpoint cannot start CDC". Measured: the control-plane gate
     // passes at 138 checks without this and fails four with it.
     let preserved_checkpoint = metadata.snapshot_checkpoint(database_id).map_err(display)?;
-    let table_charset = snapshot::table_charsets(&pool, &database.name)
-        .await
-        .remove(&source.name.to_ascii_lowercase());
     let mut store = snapshot::open_tracked_store(
         &mut metadata,
         database_id,
         &mut source,
         directory,
         true,
-        Some(snapshot::TableCopy {
-            table_charset: table_charset.as_deref(),
-        }),
+        Some(snapshot::TableCopy),
     )?;
     // Drop what is there before recopying, so the snapshot is the table rather
     // than the table merged onto its own stale rows.
     store.reset_for_resnapshot().map_err(display)?;
+    let copied_name = source.name.clone();
     let target = SnapshotTarget::new(source, store).map_err(display)?;
     let metadata_path = state.metadata_path().map_err(display)?.to_path_buf();
     drop(metadata);
@@ -494,6 +490,17 @@ async fn run_table_resnapshot_job(
         message: display(&error),
         source_unavailable: error.source_unavailable(),
     });
+    if snapshot.is_ok() {
+        let metadata = state.metadata().map_err(display)?;
+        snapshot::record_copied_defaults(
+            &pool,
+            &metadata,
+            database_id,
+            &database.name,
+            [copied_name.as_str()],
+        )
+        .await?;
+    }
     pool.disconnect().await.map_err(|error| CopyFailure {
         message: display(&error),
         source_unavailable: pintail_probe::source_unavailable(&error),

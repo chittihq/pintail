@@ -824,7 +824,6 @@ async fn run_snapshot_job(
     let root = data_dir.join("databases").join(database_id).join("tables");
     std::fs::create_dir_all(&root).map_err(display)?;
     let mut targets = Vec::with_capacity(sources.len());
-    let charsets = table_charsets(&pool, &database.name).await;
     if !handed_off {
         metadata
             .begin_resnapshot(database_id, &Utc::now().to_rfc3339())
@@ -839,16 +838,13 @@ async fn run_snapshot_job(
     for source in sources {
         let mut source = source;
         let directory = table_directory(&root, &source.name);
-        let table_charset = charsets.get(&source.name.to_ascii_lowercase()).cloned();
         let mut store = open_tracked_store(
             &mut metadata,
             database_id,
             &mut source,
             directory,
             true,
-            Some(TableCopy {
-                table_charset: table_charset.as_deref(),
-            }),
+            Some(TableCopy),
         )?;
         if handed_off && tracked.contains(&source.name.to_ascii_lowercase()) {
             metadata
@@ -899,12 +895,17 @@ async fn run_snapshot_job(
             "streaming"
         };
         let mut metadata = state.metadata().map_err(display)?;
-        let copied = result
-            .targets
-            .iter()
-            .map(|target| target.source().name.clone())
-            .filter(|name| !failed.iter().any(|failure| &failure.table == name))
+        let copied = copied_names(&result.targets, &failed)
+            .map(str::to_owned)
             .collect::<Vec<_>>();
+        record_copied_defaults(
+            &pool,
+            &metadata,
+            database_id,
+            &database.name,
+            copied.iter().map(String::as_str),
+        )
+        .await?;
         for name in &copied {
             fence_table_after_copy(
                 &metadata,
@@ -943,8 +944,15 @@ async fn run_snapshot_job(
     // belonging to successful copies, before CDC resumes and can create new
     // ones. Failed copies must retain their diagnostic evidence.
     let metadata = state.metadata().map_err(display)?;
-    // The copy set the database's position, and the marks it wrote belong
-    // to it.
+    record_copied_defaults(
+        &pool,
+        &metadata,
+        database_id,
+        &database.name,
+        copied_names(&result.targets, &failed),
+    )
+    .await?;
+    // The copy set the database's position, and the marks belong to it.
     metadata
         .follow_generation_marks(database_id)
         .map_err(display)?;
@@ -1282,7 +1290,7 @@ pub(crate) fn open_tracked_store(
     source: &mut pintail_probe::SourceTable,
     directory: std::path::PathBuf,
     wipe_on_schema_mismatch: bool,
-    copy: Option<TableCopy<'_>>,
+    copy: Option<TableCopy>,
 ) -> Result<pintail_store::TableStore, String> {
     let history = metadata
         .schema_history(database_id, &source.name)
@@ -1378,55 +1386,36 @@ pub(crate) fn open_tracked_store(
     if history.is_empty() && opened.is_ok() {
         pintail_cdc::freeze_first_generation(metadata, database_id, source).map_err(display)?;
     }
-    // The table's default character set as of the copy, beside the shape
-    // the copy fills, for the statements the stream reads after it.
-    // Anything recorded before the copy describes the table as it was; an
-    // unread default leaves none.
-    if opened.is_ok()
-        && let Some(TableCopy { table_charset }) = copy
-    {
+    // Anything recorded before the copy describes the table as it was. The
+    // copy's own default is read once it is done (see
+    // `record_copied_defaults`).
+    if opened.is_ok() && copy.is_some() {
         metadata
             .forget_generation_marks(database_id, &source.name)
             .map_err(display)?;
-        if let Some(charset) = table_charset {
-            pintail_cdc::record_copied_table_charset(metadata, database_id, &source.name, charset)
-                .map_err(display)?;
-        }
     }
     opened
 }
 
-/// A table about to be copied, as opposed to one reconciled in place: what
-/// the copy knows of the source beyond the probe.
+/// A table about to be copied, as opposed to one reconciled in place.
 #[derive(Clone, Copy)]
-pub(crate) struct TableCopy<'a> {
-    /// The table's default character set at the source.
-    pub(crate) table_charset: Option<&'a str>,
-}
+pub(crate) struct TableCopy;
 
-/// Each table's default character set at the source, by lower-cased name.
-pub(crate) async fn table_charsets(
+/// Records each copied table's default character set, read after its copy
+/// so that it is never older than the position the copy reflects.
+pub(crate) async fn record_copied_defaults(
     pool: &mysql_async::Pool,
+    metadata: &pintail_meta::MetaStore,
+    database_id: &str,
     database: &str,
-) -> std::collections::BTreeMap<String, String> {
-    use mysql_async::prelude::Queryable as _;
-    let Ok(mut connection) = pool.get_conn().await else {
-        return std::collections::BTreeMap::new();
-    };
-    let rows: Vec<(String, Option<String>)> = connection
-        .exec(
-            "SELECT TABLE_NAME, TABLE_COLLATION FROM information_schema.TABLES \
-             WHERE TABLE_SCHEMA = ?",
-            (database,),
-        )
-        .await
-        .unwrap_or_default();
-    rows.into_iter()
-        .filter_map(|(name, collation)| {
-            let charset = collation?.split('_').next()?.to_owned();
-            Some((name.to_ascii_lowercase(), charset))
-        })
-        .collect()
+    tables: impl IntoIterator<Item = &str>,
+) -> Result<(), String> {
+    for table in tables {
+        pintail_cdc::record_table_charset(pool, metadata, database_id, database, table)
+            .await
+            .map_err(display)?;
+    }
+    Ok(())
 }
 
 fn open_store_with_history(
@@ -1527,6 +1516,16 @@ fn columns_equivalent(
             };
             comparable(left) == comparable(right)
         })
+}
+
+fn copied_names<'a>(
+    targets: &'a [SnapshotTarget],
+    failed: &'a [pintail_snapshot::TableSnapshotFailure],
+) -> impl Iterator<Item = &'a str> + 'a {
+    targets
+        .iter()
+        .map(|target| target.source().name.as_str())
+        .filter(|name| !failed.iter().any(|failure| failure.table == *name))
 }
 
 pub(crate) fn table_directory(root: &FsPath, table: &str) -> PathBuf {

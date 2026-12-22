@@ -3104,6 +3104,124 @@ async fn a_column_swap_read_again_after_it_was_applied_is_not_applied_twice() {
     );
 }
 
+/// A copy's table default is read once the copy is done, by which time the
+/// source may have moved on: here a text column added under the old
+/// default, a row in it, then a new default and the column converted to it.
+/// Taken as the default the column was added under, the read one would
+/// adopt the column in the wrong set and keep the row's bytes misread
+/// after the conversion.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_default_read_after_the_copy_does_not_judge_statements_before_it() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%';\
+             CREATE TABLE widgets (id BIGINT PRIMARY KEY, v INT NULL) \
+               DEFAULT CHARSET=utf8mb4;\
+             INSERT INTO widgets VALUES (1,5),(2,6);",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("held DSN"));
+    let report = probe(&pool, "app").await.expect("probe held source");
+    let workspace = tempfile::tempdir().expect("held workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    MetaStore::open(&metadata_path)
+        .expect("held metadata")
+        .upsert_database(
+            DATABASE_ID,
+            "app",
+            mysql.dsn().as_bytes(),
+            "2026-12-22T00:00:00Z",
+        )
+        .expect("register held source");
+    // The shape the copy fills, recorded first as the copy paths record it.
+    let mut metadata = MetaStore::open(&metadata_path).expect("held generations");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+    }
+    drop(metadata);
+    let snapshot_targets = report
+        .tables
+        .iter()
+        .map(|source| {
+            let store = TableStore::open(
+                workspace.path().join(&source.name),
+                source.table_schema().expect("held table schema"),
+                StoreOptions::default(),
+            )
+            .expect("held table store");
+            SnapshotTarget::new(source.clone(), store).expect("held snapshot target")
+        })
+        .collect();
+    let snapshot = run_snapshot(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        snapshot_targets,
+        SnapshotOptions::default(),
+    )
+    .await
+    .expect("held baseline snapshot");
+    // The copy is done; the source moves on before its default is read.
+    mysql
+        .query_batch(
+            "ALTER TABLE widgets ADD COLUMN note TEXT NULL;\
+             INSERT INTO widgets VALUES (3, 7, 'caf\u{e9}');\
+             ALTER TABLE widgets DEFAULT CHARSET=latin1;\
+             ALTER TABLE widgets MODIFY note TEXT CHARACTER SET latin1 NULL;",
+        )
+        .expect("held statements");
+    pintail_cdc::record_table_charset(
+        &pool,
+        &MetaStore::open(&metadata_path).expect("held marks"),
+        DATABASE_ID,
+        "app",
+        "widgets",
+    )
+    .await
+    .expect("record the default after the copy");
+    let targets = snapshot
+        .targets
+        .into_iter()
+        .map(|target| {
+            let source = target.source().clone();
+            CdcTarget::new(source, target.into_store()).expect("held CDC target")
+        })
+        .collect::<Vec<_>>();
+    let result = finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("catch up past the statements");
+    let flagged = MetaStore::open(&metadata_path)
+        .expect("held outcome")
+        .tables(DATABASE_ID)
+        .expect("held tables")
+        .into_iter()
+        .any(|table| table.name == "widgets" && table.state == "needs_resync");
+    if flagged {
+        return;
+    }
+    let rows = cdc_target(&result.targets, "widgets")
+        .store()
+        .snapshot()
+        .scan()
+        .expect("held scan");
+    let note = rows
+        .iter()
+        .find(|row| row.values()[0] == Value::Int64(3))
+        .map(|row| row.values()[2].clone());
+    assert_eq!(
+        note,
+        Some(Value::Utf8("caf\u{e9}".to_owned())),
+        "the added column was judged by the default read after it"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]

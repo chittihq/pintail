@@ -3171,9 +3171,14 @@ fn defer_table_default(
 
 /// Records a copied table's default character set at the source with its
 /// latest schema generation. A path that copies a table calls it once the
-/// copy's generation is recorded and before the stream reads past the copy;
-/// without it the table's text redeclarations fall back to the source's
-/// current default.
+/// copy and its generation are recorded; until then the table's text
+/// redeclarations are copied rather than judged.
+///
+/// The default is read after the copy, so it may already reflect a
+/// statement the stream has yet to read. The end of the source's log, read
+/// after it, bounds such statements: the mark counts only for statements
+/// past that end (see [`table_default_as_of`]), and none at all when the end
+/// cannot be read.
 ///
 /// # Errors
 ///
@@ -3185,10 +3190,37 @@ pub async fn record_table_charset(
     database: &str,
     table: &str,
 ) -> Result<(), CdcError> {
-    if let Some(charset) = table_charset(pool, database, table).await {
-        record_copied_table_charset(metadata, database_id, table, &charset)?;
-    }
-    Ok(())
+    let Some(charset) = table_charset(pool, database, table).await else {
+        return Ok(());
+    };
+    let Some(end) = read_source_log_end(pool).await else {
+        return Ok(());
+    };
+    record_copied_table_charset(
+        metadata,
+        database_id,
+        table,
+        &format!("{charset}{READ_BEFORE}{}:{}", end.file, end.pos),
+    )
+}
+
+/// Separates a default read after a copy from the log end read after it.
+const READ_BEFORE: &str = " read before ";
+
+/// The table default a mark gives a statement at `statement_position`. A
+/// default read after a copy may come from a statement between the copy and
+/// the log end read with it, so it counts only past that end; positions in
+/// logs that cannot be ordered against it - renumbered ones - do not count.
+fn table_default_as_of(mark: &str, statement_position: &str) -> Option<String> {
+    let Some((charset, end)) = mark.split_once(READ_BEFORE) else {
+        return Some(mark.to_owned());
+    };
+    let order = |position: &str| {
+        let (file, pos) = position.rsplit_once(':')?;
+        Some((file.len(), file.to_owned(), pos.parse::<u64>().ok()?))
+    };
+    let (statement, end) = (order(statement_position)?, order(end)?);
+    (statement > end).then(|| charset.to_owned())
 }
 
 /// The table's default character set as the source shows it, which a text
@@ -3231,9 +3263,9 @@ async fn refuse_unless_statement_left(
     // statement may already have changed.
     let known = match ddl::table_default_charset(statement) {
         ddl::TableDefault::Set(charset) => Some(charset),
-        ddl::TableDefault::Unchanged => {
-            metadata.generation_mark(database_id, &name, GenerationMark::TableCharset)?
-        }
+        ddl::TableDefault::Unchanged => metadata
+            .generation_mark(database_id, &name, GenerationMark::TableCharset)?
+            .and_then(|mark| table_default_as_of(&mark, statement_position)),
         ddl::TableDefault::Unknown => None,
     };
     let default_known = known.is_some();
@@ -6160,6 +6192,38 @@ fn generated_server_id(database_id: &str) -> u32 {
     let hash = hasher.finish().to_le_bytes();
     let value = u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]);
     value.max(1)
+}
+
+#[cfg(test)]
+mod table_default_as_of_tests {
+    use super::table_default_as_of;
+
+    #[test]
+    fn a_default_read_after_a_copy_counts_only_past_the_log_end_read_with_it() {
+        let mark = "latin1 read before binlog.000012:900";
+        assert_eq!(
+            table_default_as_of("utf8mb4", "binlog.000001:4"),
+            Some("utf8mb4".to_owned())
+        );
+        assert_eq!(table_default_as_of(mark, "binlog.000012:400"), None);
+        assert_eq!(table_default_as_of(mark, "binlog.000012:900"), None);
+        assert_eq!(
+            table_default_as_of(mark, "binlog.000012:901"),
+            Some("latin1".to_owned())
+        );
+        assert_eq!(
+            table_default_as_of(mark, "binlog.000013:4"),
+            Some("latin1".to_owned())
+        );
+        // A log number that outgrew its padding is the later one.
+        assert_eq!(
+            table_default_as_of("latin1 read before binlog.999999:900", "binlog.1000000:4"),
+            Some("latin1".to_owned())
+        );
+        // Renumbered logs start again below the end.
+        assert_eq!(table_default_as_of(mark, "binlog.000001:4"), None);
+        assert_eq!(table_default_as_of(mark, "not a position"), None);
+    }
 }
 
 #[cfg(test)]
