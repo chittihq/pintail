@@ -5,8 +5,8 @@ use axum::{
 };
 use chrono::Utc;
 use mysql_async::prelude::Queryable as _;
-use pintail_meta::{DatabaseRecord, DatabaseUpdate};
-use pintail_probe::{RecommendedMode, probe};
+use pintail_meta::{DatabaseRecord, DatabaseUpdate, MetaStore};
+use pintail_probe::{ProbeReport, RecommendedMode, probe};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -549,6 +549,7 @@ pub(crate) async fn probe_database(
     let pool = crate::dsn::source_pool(&dsn)
         .await
         .map_err(ApiError::bad_request)?;
+    let begun = Utc::now();
     let report = probe(&pool, &record.name)
         .await
         .map_err(ApiError::internal)?;
@@ -578,13 +579,45 @@ pub(crate) async fn probe_database(
         },
     };
     let metadata = state.metadata()?;
-    let encoded =
-        pintail_cdc::live_probe_json(&metadata, &id, &report).map_err(ApiError::internal)?;
-    metadata
-        .update_database_probe(&id, &encoded, effective_mode, &Utc::now().to_rfc3339())
+    store_live_probe(&metadata, &id, report, begun, Some(effective_mode))
         .map_err(ApiError::internal)?;
     crate::snapshot::forget_failed_copies(&id);
     Ok(Json(json))
+}
+
+/// Stores a probe `begun` beside the stream, which can retire a table while
+/// the probe reads the source, or while it is stored. Either way the table
+/// would be listed, and answered from its last rows, until the next probe:
+/// what was retired since is left out, and what is tracked is read in the
+/// transaction that stores the report.
+pub(crate) fn store_live_probe(
+    metadata: &MetaStore,
+    id: &str,
+    mut report: ProbeReport,
+    begun: chrono::DateTime<Utc>,
+    effective_mode: Option<&str>,
+) -> anyhow::Result<()> {
+    let now = Utc::now().to_rfc3339();
+    metadata.rebuild_database_probe_json(id, &now, || {
+        let retired = metadata
+            .tables(id)?
+            .into_iter()
+            .filter(|table| {
+                table.orphaned_at.as_deref().is_some_and(|at| {
+                    chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at >= begun)
+                })
+            })
+            .map(|table| table.name.to_ascii_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        report
+            .tables
+            .retain(|table| !retired.contains(&table.name.to_ascii_lowercase()));
+        let encoded = pintail_cdc::live_probe_json(metadata, id, &report)?;
+        if let Some(mode) = effective_mode {
+            metadata.update_database_probe(id, &encoded, mode, &now)?;
+        }
+        Ok(encoded)
+    })
 }
 
 pub(crate) async fn set_mode(
@@ -765,6 +798,141 @@ mod recovery_tests {
     use pintail_write::{LocalDatabase, WriteOutcome};
 
     use super::*;
+
+    const NOW: &str = "2026-12-22T00:00:00Z";
+
+    /// What a probe of `tables` found.
+    fn found(tables: &[&str]) -> ProbeReport {
+        let table = |name: &&str| {
+            serde_json::json!({
+                "name": name, "engine": "InnoDB", "estimated_rows": 1, "columns": [],
+                "key": {"mode": "primary", "index_name": "PRIMARY", "columns": ["id"]},
+                "unique_keys": [], "requires_reconciliation": false, "foreign_keys": [],
+                "warnings": [],
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "database": "shop",
+            "server": {"version": "8.4.0", "version_comment": "test", "flavor": "mysql"},
+            "variables": {}, "grants": [],
+            "capabilities": {
+                "log_bin": true, "row_binlog": true, "full_row_image": true,
+                "full_row_metadata": true, "replication_grants": true,
+                "global_read_lock": true, "gtid_available": true,
+                "recommended_mode": "cdc", "reasons": [],
+            },
+            "tables": tables.iter().map(table).collect::<Vec<_>>(), "warnings": [],
+        }))
+        .expect("report")
+    }
+
+    /// A live database of two whole tables, `stays` and `dropped`.
+    fn with_two_tables(metadata: &MetaStore) {
+        metadata
+            .upsert_database("db", "shop", b"unused", NOW)
+            .expect("database");
+        metadata.remove_table("db", "dropped").expect("start over");
+        for name in ["stays", "dropped"] {
+            metadata
+                .upsert_snapshot_table("db", name, Some("[\"id\"]"), None)
+                .expect("table");
+            metadata.complete_snapshot_table("db", name).expect("whole");
+        }
+        let before = serde_json::to_string(&found(&["stays", "dropped"])).expect("before");
+        metadata
+            .update_database_probe("db", &before, "cdc", NOW)
+            .expect("stored");
+    }
+
+    fn lists_the_dropped(metadata: &MetaStore) -> bool {
+        let database = metadata.database("db").expect("read").expect("database");
+        database.probe_json.expect("probe").contains("dropped")
+    }
+
+    /// As the stream retires a table whose `DROP` it reads.
+    fn read_the_drop(metadata: &MetaStore) {
+        let now = Utc::now().to_rfc3339();
+        metadata
+            .mark_table_orphaned("db", "dropped", "DROP TABLE dropped", &now)
+            .expect("retire");
+        pintail_cdc::forget_missed_table(metadata, "db", "dropped").expect("forget");
+    }
+
+    /// How often of 300 times the table stayed listed when a probe that
+    /// missed it was stored beside `other`.
+    fn kept_beside(other: impl Fn(&MetaStore) + Sync) -> usize {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("meta.db");
+        let metadata = MetaStore::open(&path).expect("open");
+        (0..300)
+            .filter(|_| {
+                with_two_tables(&metadata);
+                let together = std::sync::Barrier::new(2);
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        let store = MetaStore::open(&path).expect("open");
+                        together.wait();
+                        other(&store);
+                    });
+                    threads.spawn(|| {
+                        let store = MetaStore::open(&path).expect("open");
+                        let begun = Utc::now();
+                        together.wait();
+                        store_live_probe(&store, "db", found(&["stays"]), begun, Some("cdc"))
+                            .expect("store the probe");
+                    });
+                });
+                lists_the_dropped(&metadata)
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_probe_beside_the_stream_keeps_no_table_whose_drop_is_read() {
+        assert_eq!(kept_beside(read_the_drop), 0);
+    }
+
+    /// The copy's position is past the `DROP`: the stream never reads it.
+    #[test]
+    fn a_probe_beside_a_full_copy_keeps_no_table_the_copy_retires() {
+        let copied = |metadata: &MetaStore| {
+            crate::snapshot::store_copys_probe(metadata, "db", &found(&["stays"]), false)
+                .expect("the copy's probe");
+        };
+        assert_eq!(kept_beside(copied), 0);
+    }
+
+    /// A probe that counts large tables can end long after the table it saw
+    /// at its start was dropped, and retired here.
+    #[test]
+    fn a_probe_from_before_a_drop_does_not_bring_the_table_back() {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        with_two_tables(&metadata);
+        let begun = Utc::now();
+        read_the_drop(&metadata);
+        let seen = || found(&["stays", "dropped"]);
+        store_live_probe(&metadata, "db", seen(), begun, Some("cdc")).expect("store");
+        assert!(!lists_the_dropped(&metadata));
+        // One begun since then found a new table of that name.
+        store_live_probe(&metadata, "db", seen(), Utc::now(), None).expect("store");
+        assert!(lists_the_dropped(&metadata));
+    }
+
+    /// Of two probes the one that still saw the table is stored last.
+    #[test]
+    fn a_table_missed_by_the_earlier_of_two_probes_goes_with_its_drop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        with_two_tables(&metadata);
+        let begun = Utc::now();
+        for tables in [&["stays"][..], &["stays", "dropped"]] {
+            store_live_probe(&metadata, "db", found(tables), begun, None).expect("store");
+            assert!(lists_the_dropped(&metadata), "until its DROP is read");
+        }
+        read_the_drop(&metadata);
+        assert!(!lists_the_dropped(&metadata));
+    }
 
     /// The server stopped inside a `CREATE TABLE`, with the table's row and
     /// its files written: after the next start the name can be used.

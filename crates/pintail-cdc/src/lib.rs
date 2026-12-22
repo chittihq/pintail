@@ -3146,6 +3146,9 @@ async fn apply_ddl_actions(
 ///   a moment. It stays until its DROP or RENAME is read; a polled table,
 ///   until it answers for itself that it is gone. One that was no longer
 ///   opened kept its rows for good, read as caught up.
+/// - The probe shows it and an earlier one did not: it stays marked as missed,
+///   so that it goes with its DROP. Two probes at once can be stored in the
+///   other order.
 /// - The probe shows it with another key: taken as shown, though the rows are
 ///   stored by the old one until the stream has read the DROP and the CREATE.
 ///   Nothing here tells that table from one the stream has just copied by the
@@ -3182,9 +3185,21 @@ pub fn live_probe_json(
             .map(|table| table.name.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
         for mut reached in stored.tables {
-            if whole.contains(&reached.name.to_ascii_lowercase())
-                && find_source_table(fresh, &reached.name).is_none()
-            {
+            if !whole.contains(&reached.name.to_ascii_lowercase()) {
+                continue;
+            }
+            let missed = |warning: &String| warning == NOT_IN_LATEST_PROBE;
+            let found = report
+                .tables
+                .iter_mut()
+                .find(|table| table.name.eq_ignore_ascii_case(&reached.name));
+            if let Some(table) = found {
+                // Missed before and found now: the probe is the older one, or
+                // the name was given again. Its `DROP` is ahead either way.
+                if reached.warnings.iter().any(missed) && !table.warnings.iter().any(missed) {
+                    table.warnings.push(NOT_IN_LATEST_PROBE.to_owned());
+                }
+            } else {
                 reached.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
                 report.tables.push(reached);
             }

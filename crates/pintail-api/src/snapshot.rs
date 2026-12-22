@@ -690,25 +690,45 @@ fn retire_tables_the_source_dropped(
     database_id: &str,
     report: &ProbeReport,
     live: bool,
-) -> Result<(), String> {
+) -> anyhow::Result<()> {
     let now = Utc::now().to_rfc3339();
-    for table in metadata.tables(database_id).map_err(display)? {
+    for table in metadata.tables(database_id)? {
         let listed = report
             .tables
             .iter()
             .any(|source| source.name.eq_ignore_ascii_case(&table.name));
         if table.orphaned_at.is_none() && !listed && !(live && table.copy_complete) {
-            metadata
-                .mark_table_orphaned(
-                    database_id,
-                    &table.name,
-                    pintail_meta::SOURCE_LACKS_TABLE,
-                    &now,
-                )
-                .map_err(display)?;
+            metadata.mark_table_orphaned(
+                database_id,
+                &table.name,
+                pintail_meta::SOURCE_LACKS_TABLE,
+                &now,
+            )?;
         }
     }
     Ok(())
+}
+
+/// Stores the probe a copy starts from, and retires what it lacks, at once: a
+/// probe stored between the two still took such a table for a live one that
+/// the stream will drop, and the copy's position is past that `DROP`.
+///
+/// Probe JSON only: this must not disturb the lifecycle state, which is what
+/// removed a live database from the supervisor's schedule.
+pub(crate) fn store_copys_probe(
+    metadata: &pintail_meta::MetaStore,
+    database_id: &str,
+    report: &ProbeReport,
+    live: bool,
+) -> anyhow::Result<()> {
+    metadata.rebuild_database_probe_json(database_id, &Utc::now().to_rfc3339(), || {
+        retire_tables_the_source_dropped(metadata, database_id, report, live)?;
+        Ok(if live {
+            pintail_cdc::live_probe_json(metadata, database_id, report)?
+        } else {
+            serde_json::to_string(report)?
+        })
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -755,17 +775,7 @@ async fn run_snapshot_job(
     if !handed_off {
         crate::databases::refuse_keyless(&database, &report)?;
     }
-    let encoded = if handed_off {
-        pintail_cdc::live_probe_json(&metadata, database_id, &report).map_err(display)?
-    } else {
-        serde_json::to_string(&report).map_err(display)?
-    };
-    // Probe JSON only: this must not disturb the lifecycle state, which
-    // is what removed a live database from the supervisor's schedule.
-    metadata
-        .refresh_database_probe_json(database_id, &encoded, &Utc::now().to_rfc3339())
-        .map_err(display)?;
-    retire_tables_the_source_dropped(&metadata, database_id, &report, handed_off)?;
+    store_copys_probe(&metadata, database_id, &report, handed_off).map_err(display)?;
     let sources = selected_sources(&database, &report)?;
     let tracked = metadata
         .tables(database_id)
