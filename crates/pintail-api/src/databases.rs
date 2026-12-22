@@ -578,13 +578,8 @@ pub(crate) async fn probe_database(
         },
     };
     let metadata = state.metadata()?;
-    // Polling reads no DROP: there a table is given up when the operator's own
-    // probe no longer finds it.
-    let encoded = if effective_mode == "cdc" {
-        pintail_cdc::live_probe_json(&metadata, &id, &report).map_err(ApiError::internal)?
-    } else {
-        serde_json::to_string(&report).map_err(ApiError::internal)?
-    };
+    let encoded =
+        pintail_cdc::live_probe_json(&metadata, &id, &report).map_err(ApiError::internal)?;
     metadata
         .update_database_probe(&id, &encoded, effective_mode, &Utc::now().to_rfc3339())
         .map_err(ApiError::internal)?;
