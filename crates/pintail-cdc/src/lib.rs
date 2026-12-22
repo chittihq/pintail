@@ -3599,12 +3599,18 @@ pub async fn record_table_charset(
     database: &str,
     table: &str,
 ) -> Result<(), CdcError> {
-    let Some(charset) = table_charset(pool, database, table).await else {
+    // The default, the server and its log end, on one connection: behind
+    // one address with several servers, three reads could reach three.
+    let Ok(mut connection) = pool.get_conn().await else {
         return Ok(());
     };
-    let Some(end) = read_mark_end(pool).await else {
+    let Some(charset) = table_charset_on(&mut connection, database, table).await else {
         return Ok(());
     };
+    let Some(end) = mark_end_on(&mut connection).await else {
+        return Ok(());
+    };
+    drop(connection);
     // A mark counts only beside the record that the marks follow the
     // stream; written first, so that it never vouches for older ones.
     metadata.follow_generation_marks(database_id)?;
@@ -3617,21 +3623,16 @@ pub async fn record_table_charset(
 }
 
 /// The end of the source's log as a mark carries it: the server that wrote
-/// it, then the position. `None` when either cannot be read.
-async fn read_mark_end(pool: &Pool) -> Option<String> {
-    let server = source_identity(pool).await?;
-    let end = read_source_log_end(pool).await?;
+/// it, then the position, both read on `connection`. `None` when either
+/// cannot be read.
+async fn mark_end_on(connection: &mut mysql_async::Conn) -> Option<String> {
+    let server = connection_identity(connection).await?;
+    let end = log_end_on(connection).await?;
     Some(format!("{server} {}:{}", end.file, end.pos))
 }
 
 /// The server a log position belongs to: its UUID, or its server ID where
 /// it has none (`MariaDB`). `None` when the source does not say.
-async fn source_identity(pool: &Pool) -> Option<String> {
-    let mut connection = pool.get_conn().await.ok()?;
-    connection_identity(&mut connection).await
-}
-
-/// [`source_identity`] on a connection already open.
 async fn connection_identity(connection: &mut mysql_async::Conn) -> Option<String> {
     if let Ok(Some(uuid)) = connection
         .query_first::<Option<String>, _>("SELECT @@server_uuid")
@@ -3694,11 +3695,14 @@ async fn mark_table_defaults(
         let mut marked = mark.is_some();
         if let Some(mark) = mark.filter(|mark| mark.contains(READ_BEFORE)) {
             if source.is_none() {
-                source = Some(match source_identity(pool).await {
-                    Some(server) => read_source_log_end(pool)
-                        .await
-                        .map(|end| (server, log_base_name(&end.file).to_owned())),
-                    None => None,
+                source = Some(match pool.get_conn().await {
+                    Ok(mut connection) => match connection_identity(&mut connection).await {
+                        Some(server) => log_end_on(&mut connection)
+                            .await
+                            .map(|end| (server, log_base_name(&end.file).to_owned())),
+                        None => None,
+                    },
+                    Err(_) => None,
                 });
             }
             // An end another server wrote, or another log, cannot be
@@ -3741,10 +3745,11 @@ async fn mark_table_defaults(
     else {
         return Ok(());
     };
-    drop(connection);
-    let Some(end) = read_mark_end(pool).await else {
+    // The server and its end on the connection the defaults came from.
+    let Some(end) = mark_end_on(&mut connection).await else {
         return Ok(());
     };
+    drop(connection);
     for (table, collation) in rows {
         let Some(name) = unmarked
             .iter()
@@ -3825,6 +3830,15 @@ fn table_default_as_of(
 /// read; such a column is then not adopted in place.
 async fn table_charset(pool: &Pool, database: &str, table: &str) -> Option<String> {
     let mut connection = pool.get_conn().await.ok()?;
+    table_charset_on(&mut connection, database, table).await
+}
+
+/// [`table_charset`] on a connection already open.
+async fn table_charset_on(
+    connection: &mut mysql_async::Conn,
+    database: &str,
+    table: &str,
+) -> Option<String> {
     let collation = connection
         .exec_first::<Option<String>, _, _>(
             "SELECT TABLE_COLLATION FROM information_schema.TABLES \
@@ -4581,6 +4595,11 @@ async fn source_log_end(
 
 async fn read_source_log_end(pool: &Pool) -> Option<SourceLogEnd> {
     let mut connection = pool.get_conn().await.ok()?;
+    log_end_on(&mut connection).await
+}
+
+/// [`read_source_log_end`] on a connection already open.
+async fn log_end_on(connection: &mut mysql_async::Conn) -> Option<SourceLogEnd> {
     for query in ["SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"] {
         if let Ok(Some(row)) = connection.query_first::<mysql_async::Row, _>(query).await {
             let file = row.get::<String, _>(0)?;
