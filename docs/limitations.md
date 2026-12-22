@@ -965,6 +965,14 @@ stays readable as a list of things to fix.
   the source normalised (rounded, re-cased) whose default has changed again
   before the stream read the `ADD`, and on MariaDB sources any added column
   with a default or `NOT NULL`.
+- A text column declared without a character set takes the table's default
+  as it stood when the statement ran, which the mirror reads only as the
+  source's current default. A column the table already had must keep its
+  tracked character set, but a column a statement adds is judged by the
+  current default: `ALTER TABLE t ADD COLUMN c VARCHAR(20)` (default
+  utf8mb4), rows written, then `ALTER TABLE t DEFAULT CHARACTER SET latin1`
+  and `ALTER TABLE t MODIFY c VARCHAR(20)`, all read after the source ran
+  them, adopts `c` as latin1 and reads the rows written in between with it.
 - Readers that opened a table's snapshot before a `RENAME TABLE` keep the
   old directory and fail their next read; a client retries and the new
   name answers. The window is the moment the rename applies.
