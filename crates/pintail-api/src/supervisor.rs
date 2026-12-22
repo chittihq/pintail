@@ -7,7 +7,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use mysql_async::Pool;
-use pintail_cdc::{CdcOptions, CdcTarget, run_cdc};
+use pintail_cdc::{CdcOptions, CdcTarget, Watermark, run_cdc};
 use pintail_meta::{DatabaseRecord, MetaStore, TableRecord};
 use pintail_poll::{
     CascadePlan, CascadeTable, PollOptions, PollTarget, apply_cascade_plan, plan_cascade_pass,
@@ -17,14 +17,15 @@ use pintail_probe::ProbeReport;
 use pintail_store::StoreOptions;
 
 use crate::{
-    ApiState, backup::start_scheduled_if_due, events::ApiEvent, snapshot::table_directory,
+    ApiState,
+    backup::start_scheduled_if_due,
+    events::ApiEvent,
+    outage::{CycleOutcome, IncompleteTables, OUTAGES, checkpoint_age},
+    snapshot::table_directory,
     state::JobSignal,
 };
 
 const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Open source outages, one per database at most.
-static OUTAGES: LazyLock<crate::outage::Outages> = LazyLock::new(crate::outage::Outages::default);
 
 /// Why a cycle failed, and whether the cause was only that the source could
 /// not be reached - which the next cycle retries from the checkpoint, and
@@ -73,6 +74,16 @@ impl CycleError {
 /// the job slot was never free. The next cadence continues from where this
 /// one stopped.
 const CYCLE_BUDGET: Duration = Duration::from_secs(30);
+
+/// [`CYCLE_BUDGET`], or `PINTAIL_CYCLE_BUDGET_MS`, which lets a test harness
+/// spread a backlog over several cycles without writing half a minute of it.
+fn cycle_budget() -> Duration {
+    std::env::var("PINTAIL_CYCLE_BUDGET_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(CYCLE_BUDGET, |ms| Duration::from_millis(ms.max(100)))
+}
+
 /// Unflushed row bytes a database's tables may hold between them when a
 /// cycle ends: what the next cycle's open replays from their logs.
 const SETTLED_MEMTABLE_BYTES: usize = 8 * 1024 * 1024;
@@ -479,37 +490,21 @@ async fn supervise_database(
                 );
             }
         }
-        Some(Ok(rows)) => {
-            if let Ok(metadata) = state.metadata() {
-                let now = Utc::now().to_rfc3339();
-                let _ = metadata.finish_sync_run(
-                    &run_id,
-                    "completed",
-                    rows,
-                    0,
-                    elapsed_ms(started),
-                    None,
-                );
-                let _ = metadata.set_database_replication_state(&database.id, kind, &now);
-            }
-            state.record_replication_cycle(rows, true);
-            // A cycle that returned before its budget ran out stopped because
-            // the stream had nothing more to give it: it read to the source's
-            // end of log, or, polling, it finished its pass.
-            let caught_up = cycle_started.elapsed() < CYCLE_BUDGET;
-            if let Some(report) =
-                OUTAGES.succeeded(&database.id, std::time::Instant::now(), caught_up)
-            {
-                state.publish_reported(
-                    ApiEvent::database(report.kind, &database.id, report.message),
-                    Some(report.report.hashed("database", &database.id)),
-                );
-            }
-            if rows > 0 {
+        Some(Ok(outcome)) => {
+            finish_cycle(
+                state,
+                database,
+                &run_id,
+                kind,
+                elapsed_ms(started),
+                &outcome,
+            );
+            report_reached_source(state, database, cycle_started, &outcome);
+            if outcome.rows > 0 {
                 state.publish(ApiEvent::database(
                     "replication.progress",
                     &database.id,
-                    format!("{kind} cycle applied {rows} rows or tombstones"),
+                    format!("{kind} cycle applied {} rows or tombstones", outcome.rows),
                 ));
             }
         }
@@ -534,6 +529,75 @@ async fn supervise_database(
         }
     }
     followed
+}
+
+/// Records a cycle that reached the source. One that ended by setting a table
+/// aside did not finish its work: the stream stopped at that table's rows, so
+/// its run is an error and the state an earlier failure left is not lifted.
+/// The next cycle, which passes the table over, does both.
+fn finish_cycle(
+    state: &ApiState,
+    database: &DatabaseRecord,
+    run_id: &str,
+    kind: &str,
+    duration_ms: u64,
+    outcome: &CycleOutcome,
+) {
+    let quarantined = outcome.quarantined.as_deref();
+    if let Ok(metadata) = state.metadata() {
+        let status = if quarantined.is_some() {
+            "error"
+        } else {
+            "completed"
+        };
+        let _ = metadata.finish_sync_run(run_id, status, outcome.rows, 0, duration_ms, quarantined);
+        if quarantined.is_none() {
+            let now = Utc::now().to_rfc3339();
+            let _ = metadata.set_database_replication_state(&database.id, kind, &now);
+        }
+    }
+    state.record_replication_cycle(outcome.rows, quarantined.is_none());
+}
+
+/// Tells the outage tracker what the cycle proved, with the tables read after
+/// the cycle recorded itself, and publishes what follows from it.
+fn report_reached_source(
+    state: &ApiState,
+    database: &DatabaseRecord,
+    started: std::time::Instant,
+    outcome: &CycleOutcome,
+) {
+    let read = state.metadata().map_err(display).and_then(|metadata| {
+        let tables = IncompleteTables::of(&metadata, database).map_err(display)?;
+        let age = checkpoint_age(&metadata, &database.id).map_err(display)?;
+        Ok((tables, age))
+    });
+    // Without the tables nothing can be said about them; the next cycle asks
+    // again and the outage stays open until one can.
+    let (tables, age) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            pintail_log::log_error!(
+                "supervisor cycle db={} could not read its tables: {error}",
+                database.id
+            );
+            return;
+        }
+    };
+    pintail_log::log_debug!(
+        "supervisor cycle db={} watermark={:?} checkpoint_advanced={} incomplete_tables={}",
+        database.id,
+        outcome.watermark,
+        outcome.checkpoint_advanced,
+        tables.total()
+    );
+    let now = std::time::Instant::now();
+    if let Some(notice) = OUTAGES.reached(&database.id, started, now, outcome, tables, age) {
+        state.publish_reported(
+            ApiEvent::database(notice.kind, &database.id, notice.message),
+            Some(notice.report.hashed("database", &database.id)),
+        );
+    }
 }
 
 /// A failure the source caused by being unreachable belongs to its outage,
@@ -593,7 +657,7 @@ async fn run_cycle(
     state: &ApiState,
     database: &DatabaseRecord,
     signal: &JobSignal,
-) -> Result<u64, CycleError> {
+) -> Result<CycleOutcome, CycleError> {
     let phase = std::time::Instant::now();
     let report: ProbeReport = serde_json::from_str(
         database
@@ -604,6 +668,9 @@ async fn run_cycle(
     .map_err(display)?;
     let metadata = state.metadata().map_err(display)?;
     let records = metadata.tables(&database.id).map_err(display)?;
+    let checkpoint_before = metadata
+        .checkpoint_updated_at(&database.id)
+        .map_err(display)?;
     let metadata_path = state.metadata_path().map_err(display)?.to_path_buf();
     let root = state
         .data_dir()
@@ -652,7 +719,7 @@ async fn run_cycle(
                 targets,
                 CdcOptions {
                     blocking: false,
-                    max_duration: Some(CYCLE_BUDGET),
+                    max_duration: Some(cycle_budget()),
                     stop: Some(signal.stop()),
                     // The cycle stays on the stream for one cadence, so a
                     // change is applied when it arrives, not when the next
@@ -690,7 +757,15 @@ async fn run_cycle(
                             ),
                         }
                     }
-                    Ok(u64::try_from(outcome.mutations).unwrap_or(u64::MAX))
+                    Ok(CycleOutcome {
+                        rows: u64::try_from(outcome.mutations).unwrap_or(u64::MAX),
+                        transactions: Some(u64::try_from(outcome.commits).unwrap_or(u64::MAX)),
+                        answered_at: outcome.stream.answered_at,
+                        watermark: outcome.stream.watermark,
+                        reached_at: outcome.stream.reached_at,
+                        lag: outcome.stream.lag,
+                        ..CycleOutcome::default()
+                    })
                 }
                 // One table's storage refused its rows, or its first copy
                 // failed: quarantine that table and let the rest stream.
@@ -711,7 +786,12 @@ async fn run_cycle(
                             "table quarantined db={} table={table}: {reason}",
                             database.id
                         );
-                        Ok(0)
+                        // The rows came from the source, so it answered; how
+                        // far the rest of the database got is not known.
+                        Ok(CycleOutcome {
+                            quarantined: Some(format!("table {table} was quarantined: {reason}")),
+                            ..CycleOutcome::default()
+                        })
                     }
                     None => Err(CycleError::cdc(&error)),
                 },
@@ -825,10 +905,17 @@ async fn run_cycle(
                 .map_err(display)?;
             // Every table paused, quarantined or absent: there is nothing
             // to poll, and the poller refuses an empty target list as a
-            // configuration error, which this is not.
+            // configuration error, which this is not. The source is still
+            // asked to answer: a cycle that returns has reached it.
             if poll_targets.is_empty() {
-                return pool.disconnect().await.map(|()| 0).map_err(|error| {
+                let unavailable = |error: mysql_async::Error| {
                     CycleError::source(display(&error), pintail_probe::source_unavailable(&error))
+                };
+                drop(pool.get_conn().await.map_err(unavailable)?);
+                pool.disconnect().await.map_err(unavailable)?;
+                return Ok(CycleOutcome {
+                    watermark: Watermark::Reached,
+                    ..CycleOutcome::default()
                 });
             }
             let cursor_overrides = records
@@ -863,14 +950,18 @@ async fn run_cycle(
                 },
             )
             .await
-            .map(|result| {
-                result
+            .map(|result| CycleOutcome {
+                rows: result
                     .tables
                     .into_iter()
                     .map(|table| table.ingested.saturating_add(table.tombstones))
                     .fold(0_u64, |total, rows| {
                         total.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX))
-                    })
+                    }),
+                // One table's failure fails the pass, so a pass that
+                // returned read every table it was given.
+                watermark: Watermark::Reached,
+                ..CycleOutcome::default()
             })
             .map_err(|error| CycleError::source(display(&error), error.source_unavailable()))
         }
@@ -882,7 +973,15 @@ async fn run_cycle(
         CycleError::source(display(&error), pintail_probe::source_unavailable(&error))
     });
     match (result, disconnect) {
-        (Ok(rows), Ok(())) => Ok(rows),
+        (Ok(mut outcome), Ok(())) => {
+            let checkpoint = state
+                .metadata()
+                .map_err(display)?
+                .checkpoint_updated_at(&database.id)
+                .map_err(display)?;
+            outcome.checkpoint_advanced = checkpoint != checkpoint_before;
+            Ok(outcome)
+        }
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
     }
 }

@@ -320,6 +320,12 @@ async fn metrics_expose_prometheus_runtime_storage_and_control_plane_facts() {
         "# TYPE pintail_settled_memo_stores_total counter",
         "# TYPE pintail_settled_memo_delta_merges_total counter",
         "pintail_replication_lag_seconds",
+        "# TYPE pintail_replication_caught_up gauge",
+        "# TYPE pintail_replication_incomplete_tables gauge",
+        "# TYPE pintail_replication_source_outage_seconds gauge",
+        "# TYPE pintail_replication_checkpoint_age_seconds gauge",
+        "# TYPE pintail_replication_apply_lag_seconds gauge",
+        "# TYPE pintail_replication_backlog_transactions gauge",
         "pintail_compaction_debt_segments",
         "pintail_process_resident_memory_bytes",
         "pintail_dead_letters",
@@ -328,6 +334,47 @@ async fn metrics_expose_prometheus_runtime_storage_and_control_plane_facts() {
         "pintail_table_needs_resync",
     ] {
         assert!(metrics.contains(required), "missing {required}");
+    }
+}
+
+/// A database streams on around a quarantined table, so `streaming` alone
+/// does not say that its tables are current; the fields beside it do.
+#[tokio::test]
+async fn a_streaming_database_with_a_quarantined_table_is_not_reported_whole() {
+    let data = tempfile::tempdir().unwrap();
+    let app = pintail_api::router_with_state(configured_state(data.path()));
+    let token = setup_admin(&app).await;
+    let authorization = format!("Bearer {token}");
+    let database = create_database(&app, &authorization, "incomplete_fixture").await;
+    let id = database["id"].as_str().unwrap();
+    seed_mirrored_table(data.path(), id, "incomplete_fixture");
+    let read = |uri: String| {
+        let request = Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, &authorization)
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move { json_response(app.oneshot(request).await.unwrap()).await }
+    };
+    let whole = read(format!("/api/databases/{id}/snapshot/status")).await;
+    assert_eq!(whole["replication"]["incomplete_tables"], 0);
+    // No cycle has run in this process, so nothing has been proven.
+    assert_eq!(whole["replication"]["watermark"], "unknown");
+    assert_eq!(whole["replication"]["caught_up"], false);
+
+    pintail_meta::MetaStore::open(&data.path().join("pintail-meta.db"))
+        .unwrap()
+        .mark_table_needs_resync(id, "events", "its storage failed")
+        .unwrap();
+    let status = read(format!("/api/databases/{id}/snapshot/status")).await;
+    assert_eq!(status["state"], "streaming");
+    let listed = read("/api/databases".to_owned()).await;
+    for replication in [&status["replication"], &listed[0]["replication"]] {
+        assert_eq!(replication["incomplete_tables"], 1, "{replication}");
+        assert_eq!(replication["quarantined_tables"], 1, "{replication}");
+        assert_eq!(replication["caught_up"], false, "{replication}");
+        assert!(replication.get("convergence_verified").is_none());
     }
 }
 

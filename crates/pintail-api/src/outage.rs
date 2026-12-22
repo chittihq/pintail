@@ -1,4 +1,5 @@
-//! A source outage, reported as one interruption and one recovery.
+//! A source outage, reported as one interruption and one recovery, and what
+//! the last replication cycle proved about a database.
 //!
 //! A source that restarts, stops for maintenance or crashes refuses or drops
 //! every connection until it is back, and every replication cycle in between
@@ -6,9 +7,24 @@
 //! error: a restart of ten seconds raised forty, a minute's stop nearly three
 //! hundred, and none of them said whether replication came back. The stream
 //! resumes from its durable checkpoint by itself, so what an operator needs is
-//! one warning when it stops, one line when it is back - how long it was down,
-//! how stale the replica got, whether it caught up - and an error only when
-//! the source stays away long enough to be an incident in its own right.
+//! one warning when it stops, one line when the source answers again, and an
+//! error only when the source stays away long enough to be an incident in its
+//! own right.
+//!
+//! The connection's recovery is not the data's. A cycle that returns has
+//! reached the source; only one whose applied position reached the end of the
+//! source's log, over a database with every table complete, has caught up.
+//! When the first recovered cycle does not prove that, the recovery says so
+//! and a second line follows from the cycle that does.
+//!
+//! What each line reports, always measured and left out when not known:
+//! `down_seconds` is how long the source was unreachable, `lag_peak_seconds`
+//! how old a change was when it was applied, by the source's own timestamps
+//! and clock, `backlog_transactions` how much the source still held,
+//! `catchup_seconds` the time from the source's return to its watermark, and
+//! `checkpoint_age_seconds` the time since the checkpoint last advanced. None
+//! of them claims the rows were compared with the source: nothing here
+//! compares them.
 //!
 //! Only failures the source caused by being unreachable open an outage (see
 //! `pintail_probe::source_unavailable`). Any other failure is still reported
@@ -16,9 +32,18 @@
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    fmt::Write as _,
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
+
+use chrono::{DateTime, Utc};
+use pintail_cdc::Watermark;
+use pintail_meta::{DatabaseRecord, MetaStore};
+use serde::Serialize;
+
+/// Open source outages and last cycles, by database.
+pub(crate) static OUTAGES: LazyLock<Outages> = LazyLock::new(Outages::default);
 
 /// How long the source may stay unreachable before the outage is reported
 /// as an error after all.
@@ -41,22 +66,190 @@ pub(crate) struct Notice {
     pub report: pintail_log::Report,
 }
 
+/// What a replication cycle that reached its source did there. A cycle that
+/// did not reach it is an error, not an outcome.
+#[derive(Debug, Default)]
+pub(crate) struct CycleOutcome {
+    /// Rows and tombstones applied.
+    pub rows: u64,
+    /// Source transactions applied; `None` when the mode has no such unit.
+    pub transactions: Option<u64>,
+    /// When the source answered, where the cycle knows it better than by its
+    /// own start.
+    pub answered_at: Option<Instant>,
+    /// Whether the durable checkpoint moved.
+    pub checkpoint_advanced: bool,
+    /// What was applied against the end of the source's log. A polling pass
+    /// that read every table it polls has reached its watermark.
+    pub watermark: Watermark,
+    pub reached_at: Option<Instant>,
+    /// How old a change was, at most, when it was applied.
+    pub lag: Option<Duration>,
+    /// Why the cycle ended early by setting one table aside.
+    pub quarantined: Option<String>,
+}
+
+/// Tables of a database that do not hold what the source holds, whatever
+/// position the stream reached.
+// The names are the API's, flattened into a larger object.
+#[allow(clippy::struct_field_names)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub(crate) struct IncompleteTables {
+    /// Set aside until a resync replaces their rows.
+    pub quarantined_tables: usize,
+    /// Owed a copy that has not started again.
+    pub awaiting_copy_tables: usize,
+    /// Being copied now.
+    pub copying_tables: usize,
+    /// Included, in the source, and absent from the catalog.
+    pub missing_tables: usize,
+    /// Held still by an operator. Counted apart: this is a choice, and the
+    /// rest of the database can be complete around it.
+    pub paused_tables: usize,
+}
+
+impl IncompleteTables {
+    pub(crate) fn of(metadata: &MetaStore, database: &DatabaseRecord) -> anyhow::Result<Self> {
+        let mut counts = Self {
+            missing_tables: crate::upstream::stored_drift(metadata, database)?.len(),
+            ..Self::default()
+        };
+        for table in metadata.tables(&database.id)? {
+            if table.orphaned_at.is_some() || table.state == "excluded" {
+                continue;
+            }
+            if table.state == "snapshotting" {
+                counts.copying_tables += 1;
+            } else if table.state == "needs_resync" && !table.copy_pending {
+                // Its old rows are whole and stale; a resync has not begun.
+                counts.quarantined_tables += 1;
+            } else if table.copy_pending || !table.copy_complete {
+                counts.awaiting_copy_tables += 1;
+            } else if table.paused.is_some() {
+                counts.paused_tables += 1;
+            }
+        }
+        Ok(counts)
+    }
+
+    pub(crate) const fn total(&self) -> usize {
+        self.quarantined_tables
+            + self.awaiting_copy_tables
+            + self.copying_tables
+            + self.missing_tables
+    }
+}
+
+/// Where a database's replication stands, for the control-plane API.
+#[derive(Debug, Serialize)]
+pub(crate) struct ReplicationStatus {
+    /// The last cycle applied everything the source held when it was asked,
+    /// and every table is complete.
+    pub caught_up: bool,
+    /// `reached`, `behind`, or `unknown` when no cycle has compared the
+    /// applied position with the end of the source's log.
+    pub watermark: &'static str,
+    /// Tables that do not hold what the source holds, by any of the reasons
+    /// counted beside it.
+    pub incomplete_tables: usize,
+    #[serde(flatten)]
+    pub tables: IncompleteTables,
+    /// How long the source has been unreachable, while it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outage_seconds: Option<f64>,
+    /// Time since the durable checkpoint last advanced. It grows over a
+    /// source that writes nothing, so it is not a lag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_age_seconds: Option<f64>,
+    /// How old a change was, at most, when the last cycle applied it. Absent
+    /// when that cycle applied none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replication_lag_seconds: Option<f64>,
+    /// Transactions the source held beyond the last cycle's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backlog_transactions: Option<u64>,
+    /// Time since the cycle these describe ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_cycle_seconds: Option<f64>,
+}
+
+impl ReplicationStatus {
+    /// Reads `database`'s status; `None` for one with no source.
+    pub(crate) fn of(
+        metadata: &MetaStore,
+        database: &DatabaseRecord,
+    ) -> anyhow::Result<Option<Self>> {
+        if database.kind == "local" {
+            return Ok(None);
+        }
+        let tables = IncompleteTables::of(metadata, database)?;
+        let live = matches!(database.state.as_str(), "streaming" | "polling");
+        Ok(Some(OUTAGES.status(
+            &database.id,
+            live,
+            tables,
+            checkpoint_age(metadata, &database.id)?,
+            Instant::now(),
+        )))
+    }
+}
+
+/// Time since `database_id`'s checkpoint was last written.
+pub(crate) fn checkpoint_age(
+    metadata: &MetaStore,
+    database_id: &str,
+) -> anyhow::Result<Option<Duration>> {
+    Ok(metadata
+        .checkpoint_updated_at(database_id)?
+        .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+        .and_then(|at| (Utc::now() - at.with_timezone(&Utc)).to_std().ok()))
+}
+
 struct Outage {
     /// The code of the failure that opened the outage: `cdc.reconnect`,
     /// `cdc.reprobe` or `cdc.resnapshot`.
     code: &'static str,
     started: Instant,
-    /// When the replica last advanced before the outage: the staleness the
-    /// recovery reports is measured from here.
-    held_since: Instant,
     failed_cycles: u64,
     escalated: bool,
+}
+
+/// A source that answers again, and a replica that has not caught up yet.
+struct CatchUp {
+    code: &'static str,
+    /// When the source was back.
+    back: Instant,
+    /// When the applied position first reached the end of the source's log.
+    reached: Option<Instant>,
+    transactions: Option<u64>,
+    lag: Option<Duration>,
+}
+
+impl CatchUp {
+    fn absorb(&mut self, cycle: &CycleOutcome, now: Instant) {
+        if let Some(applied) = cycle.transactions {
+            self.transactions = Some(self.transactions.unwrap_or(0).saturating_add(applied));
+        }
+        self.lag = self.lag.max(cycle.lag);
+        if cycle.watermark == Watermark::Reached {
+            self.reached
+                .get_or_insert(cycle.reached_at.unwrap_or(now).max(self.back));
+        }
+    }
+}
+
+/// What the last cycle that reached the source proved.
+struct Last {
+    at: Instant,
+    watermark: Watermark,
+    lag: Option<Duration>,
 }
 
 #[derive(Default)]
 struct Databases {
     open: HashMap<String, Outage>,
-    last_success: HashMap<String, Instant>,
+    catching_up: HashMap<String, CatchUp>,
+    last: HashMap<String, Last>,
 }
 
 /// Every database's open outage, process-wide like the supervisor itself.
@@ -82,18 +275,13 @@ impl Outages {
             .databases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let held_since = databases
-            .last_success
-            .get(database_id)
-            .copied()
-            .unwrap_or(now);
+        databases.catching_up.remove(database_id);
         let outage = databases
             .open
             .entry(database_id.to_owned())
             .or_insert_with(|| Outage {
                 code,
                 started: now,
-                held_since,
                 failed_cycles: 0,
                 escalated: false,
             });
@@ -140,46 +328,218 @@ impl Outages {
         None
     }
 
-    /// A cycle succeeded. Closes an open outage and reports the recovery:
-    /// how long the source was unreachable, how many cycles failed, how long
-    /// the replica held still (from its last advance before the outage to
-    /// this cycle's end - the peak of the replication lag gauge over the
-    /// outage), and whether this cycle read the stream to its end.
-    pub(crate) fn succeeded(
+    /// A cycle reached the source. Closes an open outage and reports that the
+    /// source is back, and with it whether the database has caught up; when
+    /// it had not, the cycle that proves it later reports that.
+    pub(crate) fn reached(
         &self,
         database_id: &str,
+        started: Instant,
         now: Instant,
-        caught_up: bool,
+        cycle: &CycleOutcome,
+        tables: IncompleteTables,
+        checkpoint_age: Option<Duration>,
     ) -> Option<Notice> {
         let mut databases = self
             .databases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        databases.last_success.insert(database_id.to_owned(), now);
-        let outage = databases.open.remove(database_id)?;
-        let down_for = now.saturating_duration_since(outage.started);
-        let lag_for = now.saturating_duration_since(outage.held_since);
-        let down = down_for.as_secs_f64();
-        let lag = lag_for.as_secs_f64();
-        let state = if caught_up {
-            "caught up with the source"
-        } else {
-            "still catching up"
-        };
+        databases.last.insert(
+            database_id.to_owned(),
+            Last {
+                at: now,
+                watermark: cycle.watermark,
+                lag: cycle.lag,
+            },
+        );
+        let caught_up = cycle.watermark == Watermark::Reached && tables.total() == 0;
+        if let Some(outage) = databases.open.remove(database_id) {
+            let back = cycle.answered_at.unwrap_or(started).max(outage.started);
+            let mut catching = CatchUp {
+                code: outage.code,
+                back,
+                reached: None,
+                transactions: None,
+                lag: None,
+            };
+            catching.absorb(cycle, now);
+            let notice = recovered(&outage, &catching, cycle, tables, checkpoint_age, caught_up);
+            if !caught_up {
+                databases
+                    .catching_up
+                    .insert(database_id.to_owned(), catching);
+            }
+            return Some(notice);
+        }
+        let catching = databases.catching_up.get_mut(database_id)?;
+        catching.absorb(cycle, now);
+        if !caught_up {
+            return None;
+        }
+        let catching = databases.catching_up.remove(database_id)?;
+        let took = now.saturating_duration_since(catching.back);
+        let mut facts = Facts::default();
+        facts.seconds("complete_after_seconds", "complete_after_ms", Some(took));
+        facts.catch_up(&catching);
         Some(Notice {
-            kind: "replication.recovered",
+            kind: "replication.caught_up",
             message: format!(
-                "replication recovered after {down:.1}s, lag peaked at {lag:.1}s, {state} \
-                 down_seconds={down:.1} failed_cycles={} lag_peak_seconds={lag:.1} \
-                 caught_up={caught_up}",
-                outage.failed_cycles
+                "replication caught up with the source and every table is complete {:.1}s after \
+                 the source was back{}",
+                took.as_secs_f64(),
+                facts.text
             ),
-            report: pintail_log::Report::recovered(outage.code, down_for)
-                .module(module_path!())
-                .field("failed_cycles", outage.failed_cycles)
-                .field("lag_peak_ms", lag_for)
-                .field("caught_up", caught_up),
+            report: facts.onto(
+                pintail_log::Report::new(
+                    pintail_log::INFO,
+                    catching.code,
+                    "caught up after an outage",
+                )
+                .kind("caught_up")
+                .module(module_path!()),
+            ),
         })
+    }
+
+    /// Where `database_id` stands. `live` is whether its recorded state is a
+    /// replicating one.
+    pub(crate) fn status(
+        &self,
+        database_id: &str,
+        live: bool,
+        tables: IncompleteTables,
+        checkpoint_age: Option<Duration>,
+        now: Instant,
+    ) -> ReplicationStatus {
+        let databases = self
+            .databases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outage = databases.open.get(database_id);
+        let last = databases.last.get(database_id);
+        let watermark = last.map_or(Watermark::Unknown, |last| last.watermark);
+        let since = |at: Instant| now.saturating_duration_since(at).as_secs_f64();
+        ReplicationStatus {
+            caught_up: live
+                && outage.is_none()
+                && watermark == Watermark::Reached
+                && tables.total() == 0,
+            watermark: match watermark {
+                Watermark::Reached => "reached",
+                Watermark::Behind { .. } => "behind",
+                Watermark::Unknown => "unknown",
+            },
+            incomplete_tables: tables.total(),
+            tables,
+            outage_seconds: outage.map(|outage| since(outage.started)),
+            checkpoint_age_seconds: checkpoint_age.map(|age| age.as_secs_f64()),
+            replication_lag_seconds: last.and_then(|last| last.lag).map(|lag| lag.as_secs_f64()),
+            backlog_transactions: backlog(watermark),
+            last_cycle_seconds: last.map(|last| since(last.at)),
+        }
+    }
+}
+
+const fn backlog(watermark: Watermark) -> Option<u64> {
+    match watermark {
+        Watermark::Behind { transactions } => transactions,
+        Watermark::Reached | Watermark::Unknown => None,
+    }
+}
+
+/// The measurements of one line: as text for the event, as fields for the
+/// report. An unknown one is in neither.
+#[derive(Default)]
+struct Facts {
+    text: String,
+    fields: Vec<(&'static str, pintail_log::Value)>,
+}
+
+impl Facts {
+    fn add(&mut self, name: &'static str, value: u64) {
+        let _ = write!(self.text, " {name}={value}");
+        self.fields.push((name, value.into()));
+    }
+
+    fn seconds(&mut self, name: &'static str, field: &'static str, value: Option<Duration>) {
+        if let Some(value) = value {
+            let _ = write!(self.text, " {name}={:.1}", value.as_secs_f64());
+            self.fields.push((field, value.into()));
+        }
+    }
+
+    fn catch_up(&mut self, catching: &CatchUp) {
+        self.seconds("lag_peak_seconds", "lag_peak_ms", catching.lag);
+        self.seconds(
+            "catchup_seconds",
+            "catchup_ms",
+            catching
+                .reached
+                .map(|at| at.saturating_duration_since(catching.back)),
+        );
+        if let Some(applied) = catching.transactions {
+            self.add("applied_transactions", applied);
+        }
+    }
+
+    fn onto(self, report: pintail_log::Report) -> pintail_log::Report {
+        self.fields
+            .into_iter()
+            .fold(report, |report, (name, value)| report.field(name, value))
+    }
+}
+
+fn recovered(
+    outage: &Outage,
+    catching: &CatchUp,
+    cycle: &CycleOutcome,
+    tables: IncompleteTables,
+    checkpoint_age: Option<Duration>,
+    caught_up: bool,
+) -> Notice {
+    let down = catching.back.saturating_duration_since(outage.started);
+    let incomplete = tables.total();
+    let state = if caught_up {
+        "caught up with the source".to_owned()
+    } else {
+        let mut state = match cycle.watermark {
+            Watermark::Reached => "read to the end of the source's log".to_owned(),
+            Watermark::Behind { .. } | Watermark::Unknown => "still catching up".to_owned(),
+        };
+        if incomplete > 0 {
+            let _ = write!(
+                state,
+                ", {incomplete} table{} incomplete",
+                if incomplete == 1 { "" } else { "s" }
+            );
+        }
+        state
+    };
+    let mut facts = Facts::default();
+    facts.add("failed_cycles", outage.failed_cycles);
+    facts.add("incomplete_tables", incomplete as u64);
+    if let Some(transactions) = backlog(cycle.watermark) {
+        facts.add("backlog_transactions", transactions);
+    }
+    facts.seconds(
+        "checkpoint_age_seconds",
+        "checkpoint_age_ms",
+        checkpoint_age,
+    );
+    facts.catch_up(catching);
+    Notice {
+        kind: "replication.recovered",
+        message: format!(
+            "the source is back after {down:.1}s; {state} down_seconds={down:.1} \
+             caught_up={caught_up}{}",
+            facts.text,
+            down = down.as_secs_f64(),
+        ),
+        report: facts.onto(
+            pintail_log::Report::recovered(outage.code, down)
+                .module(module_path!())
+                .field("caught_up", caught_up),
+        ),
     }
 }
 
@@ -188,12 +548,40 @@ mod tests {
     use super::*;
 
     const DB: &str = "db_outage";
+    const COMPLETE: IncompleteTables = IncompleteTables {
+        quarantined_tables: 0,
+        awaiting_copy_tables: 0,
+        copying_tables: 0,
+        missing_tables: 0,
+        paused_tables: 0,
+    };
+
+    fn at_the_end() -> CycleOutcome {
+        CycleOutcome {
+            watermark: Watermark::Reached,
+            ..CycleOutcome::default()
+        }
+    }
+
+    /// One cycle that started and ended at `now`.
+    fn cycle(
+        outages: &Outages,
+        now: Instant,
+        outcome: &CycleOutcome,
+        tables: IncompleteTables,
+    ) -> Option<Notice> {
+        outages.reached(DB, now, now, outcome, tables, None)
+    }
+
+    fn lose(outages: &Outages, now: Instant) {
+        outages.source_unavailable(DB, "cdc.reconnect", "refused", now, ESCALATE_AFTER);
+    }
 
     #[test]
     fn a_restart_reports_one_warning_and_one_recovery() {
         let outages = Outages::default();
         let start = Instant::now();
-        assert!(outages.succeeded(DB, start, true).is_none());
+        assert!(cycle(&outages, start, &at_the_end(), COMPLETE).is_none());
         let first = outages
             .source_unavailable(
                 DB,
@@ -217,23 +605,31 @@ mod tests {
                     .is_none()
             );
         }
-        let recovered = outages
-            .succeeded(DB, start + Duration::from_secs(12), true)
-            .expect("the recovery is reported");
+        let recovered = cycle(
+            &outages,
+            start + Duration::from_secs(12),
+            &at_the_end(),
+            COMPLETE,
+        )
+        .expect("the recovery is reported");
         assert_eq!(recovered.kind, "replication.recovered");
         assert!(
             recovered.message.contains("down_seconds=11.0")
                 && recovered.message.contains("failed_cycles=39")
-                && recovered.message.contains("lag_peak_seconds=12.0")
+                && !recovered.message.contains("lag_peak_seconds")
                 && recovered.message.contains("caught_up=true"),
             "{}",
             recovered.message
         );
         // Closed: the next success reports nothing.
         assert!(
-            outages
-                .succeeded(DB, start + Duration::from_secs(13), true)
-                .is_none()
+            cycle(
+                &outages,
+                start + Duration::from_secs(13),
+                &at_the_end(),
+                COMPLETE
+            )
+            .is_none()
         );
     }
 
@@ -280,10 +676,124 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            outages
-                .succeeded(DB, start + Duration::from_secs(121), false)
-                .map(|report| report.kind),
+            cycle(
+                &outages,
+                start + Duration::from_secs(121),
+                &CycleOutcome::default(),
+                COMPLETE
+            )
+            .map(|report| report.kind),
             Some("replication.recovered")
         );
+    }
+
+    #[test]
+    fn a_table_quarantined_after_the_outage_is_not_caught_up() {
+        let outages = Outages::default();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        lose(&outages, start);
+        // The cycle that set the table aside ended fast, without reading to
+        // the end of the log.
+        let one = IncompleteTables {
+            quarantined_tables: 1,
+            ..COMPLETE
+        };
+        let quarantined = CycleOutcome {
+            quarantined: Some("orders".to_owned()),
+            ..CycleOutcome::default()
+        };
+        let recovered = cycle(&outages, start + second, &quarantined, one).expect("source is back");
+        assert_eq!(recovered.kind, "replication.recovered");
+        assert!(
+            recovered.message.contains("caught_up=false")
+                && recovered.message.contains("incomplete_tables=1")
+                && !recovered.message.contains("catchup_seconds"),
+            "{}",
+            recovered.message
+        );
+        // The rest of the database reaches the end; the table is still out.
+        assert!(cycle(&outages, start + second * 3, &at_the_end(), one).is_none());
+        let status = outages.status(DB, true, one, None, start + second * 3);
+        assert!(!status.caught_up && status.watermark == "reached");
+        assert_eq!(status.incomplete_tables, 1);
+        // Recopied.
+        let caught_up =
+            cycle(&outages, start + second * 9, &at_the_end(), COMPLETE).expect("now complete");
+        assert_eq!(caught_up.kind, "replication.caught_up");
+        assert!(
+            caught_up.message.contains("complete_after_seconds=8.0")
+                && caught_up.message.contains("catchup_seconds=2.0"),
+            "{}",
+            caught_up.message
+        );
+        assert!(
+            outages
+                .status(DB, true, COMPLETE, None, start + second * 9)
+                .caught_up
+        );
+        assert!(cycle(&outages, start + second * 10, &at_the_end(), COMPLETE).is_none());
+    }
+
+    #[test]
+    fn a_backlog_is_reported_until_the_watermark_is_reached() {
+        let outages = Outages::default();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        lose(&outages, start);
+        let behind = |transactions, lag| CycleOutcome {
+            transactions: Some(400),
+            answered_at: Some(start + second * 2),
+            watermark: Watermark::Behind {
+                transactions: Some(transactions),
+            },
+            lag: Some(Duration::from_secs(lag)),
+            ..CycleOutcome::default()
+        };
+        let now = start + second * 32;
+        let first = cycle(&outages, now, &behind(900, 31), COMPLETE).expect("source is back");
+        assert!(
+            first.message.contains("down_seconds=2.0")
+                && first.message.contains("caught_up=false")
+                && first.message.contains("backlog_transactions=900")
+                && first.message.contains("lag_peak_seconds=31.0"),
+            "{}",
+            first.message
+        );
+        let status = outages.status(DB, true, COMPLETE, None, now);
+        assert!(!status.caught_up);
+        assert_eq!(status.backlog_transactions, Some(900));
+        assert!(cycle(&outages, now + second * 30, &behind(500, 61), COMPLETE).is_none());
+        let last = CycleOutcome {
+            transactions: Some(500),
+            reached_at: Some(now + second * 40),
+            lag: Some(Duration::from_secs(20)),
+            ..at_the_end()
+        };
+        let done = cycle(&outages, now + second * 45, &last, COMPLETE).expect("caught up");
+        assert!(
+            done.message.contains("catchup_seconds=70.0")
+                && done.message.contains("lag_peak_seconds=61.0")
+                && done.message.contains("applied_transactions=1300"),
+            "{}",
+            done.message
+        );
+    }
+
+    #[test]
+    fn a_new_outage_abandons_the_catch_up_before_it() {
+        let outages = Outages::default();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        lose(&outages, start);
+        assert!(cycle(&outages, start + second, &CycleOutcome::default(), COMPLETE).is_some());
+        lose(&outages, start + second * 2);
+        let status = outages.status(DB, true, COMPLETE, None, start + second * 5);
+        assert_eq!(status.outage_seconds, Some(3.0));
+        assert!(!status.caught_up);
+        let recovered = cycle(&outages, start + second * 6, &at_the_end(), COMPLETE).unwrap();
+        assert_eq!(recovered.kind, "replication.recovered");
+        assert!(recovered.message.contains("caught_up=true"));
+        assert!(cycle(&outages, start + second * 7, &at_the_end(), COMPLETE).is_none());
     }
 }

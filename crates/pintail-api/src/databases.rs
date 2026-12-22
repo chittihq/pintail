@@ -28,6 +28,11 @@ pub(crate) struct DatabaseResponse {
     keyless_policy: String,
     created_at: String,
     updated_at: String,
+    /// How far replication has got and which tables are incomplete. `state`
+    /// alone does not say: a database streams on around a quarantined table.
+    /// Present where databases are read, absent where one is changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replication: Option<crate::outage::ReplicationStatus>,
 }
 
 #[derive(Deserialize)]
@@ -160,7 +165,10 @@ pub(crate) async fn list(
             .map_err(ApiError::internal)?
     };
     Ok(Json(
-        records.into_iter().map(DatabaseResponse::from).collect(),
+        records
+            .into_iter()
+            .map(|record| DatabaseResponse::with_replication(&metadata, record))
+            .collect::<Result<_, _>>()?,
     ))
 }
 
@@ -530,10 +538,11 @@ pub(crate) async fn status(
     principal.require_scope("read")?;
     principal.authorize_database(&id)?;
     let database = load_database(&state, &principal, &id)?;
-    let tables = state.metadata()?.tables(&id).map_err(ApiError::internal)?;
+    let metadata = state.metadata()?;
+    let tables = metadata.tables(&id).map_err(ApiError::internal)?;
     let rows = tables.iter().map(|table| table.rows_synced).sum();
     Ok(Json(DatabaseStatusResponse {
-        database: DatabaseResponse::from(database),
+        database: DatabaseResponse::with_replication(&metadata, database)?,
         tables: tables.len(),
         rows,
     }))
@@ -649,6 +658,21 @@ impl From<DatabaseRecord> for DatabaseResponse {
             keyless_policy: record.keyless_policy,
             created_at: record.created_at,
             updated_at: record.updated_at,
+            replication: None,
         }
+    }
+}
+
+impl DatabaseResponse {
+    fn with_replication(
+        metadata: &pintail_meta::MetaStore,
+        record: DatabaseRecord,
+    ) -> Result<Self, ApiError> {
+        let replication =
+            crate::outage::ReplicationStatus::of(metadata, &record).map_err(ApiError::internal)?;
+        Ok(Self {
+            replication,
+            ..Self::from(record)
+        })
     }
 }

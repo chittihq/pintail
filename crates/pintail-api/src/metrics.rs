@@ -171,6 +171,18 @@ fn render(state: &ApiState) -> anyhow::Result<String> {
          # TYPE pintail_database_state gauge\n\
          # HELP pintail_replication_lag_seconds Seconds since the database state last advanced.\n\
          # TYPE pintail_replication_lag_seconds gauge\n\
+         # HELP pintail_replication_caught_up Whether the last cycle reached the end of the source's log with every table complete.\n\
+         # TYPE pintail_replication_caught_up gauge\n\
+         # HELP pintail_replication_incomplete_tables Tables quarantined, awaiting a copy, being copied, or missing from the catalog.\n\
+         # TYPE pintail_replication_incomplete_tables gauge\n\
+         # HELP pintail_replication_source_outage_seconds How long the source has been unreachable; zero while it answers.\n\
+         # TYPE pintail_replication_source_outage_seconds gauge\n\
+         # HELP pintail_replication_checkpoint_age_seconds Seconds since the durable checkpoint last advanced.\n\
+         # TYPE pintail_replication_checkpoint_age_seconds gauge\n\
+         # HELP pintail_replication_apply_lag_seconds Greatest age of a source change when the last cycle applied it; absent when it applied none.\n\
+         # TYPE pintail_replication_apply_lag_seconds gauge\n\
+         # HELP pintail_replication_backlog_transactions Source transactions not applied when the last cycle ended; absent when not known.\n\
+         # TYPE pintail_replication_backlog_transactions gauge\n\
          # HELP pintail_table_rows Durable mirrored row counter.\n\
          # TYPE pintail_table_rows gauge\n\
          # HELP pintail_table_keyless Whether a table lacks a stable source key.\n\
@@ -217,6 +229,7 @@ fn render(state: &ApiState) -> anyhow::Result<String> {
             output,
             "pintail_replication_lag_seconds{{database=\"{database_id}\"}} {lag}"
         );
+        write_replication(&mut output, &metadata, database, &database_id)?;
         for table in metadata.tables(&database.id)? {
             let table_name = label(&table.name);
             let _ = writeln!(
@@ -297,6 +310,47 @@ fn render(state: &ApiState) -> anyhow::Result<String> {
 struct StorageObservation {
     bytes: u64,
     segments: u64,
+}
+
+/// Outage, checkpoint age, lag and completeness as separate series: a source
+/// that is away, one that is idle and one that is ahead read differently.
+fn write_replication(
+    output: &mut String,
+    metadata: &pintail_meta::MetaStore,
+    database: &pintail_meta::DatabaseRecord,
+    database_id: &str,
+) -> anyhow::Result<()> {
+    let Some(status) = crate::outage::ReplicationStatus::of(metadata, database)? else {
+        return Ok(());
+    };
+    let _ = writeln!(
+        output,
+        "pintail_replication_caught_up{{database=\"{database_id}\"}} {}\n\
+         pintail_replication_incomplete_tables{{database=\"{database_id}\"}} {}\n\
+         pintail_replication_source_outage_seconds{{database=\"{database_id}\"}} {:.3}",
+        u8::from(status.caught_up),
+        status.incomplete_tables,
+        status.outage_seconds.unwrap_or(0.0),
+    );
+    if let Some(age) = status.checkpoint_age_seconds {
+        let _ = writeln!(
+            output,
+            "pintail_replication_checkpoint_age_seconds{{database=\"{database_id}\"}} {age:.3}"
+        );
+    }
+    if let Some(lag) = status.replication_lag_seconds {
+        let _ = writeln!(
+            output,
+            "pintail_replication_apply_lag_seconds{{database=\"{database_id}\"}} {lag:.3}"
+        );
+    }
+    if let Some(backlog) = status.backlog_transactions {
+        let _ = writeln!(
+            output,
+            "pintail_replication_backlog_transactions{{database=\"{database_id}\"}} {backlog}"
+        );
+    }
+    Ok(())
 }
 
 fn storage_observation(root: &Path) -> StorageObservation {

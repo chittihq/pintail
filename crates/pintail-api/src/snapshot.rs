@@ -61,6 +61,9 @@ pub(crate) struct SnapshotStatus {
     /// What holds the database's job slot right now, so a page can say why
     /// an action is waiting instead of showing a spinner.
     job: Option<RunningJob>,
+    /// How far replication has got and which tables are incomplete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replication: Option<crate::outage::ReplicationStatus>,
     tables: Vec<TableSnapshotStatus>,
 }
 
@@ -496,7 +499,10 @@ pub(crate) async fn status(
     let job = state
         .job_holder(&database_id)
         .map(|(claim, seconds)| RunningJob { claim, seconds });
+    let replication =
+        crate::outage::ReplicationStatus::of(&metadata, &database).map_err(ApiError::internal)?;
     Ok(Json(SnapshotStatus {
+        replication,
         database_id,
         state: database.state,
         effective_mode: database.effective_mode,
