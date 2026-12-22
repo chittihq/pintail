@@ -1596,6 +1596,58 @@ async fn a_purge_recovery_goes_on_without_a_table_that_is_gone() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// A table dropped and made again with its key columns in another order opens
+/// under either key. The one the stream has just copied it by is the right
+/// one: by the other, an update adds a row and a delete misses it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_made_again_with_its_key_reordered_is_followed_by_the_new_key() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (pool, report, targets) = streamed(
+        &mysql,
+        workspace.path(),
+        "CREATE TABLE parts (tenant INT, id INT, v INT, PRIMARY KEY (tenant, id));\
+         INSERT INTO parts VALUES (1, 7, 1);",
+    )
+    .await;
+    mysql
+        .query_batch(
+            "DROP TABLE parts;\
+             CREATE TABLE parts (tenant INT, id INT, v INT, PRIMARY KEY (id, tenant));\
+             INSERT INTO parts VALUES (1, 100, 5), (1, 200, 5);",
+        )
+        .expect("made again");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    drop(ddl_catch_up(&pool, &metadata_path, &report, targets, workspace.path()).await);
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let database = metadata.database(DATABASE_ID).expect("read");
+    let probe = database.and_then(|database| database.probe_json);
+    let known = serde_json::from_str::<ProbeReport>(&probe.expect("probe")).expect("report");
+    let source = find(&known, "parts");
+    assert_eq!(source.key.columns, ["id", "tenant"]);
+
+    // The next cycle opens it from there.
+    mysql
+        .query_batch("UPDATE parts SET v = 6 WHERE id = 100; DELETE FROM parts WHERE id = 200;")
+        .expect("change");
+    let directory = pintail_store::table_directory(&workspace.path().join("auto-created"), "parts");
+    let target = CdcTarget::open_tracked(
+        &metadata_path,
+        DATABASE_ID,
+        source.clone(),
+        directory,
+        StoreOptions::default(),
+    );
+    let targets = vec![target.expect("open")];
+    let targets = ddl_catch_up(&pool, &metadata_path, &known, targets, workspace.path()).await;
+    let rows = cdc_target(&targets, "parts").store().snapshot().scan();
+    let rows = rows.expect("scan");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].values()[2], Value::Int64(6));
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn find<'a>(report: &'a ProbeReport, name: &str) -> &'a pintail_probe::SourceTable {
     let mut tables = report.tables.iter();
     tables.find(|table| table.name == name).expect(name)

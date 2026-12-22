@@ -956,6 +956,12 @@ stays readable as a list of things to fix.
   counts from the probe on: rows that a cascade dropped there still changed
   before are not repaired by it, and the bounds of a statement on a table
   without transactions follow the engine the table has now.
+- A table that is dropped and made again with another key, or is given
+  another key, further on in the log than the stream has read, is taken by
+  its new key from the next probe on. Until the stream has read the
+  statements it can refuse queries, or be copied an extra time; with the same
+  key columns in another order it opens, and changes from before that can add
+  a second version of a row. The copy those statements lead to ends either.
 - A per-table pause applies from the next supervisor cycle, not the
   instant the request is answered; a row event already in the cycle's
   batch still lands. Changes skipped while a table is paused are not

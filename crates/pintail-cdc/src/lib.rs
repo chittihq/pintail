@@ -2837,18 +2837,20 @@ async fn apply_ddl_actions(
 ///
 /// Every cycle opens its tables from the stored probe. A probe reads the
 /// source as it is now, which can be long after the place the stream has come
-/// to, so for a whole table the rule is: its entry is the one the stream has
-/// reached, and only the stream's own statement about that table, or a copy
-/// of that table, puts another in its place.
+/// to. So a whole table is not given up because a probe does not show it: only
+/// the stream's own statement about that table, or a copy of that table, does
+/// that. What a probe does show is taken from it.
 ///
 /// - The probe lacks it: dropped or renamed ahead of the stream, or away for
 ///   a moment. It stays until its DROP or RENAME is read; a polled table,
 ///   until it answers for itself that it is gone. One that was no longer
 ///   opened kept its rows for good, read as caught up.
-/// - The probe shows it with another key: dropped and made again ahead of the
-///   stream. Its rows are stored by the old key, and the table would not open
-///   by the new one. Not in polling, which reads no statement that would ever
-///   end this, and copies a table again that does not open.
+/// - The probe shows it with another key: taken as shown, though the rows are
+///   stored by the old one until the stream has read the DROP and the CREATE.
+///   Nothing here tells that table from one the stream has just copied by the
+///   new key, and the key of a dropped table over the rows of a new one can
+///   go unnoticed: its columns in another order open without a word. A table
+///   that does not open is loud, and copied again.
 /// - The probe shows other foreign keys, or another engine: taken as shown.
 ///   No statement the stream applies brings either, so the entry reached
 ///   would never learn of one that was added.
@@ -2867,11 +2869,8 @@ pub fn live_probe_json(
     fresh: &ProbeReport,
 ) -> Result<String, CdcError> {
     let mut report = fresh.clone();
-    let database = metadata.database(database_id)?;
-    let polling = database
-        .as_ref()
-        .is_some_and(|database| database.effective_mode.as_deref() == Some("polling"));
-    let stored = database
+    let stored = metadata
+        .database(database_id)?
         .and_then(|database| database.probe_json)
         .and_then(|json| serde_json::from_str::<ProbeReport>(&json).ok());
     if let Some(stored) = stored {
@@ -2882,21 +2881,11 @@ pub fn live_probe_json(
             .map(|table| table.name.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
         for mut reached in stored.tables {
-            if !whole.contains(&reached.name.to_ascii_lowercase()) {
-                continue;
-            }
-            let shown = report
-                .tables
-                .iter_mut()
-                .find(|table| table.name.eq_ignore_ascii_case(&reached.name));
-            match shown {
-                None => {
-                    reached.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
-                    report.tables.push(reached);
-                }
-                Some(_) if polling => {}
-                Some(shown) if keyed_as_reached(metadata, database_id, &reached, shown)? => {}
-                Some(shown) => *shown = reached,
+            if whole.contains(&reached.name.to_ascii_lowercase())
+                && find_source_table(fresh, &reached.name).is_none()
+            {
+                reached.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
+                report.tables.push(reached);
             }
         }
     }
@@ -2940,31 +2929,6 @@ pub fn forget_missed_table(
         metadata.refresh_database_probe_json(database_id, &json, &Utc::now().to_rfc3339())?;
     }
     Ok(())
-}
-
-/// Whether `shown` has the key that the rows of the whole table `reached` are
-/// stored by. One whose key columns the stream has since renamed has not kept
-/// the key it was stored with either, and `shown` is as good.
-fn keyed_as_reached(
-    metadata: &MetaStore,
-    database_id: &str,
-    reached: &SourceTable,
-    shown: &SourceTable,
-) -> Result<bool, CdcError> {
-    if (shown.key.mode, &shown.key.columns) == (reached.key.mode, &reached.key.columns) {
-        return Ok(true);
-    }
-    let history = metadata.schema_history(database_id, &reached.name)?;
-    let Some(record) = history.last() else {
-        return Ok(false);
-    };
-    let columns = serde_json::from_str::<Vec<pintail_probe::SourceColumn>>(&record.columns_json)
-        .map_err(|error| CdcError::Ddl(error.to_string()))?;
-    Ok(!reached
-        .key
-        .columns
-        .iter()
-        .all(|key| columns.iter().any(|column| column.name == *key)))
 }
 
 /// Settings key persisting a mid-stream snapshot fence across runner cycles.
@@ -6454,12 +6418,11 @@ mod tests {
         assert!(!super::copy_passed("?", &read("bin.000001", 4, None)));
     }
 
-    /// The entry of a whole table is the one the stream has reached. Not that
-    /// of one the configuration leaves out, one that was dropped, or half a
-    /// copy.
+    /// A whole table keeps its entry in a probe that lacks it. Not one the
+    /// configuration leaves out, one that was dropped, or half a copy.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn a_stored_probe_keeps_what_the_stream_has_reached() {
+    fn a_stored_probe_keeps_the_whole_tables_a_fresh_one_lacks() {
         use super::{ProbeReport, SourceTable};
         use serde_json::json;
         let table = |name: &str, rows: u64, key: &str| {
@@ -6486,21 +6449,12 @@ mod tests {
             .expect("report")
         };
         let directory = tempfile::tempdir().expect("directory");
-        let mut metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
         let now = "2026-09-13T00:00:00Z";
         metadata
             .upsert_database("db", "shop", b"unused", now)
             .expect("database");
-        let names = [
-            "stays",
-            "Away",
-            "rekeyed",
-            "renamed_key",
-            "left_out",
-            "dropped",
-            "half",
-            "half_rekeyed",
-        ];
+        let names = ["stays", "Away", "rekeyed", "left_out", "dropped", "half"];
         let stored = probe(names.iter().map(|name| table(name, 1, "id")).collect());
         let stored = serde_json::to_string(&stored).expect("json");
         metadata
@@ -6511,28 +6465,16 @@ mod tests {
             metadata
                 .upsert_snapshot_table("db", name, Some("[\"id\"]"), None)
                 .expect("table");
-            if !name.starts_with("half") {
+            if name != "half" {
                 metadata.complete_snapshot_table("db", name).expect("whole");
             }
         }
         metadata
             .mark_table_orphaned("db", "dropped", "DROP TABLE", now)
             .expect("dropped");
-        // The stream has applied the rename of its key column.
-        let column = json!([{
-            "id": 1, "name": "uid", "mysql_data_type": "bigint", "mysql_column_type": "bigint",
-            "pintail_type": "int64", "nullable": false, "character_set": null, "collation": null,
-            "generated_stored": false, "auto_increment": false, "default_generated": false,
-            "ordinal": 0,
-        }]);
-        metadata
-            .record_schema_history("db", "renamed_key", 1, None, &column.to_string(), now)
-            .expect("history");
         let fresh = probe(vec![
             table("stays", 2, "id"),
             table("rekeyed", 2, "uid"),
-            table("renamed_key", 2, "uid"),
-            table("half_rekeyed", 2, "uid"),
             table("unknown", 2, "id"),
         ]);
         let entries = |metadata: &MetaStore| {
@@ -6550,14 +6492,7 @@ mod tests {
         };
         assert_eq!(
             entries(&metadata),
-            [
-                "stays id 2",
-                "rekeyed id 1",
-                "renamed_key uid 2",
-                "half_rekeyed uid 2",
-                "unknown id 2",
-                "Away id 1",
-            ]
+            ["stays id 2", "rekeyed uid 2", "unknown id 2", "Away id 1",]
         );
         // A retired table leaves the stored probe at once if one had missed it.
         let stored = super::live_probe_json(&metadata, "db", &fresh).expect("stored");
@@ -6570,10 +6505,6 @@ mod tests {
         let stored = metadata.database("db").expect("read").expect("database");
         let stored = stored.probe_json.expect("probe");
         assert!(!stored.contains("Away") && stored.contains("stays"));
-        metadata
-            .set_database_replication_state("db", "polling", now)
-            .expect("mode");
-        assert_eq!(entries(&metadata)[1], "rekeyed uid 2", "polling");
     }
 
     #[test]
