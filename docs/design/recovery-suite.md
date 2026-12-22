@@ -301,6 +301,8 @@ it.
 | `new-table-*` | a kill after a new keyless table's rows, its journal, its copy and its statement; rows change before the restart | copied anew behind its own fence; exact, no row twice |
 | `new-table-copy-cancelled-by-*` | an operator's action takes the slot while a new table's second chunk is awaited; rows of the first chunk change | no restart; the next copy starts from nothing; exact |
 | `truncated-before-a-*` | a `TRUNCATE` and 100 rows behind the stream, then a resync or a partial snapshot, in one process | the copy keeps its 100 rows when the stream reads the `TRUNCATE`; exact |
+| `staged-table-copy-cancelled` | as above, for a table filled under a staging name and renamed while down | the same |
+| `new-table-altered-before-its-lock` | a new table's first copy held just before its lock while a column is widened | as below |
 | `recopy-altered-before-its-lock` | a recopy held just before its lock while the table's `ENUM` and column order change | the copy is refused and made again from a fresh probe; exact |
 | `names-rotated-while-down` | a name created, renamed away and created again, three times over, and a swap, all while down | every name holds its own generation; exact |
 

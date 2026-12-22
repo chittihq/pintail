@@ -22,6 +22,16 @@ async function swapInterrupted(ctx: Context, site: string) {
   await ctx.sql(swap)
   await ctx.fired(site.split('@')[0])
   await ctx.start()
+  // Refused until it is whole, or right: never an answer without the rows.
+  const empty: string[] = []
+  const swapped = async (table: string, value: string) => {
+    const rows = await ctx.replicaRows(`SELECT value FROM ${table}`).catch(() => undefined)
+    if (rows && !rows.length) empty.push(table)
+    return !!rows?.length && rows.every(row => row[0] === value)
+  }
+  await until('both tables answer as the source', async () =>
+    [await swapped('bin_live', 'was spare'), await swapped('bin_spare', 'was live')].every(Boolean))
+  ctx.check('swap:no-table-answers-empty', empty.length === 0, `${empty.length}: ${empty[0] ?? ''}`)
   await settled(ctx, 'after-the-swap')
 }
 /** A new keyless table: a row applied twice, or passed over, never comes right by itself. */
@@ -33,15 +43,17 @@ async function newTableInterrupted(ctx: Context, site: string) {
   await ctx.start()
   await settled(ctx, 'after-the-copy')
 }
+/** More rows than one chunk holds. */
+const manyRows = (table: string) => `CREATE TABLE ${table}(id BIGINT PRIMARY KEY,value VARCHAR(32));
+    INSERT INTO ${table} WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM d WHERE n<9)
+    SELECT 1+a.n+10*b.n+100*c.n+1000*e.n+10000*f.n+100000*g.n,'original'
+    FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d e CROSS JOIN d f CROSS JOIN d g
+    WHERE 1+a.n+10*b.n+100*c.n+1000*e.n+10000*f.n+100000*g.n <= 120000`
 /** An operator's action takes the slot from a cycle whose copy of a new table has a chunk stored and waits for the next. No restart follows. A resync stores a probe that lists the new table, so its half would be followed; a backup, here refused for want of a bucket, stores none, so its CREATE is read as if for the first time. */
 async function newTableCancelled(ctx: Context, action: 'resync' | 'backup') {
   const proxy = ctx.proxy!
   proxy.holdOnQuery(/FROM .*`fresh` WHERE/)
-  await ctx.sql(`CREATE TABLE fresh(id BIGINT PRIMARY KEY,value VARCHAR(32));
-    INSERT INTO fresh WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM d WHERE n<9)
-    SELECT 1+a.n+10*b.n+100*c.n+1000*e.n+10000*f.n+100000*g.n,'original'
-    FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d e CROSS JOIN d f CROSS JOIN d g
-    WHERE 1+a.n+10*b.n+100*c.n+1000*e.n+10000*f.n+100000*g.n <= 120000`)
+  await ctx.sql(manyRows('fresh'))
   await until('the first chunk is stored and the second asked for', async () => !!proxy.heldQuery)
   await ctx.sql("UPDATE fresh SET value='changed' WHERE id=5; DELETE FROM fresh WHERE id=6")
   if (action === 'resync') await post(ctx, '/tables/ledger/resync')
@@ -64,6 +76,18 @@ async function alteredBeforeTheLock(ctx: Context) {
   proxy.releaseQuery()
   await ctx.sql("INSERT INTO graded(id,slot,grade,a,b) VALUES(50,1,'p',10,20),(51,1,'q',30,40)")
   await settled(ctx, 'after-the-recopy')
+  await ctx.diagnostic(/the table changed after it was probed for this copy/)
+}
+/** A new table is altered at once, before the copy that takes it in has its lock. */
+async function newTableAlteredBeforeTheLock(ctx: Context) {
+  const proxy = ctx.proxy!
+  proxy.holdOnQuery(/^FLUSH TABLES WITH READ LOCK/)
+  await ctx.sql("CREATE TABLE fresh(id BIGINT PRIMARY KEY,note VARCHAR(32)); INSERT INTO fresh VALUES(1,'short')")
+  await until('the first copy asks for its lock', async () => !!proxy.heldQuery)
+  await ctx.sql('ALTER TABLE fresh MODIFY note VARCHAR(64)')
+  proxy.releaseQuery()
+  await ctx.sql(`INSERT INTO fresh VALUES(2,'${'x'.repeat(60)}')`)
+  await settled(ctx, 'after-the-copy')
   await ctx.diagnostic(/the table changed after it was probed for this copy/)
 }
 async function rotatedWhileDown(ctx: Context) {
@@ -113,6 +137,19 @@ async function truncatedBeforeTheCopy(ctx: Context, form: 'resync' | 'partial-sn
   if (form === 'partial-snapshot') ctx.check('refilled:by-a-partial-snapshot', ctx.events.some(event => /snapshot\.partial_copy/.test(event)))
 }
 
+/** The copy a new table owes begins at the statement that gives it its name: filled under another one while the mirror was down. */
+async function stagedTableCancelled(ctx: Context) {
+  const proxy = ctx.proxy!
+  await ctx.stop()
+  await ctx.sql(`${manyRows('stage')}; RENAME TABLE stage TO fresh`)
+  proxy.holdOnQuery(/FROM .*`fresh` WHERE/)
+  await ctx.start()
+  await until('the first chunk is stored and the second asked for', async () => !!proxy.heldQuery)
+  await ctx.sql("UPDATE fresh SET value='changed' WHERE id=5; DELETE FROM fresh WHERE id=6")
+  await post(ctx, '/tables/ledger/resync')
+  await settled(ctx, 'after-the-copy')
+}
+
 const seeded = (sql: string) => async (ctx: Context) => { await seedStandard(ctx); await ctx.sql(sql) }
 export const fenceScenarios: Scenario[] = [
   ...['cdc.rename.after_metadata@1', 'cdc.rename.after_metadata@2', 'cdc.rename.after_metadata@3', 'cdc.rename.after_directory@1', 'cdc.rename.after_directory@2', 'cdc.ddl.before_checkpoint'].map(site => ({
@@ -125,11 +162,13 @@ export const fenceScenarios: Scenario[] = [
   })),
   ...(['resync', 'backup'] as const).map(action => ({ slug: `new-table-copy-cancelled-by-${action}`, area: 'operator' as const, proxy: true,
     promise: 'crates/pintail-cdc/src/lib.rs: a new table never goes on from an earlier copy', run: (ctx: Context) => newTableCancelled(ctx, action) })),
+  { slug: 'staged-table-copy-cancelled', area: 'operator', proxy: true, promise: 'crates/pintail-cdc/src/lib.rs: a table is whole only when its own copy ended', run: stagedTableCancelled },
   ...(['resync', 'partial-snapshot'] as const).map(form => ({ slug: `truncated-before-a-${form}`, area: 'operator' as const,
     promise: 'crates/pintail-cdc/src/lib.rs: a statement the copy was made after is not applied to it',
     seed: seeded("CREATE TABLE refilled(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO refilled VALUES(1,'before'),(2,'before')"), run: (ctx: Context) => truncatedBeforeTheCopy(ctx, form) })),
   { slug: 'recopy-altered-before-its-lock', area: 'schema', proxy: true, promise: 'crates/pintail-snapshot/src/lib.rs: a copy is of the table that was probed',
     seed: seeded("CREATE TABLE graded(id BIGINT,slot INT,grade ENUM('p','q') NOT NULL,a INT,b INT,PRIMARY KEY(id)); INSERT INTO graded VALUES(1,1,'p',1,2),(2,1,'q',3,4)"), run: alteredBeforeTheLock },
+  { slug: 'new-table-altered-before-its-lock', area: 'schema', proxy: true, promise: 'crates/pintail-snapshot/src/lib.rs: a copy is of the table that was probed', run: newTableAlteredBeforeTheLock },
   { slug: 'names-rotated-while-down', area: 'schema', seed: seeded(pair), promise: 'crates/pintail-cdc/src/fence.rs: a copy belongs to a name, and holds what the source did to that name', run: rotatedWhileDown },
   { slug: 'renumbered-binlogs-quiet-table', area: 'purge', promise: 'crates/pintail-cdc/src/fence.rs: a fence goes once the checkpoint has passed it', run: quietAcrossRenumbering },
 ]
