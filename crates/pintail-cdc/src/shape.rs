@@ -24,7 +24,8 @@
 
 use pintail_probe::{SourceColumn, SourceTable};
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, ColumnOption, ColumnOptionDef, MySQLColumnPosition,
+    AlterColumnOperation, AlterTableOperation, ColumnOption, ColumnOptionDef,
+    GeneratedExpressionMode, MySQLColumnPosition,
 };
 
 use crate::ddl;
@@ -110,6 +111,30 @@ pub(crate) fn statement_left(
             ));
         }
         apply(&mut slots, operation)?;
+    }
+    // A server whose row images leave VIRTUAL columns out has the mirror
+    // skip them: one the statement adds takes an unmirrored place.
+    if !context.every_column_tracked {
+        for slot in &mut slots {
+            if let Slot::Declared {
+                original: None,
+                options,
+                ..
+            } = slot
+                && options.iter().any(|option| {
+                    matches!(
+                        &option.option,
+                        ColumnOption::Generated {
+                            generation_expr: Some(_),
+                            generation_expr_mode,
+                            ..
+                        } if !matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored))
+                    )
+                })
+            {
+                *slot = Slot::Unmirrored;
+            }
+        }
     }
     if let Some(charset) = &read.converted_to {
         for slot in &mut slots {

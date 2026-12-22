@@ -2108,7 +2108,7 @@ struct CompatibilityVariant {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires MySQL 5.7/8.4 and MariaDB 11 on the configured Docker host"]
+#[ignore = "requires MySQL 5.7/8.0/8.4 and MariaDB 10.11/11 on the configured Docker host"]
 async fn cdc_compatibility_matrix_covers_file_position_mariadb_and_myisam() {
     let variants = [
         CompatibilityVariant {
@@ -2148,6 +2148,33 @@ async fn cdc_compatibility_matrix_covers_file_position_mariadb_and_myisam() {
                 "--log-bin=mysql-bin",
                 "--binlog-format=ROW",
                 "--binlog-row-image=FULL",
+                "--default-time-zone=+00:00",
+                "--sql-mode=NO_ENGINE_SUBSTITUTION",
+            ],
+        },
+        CompatibilityVariant {
+            label: "mysql80-filepos",
+            image: "mysql:8.0",
+            client: "mysql",
+            arguments: &[
+                "--server-id=280",
+                "--log-bin=mysql-bin",
+                "--binlog-format=ROW",
+                "--binlog-row-image=FULL",
+                "--default-time-zone=+00:00",
+                "--sql-mode=NO_ENGINE_SUBSTITUTION",
+            ],
+        },
+        CompatibilityVariant {
+            label: "mariadb1011-gtid-fallback",
+            image: "mariadb:10.11",
+            client: "mariadb",
+            arguments: &[
+                "--server-id=210",
+                "--log-bin=mysql-bin",
+                "--binlog-format=ROW",
+                "--binlog-row-image=FULL",
+                "--gtid-strict-mode=ON",
                 "--default-time-zone=+00:00",
                 "--sql-mode=NO_ENGINE_SUBSTITUTION",
             ],
@@ -2420,9 +2447,9 @@ async fn assert_virtual_column_added_mid_stream_is_recopied(
     assert_eq!(flagged.len(), 1, "{label}: {flagged:?}");
     assert_eq!(flagged[0].0, "compat_generated", "{label}");
     assert!(
-        flagged[0].1.contains(
-            "column value_len joined the schema with values the rows already copied need"
-        ),
+        flagged[0]
+            .1
+            .contains("column value_len is declared with a generated value"),
         "{label}: the table is recopied for the right reason, not a parse failure: {}",
         flagged[0].1
     );
