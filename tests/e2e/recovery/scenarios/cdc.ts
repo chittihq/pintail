@@ -101,8 +101,41 @@ async function cascadeQueuedFirst(ctx: Context) {
   await ctx.startChurn()
 }
 
+/**
+ * A moment of a few milliseconds: the parent's delete can be read in the
+ * mirror, and the checkpoint after it is not committed. The cycle is held
+ * there for three seconds, and has to say that the child is stale.
+ */
+async function cascadeBeforeItIsQueued(ctx: Context) {
+  await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16));
+    CREATE TABLE basket_lines(id BIGINT PRIMARY KEY, basket_id BIGINT NOT NULL, KEY(basket_id),
+      CONSTRAINT line_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE);
+    INSERT INTO baskets VALUES(1,'b'); INSERT INTO basket_lines VALUES(1,1)`)
+  await ctx.stopChurn()
+  await ctx.converge('cascade-tables')
+  const replication = async () => (await ctx.status() as unknown as { replication: { caught_up: boolean } }).replication
+  const held = async (table: string) => (await ctx.replicaRows(`SELECT id FROM ${table} WHERE id=1`)).length === 1
+  await ctx.restart('cdc.before_checkpoint_commit@*=pause')
+  await until('caught up before the delete', async () => (await replication()).caught_up)
+  await ctx.sql('DELETE FROM baskets WHERE id=1')
+  await until('parent delete readable', async () => !await held('baskets'))
+  let samples = 0
+  const wrong: string[] = []
+  const deadline = Date.now() + 2_000
+  while (Date.now() < deadline) {
+    const now = await replication()
+    if (await held('basket_lines')) { samples++; if (now.caught_up) wrong.push(JSON.stringify(now)) }
+    await Bun.sleep(50)
+  }
+  await ctx.restart()
+  await ctx.startChurn()
+  ctx.check('cascade:the-moment-was-seen', samples > 0, `${samples} samples`)
+  ctx.check('cascade:not-caught-up-before-it-is-queued', wrong.length === 0, `${wrong.length}/${samples}: ${wrong[0] ?? ''}`)
+}
+
 export const cdcScenarios: Scenario[] = [
   { slug: 'cdc-cascade-queued-first', area: 'cdc', promise: 'crates/pintail-cdc/src/lib.rs: a stale child is queued before its parent goes', run: cascadeQueuedFirst },
+  { slug: 'cdc-cascade-before-it-is-queued', area: 'cdc', promise: 'crates/pintail-api/src/outage.rs: caught up needs every repair done', run: cascadeBeforeItIsQueued },
   { slug: 'cdc-cascade-awaiting-repair', area: 'cdc', promise: 'crates/pintail-api/src/outage.rs: queued cascade repairs are outstanding', run: cascadeAwaitingRepair },
   ...['cdc.after_ingest', 'cdc.after_first_table_sync', 'cdc.before_checkpoint_commit', 'cdc.after_checkpoint_commit', 'store.wal.before_sync'].map(site => ({
     slug: site === 'store.wal.before_sync' ? 'cdc-wal-before-sync' : site.replaceAll('.', '-').replaceAll('_', '-'),
