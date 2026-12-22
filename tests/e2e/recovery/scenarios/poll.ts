@@ -72,21 +72,23 @@ async function deleteBeforeReconcile(ctx: Context) {
  */
 async function droppedAndMadeAgain(ctx: Context) {
   const standing = async (name: string) => (await ctx.status()).tables.find(table => table.name === name)?.state
-  // Polled before every other table.
-  await ctx.sql(`CREATE TABLE a_report(id BIGINT PRIMARY KEY, total INT); INSERT INTO a_report VALUES(1,10),(2,20)`)
+  // Polled before every other table, and by a cursor past all the new rows.
+  await ctx.sql(`CREATE TABLE a_report(id BIGINT PRIMARY KEY, total INT, updated_at DATETIME(6) NOT NULL); INSERT INTO a_report VALUES(1,10,'2037-01-01'),(2,20,'2037-01-01')`)
   await ctx.api(`${ctx.path}/probe`)
   await ctx.stopChurn()
   await ctx.converge('report')
   await ctx.sql(`DROP TABLE a_report; INSERT INTO ledger(id,account_id,amount,note) VALUES(910000,1,1.00,'after the drop')`)
   const reached = async (id: number) => (await ctx.replicaRows(`SELECT id FROM ledger WHERE id=${id}`)).length === 1
   await until('the other tables go on', () => reached(910000), 20_000)
+  // The drop can fall between its poll and the one of `ledger` in one cycle.
+  await until('the next cycle finds it gone', async () => await standing('a_report') !== 'polling', 5_000).catch(() => {})
   ctx.check('poll:dropped-table-is-retired', await standing('a_report') === 'excluded', await standing('a_report'))
   const kept = await ctx.replicaRows('SELECT id FROM a_report ORDER BY id')
   ctx.check('poll:dropped-table-keeps-its-rows', kept.length === 2, JSON.stringify(kept))
-  await ctx.sql(`CREATE TABLE a_report(id BIGINT PRIMARY KEY, label VARCHAR(16), total INT); INSERT INTO a_report VALUES(2,'new',21),(3,'new',30)`)
+  await ctx.sql(`CREATE TABLE a_report(id BIGINT PRIMARY KEY, label VARCHAR(16), total INT, updated_at DATETIME(6) NOT NULL); INSERT INTO a_report VALUES(2,'new',21,NOW(6)),(3,'new',30,NOW(6))`)
   await until('it is followed again', async () => await standing('a_report') === 'polling', 30_000)
   await ctx.converge('report-made-again')
-  await ctx.sql(`INSERT INTO a_report VALUES(4,'later',40); DELETE FROM a_report WHERE id=2`)
+  await ctx.sql(`INSERT INTO a_report VALUES(4,'later',40,NOW(6)); DELETE FROM a_report WHERE id=2`)
   await ctx.converge('report-followed')
   await ctx.startChurn()
 }
@@ -120,9 +122,17 @@ async function droppedBetweenOthers(ctx: Context, copyPanics: boolean) {
   }, 45_000)
   const failed = async () => (await ctx.activity()).filter(run => !known.has(run.id) && run.kind === 'polling' && run.status === 'error')
   ctx.check('poll:gone:no-cycle-failed', (await failed()).length === 0, JSON.stringify((await failed())[0]))
+  // The drop can fall between its poll and the one of `ledger`; the next cycle
+  // shows both others before it comes to this one.
+  await until('that cycle finds it gone', async () => await standing() !== 'polling', 5_000).catch(() => {})
   ctx.check('poll:gone:retired', await standing() === 'excluded', await standing())
+  // Its rows are served until a probe has been taken without it, and an
+  // operator's was; a copy that is tried again takes one at its own time.
+  const served = () => ctx.replicaRows('SELECT id FROM b_report ORDER BY id').then(rows => rows.join(), error => String(error))
+  if (!copyPanics) ctx.check('poll:gone:not-served-after-the-probe-before-it', /unknown table/.test(await served()), await served())
   // Neither a probe, another table's copy nor a restart brings it back.
   await ctx.api(`${ctx.path}/probe`)
+  ctx.check('poll:gone:not-served-after-a-probe', /unknown table/.test(await served()), await served())
   await operatorApi(ctx, `${ctx.path}/tables/ledger/resync`, { method: 'POST' })
   await until('the other copy ends', async () => (await tables()).every(table => ['polling', 'excluded'].includes(table.state)))
   await ctx.restart()

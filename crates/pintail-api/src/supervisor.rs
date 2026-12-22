@@ -2133,7 +2133,8 @@ mod tests {
     #[test]
     fn only_a_table_the_source_lacked_is_taken_back() {
         let directory = tempfile::tempdir().expect("data directory");
-        let metadata = MetaStore::open(&directory.path().join("pintail-meta.db")).expect("open");
+        let mut metadata =
+            MetaStore::open(&directory.path().join("pintail-meta.db")).expect("open");
         metadata
             .upsert_database("db-back", "shop", b"secret", NOW)
             .expect("database");
@@ -2150,6 +2151,14 @@ mod tests {
                 table
             })
             .collect();
+        let polled = pintail_meta::PollStateUpdate {
+            cursor_column: Some("updated_at"),
+            cursor_json: Some("\"a place in the old rows\""),
+            source_token_json: Some("{}"),
+            source_count: 2,
+            version: 7,
+            reconciled: true,
+        };
         for name in names.into_iter().filter(|name| *name != "removed") {
             metadata
                 .upsert_snapshot_table("db-back", name, Some("[\"id\"]"), Some("[\"id\"]"))
@@ -2157,6 +2166,9 @@ mod tests {
             metadata
                 .complete_snapshot_table("db-back", name)
                 .expect("copy");
+            metadata
+                .commit_poll_state("db-back", name, &polled, NOW)
+                .expect("polled");
             let reason = match name {
                 "followed" => continue,
                 "dropped" => "DROP TABLE dropped",
@@ -2173,6 +2185,12 @@ mod tests {
         assert_eq!(back, ["back"]);
         let owed = metadata.tables_needing_auto_resync_under("db-back", false);
         assert!(owed.expect("owed").into_iter().eq(["back"]));
+        metadata
+            .begin_table_resnapshot("db-back", "back")
+            .expect("its copy");
+        let state = metadata.poll_state("db-back", "back").expect("state");
+        let state = state.expect("polled before");
+        assert_eq!((state.cursor_json, state.version), (None, 7));
         let again = super::take_tables_back(&metadata, &database, &report).expect("back");
         assert!(again.is_empty(), "once");
         // The configuration leaves out whatever it does not name.

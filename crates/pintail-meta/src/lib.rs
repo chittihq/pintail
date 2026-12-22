@@ -2166,6 +2166,15 @@ impl MetaStore {
         if changed == 0 {
             bail!("{database_id}.{table_name} is not a tracked table");
         }
+        // How far polling had come in the rows this copy replaces says nothing
+        // of the new ones: they can begin below it again.
+        transaction
+            .execute(
+                "UPDATE poll_states SET cursor_json = NULL, source_token_json = NULL \
+                 WHERE db_id = ?1 AND table_name = ?2 COLLATE NOCASE",
+                (database_id, table_name),
+            )
+            .with_context(|| format!("failed to reset the cursor of {database_id}.{table_name}"))?;
         transaction
             .commit()
             .context("failed to commit table resnapshot start")
