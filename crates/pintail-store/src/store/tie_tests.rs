@@ -348,6 +348,14 @@ fn a_polled_row_is_compared_with_the_later_of_two() {
     assert_eq!(polled(&mut table, row(1, "second", 6, false)), 0);
     assert_eq!(polled(&mut table, row(1, "first", 6, false)), 1);
     assert_eq!(polled(&mut table, row(2, "first", 6, false)), 1);
+
+    // Read twice in one batch, changed and changed back in between.
+    let twice = vec![row(1, "changed", 7, false), row(1, "first", 7, false)];
+    table.ingest_scan(twice).unwrap();
+    assert_eq!(
+        table.snapshot().scan().unwrap()[0].values()[1],
+        Value::Utf8("first".into())
+    );
 }
 
 struct Dice(u64);

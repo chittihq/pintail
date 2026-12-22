@@ -951,8 +951,14 @@ impl TableStore {
             return self.ingest(rows);
         }
         let mut kept = Vec::with_capacity(rows.len());
+        // A key read twice is compared with the stored row only until one of
+        // its rows is kept: that one is what the next would replace.
+        let mut written = std::collections::BTreeSet::new();
         for row in rows {
-            if !self.scan_row_is_noop(&row)? {
+            if written.contains(row.key()) {
+                kept.push(row);
+            } else if !self.scan_row_is_noop(&row)? {
+                written.insert(row.key().clone());
                 kept.push(row);
             }
         }

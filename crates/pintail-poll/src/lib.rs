@@ -1377,9 +1377,7 @@ async fn sync_cursor_rows(
             .iter()
             .position(|candidate| candidate.id == column.id)
     });
-    let mut mutations = Vec::new();
-    let mut ingested = 0;
-    let mut tombstones = 0;
+    let mut changes = ReadChanges::default();
     for (index, source_row) in rows.into_iter().enumerate() {
         let decoded = decode_row(
             &target.source,
@@ -1390,26 +1388,57 @@ async fn sync_cursor_rows(
         )?;
         let deleted =
             soft_delete_index.is_some_and(|column| soft_delete_value(&decoded.values()[column]));
+        let stored = current.get(decoded.key());
+        changes.read(decoded, deleted, stored);
+    }
+    target.store.ingest_scan(changes.rows)?;
+    Ok((changes.ingested, changes.tombstones))
+}
+
+/// What the rows read from a source table change in its replica.
+///
+/// A table is read in pages, each a query of its own, so a row the source
+/// moved in between can be read twice, with other values. The later read is
+/// how the source stands: it is written even when it equals the stored row,
+/// which the earlier one is about to replace.
+#[derive(Default)]
+struct ReadChanges {
+    rows: Vec<StoredRow>,
+    written: BTreeSet<PrimaryKey>,
+    ingested: usize,
+    tombstones: usize,
+}
+
+impl ReadChanges {
+    /// Takes a row as read, `deleted` when the source marks it so, over the
+    /// row `stored` for its key.
+    fn read(&mut self, row: StoredRow, deleted: bool, stored: Option<&StoredRow>) {
+        let rewritten = self.written.contains(row.key());
+        let changes = rewritten
+            || if deleted {
+                stored.is_some()
+            } else {
+                stored.is_none_or(|stored| stored.values() != row.values())
+            };
+        if !changes {
+            return;
+        }
+        if !rewritten {
+            self.written.insert(row.key().clone());
+        }
         if deleted {
-            if current.contains_key(decoded.key()) {
-                tombstones += 1;
-                mutations.push(StoredRow::new(
-                    decoded.key().clone(),
-                    decoded.values().to_vec(),
-                    version,
-                    true,
-                ));
-            }
-        } else if current
-            .get(decoded.key())
-            .is_none_or(|row| row.values() != decoded.values())
-        {
-            ingested += 1;
-            mutations.push(decoded);
+            self.tombstones += 1;
+            self.rows.push(StoredRow::new(
+                row.key().clone(),
+                row.values().to_vec(),
+                row.version(),
+                true,
+            ));
+        } else {
+            self.ingested += 1;
+            self.rows.push(row);
         }
     }
-    target.store.ingest_scan(mutations)?;
-    Ok((ingested, tombstones))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1440,9 +1469,7 @@ async fn sync_checksum_table(
             .iter()
             .position(|candidate| candidate.id == column.id)
     });
-    let mut mutations = Vec::new();
-    let mut ingested = 0;
-    let mut tombstones = 0;
+    let mut changes = ReadChanges::default();
     let mut redumped = 0;
     for chunk in &source_chunks {
         let local_checksum = checksum_slice(&current_rows, chunk, chunk_rows);
@@ -1477,26 +1504,17 @@ async fn sync_checksum_table(
             )?;
             let deleted = soft_delete_index
                 .is_some_and(|column| soft_delete_value(&decoded.values()[column]));
-            if deleted {
-                if current.contains_key(decoded.key()) {
-                    tombstones += 1;
-                    mutations.push(StoredRow::new(
-                        decoded.key().clone(),
-                        decoded.values().to_vec(),
-                        version,
-                        true,
-                    ));
-                }
-            } else if current
-                .get(decoded.key())
-                .is_none_or(|current| current.values() != decoded.values())
-            {
-                ingested += 1;
-                mutations.push(decoded);
-            }
+            let stored = current.get(decoded.key()).copied();
+            changes.read(decoded, deleted, stored);
         }
     }
-    target.store.ingest_scan(mutations)?;
+    let ReadChanges {
+        rows,
+        ingested,
+        mut tombstones,
+        ..
+    } = changes;
+    target.store.ingest_scan(rows)?;
     let reconcile = redumped > 0 || reconcile_requested;
     if reconcile {
         tombstones +=
@@ -2060,6 +2078,44 @@ mod tests {
         assert_eq!(super::next_poll_version(7, &store).unwrap(), 9);
         assert_eq!(super::next_poll_version(8, &store).unwrap(), 9);
         assert_eq!(super::next_poll_version(11, &store).unwrap(), 12);
+    }
+
+    /// A row read twice in one cycle, changed and changed back in between:
+    /// the second read is written although the replica holds that value.
+    #[test]
+    fn the_later_of_two_reads_of_a_row_is_written() {
+        let row = |body: &str| {
+            StoredRow::new(
+                PrimaryKey::new(vec![KeyPart::UInt64(1)]).expect("key"),
+                vec![Value::Utf8(body.to_owned())],
+                2,
+                false,
+            )
+        };
+        let read = |reads: &[(&str, bool)], stored: Option<&str>| {
+            let stored = stored.map(row);
+            let mut changes = super::ReadChanges::default();
+            for (body, deleted) in reads {
+                changes.read(row(body), *deleted, stored.as_ref());
+            }
+            changes
+                .rows
+                .iter()
+                .map(|row| (row.values()[0].clone(), row.is_deleted()))
+                .collect::<Vec<_>>()
+        };
+        let text = |body: &str| Value::Utf8(body.to_owned());
+        assert!(read(&[("a", false), ("a", false)], Some("a")).is_empty());
+        assert_eq!(
+            read(&[("b", false), ("a", false)], Some("a")),
+            [(text("b"), false), (text("a"), false)]
+        );
+        // Marked deleted after a first read of a row the replica lacks.
+        assert_eq!(
+            read(&[("b", false), ("b", true)], None),
+            [(text("b"), false), (text("b"), true)]
+        );
+        assert!(read(&[("b", true)], None).is_empty());
     }
 
     #[test]
