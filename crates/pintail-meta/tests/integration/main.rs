@@ -8,6 +8,7 @@ mod connection_reuse;
 mod control;
 mod copy_complete;
 mod interrupted_snapshots;
+mod lock_wait;
 mod maintenance;
 mod migrations;
 mod poll;

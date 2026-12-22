@@ -14,7 +14,7 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -117,6 +117,41 @@ pub fn is_lock_contention(error: &anyhow::Error) -> bool {
                 )
             })
     })
+}
+
+/// How long a statement waits for another connection's lock before it fails
+/// with "database is locked".
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a waiting statement asks for the lock again.
+const LOCK_POLL: Duration = Duration::from_millis(1);
+
+/// Waits for another connection's lock, asking again at one steady pace.
+///
+/// `SQLite`'s own busy timeout asks after 1, 2, 5, 10 milliseconds and so on,
+/// and from a quarter of a second in only every hundred. Under many writers
+/// that turns the queue around: whoever came last asks most often and takes
+/// the lock, while the statement that has waited longest sleeps through one
+/// free moment after another, until it fails on a store that was committing
+/// thousands of writes a second all along. Asking at one pace gives every
+/// waiter the same chance at each release, and the limit is then met only
+/// when the lock really is held for that long.
+fn wait_for_lock(refusals: i32) -> bool {
+    thread_local! {
+        /// When this thread's statement was first refused. A connection
+        /// waits on the thread that runs it, one statement at a time.
+        static SINCE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = Instant::now();
+    if refusals == 0 {
+        SINCE.set(Some(now));
+    }
+    let since = SINCE.get().unwrap_or(now);
+    if now.duration_since(since) >= LOCK_WAIT {
+        return false;
+    }
+    std::thread::sleep(LOCK_POLL);
+    true
 }
 
 fn count_write() {
@@ -598,8 +633,8 @@ impl MetaStore {
             let mut connection = Connection::open(&path)
                 .with_context(|| format!("failed to open metadata database {}", path.display()))?;
             connection
-                .busy_timeout(Duration::from_secs(5))
-                .context("failed to configure SQLite busy timeout")?;
+                .busy_handler(Some(wait_for_lock))
+                .context("failed to configure the SQLite lock wait")?;
             // Every transaction takes the write lock when it begins. A
             // deferred one starts as a reader and asks for the lock at its
             // first write; if another connection committed in between, its
