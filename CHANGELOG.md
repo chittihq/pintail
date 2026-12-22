@@ -36,9 +36,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   as hashes. Repeats are held back and counted per affected database or
   table, so several databases failing at once are each reported, and a
   recovery always follows an interruption that was sent. At most 60 events
-  leave per minute, apart from panics and those recoveries; what is dropped
-  is counted in a `telemetry.held_back` event. Client
-  mistakes (unknown table, database or column, syntax errors) are no longer
+  leave per minute, apart from panics, those recoveries and the error for a
+  long outage; what is dropped is counted in a `telemetry.held_back` event.
+  A panic sends its location and stack, and its message stays in the node's
+  log. Client mistakes (unknown table, database or column, syntax errors) are no longer
   reported, and a client's TLS mismatch is info. The environment comes from
   `PINTAIL_ENVIRONMENT` or `[telemetry] environment` and defaults to
   `production` instead of `unknown`.
@@ -95,7 +96,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   recovery says the replica has caught up only when what was applied
   reached the end of the source's log and every table is complete; when it
   has not, it counts the incomplete tables and a `replication.caught_up`
-  event follows once it has. Down time, lag from the source's own event
+  event follows once it has. With GTIDs the transactions decide, not the log
+  position, so a failover to a server missing some is not caught up. Nor is
+  a polled table between reconciliations, a table with a cascade repair
+  outstanding, a paused table that missed writes, or a database just
+  resumed. Down time, lag from the source's own event
   times, backlog, checkpoint age and catch-up time are reported separately,
   each only when measured. The API and dashboard show the same, and a cycle
   that quarantines a table is recorded as failed instead of successful. An
@@ -104,7 +109,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   restart releases the database's other tables at once and is copied again
   from the start on a later cycle, reported as one notice, and a drift
   re-probe cut short by one is retried instead of quarantining the table for
-  a full recopy. The recovery suite covers source restart, stop, crash and
+  a full recopy. A binlog event that is cut short is a decode error, not an
+  outage. The recovery suite covers source restart, stop, crash and
   restarts during a copy and a re-probe.
 - A comparison with an uncorrelated scalar subquery (`col = (SELECT ...)`)
   is applied by the scan once the subquery has run, so it skips segments and
