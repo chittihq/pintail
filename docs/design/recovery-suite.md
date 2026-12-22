@@ -409,7 +409,23 @@ the pass.
 | `copy-partial-error`, `copy-partial-panic` | churn | two keyless tables join a live mirror in one copy, which ends after the first is whole | neither is served or streamed into before a copy that finished has fenced it; no row arrives twice; exact |
 | `copy-first-error`, `copy-first-panic` | churn | the first snapshot of a second, polling database ends before it has registered a table | the database never reads as live without its tables; the snapshot starts again by itself |
 | `copy-forced-error`, `copy-forced-panic` | churn | a forced snapshot ends after it has dropped the tables and the position | no cycle runs without a position; the snapshot starts again by itself; exact |
+| `mx-*` | churn, and a transaction every 40 ms into each table | 34 copies that fail partway, see below | every table has the source's rows, by count and checksum, now and after another restart; no table reads as live with a row twice or without one the source always had |
+| `owed-*` | writes where they matter | the schema, the mode, the source or the operator's mind changes while a copy is owed; every table fails; the source breaks the same copy each time; a new table's copy in the stream is cut short | as above; a pause and a deletion hold; attempts are 15 seconds apart |
+| `purge-recovery-*` | churn | the copy a cycle makes after a purge is cancelled, paused or killed, before or after it has a position, with a change of the table among the purged logs | as above; replication comes back by itself; no emptied table answers a query |
+| `fence-*` | none | the stream stands still while the source truncates, renames or swaps tables around one table's copy, or numbers its logs again after it | every table is exact, without a restart |
+| `fk-parent-*` | none | a parent changes between its child's copy and its own, and the source cascades that into the child | the child is exact |
 | `outage-large-backlog` | churn | source unreachable while 3,000 transactions of 200 rows are written, cycles cut to 100 ms | the first recovered cycle reports the backlog and the lag, `replication.caught_up` the whole catch-up; exact |
+
+The matrix (`recovery/scenarios/matrix.ts`) crosses the kind of copy (first,
+forced, partial, one table), the key (integer, composite, text, none), the
+mode, the place of the fault (a chunk read, a chunk stored, a table whole,
+changes applied after the copy, the last bookkeeping), its kind (error, panic,
+kill, lost connection) and the writes beside it (inserts alone, with updates,
+with deletes, a column added, a column dropped, a table dropped). Its 34 cells
+hold every pair of values that can occur, which `matrix.test.ts` checks; the
+full product has 3,840. The subject has 150,000 rows, so its copy has two
+chunks. Eight of the cells run in the recovery stage and the rest, with other
+slow or overlapping scenarios, only with `--long`.
 
 The pause/disconnect target is always the run's own container name.
 

@@ -63,6 +63,8 @@ The profile optimizes the engine while retaining development debug assertions
 and overflow checks.
 
 For one scenario: `bun run recovery/run.ts --only mode-handoff-abort`.
+`--long` adds the scenarios the stage leaves out (`--list --long` names them all);
+`--only` runs any of them.
 `--only 'cdc-*,poll-*'` selects a union; `--list` lists matching contracts.
 The runner stops after the first failing scenario by default. Add
 `--keep-going` to finish the selected scenarios and collect their failures in
