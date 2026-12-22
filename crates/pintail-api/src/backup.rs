@@ -1192,73 +1192,225 @@ pub(crate) fn restored_data_age(
 
 #[cfg(test)]
 mod segment_check_tests {
-    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory};
-    use pintail_types::{Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchema, Value};
+    use std::sync::Mutex;
+
+    use axum::{
+        body::Bytes,
+        http::{Method, Uri, header},
+        response::IntoResponse as _,
+    };
+    use pintail_probe::{
+        RecommendedMode, ServerIdentity, SourceCapabilities, SourceColumn, SourceFlavor, SourceKey,
+        SourceTable as ProbedTable,
+    };
+    use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, StoredRow, Value};
 
     use super::*;
 
-    fn open(directory: &std::path::Path) -> TableStore {
-        let schema = TableSchema::new(1, vec![Column::new(1, "note", DataType::Utf8, false)])
-            .expect("schema");
-        TableStore::open(directory, schema, StoreOptions::default()).expect("store")
+    const DATABASE: &str = "db";
+
+    type Objects = Arc<Mutex<BTreeMap<String, Bytes>>>;
+
+    /// As much of an object store as a backup writes to. Returns where it
+    /// listens and what it was given.
+    async fn object_store() -> (String, Objects) {
+        let objects = Objects::default();
+        let given = Arc::clone(&objects);
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
+            let given = Arc::clone(&given);
+            async move {
+                if method != Method::PUT {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                given
+                    .lock()
+                    .expect("objects")
+                    .insert(uri.path().to_owned(), body);
+                (StatusCode::OK, [(header::ETAG, "\"stored\"")]).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let endpoint = format!("http://{}", listener.local_addr().expect("address"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (endpoint, objects)
     }
 
-    /// A backup of a table whose lock the process has held since it checked
-    /// the segments, so opening it looks at none of them.
-    async fn back_up(directory: &std::path::Path, to: &Arc<dyn ObjectStore>) -> anyhow::Result<()> {
-        let mut pinned = PinnedTables::default();
-        pinned
-            .pin("notes", "table-notes".to_owned(), open(directory))
-            .expect("the open passes over the files it checked before");
-        let source = BackupSource {
-            database_id: "db".to_owned(),
-            backup_id: "backup".to_owned(),
-            parent_id: None,
-            control_plane: serde_json::json!({}),
-            tables: pinned.tables,
+    fn column(id: u32, name: &str, data_type: DataType, mysql_type: &str) -> SourceColumn {
+        SourceColumn {
+            id,
+            name: name.to_owned(),
+            mysql_data_type: mysql_type.to_owned(),
+            mysql_column_type: mysql_type.to_owned(),
+            pintail_type: data_type,
+            nullable: false,
+            character_set: None,
+            collation: None,
+            generated_stored: false,
+            generation_expression: String::new(),
+            generation_captured: true,
+            extra: String::new(),
+            auto_increment: false,
+            default_value: None,
+            default_generated: false,
+            absent_fill: None,
+            ordinal: 0,
+        }
+    }
+
+    fn probed() -> ProbeReport {
+        let notes = ProbedTable {
+            name: "notes".to_owned(),
+            engine: Some("InnoDB".to_owned()),
+            estimated_rows: Some(0),
+            rows_are_exact: false,
+            columns: vec![
+                column(1, "id", DataType::UInt64, "bigint unsigned"),
+                column(2, "note", DataType::Utf8, "text"),
+            ],
+            key: SourceKey {
+                mode: KeyMode::Primary,
+                index_name: Some("PRIMARY".to_owned()),
+                columns: vec!["id".to_owned()],
+            },
+            unique_keys: Vec::new(),
+            requires_reconciliation: false,
+            foreign_keys: Vec::new(),
+            secondary_indexes: Vec::new(),
+            warnings: Vec::new(),
+            source_column_count: 0,
         };
-        let check = segment_check(pinned.segments);
-        create_backup_checked(Arc::clone(to), "backups", source, None, check).await?;
-        Ok(())
+        ProbeReport {
+            database: "inventory".to_owned(),
+            server: ServerIdentity {
+                version: "8.4.0".to_owned(),
+                version_comment: "MySQL Community Server".to_owned(),
+                flavor: SourceFlavor::Mysql,
+                time_zone: None,
+            },
+            variables: BTreeMap::new(),
+            grants: Vec::new(),
+            capabilities: SourceCapabilities {
+                log_bin: true,
+                row_binlog: true,
+                full_row_image: true,
+                full_row_metadata: false,
+                replication_grants: true,
+                global_read_lock: true,
+                gtid_available: false,
+                recommended_mode: RecommendedMode::Cdc,
+                reasons: Vec::new(),
+            },
+            tables: vec![notes],
+            warnings: Vec::new(),
+        }
     }
 
+    /// A replicated database with one table, backed up to `endpoint`.
+    fn configured(data: &std::path::Path, endpoint: &str) -> ApiState {
+        let state = ApiState::new(data, data.join("meta.db"), b"jwt-secret", &"11".repeat(32))
+            .expect("state");
+        let metadata = state.metadata().expect("metadata");
+        let now = "2026-09-11T00:00:00Z";
+        metadata
+            .upsert_database(DATABASE, "inventory", b"unused", now)
+            .expect("database");
+        let report = serde_json::to_string(&probed()).expect("report");
+        metadata
+            .update_database_probe(DATABASE, &report, "cdc", now)
+            .expect("probe");
+        metadata
+            .upsert_snapshot_table(DATABASE, "notes", Some(r#"["id"]"#), Some(r#"["id"]"#))
+            .expect("table");
+        metadata
+            .set_database_replication_state(DATABASE, "cdc", now)
+            .expect("replicating");
+        let key = state.encrypt_secret("key").expect("key");
+        let secret = state.encrypt_secret("secret").expect("secret");
+        metadata
+            .upsert_backup_config(&NewBackupConfig {
+                database_id: DATABASE,
+                bucket: "backups",
+                prefix: "nightly",
+                endpoint: Some(endpoint),
+                region: "us-east-1",
+                encrypted_access_key_id: Some(&key),
+                encrypted_secret_access_key: Some(&secret),
+                schedule_minutes: 1_440,
+                enabled: true,
+                retain_count: 0,
+                verify_restore: false,
+                full_every: 1,
+                now,
+            })
+            .expect("configuration");
+        state
+    }
+
+    /// The process holds the table's lock from the first check of its
+    /// segments on, so the backup's own open looks at none of them again.
     #[tokio::test]
     async fn a_backup_refuses_a_segment_damaged_since_the_table_was_opened() {
         pintail_store::retain_writer_locks();
-        let scratch = tempfile::tempdir().expect("scratch");
-        let mut store = open(scratch.path());
+        let data = tempfile::tempdir().expect("data directory");
+        let (endpoint, objects) = object_store().await;
+        let state = configured(data.path(), &endpoint);
+        let root = data.path().join("databases").join(DATABASE).join("tables");
+        let directory = table_directory(&root, "notes");
+        let open = || {
+            let schema = probed().tables[0].table_schema().expect("schema");
+            TableStore::open(&directory, schema, StoreOptions::default()).expect("store")
+        };
+        let mut store = open();
         for id in 0..3 {
             let key = PrimaryKey::new(vec![KeyPart::UInt64(id)]).expect("key");
             let note = Value::Utf8("a note of some length".repeat(20));
             store
-                .ingest(vec![StoredRow::new(key, vec![note], 1, false)])
+                .ingest(vec![StoredRow::new(
+                    key,
+                    vec![Value::UInt64(id), note],
+                    1,
+                    false,
+                )])
                 .expect("ingest");
             store.flush().expect("flush");
         }
-        let snapshot = store.snapshot();
-        let artifacts = snapshot.backup_artifacts().expect("artifacts");
+        let artifacts = store.snapshot().backup_artifacts().expect("artifacts");
         drop(store);
-        drop(open(scratch.path()));
+        drop(open());
+
+        let published = |id: &str| {
+            let manifest = format!("/backups/nightly/{DATABASE}/{id}/backup.json");
+            objects.lock().expect("objects").contains_key(&manifest)
+        };
+        run_backup_job(&state, DATABASE, "healthy", "full")
+            .await
+            .expect("a healthy table");
+        assert!(published("healthy"));
 
         let segment = &artifacts.segments()[1];
         let whole = std::fs::read(segment.path()).expect("segment");
         let mut flipped = whole.clone();
         // In a block, which only its own checksum covers.
         flipped[whole.len() / 3] ^= 1;
-        for damaged in [&whole[..whole.len() / 2], &flipped] {
+        for (id, damaged) in [
+            ("truncated", &whole[..whole.len() / 2]),
+            ("flipped", &flipped),
+        ] {
             std::fs::write(segment.path(), damaged).expect("damage");
-            let to: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let refused = back_up(scratch.path(), &to).await.expect_err("refused");
-            assert!(
-                refused.to_string().contains(segment.file_name()),
-                "{refused}"
-            );
-            let manifest = object_store::path::Path::from("backups/db/backup/backup.json");
-            assert!(to.head(&manifest).await.is_err(), "no backup is published");
+            let refused = run_backup_job(&state, DATABASE, id, "full")
+                .await
+                .expect_err("refused");
+            let refused = format!("{refused:?}");
+            assert!(refused.contains(segment.file_name()), "{refused}");
+            assert!(!published(id), "no backup is published");
+            std::fs::write(segment.path(), &whole).expect("repair");
         }
-        std::fs::write(segment.path(), &whole).expect("repair");
-        let to: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        back_up(scratch.path(), &to).await.expect("a whole table");
+        run_backup_job(&state, DATABASE, "repaired", "full")
+            .await
+            .expect("a table made whole");
+        assert!(published("repaired"));
     }
 }
 

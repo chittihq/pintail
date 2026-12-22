@@ -10243,3 +10243,218 @@ mod null_count_tests {
         }
     }
 }
+
+/// [`check_every_byte`] over segments as merges, flushes and earlier
+/// releases leave them. A backup refuses what it refuses, so a healthy
+/// segment of any shape has to pass.
+#[cfg(test)]
+mod whole_file_tests {
+    use std::{collections::BTreeSet, path::Path};
+
+    use pintail_types::{Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchema, Value};
+
+    use super::{
+        COLUMN_DESCRIPTOR_LENGTH, CURRENT_FORMAT_VERSION, Compression, Encoding, FooterLayout,
+        POSTINGS_VERSION, SegmentMeta, check_every_byte, check_footer, write,
+        write_format_version_for_test,
+    };
+
+    fn schema() -> TableSchema {
+        TableSchema::new(
+            1,
+            vec![
+                Column::new(1, "id", DataType::UInt64, false),
+                Column::new(2, "owner", DataType::UInt64, false),
+                Column::new(3, "kind", DataType::Utf8, false),
+                Column::new(4, "constant", DataType::Int64, false),
+                Column::new(5, "scattered", DataType::Int64, true),
+                Column::new(6, "ratio", DataType::Float64, true),
+                Column::new(7, "at", DataType::DateTime64 { fsp: 3 }, true),
+                Column::new(
+                    8,
+                    "price",
+                    DataType::Decimal {
+                        precision: 12,
+                        scale: 2,
+                    },
+                    false,
+                ),
+                Column::new(9, "document", DataType::Utf8, true),
+                Column::new(10, "nothing", DataType::Utf8, true),
+            ],
+        )
+        .expect("schema")
+    }
+
+    /// Rows whose columns are, in turn, sequential, few-valued, constant,
+    /// scattered, long and empty, with NULLs and deletes among them.
+    fn rows(count: u64) -> Vec<StoredRow> {
+        (0..count)
+            .map(|id| {
+                let mixed = id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let nullable = |value: Value| if id % 7 == 3 { Value::Null } else { value };
+                StoredRow::new(
+                    PrimaryKey::new(vec![KeyPart::UInt64(id)]).expect("key"),
+                    vec![
+                        Value::UInt64(id),
+                        Value::UInt64(id % 13),
+                        Value::Utf8(format!("kind {}", id % 5)),
+                        Value::Int64(4),
+                        nullable(Value::Int64(i64::from_le_bytes(mixed.to_le_bytes()))),
+                        nullable(Value::Float64(pintail_types::Float64::new(f64::from(
+                            u32::try_from(mixed >> 40).expect("fits"),
+                        )))),
+                        nullable(Value::Utf8(format!(
+                            "2026-03-{:02} 10:{:02}:00.125",
+                            1 + id % 28,
+                            id % 60
+                        ))),
+                        Value::Utf8(format!("{}.{:02}", mixed % 100_000, id % 100)),
+                        nullable(Value::Utf8(
+                            format!("{{\"score\":{mixed},\"slot\":{id}}}").repeat(40),
+                        )),
+                        Value::Null,
+                    ],
+                    1 + id % 3,
+                    id % 31 == 30,
+                )
+            })
+            .collect()
+    }
+
+    fn layout(path: &Path, meta: &SegmentMeta) -> FooterLayout {
+        check_footer(path, meta).expect("footer").layout
+    }
+
+    /// The encoding and compression of every block, and the most blocks one
+    /// column has.
+    fn blocks(path: &Path, layout: &FooterLayout) -> (BTreeSet<(u8, u8)>, u32) {
+        let bytes = std::fs::read(path).expect("segment");
+        let (mut kinds, mut most) = (BTreeSet::new(), 0);
+        for offset in &layout.column_offsets {
+            let start = usize::try_from(*offset).expect("fits") + COLUMN_DESCRIPTOR_LENGTH;
+            let mut column = crate::codec::Decoder::new(&bytes[start - 4..]);
+            let count = column.u32().expect("blocks");
+            most = most.max(count);
+            for _ in 0..count {
+                let mut block = crate::codec::Decoder::new(column.bytes().expect("payload"));
+                column.u64().expect("checksum");
+                block.u32().expect("rows");
+                block.bytes().expect("null bitmap");
+                kinds.insert((
+                    block.u8().expect("encoding"),
+                    block.u8().expect("compression"),
+                ));
+            }
+        }
+        (kinds, most)
+    }
+
+    #[test]
+    fn a_healthy_segment_of_every_format_and_shape_passes() {
+        crate::store::side_index::override_side_index(Some(true));
+        let schema = schema();
+        let rows = rows(1_000);
+        let mut seen = BTreeSet::new();
+        for version in 1..=CURRENT_FORMAT_VERSION {
+            let scratch = tempfile::tempdir().expect("scratch");
+            crate::store::side_index::note_useful(scratch.path(), 2);
+            crate::store::side_index::note_useful(scratch.path(), 3);
+            write_format_version_for_test(version);
+            let mut id = 0;
+            for compression in [
+                Compression::Lz4,
+                Compression::AdaptiveLz4,
+                Compression::Zstd,
+            ] {
+                for block_rows in [1, 7, 128, 4_096] {
+                    id += 1;
+                    let meta = write(
+                        scratch.path(),
+                        id,
+                        &schema,
+                        &rows,
+                        block_rows,
+                        compression,
+                        false,
+                    )
+                    .expect("write");
+                    let path = scratch.path().join(&meta.file_name);
+                    let layout = layout(&path, &meta);
+                    assert_eq!(
+                        layout.postings.len(),
+                        if version >= POSTINGS_VERSION { 2 } else { 0 }
+                    );
+                    let (kinds, most) = blocks(&path, &layout);
+                    assert_eq!(most as usize, rows.len().div_ceil(block_rows));
+                    seen.extend(kinds);
+                    if let Err(refused) = check_every_byte(&path, &meta) {
+                        panic!("version {version}, {block_rows} rows a block: {refused}");
+                    }
+                }
+            }
+            write_format_version_for_test(CURRENT_FORMAT_VERSION);
+        }
+        crate::store::side_index::override_side_index(None);
+        let encodings = seen.iter().map(|kind| kind.0).collect::<BTreeSet<_>>();
+        for encoding in [
+            Encoding::Plain,
+            Encoding::Dictionary,
+            Encoding::RunLength,
+            Encoding::BitPacked,
+            Encoding::DeltaBitPacked,
+            Encoding::NarrowDictionary,
+        ] {
+            let tag = encoding as u8;
+            assert!(encodings.contains(&tag), "encoding {tag}");
+        }
+        let compressions = seen.iter().map(|kind| kind.1).collect::<BTreeSet<_>>();
+        for compression in [
+            Compression::None,
+            Compression::Lz4,
+            Compression::Zstd,
+            Compression::Framed,
+        ] {
+            assert!(compressions.contains(&(compression as u8)));
+        }
+    }
+
+    /// A byte changed in any block of a column of several, in either
+    /// postings section or in what lies between them.
+    #[test]
+    fn a_byte_changed_in_a_later_block_or_the_postings_is_found() {
+        crate::store::side_index::override_side_index(Some(true));
+        let scratch = tempfile::tempdir().expect("scratch");
+        crate::store::side_index::note_useful(scratch.path(), 2);
+        crate::store::side_index::note_useful(scratch.path(), 3);
+        let meta = write(
+            scratch.path(),
+            1,
+            &schema(),
+            &rows(200),
+            32,
+            Compression::AdaptiveLz4,
+            false,
+        )
+        .expect("write");
+        crate::store::side_index::override_side_index(None);
+        let path = scratch.path().join(&meta.file_name);
+        let whole = std::fs::read(&path).expect("segment");
+        let postings = layout(&path, &meta).postings;
+        let mut places = (0..whole.len()).step_by(37).collect::<Vec<_>>();
+        for entry in &postings {
+            let start = usize::try_from(entry.offset).expect("fits");
+            let end = start + usize::try_from(entry.length).expect("fits");
+            places.extend([start, usize::midpoint(start, end), end - 1]);
+        }
+        assert_eq!(postings.len(), 2);
+        for place in places {
+            let mut bytes = whole.clone();
+            bytes[place] ^= 0x10;
+            std::fs::write(&path, &bytes).expect("damage");
+            assert!(check_every_byte(&path, &meta).is_err(), "byte {place}");
+        }
+        std::fs::write(&path, &whole).expect("repair");
+        check_every_byte(&path, &meta).expect("whole again");
+    }
+}

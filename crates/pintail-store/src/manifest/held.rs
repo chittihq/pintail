@@ -329,42 +329,66 @@ mod tests {
         assert_eq!(generation_read(scratch.path()), 5);
     }
 
+    /// Through [`Manifests::keep`], which every manifest comes in by.
     #[test]
     fn the_manifests_used_longest_ago_give_way_and_the_last_one_stays() {
         let tables = (0..4)
             .map(|_| tempfile::tempdir().unwrap())
             .collect::<Vec<_>>();
-        let mut manifests = Manifests::default();
-        let open = tables
+        let manifest_files = tables
             .iter()
-            .map(|table| {
+            .zip([
+                MOST_HELD_BYTES / 2,
+                MOST_HELD_BYTES / 2,
+                MOST_HELD_BYTES / 2,
+                MOST_HELD_BYTES + 1,
+            ])
+            .map(|(table, length)| {
                 let manifest = publish(table.path(), 1);
-                let file = identity(table.path());
-                manifests.keep(table.path(), file, true, 0, None, &manifest, true);
-                manifest
+                // As the file of a table of a great many segments.
+                let mut file = identity(table.path());
+                file.length = length;
+                (table.path(), file, manifest)
             })
             .collect::<Vec<_>>();
-        let length = identity(tables[0].path()).length;
-        let kept = |manifests: &Manifests| {
-            tables
-                .iter()
-                .map(|table| manifests.by_directory[table.path()].kept.is_some())
-                .collect::<Vec<_>>()
+        let mut manifests = Manifests::default();
+        let keep = |manifests: &mut Manifests, table: usize| {
+            let (path, file, manifest) = &manifest_files[table];
+            manifests.keep(path, *file, true, 0, None, manifest, true);
         };
         let find = |manifests: &mut Manifests, table: usize| {
-            let path = tables[table].path();
-            manifests.find(path, &identity(path), None).is_some()
+            let (path, file, _) = &manifest_files[table];
+            manifests.find(path, file, None).is_some()
         };
+        let kept = |manifests: &Manifests| {
+            manifest_files
+                .iter()
+                .map(|(path, ..)| {
+                    let held = manifests.by_directory.get(*path);
+                    held.is_some_and(|held| held.kept.is_some())
+                })
+                .collect::<Vec<_>>()
+        };
+        keep(&mut manifests, 0);
+        keep(&mut manifests, 1);
+        assert_eq!(kept(&manifests), [true, true, false, false]);
         assert!(find(&mut manifests, 0));
-        manifests.fit(length * 2);
-        assert_eq!(kept(&manifests), [true, false, false, true]);
-        // Open elsewhere it is still shared, and gone once that closes.
+        keep(&mut manifests, 2);
+        assert_eq!(kept(&manifests), [true, false, true, false]);
+        // Open elsewhere, the one that gave way is still shared.
         assert!(find(&mut manifests, 1));
-        drop(open);
-        assert!(!find(&mut manifests, 1));
-        assert!(find(&mut manifests, 3));
-        manifests.fit(0);
+        // One larger than the bound is held, and it alone.
+        keep(&mut manifests, 3);
         assert_eq!(kept(&manifests), [false, false, false, true]);
+        let files = manifest_files
+            .into_iter()
+            .map(|(path, file, _)| (path, file))
+            .collect::<Vec<_>>();
+        let found = files
+            .iter()
+            .map(|(path, file)| manifests.find(path, file, None).is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(found, [false, false, false, true]);
     }
 
     /// The index scans resolve can be hundreds of megabytes: it goes with
