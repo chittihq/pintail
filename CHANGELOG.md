@@ -100,6 +100,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A table whose directory is replaced while a statement or a replication cycle
   opens it is read from one directory, never from the old file list and the
   new log.
+- A `CREATE TABLE` in a local database that fails or is cut short can be run
+  again; the name could stay taken until a restart. Two connections creating
+  tables at once no longer remove each other's, and clearing a half-made
+  table never touches a finished one, also where file names ignore case.
 - After an outage, merging a table's backlog no longer holds a block of every
   segment in memory at once; only segments whose keys overlap are open
   together. With 32 clients and a large backlog, that had the server killed
