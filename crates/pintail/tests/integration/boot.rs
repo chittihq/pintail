@@ -32,6 +32,39 @@ fn binary_boots_serves_health_and_prints_secrets_only_once() {
     assert!(!restart.contains("PINTAIL_DSN_ENCRYPTION_KEY="));
 }
 
+/// The server was stopped inside a CREATE TABLE of a local database: the
+/// next start removes the half of it, and leaves the finished table.
+#[test]
+fn a_start_removes_a_local_table_left_half_created() {
+    let data_dir = tempfile::tempdir().expect("temporary data directory");
+    run_until_healthy(data_dir.path());
+    let open = || {
+        pintail_meta::MetaStore::open(&data_dir.path().join("pintail-meta.db")).expect("metadata")
+    };
+    let metadata = open();
+    metadata
+        .create_local_database("db_local", "scratch", "2026-09-11T00:00:00Z")
+        .expect("local database");
+    for table in ["finished", "half"] {
+        metadata
+            .begin_local_table("db_local", table, r#"["id"]"#)
+            .expect("row");
+    }
+    metadata
+        .finish_local_table("db_local", "finished")
+        .expect("finished");
+    let tables = data_dir.path().join("databases/db_local/tables");
+    let half = pintail_store::table_directory(&tables, "half");
+    std::fs::create_dir_all(&half).expect("directory");
+    drop(metadata);
+
+    run_until_healthy(data_dir.path());
+    let names = open().tables("db_local").expect("tables");
+    let names = names.iter().map(|table| table.name.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["finished"]);
+    assert!(!half.exists());
+}
+
 #[test]
 fn a_second_server_on_one_data_directory_is_refused_and_a_killed_owner_leaves_no_lock() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");

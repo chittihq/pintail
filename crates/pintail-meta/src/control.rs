@@ -1201,8 +1201,9 @@ impl MetaStore {
     }
 
     /// [`Self::refresh_database_probe_json`] with the report `render` makes
-    /// from what this store holds, in one transaction: a report read before
-    /// another connection's change is never written after it.
+    /// from what this store holds, in one transaction with it: a report read
+    /// before another connection's change is never written after it, and
+    /// what `render` changes stands only if the report does.
     ///
     /// # Errors
     ///

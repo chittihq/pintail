@@ -236,41 +236,6 @@ fn failing_creates_beside_another_connections_take_none_of_its_tables() {
     }
 }
 
-/// The same at the one moment that matters: the first connection's
-/// statement fails while the second's table is still being made.
-#[test]
-fn a_create_that_fails_leaves_the_table_another_connection_is_creating() {
-    let fixture = fixture();
-    let root = fixture
-        .data_dir
-        .join("databases")
-        .join("db-local")
-        .join("tables");
-    let metadata = MetaStore::open(&fixture.metadata_path).expect("metadata");
-    metadata
-        .begin_local_table("db-local", "theirs", r#"["id"]"#)
-        .expect("their row");
-    let theirs = table_directory(&root, "theirs");
-    std::fs::create_dir_all(&theirs).expect("their directory");
-    // Files in the way fail the statement once its own row is written.
-    let ours = table_directory(&root, "ours");
-    std::fs::create_dir_all(&ours).expect("our directory");
-    std::fs::write(ours.join("manifest.ptm"), b"not a manifest").expect("damage");
-
-    run(&fixture, "CREATE TABLE ours (id BIGINT PRIMARY KEY)").expect_err("the create fails");
-    assert!(!ours.exists());
-    assert!(theirs.exists());
-    assert_eq!(
-        metadata
-            .incomplete_local_tables("db-local")
-            .expect("incomplete"),
-        ["theirs"]
-    );
-    metadata
-        .finish_local_table("db-local", "theirs")
-        .expect("their create ends as if alone");
-}
-
 /// Several connections create tables at once: once all are told of theirs,
 /// every table is in the catalog, whichever connection wrote it last. Each
 /// round is looked at by itself, because the next one's writes would bring
@@ -369,17 +334,121 @@ fn one_table_created_twice_at_once_is_created_once() {
     }
 }
 
-/// A control plane that cannot be written is not a table that exists.
+/// The control plane stops taking writes late in a CREATE TABLE, so that
+/// not even the clean-up lands, and then recovers: the statement can be made
+/// again in the same process, under any spelling of the name.
 #[test]
-fn a_create_the_control_plane_refuses_is_not_told_the_table_exists() {
+fn a_create_the_control_plane_cut_short_can_be_made_again() {
+    let refused_writes = [
+        "BEFORE INSERT ON schema_history",
+        "BEFORE UPDATE OF state ON tables",
+        "BEFORE UPDATE OF probe_json ON databases",
+    ];
+    let cases = refused_writes.map(|write| [(write, "notes"), (write, "NOTES")]);
+    for (refused_write, spelling) in cases.into_iter().flatten() {
+        let fixture = fixture();
+        run(&fixture, "CREATE TABLE kept (id BIGINT PRIMARY KEY)").expect("create");
+        let control = rusqlite::Connection::open(&fixture.metadata_path).expect("control plane");
+        control
+            .execute_batch(&format!(
+                "CREATE TRIGGER late {refused_write} BEGIN SELECT RAISE(ABORT, 'full'); END; \
+                 CREATE TRIGGER clean_up BEFORE DELETE ON tables \
+                 BEGIN SELECT RAISE(ABORT, 'full'); END;"
+            ))
+            .expect("refuse writes");
+        let refused = run(&fixture, "CREATE TABLE notes (id BIGINT PRIMARY KEY)")
+            .expect_err("the control plane is full");
+        assert_ne!(refused.mysql_code(), 1050, "{refused_write}");
+        run(&fixture, "INSERT INTO notes VALUES (1)").expect_err("no such table");
+
+        control
+            .execute_batch("DROP TRIGGER late; DROP TRIGGER clean_up;")
+            .expect("take writes again");
+        let again = format!("CREATE TABLE {spelling} (id BIGINT PRIMARY KEY)");
+        let created = run(&fixture, &again).expect("again");
+        assert!(matches!(
+            created,
+            WriteOutcome::TableCreated { existed: false, .. }
+        ));
+        run(&fixture, "INSERT INTO notes VALUES (1)").expect("insert");
+        run(&fixture, "INSERT INTO kept VALUES (1)").expect("insert");
+        let names = fixture.database.catalog().expect("catalog");
+        assert_eq!(names.len(), 2);
+        assert!(names.iter().any(|table| table.name == spelling));
+    }
+}
+
+/// An earlier release could leave `Notes` finished and `notes` half created
+/// beside it. Where the file system ignores case both have one directory,
+/// with the finished table's rows in it: only the half-made row goes, by
+/// recovery and by the next CREATE alike.
+#[test]
+fn a_half_made_table_does_not_take_the_files_of_a_finished_one() {
+    for recovery in [true, false] {
+        let fixture = fixture();
+        run(&fixture, "CREATE TABLE Notes (id BIGINT PRIMARY KEY)").expect("create");
+        run(&fixture, "INSERT INTO Notes VALUES (7)").expect("insert");
+        let metadata = MetaStore::open(&fixture.metadata_path).expect("metadata");
+        metadata
+            .begin_local_table("db-local", "notes", r#"["id"]"#)
+            .expect("row");
+        let root = fixture
+            .data_dir
+            .join("databases")
+            .join("db-local")
+            .join("tables");
+        // The other table's directory where case is ignored, and one that
+        // stands for it where it is not.
+        let shared = table_directory(&root, "notes");
+        std::fs::create_dir_all(&shared).expect("directory");
+        if recovery {
+            fixture.database.recover().expect("recover");
+        } else {
+            let refused = run(&fixture, "CREATE TABLE notes (id BIGINT PRIMARY KEY)")
+                .expect_err("the table exists");
+            assert_eq!(refused.mysql_code(), 1050);
+        }
+        assert!(shared.exists());
+        assert!(
+            metadata
+                .incomplete_local_tables("db-local")
+                .expect("incomplete")
+                .is_empty()
+        );
+        assert_eq!(stored_rows(&fixture, "Notes"), [[Value::Int64(7)]]);
+    }
+}
+
+/// `./data` and `/srv/data` are one database: whoever changes its tables
+/// under the one waits for whoever does under the other.
+#[test]
+fn a_table_being_created_is_safe_from_recovery_under_another_spelling() {
     let fixture = fixture();
-    let metadata = MetaStore::open(&fixture.metadata_path).expect("metadata");
-    // A row the catalog does not show stands for any refusal.
-    metadata
-        .begin_local_table("db-local", "notes", r#"["id"]"#)
-        .expect("row");
-    let refused = run(&fixture, "CREATE TABLE notes (id BIGINT PRIMARY KEY)").expect_err("refused");
-    assert_ne!(refused.mysql_code(), 1050);
+    let link = fixture.data_dir.with_extension("link");
+    std::os::unix::fs::symlink(&fixture.data_dir, &link).expect("another spelling");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let spelled = LocalDatabase::new(&link, &fixture.metadata_path, "db-local");
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                spelled.recover().expect("recover");
+            }
+        });
+        let outcomes = (0..40)
+            .map(|table| {
+                run(
+                    &fixture,
+                    &format!("CREATE TABLE t{table} (id BIGINT PRIMARY KEY)"),
+                )
+            })
+            .collect::<Vec<_>>();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for outcome in outcomes {
+            outcome.expect("create");
+        }
+    });
+    std::fs::remove_file(&link).expect("remove the link");
+    assert_eq!(fixture.database.catalog().expect("catalog").len(), 40);
 }
 
 #[test]

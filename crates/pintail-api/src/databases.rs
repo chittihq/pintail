@@ -776,7 +776,6 @@ mod recovery_tests {
         let files = pintail_store::table_directory(&root, "notes");
         std::fs::create_dir_all(&files).expect("its directory");
         drop(metadata);
-        execute(&state, "db_two", create).expect_err("the name is taken");
         drop(state);
 
         let state = start();

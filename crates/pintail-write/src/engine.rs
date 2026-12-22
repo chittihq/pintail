@@ -110,7 +110,7 @@ impl LocalDatabase {
     /// Returns an error when the control plane or the filesystem cannot be
     /// read.
     pub fn recover(&self) -> Result<Vec<String>, WriteError> {
-        let tables = tables_lock(&self.tables_root);
+        let tables = tables_lock(&self.database_id);
         let _changing = tables.lock().unwrap_or_else(PoisonError::into_inner);
         let metadata = self.metadata()?;
         let incomplete = metadata
@@ -122,15 +122,22 @@ impl LocalDatabase {
         // Published unconditionally: this is the one entry point that makes
         // the catalog match reality, so it also initializes a brand-new
         // database's empty catalog and repairs one a crash left behind.
-        self.publish_catalog(&metadata)?;
+        self.publish_catalog(&metadata, None)?;
         Ok(incomplete)
     }
 
     fn remove_incomplete(&self, metadata: &MetaStore, table: &str) -> Result<(), WriteError> {
         // Directory first, then the row: a directory with no row is
         // invisible, while a row with no directory fails every read.
+        // A finished table spelled in another case has the same directory on
+        // a file system that ignores case, and then the files are its own.
+        let finished = metadata
+            .tables(&self.database_id)
+            .map_err(internal)?
+            .iter()
+            .any(|other| other.state == "ready" && other.name.eq_ignore_ascii_case(table));
         let directory = table_directory(&self.tables_root, table);
-        if directory.exists() {
+        if !finished && directory.exists() {
             std::fs::remove_dir_all(&directory).map_err(internal)?;
             pintail_store::publish_changes_under(&directory);
         }
@@ -145,14 +152,27 @@ impl LocalDatabase {
         // From the look at the catalog to its publication: names are
         // compared without regard to case here and with it in the control
         // plane, so no key there tells two spellings of one table apart.
-        let tables = tables_lock(&self.tables_root);
+        let tables = tables_lock(&self.database_id);
         let _changing = tables.lock().unwrap_or_else(PoisonError::into_inner);
         let metadata = self.metadata()?;
 
-        if self
-            .catalog()?
+        // Nobody else is creating one, so a table mid-creation is what an
+        // earlier statement could not clean up after itself. One that still
+        // cannot be removed is in the way of its own name only.
+        for leftover in metadata
+            .incomplete_local_tables(&self.database_id)
+            .map_err(internal)?
+        {
+            let removed = self.remove_incomplete(&metadata, &leftover);
+            if leftover.eq_ignore_ascii_case(&name) {
+                removed?;
+            }
+        }
+        if metadata
+            .tables(&self.database_id)
+            .map_err(internal)?
             .iter()
-            .any(|table| table.name.eq_ignore_ascii_case(&name))
+            .any(|table| table.state == "ready" && table.name.eq_ignore_ascii_case(&name))
         {
             return if plan.if_not_exists {
                 Ok(WriteOutcome::TableCreated {
@@ -187,18 +207,16 @@ impl LocalDatabase {
             self.metadata()?
                 .record_schema_history(&self.database_id, &name, 1, None, &columns_json, &now())
                 .map_err(internal)?;
-            metadata
-                .finish_local_table(&self.database_id, &name)
-                .map_err(internal)
+            self.publish_catalog(&metadata, Some(&name))
         })();
         if let Err(error) = published {
-            // Leave nothing half-built behind: recovery would also clean
-            // this up, but the client is being told the statement failed.
+            // Leave nothing half-built behind: recovery and the next CREATE
+            // would also clean this up, but the client is being told the
+            // statement failed.
             let _ = self.remove_incomplete(&metadata, &name);
             return Err(error);
         }
 
-        self.publish_catalog(&metadata)?;
         Ok(WriteOutcome::TableCreated {
             table: name,
             existed: false,
@@ -244,9 +262,18 @@ impl LocalDatabase {
     /// Rewrites the database's catalog from the tables that are actually
     /// published, so it is derived state rather than an independently
     /// maintained copy that a crash could desynchronize.
-    fn publish_catalog(&self, metadata: &MetaStore) -> Result<(), WriteError> {
+    /// `finished`, whose storage is there, becomes a table of it in the same
+    /// transaction: no table is ready without being in the catalog.
+    fn publish_catalog(
+        &self,
+        metadata: &MetaStore,
+        finished: Option<&str>,
+    ) -> Result<(), WriteError> {
         metadata
             .rebuild_database_probe_json(&self.database_id, &now(), || {
+                if let Some(table) = finished {
+                    metadata.finish_local_table(&self.database_id, table)?;
+                }
                 self.catalog_report(metadata)
                     .map_err(|error| anyhow::anyhow!(error.to_string()))
             })
@@ -288,13 +315,14 @@ impl LocalDatabase {
     }
 }
 
-/// Held by a statement that adds a table to the local database whose tables
-/// are under `tables_root`, or removes one. This process is the only one
-/// that writes the data directory, so a lock in it is enough.
-fn tables_lock(tables_root: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+/// Held by a statement that adds a table to a local database, or removes
+/// one. This process is the only one that writes the data directory, so a
+/// lock in it is enough. By the database's ID: its callers do not all spell
+/// the directory alike.
+fn tables_lock(database_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
     let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(locks.entry(tables_root.to_path_buf()).or_default())
+    Arc::clone(locks.entry(database_id.to_owned()).or_default())
 }
 
 /// Refuses a row whose key is already stored (`MySQL` 1062).
