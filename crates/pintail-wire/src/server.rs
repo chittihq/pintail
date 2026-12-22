@@ -922,10 +922,6 @@ struct Session {
     /// `SET @name = expr` values, each the literal its expression evaluated
     /// to, read by every later statement on this connection.
     user_variables: pintail_sql::UserVariables,
-    /// The user variables holding a DECIMAL or floating-point value, which
-    /// `EXECUTE ... USING` refuses as a LIMIT or OFFSET count. Their
-    /// literals alone do not say so: `CAST(2 AS DECIMAL)` stores `2`.
-    inexact_variables: std::collections::HashSet<String>,
     /// What `CONNECTION_ID()` answers: the id the handshake announced.
     connection_id: u32,
     /// The name the connection logged in under, for `USER()` and
@@ -1007,7 +1003,6 @@ impl Default for Session {
             div_precision_increment: pintail_sql::DEFAULT_DIV_PRECISION_INCREMENT,
             sql_select_limit: None,
             user_variables: pintail_sql::UserVariables::default(),
-            inexact_variables: std::collections::HashSet::new(),
             connection_id: 0,
             user: String::new(),
             client_host: "localhost".to_owned(),
@@ -2265,10 +2260,9 @@ impl Backend {
             current.row_count = settled.row_count;
             let writes = settled.variable_writes.take();
             if !writes.is_empty() {
+                let variables = std::sync::Arc::make_mut(&mut current.user_variables);
                 for (name, (value, data_type)) in writes {
-                    note_inexact(&mut current.inexact_variables, &name, &value, data_type);
-                    std::sync::Arc::make_mut(&mut current.user_variables)
-                        .insert(name, user_variable_literal(value, data_type));
+                    variables.insert(name, user_variable_literal(value, data_type));
                 }
             }
         }
@@ -2398,7 +2392,6 @@ impl Backend {
                 .session
                 .lock()
                 .map_err(|error| QueryError::Internal(error.to_string()))?;
-            note_inexact(&mut session.inexact_variables, &name, &value, data_type);
             let mut variables = (*session.user_variables).clone();
             variables.insert(name, user_variable_literal(value, data_type));
             session.user_variables = std::sync::Arc::new(variables);
@@ -2861,31 +2854,24 @@ fn user_variable_item(item: &str) -> Option<(String, String)> {
         .then(|| (name.to_ascii_lowercase(), expression.to_owned()))
 }
 
-/// Records whether a user variable now holds a DECIMAL or floating-point
-/// value (see `Session::inexact_variables`).
-fn note_inexact(
-    inexact: &mut std::collections::HashSet<String>,
-    name: &str,
-    value: &Value,
-    data_type: Option<DataType>,
-) {
-    let exact = matches!(value, Value::Null)
-        || !(matches!(
-            data_type,
-            Some(DataType::Decimal { .. } | DataType::Float32 | DataType::Float64)
-        ) || matches!(value, Value::Float64(_) | Value::DecimalAverage(_)));
-    if exact {
-        inexact.remove(name);
-    } else {
-        inexact.insert(name.to_owned());
-    }
-}
-
 /// The literal a user variable keeps for a value: a query reading it binds
 /// as if this had been written in its place, so a DECIMAL stays exact and a
-/// double stays a double.
+/// double stays a double. The literal is the variable's type as well as its
+/// value - an integer has no point, a DECIMAL always has one (a whole
+/// DECIMAL is written `2.`, which `MySQL` and Pintail read as DECIMAL), a
+/// double has an exponent - so a copy keeps the type, and `EXECUTE ...
+/// USING` can tell a DECIMAL from an integer of the same value. Every
+/// writer (SET, `:=`, SELECT ... INTO) stores through here; GET DIAGNOSTICS
+/// stores integers and text.
 fn user_variable_literal(value: Value, data_type: Option<DataType>) -> sqlparser::ast::Value {
     use sqlparser::ast::Value as Literal;
+    let decimal = |text: String| {
+        if text.contains('.') {
+            text
+        } else {
+            format!("{text}.")
+        }
+    };
     match value {
         Value::Null => Literal::Null,
         Value::Boolean(flag) => Literal::Number(u8::from(flag).to_string(), false),
@@ -2902,9 +2888,9 @@ fn user_variable_literal(value: Value, data_type: Option<DataType>) -> sqlparser
                 false,
             )
         }
-        Value::DecimalAverage(average) => Literal::Number(average.label, false),
+        Value::DecimalAverage(average) => Literal::Number(decimal(average.label), false),
         Value::Utf8(text) if matches!(data_type, Some(DataType::Decimal { .. })) => {
-            Literal::Number(text, false)
+            Literal::Number(decimal(text), false)
         }
         Value::Utf8(text) | Value::Enum { label: text, .. } => Literal::SingleQuotedString(text),
         Value::Binary(bytes) => {
@@ -5368,16 +5354,17 @@ fn execute_literal(
     text_charset: Option<pintail_types::CharacterSet>,
 ) -> Result<String, String> {
     if statement.limit_parameters.get(index) == Some(&true) {
-        // MySQL refuses a LIMIT or OFFSET bound to a floating-point or
-        // DECIMAL value (DECIMAL arrives as text, so the declared type
-        // tells it apart), and reads NULL as no rows (or no offset).
+        // MySQL reads NULL as no rows (or no offset), whatever type the
+        // client declared for it, and refuses a floating-point or DECIMAL
+        // value (DECIMAL arrives as text, so the declared type tells it
+        // apart). The NULL bit is read first, as MySQL reads it.
+        if matches!(value, BinaryValue::Null) {
+            return Ok("0".to_owned());
+        }
         if matches!(value, BinaryValue::Float(_) | BinaryValue::Double(_))
             || matches!(column_type, 0 | 246)
         {
             return Err("Incorrect arguments to mysqld_stmt_execute".to_owned());
-        }
-        if matches!(value, BinaryValue::Null) {
-            return Ok("0".to_owned());
         }
     }
     match value {
@@ -6780,6 +6767,10 @@ mod tests {
         assert_eq!(literal(1, &text(" 2 "), VARCHAR), Ok("2".to_owned()));
         assert_eq!(literal(0, &text("002"), VARCHAR), Ok("'002'".to_owned()));
         assert_eq!(literal(1, &BinaryValue::Null, NULL), Ok("0".to_owned()));
+        assert_eq!(
+            literal(1, &BinaryValue::Null, NEWDECIMAL),
+            Ok("0".to_owned())
+        );
         assert!(literal(1, &text("2.5"), NEWDECIMAL).is_err());
         assert!(literal(1, &BinaryValue::Double(2.0), DOUBLE).is_err());
     }

@@ -68,12 +68,7 @@ impl Backend {
                 };
                 let parameters = match self.session.lock() {
                     Ok(session) => with_parse_mode(statement.mode, || {
-                        variable_literals(
-                            &statement.sql,
-                            &variables,
-                            &session.user_variables,
-                            &session.inexact_variables,
-                        )
+                        variable_literals(&statement.sql, &variables, &session.user_variables)
                     }),
                     Err(error) => Err(error.to_string()),
                 };
@@ -116,12 +111,13 @@ fn unknown_statement(name: &str) -> Response {
 /// The `USING` variables of `EXECUTE` as the SQL text substituted for its
 /// parameters. As a LIMIT or OFFSET count `MySQL` refuses a string, DECIMAL
 /// or floating-point variable here (where the binary protocol reads a
-/// number from text), and reads NULL or an unset variable as 0.
+/// number from text), and reads NULL or an unset variable as 0. A variable's
+/// literal carries its type (see `user_variable_literal`): a DECIMAL has a
+/// point and a double an exponent.
 fn variable_literals(
     sql: &str,
     variables: &[String],
     values: &std::collections::HashMap<String, Value>,
-    inexact: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>, String> {
     let pagination = pagination_placeholders(sql);
     let offsets = placeholder_offsets(sql);
@@ -134,13 +130,13 @@ fn variable_literals(
                 .get(index)
                 .is_some_and(|offset| pagination.contains(offset));
             match value {
+                Value::Null if count => Ok("0".to_owned()),
                 Value::SingleQuotedString(_) | Value::DoubleQuotedString(_) if count => {
                     Err("Incorrect arguments to EXECUTE".to_owned())
                 }
-                _ if count && inexact.contains(name) => {
+                Value::Number(text, _) if count && text.contains(['.', 'e', 'E']) => {
                     Err("Incorrect arguments to EXECUTE".to_owned())
                 }
-                Value::Null if count => Ok("0".to_owned()),
                 Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
                     parameter_literal(&BinaryValue::Bytes(text.as_bytes().to_vec()))
                 }
@@ -248,42 +244,103 @@ mod tests {
 
     /// Measured against MySQL 8.4: as a LIMIT count, `EXECUTE ... USING`
     /// refuses a string, DECIMAL or floating-point variable with 1210 and
-    /// reads NULL as 0; an integer variable is the count.
+    /// reads NULL as 0; an integer variable is the count. The type is the
+    /// one the variable was last stored with, by whichever writer: SET,
+    /// `:=`, SELECT ... INTO, GET DIAGNOSTICS, or a copy of another.
     #[tokio::test]
     async fn a_limit_variable_is_a_count_only_when_it_is_an_integer_or_null() {
         let (_directory, mut backend) = local_backend();
         for sql in [
             "CREATE TABLE pages (id INT)",
+            "INSERT INTO pages VALUES (1), (2), (3)",
             "PREPARE page FROM 'SELECT id FROM pages LIMIT ?'",
             "SET @whole = 2, @none = NULL, @text = '2'",
             "SET @exact = CAST(2 AS DECIMAL(3,0)), @approximate = 2e0",
-            "EXECUTE page USING @whole",
-            "EXECUTE page USING @none",
-            "EXECUTE page USING @unset",
+            "SET @copy = @exact, @plain = 2",
+            "SELECT @assigned := CAST(2 AS DECIMAL(3,0)), @copied := @plain",
+            "SELECT CAST(2 AS DECIMAL(3,0)) INTO @into",
+            "SET @back = 2.5, @nulled = 2.5, @counted = 2.5",
+            "SELECT 2, NULL INTO @back, @nulled",
+            "GET DIAGNOSTICS @counted = NUMBER",
         ] {
             assert!(
                 !matches!(backend.query(sql.as_bytes()).await, Response::Error(..)),
                 "{sql}"
             );
         }
-        for refused in ["@text", "@exact", "@approximate"] {
+        for refused in ["text", "exact", "approximate", "copy", "assigned", "into"] {
             assert!(
                 matches!(
                     backend
-                        .query(format!("EXECUTE page USING {refused}").as_bytes())
+                        .query(format!("EXECUTE page USING @{refused}").as_bytes())
                         .await,
                     Response::Error(pintail_protocol::ErrorKind::ErWrongArguments, _)
                 ),
-                "{refused} must be refused"
+                "@{refused} must be refused"
             );
         }
-        let none = super::variable_literals(
-            "SELECT id FROM pages LIMIT ?",
-            &["none".to_owned()],
-            &std::collections::HashMap::new(),
-            &std::collections::HashSet::new(),
-        );
-        assert_eq!(none, Ok(vec!["0".to_owned()]));
+        for (name, rows) in [
+            ("whole", 2),
+            ("none", 0),
+            ("unset", 0),
+            ("copied", 2),
+            ("back", 2),
+            ("nulled", 0),
+            ("counted", 0),
+        ] {
+            let variables = backend.session.lock().unwrap().user_variables.clone();
+            let count = super::variable_literals(
+                "SELECT id FROM pages LIMIT ?",
+                &[name.to_owned()],
+                &variables,
+            )
+            .unwrap_or_else(|error| panic!("@{name}: {error}"));
+            let answer = backend
+                .execute(&format!("SELECT id FROM pages LIMIT {}", count[0]))
+                .await
+                .unwrap();
+            assert_eq!(answer.rows.len(), rows, "@{name}");
+        }
+    }
+
+    /// A binary EXECUTE's LIMIT parameter, through the server's own decoding
+    /// of the declared types: NULL is 0 whatever type it is declared as (a
+    /// client binding a NULL DECIMAL declares 246), a DECIMAL is refused,
+    /// and text is the count it reads as.
+    #[tokio::test]
+    async fn a_binary_limit_parameter_is_read_by_its_declared_type() {
+        let (_directory, mut backend) = local_backend();
+        assert!(matches!(
+            backend.query(b"CREATE TABLE pages (id INT)").await,
+            Response::Ok(..)
+        ));
+        let statement = backend
+            .prepare(b"SELECT id FROM pages LIMIT ?")
+            .await
+            .expect("prepare");
+        // flags, iteration count, NULL bitmap, types bound, then the type
+        // (246 NEWDECIMAL, 253 VAR_STRING) and the value.
+        let header = |null: u8, column_type: u8| vec![0, 1, 0, 0, 0, null, 1, column_type, 0];
+        let null_decimal = header(1, 246);
+        let mut decimal = header(0, 246);
+        decimal.extend_from_slice(&[1, b'2']);
+        let mut text = header(0, 253);
+        text.extend_from_slice(&[3, b' ', b'2', b' ']);
+        for (body, refused) in [(null_decimal, false), (decimal, true), (text, false)] {
+            let response = Handler::execute(&mut backend, statement.id, &body).await;
+            assert_eq!(
+                matches!(
+                    response,
+                    Response::Error(pintail_protocol::ErrorKind::ErWrongArguments, _)
+                ),
+                refused,
+                "{body:?}"
+            );
+            assert!(
+                refused || !matches!(response, Response::Error(..)),
+                "{body:?}"
+            );
+        }
     }
 
     #[tokio::test]
