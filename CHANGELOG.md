@@ -117,8 +117,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   blocks as the same comparison with a literal does. On a 3M-row table such
   a lookup fell from about 190 ms to about 2 ms on an 8-vCPU box.
 - A prepared statement whose LIMIT or OFFSET parameter is bound as text
-  holding an integer pages as in MySQL instead of failing with "invalid
-  LIMIT value".
+  pages as in MySQL instead of failing with "invalid LIMIT value". `EXECUTE
+  ... USING` with a string variable there is refused, as MySQL refuses it.
 - A column renamed with `CHANGE old new <definition>`, alone or beside
   other column changes, is adopted in place instead of recopying the table;
   an ENUM redeclared as VARCHAR or TEXT that holds every member is adopted
@@ -128,9 +128,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A JSON value compared with `TRUE`, `FALSE` or a predicate (`=`, `<>`,
   `<=>`, ordering, `IN`) is compared as a JSON boolean, as in MySQL, instead
   of being refused. A BOOLEAN column stays a JSON number. `BETWEEN` and a
-  simple `CASE` over a JSON value follow MySQL's own conversion (a double
-  beside numbers, the JSON text beside text) rather than the JSON type
-  order. `JSON IN (NULL, ...)` and `JSON IN (?, ...)` are no longer refused.
+  simple `CASE` with a JSON value on either side follow MySQL's own
+  conversion (a double beside numbers, the JSON text beside text) rather
+  than the JSON type order. `JSON IN (NULL, ...)` and `JSON IN (?, ...)` are no longer refused.
 - A replicated `ALTER TABLESPACE` (or any statement that merely begins with
   the letters `ALTER TABLE`) is no longer read as an `ALTER TABLE` of a
   table named by the rest of the word.

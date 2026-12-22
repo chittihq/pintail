@@ -129,8 +129,8 @@ stays readable as a list of things to fix.
   zero (1365), text read as a number past its numeric prefix (1292
   "Truncated incorrect ..."), unreadable dates (1292 "Incorrect datetime
   value") and `STR_TO_DATE` mismatches (1411). Other warning classes - a date
-  result past year 9999 (1441), JSON and regex notes, optimizer notes - are
-  not recorded. Where a statement repeats a warning, the count follows how
+  result past year 9999 (1441), a text LIMIT or OFFSET parameter cut to its
+  number, JSON and regex notes, optimizer notes - are not recorded. Where a statement repeats a warning, the count follows how
   often Pintail evaluates the expression, which can differ from `MySQL`'s
   (an `ORDER BY` over a computed column makes `MySQL` warn twice per row).
 - `JSON_TYPE` matches MySQL for JSON parsed from text — `DOUBLE`, `INTEGER`,
