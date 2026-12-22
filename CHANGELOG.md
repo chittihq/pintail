@@ -183,6 +183,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `WAIT`, `NOWAIT` and `SET STATEMENT`. Some were passed over, and the table
   kept its old rows. One that is still not understood and may concern a table
   copies that table.
+- A look at the source's tables that an operator asks for beside a running copy
+  or beside replication no longer loses what the other one stores at the same
+  moment, such as a table that was just added.
+- A new table that the source alters, renames or drops before its first copy is
+  looked at and copied again at once, up to three times.
 - `DROP DATABASE` on the mirrored database retires its tables, and a rename
   from another database into it brings the table in. Both were missed.
 - Managing partitions, a `mysqldump` restore's `DISABLE KEYS`, and unread
