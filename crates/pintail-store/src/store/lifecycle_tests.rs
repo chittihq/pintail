@@ -3087,3 +3087,50 @@ fn windows_walk_a_table_and_leave_every_base_a_base() {
         assert_eq!(read, visible);
     }
 }
+
+/// Changes that reach only a part of the table are folded a key range at a
+/// time as well. The first window of such a part starts below all its keys,
+/// and the segments beside it, which share none, were taken for left out of
+/// the range: the whole part was merged instead, whatever its size.
+#[test]
+fn a_part_of_a_table_is_folded_a_key_range_at_a_time() {
+    for (from, to) in [(300_u64, 1_000_u64), (0, 700)] {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            background_compaction: false,
+            compaction_fan_in: 1_000,
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 400,
+            ..StoreOptions::default()
+        };
+        let mut table = TableStore::open(directory.path(), wide_schema(), options).unwrap();
+        for base in 0..10_u64 {
+            let rows = base * 100..base * 100 + 100;
+            table
+                .ingest(rows.map(|id| wide_row(id, "first", 1, false)).collect())
+                .unwrap();
+            table.flush().unwrap();
+        }
+        let changed = (from..to).step_by(20);
+        table
+            .ingest(
+                changed
+                    .map(|id| wide_row(id, "new", 2, id % 60 == 0))
+                    .collect(),
+            )
+            .unwrap();
+        table.flush().unwrap();
+        let before = table.snapshot().scan().unwrap();
+        let mut merges = 0;
+        while let Some(plan) = table.compaction_step().unwrap() {
+            let segments = &table.manifest.segments;
+            let read = plan.indices.iter().map(|index| segments[*index].row_count);
+            let rows = read.sum::<u64>();
+            assert!(rows <= 400, "{rows} rows in merge {merges}");
+            table.compact().unwrap();
+            assert_eq!(table.snapshot().scan().unwrap(), before);
+            merges += 1;
+        }
+        assert!(merges > 1, "{merges} merges");
+    }
+}

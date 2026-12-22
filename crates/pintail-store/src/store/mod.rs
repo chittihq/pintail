@@ -3047,9 +3047,11 @@ impl TableStore {
             }
         }
         // Of those as old, the first in key order: a window that starts further
-        // on leaves two stretches to come back for.
+        // on leaves two stretches to come back for. One that reaches no base
+        // says nothing of where to fold.
         let oldest = *changes
             .iter()
+            .filter(|change| bases.iter().any(|base| base.overlaps(change)))
             .min_by_key(|change| (change.min_version, &change.minimum))?;
         if bases.len() < 2 {
             return None;
@@ -3096,8 +3098,9 @@ impl TableStore {
         let mut selected = bases[first..end].to_vec();
         selected.extend(changes.iter().copied().filter(|change| reaches(change)));
         // Deletes are dropped inside the range, so nothing left out may
-        // reach it.
-        let closed = candidates.iter().all(|candidate| {
+        // reach it. What is outside the cluster shares no key with it, though
+        // a range that is open at one end takes in all the keys there.
+        let closed = cluster.iter().all(|candidate| {
             selected
                 .iter()
                 .any(|member| member.index == candidate.index)
