@@ -31,6 +31,7 @@ import {
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { check as checkManifest, PROFILES, UNPROFILED } from './release-manifest.ts'
+import { headCommit } from './shard-provenance.ts'
 
 const repository = resolve(import.meta.dir, '..')
 const reportDir = join(repository, 'validate-out')
@@ -951,6 +952,7 @@ async function main() {
   writeFileSync(join(runDir, 'status.log'), '')
   pointAt('latest', runName)
   const head = headDescription()
+  const commit = headCommit(repository)
   const toolchain = toolchainVersions()
   status(
     `run ${runName}: ${matched ? `profile ${matched}` : 'ad-hoc stage list'} `
@@ -1388,6 +1390,13 @@ async function main() {
     'Per-stage logs sit next to this report; crashed-container logs are',
     'captured as <stage>-containers.log before harness cleanup removes them.',
   ].filter((line): line is string => line !== null)
+  // The same verdicts for programs: a gate shard seals them into its record.
+  writeFileSync(join(runDir, 'run.json'), `${JSON.stringify({
+    run: runName,
+    commit,
+    startedAt: startedAt.toISOString(),
+    stages: requested.map((name) => ({ name, verdict: results.find((result) => result.name === name)?.verdict ?? 'NOT RUN' })),
+  }, null, 2)}\n`)
   const runReport = join(runDir, 'report.md')
   writeFileSync(runReport, `${lines.join('\n')}\n`)
   if (complete) pointAt('latest-complete', runName)

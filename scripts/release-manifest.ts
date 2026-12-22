@@ -11,15 +11,23 @@
 ///       it: a stage list, or `cmd=<command>`)
 ///   bun run scripts/release-manifest.ts bank-groups <profile>
 ///       one `subject<TAB>file file ...` line per bank commit
+///   bun run scripts/release-manifest.ts open-run <profile> <out> [--rejoin]
+///       before a fan-out: name the run, its commit and this definition in
+///       <out>/run.json; --rejoin reruns shards of the run already there and
+///       is refused once either has moved
+///   bun run scripts/release-manifest.ts begin-shard <run-id> <profile> <shard>
+///   bun run scripts/release-manifest.ts seal-shard <exit-code>
+///       on a shard's box, before and after its stages
 ///   bun run scripts/release-manifest.ts collect <profile> <fanout-out-dir>
-///       after a fan-out: unpack every shard's output, merge the sharded
-///       ledgers, copy the evidence into this tree, and fail when a shard
-///       did not pass or a required evidence file is missing
+///       after a fan-out: unpack every shard's output, prove the shards are
+///       one passing run of this commit, merge the sharded ledgers and copy
+///       the evidence into this tree. Nothing is copied when any check fails
 ///   bun run scripts/release-manifest.ts describe <profile>
 ///       the profile's stages, shards and evidence, for a release checklist
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, cpSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { beginShard, changedPaths, headCommit, manifestDigest, openRun, readRun, sealShard, verifyShards } from './shard-provenance.ts'
 
 export interface Profile {
   /// Stages this profile runs, in declared order.
@@ -240,12 +248,22 @@ async function run(args: string[], env: Record<string, string> = {}, cwd = repos
 /// (`<out>/done/<shard>` holds its exit code) and shipped `<out>/<shard>.tgz`.
 /// Each is unpacked into its own directory - shards write the same ledger
 /// paths, so a shared directory would leave one shard's ledger standing for
-/// all of them. Sharded stages are merged, and every evidence file the
-/// profile requires is copied into this tree. Anything missing fails.
+/// all of them. The shards must then prove to be one run of the commit this
+/// tree is at (scripts/shard-provenance.ts), and every evidence file the
+/// profile requires must be there. Only after all of that are sharded
+/// stages merged and files copied into this tree.
 async function collect(profile: string, out: string): Promise<void> {
   const shards = SHARDS[profile]
   if (!shards) throw new Error(`no shards for profile ${profile}`)
   const problems: string[] = []
+  const gate = readRun(out)
+  if (!gate) throw new Error(`${out} has no run.json: nothing says which commit these shards were meant to judge`)
+  const here = { profile, commit: headCommit(repository), manifestDigest: manifestDigest(repository) }
+  for (const key of ['profile', 'commit', 'manifestDigest'] as const) {
+    if (gate[key] !== here[key]) problems.push(`the run's ${key} is ${gate[key]}, this tree's is ${here[key]}`)
+  }
+  const dirty = changedPaths(repository)
+  if (dirty.length) problems.push(`this tree has uncommitted changes: ${dirty.slice(0, 5).join(', ')}`)
   const unpacked = join(out, 'shards')
   rmSync(unpacked, { recursive: true, force: true })
   for (const shard of shards) {
@@ -257,13 +275,16 @@ async function collect(profile: string, out: string): Promise<void> {
     mkdirSync(dir, { recursive: true })
     await run(['tar', 'xzf', tgz, '-C', dir])
   }
-  if (problems.length) throw new Error(`fan-out incomplete:\n  ${problems.join('\n  ')}`)
+  problems.push(...verifyShards(gate, shards.map((s) => ({ name: s.name, stages: s.stages })), (name) => join(unpacked, name)))
+  if (problems.length) throw new Error(`not one passing run of this commit:\n  ${problems.join('\n  ')}`)
   // The closing pass proves the banked tree; it produces nothing to bank.
   if (!PROFILES[profile]) {
     console.log(`collected ${profile}: ${shards.length} shards passed`)
     return
   }
 
+  const copies: [string, string][] = []
+  const merges: string[][] = []
   const owners = (stage: string) => shards.filter((s) => s.stages.includes(stage) || s.extra === stage)
   for (const group of bankGroups(profile)) {
     const from = owners(group.key)
@@ -271,7 +292,7 @@ async function collect(profile: string, out: string): Promise<void> {
       const ledgers = from.map((s) => join(unpacked, s.name, 'tests/mtr/results-replica.json'))
       const absent = ledgers.filter((p) => !existsSync(p))
       if (absent.length) { problems.push(`${group.key}: shard ledgers missing: ${absent.join(', ')}`); continue }
-      await run(['bun', 'run', 'run.ts'], { MTR_MODE: 'replica', MTR_MERGE: ledgers.join(',') }, join(repository, 'tests/mtr'))
+      merges.push(ledgers)
       continue
     }
     if (from.length !== 1) { problems.push(`${group.key}: expected one shard to own it, found ${from.length}`); continue }
@@ -280,10 +301,15 @@ async function collect(profile: string, out: string): Promise<void> {
       if (!existsSync(source)) { problems.push(`${group.key}: ${file} not in shard ${from[0].name}'s output`); continue }
       // A results directory holds one file per run; copy what the shard
       // wrote beside what is banked, never replace the directory.
-      cpSync(source, join(repository, file), { recursive: true, force: true })
+      copies.push([source, join(repository, file)])
     }
   }
   if (problems.length) throw new Error(`evidence incomplete:\n  ${problems.join('\n  ')}`)
+  // The merge has checks of its own and writes only once they pass.
+  for (const ledgers of merges) {
+    await run(['bun', 'run', 'run.ts'], { MTR_MODE: 'replica', MTR_MERGE: ledgers.join(',') }, join(repository, 'tests/mtr'))
+  }
+  for (const [source, target] of copies) cpSync(source, target, { recursive: true, force: true })
   console.log(`collected ${profile}: ${shards.length} shards passed; evidence copied for ${bankGroups(profile).map((g) => g.key).join(', ')}`)
 }
 
@@ -296,7 +322,7 @@ function stageNames(): string[] {
 }
 
 if (import.meta.main) {
-  const [command, profile, out] = process.argv.slice(2)
+  const [command, profile, out, extra] = process.argv.slice(2)
   const problems = check(stageNames())
   if (problems.length) {
     console.error(`release manifest is inconsistent:\n  ${problems.join('\n  ')}`)
@@ -309,7 +335,30 @@ if (import.meta.main) {
     }
     return p
   }
+  const attempt = (action: () => string) => {
+    try {
+      console.log(action())
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error))
+      process.exit(1)
+    }
+  }
   switch (command) {
+    // These take any fan-out profile, the ones without a release policy too.
+    case 'open-run':
+      if (!profile || !out) { console.error('open-run <profile> <out> [--rejoin]'); process.exit(2) }
+      attempt(() => openRun(repository, profile, resolve(out), extra === '--rejoin').runId)
+      break
+    case 'begin-shard': {
+      // begin-shard <run-id> <profile> <shard>
+      if (!profile || !out || !extra) { console.error('begin-shard <run-id> <profile> <shard>'); process.exit(2) }
+      attempt(() => { const b = beginShard(repository, profile, out, extra); return `shard ${b.shard} of run ${b.runId} at ${b.commit}, tree ${b.cleanTree ? 'clean' : 'DIRTY'}` })
+      break
+    }
+    case 'seal-shard':
+      if (!/^\d+$/.test(profile ?? '')) { console.error('seal-shard <exit-code>'); process.exit(2) }
+      attempt(() => { const r = sealShard(repository, Number(profile)); return `sealed ${Object.keys(r.files).length} files, stages ${JSON.stringify(r.stages)}` })
+      break
     case 'check':
       console.log('release manifest consistent')
       break
@@ -336,7 +385,7 @@ if (import.meta.main) {
       break
     }
     default:
-      console.error('usage: release-manifest.ts check | shards <profile> | bank-groups <profile> | collect <profile> <out> | describe <profile>')
+      console.error('usage: release-manifest.ts check | open-run <profile> <out> [--rejoin] | begin-shard <run-id> <profile> <shard> | seal-shard <exit-code> | shards <profile> | bank-groups <profile> | collect <profile> <out> | describe <profile>')
       process.exit(2)
   }
 }
