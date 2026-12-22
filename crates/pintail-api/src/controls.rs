@@ -522,7 +522,8 @@ async fn run_table_resnapshot_job(
     )?;
     if streamed {
         let copied = [table_name.to_owned()];
-        snapshot::settle_cascades(&mut metadata, database_id, &report, &copied)?;
+        let captured = &snapshot.captured_position;
+        snapshot::settle_cascades(&mut metadata, database_id, &report, &copied, captured)?;
     }
     Ok(rows)
 }

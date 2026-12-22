@@ -5283,6 +5283,56 @@ fn log_order(file: &str, pos: u64) -> (usize, &str, u64) {
     (file.len(), file, pos)
 }
 
+/// Where in its source's log a copy was read, to be kept and handed to
+/// [`copy_passed`]. `None` when the source did not say.
+#[must_use]
+pub fn copy_place(captured: &SnapshotPosition) -> Option<String> {
+    let (gtid_set, file, pos) = match captured {
+        SnapshotPosition::Gtid {
+            set,
+            file: Some(file),
+            position: Some(pos),
+        } => (Some(set), file, pos),
+        SnapshotPosition::FilePosition { file, position } => (None, file, position),
+        SnapshotPosition::Gtid { .. } | SnapshotPosition::Unavailable => return None,
+    };
+    Some(json!({"file": file, "pos": pos, "gtid_set": gtid_set}).to_string())
+}
+
+/// Whether a stream at `checkpoint` has nothing left to read that a copy made
+/// at `place` holds.
+///
+/// By the names of transactions where both have them: files and offsets are
+/// one server's own, and say nothing after a failover. Else by the order of
+/// one series of log files. A place that cannot be compared is not passed;
+/// whoever waits for one has to end the wait when the stream has read to the
+/// end of the source's log.
+#[must_use]
+pub fn copy_passed(place: &str, checkpoint: &SnapshotCheckpointRecord) -> bool {
+    let Ok(place) = serde_json::from_str::<serde_json::Value>(place) else {
+        return false;
+    };
+    let names = |set: Option<&str>| set.and_then(|set| MysqlGtidSet::parse(set).ok());
+    if let (Some(held), Some(applied)) = (
+        names(place["gtid_set"].as_str()),
+        names(checkpoint.gtid_set.as_deref()),
+    ) {
+        return held.missing_from(&applied) == 0;
+    }
+    let series = |file: &str| file.rsplit_once('.').map(|(series, _)| series.to_owned());
+    match (
+        place["file"].as_str(),
+        place["pos"].as_u64(),
+        checkpoint.binlog_file.as_deref(),
+        checkpoint.binlog_pos,
+    ) {
+        (Some(file), Some(pos), Some(read), Some(read_to)) => {
+            series(file) == series(read) && log_order(read, read_to) >= log_order(file, pos)
+        }
+        _ => false,
+    }
+}
+
 impl SourceLogEnd {
     /// This end as the source named it to a replica at `position`.
     fn seen_from(mut self, position: &StreamPosition) -> Self {
@@ -6189,6 +6239,69 @@ fn generated_server_id(database_id: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_copy_is_passed_by_names_and_else_by_the_order_of_the_logs() {
+        const SERVER: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let read = |file: &str, pos, set: Option<&str>| SnapshotCheckpointRecord {
+            kind: "gtid".to_owned(),
+            gtid_set: set.map(|set| format!("{SERVER}:{set}")),
+            binlog_file: Some(file.to_owned()),
+            binlog_pos: Some(pos),
+        };
+        let place = |file: &str, pos, set: Option<&str>| {
+            super::copy_place(&match set {
+                Some(set) => super::SnapshotPosition::Gtid {
+                    set: format!("{SERVER}:{set}"),
+                    file: Some(file.to_owned()),
+                    position: Some(pos),
+                },
+                None => super::SnapshotPosition::FilePosition {
+                    file: file.to_owned(),
+                    position: pos,
+                },
+            })
+            .expect("a place")
+        };
+        for (copied, stream, passed) in [
+            (("bin.000009", 500, None), ("bin.000009", 499, None), false),
+            (("bin.000009", 500, None), ("bin.000009", 500, None), true),
+            (("bin.000009", 500, None), ("bin.000010", 4, None), true),
+            // The number outgrew its padding.
+            (("bin.999999", 500, None), ("bin.1000000", 4, None), true),
+            (("bin.1000000", 4, None), ("bin.999999", 500, None), false),
+            // Another server's log, by its name.
+            (("bin.000009", 500, None), ("log.000010", 4, None), false),
+            // Renumbered, or after a failover: only the names count.
+            (
+                ("bin.000462", 9, Some("1-9")),
+                ("bin.000001", 4, Some("1-9")),
+                true,
+            ),
+            (
+                ("bin.000001", 4, Some("1-9")),
+                ("bin.000462", 9, Some("1-8")),
+                false,
+            ),
+            // One of them has none.
+            (
+                ("bin.000009", 500, Some("1-9")),
+                ("bin.000010", 4, None),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                super::copy_passed(
+                    &place(copied.0, copied.1, copied.2),
+                    &read(stream.0, stream.1, stream.2)
+                ),
+                passed,
+                "{copied:?} {stream:?}"
+            );
+        }
+        assert!(super::copy_place(&super::SnapshotPosition::Unavailable).is_none());
+        assert!(!super::copy_passed("?", &read("bin.000001", 4, None)));
+    }
 
     #[test]
     fn the_watermark_is_the_sources_end_not_the_cycles_length() {

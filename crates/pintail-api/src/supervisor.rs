@@ -823,6 +823,15 @@ async fn run_cycle(
             .await;
             let result = match streamed {
                 Ok(mut outcome) => {
+                    // Every copy was made before this cycle began, so a
+                    // stream that has read to the end of the source's log is
+                    // past them all, whatever their places are called in it.
+                    if outcome.stream.watermark == Watermark::Reached {
+                        let metadata = MetaStore::open(&metadata_path).map_err(display)?;
+                        for hold in metadata.cascade_holds(&database.id).map_err(display)? {
+                            metadata.release_cascade_hold(&hold).map_err(display)?;
+                        }
+                    }
                     // Leave little for the next cycle's open to replay. A
                     // waiting operator is not made to wait for it: the cycle
                     // after theirs settles the same rows.
@@ -1361,6 +1370,22 @@ fn cascade_targeted(report: &ProbeReport, table: &str) -> bool {
         })
 }
 
+/// The children no pass may touch yet, in lower case: a parent of theirs was
+/// copied ahead of the stream. Holds the stream has passed end here.
+fn held_children(metadata: &MetaStore, database_id: &str) -> Result<BTreeSet<String>, String> {
+    let checkpoint = metadata.snapshot_checkpoint(database_id).map_err(display)?;
+    let mut held = BTreeSet::new();
+    for hold in metadata.cascade_holds(database_id).map_err(display)? {
+        let at = checkpoint.as_ref();
+        if at.is_some_and(|at| pintail_cdc::copy_passed(&hold.place, at)) {
+            metadata.release_cascade_hold(&hold).map_err(display)?;
+        } else {
+            held.insert(hold.child.to_ascii_lowercase());
+        }
+    }
+    Ok(held)
+}
+
 /// Tables the probe flagged as cascade-affected whose last pass is older
 /// than their interval. Returns names, because the caller reopens targets
 /// rather than holding stores across the CDC run.
@@ -1380,6 +1405,7 @@ fn cascade_reconciliation_due(
         return Ok(Vec::new());
     }
     let metadata = MetaStore::open(metadata_path).map_err(display)?;
+    let held = held_children(&metadata, &database.id)?;
     let records = metadata.tables(&database.id).map_err(display)?;
     let last_ms = &schedule.last_ms;
     Ok(records
@@ -1395,6 +1421,7 @@ fn cascade_reconciliation_due(
             );
             record.paused.is_none()
                 && record.state != "needs_resync"
+                && !held.contains(&record.name.to_ascii_lowercase())
                 && flagged
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(&record.name))
@@ -1897,7 +1924,11 @@ mod tests {
         metadata.pause_table("db-owed", "baskets").expect("pause");
         let copied = |metadata: &mut MetaStore, report: &ProbeReport, names: &[&str]| {
             let names = names.iter().map(ToString::to_string).collect::<Vec<_>>();
-            crate::snapshot::settle_cascades(metadata, "db-owed", report, &names)
+            let captured = pintail_snapshot::SnapshotPosition::FilePosition {
+                file: "bin.000002".to_owned(),
+                position: 500,
+            };
+            crate::snapshot::settle_cascades(metadata, "db-owed", report, &names, &captured)
                 .expect("settle the cascades");
         };
         copied(&mut metadata, &baskets("CASCADE"), &["Baskets"]);
@@ -1981,6 +2012,58 @@ mod tests {
         copied(&mut metadata, &report, &["baskets"]);
         let pending = metadata.cascade_pending("db-owed", "basket_lines").unwrap();
         assert!(pending.full, "{pending:?}");
+    }
+
+    /// A pass over the children of a copied parent waits for the stream to
+    /// pass the copy, and the children are owed it all that time.
+    #[test]
+    fn a_pass_waits_for_the_stream_to_pass_the_parents_copy() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let path = directory.path().join("pintail-meta.db");
+        let metadata = MetaStore::open(&path).expect("metadata");
+        metadata
+            .upsert_database("db-held", "shop", b"secret", NOW)
+            .expect("database");
+        stream_baskets(&metadata, "db-held");
+        let database = metadata.database("db-held").unwrap().unwrap();
+        let report = baskets("CASCADE");
+        let reads = |pos: u64| {
+            metadata
+                .upsert_snapshot_checkpoint(
+                    "db-held",
+                    "filepos",
+                    None,
+                    Some("bin.000002"),
+                    Some(pos),
+                    NOW,
+                )
+                .expect("position");
+        };
+        let due = || {
+            let schedule = super::CascadeSchedule::default();
+            super::cascade_reconciliation_due(&path, &database, &report, &schedule).expect("due")
+        };
+        reads(100);
+        assert_eq!(due(), ["basket_lines"]);
+        let captured = pintail_snapshot::SnapshotPosition::FilePosition {
+            file: "bin.000002".to_owned(),
+            position: 500,
+        };
+        let copied = ["baskets".to_owned()];
+        let mut writer = MetaStore::open(&path).expect("metadata");
+        crate::snapshot::settle_cascades(&mut writer, "db-held", &report, &copied, &captured)
+            .expect("settle");
+        for pos in [100, 499] {
+            reads(pos);
+            assert!(due().is_empty(), "at {pos}");
+            let owed = metadata.tables_awaiting_cascade("db-held").unwrap();
+            assert!(owed.contains("basket_lines"), "at {pos}");
+        }
+        reads(500);
+        assert_eq!(due(), ["basket_lines"]);
+        assert!(metadata.cascade_holds("db-held").unwrap().is_empty());
+        let pending = metadata.cascade_pending("db-held", "basket_lines").unwrap();
+        assert!(pending.sweep, "and what it was owed is left");
     }
 
     /// Through the endpoints an operator uses: whatever a cycle proved before

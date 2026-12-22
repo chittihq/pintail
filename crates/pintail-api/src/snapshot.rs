@@ -906,7 +906,13 @@ async fn run_snapshot_job(
             )?;
         }
         if mode == "cdc" {
-            settle_cascades(&mut metadata, database_id, &report, &copied)?;
+            settle_cascades(
+                &mut metadata,
+                database_id,
+                &report,
+                &copied,
+                &result.captured_position,
+            )?;
         }
         for name in &copied {
             metadata
@@ -1049,6 +1055,10 @@ pub(crate) fn fence_table_after_copy(
 /// so it cannot find the new row of a child whose own key moved with its
 /// parent's: such a child is compared in full.
 ///
+/// None of it before the stream has passed the place the copy was made at.
+/// Until then it still brings older changes of the child, which would undo a
+/// repair made earlier ([`MetaStore::hold_cascades`]).
+///
 /// The copied tables themselves came with what every cascade had done to
 /// them, and what was queued for them is settled.
 ///
@@ -1060,9 +1070,16 @@ pub(crate) fn settle_cascades(
     database_id: &str,
     report: &ProbeReport,
     copied: &[String],
+    captured: &SnapshotPosition,
 ) -> Result<(), String> {
+    let place = pintail_cdc::copy_place(captured);
     for parent in copied {
         let children = pintail_poll::flagged_children(report.tables.iter(), parent);
+        if let Some(place) = &place {
+            metadata
+                .hold_cascades(database_id, parent, &children, place)
+                .map_err(display)?;
+        }
         let (moved, swept): (Vec<_>, Vec<_>) = children
             .into_iter()
             .partition(|child| key_moves_with(report, child, parent));

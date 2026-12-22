@@ -67,6 +67,51 @@ export const operatorScenarios: Scenario[] = [
     ctx.check('operator:moved-child-is-fetched',(await ctx.replicaRows('SELECT tag FROM basket_tags WHERE basket_id=5')).length===1)
     await ctx.startChurn()
   } },
+  { slug:'operator-parent-copied-far-ahead',area:'operator',promise:'crates/pintail-api/src/supervisor.rs: a pass waits for the stream to pass the copy of the parent',run:async ctx=>{
+    await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16)); INSERT INTO baskets VALUES(1,'a'),(2,'b'),(3,'c');
+      CREATE TABLE basket_tags(basket_id BIGINT NOT NULL, n INT NOT NULL, tag VARCHAR(16), PRIMARY KEY(basket_id,n),
+        CONSTRAINT tag_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE ON UPDATE CASCADE);
+      CREATE TABLE basket_lines(id BIGINT PRIMARY KEY, basket_id BIGINT NOT NULL, KEY(basket_id),
+        CONSTRAINT line_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE);
+      CREATE TABLE backlog(id BIGINT PRIMARY KEY AUTO_INCREMENT, value VARCHAR(64));
+      INSERT INTO basket_tags VALUES(1,1,'stays'),(2,1,'moves'); INSERT INTO basket_lines VALUES(1,1)`)
+    await ctx.stopChurn()
+    await ctx.converge('baskets')
+    // A pass every second, so that many are due while the stream is behind.
+    await operatorApi(ctx,ctx.path,{method:'PUT',body:{name:ctx.schema,mode:'cdc',keyless_policy:'auto_resync',poll_interval_seconds:1,reconcile_interval_seconds:1}})
+    await ctx.stop()
+    // More than several cycles may read, then children, then their parents' end.
+    const values = Array.from({ length: 200 }, () => "('written while the replica was down')").join(',')
+    for (let sent = 0; sent < 3000; sent += 100) await ctx.sql(Array.from({ length: 100 }, () => `INSERT INTO backlog(value) VALUES ${values}`).join(';'))
+    await ctx.sql(`INSERT INTO basket_tags VALUES(2,2,'late'); INSERT INTO basket_lines VALUES(3,3);
+      UPDATE baskets SET id=5 WHERE id=2; DELETE FROM baskets WHERE id=3`)
+    ctx.env.PINTAIL_CYCLE_BUDGET_MS = '100'
+    await ctx.start()
+    await post(ctx,'/tables/baskets/resync')
+    await ctx.diagnostic(/table=baskets rows=2 .*resnapshot completed/)
+    const standing = async () => (await ctx.status() as unknown as { replication: { caught_up: boolean } }).replication
+    const rows = async () => [
+      ...(await ctx.replicaRows('SELECT basket_id, n FROM basket_tags ORDER BY basket_id, n')).map(row => row.join('-')),
+      ...(await ctx.replicaRows('SELECT id FROM basket_lines ORDER BY id')).map(row => `line ${row[0]}`)].join()
+    const exact = '1-1,5-1,5-2,line 1'
+    const wrong: string[] = []
+    // Until the stream has read it all and the passes have run.
+    const deadline = Date.now() + 120_000
+    while (Date.now() < deadline) {
+      const { caught_up } = await standing()
+      const now = await rows()
+      if (caught_up && now !== exact) wrong.push(now)
+      if (caught_up) break
+      await Bun.sleep(50)
+    }
+    const behind = ctx.logLines(/supervisor cycle .*watermark=Behind/).length
+    ctx.check('operator:several-cycles-behind-the-copy',behind >= 3,`${behind} cycles`)
+    ctx.check('operator:never-caught-up-while-wrong',wrong.length===0,wrong[0])
+    ctx.check('operator:no-older-change-over-the-repair',await rows()===exact,await rows())
+    delete ctx.env.PINTAIL_CYCLE_BUDGET_MS
+    await ctx.restart()
+    await ctx.startChurn()
+  } },
   { slug:'operator-killed-child-compare-is-owed',area:'operator',promise:'crates/pintail-poll/src/cascade.rs: a full compare of a child stays queued until it has ended',run:async ctx=>{
     const rows = 200_000
     await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16)); INSERT INTO baskets VALUES(1,'a'),(2,'b');

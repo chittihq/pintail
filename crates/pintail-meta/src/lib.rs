@@ -433,6 +433,22 @@ pub struct CascadePending {
 /// written this way, and a version that does not know it skips it.
 const CASCADE_SWEEP: &str = "sweep";
 
+/// Queued in place of a key by [`MetaStore::hold_cascades`], before the place
+/// in the source's log it names. A key is JSON and never begins this way; a
+/// version that does not know it skips it.
+const CASCADE_HOLD: &str = "after ";
+
+/// A child table that no cascade pass may touch before the stream has passed
+/// a place in the source's log.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CascadeHold {
+    seq: i64,
+    /// The child table.
+    pub child: String,
+    /// The place, as whoever holds the child wrote it.
+    pub place: String,
+}
+
 /// Queued keys one child table may hold before its queue is replaced by a
 /// full compare: a mass delete of parents is cheaper to repair by reading
 /// the child than by looking up a million parents one batch at a time.
@@ -476,8 +492,9 @@ fn queue_cascade_keys(
         if queued > CASCADE_QUEUE_CAP {
             transaction
                 .execute(
-                    "DELETE FROM cascade_pending WHERE db_id = ?1 AND child = ?2",
-                    (database_id, child),
+                    "DELETE FROM cascade_pending WHERE db_id = ?1 AND child = ?2 \
+                       AND (key_json IS NULL OR key_json NOT LIKE ?3 || '%')",
+                    (database_id, child, CASCADE_HOLD),
                 )
                 .context("failed to collapse a cascade queue")?;
             transaction
@@ -1792,6 +1809,73 @@ impl MetaStore {
         clear_cascade_queue(&self.connection, database_id, Some(child))
     }
 
+    /// Keeps every cascade pass away from `children` until the stream has
+    /// passed `place`, where their parent `parent` was copied. The copy is
+    /// ahead of the stream: what a pass repaired now, an older change of the
+    /// child could overwrite, and the parent's own change that would call for
+    /// another pass is among those the stream skips.
+    ///
+    /// The hold is an entry of the child's queue, so the child counts as
+    /// awaiting its repair, and it goes with the queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a hold cannot be stored.
+    pub fn hold_cascades(
+        &self,
+        database_id: &str,
+        parent: &str,
+        children: &[String],
+        place: &str,
+    ) -> Result<()> {
+        for child in children {
+            self.connection
+                .execute(
+                    "INSERT INTO cascade_pending (db_id, child, parent, key_json) \
+                     VALUES (?1, ?2, ?3, ?4 || ?5)",
+                    (database_id, child, parent, CASCADE_HOLD, place),
+                )
+                .with_context(|| format!("failed to hold {database_id}.{child}"))?;
+        }
+        Ok(())
+    }
+
+    /// The holds of [`Self::hold_cascades`] still in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the queues cannot be read.
+    pub fn cascade_holds(&self, database_id: &str) -> Result<Vec<CascadeHold>> {
+        self.connection
+            .prepare(
+                "SELECT seq, child, substr(key_json, length(?2) + 1) FROM cascade_pending \
+                 WHERE db_id = ?1 AND key_json LIKE ?2 || '%' ORDER BY seq",
+            )
+            .context("failed to prepare the held cascades")?
+            .query_map((database_id, CASCADE_HOLD), |row| {
+                Ok(CascadeHold {
+                    seq: row.get(0)?,
+                    child: row.get(1)?,
+                    place: row.get(2)?,
+                })
+            })
+            .context("failed to read the held cascades")?
+            .collect::<rusqlite::Result<_>>()
+            .context("failed to read a held cascade")
+    }
+
+    /// Ends `hold`, whose place the stream has passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when it cannot be deleted.
+    pub fn release_cascade_hold(&self, hold: &CascadeHold) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM cascade_pending WHERE seq = ?1", [hold.seq])
+            .context("failed to release a held cascade")?;
+        Ok(())
+    }
+
     /// The tables with parent keys still queued for their cascade pass: the
     /// source has changed or deleted rows of theirs that the mirror still
     /// serves as they were.
@@ -1841,6 +1925,7 @@ impl MetaStore {
             pending.through = pending.through.max(seq);
             match key {
                 Some(key) if key == CASCADE_SWEEP => pending.sweep = true,
+                Some(key) if key.starts_with(CASCADE_HOLD) => {}
                 Some(key) => pending.keys.push((parent, key)),
                 None => pending.full = true,
             }
@@ -1866,8 +1951,9 @@ impl MetaStore {
         self.connection
             .execute(
                 "DELETE FROM cascade_pending \
-                 WHERE db_id = ?1 AND child = ?2 COLLATE NOCASE AND seq <= ?3",
-                (database_id, child, through),
+                 WHERE db_id = ?1 AND child = ?2 COLLATE NOCASE AND seq <= ?3 \
+                   AND (key_json IS NULL OR key_json NOT LIKE ?4 || '%')",
+                (database_id, child, through, CASCADE_HOLD),
             )
             .context("failed to consume queued cascade keys")?;
         Ok(())
