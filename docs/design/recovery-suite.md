@@ -302,6 +302,8 @@ it.
 | `new-table-copy-cancelled-by-*` | an operator's action takes the slot while a new table's second chunk is awaited; rows of the first chunk change | no restart; the next copy starts from nothing; exact |
 | `truncated-before-a-*` | a `TRUNCATE` and 100 rows behind the stream, then a resync or a partial snapshot, in one process | the copy keeps its 100 rows when the stream reads the `TRUNCATE`; exact |
 | `staged-table-copy-cancelled` | as above, for a table filled under a staging name and renamed while down | the same |
+| `new-table-swapped-before-its-lock` | a new table's first copy held just after its position while the table gives its name to another | the copy that read the other table is set aside when the stream finds the rename; exact |
+| `first-copy-of-a-{database,new-table}-swapped-while-down` | SIGKILL with one chunk of a first copy stored, then the table's name goes to another, then nothing | no copy goes on from the stored chunk; exact |
 | `new-table-altered-before-its-lock` | a new table's first copy held just before its lock while a column is widened | as below |
 | `recopy-altered-before-its-lock` | a recopy held just before its lock while the table's `ENUM` and column order change | the copy is refused and made again from a fresh probe; exact |
 | `names-rotated-while-down` | a name created, renamed away and created again, three times over, and a swap, all while down | every name holds its own generation; exact |

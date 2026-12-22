@@ -4,7 +4,7 @@
 //! accepts a table that is flagged for a recopy: a wrong table that reads as
 //! healthy is what none of them may leave.
 
-use std::path::PathBuf;
+use std::{fmt::Write as _, path::PathBuf};
 
 use pintail_snapshot::{
     SnapshotError, SnapshotProgress, SnapshotResult, run_snapshot_with_progress,
@@ -108,15 +108,30 @@ impl Mirror {
         tables: &[&str],
         watch: impl Fn(SnapshotProgress) + Send + Sync + 'static,
     ) -> Result<SnapshotResult, SnapshotError> {
+        for table in tables {
+            let directory = pintail_store::table_directory(&self.root, table);
+            let _absent = std::fs::remove_dir_all(directory);
+        }
+        self.copy_on(report, tables, SnapshotOptions::default(), watch)
+            .await
+    }
+
+    /// A copy into the stores as they are: from nothing where there are none,
+    /// and otherwise on from what an earlier attempt left.
+    async fn copy_on(
+        &self,
+        report: &ProbeReport,
+        tables: &[&str],
+        options: SnapshotOptions,
+        watch: impl Fn(SnapshotProgress) + Send + Sync + 'static,
+    ) -> Result<SnapshotResult, SnapshotError> {
         let targets = report
             .tables
             .iter()
             .filter(|table| tables.contains(&table.name.as_str()))
             .map(|table| {
-                let directory = pintail_store::table_directory(&self.root, &table.name);
-                let _absent = std::fs::remove_dir_all(&directory);
                 let store = TableStore::open(
-                    directory,
+                    pintail_store::table_directory(&self.root, &table.name),
                     table.table_schema().expect("schema"),
                     StoreOptions::default(),
                 )
@@ -132,7 +147,7 @@ impl Mirror {
             targets,
             SnapshotOptions {
                 workers: 1,
-                ..SnapshotOptions::default()
+                ..options
             },
             watch,
         )
@@ -1028,20 +1043,32 @@ async fn a_table_renamed_while_it_waits_to_be_copied_is_not_taken_for_another() 
             .await;
     // Created in one second, or each in its own: only then can the copy tell
     // them apart by when they were made. The stream always can.
-    for (prefix, pause) in [("m", ""), ("n", "DO SLEEP(1.2);")] {
+    for (prefix, clock, distinct) in [
+        ("m", "SET TIMESTAMP = 1700000000;", "1"),
+        ("n", "DO SLEEP(1.2);", "4"),
+    ] {
         let table = |name: &str| format!("{prefix}_{name}");
+        let mut sql = String::new();
         for (name, rows) in [
             ("left", "was left"),
             ("right", "was right"),
             ("stock", "was old"),
             ("stock_new", "was new"),
         ] {
-            mirror.source(&format!(
-                "CREATE TABLE {0} (id INT PRIMARY KEY, v VARCHAR(20)); \
-                 INSERT INTO {0} VALUES (1,'{rows}'); {pause}",
+            write!(
+                sql,
+                "{clock} CREATE TABLE {0} (id INT PRIMARY KEY, v VARCHAR(20)); \
+                 INSERT INTO {0} VALUES (1,'{rows}');",
                 table(name)
-            ));
+            )
+            .expect("write to a string");
         }
+        mirror.source(&sql);
+        let times = mirror.source(&format!(
+            "SELECT COUNT(DISTINCT CREATE_TIME) FROM information_schema.TABLES \
+             WHERE TABLE_NAME LIKE '{prefix}\\_%';"
+        ));
+        assert_eq!(times.trim(), distinct, "creation times of {prefix}");
         let report = mirror.probe().await;
         mirror
             .copy_everything_while(
@@ -1053,7 +1080,7 @@ async fn a_table_renamed_while_it_waits_to_be_copied_is_not_taken_for_another() 
                 ),
             )
             .await;
-        if !pause.is_empty() {
+        if distinct == "4" {
             for name in ["left", "right", "stock", "stock_new"] {
                 assert!(mirror.flagged(&table(name)), "{name} was taken for another");
             }

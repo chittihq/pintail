@@ -90,6 +90,37 @@ async function newTableAlteredBeforeTheLock(ctx: Context) {
   await settled(ctx, 'after-the-copy')
   await ctx.diagnostic(/the table changed after it was probed for this copy/)
 }
+/** A new table gives its name away while its copy, its position taken, has yet to read it. The rename is read in the cycle that made the copy. */
+async function newTableSwappedBeforeTheLock(ctx: Context) {
+  const proxy = ctx.proxy!
+  // Made in one second, so that only the stream can tell them apart.
+  proxy.holdOnQuery(/SELECT 1 FROM .*`fresh` LIMIT 0/)
+  await ctx.sql(`SET TIMESTAMP = 1700000000; CREATE TABLE fresh(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO fresh VALUES(1,'was first'),(2,'was first');
+    CREATE TABLE fresh_new(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO fresh_new VALUES(1,'was next'),(2,'was next'),(3,'was next'); SET TIMESTAMP = DEFAULT`)
+  await until('the copy has its position and asks for the table', async () => !!proxy.heldQuery)
+  await ctx.sql('RENAME TABLE fresh TO fresh_old, fresh_new TO fresh')
+  proxy.releaseQuery()
+  await settled(ctx, 'after-the-copy')
+}
+/** A first copy dies with a chunk stored, and the table's name is another's before the next start. Nothing else happens at the source. */
+async function firstCopySwappedWhileDown(ctx: Context, form: 'database' | 'new-table') {
+  const proxy = ctx.proxy!
+  await ctx.stopChurn()
+  await ctx.sql(`CREATE TABLE fresh_new(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO fresh_new VALUES(1,'was next')`)
+  if (form === 'database') await ctx.sql(manyRows('fresh'))
+  await ctx.converge('before-the-copy')
+  proxy.holdOnQuery(/FROM .*`fresh` WHERE/)
+  if (form === 'database') await operatorApi(ctx, `${ctx.path}/snapshot`, { method: 'POST', body: { force: true } })
+  else await ctx.sql(manyRows('fresh'))
+  await until('the first chunk is stored and the second asked for', async () => !!proxy.heldQuery)
+  await ctx.stop()
+  proxy.releaseQuery()
+  await ctx.sql('RENAME TABLE fresh TO fresh_old, fresh_new TO fresh')
+  await ctx.start()
+  await settled(ctx, 'after-the-copy')
+  const starts = ctx.logLines(/snapshot table start /)
+  ctx.check('copy:starts-from-nothing', starts.length > 0 && starts.every(line => / completed_chunks=0 /.test(line)), starts.at(-1))
+}
 async function rotatedWhileDown(ctx: Context) {
   await ctx.stop()
   const generation = (n: number) => `CREATE TABLE trail(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO trail VALUES(${n},'generation ${n}'),(${n + 10},'generation ${n}')`
@@ -169,6 +200,9 @@ export const fenceScenarios: Scenario[] = [
   { slug: 'recopy-altered-before-its-lock', area: 'schema', proxy: true, promise: 'crates/pintail-snapshot/src/lib.rs: a copy is of the table that was probed',
     seed: seeded("CREATE TABLE graded(id BIGINT,slot INT,grade ENUM('p','q') NOT NULL,a INT,b INT,PRIMARY KEY(id)); INSERT INTO graded VALUES(1,1,'p',1,2),(2,1,'q',3,4)"), run: alteredBeforeTheLock },
   { slug: 'new-table-altered-before-its-lock', area: 'schema', proxy: true, promise: 'crates/pintail-snapshot/src/lib.rs: a copy is of the table that was probed', run: newTableAlteredBeforeTheLock },
+  { slug: 'new-table-swapped-before-its-lock', area: 'schema', proxy: true, promise: 'crates/pintail-snapshot/src/lib.rs: a name read late is another table when the stream finds its rename', run: newTableSwappedBeforeTheLock },
+  ...(['database', 'new-table'] as const).map(form => ({ slug: `first-copy-of-a-${form}-swapped-while-down`, area: form === 'database' ? 'operator' as const : 'schema' as const, proxy: true,
+    promise: 'crates/pintail-snapshot/src/lib.rs: a copy taken up again does not mix two tables', run: (ctx: Context) => firstCopySwappedWhileDown(ctx, form) })),
   { slug: 'names-rotated-while-down', area: 'schema', seed: seeded(pair), promise: 'crates/pintail-cdc/src/fence.rs: a copy belongs to a name, and holds what the source did to that name', run: rotatedWhileDown },
   { slug: 'renumbered-binlogs-quiet-table', area: 'purge', promise: 'crates/pintail-cdc/src/fence.rs: a fence goes once the checkpoint has passed it', run: quietAcrossRenumbering },
 ]
