@@ -357,8 +357,46 @@ pub struct CdcResult {
     pub mutations: usize,
     /// Last durable position, including an unchanged initial position.
     pub checkpoint: CdcCheckpoint,
+    /// How far the stream got against its source.
+    pub stream: StreamOutcome,
     /// Populated stores in deterministic source-name order.
     pub targets: Vec<CdcTarget>,
+}
+
+/// Where a catch-up stood against the end of its source's log when it
+/// returned. Only the applied position compared with the end the source
+/// itself reported says so; how long the catch-up took does not.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Watermark {
+    /// The source was not asked, or did not answer.
+    #[default]
+    Unknown,
+    /// The source held more than was applied.
+    Behind {
+        /// How many transactions more, when both sides number them.
+        transactions: Option<u64>,
+    },
+    /// Everything the source held when it was asked had been applied.
+    Reached,
+}
+
+/// What a catch-up learned about its source.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamOutcome {
+    /// The applied position against the end of the source's log. Only a
+    /// followed catch-up asks the source for it.
+    pub watermark: Watermark,
+    /// When the source answered with an open stream, after its last failure
+    /// if this catch-up saw one.
+    pub answered_at: Option<Instant>,
+    /// When a [`Watermark::Reached`] was reached: the last write that got
+    /// the replica there, or the stream's opening when there was none.
+    pub reached_at: Option<Instant>,
+    /// The oldest a change was, by its own event timestamp and the source's
+    /// clock, when it became durable here. Event timestamps are whole
+    /// seconds, so this reads up to a second high. `None` when no
+    /// transaction was applied or the source's clock is not known.
+    pub lag: Option<Duration>,
 }
 
 /// CDC failure.
@@ -633,10 +671,11 @@ async fn run_cdc_inner(
     // Whether this cycle has looked for a failure an earlier one recorded,
     // and the source position at which that failure is lifted.
     let mut failure_checked = false;
-    let mut lift_failure_at: Option<(String, u64)> = None;
+    let mut lift_failure_at: Option<SourceLogEnd> = None;
     // Where the source's log ended when a followed window closed with the
     // stream still behind it: the catch-up reads on to there.
-    let mut follow_drain: Option<(String, u64)> = None;
+    let mut follow_drain: Option<SourceLogEnd> = None;
+    let mut observed = StreamObservation::default();
     let mut mutations = 0_usize;
     let mut events_read = 0_usize;
     let mut reconnect_attempts = 0_usize;
@@ -686,6 +725,7 @@ async fn run_cdc_inner(
                 let flushed: FlushedBatch = $flushed;
                 commits += flushed.transactions;
                 mutations += flushed.mutations;
+                observed.applied(flushed.oldest_event);
                 for index in flushed.passed_fences {
                     // The durable position is past the snapshot's; the
                     // fence has done its job across however many cycles
@@ -767,6 +807,9 @@ async fn run_cdc_inner(
         });
         let mut stream = match opened {
             Ok(stream) => {
+                if observed.answered_at.is_none() || reconnecting_since.is_some() {
+                    observed.answered_at = Some(Instant::now());
+                }
                 if let Some(since) = reconnecting_since.take() {
                     pintail_log::Report::recovered("cdc.reconnect", since.elapsed())
                         .hashed("database", database_id)
@@ -842,6 +885,13 @@ async fn run_cdc_inner(
         macro_rules! end_catch_up {
             () => {
                 close_stream(stream, database_id, options.stream_stall).await?;
+                // An operator who asked for the slot is not made to wait for
+                // an answer from the source.
+                if follow_until.is_some()
+                    && !options.stop.as_ref().is_some_and(CycleStop::requested)
+                {
+                    observed.end = source_log_end(pool, database_id, options.stream_stall).await;
+                }
                 pintail_log::log_debug!(
                     "cdc cycle done db={database_id} events={events_read} commits={commits} \
                      mutations={mutations} pos={}:{} {phases}",
@@ -853,6 +903,7 @@ async fn run_cdc_inner(
                     commits,
                     mutations,
                     &position,
+                    observed.outcome(&position, logged_position.max(position.pos)),
                     targets,
                     options.stop.as_ref(),
                     // Cut short by its budget or a stop: the source may
@@ -926,6 +977,9 @@ async fn run_cdc_inner(
                             let event_type = event.header().event_type_raw();
                             let logged = u64::from(event.header().log_pos());
                             let event_position = if logged > 0 { logged } else { logged_position };
+                            if logged > 0 {
+                                position.event_time = event.header().timestamp();
+                            }
                             if let Some(data) = self::event::decode_event(event)? {
                                 if opens_transaction(&data) {
                                     position.open = true;
@@ -1143,10 +1197,11 @@ async fn run_cdc_inner(
                                 source_log_end(pool, database_id, options.stream_stall).await;
                         }
                     }
-                    if lift_failure_at.as_ref().is_some_and(|(file, pos)| {
-                        (position.file.as_str(), position.pos) >= (file.as_str(), *pos)
+                    if lift_failure_at.as_ref().is_some_and(|end| {
+                        (position.file.as_str(), position.pos) >= (end.file.as_str(), end.pos)
                     }) {
                         lift_failure_at = None;
+                        observed.reached_at = Some(Instant::now());
                         match metadata.set_database_replication_state(
                             database_id,
                             "cdc",
@@ -1168,8 +1223,8 @@ async fn run_cdc_inner(
                         }
                     }
                 }
-                let owed = |end: &(String, u64)| {
-                    (position.file.as_str(), read_to) < (end.0.as_str(), end.1)
+                let owed = |end: &SourceLogEnd| {
+                    (position.file.as_str(), read_to) < (end.file.as_str(), end.pos)
                 };
                 let arrived = match follow_until {
                     // The window closed while the source held more than the
@@ -1193,8 +1248,8 @@ async fn run_cdc_inner(
                                      nothing arriving; the next cycle resumes from the \
                                      checkpoint",
                                     position.file,
-                                    follow_drain.as_ref().map_or("", |end| end.0.as_str()),
-                                    follow_drain.as_ref().map_or(0, |end| end.1),
+                                    follow_drain.as_ref().map_or("", |end| end.file.as_str()),
+                                    follow_drain.as_ref().map_or(0, |end| end.pos),
                                     options.stream_stall.as_millis()
                                 );
                                 None
@@ -1212,19 +1267,21 @@ async fn run_cdc_inner(
                             && !options.stop.as_ref().is_some_and(CycleStop::requested)
                             && let Some(end) =
                                 source_log_end(pool, database_id, options.stream_stall).await
-                            && owed(&end)
                         {
-                            FOLLOWS_EXTENDED.fetch_add(1, Ordering::Relaxed);
-                            pintail_log::log_debug!(
-                                "cdc db={database_id} window closed at {}:{read_to} with the \
-                                 source at {}:{}; reading on to it",
-                                position.file,
-                                end.0,
-                                end.1
-                            );
-                            follow_drain = Some(end);
-                            phases.read += waiting.elapsed();
-                            continue;
+                            observed.end = Some(end.clone());
+                            if owed(&end) {
+                                FOLLOWS_EXTENDED.fetch_add(1, Ordering::Relaxed);
+                                pintail_log::log_debug!(
+                                    "cdc db={database_id} window closed at {}:{read_to} with \
+                                     the source at {}:{}; reading on to it",
+                                    position.file,
+                                    end.file,
+                                    end.pos
+                                );
+                                follow_drain = Some(end);
+                                phases.read += waiting.elapsed();
+                                continue;
+                            }
                         }
                         ended
                     }
@@ -1273,6 +1330,7 @@ async fn run_cdc_inner(
                         commits,
                         mutations,
                         &position,
+                        observed.outcome(&position, read_to),
                         targets,
                         options.stop.as_ref(),
                         true,
@@ -1303,6 +1361,7 @@ async fn run_cdc_inner(
             // the file, not the stream's progress.
             if logged > 0 && !matches!(event_type, ROTATE_EVENT | FORMAT_DESCRIPTION_EVENT) {
                 logged_position = logged;
+                position.event_time = event.header().timestamp();
             }
             let event_position = if logged > 0 { logged } else { logged_position };
             let Some(data) = self::event::decode_event(&event)? else {
@@ -1340,6 +1399,8 @@ async fn run_cdc_inner(
                     if !rotate.is_fake() && !artificial {
                         position.file = sanitize_binlog_filename(&rotate.name())?;
                         position.pos = rotate.position();
+                        // Offsets count from the start of the new file.
+                        logged_position = position.pos;
                     } else if matches!(position.kind, PositionKind::MysqlGtid)
                         && !rotate.name().is_empty()
                     {
@@ -1829,6 +1890,7 @@ async fn run_cdc_inner(
             commits,
             mutations,
             &position,
+            observed.outcome(&position, logged_position.max(position.pos)),
             targets,
             options.stop.as_ref(),
             true,
@@ -3601,12 +3663,11 @@ async fn follow_ended(until: Instant, stop: Option<&CycleStop>) {
     }
 }
 
-/// The end of the source's log right now, as the file and position a stream
-/// reaches once it has read everything written so far. `None` when the
+/// The end of the source's log right now. `None` when the
 /// source does not say, or does not answer within `within`: a cycle on its
 /// stream waits on this, and a source that has stopped answering must not
 /// hold it there.
-async fn source_log_end(pool: &Pool, database_id: &str, within: Duration) -> Option<(String, u64)> {
+async fn source_log_end(pool: &Pool, database_id: &str, within: Duration) -> Option<SourceLogEnd> {
     if let Ok(end) = tokio::time::timeout(within, read_source_log_end(pool)).await {
         end
     } else {
@@ -3619,13 +3680,29 @@ async fn source_log_end(pool: &Pool, database_id: &str, within: Duration) -> Opt
     }
 }
 
-async fn read_source_log_end(pool: &Pool) -> Option<(String, u64)> {
+async fn read_source_log_end(pool: &Pool) -> Option<SourceLogEnd> {
     let mut connection = pool.get_conn().await.ok()?;
     for query in ["SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"] {
         if let Ok(Some(row)) = connection.query_first::<mysql_async::Row, _>(query).await {
             let file = row.get::<String, _>(0)?;
-            let position = row.get::<u64, _>(1)?;
-            return Some((file, position));
+            let pos = row.get::<u64, _>(1)?;
+            let gtid_set = row
+                .get::<Option<String>, _>(4)
+                .flatten()
+                .and_then(|set| MysqlGtidSet::parse(&set).ok())
+                .filter(|set| !set.is_empty());
+            let clock_offset_ms = connection
+                .query_first::<i64, _>("SELECT CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)")
+                .await
+                .ok()
+                .flatten()
+                .map(|source| source - Utc::now().timestamp_millis());
+            return Some(SourceLogEnd {
+                file,
+                pos,
+                gtid_set,
+                clock_offset_ms,
+            });
         }
     }
     None
@@ -4696,6 +4773,9 @@ struct ApplyBatch {
     bytes: usize,
     highest_version: Option<u64>,
     opened: Option<Instant>,
+    /// The earliest source timestamp among the closed transactions, in Unix
+    /// seconds.
+    oldest_event: Option<u32>,
     /// Where the last closed transaction ended: the position the batch's
     /// checkpoint records.
     file: String,
@@ -4977,8 +5057,90 @@ impl std::fmt::Display for PhaseTimes {
 struct FlushedBatch {
     transactions: usize,
     mutations: usize,
+    oldest_event: Option<u32>,
     checkpoint: CdcCheckpoint,
     passed_fences: BTreeSet<usize>,
+}
+
+/// The end of a source's log, as the source reported it.
+#[derive(Clone, Debug)]
+struct SourceLogEnd {
+    /// The file and position a stream reaches once it has read everything
+    /// written so far.
+    file: String,
+    pos: u64,
+    /// The transactions the source had executed, when it numbers them.
+    gtid_set: Option<MysqlGtidSet>,
+    /// The source's clock less this host's, in milliseconds.
+    clock_offset_ms: Option<i64>,
+}
+
+impl SourceLogEnd {
+    /// Whether a stream that has read to `read_to` in `position`'s file and
+    /// applied `position`'s transactions holds everything up to this end.
+    /// Either account is proof. The source reports the two a moment apart,
+    /// so under load the set can name a transaction past the position.
+    fn reached_by(&self, position: &StreamPosition, read_to: u64) -> bool {
+        // A log's number outgrows its zero padding, and only the longer
+        // name is then the later one.
+        let order = |file: &str, pos: u64| (file.len(), file.to_owned(), pos);
+        self.missing_transactions(position) == Some(0)
+            || (!position.file.is_empty()
+                && order(&position.file, read_to) >= order(&self.file, self.pos))
+    }
+
+    /// How many transactions `position` has not applied, when both name them.
+    fn missing_transactions(&self, position: &StreamPosition) -> Option<u64> {
+        Some(
+            self.gtid_set
+                .as_ref()?
+                .missing_from(position.gtid_set.as_ref()?),
+        )
+    }
+}
+
+/// What a running catch-up has seen of its source, for [`StreamOutcome`].
+#[derive(Default)]
+struct StreamObservation {
+    answered_at: Option<Instant>,
+    applied_at: Option<Instant>,
+    reached_at: Option<Instant>,
+    /// The oldest a change was when it became durable, by this host's clock,
+    /// in milliseconds.
+    age_ms: Option<i64>,
+    end: Option<SourceLogEnd>,
+}
+
+impl StreamObservation {
+    /// A batch became durable; its oldest transaction is from `oldest_event`.
+    fn applied(&mut self, oldest_event: Option<u32>) {
+        self.applied_at = Some(Instant::now());
+        if let Some(event) = oldest_event {
+            let age = Utc::now().timestamp_millis() - i64::from(event) * 1000;
+            self.age_ms = Some(self.age_ms.map_or(age, |oldest| oldest.max(age)));
+        }
+    }
+
+    fn outcome(&self, position: &StreamPosition, read_to: u64) -> StreamOutcome {
+        let watermark = match &self.end {
+            None => Watermark::Unknown,
+            Some(end) if end.reached_by(position, read_to) => Watermark::Reached,
+            Some(end) => Watermark::Behind {
+                transactions: end.missing_transactions(position),
+            },
+        };
+        let offset = self.end.as_ref().and_then(|end| end.clock_offset_ms);
+        StreamOutcome {
+            watermark,
+            answered_at: self.answered_at,
+            reached_at: (watermark == Watermark::Reached)
+                .then(|| self.reached_at.or(self.applied_at).or(self.answered_at))
+                .flatten(),
+            lag: self.age_ms.zip(offset).map(|(age, offset)| {
+                Duration::from_millis(u64::try_from(age.saturating_add(offset)).unwrap_or(0))
+            }),
+        }
+    }
 }
 
 /// The version floor a stream starts from.
@@ -5111,6 +5273,11 @@ fn seal_transaction(
     batch.pos = position.pos;
     batch.transactions += 1;
     batch.opened.get_or_insert_with(Instant::now);
+    if position.event_time > 0 {
+        batch.oldest_event = Some(batch.oldest_event.map_or(position.event_time, |oldest| {
+            oldest.min(position.event_time)
+        }));
+    }
     batch.passed_fences.append(&mut pending.passed_fences);
     *pending = PendingTransaction::default();
     Ok(())
@@ -5291,6 +5458,7 @@ fn flush_batch(
     let flushed = FlushedBatch {
         transactions: batch.transactions,
         mutations: batch.mutations,
+        oldest_event: batch.oldest_event,
         checkpoint,
         passed_fences: std::mem::take(&mut batch.passed_fences),
     };
@@ -5420,10 +5588,12 @@ fn upgrade_targets(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_result(
     commits: usize,
     mutations: usize,
     position: &StreamPosition,
+    stream: StreamOutcome,
     mut targets: Vec<CdcTarget>,
     stop: Option<&CycleStop>,
     caught_up: bool,
@@ -5435,6 +5605,7 @@ fn finish_result(
         commits,
         mutations,
         checkpoint: position.checkpoint()?,
+        stream,
         targets,
     })
 }
@@ -5502,6 +5673,8 @@ struct GtidIdentity {
 
 #[derive(Clone)]
 struct StreamPosition {
+    /// The last event's source timestamp, in Unix seconds; 0 before one.
+    event_time: u32,
     kind: PositionKind,
     gtid_set: Option<MysqlGtidSet>,
     pending_gtid: Option<GtidIdentity>,
@@ -5561,6 +5734,7 @@ impl StreamPosition {
                 )?),
                 pending_gtid: None,
                 open: false,
+                event_time: 0,
                 file: checkpoint.binlog_file.unwrap_or_default(),
                 pos: checkpoint.binlog_pos.unwrap_or(4),
                 floor: 0,
@@ -5572,6 +5746,7 @@ impl StreamPosition {
                 gtid_set: None,
                 pending_gtid: None,
                 open: false,
+                event_time: 0,
                 file: checkpoint.binlog_file.ok_or_else(|| {
                     CdcError::InvalidCheckpoint(
                         "file/position checkpoint is missing its file".to_owned(),
@@ -5779,6 +5954,61 @@ fn generated_server_id(database_id: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_watermark_is_the_sources_end_not_the_cycles_length() {
+        use super::{SourceLogEnd, StreamObservation, Watermark};
+        const SERVER: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let position = |kind: &str, file: &str, set: &str| {
+            super::StreamPosition::from_checkpoint(
+                super::SnapshotCheckpointRecord {
+                    kind: kind.to_owned(),
+                    gtid_set: Some(format!("{SERVER}:{set}")),
+                    binlog_file: Some(file.to_owned()),
+                    binlog_pos: Some(500),
+                },
+                super::SourceFlavor::Mysql,
+            )
+            .expect("position")
+        };
+        let end = |file: &str, pos, set: &str| SourceLogEnd {
+            file: file.to_owned(),
+            pos,
+            gtid_set: super::MysqlGtidSet::parse(&format!("{SERVER}:{set}")).ok(),
+            clock_offset_ms: Some(2_000),
+        };
+        let gtid = position("gtid", "mysql-bin.000009", "1-50");
+        // A source whose files were renumbered is still read to its end.
+        assert!(end("mysql-bin.000012", 900, "1-50").reached_by(&gtid, 500));
+        // The set was read a moment after the position it goes with.
+        assert!(end("mysql-bin.000009", 500, "1-51").reached_by(&gtid, 500));
+        assert!(!end("mysql-bin.000009", 900, "1-60").reached_by(&gtid, 500));
+        let files = position("filepos", "mysql-bin.999999", "1-50");
+        assert!(end("mysql-bin.999999", 500, "1-60").reached_by(&files, 500));
+        assert!(!end("mysql-bin.1000000", 4, "1-60").reached_by(&files, 500));
+
+        let mut observed = StreamObservation::default();
+        assert_eq!(
+            observed.outcome(&gtid, 500),
+            super::StreamOutcome::default(),
+            "a source that was not asked proves nothing"
+        );
+        observed.end = Some(end("mysql-bin.000009", 900, "1-60"));
+        let outcome = observed.outcome(&gtid, 500);
+        assert_eq!(
+            outcome.watermark,
+            Watermark::Behind {
+                transactions: Some(10)
+            }
+        );
+        assert_eq!(outcome.lag, None, "nothing was applied");
+        // Applied ten seconds after it was written, on a source whose clock
+        // runs two seconds ahead of this one.
+        let written = u32::try_from(chrono::Utc::now().timestamp() - 10).expect("a u32 time");
+        observed.applied(Some(written));
+        let lag = observed.outcome(&gtid, 500).lag.expect("a lag").as_secs();
+        assert!((12..=14).contains(&lag), "{lag}");
+    }
 
     #[test]
     fn an_unreadable_create_still_names_its_table() {

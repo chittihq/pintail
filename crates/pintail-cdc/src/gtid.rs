@@ -75,6 +75,31 @@ impl MysqlGtidSet {
             .collect()
     }
 
+    /// How many transactions `self` names that `applied` does not.
+    pub(crate) fn missing_from(&self, applied: &Self) -> u64 {
+        self.entries
+            .iter()
+            .map(|(key, wanted)| {
+                let held = applied.entries.get(key).map_or(&[][..], Vec::as_slice);
+                wanted
+                    .iter()
+                    .map(|&(start, end)| {
+                        let covered = held
+                            .iter()
+                            .filter(|&&(from, to)| from <= end && to >= start)
+                            .map(|&(from, to)| to.min(end) - from.max(start) + 1)
+                            .sum::<u64>();
+                        end - start + 1 - covered
+                    })
+                    .fold(0, u64::saturating_add)
+            })
+            .fold(0, u64::saturating_add)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn insert_interval(&mut self, key: &str, start: u64, end: u64) {
         let intervals = self.entries.entry(key.to_owned()).or_default();
         intervals.push((start, end));
@@ -164,5 +189,20 @@ mod tests {
              bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb:blue:7"
         );
         assert_eq!(set.to_sids().expect("wire SIDs").len(), 2);
+    }
+
+    #[test]
+    fn counts_the_transactions_a_replica_has_not_applied() {
+        let source = MysqlGtidSet::parse(
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-100,\n\
+             bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb:5-7",
+        )
+        .expect("parse GTID set");
+        let applied = MysqlGtidSet::parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-40:50-60:90-200")
+            .expect("parse GTID set");
+        // 41-49, 61-89, and all three of the other server's.
+        assert_eq!(source.missing_from(&applied), 9 + 29 + 3);
+        assert_eq!(source.missing_from(&source), 0);
+        assert_eq!(MysqlGtidSet::default().missing_from(&applied), 0);
     }
 }

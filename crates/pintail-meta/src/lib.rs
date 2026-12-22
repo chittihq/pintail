@@ -1124,6 +1124,24 @@ impl MetaStore {
         Ok(())
     }
 
+    /// When the database's replication checkpoint was last written, as an
+    /// RFC 3339 time: a change-capture batch, a polling pass's table, or the
+    /// copy that started either.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the checkpoint cannot be read.
+    pub fn checkpoint_updated_at(&self, database_id: &str) -> Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT updated_at FROM checkpoints WHERE db_id = ?1",
+                [database_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to read the checkpoint's time")
+    }
+
     /// Returns the snapshot-to-stream handoff position, when initialized.
     ///
     /// # Errors
