@@ -14,6 +14,21 @@ async function post(ctx: Context, suffix: string) {
 }
 /** docs/limitations.md:245 and :473; supervisor.rs:48: explicit repair is separate from automatic recovery. */
 export const operatorScenarios: Scenario[] = [
+  { slug:'operator-paused-table-is-stale',area:'operator',promise:'crates/pintail-api/src/outage.rs: a paused table that missed writes is incomplete',run:async ctx=>{
+    const standing = async () => (await ctx.status() as unknown as { replication: { caught_up: boolean; watermark: string; incomplete_tables: number; paused_tables: number } }).replication
+    await post(ctx,'/tables/ledger/pause')
+    const before = ctx.commits
+    await until('writes pass the paused table over',async()=>ctx.commits>before+20)
+    await until('a cycle reaches the end of the log around the paused table',async()=>{
+      const now=await standing(); return now.paused_tables===1&&now.watermark==='reached' })
+    const now = await standing()
+    ctx.check('operator:paused-table-is-incomplete',now.incomplete_tables===1&&!now.caught_up,JSON.stringify(now))
+    await post(ctx,'/tables/ledger/resume')
+    await ctx.stopChurn()
+    await ctx.converge('resumed')
+    await until('caught up once the table is recopied',async()=>(await standing()).caught_up)
+    await ctx.startChurn()
+  } },
   { slug:'operator-poll-keyless-schema-quarantine',area:'operator',mode:'polling',promise:'crates/pintail-api/src/supervisor.rs: quarantine contains schema drift to one table',run:async ctx=>{
     await operatorApi(ctx,ctx.path,{method:'PUT',body:{name:ctx.schema,mode:'polling',keyless_policy:'quarantine',poll_interval_seconds:1,reconcile_interval_seconds:5}})
     await ctx.sql('ALTER TABLE audit MODIFY payload VARCHAR(128)')

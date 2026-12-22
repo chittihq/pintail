@@ -375,6 +375,9 @@ the pass.
 | `outage-repeated` | churn | three outages of 15 s, 10 s apart | each recovers; `sync_runs` shows a bounded number of failed runs (assert the count against the policy once written); exact |
 | `outage-then-quarantine` | churn | source unreachable, then the first batch fails in one table's storage | the recovery says `caught_up=false` with one incomplete table, the run is an error, and `replication.caught_up` follows only the recopy; exact |
 | `outage-idle-source` | none | source unreachable 12 s | the outage is measured and no replication lag is reported; exact |
+| `poll-delete-before-reconcile` | none | a row under a cursor table's boundary is deleted between two reconciliations | while the mirror still serves the row, no pass is reported as caught up; exact |
+| `cdc-cascade-awaiting-repair` | none | a parent row whose children cascade is deleted | while the mirror still serves the children, the database is not caught up; exact |
+| `operator-paused-table-is-stale` | churn | a table is paused under writes, then resumed | the table counts as incomplete until it is recopied; exact |
 | `outage-large-backlog` | churn | source unreachable while 3,000 transactions of 200 rows are written, cycles cut to 100 ms | the first recovered cycle reports the backlog and the lag, `replication.caught_up` the whole catch-up; exact |
 
 The pause/disconnect target is always the run's own container name.

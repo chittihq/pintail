@@ -38,7 +38,45 @@ export async function metadataError(ctx: Context) {
   ctx.check('metadata:retries-without-restart', ctx.alive && ctx.restartCount === generation)
 }
 
+/**
+ * MySQL deletes the children of a cascade without a row event. Between the
+ * parent's delete and the child's repair pass the mirror serves rows the
+ * source no longer has, and it knows: the parent's key is queued.
+ */
+async function cascadeAwaitingRepair(ctx: Context) {
+  await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16));
+    CREATE TABLE basket_lines(id BIGINT PRIMARY KEY, basket_id BIGINT NOT NULL, KEY(basket_id),
+      CONSTRAINT line_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE)`)
+  await ctx.stopChurn()
+  await ctx.converge('cascade-tables')
+  interface Standing { caught_up: boolean; pending_repair_tables?: number; incomplete_tables: number }
+  const swept = () => ctx.pollStates().find(s => s.table_name === 'basket_lines')?.last_reconcile_at
+  const held = async (table: string, id: number) => (await ctx.replicaRows(`SELECT id FROM ${table} WHERE id=${id}`)).length === 1
+  let witnesses = 0
+  const wrong: string[] = []
+  for (let id = 1; id <= 6 && !witnesses && !wrong.length; id++) {
+    await ctx.sql(`INSERT INTO baskets VALUES(${id},'b'); INSERT INTO basket_lines VALUES(${id},${id})`)
+    await until('lines mirrored', async () => await held('basket_lines', id))
+    const before = swept()
+    await until('a repair pass just ended', async () => swept() !== before)
+    await ctx.sql(`DELETE FROM baskets WHERE id=${id}`)
+    await until('parent delete applied', async () => !await held('baskets', id))
+    // The cycle that applied the delete reports itself when it ends.
+    while (await held('basket_lines', id)) {
+      const { replication } = await ctx.status() as unknown as { replication: Standing }
+      if (await held('basket_lines', id)) { witnesses++; if (replication.caught_up) wrong.push(JSON.stringify(replication)) }
+      await Bun.sleep(50)
+    }
+  }
+  ctx.check('cascade:stale-child-witnessed', witnesses > 0, `${witnesses} samples`)
+  ctx.check('cascade:stale-child-is-not-caught-up', wrong.length === 0, `${wrong.length}/${witnesses}: ${wrong[0] ?? ''}`)
+  await until('caught up once the repair has run', async () =>
+    (await ctx.status() as unknown as { replication: Standing }).replication.caught_up)
+  await ctx.startChurn()
+}
+
 export const cdcScenarios: Scenario[] = [
+  { slug: 'cdc-cascade-awaiting-repair', area: 'cdc', promise: 'crates/pintail-api/src/outage.rs: queued cascade repairs are outstanding', run: cascadeAwaitingRepair },
   ...['cdc.after_ingest', 'cdc.after_first_table_sync', 'cdc.before_checkpoint_commit', 'cdc.after_checkpoint_commit', 'store.wal.before_sync'].map(site => ({
     slug: site === 'store.wal.before_sync' ? 'cdc-wal-before-sync' : site.replaceAll('.', '-').replaceAll('_', '-'),
     area: 'cdc' as const, promise: 'crates/pintail-cdc/src/lib.rs: crate durability contract',
