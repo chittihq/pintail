@@ -121,6 +121,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A prepared statement whose LIMIT or OFFSET parameter is bound as text
   pages as in MySQL instead of failing with "invalid LIMIT value". `EXECUTE
   ... USING` with a string variable there is refused, as MySQL refuses it.
+- A column change read after the source has moved on, because the mirror was
+  stopped or behind, could store a row's values in the wrong columns without
+  an error: a `MODIFY`, `CHANGE` or `RENAME COLUMN` followed by a reorder,
+  or by a drop and an add. It is now adopted in place only when the table's
+  columns are still where the statement left them, and copied again
+  otherwise. On MariaDB a DECIMAL narrowed and widened back is noticed too.
+- Renaming a key or indexed column copies the table again instead of failing
+  its reads, and swapping two names in one `RENAME COLUMN` no longer stops
+  the database's stream.
 - A column renamed with `CHANGE old new <definition>`, alone or beside
   other column changes, is adopted in place instead of recopying the table;
   an ENUM redeclared as VARCHAR or TEXT that holds every member is adopted
