@@ -67,6 +67,34 @@ export const operatorScenarios: Scenario[] = [
     ctx.check('operator:moved-child-is-fetched',(await ctx.replicaRows('SELECT tag FROM basket_tags WHERE basket_id=5')).length===1)
     await ctx.startChurn()
   } },
+  { slug:'operator-killed-child-compare-is-owed',area:'operator',promise:'crates/pintail-poll/src/cascade.rs: a full compare of a child stays queued until it has ended',run:async ctx=>{
+    const rows = 200_000
+    await ctx.sql(`CREATE TABLE baskets(id BIGINT PRIMARY KEY, label VARCHAR(16)); INSERT INTO baskets VALUES(1,'a'),(2,'b');
+      CREATE TABLE basket_tags(basket_id BIGINT NOT NULL, n INT NOT NULL, tag VARCHAR(16), PRIMARY KEY(basket_id,n),
+        CONSTRAINT tag_basket FOREIGN KEY(basket_id) REFERENCES baskets(id) ON DELETE CASCADE ON UPDATE CASCADE);
+      INSERT INTO basket_tags WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM d WHERE n<9)
+        SELECT 1,a.n+10*b.n+100*c.n+1000*e.n+10000*f.n+100000*g.n,'tag' FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d e CROSS JOIN d f CROSS JOIN d g
+        WHERE a.n+10*b.n+100*c.n+1000*e.n+10000*f.n+100000*g.n < ${rows - 2};
+      INSERT INTO basket_tags VALUES(2,1,'moved'),(2,2,'moved')`)
+    await ctx.stopChurn()
+    const tags = async (where: string) => Number((await ctx.replicaRows(`SELECT COUNT(*) FROM basket_tags WHERE ${where}`).catch(() => [[-1]]))[0]?.[0])
+    await until('the child is mirrored',async()=>await tags('basket_id>0')===rows)
+    // The key moves between the stream's position and the parent's copy.
+    await ctx.sql('LOCK TABLES baskets WRITE, basket_tags WRITE')
+    await post(ctx,'/tables/baskets/resync')
+    await ctx.sql('UPDATE baskets SET id=5 WHERE id=2; UNLOCK TABLES')
+    const started = /table=basket_tags compares up to/, ended = /table=basket_tags compared \d+ rows/
+    const deadline = Date.now() + 60_000
+    while (!ctx.logLines(started).length && Date.now() < deadline) await Bun.sleep(2)
+    // SIGKILL: it had begun, and had not ended.
+    await ctx.stop()
+    ctx.check('operator:killed-in-the-compare',ctx.logLines(started).length>0&&ctx.logLines(ended).length===0)
+    await ctx.start()
+    await until('the compare has ended in the next process',async()=>ctx.logLines(ended).length>0).catch(()=>{})
+    ctx.check('operator:compare-was-still-owed',ctx.logLines(ended).length>0)
+    ctx.check('operator:moved-rows-are-here',await tags('basket_id=5')===2&&await tags('basket_id=2')===0&&await tags('basket_id>0')===rows)
+    await ctx.startChurn()
+  } },
   { slug:'operator-poll-keyless-schema-quarantine',area:'operator',mode:'polling',promise:'crates/pintail-api/src/supervisor.rs: quarantine contains schema drift to one table',run:async ctx=>{
     await operatorApi(ctx,ctx.path,{method:'PUT',body:{name:ctx.schema,mode:'polling',keyless_policy:'quarantine',poll_interval_seconds:1,reconcile_interval_seconds:5}})
     await ctx.sql('ALTER TABLE audit MODIFY payload VARCHAR(128)')
