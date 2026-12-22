@@ -79,7 +79,7 @@ use pintail_types::{DataType, Value};
 
 use super::join::{
     JoinHashKey, PROBE_PREFETCH_BUILD_RATIO, PROBE_PREFETCH_ROWS, RangeCounter, RangeKey,
-    normalized_join_key, probe_key_set,
+    compacted, normalized_join_key, probe_key_set,
 };
 use super::order::integer_type;
 use super::plain::{expression_is_plain, plan_is_plain, plan_is_redone};
@@ -163,7 +163,7 @@ struct Scanned {
 }
 
 /// What reading `plan`, a table under filters, scans at most: the rows of
-/// the snapshot, or as many as the integers its key is compared with.
+/// the snapshot, or those around the integers the scan finds by its key.
 fn rows_scanned(plan: &PhysicalPlan, provider: &dyn ScanProvider) -> Option<Scanned> {
     let mut conjuncts = Vec::new();
     let mut plan = plan;
@@ -184,9 +184,10 @@ fn rows_scanned(plan: &PhysicalPlan, provider: &dyn ScanProvider) -> Option<Scan
     };
     conjuncts.extend(&scan.predicates);
     let rows = provider.rows_at_most(scan.table.database_id, scan.table.table_id)?;
-    let named = conjuncts
+    let named = scan
+        .predicates
         .iter()
-        .filter_map(|conjunct| key_values(scan, conjunct))
+        .filter_map(|predicate| key_rows(scan, predicate))
         .min();
     let others = scan
         .table
@@ -204,34 +205,42 @@ fn rows_scanned(plan: &PhysicalPlan, provider: &dyn ScanProvider) -> Option<Scan
     })
 }
 
-/// How many integers `predicate` compares the scanned table's own key with,
-/// which is as many rows as it can pass. A key is compared with a number of
-/// another type, or with text, as a double, and doubles stand for more than
-/// one large integer each.
-fn key_values(scan: &Scan, predicate: &BoundExpr) -> Option<u64> {
+/// The most rows a scan reads for a `predicate` that compares its table's
+/// own key with integers. A key is compared with a number of another type,
+/// or with text, as a double, and doubles stand for more than one large
+/// integer each.
+fn key_rows(scan: &Scan, predicate: &BoundExpr) -> Option<u64> {
     let is_key = |expression: &BoundExpr| super::key_lookup::found_by_key(scan, expression);
-    let is_integer = |expression: &BoundExpr| {
-        matches!(
-            expression.kind,
-            BoundExprKind::Literal(Value::Int64(_) | Value::UInt64(_))
-        )
+    let integer = |expression: &BoundExpr| match &expression.kind {
+        BoundExprKind::Literal(value) => super::key_lookup::integer_key(value),
+        _ => None,
     };
-    match &predicate.kind {
+    let (key, values) = match &predicate.kind {
         BoundExprKind::Binary {
             op: BinaryOp::Equal,
             left,
             right,
-        } => ((is_key(left) && is_integer(right)) || (is_key(right) && is_integer(left)))
-            .then_some(1),
+        } => {
+            let (key, value) = if is_key(left) {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            (&**key, vec![integer(value)?])
+        }
         BoundExprKind::Scalar {
             function: ScalarFunction::InList { negated: false },
             args,
         } => {
             let (key, values) = args.split_first()?;
-            (is_key(key) && values.iter().all(is_integer)).then_some(values.len() as u64)
+            (key, values.iter().map(integer).collect::<Option<_>>()?)
         }
-        _ => None,
+        _ => return None,
+    };
+    if !is_key(key) {
+        return None;
     }
+    super::points::rows_read(values, super::key_lookup::unsigned_type(key.data_type))
 }
 
 /// Whether the left side may be looked at before the right one is read:
@@ -621,16 +630,20 @@ impl Drop for Ahead<'_> {
 /// Reads the left side to its end and gives its rows and their keys, where
 /// both fit and there are few enough of them to leave out much of a right
 /// side of `build_estimate` rows. Else all that was read is let go, with
-/// its charges and warnings, and the side is to be built anew.
+/// its charges and warnings, and the side is to be built anew. `built` is
+/// what building it was charged: a scan can hold its rows from then on.
 fn look<'a>(
     left: &mut PullOperator,
     key: &CompiledExpr,
     mode: JoinKeyMode,
     counts: usize,
     build_estimate: Option<u64>,
+    built: usize,
     memory: &'a MemoryTracker,
 ) -> Result<Option<(Ahead<'a>, HashSet<JoinHashKey>)>, ExecError> {
-    let before = memory.held_by_operators();
+    let before = memory.held_by_operators().saturating_sub(built);
+    // All the left side has been charged for, whatever it was for.
+    let charged = || memory.held_by_operators().saturating_sub(before);
     let warnings = super::StatementWarnings::held();
     let mut read = || -> Result<Option<_>, ExecError> {
         let ceiling = memory.limit() / LOOK_MEMORY_SHARE;
@@ -655,13 +668,18 @@ fn look<'a>(
                     return Ok(None);
                 }
             }
+            // Nor are the rows a filter turned away to be held with them.
+            let batch = compacted(batch)?;
             let bytes = batch.estimated_bytes();
             memory.reserve(bytes)?;
             batches.push_back((batch, bytes));
+            if charged() > ceiling {
+                return Ok(None);
+            }
         }
         let mut reserved = 0;
         let keys = probe_key_set(&batches, key, mode, &mut reserved, memory)?;
-        Ok(Some((batches, keys, reserved)))
+        Ok((charged() <= ceiling).then_some((batches, keys, reserved)))
     };
     match read() {
         Ok(Some((batches, keys, reserved))) => {
@@ -679,7 +697,7 @@ fn look<'a>(
         Err(error) => return Err(error),
     }
     *left = PullOperator::Empty;
-    memory.release(memory.held_by_operators().saturating_sub(before));
+    memory.release(charged());
     warnings.restore();
     crate::counters::count(|counters| {
         counters.counted_join_looks_dropped = counters.counted_join_looks_dropped.saturating_add(1);
@@ -1046,8 +1064,10 @@ fn attempt(
     if !sides_are(input, plan_is_plain) {
         given_up(memory).push(input.clone());
     }
+    let before_left = memory.held_by_operators();
     let (mut left, left_columns) =
         sides.watch(|| build_operator((**left).clone(), provider, memory, collation))?;
+    let left_built = memory.held_by_operators().saturating_sub(before_left);
     let (mut right, right_columns) =
         sides.watch(|| build_operator((**right).clone(), provider, memory, collation))?;
     if !reads_sides_apart(group_by, aggregates, &left_columns, &right_columns) {
@@ -1200,6 +1220,7 @@ fn attempt(
                 mode,
                 pairings.len(),
                 *build_estimate,
+                left_built,
                 memory,
             )?;
             if looked.is_none() {
@@ -1473,6 +1494,17 @@ mod tests {
         estimate: u64,
         test: impl Fn(PhysicalPlan, &SnapshotScanProvider<'_>) -> T,
     ) -> T {
+        with_provider(sql, estimate, false, test)
+    }
+
+    /// The same, over a table that may have a second `unique` key to keep:
+    /// opening a scan of it reads its rows and charges for them.
+    fn with_provider<T>(
+        sql: &str,
+        estimate: u64,
+        unique: bool,
+        test: impl Fn(PhysicalPlan, &SnapshotScanProvider<'_>) -> T,
+    ) -> T {
         let directory = tempfile::tempdir().expect("directory");
         let options = StoreOptions {
             block_rows: 256,
@@ -1515,9 +1547,14 @@ mod tests {
                 DatabaseEntry::new(DatabaseId::new(1), "app", [entry]).expect("database")
             ])
             .expect("catalog");
-        let provider =
+        let mut provider =
             SnapshotScanProvider::new([(DatabaseId::new(1), TableId::new(1), &snapshot)])
                 .expect("provider");
+        if unique {
+            provider
+                .enable_unique_visibility_policy(DatabaseId::new(1), TableId::new(1), vec![vec![4]])
+                .expect("policy");
+        }
         let bound = Binder::new(&catalog, Some("app"))
             .bind(&parse_statement(sql).expect("parse"))
             .unwrap_or_else(|error| panic!("bind {sql}: {error}"));
@@ -1839,12 +1876,22 @@ mod tests {
         assert_eq!(of("a.id = 7"), [(1, false), all]);
         // Bound as the integer it is written as.
         assert_eq!(of("a.id = '7'"), [(1, false), all]);
-        assert_eq!(of("a.id IN (2, 8, 9) AND a.few = 1"), [(3, false), all]);
+        // The rows of a run are read with those between its keys.
+        assert_eq!(of("a.id IN (2, 8, 9) AND a.few = 1"), [(8, false), all]);
+        assert_eq!(of("a.id IN (2, 5000)"), [(2, false), all]);
+        // More runs than are read one at a time are read as one span.
+        let scattered = |keys: u64| {
+            let keys = (0..keys).map(|key| (300 * key).to_string());
+            format!("a.id IN ({})", keys.collect::<Vec<_>>().join(", "))
+        };
+        assert_eq!(of(&scattered(64))[0], (64, false));
+        assert_eq!(of(&scattered(65)), [all, all]);
         // The key is read, and how many rows that leaves is not known. A
         // double, or text read as one, stands for many large integers.
         for filter in [
             "a.id > 7",
             "a.id NOT IN (2, 8)",
+            "a.id IN (2, -8)",
             "a.id = 7e0",
             "a.id IN (2, '8')",
             "(a.id = 7 OR a.few = 1)",
@@ -1857,6 +1904,182 @@ mod tests {
         for left in [joined, grouped] {
             assert_eq!(scans(left, whole), None, "{left}");
         }
+    }
+
+    /// A provider that knows how many rows table 1 and any other hold.
+    struct Sized(u64, u64);
+
+    impl crate::ScanProvider for Sized {
+        fn open_scan(
+            &self,
+            _: &super::Scan,
+            _: usize,
+        ) -> Result<Box<dyn crate::BatchStream>, super::ExecError> {
+            unreachable!("nothing is read")
+        }
+
+        fn rows_at_most(&self, _: DatabaseId, table: TableId) -> Option<u64> {
+            Some(if table == TableId::new(1) {
+                self.0
+            } else {
+                self.1
+            })
+        }
+    }
+
+    /// A left table may be looked at up to a quarter of the right one's
+    /// rows, and up to 65,536 whatever that has.
+    #[test]
+    fn a_large_left_table_is_not_looked_at() {
+        let looks = |on: &str, left_rows: u64, right_rows: u64| {
+            let sql = format!(
+                "SELECT a.pair, COUNT(b.few) FROM readings a LEFT JOIN readings b \
+                 ON a.pair = b.pair {on} GROUP BY a.pair"
+            );
+            with_plan(&sql, 1, |mut plan, _| {
+                let PhysicalPlan::HashAggregate { input, .. } = aggregate(&mut plan) else {
+                    unreachable!("an aggregate was found")
+                };
+                let PhysicalPlan::HashJoin { left, right, .. } = &mut **input else {
+                    unreachable!("a hash join was found")
+                };
+                let mut table = &mut **right;
+                while let PhysicalPlan::Filter { input, .. } | PhysicalPlan::Project { input, .. } =
+                    table
+                {
+                    table = input;
+                }
+                let PhysicalPlan::Scan(scan) = table else {
+                    unreachable!("a table was joined")
+                };
+                scan.table.table_id = TableId::new(2);
+                super::may_look(left, right, &Sized(left_rows, right_rows))
+            })
+        };
+        assert!(looks("", 65_536, 10));
+        assert!(!looks("", 65_537, 10));
+        assert!(!looks("", 65_537, 262_144));
+        assert!(looks("", 1_000_000, 4_000_000));
+        assert!(!looks("", 1_000_001, 4_000_000));
+        // A filter on the right table's key can leave little of it to read.
+        assert!(!looks("AND b.id > 7", 1_000_000, 4_000_000));
+        assert!(!looks("AND b.id IN (1, 2)", 1_000_000, 4_000_000));
+        assert!(looks("AND b.id > 7", 65_536, 4_000_000));
+        // A few ids of the largest table.
+        assert!(looks("WHERE a.id IN (2, 8)", 50_000_000, 10));
+    }
+
+    /// What is charged after a count is what its rows take, whether the
+    /// look at the left side was kept, dropped or never taken; also where
+    /// opening a scan reads the table and charges for it.
+    #[test]
+    fn a_look_leaves_no_charge_behind() {
+        for unique in [false, true] {
+            for (key, estimate, dropped) in [
+                ("b.few", 100 * ROWS, 0),
+                ("b.few", 3 * ROWS, 1),
+                ("b.few + 0", 100 * ROWS, 0),
+            ] {
+                let sql = format!(
+                    "SELECT a.id, a.note, COUNT(b.id) FROM readings a LEFT JOIN readings b \
+                     ON a.few = {key} WHERE a.note + 0 >= 0 GROUP BY a.id, a.note"
+                );
+                with_provider(&sql, estimate, unique, |mut plan, provider| {
+                    let PhysicalPlan::HashAggregate {
+                        input,
+                        group_by,
+                        aggregates,
+                    } = aggregate(&mut plan)
+                    else {
+                        unreachable!("an aggregate was found")
+                    };
+                    let built = {
+                        let memory = MemoryTracker::new(1 << 28);
+                        let PhysicalPlan::HashJoin { left, right, .. } = &**input else {
+                            unreachable!("a hash join was found")
+                        };
+                        for side in [left, right] {
+                            let _ = super::build_operator(
+                                (**side).clone(),
+                                provider,
+                                &memory,
+                                Collation::default(),
+                            )
+                            .expect("builds");
+                        }
+                        memory.used()
+                    };
+                    let memory = MemoryTracker::new(1 << 28);
+                    let _ = crate::take_session_conversion_warnings();
+                    let _ = take_exec_counters();
+                    let counted = super::plan(
+                        input,
+                        group_by,
+                        aggregates,
+                        provider,
+                        &memory,
+                        Collation::default(),
+                    )
+                    .expect("runs")
+                    .expect("counted");
+                    assert_eq!(take_exec_counters().counted_join_looks_dropped, dropped);
+                    let super::PullOperator::Rows { rows, .. } = &counted.input else {
+                        panic!("the counts are rows")
+                    };
+                    let bytes = rows
+                        .iter()
+                        .map(|row| super::estimated_row_payload_bytes(row))
+                        .sum::<usize>();
+                    let used = memory.used();
+                    assert!(
+                        (bytes..=bytes + built).contains(&used),
+                        "{sql}: {used} for {bytes} and {built}"
+                    );
+                    // Every note warns once, however often it was read.
+                    assert_eq!(crate::take_session_conversion_warnings().1, ROWS, "{sql}");
+                });
+            }
+        }
+    }
+
+    /// The rows a filter turned away are not held with those it passed.
+    #[test]
+    fn a_look_holds_only_the_rows_that_pass() {
+        let row = |id: u64| {
+            vec![
+                Stored::UInt64(id),
+                Stored::Int64(i64::from(id.is_multiple_of(100))),
+                Stored::Utf8("x".repeat(1_000)),
+            ]
+        };
+        let memory = MemoryTracker::new(32 << 20);
+        let mode = super::hash_join_key_mode(
+            Some(DataType::UInt64),
+            Some(DataType::UInt64),
+            Collation::default(),
+        )
+        .expect("integers");
+        let left = |rows: u64, every: bool| super::PullOperator::Filter {
+            input: Box::new(super::PullOperator::Rows {
+                rows: (0..rows).map(row).collect(),
+                cursor: 0,
+                column_types: vec![DataType::UInt64, DataType::Int64, DataType::Utf8],
+            }),
+            predicate: super::CompiledExpr::Column(usize::from(!every)),
+            storage: false,
+        };
+        let look = |mut left: super::PullOperator| {
+            let used = memory.used();
+            let key = super::CompiledExpr::Column(0);
+            let looked = super::look(&mut left, &key, mode, 1, None, 0, &memory).expect("reads");
+            let held = memory.used() - used;
+            looked.map(|(_, keys)| (keys.len(), held))
+        };
+        // Four megabytes are read; forty rows of them are held.
+        let (keys, held) = look(left(4_000, false)).expect("held");
+        assert_eq!(keys, 40);
+        assert!(held < 200_000, "{held}");
+        assert!(look(left(4_000, true)).is_none());
     }
 
     /// A row whose key is NULL pairs with nothing and is not one of those

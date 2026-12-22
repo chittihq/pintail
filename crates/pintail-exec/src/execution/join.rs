@@ -1238,7 +1238,7 @@ const INITIAL_BUCKET_BYTES: usize = INITIAL_BUCKET_ROWS * size_of::<BuildRow>();
 /// `batch` as a batch of only its selected rows, when its selection leaves
 /// most of its rows out. A build keeps the batches its rows are in, so a
 /// batch a filter thinned would otherwise hold the rows the filter dropped.
-fn compacted(batch: RecordBatch) -> Result<RecordBatch, ExecError> {
+pub(super) fn compacted(batch: RecordBatch) -> Result<RecordBatch, ExecError> {
     if batch.visible_row_count().saturating_mul(2) >= batch.row_count() {
         return Ok(batch);
     }

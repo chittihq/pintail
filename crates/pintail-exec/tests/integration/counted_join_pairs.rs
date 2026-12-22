@@ -1051,9 +1051,17 @@ fn point_row(point: &Point, version: u64, deleted: bool) -> StoredRow {
     )
 }
 
+fn over_points(
+    sql: &str,
+    ceiling: usize,
+) -> (Vec<Point>, Result<Vec<Vec<Value>>, String>, ExecCounters) {
+    over_many_points(POINTS, sql, ceiling)
+}
+
 /// `points` once every fifth row was replaced and every seventh deleted,
 /// by changes still in memory; and what `sql` answers under `ceiling`.
-fn over_points(
+fn over_many_points(
+    points: u64,
     sql: &str,
     ceiling: usize,
 ) -> (Vec<Point>, Result<Vec<Vec<Value>>, String>, ExecCounters) {
@@ -1075,11 +1083,11 @@ fn over_points(
     let directory = tempfile::tempdir().expect("directory");
     let mut table =
         TableStore::open(directory.path(), schema.clone(), StoreOptions::default()).expect("table");
-    let rows = (0..POINTS).map(|id| point_row(&point(id, 0), 1, false));
+    let rows = (0..points).map(|id| point_row(&point(id, 0), 1, false));
     table.bulk_ingest_snapshot(rows.collect()).expect("ingest");
     let mut now = Vec::new();
     let mut changes = Vec::new();
-    for id in 0..POINTS {
+    for id in 0..points {
         let replaced = id.is_multiple_of(5);
         let row = point(id, if replaced { 40 } else { 0 });
         if id.is_multiple_of(7) {
@@ -1209,6 +1217,13 @@ fn a_look_never_costs_a_statement_its_memory() {
         // The window holds all of its one partition and cannot spill it.
         (numbered, "a.signed = b.signed", "a.id >= 0"),
         (numbered, "a.signed = b.signed", "a.id < 300"),
+        // A filter over two columns, tested once whole batches are read:
+        // few of their wide rows pass.
+        (
+            numbered,
+            "a.signed = b.signed",
+            "a.wide LIKE CONCAT(a.signed, '%')",
+        ),
     ] {
         let statement = |on: &str| {
             format!(
@@ -1228,5 +1243,66 @@ fn a_look_never_costs_a_statement_its_memory() {
             }
         }
         assert!(finished > 0, "{looked}");
+    }
+}
+
+/// Of a table too large to scan for nothing, only what is found by its key
+/// is looked at, and only where the scan reads little beside the ids.
+#[test]
+fn a_large_table_is_looked_at_by_its_key_alone() {
+    const MANY: u64 = 70_000;
+    let statement = |filter: &str| {
+        format!(
+            "SELECT a.id, COUNT(b.id) FROM points a LEFT JOIN points b ON a.id = b.big \
+             WHERE {filter} GROUP BY a.id ORDER BY a.id"
+        )
+    };
+    let listed = |ids: u64| {
+        let ids = (0..ids).map(|id| (1_000 * id + 1).to_string());
+        format!("a.id IN ({})", ids.collect::<Vec<_>>().join(", "))
+    };
+    for (filter, looked) in [
+        (listed(64), true),
+        // Sixty-seven runs are read as one span of 66,001 rows.
+        (listed(67), false),
+        ("a.id >= 0".to_owned(), false),
+    ] {
+        let sql = statement(&filter);
+        let (now, answer, counters) = over_many_points(MANY, &sql, 256 << 20);
+        let ids = now
+            .iter()
+            .map(|row| row.id)
+            .filter(|id| match filter.split_once(" IN (") {
+                None => true,
+                Some((_, ids)) => ids
+                    .trim_end_matches(')')
+                    .split(", ")
+                    .any(|listed| listed.parse() == Ok(*id)),
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut counts = ids
+            .iter()
+            .map(|id| (*id, 0_u64))
+            .collect::<BTreeMap<_, _>>();
+        let mut reached = 0;
+        for big in now.iter().filter_map(|row| row.big) {
+            if let Some(count) = counts.get_mut(&big) {
+                *count += 1;
+                reached += 1;
+            }
+        }
+        let expected = counts
+            .into_iter()
+            .map(|(id, count)| vec![Value::UInt64(id), Value::UInt64(count)])
+            .collect::<Vec<_>>();
+        assert_eq!(answer.expect("runs"), expected, "{filter}");
+        // A look would be dropped here for the rows it finds, or have left
+        // the right side with those that pair.
+        assert_eq!(counters.counted_join_looks_dropped, 0, "{filter}");
+        assert_eq!(
+            looked,
+            counters.counted_join_declined_rows == 0 && counters.counted_join_right_rows == reached,
+            "{filter}"
+        );
     }
 }

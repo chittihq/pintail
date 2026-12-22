@@ -59,6 +59,31 @@ fn runs(scan: &Scan) -> Option<Vec<Scan>> {
     })
 }
 
+/// The most rows a scan of `scan`'s table reads for its key being one of
+/// `keys`, each key having one row: those of every run, or of the whole
+/// span where they fall in too many runs to be read one at a time. `None`
+/// where one of them is no value of the key's type: the scan is then not
+/// narrowed by any.
+pub(super) fn rows_read(mut keys: Vec<i128>, unsigned: bool) -> Option<u64> {
+    let held = |key: &i128| {
+        if unsigned {
+            u64::try_from(*key).is_ok()
+        } else {
+            i64::try_from(*key).is_ok()
+        }
+    };
+    if !keys.iter().all(held) {
+        return None;
+    }
+    keys.sort_unstable();
+    let runs = key_ranges(&keys, unsigned);
+    let rows = match (runs.first(), runs.last()) {
+        (Some((low, _)), Some((_, high))) if runs.len() > MAX_RUNS => high - low + 1,
+        _ => runs.iter().map(|(low, high)| high - low + 1).sum(),
+    };
+    Some(u64::try_from(rows).unwrap_or(u64::MAX))
+}
+
 fn run_scan(scan: &Scan, key: &BoundExpr, (low, high): (i128, i128)) -> Scan {
     let mut run = scan.clone();
     run.predicates.extend([
