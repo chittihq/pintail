@@ -3840,6 +3840,16 @@ async fn a_narrowing_that_rewrote_nothing_is_adopted_in_place() {
     )
     .await
     .expect("narrowing baseline snapshot");
+    // What every copy path does once its copy is done.
+    let mut metadata = MetaStore::open(&metadata_path).expect("narrowing generations");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+        pintail_cdc::record_table_charset(&pool, &metadata, DATABASE_ID, "app", &source.name)
+            .await
+            .expect("record the copy's default");
+    }
+    drop(metadata);
     let targets = snapshot
         .targets
         .into_iter()
