@@ -2253,6 +2253,18 @@ async fn apply_ddl_actions(
                 // Apply the renames to the tracked source first so
                 // name-matching carries each stable column ID to its new
                 // spelling instead of treating the rename as drop-and-add.
+                if let Some(reason) = renamed_key_column(&targets[index].source, &renames) {
+                    quarantine_schema_change(
+                        metadata,
+                        database_id,
+                        &targets[index],
+                        index,
+                        blocked_targets,
+                        &format!("{statement}; {}: {reason}", pintail_probe::IN_PLACE_REFUSAL),
+                        None,
+                    )?;
+                    continue;
+                }
                 let mut previous = with_renamed_columns(&targets[index].source, &renames);
                 // The probe shows the source as it is now, which may no
                 // longer be what this statement left: the new name already
@@ -2294,6 +2306,20 @@ async fn apply_ddl_actions(
                         continue;
                     }
                 };
+                // Read from the probe, the table may already be laid out as
+                // a later statement left it.
+                if let Some(reason) = layout_moved(&previous, &source, statement) {
+                    quarantine_schema_change(
+                        metadata,
+                        database_id,
+                        &targets[index],
+                        index,
+                        blocked_targets,
+                        &format!("{statement}; {}: {reason}", pintail_probe::IN_PLACE_REFUSAL),
+                        None,
+                    )?;
+                    continue;
+                }
                 let version = next_schema_version(targets[index].store.schema().version())?;
                 let schema = source.table_schema_with_version(version)?;
                 let name = targets[index].source.name.clone();
@@ -2363,6 +2389,18 @@ async fn apply_ddl_actions(
                     )?;
                     continue;
                 }
+                if let Some(reason) = renamed_key_column(&targets[index].source, &renames) {
+                    quarantine_schema_change(
+                        metadata,
+                        database_id,
+                        &targets[index],
+                        index,
+                        blocked_targets,
+                        &format!("{statement}; {}: {reason}", pintail_probe::IN_PLACE_REFUSAL),
+                        None,
+                    )?;
+                    continue;
+                }
                 let tracked = with_renamed_columns(&targets[index].source, &renames);
                 // Storage-compatible type changes evolve in place; anything
                 // else fails stabilization (or the store's segment re-read)
@@ -2385,11 +2423,26 @@ async fn apply_ddl_actions(
                             continue;
                         }
                     };
-                // The statement's text is the catalogue's spelling only on
-                // a source whose every column the mirror holds.
-                let declared = every_column_tracked
-                    .then(|| ddl::modified_columns(statement))
-                    .flatten();
+                // A column a later statement added takes an ID no stored
+                // value carries, even one a dropped column used to hold.
+                source = renumber_readded_columns(metadata, database_id, &tracked, source)?;
+                if let Some(reason) = layout_moved(&tracked, &source, statement) {
+                    quarantine_schema_change(
+                        metadata,
+                        database_id,
+                        &targets[index],
+                        index,
+                        blocked_targets,
+                        &format!("{statement}; {}: {reason}", pintail_probe::IN_PLACE_REFUSAL),
+                        None,
+                    )?;
+                    continue;
+                }
+                // What the statement itself declared, on every flavor: a
+                // narrowing the source has already widened back rewrote
+                // stored values the probe no longer shows. A spelling the
+                // catalogue does not share only ever refuses, never adopts.
+                let declared = ddl::modified_columns(statement);
                 // A table being copied, or already set aside, does not hold
                 // the rows as this statement found them.
                 let rows_as_of_statement =
@@ -2835,20 +2888,93 @@ fn statement_names_table(statement: &str, table: &str) -> bool {
 /// The tracked table with each `(old name, new name)` pair applied to its
 /// columns and its key: the schema as a rename statement left it.
 fn with_renamed_columns(source: &SourceTable, renames: &[(String, String)]) -> SourceTable {
+    // The renames of one statement happen at once: `a TO b, b TO a` swaps
+    // the two names, so each column is matched by the name it had before
+    // the statement, never by one an earlier pair just gave it.
+    let new_name_of = |name: &str| {
+        renames
+            .iter()
+            .find(|(old_name, _)| old_name.eq_ignore_ascii_case(name))
+            .map(|(_, new_name)| new_name.clone())
+    };
     let mut table = source.clone();
-    for (old_name, new_name) in renames {
-        for column in &mut table.columns {
-            if column.name.eq_ignore_ascii_case(old_name) {
-                column.name.clone_from(new_name);
-            }
+    for column in &mut table.columns {
+        if let Some(new_name) = new_name_of(&column.name) {
+            column.name = new_name;
         }
-        for key in &mut table.key.columns {
-            if key.eq_ignore_ascii_case(old_name) {
-                key.clone_from(new_name);
-            }
+    }
+    for key in &mut table.key.columns {
+        if let Some(new_name) = new_name_of(key) {
+            *key = new_name;
         }
     }
     table
+}
+
+/// Why renaming these columns in place is refused because one of them
+/// identifies rows or is indexed: the stored description of the table
+/// names its keys, unique keys, indexes and foreign keys by column, and a
+/// rename adopted here would leave those names behind. The table is copied
+/// again instead, which describes it afresh.
+fn renamed_key_column(tracked: &SourceTable, renames: &[(String, String)]) -> Option<String> {
+    let named = |columns: &[String], name: &str| {
+        columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(name))
+    };
+    renames.iter().find_map(|(old_name, _)| {
+        let indexed = named(&tracked.key.columns, old_name)
+            || tracked.unique_keys.iter().any(|key| named(key, old_name))
+            || tracked
+                .foreign_keys
+                .iter()
+                .any(|key| named(&key.columns, old_name))
+            || tracked
+                .secondary_indexes
+                .iter()
+                .any(|index| named(&index.columns, old_name));
+        indexed.then(|| {
+            format!(
+                "column {old_name} is part of a key or an index, whose recorded description \
+                 would keep its old name"
+            )
+        })
+    })
+}
+
+/// Why the schema the probe gives cannot be adopted as the one `statement`
+/// left, from the layout of its columns.
+///
+/// Rows written between this statement and the next are laid out as this
+/// one left the table, and a row image with as many values as the adopted
+/// schema has columns is read position by position. The probe shows the
+/// source as it is now: a later statement that moved a column, or dropped
+/// one and added another, gives the same count in another order, and every
+/// such row would put its values in the wrong columns. So the adopted
+/// columns have to keep every column the table had, in the order it had
+/// them; columns a later statement added are placed by name or type, as the
+/// count then differs. A statement that moves a column itself is not read
+/// for where it put it.
+fn layout_moved(tracked: &SourceTable, adopted: &SourceTable, statement: &str) -> Option<String> {
+    if ddl::moves_columns(statement) {
+        return Some("the statement moves a column".to_owned());
+    }
+    let kept = adopted
+        .columns
+        .iter()
+        .filter(|column| tracked.columns.iter().any(|known| known.id == column.id))
+        .map(|column| column.id)
+        .collect::<Vec<_>>();
+    let before = tracked
+        .columns
+        .iter()
+        .map(|column| column.id)
+        .collect::<Vec<_>>();
+    (kept != before).then(|| {
+        "the source has since dropped or moved a column, so rows written after this statement \
+         cannot be placed against the table as it is now"
+            .to_owned()
+    })
 }
 
 /// Whether the source as probed no longer shows what `renames` left: a new
@@ -6721,6 +6847,85 @@ mod tests {
             .expect("history");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].version, 1);
+    }
+
+    /// Three columns `id, a, b` with stable IDs 1, 2 and 3.
+    fn three_columns() -> SourceTable {
+        let mut table = source_table(KeyMode::Primary);
+        for (id, name) in [(2, "a"), (3, "b")] {
+            let mut column = table.columns[0].clone();
+            column.id = id;
+            column.name = name.to_owned();
+            column.nullable = true;
+            table.columns.push(column);
+        }
+        table
+    }
+
+    #[test]
+    fn renames_in_one_statement_happen_at_once() {
+        let table = three_columns();
+        let swapped = super::with_renamed_columns(
+            &table,
+            &[
+                ("a".to_owned(), "b".to_owned()),
+                ("b".to_owned(), "a".to_owned()),
+            ],
+        );
+        let names = swapped
+            .columns
+            .iter()
+            .map(|column| (column.id, column.name.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![(1, "id"), (2, "b"), (3, "a")]);
+        // The key follows a rename of its column.
+        let rekeyed =
+            super::with_renamed_columns(&table, &[("id".to_owned(), "order_id".to_owned())]);
+        assert_eq!(rekeyed.key.columns, vec!["order_id".to_owned()]);
+        assert!(
+            super::renamed_key_column(&table, &[("id".to_owned(), "order_id".to_owned())])
+                .is_some()
+        );
+        assert!(super::renamed_key_column(&table, &[("a".to_owned(), "x".to_owned())]).is_none());
+    }
+
+    #[test]
+    fn a_layout_the_source_reached_later_is_not_adopted() {
+        let tracked = three_columns();
+        let statement = "ALTER TABLE events MODIFY a BIGINT";
+        // The same columns in the same order, and one a later statement
+        // appended: the row images either line up or differ in width.
+        assert_eq!(super::layout_moved(&tracked, &tracked, statement), None);
+        let mut appended = tracked.clone();
+        let mut extra = appended.columns[2].clone();
+        extra.id = 4;
+        extra.name = "c".to_owned();
+        appended.columns.push(extra.clone());
+        assert_eq!(super::layout_moved(&tracked, &appended, statement), None);
+        // Moved since, or dropped and replaced: same width, other order.
+        let mut moved = tracked.clone();
+        moved.columns.swap(1, 2);
+        assert!(super::layout_moved(&tracked, &moved, statement).is_some());
+        let mut replaced = tracked.clone();
+        replaced.columns[2] = extra;
+        assert!(super::layout_moved(&tracked, &replaced, statement).is_some());
+        // A statement that moves a column itself.
+        assert!(
+            super::layout_moved(
+                &tracked,
+                &tracked,
+                "ALTER TABLE events MODIFY a INT AFTER b"
+            )
+            .is_some()
+        );
+        assert!(
+            super::layout_moved(
+                &tracked,
+                &tracked,
+                "ALTER TABLE events CHANGE a x INT FIRST"
+            )
+            .is_some()
+        );
     }
 
     fn source_table(mode: KeyMode) -> SourceTable {

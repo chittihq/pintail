@@ -296,6 +296,30 @@ pub(crate) fn modified_columns(statement: &str) -> Option<Vec<ModifiedColumn>> {
     Some(modified)
 }
 
+/// Whether `statement` places a column with `FIRST` or `AFTER`, or cannot
+/// be read well enough to tell.
+///
+/// A column moved by the statement is where the source's catalogue shows
+/// it only while no later statement has moved it again, and rows written
+/// in between are laid out as this one left them.
+pub(crate) fn moves_columns(statement: &str) -> bool {
+    parse_source_ddl(&column_clauses(statement)).map_or(true, |statements| {
+        statements.iter().any(|statement| {
+            matches!(statement, Statement::AlterTable(alter)
+            if alter.operations.iter().any(|operation| matches!(
+                operation,
+                AlterTableOperation::ModifyColumn {
+                    column_position: Some(_),
+                    ..
+                } | AlterTableOperation::ChangeColumn {
+                    column_position: Some(_),
+                    ..
+                }
+            )))
+        })
+    })
+}
+
 /// Whether `statement` does nothing but `RENAME COLUMN`: the form that
 /// restates no type, so the columns it names keep everything but the name.
 pub(crate) fn renames_columns_only(statement: &str) -> bool {
