@@ -38,22 +38,6 @@ Filter, which takes 0.5 ms; the statement is about 45 ms.
 ## Before / after
 
 An 8-vCPU box (AMD EPYC, `/dev/kvm` present), release builds of the
-<<<<<<< Updated upstream
-previous commit (the empty-build join) and this one, the same harness and
-cycles as `join-empty-build.md`. Every answer identical across arms and
-equal to MySQL 8.4's.
-
-| Query | before median (min-max) ms | after median (min-max) ms | CPU ms before / after |
-|---|---:|---:|---:|
-| q07-volume-shipping (TPC-H Q7) | 861 (834-908) | 45 (42-48) | 1,340 / 170 |
-| q08-market-share | 256 (244-273) | 268 (251-284) | 1,010 / 1,050 |
-| q09-product-type-profit | 465 (425-495) | 467 (431-478) | 510 / 510 |
-| q05-local-supplier-volume | 159 (148-175) | 163 (140-167) | 270 / 280 |
-| q01-pricing-summary | 82 (76-90) | 84 (75-88) | 510 / 490 |
-
-Q7 is 19x faster. Q8, Q9, Q5 and Q1 have no OR across relations and plan
-identically; their differences sit inside the spread.
-=======
 previous commit (the empty-build join, on top of the packed three-valued
 filters of `3ac1adad`) and this one, the same harness and cycles as
 `join-empty-build.md`. Every answer identical across arms and equal to
@@ -72,7 +56,6 @@ change took Q7 from 861 (834-908) to 45 (42-48) ms, 19x). Q8, Q9, Q5 and
 Q1 have no OR across relations and plan identically; Q8 and Q9 read high
 in this run, and a ten-cycle rerun of the two arms alone put them level:
 Q8 253 (233-308) / 248 (235-316) ms, Q9 424 (396-465) / 431 (389-449) ms.
->>>>>>> Stashed changes
 
 ## Correctness
 
