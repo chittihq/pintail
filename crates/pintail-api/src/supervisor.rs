@@ -265,7 +265,8 @@ async fn supervise_until_shutdown(
 /// Turns every database whose first snapshot captured its position and never
 /// handed off into one that failed there ([`crate::snapshot::leave_unfinished`]).
 /// Its tables may all read complete, or none: nothing else would ever start
-/// its stream. Returns those databases.
+/// its stream. Returns those databases. Only an earlier version leaves one: a
+/// copy marks its database now, and one so marked starts over.
 fn leave_first_snapshots_unfinished(metadata: &MetaStore) -> Vec<String> {
     let reason = "the first snapshot was interrupted by a restart";
     metadata
@@ -316,6 +317,24 @@ pub(crate) fn supervise_once(
     }
 }
 
+/// A database whose tables are being copied, or that was marked for it, and
+/// whose job slot is free has lost the job that did it: a purge recovery cut
+/// short by an operator action, by a pause, or by a stop. No cycle runs in
+/// those states, so it is left as any copy that did not finish.
+fn leave_abandoned_copy(state: &ApiState, database_id: &str) {
+    // Read again under the slot: a job may have taken it, or ended, since.
+    let Ok(_claim) = state.acquire_automatic_job(database_id, "an abandoned copy") else {
+        return;
+    };
+    if let Ok(metadata) = state.metadata()
+        && let Ok(Some(database)) = metadata.database(database_id)
+        && matches!(database.state.as_str(), "snapshotting" | "needs_resync")
+    {
+        let reason = "the copy of its tables was cut short";
+        let _ = crate::snapshot::leave_unfinished(&metadata, database_id, reason);
+    }
+}
+
 /// Starts what `database` is due: the copy a reset or a change of mode owes
 /// it, or its next cycle.
 fn start_if_due(
@@ -323,6 +342,10 @@ fn start_if_due(
     resume: &tokio::sync::mpsc::UnboundedSender<String>,
     database: DatabaseRecord,
 ) {
+    if matches!(database.state.as_str(), "snapshotting" | "needs_resync") {
+        leave_abandoned_copy(state, &database.id);
+        return;
+    }
     // A database still owed a full copy has no tables or no position: there
     // is nothing to replicate until one gets that far.
     if crate::snapshot::resume_owed_copy(state, &database) || !eligible(&database) {
@@ -338,7 +361,8 @@ fn start_if_due(
     // (This previously worked only by accident, when the old
     // whole-database resync endpoint happened to run right after a mode
     // switch and rebuilt the checkpoint as a side effect.)
-    if database.effective_mode.as_deref() == Some("cdc")
+    let mode = database.effective_mode.as_ref().unwrap_or(&database.mode);
+    if mode == "cdc"
         && let Ok(metadata) = state.metadata()
         && let Ok(Some(checkpoint)) = metadata.snapshot_checkpoint(&database.id)
         && checkpoint.kind == "polling"
@@ -457,7 +481,9 @@ fn eligible(database: &DatabaseRecord) -> bool {
     // again. An unset mode with a probe in hand is recomputed by the cycle.
     let mode_known = match database.effective_mode.as_deref() {
         Some(mode) => matches!(mode, "cdc" | "polling"),
-        None => database.mode == "auto",
+        // Or it was named when the database was created, and a copy that
+        // probed by itself failed before it had run in any.
+        None => database.mode != "paused",
     };
     // state stays 'paused' after a resume to 'auto' - the pause wrote it and
     // the auto arm deliberately defers recomputation. That combination is a

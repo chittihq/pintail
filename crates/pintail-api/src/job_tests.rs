@@ -501,3 +501,124 @@ async fn a_first_snapshot_that_fails_after_a_pause_is_still_owed() {
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].kind, "snapshot");
 }
+
+fn tick_once(node: &Node) {
+    let (resume, _resumed) = tokio::sync::mpsc::unbounded_channel();
+    supervisor::supervise_once(&node.state, &resume, None);
+}
+
+async fn tick(node: &Node, id: &str, times: usize) {
+    for _ in 0..times {
+        tick_once(node);
+        wait_until_free(node, id).await;
+    }
+}
+
+/// A purge recovery copies the whole database inside a cycle, so an operator
+/// action can cancel it.
+#[tokio::test]
+async fn a_cancelled_recovery_does_not_stop_the_database() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let metadata = node.metadata();
+    // Every table the probe knows is tracked, or the drift repair would step in.
+    metadata
+        .upsert_snapshot_table(&id, "basket_lines", None, None)
+        .expect("register");
+    // Where a purge recovery stands while it copies.
+    metadata.begin_resnapshot(&id, NOW).expect("begin");
+    metadata
+        .upsert_snapshot_checkpoint(&id, "gtid", Some("a:1-5"), None, None, NOW)
+        .expect("position");
+    let claim = node.state.acquire_job(&id).expect("claim");
+    // A job that holds the slot is not an abandoned one, however it stands.
+    tick_once(&node);
+    assert_eq!(record(&metadata, &id).state, "snapshotting");
+    claim.signal().cancel();
+    let (resume, _resumed) = tokio::sync::mpsc::unbounded_channel();
+    let started_on = record(&metadata, &id);
+    supervisor::start_cycle(&node.state, &resume, started_on, claim);
+    wait_until_free(&node, &id).await;
+    let before = metadata.sync_runs(Some(&id), 50).expect("runs").len();
+    tick(&node, &id, 3).await;
+    let runs = metadata.sync_runs(Some(&id), 50).expect("runs");
+    let state = record(&metadata, &id).state;
+    assert!(runs.len() > before, "nothing ran again, state {state}");
+}
+
+/// Or stop it after it had marked the database and before it began, and a
+/// pause can land on either side of that mark.
+#[tokio::test]
+async fn a_database_marked_for_recovery_is_scheduled() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let metadata = node.metadata();
+    metadata
+        .upsert_snapshot_checkpoint(&id, "gtid", Some("a:1-5"), None, None, NOW)
+        .expect("position");
+    metadata
+        .mark_database_needs_resync(&id, "purged")
+        .expect("mark");
+    tick(&node, &id, 3).await;
+    assert!(!metadata.sync_runs(Some(&id), 50).expect("runs").is_empty());
+
+    let node = Node::new().await;
+    let metadata = node.metadata();
+    let id = streaming(&node, "cdc").await;
+    metadata
+        .upsert_snapshot_checkpoint(&id, "gtid", Some("a:1-5"), None, None, NOW)
+        .expect("position");
+    metadata
+        .set_database_mode(&id, "paused", NOW)
+        .expect("pause");
+    metadata
+        .mark_database_needs_resync(&id, "purged")
+        .expect("mark");
+    tick(&node, &id, 3).await;
+    assert!(metadata.sync_runs(Some(&id), 50).expect("runs").is_empty());
+    metadata.set_database_mode(&id, "cdc", NOW).expect("resume");
+    tick(&node, &id, 3).await;
+    let runs = metadata.sync_runs(Some(&id), 50).expect("runs");
+    let state = record(&metadata, &id).state;
+    assert!(!runs.is_empty(), "nothing ran, state {state}");
+}
+
+/// Named when it was created, and never probed: a copy probes by itself, and
+/// can fail before the database has run in any mode.
+#[tokio::test]
+async fn a_database_that_never_ran_is_scheduled_once_it_has_a_position() {
+    let node = Node::new().await;
+    for mode in ["cdc", "polling"] {
+        let body = serde_json::json!({
+            "name": mode, "mode": mode, "dsn": "mysql://pintail:secret@127.0.0.1:1/shop",
+        });
+        let (status, created) = node
+            .call(
+                "POST",
+                "/api/databases",
+                Some(&node.admin),
+                Some(&body.to_string()),
+            )
+            .await;
+        assert!(status.is_success(), "{created}");
+        let id = created["id"].as_str().expect("id").to_owned();
+        let metadata = node.metadata();
+        let report = serde_json::to_string(&supervisor::baskets("CASCADE")).expect("report");
+        metadata
+            .refresh_database_probe_json(&id, &report, NOW)
+            .expect("the copy's own probe");
+        metadata.begin_resnapshot(&id, NOW).expect("begin");
+        metadata
+            .insert_snapshot_checkpoint_if_absent(&id, "polling", None, None, None, NOW)
+            .expect("position");
+        crate::snapshot::leave_unfinished(&metadata, &id, "cut short").expect("failed");
+        assert_eq!(record(&metadata, &id).effective_mode, None);
+        tick(&node, &id, 2).await;
+        let runs = metadata.sync_runs(Some(&id), 50).expect("runs");
+        let ran = |kind: &str| runs.iter().any(|run| run.kind == kind);
+        // Change capture cannot start from a polling position: it is copied
+        // anew, as after a switch.
+        let copied = mode == "cdc" && ran("snapshot") && !ran("cdc");
+        assert!(copied || ran("polling"), "{mode}: {runs:?}");
+    }
+}

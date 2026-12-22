@@ -76,7 +76,7 @@ impl JobSignal {
         self.stop.clone()
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.stop.request();
         self.cancelled.store(true, Ordering::Release);
         self.cancel_wake.notify_waiters();

@@ -372,7 +372,8 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
         &"42".repeat(32),
     )
     .expect("configured API state");
-    let app = pintail_api::router_with_state(state);
+    let app = pintail_api::router_with_state(state.clone());
+    let restarted = state;
     let setup = json_response(
         request(
             &app,
@@ -594,6 +595,56 @@ async fn a_snapshot_on_a_live_database_copies_only_the_incomplete_table() {
     )
     .await;
     assert_eq!(notes["rows"], json!([["second"]]), "{notes}");
+
+    // A restart while a full copy has its position and all but one table. The
+    // stored probe can be older than that copy, so it starts over.
+    mysql
+        .query_batch(
+            "ALTER TABLE events ADD COLUMN place VARCHAR(16) NULL; UPDATE events SET place = 'pad';",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let position = metadata
+        .snapshot_checkpoint(&database_id)
+        .expect("read")
+        .expect("a position");
+    metadata.begin_resnapshot(&database_id, now).expect("begin");
+    metadata
+        .insert_snapshot_checkpoint_if_absent(
+            &database_id,
+            &position.kind,
+            position.gtid_set.as_deref(),
+            position.binlog_file.as_deref(),
+            position.binlog_pos,
+            now,
+        )
+        .expect("position");
+    metadata
+        .complete_snapshot_table(&database_id, "events")
+        .expect("whole");
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let supervisor = pintail_api::spawn_supervisor(restarted, shutdown.subscribe());
+    let sql = json!({"db": database_id, "sql": "SELECT DISTINCT place FROM events"});
+    let mut places = json!(null);
+    for _ in 0..600 {
+        let uri = "/api/query";
+        let answer = request(
+            &app,
+            Method::POST,
+            uri,
+            Some(&authorization),
+            Some(sql.clone()),
+        )
+        .await;
+        places = json_response(answer).await["rows"].clone();
+        let tables = metadata.tables(&database_id).expect("tables");
+        if tables.iter().all(|table| table.copy_complete) && places == json!([["pad"]]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shutdown.send(()).expect("stop");
+    let _ = supervisor.await;
+    assert_eq!(places, json!([["pad"]]), "copied with the source's columns");
 }
 
 /// The upstream-tables view names a table the catalog lost as missing and
