@@ -72,6 +72,9 @@ jobs:
           MTR_SUITE: ${{ matrix.suite }}
           MTR_MODE: ${{ matrix.mode }}
           MTR_SHARD: ${{ matrix.shard }}
+          # The suite's listing is read through the API, whose anonymous
+          # allowance is counted per address and shared with other jobs.
+          GITHUB_TOKEN: ${{ github.token }}
         run: bun run run.ts
       - uses: actions/upload-artifact@v4
         if: always()

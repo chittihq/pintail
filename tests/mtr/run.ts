@@ -49,6 +49,7 @@ import { join, relative, resolve } from 'node:path'
 import { hasOuterOrderBy, SessionDrift, unorderedLimit } from './sql-reading.ts'
 import mysql from 'mysql2/promise'
 import { captureOracleState } from './oracle-state'
+import { fetchText } from './upstream.ts'
 
 const repository = resolve(import.meta.dir, '..', '..')
 const nonce = Date.now().toString(36)
@@ -328,12 +329,6 @@ async function api<T>(path: string, options: { method?: string; body?: unknown; 
 
 // ---------------------------------------------------------------------------
 // Fetching the suite
-
-async function fetchText(url: string): Promise<string> {
-  const response = await fetch(url, { headers: { 'user-agent': 'pintail-mtr' } })
-  if (!response.ok) throw new Error(`${url} → ${response.status}`)
-  return response.text()
-}
 
 type TreeEntry = { path: string; type: string; sha: string }
 
