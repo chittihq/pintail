@@ -610,6 +610,7 @@ impl<'a> Charges<'a> {
 
     /// The answers are kept: their bytes stay with the statement.
     fn keep(mut self) {
+        self.memory.note_kept(self.bytes);
         self.bytes = 0;
     }
 }

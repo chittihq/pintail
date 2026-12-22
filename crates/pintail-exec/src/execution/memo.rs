@@ -36,12 +36,15 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 
-use pintail_sql::{BoundExpr, BoundExprKind, BoundQuery, PreparedMembership, WindowFunction};
+use pintail_sql::{
+    BoundAggregate, BoundExpr, BoundExprKind, BoundQuery, BoundWindow, PreparedMembership,
+    ScalarFunction, WindowFunction,
+};
 use pintail_types::Value;
 
-use super::MemoryTracker;
 use super::dependent_index::{IndexState, IndexStats};
 use super::outer_set::SetState;
+use super::{MemoryTracker, PhysicalPlan};
 
 /// Entries one memo holds at most. Above this the key set is doing no
 /// sharing worth its bookkeeping, and the bound keeps the pathological
@@ -406,92 +409,233 @@ fn classify_subqueries(expression: &BoundExpr, memoizable: &mut Vec<bool>) {
 }
 
 /// Whether any expression anywhere in the query can answer differently on
-/// two evaluations of the same inputs. Errs toward "volatile" for any shape
-/// it does not walk, so an unfamiliar construct is answered fresh.
+/// two evaluations of the same inputs.
 pub(super) fn query_is_volatile(query: &BoundQuery) -> bool {
-    query
-        .projection
-        .iter()
-        .any(|projection| expr_is_volatile(&projection.expr))
-        || query.filter.as_ref().is_some_and(expr_is_volatile)
-        || query.group_by.iter().any(expr_is_volatile)
-        || query.having.as_ref().is_some_and(expr_is_volatile)
-        || query.aggregates.iter().any(|aggregate| {
-            aggregate.expr.as_ref().is_some_and(expr_is_volatile)
-                || aggregate
-                    .order_within
-                    .iter()
-                    .any(|(expression, _)| expr_is_volatile(expression))
-        })
-        || query.windows.iter().any(|window| {
-            let function = match &window.function {
-                WindowFunction::Aggregate(aggregate) => {
-                    aggregate.expr.as_ref().is_some_and(expr_is_volatile)
-                }
-                WindowFunction::Offset { expr, default, .. } => {
-                    expr_is_volatile(expr) || default.as_deref().is_some_and(expr_is_volatile)
-                }
-                WindowFunction::Extreme { expr, .. } => expr_is_volatile(expr),
-                WindowFunction::RowNumber
-                | WindowFunction::Rank
-                | WindowFunction::DenseRank
-                | WindowFunction::NTile(_) => false,
-            };
-            function
-                || window.partition_by.iter().any(expr_is_volatile)
-                || window.order_by.iter().any(|key| expr_is_volatile(&key.expr))
-        })
-        // ORDER BY keys index the projection, which is already walked.
-        || query.from.iter().any(|source| {
-            table_is_volatile(&source.base)
-                || source.joins.iter().any(|join| {
-                    table_is_volatile(&join.table)
-                        || join.condition.as_ref().is_some_and(expr_is_volatile)
-                })
-        })
-        || query.union_all.iter().any(query_is_volatile)
-        || query
-            .set_ops
-            .iter()
-            .any(|(_, right)| query_is_volatile(right))
-        || query
-            .recursive
-            .as_deref()
-            .is_some_and(|recursive| query_is_volatile(&recursive.member))
-}
-
-/// A FROM-clause relation is as volatile as the query it is derived from
-/// or the document its table function reads. A table function's column
-/// defaults are constant text, so the document is its only expression.
-fn table_is_volatile(table: &pintail_sql::BoundTable) -> bool {
-    table.input.as_deref().is_some_and(query_is_volatile)
-        || table
-            .json_table
-            .as_ref()
-            .is_some_and(|function| expr_is_volatile(&function.document))
+    query_calls(query, crate::optimizer::is_volatile_function)
 }
 
 /// The optimizer's notion of volatility, extended through nested
 /// subqueries: a subquery is as volatile as its body.
 pub(super) fn expr_is_volatile(expression: &BoundExpr) -> bool {
+    expr_calls(expression, crate::optimizer::is_volatile_function)
+}
+
+/// Whether reading `plan` assigns a user variable anywhere, so that a
+/// second reading would start from where the first one ended.
+pub(super) fn plan_assigns(plan: &PhysicalPlan) -> bool {
+    plan_calls(plan, |function| {
+        function == ScalarFunction::UserVariableAssign
+    })
+}
+
+/// Which functions a walk looks for.
+type Call = fn(ScalarFunction) -> bool;
+
+/// Whether any expression anywhere in the query calls one of them.
+fn query_calls(query: &BoundQuery, call: Call) -> bool {
+    query
+        .projection
+        .iter()
+        .any(|projection| expr_calls(&projection.expr, call))
+        || query.filter.as_ref().is_some_and(|part| expr_calls(part, call))
+        || query.group_by.iter().any(|part| expr_calls(part, call))
+        || query.having.as_ref().is_some_and(|part| expr_calls(part, call))
+        || query.aggregates.iter().any(|part| aggregate_calls(part, call))
+        || query.windows.iter().any(|part| window_calls(part, call))
+        // ORDER BY keys index the projection, which is already walked.
+        || query.from.iter().any(|source| {
+            table_calls(&source.base, call)
+                || source.joins.iter().any(|join| {
+                    table_calls(&join.table, call)
+                        || join.condition.as_ref().is_some_and(|part| expr_calls(part, call))
+                })
+        })
+        || query.union_all.iter().any(|part| query_calls(part, call))
+        || query
+            .set_ops
+            .iter()
+            .any(|(_, right)| query_calls(right, call))
+        || query
+            .recursive
+            .as_deref()
+            .is_some_and(|recursive| query_calls(&recursive.member, call))
+}
+
+fn aggregate_calls(aggregate: &BoundAggregate, call: Call) -> bool {
+    aggregate
+        .expr
+        .as_ref()
+        .is_some_and(|part| expr_calls(part, call))
+        || aggregate
+            .order_within
+            .iter()
+            .any(|(expression, _)| expr_calls(expression, call))
+}
+
+fn window_calls(window: &BoundWindow, call: Call) -> bool {
+    let function = match &window.function {
+        WindowFunction::Aggregate(aggregate) => aggregate
+            .expr
+            .as_ref()
+            .is_some_and(|part| expr_calls(part, call)),
+        WindowFunction::Offset { expr, default, .. } => {
+            expr_calls(expr, call)
+                || default
+                    .as_deref()
+                    .is_some_and(|part| expr_calls(part, call))
+        }
+        WindowFunction::Extreme { expr, .. } => expr_calls(expr, call),
+        WindowFunction::RowNumber
+        | WindowFunction::Rank
+        | WindowFunction::DenseRank
+        | WindowFunction::NTile(_) => false,
+    };
+    function
+        || window
+            .partition_by
+            .iter()
+            .any(|part| expr_calls(part, call))
+        || window
+            .order_by
+            .iter()
+            .any(|key| expr_calls(&key.expr, call))
+}
+
+/// [`query_calls`] of a plan.
+fn plan_calls(plan: &PhysicalPlan, call: Call) -> bool {
+    let condition = |condition: &Option<BoundExpr>| {
+        condition
+            .as_ref()
+            .is_some_and(|part| expr_calls(part, call))
+    };
+    match plan {
+        PhysicalPlan::Empty | PhysicalPlan::OneRow => false,
+        PhysicalPlan::Scan(scan) => {
+            table_calls(&scan.table, call)
+                || scan.predicates.iter().any(|part| expr_calls(part, call))
+        }
+        // Sort keys index the input's own columns.
+        PhysicalPlan::Derived { input, .. }
+        | PhysicalPlan::Distinct { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. } => plan_calls(input, call),
+        PhysicalPlan::KeyRuns { input, key } => plan_calls(input, call) || expr_calls(key, call),
+        PhysicalPlan::Lateral {
+            input,
+            query,
+            condition: on,
+            ..
+        } => plan_calls(input, call) || query_calls(query, call) || condition(on),
+        PhysicalPlan::JsonTable { input, apply } => {
+            plan_calls(input, call)
+                || expr_calls(&apply.table.document, call)
+                || condition(&apply.condition)
+        }
+        PhysicalPlan::CrossJoin { inputs, .. } | PhysicalPlan::UnionAll { inputs } => {
+            inputs.iter().any(|part| plan_calls(part, call))
+        }
+        PhysicalPlan::SetOp { left, right, .. } => {
+            plan_calls(left, call) || plan_calls(right, call)
+        }
+        PhysicalPlan::Recursive { anchor, member, .. } => {
+            plan_calls(anchor, call) || plan_calls(member, call)
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            left_key,
+            right_key,
+            extra_keys,
+            residual,
+            ..
+        } => {
+            plan_calls(left, call)
+                || plan_calls(right, call)
+                || expr_calls(left_key, call)
+                || expr_calls(right_key, call)
+                || extra_keys
+                    .iter()
+                    .any(|(left, right)| expr_calls(left, call) || expr_calls(right, call))
+                || condition(residual)
+        }
+        PhysicalPlan::KeyLookupJoin {
+            left,
+            right,
+            driving_key,
+            lookup_key,
+            residual,
+            ..
+        } => {
+            plan_calls(left, call)
+                || plan_calls(right, call)
+                || expr_calls(driving_key, call)
+                || expr_calls(lookup_key, call)
+                || condition(residual)
+        }
+        PhysicalPlan::NestedLoopJoin {
+            left,
+            right,
+            condition: on,
+            ..
+        } => plan_calls(left, call) || plan_calls(right, call) || expr_calls(on, call),
+        PhysicalPlan::Filter { input, predicate } => {
+            plan_calls(input, call) || expr_calls(predicate, call)
+        }
+        PhysicalPlan::HashAggregate {
+            input,
+            group_by,
+            aggregates,
+        } => {
+            plan_calls(input, call)
+                || group_by.iter().any(|part| expr_calls(part, call))
+                || aggregates.iter().any(|part| aggregate_calls(part, call))
+        }
+        PhysicalPlan::Project { input, expressions } => {
+            plan_calls(input, call)
+                || expressions
+                    .iter()
+                    .any(|projection| expr_calls(&projection.expr, call))
+        }
+        PhysicalPlan::Window { input, windows, .. } => {
+            plan_calls(input, call) || windows.iter().any(|part| window_calls(part, call))
+        }
+    }
+}
+
+/// A FROM-clause relation calls what the query it is derived from does,
+/// or the document its table function reads. A table function's column
+/// defaults are constant text, so the document is its only expression.
+fn table_calls(table: &pintail_sql::BoundTable, call: Call) -> bool {
+    table
+        .input
+        .as_deref()
+        .is_some_and(|part| query_calls(part, call))
+        || table
+            .json_table
+            .as_ref()
+            .is_some_and(|function| expr_calls(&function.document, call))
+}
+
+/// [`query_calls`] of an expression, the bodies of its subqueries included.
+fn expr_calls(expression: &BoundExpr, call: Call) -> bool {
     match &expression.kind {
         BoundExprKind::ScalarSubquery(query) | BoundExprKind::ExistsSubquery { query, .. } => {
-            query_is_volatile(query)
+            query_calls(query, call)
         }
         BoundExprKind::InSubquery { expr, query, .. } => {
-            expr_is_volatile(expr) || query_is_volatile(query)
+            expr_calls(expr, call) || query_calls(query, call)
         }
         BoundExprKind::PreparedIn { expr, .. }
         | BoundExprKind::Unary { expr, .. }
-        | BoundExprKind::IsNull { expr, .. } => expr_is_volatile(expr),
+        | BoundExprKind::IsNull { expr, .. } => expr_calls(expr, call),
         BoundExprKind::Binary { left, right, .. } => {
-            expr_is_volatile(left) || expr_is_volatile(right)
+            expr_calls(left, call) || expr_calls(right, call)
         }
         // The function itself, then its arguments by this walk: the
         // optimizer's own walk reads an aggregate or window slot under a
-        // function as unknown, and `COALESCE(SUM(x), 0)` is not volatile.
+        // function as unknown, and `COALESCE(SUM(x), 0)` is not.
         BoundExprKind::Scalar { function, args } => {
-            crate::optimizer::is_volatile_function(*function) || args.iter().any(expr_is_volatile)
+            call(*function) || args.iter().any(|part| expr_calls(part, call))
         }
         BoundExprKind::Column(_)
         | BoundExprKind::GroupKey(_)

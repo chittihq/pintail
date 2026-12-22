@@ -23,6 +23,7 @@ mod order;
 mod outer_set;
 mod packed_fold;
 mod packed_group;
+mod plain;
 mod points;
 mod row_members;
 mod small_group_fold;
@@ -340,6 +341,31 @@ pub(crate) fn without_new_warnings<T>(work: impl FnOnce() -> T) -> Option<T> {
     (raised == 0).then_some(output)
 }
 
+/// The warnings a statement has raised so far, to go back to when work it
+/// did is thrown away and done again.
+pub(crate) struct StatementWarnings {
+    conversions: (Vec<ConversionWarning>, u64),
+    divisions: u64,
+    group_concats: u64,
+}
+
+impl StatementWarnings {
+    pub(crate) fn held() -> Self {
+        Self {
+            conversions: SESSION_CONVERSION_WARNINGS.with(|warnings| warnings.borrow().clone()),
+            divisions: SESSION_DIVISION_WARNINGS.get(),
+            group_concats: SESSION_GROUP_CONCAT_WARNINGS.get(),
+        }
+    }
+
+    /// Drops every warning raised since.
+    pub(crate) fn restore(self) {
+        SESSION_CONVERSION_WARNINGS.with(|warnings| *warnings.borrow_mut() = self.conversions);
+        SESSION_DIVISION_WARNINGS.set(self.divisions);
+        SESSION_GROUP_CONCAT_WARNINGS.set(self.group_concats);
+    }
+}
+
 /// The warnings one piece of work raised on a pool thread. The statement's
 /// diagnostics live on the thread that runs it, so work handed to the pool
 /// carries what it raised back for [`WorkerWarnings::replay`] to record.
@@ -378,6 +404,47 @@ impl WorkerWarnings {
             });
         }
         note_divisions_by_zero(self.divisions);
+    }
+}
+
+/// A place in the warnings a statement has raised.
+#[derive(Clone, Copy)]
+pub(crate) struct WarningMark {
+    messages: usize,
+    conversions: u64,
+    divisions: u64,
+}
+
+impl WarningMark {
+    pub(crate) fn here() -> Self {
+        let (messages, conversions) = SESSION_CONVERSION_WARNINGS.with(|warnings| {
+            let warnings = warnings.borrow();
+            (warnings.0.len(), warnings.1)
+        });
+        Self {
+            messages,
+            conversions,
+            divisions: SESSION_DIVISION_WARNINGS.get(),
+        }
+    }
+
+    /// Takes the warnings raised since off the statement, `None` when there
+    /// are none. What an expression raises is all this knows of.
+    pub(crate) fn take_since(self) -> Option<WorkerWarnings> {
+        let now = Self::here();
+        if now.conversions == self.conversions && now.divisions == self.divisions {
+            return None;
+        }
+        let messages = SESSION_CONVERSION_WARNINGS.with(|warnings| {
+            let mut warnings = warnings.borrow_mut();
+            warnings.1 = self.conversions;
+            warnings.0.split_off(self.messages)
+        });
+        SESSION_DIVISION_WARNINGS.set(self.divisions);
+        Some(WorkerWarnings {
+            conversions: (messages, now.conversions - self.conversions),
+            divisions: now.divisions - self.divisions,
+        })
     }
 }
 
@@ -2230,6 +2297,12 @@ pub trait ScanProvider {
     ) -> Option<Box<dyn ScanProvider + Send + Sync>> {
         None
     }
+
+    /// The most rows a scan of one table can give, whatever it filters.
+    /// `None` where the source has no count that is sure to be no lower.
+    fn rows_at_most(&self, _database_id: DatabaseId, _table_id: TableId) -> Option<u64> {
+        None
+    }
 }
 
 /// A provider whose scans compare pushed text under one execution's plan
@@ -2277,6 +2350,10 @@ where
             inner,
             collation: self.collation,
         }))
+    }
+
+    fn rows_at_most(&self, database_id: DatabaseId, table_id: TableId) -> Option<u64> {
+        self.inner.rows_at_most(database_id, table_id)
     }
 }
 
@@ -2708,6 +2785,12 @@ pub struct MemoryTracker {
     /// Answers of the statement's set-at-a-time subqueries, shared by the
     /// operators that each hold a copy of one (`outer_set`).
     outer_sets: outer_set::StatementSets,
+    /// The part of `used` those answers hold, which stays when the operator
+    /// that asked for them goes.
+    kept: std::sync::atomic::AtomicUsize,
+    /// The joins whose count was given up after reading a side that is costly
+    /// to build (`counted_join`): each is tried once a statement.
+    given_up: std::sync::Arc<std::sync::Mutex<Vec<PhysicalPlan>>>,
     /// What the statement's dependent subqueries did, for its profile.
     subqueries: std::sync::Arc<SubqueryLog>,
 }
@@ -2777,6 +2860,8 @@ impl Clone for MemoryTracker {
             spill: self.spill.clone(),
             profile: self.profile.clone(),
             outer_sets: std::sync::Arc::clone(&self.outer_sets),
+            kept: std::sync::atomic::AtomicUsize::new(0),
+            given_up: std::sync::Arc::clone(&self.given_up),
             subqueries: std::sync::Arc::clone(&self.subqueries),
         }
     }
@@ -2846,6 +2931,8 @@ impl MemoryTracker {
             spill: spill::QuerySpill::new(),
             profile: None,
             outer_sets: outer_set::StatementSets::default(),
+            kept: std::sync::atomic::AtomicUsize::new(0),
+            given_up: std::sync::Arc::default(),
             subqueries: std::sync::Arc::default(),
         }
     }
@@ -2864,6 +2951,8 @@ impl MemoryTracker {
             spill: self.spill.clone(),
             profile: self.profile.clone(),
             outer_sets: std::sync::Arc::clone(&self.outer_sets),
+            kept: std::sync::atomic::AtomicUsize::new(0),
+            given_up: std::sync::Arc::clone(&self.given_up),
             subqueries: std::sync::Arc::clone(&self.subqueries),
         }
     }
@@ -2885,8 +2974,22 @@ impl MemoryTracker {
             spill: self.spill.clone(),
             profile: self.profile.clone(),
             outer_sets: std::sync::Arc::clone(&self.outer_sets),
+            kept: std::sync::atomic::AtomicUsize::new(0),
+            given_up: std::sync::Arc::clone(&self.given_up),
             subqueries: std::sync::Arc::clone(&self.subqueries),
         }
+    }
+
+    /// Notes that `bytes` of what is reserved are the statement's own.
+    fn note_kept(&self, bytes: usize) {
+        self.kept
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What is reserved for operators: all but what the statement keeps.
+    fn held_by_operators(&self) -> usize {
+        self.used()
+            .saturating_sub(self.kept.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The statement's set-at-a-time subquery answers.

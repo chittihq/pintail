@@ -319,6 +319,12 @@ impl<'snapshot> SnapshotScanProvider<'snapshot> {
 }
 
 impl ScanProvider for SnapshotScanProvider<'_> {
+    fn rows_at_most(&self, database_id: DatabaseId, table_id: TableId) -> Option<u64> {
+        self.snapshots
+            .get(&(database_id, table_id))
+            .map(|snapshot| snapshot.physical_row_upper_bound())
+    }
+
     fn table_provider(
         &self,
         database_id: DatabaseId,

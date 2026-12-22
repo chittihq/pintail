@@ -97,6 +97,10 @@ pub struct ExecCounters {
     /// Pairs of an inner equality join a `COUNT(*)` counted from how many
     /// build rows each key holds, without producing them.
     pub join_pairs_counted: u64,
+    /// Right rows an equality join under a grouped `COUNT` indexed before
+    /// it proved to hold too few rows per key to be counted, and so was
+    /// left to read them again as a join.
+    pub counted_join_declined_rows: u64,
     /// Left rows of a join with no hashable equality key whose candidate
     /// right rows came from a search of the sorted right input.
     pub range_join_searches: u64,
@@ -179,6 +183,7 @@ thread_local! {
             membership_probe_builds: 0,
             membership_probes: 0,
             join_pairs_counted: 0,
+            counted_join_declined_rows: 0,
             range_join_searches: 0,
             range_join_second_bounds: 0,
             range_join_pairs_tested: 0,

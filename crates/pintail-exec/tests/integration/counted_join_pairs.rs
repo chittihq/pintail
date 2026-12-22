@@ -67,6 +67,11 @@ fn schema() -> TableSchema {
 }
 
 fn run(sql: &str) -> (Vec<Vec<Value>>, ExecCounters) {
+    run_estimated(sql, ROWS)
+}
+
+/// The answer when the catalog says the table holds `estimate` rows.
+fn run_estimated(sql: &str, estimate: u64) -> (Vec<Vec<Value>>, ExecCounters) {
     let directory = tempfile::tempdir().expect("directory");
     let mut table =
         TableStore::open(directory.path(), schema(), StoreOptions::default()).expect("table");
@@ -97,9 +102,11 @@ fn run(sql: &str) -> (Vec<Vec<Value>>, ExecCounters) {
         TableId::new(1),
         "readings",
         schema(),
-        TableStatistics::with_row_count(ROWS),
+        TableStatistics::with_row_count(estimate),
     )
-    .expect("entry");
+    .expect("entry")
+    .with_key_columns([1])
+    .expect("key");
     let catalog = CatalogSnapshot::new([
         DatabaseEntry::new(DatabaseId::new(1), "app", [entry]).expect("database")
     ])
@@ -505,4 +512,382 @@ fn a_counted_expression_that_fails_on_an_unpaired_row_keeps_the_join() {
     );
     assert_eq!(answer, vec![vec![Value::UInt64(1), Value::UInt64(0)]]);
     assert_eq!(counters.join_pairs_counted, 0);
+}
+
+/// Per row of the table, how many rows share its pair number: two for all
+/// of them, so the right side holds two rows per key.
+fn pairs_by_id() -> Vec<Vec<Value>> {
+    (0..ROWS)
+        .map(|id| vec![Value::UInt64(id), Value::UInt64(2)])
+        .collect()
+}
+
+/// A right side of few rows per key is left to the join after its first
+/// rows, not after all of them, and the join still sees every row.
+#[test]
+fn few_rows_per_key_are_given_up_early() {
+    for kind in ["LEFT", "INNER"] {
+        let sql = format!(
+            "SELECT a.id, COUNT(b.id) FROM readings a {kind} JOIN readings b \
+             ON a.pair = b.pair GROUP BY a.id ORDER BY a.id"
+        );
+        let (answer, counters) = run(&sql);
+        assert_eq!(answer, pairs_by_id(), "{sql}");
+        assert_eq!(counters.join_pairs_counted, 0, "{sql}");
+        assert_eq!(counters.counted_join_declined_rows, 1_024, "{sql}");
+    }
+}
+
+/// An estimate has no say in whether a join is counted: none far too low
+/// turns away keys of many rows, on either side.
+#[test]
+fn a_wrong_estimate_changes_the_path_and_never_the_answer() {
+    let many = "SELECT a.id, COUNT(b.id) FROM readings a JOIN readings b \
+                ON a.half = b.half GROUP BY a.id ORDER BY a.id";
+    let few = "SELECT a.id, COUNT(b.id) FROM readings a JOIN readings b \
+               ON a.pair = b.pair GROUP BY a.id ORDER BY a.id";
+    let (expected, _) = run(many);
+    for estimate in [1, 100, 1_500, 2_100, ROWS, 5_000] {
+        let (answer, counters) = run_estimated(many, estimate);
+        assert_eq!(answer, expected, "estimated {estimate}");
+        assert!(counters.join_pairs_counted > 0, "estimated {estimate}");
+        assert_eq!(counters.counted_join_declined_rows, 0, "{estimate}");
+
+        let (answer, counters) = run_estimated(few, estimate);
+        assert_eq!(answer, pairs_by_id(), "estimated {estimate}");
+        assert_eq!(counters.join_pairs_counted, 0, "estimated {estimate}");
+    }
+
+    // Five keys of over four hundred rows each, mixed, in a table taken for
+    // next to nothing.
+    let mixed = "SELECT a.id, COUNT(b.id) FROM readings a JOIN readings b \
+                 ON a.slot = b.slot GROUP BY a.id ORDER BY a.id";
+    let (expected, counters) = run(mixed);
+    assert!(counters.join_pairs_counted > 0, "{mixed}");
+    let (answer, counters) = run_estimated(mixed, 1);
+    assert_eq!(answer, expected, "{mixed}");
+    assert!(counters.join_pairs_counted > 0, "{mixed}");
+    assert_eq!(counters.counted_join_declined_rows, 0, "{mixed}");
+}
+
+/// What `sql` answers and leaves in its session.
+struct InSession {
+    answer: Vec<Vec<Value>>,
+    counters: ExecCounters,
+    /// The user variable `n`, zero before the statement.
+    n: Option<Value>,
+    divisions_by_zero: u64,
+    conversions: u64,
+}
+
+impl InSession {
+    fn warnings(&self) -> u64 {
+        self.divisions_by_zero + self.conversions
+    }
+}
+
+fn run_with_session(sql: &str) -> InSession {
+    let writes = pintail_sql::UserVariableWrites::default();
+    writes.set("n".to_owned(), Value::Int64(0), Some(DataType::Int64));
+    let _ = pintail_exec::take_session_division_warnings();
+    let _ = pintail_exec::take_session_conversion_warnings();
+    let (answer, counters) =
+        pintail_sql::with_user_variable_writes(Some(writes.clone()), || run(sql));
+    InSession {
+        answer,
+        counters,
+        n: writes.get("n"),
+        divisions_by_zero: pintail_exec::take_session_division_warnings(),
+        conversions: pintail_exec::take_session_conversion_warnings().1,
+    }
+}
+
+/// A side that assigns a user variable is read once: the join that takes
+/// over from a count given up would read it again, from where the first
+/// reading left the variable.
+#[test]
+fn a_side_that_assigns_a_variable_is_read_once() {
+    // The first ten rows of the numbered side are marked, and each row of
+    // it pairs with the two rows that share its pair number.
+    let numbered = "(SELECT id, pair, IF((@n := @n + 1) <= 10, 1, NULL) AS hit FROM readings)";
+    let counts = |sql: &str| {
+        let InSession { answer, n, .. } = run_with_session(sql);
+        // The variable's arithmetic is in doubles.
+        let rows = f64::from(u32::try_from(ROWS).expect("small"));
+        assert_eq!(
+            n,
+            Some(Value::Float64(pintail_types::Float64::new(rows))),
+            "{sql}: one assignment a row"
+        );
+        answer
+    };
+    let sql = format!(
+        "SELECT a.id, COUNT(b.hit) FROM readings a JOIN {numbered} b ON a.pair = b.pair \
+         GROUP BY a.id ORDER BY a.id"
+    );
+    let expected = (0..ROWS)
+        .map(|id| {
+            vec![
+                Value::UInt64(id),
+                Value::UInt64(if id < 10 { 2 } else { 0 }),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts(&sql), expected, "{sql}");
+
+    // The numbered side on the left, each of its rows in a group by itself.
+    let sql = format!(
+        "SELECT a.id, a.hit, COUNT(b.id) FROM {numbered} a JOIN readings b ON a.pair = b.pair \
+         GROUP BY a.id, a.hit ORDER BY a.id"
+    );
+    let answer = counts(&sql);
+    assert_eq!(answer.len() as u64, ROWS, "{sql}");
+    assert_eq!(
+        answer.iter().filter(|row| row[1] != Value::Null).count(),
+        10,
+        "{sql}"
+    );
+}
+
+/// Asks for `SELECT {key}, {counted} FROM {from} GROUP BY {key}` as it is
+/// and with an aggregate beside it that keeps the join from being counted,
+/// holds the two to one answer and one number of warnings, and gives that
+/// number and what the first did.
+fn asked_as_the_join(key: &str, counted: &str, from: &str) -> (u64, ExecCounters) {
+    let ask = |more: &str| {
+        run_with_session(&format!(
+            "SELECT {key}, {counted}{more} FROM {from} GROUP BY {key} ORDER BY {key}"
+        ))
+    };
+    let (tried, mut joined) = (ask(""), ask(", MAX(a.id)"));
+    for row in &mut joined.answer {
+        row.pop();
+    }
+    assert_eq!(tried.answer, joined.answer, "{counted} FROM {from}");
+    assert_eq!(joined.counters.join_pairs_counted, 0, "{from}");
+    assert_eq!(
+        tried.warnings(),
+        joined.warnings(),
+        "{key}, {counted} FROM {from}"
+    );
+    (tried.warnings(), tried.counters)
+}
+
+/// The sides, keys and counted expressions of an equality may warn. Given
+/// up, the statement warns as often as its join does, and so it does
+/// counted where the expression counted is not what warns.
+#[test]
+fn an_equality_warns_as_its_join_does() {
+    // Text that is no number warns when it is read as one, and rows 0 and 1
+    // hold pair 0. Two rows share a pair, a thousand a half.
+    for (counted, on, either_way) in [
+        ("COUNT(b.id)", "= b.{key} AND b.zone + 0 = 0", true),
+        (
+            "COUNT(b.id)",
+            "= b.{key} AND DAYOFWEEK(b.zone) IS NULL",
+            true,
+        ),
+        ("COUNT(b.id)", "= CONCAT(b.{key}, 'x')", true),
+        ("COUNT(1 / b.pair)", "= b.{key}", false),
+        ("COUNT(b.zone + b.id)", "= b.{key}", false),
+    ] {
+        for (key, few) in [("pair", true), ("half", false)] {
+            for kind in ["INNER", "LEFT"] {
+                if !few && !either_way {
+                    continue;
+                }
+                let on = on.replace("{key}", key);
+                let from = format!("readings a {kind} JOIN readings b ON a.{key} {on}");
+                let (warnings, counters) = asked_as_the_join("a.id", counted, &from);
+                assert!(warnings > 0, "{counted} FROM {from}");
+                assert_eq!(counters.join_pairs_counted == 0, few, "{from}");
+                assert_eq!(counters.counted_join_declined_rows > 0, few, "{from}");
+            }
+        }
+    }
+    // Grouped by what could warn and does not.
+    let from = "readings a JOIN readings b ON a.half = b.half";
+    let (warnings, counters) = asked_as_the_join("DATE(a.slot)", "COUNT(b.id)", from);
+    assert!(warnings == 0 && counters.join_pairs_counted > 0);
+}
+
+/// Whatever a side is, and whether or not it keeps its answer for a second
+/// reading, a count over it warns as the join does.
+#[test]
+fn a_costly_side_warns_once() {
+    let grouped = "(SELECT pair, id FROM readings GROUP BY pair, id)";
+    let asked = "(SELECT id, pair, half, (SELECT SUM(1 / c.pair) FROM readings c {more} \
+                 WHERE c.pair = readings.pair) AS v FROM readings)";
+    let asked_together = asked.replace("{more}", "JOIN readings e ON e.id = c.id");
+    let asked_apart = asked.replace("{more}", "");
+    for (counted, right, on, warnings) in [
+        // The counted expression alone warns.
+        (
+            "COUNT(1 / b.pair)",
+            grouped,
+            "a.pair = b.pair AND a.pair > 0",
+            0,
+        ),
+        ("COUNT(1 / b.pair)", grouped, "a.pair = b.pair", 4),
+        // The same with rows of no known number, given up after the last.
+        (
+            "COUNT(1 / b.pair)",
+            "(SELECT c.pair, c.id FROM readings c JOIN readings e ON e.id = c.id \
+             GROUP BY c.pair, c.id)",
+            "a.pair = b.pair",
+            4,
+        ),
+        // Nothing is kept: two pairs of rows for pair 0.
+        (
+            "COUNT(b.v)",
+            "(SELECT c.pair, 1 / e.pair AS v FROM readings c JOIN readings e ON c.pair = e.pair)",
+            "a.pair = b.pair",
+            4,
+        ),
+        (
+            "COUNT(b.v)",
+            "(SELECT DISTINCT id, pair, 1 / pair AS v FROM readings)",
+            "a.pair = b.pair",
+            2,
+        ),
+        // All of it is kept.
+        (
+            "COUNT(b.v)",
+            "(SELECT pair, SUM(1 / pair) AS v FROM readings GROUP BY pair)",
+            "a.pair = b.pair",
+            2,
+        ),
+        (
+            "COUNT(b.v)",
+            "(SELECT pair, id, SUM(1 / pair) AS v FROM readings GROUP BY pair, id)",
+            "a.pair = b.pair",
+            2,
+        ),
+        // It is kept, and a counted expression fails on rows nothing pairs
+        // with, so the join is left to answer.
+        (
+            "COUNT(b.v), COUNT(JSON_EXTRACT(b.zone, '$'))",
+            "(SELECT pair, id, zone, SUM(1 / pair) AS v FROM readings GROUP BY pair, id, zone)",
+            "a.pair = b.pair + 100000",
+            2,
+        ),
+        (
+            "COUNT(b.v)",
+            "(SELECT half, id, SUM(1 / pair) AS v FROM readings GROUP BY half, id)",
+            "a.half = b.half",
+            2,
+        ),
+    ] {
+        let from = format!("readings a JOIN {right} b ON {on}");
+        let (warned, _) = asked_as_the_join("a.id", counted, &from);
+        assert_eq!(warned, warnings, "{counted} FROM {from}");
+    }
+    // Windows, and rows of two selects compared whole, are worked out again.
+    for right in [
+        "(SELECT pair, id, 1 / pair AS v, ROW_NUMBER() OVER (ORDER BY id) AS n FROM readings)",
+        "(SELECT pair, SUM(1 / pair) OVER (PARTITION BY id) AS v FROM readings)",
+        "(SELECT id, pair, 1 / pair AS v FROM readings EXCEPT SELECT 0, 0, 0)",
+    ] {
+        let from = format!("readings a JOIN {right} b ON a.pair = b.pair");
+        let (warned, counters) = asked_as_the_join("a.id", "COUNT(b.v)", &from);
+        assert_eq!(warned, 2, "{from}");
+        assert!(counters.counted_join_declined_rows > 0, "{from}");
+    }
+    // The groups are kept and what is worked out over them is not: a count
+    // given up over such a side repeats what that raised.
+    let sql = "SELECT a.id, COUNT(b.v) FROM readings a JOIN (SELECT pair, id, 1 / pair AS v \
+               FROM readings GROUP BY pair, id) b ON a.pair = b.pair GROUP BY a.id";
+    let tried = run_with_session(sql);
+    assert!(tried.counters.counted_join_declined_rows > 0);
+    assert_eq!(tried.warnings(), 4);
+    for right in [asked_together, asked_apart] {
+        for key in ["pair", "half"] {
+            let from = format!("readings a JOIN {right} b ON a.{key} = b.{key}");
+            let (warned, _) = asked_as_the_join("a.id", "COUNT(b.v)", &from);
+            assert!(warned > 0, "{from}");
+            // Grouped by the right side, it is not one to count.
+            let (warned, counters) = asked_as_the_join("b.id", "COUNT(b.v)", &from);
+            assert!(warned > 0 && counters.join_pairs_counted == 0, "{from}");
+        }
+    }
+    // A costly left side beside a plain right one.
+    let from = "(SELECT DISTINCT pair, pair AS id FROM readings WHERE pair > 0) a \
+                JOIN readings b ON a.pair = b.pair";
+    let (warned, _) = asked_as_the_join("a.pair", "COUNT(1 / b.pair)", from);
+    assert_eq!(warned, 0);
+}
+
+/// Reading a user variable changes nothing, so sides filtered by one are
+/// counted like any other.
+#[test]
+fn a_side_filtered_by_a_variable_is_counted() {
+    // A variable the connection has not set binds as text.
+    let count = |least: &str| {
+        let side = format!("(SELECT id, half FROM readings WHERE zone > {least})");
+        run_with_session(&format!(
+            "SELECT a.id, COUNT(b.id) FROM {side} a JOIN {side} b ON a.half = b.half \
+             GROUP BY a.id ORDER BY a.id"
+        ))
+    };
+    let read = count("@n");
+    let written = count("'0'");
+    assert_eq!(read.answer, written.answer);
+    assert!(read.counters.join_pairs_counted > 0);
+    assert_eq!(
+        read.counters.join_pairs_counted,
+        written.counters.join_pairs_counted
+    );
+}
+
+/// An inequality's join makes every pair, so it is counted over any side
+/// but one that assigns.
+#[test]
+fn an_inequality_is_counted_over_any_side_that_assigns_nothing() {
+    let mut answers = Vec::new();
+    for right in [
+        "readings b ON b.id < a.id AND DATE(b.slot) = '2024-05-02'",
+        "(SELECT id FROM readings WHERE DATE(slot) = '2024-05-02' AND id > @n) b ON b.id < a.id",
+        "(SELECT id FROM readings WHERE DATE(slot) = '2024-05-02' GROUP BY id) b ON b.id < a.id",
+        "(SELECT c.id FROM readings c JOIN readings d ON d.id = c.id \
+          WHERE DATE(c.slot) = '2024-05-02') b ON b.id < a.id",
+    ] {
+        let sql = format!(
+            "SELECT a.id, COUNT(b.id) FROM readings a JOIN {right} GROUP BY a.id ORDER BY a.id"
+        );
+        let InSession {
+            answer, counters, ..
+        } = run_with_session(&sql);
+        assert!(counters.join_pairs_counted > 0, "{sql}");
+        answers.push(answer);
+    }
+    assert!(answers.iter().all(|answer| *answer == answers[0]));
+
+    let sql = "SELECT a.id, COUNT(b.hit) FROM readings a JOIN \
+               (SELECT id, (@n := @n + 1) AS hit FROM readings WHERE id < 40) b ON b.id < a.id \
+               WHERE a.id < 40 GROUP BY a.id";
+    assert_eq!(
+        run_with_session(sql).counters.join_pairs_counted,
+        0,
+        "{sql}"
+    );
+}
+
+/// A join is counted though its counted expression warns: once for each
+/// right row, and once for all the left rows that pair with none.
+#[test]
+fn a_counted_expression_that_warns_is_counted() {
+    for (counted, on, warnings) in [
+        ("COUNT(1 / b.pair)", "b.id < a.id", 2),
+        ("COUNT(1 / b.pair)", "a.half <> b.half", 2),
+        // Row 0 has no half to pair by, and is not evaluated.
+        ("COUNT(1 / b.pair)", "a.half = b.half", 1),
+        ("COUNT(1 / IF(b.id IS NULL, 0, 1))", "a.half = b.half", 1),
+    ] {
+        let sql = format!(
+            "SELECT a.id, {counted} FROM readings a LEFT JOIN readings b ON {on} GROUP BY a.id"
+        );
+        let tried = run_with_session(&sql);
+        assert!(tried.counters.join_pairs_counted > 0, "{sql}");
+        assert_eq!(tried.warnings(), warnings, "{sql}");
+    }
 }

@@ -133,6 +133,12 @@ stays readable as a list of things to fix.
   number, JSON and regex notes, optimizer notes - are not recorded. Where a statement repeats a warning, the count follows how
   often Pintail evaluates the expression, which can differ from `MySQL`'s
   (an `ORDER BY` over a computed column makes `MySQL` warn twice per row).
+  A `COUNT(expression)` over a join that is counted without making its pairs
+  evaluates the expression once per right row and once for all unpaired left
+  rows, so it warns fewer times than MySQL does, or for a row that pairs with
+  nothing.
+  Where such a count is tried and given up and either side is a derived
+  aggregate, a warning raised over the sides' rows can be reported twice.
 - A `LATERAL` body that puts an outer column beside an aggregate is refused:
   `LATERAL (SELECT DATEDIFF(o.d, MAX(p.d)) FROM p ...)` fails with "neither
   grouped nor aggregated", where MySQL answers.
