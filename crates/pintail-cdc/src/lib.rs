@@ -25,6 +25,7 @@ const FORMAT_DESCRIPTION_EVENT: u8 = 0x0f;
 mod gtid;
 mod narrowing;
 mod rowimage;
+mod shape;
 #[cfg(test)]
 mod simulation;
 
@@ -1478,7 +1479,7 @@ async fn run_cdc_inner(
                             &targets[target_index].source.name,
                         )?;
                     }
-                    let mut alignment = live.then(|| {
+                    let alignment = live.then(|| {
                         RowAlignment::resolve(
                             &targets[target_index].source,
                             table_map,
@@ -1488,36 +1489,11 @@ async fn run_cdc_inner(
                     if matches!(alignment, Some(Err(_))) {
                         let row_columns =
                             usize::try_from(table_map.columns_count()).unwrap_or(usize::MAX);
-                        // One probe per table per row width. A source that is
-                        // genuinely broken keeps failing on the same width, and
-                        // must not probe-storm MySQL once per row it sends.
+                        // One report per table per row width: a source that
+                        // keeps sending the width says so once.
                         if drift_heals.insert((target_index, row_columns)) {
-                            // The heal changes the store's schema, and the
-                            // rows waiting in the batch were shaped for the
-                            // one before it.
-                            flush!();
-                            heal_schema_drift(
-                                pool,
-                                &report.database,
-                                database_id,
-                                &mut targets[target_index],
-                                &mut metadata,
-                                table_map,
-                            )
-                            .await?;
+                            decline_schema_drift(database_id, &targets[target_index], table_map);
                         }
-                        // Re-ask whether or not the probe ran. The two are
-                        // independent: the probe refreshes the schema, while
-                        // the second ask accepts a column the image carries
-                        // and the schema has genuinely dropped. An image older
-                        // than an adopted DROP needs only the latter, and
-                        // tying it to the probe stranded exactly that case
-                        // once the width had been tried.
-                        alignment = Some(RowAlignment::resolve(
-                            &targets[target_index].source,
-                            table_map,
-                            UnknownColumn::Ignore,
-                        ));
                     }
                     match alignment {
                         Some(Ok(alignment)) => {
@@ -1752,7 +1728,9 @@ async fn run_cdc_inner(
                             event.header().timestamp(),
                             query.status_vars(),
                         );
-                        apply_ddl_actions(
+                        // Boxed: a statement's handling holds a probe and a
+                        // catalogue read, more than the stream's own state.
+                        Box::pin(apply_ddl_actions(
                             pool,
                             metadata_path,
                             database_id,
@@ -1766,7 +1744,7 @@ async fn run_cdc_inner(
                             &statement,
                             &clock,
                             actions,
-                        )
+                        ))
                         .await?;
                     }
                     position.pos = event_position;
@@ -2145,7 +2123,7 @@ async fn apply_ddl_actions(
         match action {
             DdlAction::Alter {
                 table,
-                kind: AlterKind::AddOrDropColumns { added, dropped },
+                kind: AlterKind::AddOrDropColumns { .. },
             } => {
                 let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) else {
                     continue;
@@ -2162,6 +2140,22 @@ async fn apply_ddl_actions(
                     )?;
                     continue;
                 };
+                if refuse_unless_statement_left(
+                    pool,
+                    &report.database,
+                    metadata,
+                    database_id,
+                    targets,
+                    index,
+                    blocked_targets,
+                    statement,
+                    &source,
+                    every_column_tracked,
+                )
+                .await?
+                {
+                    continue;
+                }
                 let fills = added_fill_context(
                     pool,
                     &targets[index].source,
@@ -2179,8 +2173,6 @@ async fn apply_ddl_actions(
                     blocked_targets,
                     statement,
                     source,
-                    (added.as_slice(), dropped.as_slice()),
-                    every_column_tracked,
                     &fills,
                 )?;
             }
@@ -2306,32 +2298,25 @@ async fn apply_ddl_actions(
                     )?;
                     continue;
                 }
-                let mut previous = with_renamed_columns(&targets[index].source, &renames);
-                // The probe shows the source as it is now, which may no
-                // longer be what this statement left: the new name already
-                // renamed again or dropped, another column already added.
-                // The tracked table with the names changed IS the schema as
-                // of the statement - a rename touches nothing else - so that
-                // is what a pure rename adopts. Following the probe dropped
-                // a renamed column before its DROP arrived, and the rows
-                // written in between then had one column more than the
-                // schema and could not be placed.
-                let moved_past = renames_moved_past(&source, &renames);
-                let source = if every_column_tracked
-                    && ddl::renames_columns_only(statement)
-                    && place_columns_in_order(&mut previous).is_ok()
+                if refuse_unless_statement_left(
+                    pool,
+                    &report.database,
+                    metadata,
+                    database_id,
+                    targets,
+                    index,
+                    blocked_targets,
+                    statement,
+                    &source,
+                    every_column_tracked,
+                )
+                .await?
                 {
-                    if moved_past {
-                        pintail_log::log_info!(
-                            "cdc schema change applied as of its statement db={database_id} \
-                             table={table}: the source has since changed the table again: \
-                             {statement}"
-                        );
-                    }
-                    previous.clone()
-                } else {
-                    source
-                };
+                    continue;
+                }
+                // The probe is the table this statement left: the renames
+                // carry each stable column ID to its new name.
+                let previous = with_renamed_columns(&targets[index].source, &renames);
                 let source = match pintail_probe::stabilize_source_table(&previous, source) {
                     Ok(source) => source,
                     Err(reason) => {
@@ -2347,20 +2332,6 @@ async fn apply_ddl_actions(
                         continue;
                     }
                 };
-                // Read from the probe, the table may already be laid out as
-                // a later statement left it.
-                if let Some(reason) = layout_moved(&previous, &source, statement) {
-                    quarantine_schema_change(
-                        metadata,
-                        database_id,
-                        &targets[index],
-                        index,
-                        blocked_targets,
-                        &format!("{statement}; {}: {reason}", pintail_probe::IN_PLACE_REFUSAL),
-                        None,
-                    )?;
-                    continue;
-                }
                 let version = next_schema_version(targets[index].store.schema().version())?;
                 let schema = source.table_schema_with_version(version)?;
                 let name = targets[index].source.name.clone();
@@ -2414,22 +2385,6 @@ async fn apply_ddl_actions(
                 // columns match it by name and every redeclaration below is
                 // judged against the column it really redeclares. Read as a
                 // drop and an add, an ordinary rename recopied the table.
-                if renames_moved_past(&source, &renames) {
-                    quarantine_schema_change(
-                        metadata,
-                        database_id,
-                        &targets[index],
-                        index,
-                        blocked_targets,
-                        &format!(
-                            "{statement}; {}: the source has renamed or dropped a column this \
-                             statement renames again since, so the columns cannot be matched",
-                            pintail_probe::IN_PLACE_REFUSAL
-                        ),
-                        None,
-                    )?;
-                    continue;
-                }
                 if let Some(reason) = renamed_key_column(&targets[index].source, &renames) {
                     quarantine_schema_change(
                         metadata,
@@ -2442,13 +2397,29 @@ async fn apply_ddl_actions(
                     )?;
                     continue;
                 }
+                if refuse_unless_statement_left(
+                    pool,
+                    &report.database,
+                    metadata,
+                    database_id,
+                    targets,
+                    index,
+                    blocked_targets,
+                    statement,
+                    &source,
+                    every_column_tracked,
+                )
+                .await?
+                {
+                    continue;
+                }
                 let tracked = with_renamed_columns(&targets[index].source, &renames);
                 // Storage-compatible type changes evolve in place; anything
                 // else fails stabilization (or the store's segment re-read)
                 // and quarantines for resync exactly like before. A change
                 // that rewrites only the values meeting a condition comes
                 // back with the condition, for the rows to answer.
-                let (mut source, proofs) =
+                let (source, proofs) =
                     match pintail_probe::stabilize_source_table_given_rows(&tracked, source) {
                         Ok(stabilized) => stabilized,
                         Err(reason) => {
@@ -2464,38 +2435,13 @@ async fn apply_ddl_actions(
                             continue;
                         }
                     };
-                // A column a later statement added takes an ID no stored
-                // value carries, even one a dropped column used to hold.
-                source = renumber_readded_columns(metadata, database_id, &tracked, source)?;
-                if let Some(reason) = layout_moved(&tracked, &source, statement) {
-                    quarantine_schema_change(
-                        metadata,
-                        database_id,
-                        &targets[index],
-                        index,
-                        blocked_targets,
-                        &format!("{statement}; {}: {reason}", pintail_probe::IN_PLACE_REFUSAL),
-                        None,
-                    )?;
-                    continue;
-                }
-                // What the statement itself declared, on every flavor: a
-                // narrowing the source has already widened back rewrote
-                // stored values the probe no longer shows. A spelling the
-                // catalogue does not share only ever refuses, never adopts.
-                let declared = ddl::modified_columns(statement);
                 // A table being copied, or already set aside, does not hold
                 // the rows as this statement found them.
                 let rows_as_of_statement =
                     !blocked_targets.contains(&index) && !snapshot_fences.contains_key(&index);
-                if let Err(reason) = narrowing::decide(
-                    &tracked,
-                    &targets[index].store,
-                    &source,
-                    &proofs,
-                    declared.as_deref(),
-                    rows_as_of_statement,
-                ) {
+                if let Err(reason) =
+                    narrowing::decide(&targets[index].store, &proofs, rows_as_of_statement)
+                {
                     quarantine_schema_change(
                         metadata,
                         database_id,
@@ -2503,28 +2449,6 @@ async fn apply_ddl_actions(
                         index,
                         blocked_targets,
                         &format!("{statement}; {}: {reason}", pintail_probe::IN_PLACE_REFUSAL),
-                        None,
-                    )?;
-                    continue;
-                }
-                // A column the probe shows and the table lacks was added by a
-                // statement still ahead in the stream; its rows need the same
-                // fill that statement would have given them.
-                if let Err(reason) = added_fill::resolve_added_fills(
-                    &tracked,
-                    &mut source,
-                    &added_fill::FillContext {
-                        mysql_catalogue: every_column_tracked,
-                        ..added_fill::FillContext::default()
-                    },
-                ) {
-                    quarantine_schema_change(
-                        metadata,
-                        database_id,
-                        &targets[index],
-                        index,
-                        blocked_targets,
-                        &format!("{statement}; {reason}"),
                         None,
                     )?;
                     continue;
@@ -2583,6 +2507,22 @@ async fn apply_ddl_actions(
                     )?;
                     continue;
                 };
+                if refuse_unless_statement_left(
+                    pool,
+                    &report.database,
+                    metadata,
+                    database_id,
+                    targets,
+                    index,
+                    blocked_targets,
+                    statement,
+                    &source,
+                    every_column_tracked,
+                )
+                .await?
+                {
+                    continue;
+                }
                 // Indexes have no storage representation here; adopt the
                 // refreshed key metadata (unique keys, reconciliation flag)
                 // without a schema generation. A changed key strategy fails
@@ -3089,54 +3029,57 @@ fn renamed_key_column(tracked: &SourceTable, renames: &[(String, String)]) -> Op
     })
 }
 
-/// Why the schema the probe gives cannot be adopted as the one `statement`
-/// left, from the layout of its columns.
-///
-/// Rows written between this statement and the next are laid out as this
-/// one left the table, and a row image with as many values as the adopted
-/// schema has columns is read position by position. The probe shows the
-/// source as it is now: a later statement that moved a column, or dropped
-/// one and added another, gives the same count in another order, and every
-/// such row would put its values in the wrong columns. So the adopted
-/// columns have to keep every column the table had, in the order it had
-/// them; columns a later statement added are placed by name or type, as the
-/// count then differs. A statement that moves a column itself is not read
-/// for where it put it.
-fn layout_moved(tracked: &SourceTable, adopted: &SourceTable, statement: &str) -> Option<String> {
-    if ddl::moves_columns(statement) {
-        return Some("the statement moves a column".to_owned());
-    }
-    let kept = adopted
-        .columns
-        .iter()
-        .filter(|column| tracked.columns.iter().any(|known| known.id == column.id))
-        .map(|column| column.id)
-        .collect::<Vec<_>>();
-    let before = tracked
-        .columns
-        .iter()
-        .map(|column| column.id)
-        .collect::<Vec<_>>();
-    (kept != before).then(|| {
-        "the source has since dropped or moved a column, so rows written after this statement \
-         cannot be placed against the table as it is now"
-            .to_owned()
-    })
+/// The table's default character set as the source shows it, which a text
+/// column a statement declares without one takes. `None` when it cannot be
+/// read; such a column is then not adopted in place.
+async fn table_charset(pool: &Pool, database: &str, table: &str) -> Option<String> {
+    let mut connection = pool.get_conn().await.ok()?;
+    let collation = connection
+        .exec_first::<Option<String>, _, _>(
+            "SELECT TABLE_COLLATION FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            (database, table),
+        )
+        .await
+        .ok()??;
+    collation?.split('_').next().map(str::to_owned)
 }
 
-/// Whether the source as probed no longer shows what `renames` left: a new
-/// name gone, or an old name back. The probe reads the source as it is now,
-/// which can be several statements past the one being applied.
-fn renames_moved_past(probed: &SourceTable, renames: &[(String, String)]) -> bool {
-    let named = |name: &str| {
-        probed
-            .columns
-            .iter()
-            .any(|column| column.name.eq_ignore_ascii_case(name))
+/// Quarantines the table unless the source shows exactly the table
+/// `statement` leaves of the tracked one - see [`shape`]. `true` when it
+/// did.
+#[allow(clippy::too_many_arguments)]
+async fn refuse_unless_statement_left(
+    pool: &Pool,
+    database: &str,
+    metadata: &mut MetaStore,
+    database_id: &str,
+    targets: &[CdcTarget],
+    index: usize,
+    blocked_targets: &mut BTreeSet<usize>,
+    statement: &str,
+    probed: &SourceTable,
+    every_column_tracked: bool,
+) -> Result<bool, CdcError> {
+    let charset = table_charset(pool, database, &probed.name).await;
+    let context = shape::Context {
+        every_column_tracked,
+        table_charset: charset.as_deref(),
     };
-    renames
-        .iter()
-        .any(|(old_name, new_name)| !named(new_name) || named(old_name))
+    let Err(reason) = shape::statement_left(&targets[index].source, probed, statement, &context)
+    else {
+        return Ok(false);
+    };
+    quarantine_schema_change(
+        metadata,
+        database_id,
+        &targets[index],
+        index,
+        blocked_targets,
+        &format!("{statement}; {}: {reason}", pintail_probe::IN_PLACE_REFUSAL),
+        None,
+    )?;
+    Ok(true)
 }
 
 fn quarantine_schema_change(
@@ -3308,74 +3251,10 @@ fn apply_column_change(
     blocked_targets: &mut BTreeSet<usize>,
     statement: &str,
     source: SourceTable,
-    (added, dropped): (&[String], &[String]),
-    every_column_tracked: bool,
     fills: &added_fill::FillContext,
 ) -> Result<(), CdcError> {
-    // The probe reads the source as it is NOW, which can be past this
-    // statement: a column dropped and then added back under its name reads
-    // as never having left, and the in-place change would keep the dropped
-    // column's values for the new one; a column added and since renamed is
-    // not there to be read at all. A mirror reads a statement seconds after
-    // the source ran it, so a migration of several statements met exactly
-    // that, and recopied the table every time.
-    //
-    // So the statement is applied to the table as tracked wherever its own
-    // text decides the result: that is the schema as of the statement's
-    // position, which is what the row images that follow it in the stream
-    // were written against. The probe is asked only about a column the
-    // statement does not fully describe, and only while the source still
-    // shows exactly what the statement did; past that the table is copied.
-    let moved_past = source_moved_past(
-        &targets[index].source,
-        &source,
-        statement,
-        (added, dropped),
-        every_column_tracked,
-    );
-    let source = match schema_as_of(
-        &targets[index].source,
-        statement,
-        added,
-        dropped,
-        every_column_tracked,
-        moved_past.then_some(&source),
-    ) {
-        Ok(as_of) if as_of.columns == targets[index].source.columns => {
-            // A replay of a statement already applied: a process that died
-            // between the change and its checkpoint reads it again.
-            pintail_log::log_info!(
-                "cdc schema change already applied db={database_id} table={}: {statement}",
-                targets[index].source.name
-            );
-            return Ok(());
-        }
-        Ok(as_of) => {
-            if moved_past {
-                pintail_log::log_info!(
-                    "cdc schema change applied as of its statement db={database_id} table={}: \
-                     the source has since changed the table again: {statement}",
-                    targets[index].source.name
-                );
-            }
-            as_of
-        }
-        Err(reason) if moved_past => {
-            return quarantine_schema_change(
-                metadata,
-                database_id,
-                &targets[index],
-                index,
-                blocked_targets,
-                &format!(
-                    "{statement}; the source's schema has already moved past this statement \
-                     and {reason}, so the table is recopied instead of evolved in place"
-                ),
-                None,
-            );
-        }
-        Err(_) => source,
-    };
+    // The caller has established that the probe is exactly the table this
+    // statement left, so the probe is what is adopted.
     let source = match pintail_probe::stabilize_source_table(&targets[index].source, source) {
         Ok(source) => source,
         Err(reason) => {
@@ -3430,307 +3309,6 @@ fn apply_column_change(
     }
     log_added_fills(database_id, &name, &fills);
     targets[index].source = source;
-    Ok(())
-}
-
-/// Whether the probed table is no longer what `statement` left: a column it
-/// dropped is there, or one it added is missing or was already tracked.
-fn source_moved_past(
-    tracked: &SourceTable,
-    probed: &SourceTable,
-    statement: &str,
-    (added, dropped): (&[String], &[String]),
-    every_column_tracked: bool,
-) -> bool {
-    let named = |columns: &[pintail_probe::SourceColumn], name: &str| {
-        columns
-            .iter()
-            .any(|column| column.name.eq_ignore_ascii_case(name))
-    };
-    let skipped = if every_column_tracked {
-        Vec::new()
-    } else {
-        added_columns_the_probe_skips(tracked, probed, statement, added, dropped)
-    };
-    let skipped_by_the_probe = |name: &str| {
-        skipped
-            .iter()
-            .any(|column| column.eq_ignore_ascii_case(name))
-    };
-    dropped.iter().any(|name| named(&probed.columns, name))
-        || added.iter().any(|name| {
-            (!named(&probed.columns, name) && !skipped_by_the_probe(name))
-                || named(&tracked.columns, name)
-        })
-}
-
-/// The columns `statement` adds that a probe leaves out by design.
-///
-/// A source whose virtual generated columns the mirror does not hold never
-/// shows such a column in a probe. One the statement itself declares that
-/// way is then missing because it is skipped, not because the source
-/// changed the table again - as long as the source declares exactly as many
-/// columns as the statement leaves.
-fn added_columns_the_probe_skips(
-    tracked: &SourceTable,
-    probed: &SourceTable,
-    statement: &str,
-    added: &[String],
-    dropped: &[String],
-) -> Vec<String> {
-    let declared_count = |table: &SourceTable| usize::try_from(table.source_column_count).ok();
-    let expected_count =
-        declared_count(tracked).map(|count| (count + added.len()).saturating_sub(dropped.len()));
-    if expected_count.is_none() || declared_count(probed) != expected_count {
-        return Vec::new();
-    }
-    ddl::added_columns(statement)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|column| column.virtual_generated)
-        .map(|column| column.name)
-        .collect()
-}
-
-/// [`schema_as_of`] for a source that has not moved past the statement.
-#[cfg(test)]
-fn schema_as_of_statement(
-    tracked: &SourceTable,
-    statement: &str,
-    added: &[String],
-    dropped: &[String],
-    every_column_tracked: bool,
-) -> Result<SourceTable, String> {
-    schema_as_of(
-        tracked,
-        statement,
-        added,
-        dropped,
-        every_column_tracked,
-        None,
-    )
-}
-
-/// The table as one `ADD COLUMN` / `DROP COLUMN` statement left it, worked
-/// out from the tracked table and the statement's own text.
-///
-/// Returns the reason when the statement alone does not decide the result:
-/// the tracked table skips source columns, so the statement cannot say where
-/// in a row image its columns sit; a dropped column is part of the key; or
-/// an added column carries a generated value, `AUTO_INCREMENT`, a key, or a
-/// type whose catalogue entry depends on defaults the statement lacks - or,
-/// while the source has not moved past the statement, a default or
-/// `NOT NULL`, which its catalogue describes better.
-///
-/// `moved_on` is the table as the source shows it now, given when the
-/// source has moved past the statement. It settles one thing the statement
-/// cannot: the character set and collation of a text column, which come
-/// from the table's defaults. They are taken from it only for a column it
-/// still shows under the very type the statement declared.
-fn schema_as_of(
-    tracked: &SourceTable,
-    statement: &str,
-    added: &[String],
-    dropped: &[String],
-    every_column_tracked: bool,
-    moved_on: Option<&SourceTable>,
-) -> Result<SourceTable, String> {
-    let moved_past = moved_on.is_some();
-    // The tracked table's own column count and ordinals are no evidence
-    // here: they come from the last probe, which is exactly what has moved
-    // on. Whether the mirror holds every source column is a property of the
-    // source's kind, and the caller knows it.
-    if !every_column_tracked {
-        return Err(
-            "the table has source columns the mirror does not hold, so the statement alone \
-             does not place its columns in a row image"
-                .to_owned(),
-        );
-    }
-    // Rebuilding from the tracked columns would keep the collation every
-    // text column had before the conversion; only the probe has the new one.
-    if ddl::converts_charset(statement) {
-        return Err("it converts the table's character set".to_owned());
-    }
-    let declarations = ddl::added_columns(statement)
-        .ok_or_else(|| "its column definitions cannot be read".to_owned())?;
-    let mut as_of = tracked.clone();
-    for name in dropped {
-        if tracked
-            .key
-            .columns
-            .iter()
-            .any(|key| key.eq_ignore_ascii_case(name))
-        {
-            return Err(format!("it drops the key column {name}"));
-        }
-        as_of
-            .columns
-            .retain(|column| !column.name.eq_ignore_ascii_case(name));
-    }
-    for name in added {
-        let declaration = declarations
-            .iter()
-            .find(|declaration| declaration.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("the definition of column {name} cannot be read"))?;
-        // A default or NOT NULL decides what the rows already copied hold,
-        // and the statement says which; the fill is worked out from it once
-        // the table as of the statement is known. Anything else - a
-        // generated value, AUTO_INCREMENT, a key - is not the statement's
-        // to say.
-        //
-        // Only once the source has moved past the statement, though: until
-        // then the catalogue describes this very column, collation and
-        // default included, and is the better record of it.
-        if !(declaration.plain_nullable || moved_past && declaration.fill_declared) {
-            return Err(format!(
-                "column {name} is declared with more than a nullable type, which the rows \
-                 already copied may need values for"
-            ));
-        }
-        // Already tracked: the statement is replayed, or the column was
-        // adopted early from a catalogue that already showed it. Either way
-        // the tracked column, fill included, is the one this statement added.
-        if !declaration.plain_nullable
-            && as_of
-                .columns
-                .iter()
-                .any(|existing| existing.name.eq_ignore_ascii_case(name))
-        {
-            continue;
-        }
-        let column = with_shown_character_set(
-            added_column(name, declaration, moved_on)?,
-            declaration,
-            moved_on,
-        );
-        if let Some(existing) = as_of
-            .columns
-            .iter()
-            .find(|existing| existing.name.eq_ignore_ascii_case(name))
-        {
-            if existing.mysql_column_type == column.mysql_column_type
-                && existing.nullable == column.nullable
-            {
-                continue;
-            }
-            return Err(format!(
-                "column {name} is already tracked under another declaration"
-            ));
-        }
-        let position = match &declaration.position {
-            ddl::AddedPosition::First => 0,
-            ddl::AddedPosition::Last => as_of.columns.len(),
-            ddl::AddedPosition::After(other) => {
-                as_of
-                    .columns
-                    .iter()
-                    .position(|column| column.name.eq_ignore_ascii_case(other))
-                    .ok_or_else(|| format!("column {name} follows {other}, which is not tracked"))?
-                    + 1
-            }
-        };
-        as_of.columns.insert(position, column);
-    }
-    place_columns_in_order(&mut as_of)?;
-    Ok(as_of)
-}
-
-/// The column `declaration` adds, described from its declared type, or for
-/// a text type from what the source still shows for it.
-fn added_column(
-    name: &str,
-    declaration: &ddl::AddedColumn,
-    moved_on: Option<&SourceTable>,
-) -> Result<pintail_probe::SourceColumn, String> {
-    let described = if let Some(terms) = ddl::declared_terms(&declaration.declared_type) {
-        pintail_probe::declared_column(&pintail_probe::DeclaredColumn {
-            ordinal: 0,
-            name: &declaration.name,
-            data_type: &terms.data_type,
-            column_type: &terms.column_type,
-            numeric_precision: terms.precision,
-            numeric_scale: terms.scale,
-            datetime_precision: terms.fraction,
-            nullable: declaration.nullable,
-            collation: None,
-        })
-    } else {
-        let shown = moved_on
-            .and_then(|table| still_shown_as_declared(table, declaration))
-            .ok_or_else(|| {
-                format!(
-                    "the type of column {name} ({}) is not decided by the statement alone",
-                    declaration.declared_type
-                )
-            })?;
-        pintail_probe::declared_column(&pintail_probe::DeclaredColumn {
-            ordinal: 0,
-            name: &declaration.name,
-            data_type: &shown.mysql_data_type,
-            column_type: &shown.mysql_column_type,
-            numeric_precision: None,
-            numeric_scale: None,
-            datetime_precision: None,
-            nullable: declaration.nullable,
-            collation: shown.collation.as_deref(),
-        })
-    };
-    described.map_err(|error| error.to_string())
-}
-
-/// [`added_column`] for a text column, with the character set the source
-/// shows for it: a declaration alone is read as utf8mb4, and the rows the
-/// stream carries for a latin1 column are not.
-fn with_shown_character_set(
-    mut column: pintail_probe::SourceColumn,
-    declaration: &ddl::AddedColumn,
-    moved_on: Option<&SourceTable>,
-) -> pintail_probe::SourceColumn {
-    if ddl::declared_terms(&declaration.declared_type).is_none()
-        && let Some(shown) = moved_on.and_then(|table| still_shown_as_declared(table, declaration))
-    {
-        column.character_set.clone_from(&shown.character_set);
-        column.collation.clone_from(&shown.collation);
-    }
-    column
-}
-
-/// The text column `table` still shows under the name and the very type
-/// `declaration` gave it: a later statement that retyped or replaced the
-/// column leaves a type that no longer reads the same.
-fn still_shown_as_declared<'table>(
-    table: &'table SourceTable,
-    declaration: &ddl::AddedColumn,
-) -> Option<&'table pintail_probe::SourceColumn> {
-    let spaceless = |text: &str| {
-        text.chars()
-            .filter(|character| !character.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
-    // A quoted label - an ENUM's, a SET's - is not type syntax: spacing
-    // and case inside it are part of the value, so such a type is not
-    // matched this way at all.
-    if declaration.declared_type.contains(['\'', '"']) {
-        return None;
-    }
-    table.columns.iter().find(|column| {
-        column.name.eq_ignore_ascii_case(&declaration.name)
-            && column.collation.is_some()
-            && !column.generated_stored
-            && spaceless(&column.mysql_column_type) == spaceless(&declaration.declared_type)
-    })
-}
-
-/// Numbers a table's columns as a row image of exactly these columns, in
-/// this order, carries them.
-fn place_columns_in_order(table: &mut SourceTable) -> Result<(), String> {
-    for (position, column) in table.columns.iter_mut().enumerate() {
-        column.ordinal = u32::try_from(position + 1).map_err(|error| error.to_string())?;
-    }
-    table.source_column_count =
-        u32::try_from(table.columns.len()).map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -4254,78 +3832,6 @@ impl PendingTransaction {
     }
 }
 
-/// Reconciles a table whose binlog row image has more or fewer columns than
-/// the probed schema, without resnapshotting it.
-///
-/// The DDL stream is the normal way a schema change arrives, and when it does
-/// this never fires. But that path has single points of failure - the
-/// statement landing while the stream was disconnected, a form the parser
-/// cannot classify, a topology where the DDL never reaches this stream - and
-/// every one of them shows up here instead, as a row image the decoder
-/// refuses because it cannot know which column is which. Production hit this
-/// three days running on a hand-written `ALTER TABLE ... ADD COLUMN`, and
-/// each occurrence marked the table for a full resnapshot: the whole table
-/// re-copied because one column appeared.
-///
-/// Re-probing and adopting the refreshed schema costs one round trip and
-/// keeps the stream running. It succeeds exactly when `stabilize_source_table`
-/// says the change is storage-compatible - an added or dropped column, which
-/// is the common case - and when it does not, the caller's existing path
-/// quarantines for resync as before. Healing is therefore strictly a
-/// shortcut around work that would otherwise happen anyway.
-///
-/// Except when the re-probe never reached the source: a source that is
-/// restarting says nothing about the table, and declining then quarantined a
-/// table - a full recopy - for an outage of seconds. That failure ends the
-/// catch-up instead, and the next one reads the same event again from the
-/// checkpoint and heals it then.
-async fn heal_schema_drift(
-    pool: &Pool,
-    database: &str,
-    database_id: &str,
-    target: &mut CdcTarget,
-    metadata: &mut MetaStore,
-    table_map: &mysql_async::binlog::events::TableMapEvent<'_>,
-) -> Result<(), CdcError> {
-    let table = target.source.name.clone();
-    let previous = target.source.columns.len();
-    let row_columns = usize::try_from(table_map.columns_count()).unwrap_or(usize::MAX);
-    // The shape is what drift healing reads; counting rows would scan every
-    // table on the source.
-    let refreshed = match probe_with(pool, database, RowCounts::Estimated).await {
-        Ok(refreshed) => Ok(refreshed),
-        Err(error) if error.source_unavailable() => return Err(error.into()),
-        Err(error) => Err(format!("re-probe failed: {error}")),
-    };
-    let adopted = match refreshed {
-        Ok(refreshed) => adopt_drifted_schema(&refreshed, database_id, target, metadata, table_map),
-        Err(reason) => Err(reason),
-    };
-    match adopted {
-        Ok(()) => {
-            pintail_log::log_info!(
-                "cdc drift healed db={database_id} table={table} schema={previous}->{} for a \
-                 {row_columns}-column row image",
-                target.source.columns.len()
-            );
-        }
-        Err(reason) => {
-            // A declined heal ends in quarantine, and the operator's first
-            // question is which of the several ways it could decline actually
-            // fired. Saying so here costs one line per drift.
-            pintail_log::log_error!(
-                database = database_id, table = &table;
-                "cdc drift declined db={database_id} table={table} schema={previous} row image \
-                 {row_columns}: {reason}"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// A `VIRTUAL` generated column joining a schema cannot evolve in place: the
-/// rows already copied would read NULL where the source computes a value
-/// for every one of them. Returns the reason the table has to be recopied.
 /// Gives every column new to `previous` an ID no generation of the table has
 /// used. Stable IDs continue from the highest of the columns the table has
 /// now, so a column dropped and then added again under its old name got the
@@ -4365,66 +3871,27 @@ fn renumber_readded_columns(
     Ok(source)
 }
 
-fn adopt_drifted_schema(
-    refreshed: &ProbeReport,
+/// A row image the tracked table cannot place, with no schema statement in
+/// the stream to say what changed.
+///
+/// The source's table moved by a route the stream does not carry. Its
+/// current shape is no evidence of the shape this row was written in - more
+/// changes may have followed - so adopting it could read this row and the
+/// ones after it into the wrong columns. The table is left to the quarantine
+/// that follows and is copied again; this says why first.
+fn decline_schema_drift(
     database_id: &str,
-    target: &mut CdcTarget,
-    metadata: &mut MetaStore,
+    target: &CdcTarget,
     table_map: &mysql_async::binlog::events::TableMapEvent<'_>,
-) -> Result<(), String> {
-    let source = find_source_table(refreshed, &target.source.name)
-        .cloned()
-        .ok_or_else(|| "table is absent from the refreshed probe".to_owned())?;
-    let source = pintail_probe::stabilize_source_table(&target.source, source)?;
-    let mut source = renumber_readded_columns(metadata, database_id, &target.source, source)
-        .map_err(|error| error.to_string())?;
-    // Declining leaves the event to the quarantine path, and the resync
-    // that follows copies the column's values with the refreshed schema.
-    // No statement is in hand, so only a fill the catalogue alone decides
-    // is taken: a literal default or a type's implicit one.
-    let fills = added_fill::resolve_added_fills(
-        &target.source,
-        &mut source,
-        &added_fill::FillContext {
-            mysql_catalogue: matches!(refreshed.server.flavor, SourceFlavor::Mysql),
-            ..added_fill::FillContext::default()
-        },
-    )?;
-    // Only adopt a schema that actually explains the row in hand. A probe the
-    // row still cannot be placed against means the drift is something else - a
-    // rename, a table swapped underneath - and guessing would silently corrupt
-    // column identity, which is worse than the resync this declines into.
-    RowAlignment::resolve(&source, table_map, UnknownColumn::Ignore)
-        .map_err(|error| error.to_string())?;
-    // From here the work is exactly what the DDL path performs, because the
-    // outcome has to be indistinguishable from having seen the statement:
-    // carrying the new column list on the source alone would keep the stream
-    // decoding while every query still resolved against the old schema.
-    let version =
-        next_schema_version(target.store.schema().version()).map_err(|error| error.to_string())?;
-    let schema = source
-        .table_schema_with_version(version)
-        .map_err(|error| error.to_string())?;
-    // The history has no statement to quote - that is the whole point of this
-    // path - so it records how the change was learned instead.
-    let statement = format!(
-        "-- schema drift adopted from source probe ({} columns)",
-        source.columns.len()
+) {
+    let table = &target.source.name;
+    let row_columns = usize::try_from(table_map.columns_count()).unwrap_or(usize::MAX);
+    pintail_log::log_error!(
+        database = database_id, table = table;
+        "cdc drift declined db={database_id} table={table} schema={} row image \
+         {row_columns}: no schema statement says what changed, so the table is copied again",
+        target.source.columns.len()
     );
-    evolve_tracked_schema(
-        metadata,
-        database_id,
-        &source.name,
-        &mut target.store,
-        &source.columns,
-        schema,
-        Some(&statement),
-    )
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
-    log_added_fills(database_id, &source.name, &fills);
-    target.source = source;
-    Ok(())
 }
 
 /// Says how each column a schema change added in place was filled for the
@@ -6659,7 +6126,6 @@ mod tests {
     use super::{
         CdcOptions, CdcTarget, PendingMutation, PendingTransaction, StreamPosition,
         generated_server_id, new_table_matches, push_mutations, sanitize_binlog_filename,
-        schema_as_of_statement,
     };
     use pintail_meta::{MetaStore, SnapshotCheckpointRecord};
     use pintail_probe::{SourceColumn, SourceFlavor, SourceKey, SourceTable};
@@ -7265,45 +6731,6 @@ mod tests {
         assert!(super::renamed_key_column(&table, &[("a".to_owned(), "x".to_owned())]).is_none());
     }
 
-    #[test]
-    fn a_layout_the_source_reached_later_is_not_adopted() {
-        let tracked = three_columns();
-        let statement = "ALTER TABLE events MODIFY a BIGINT";
-        // The same columns in the same order, and one a later statement
-        // appended: the row images either line up or differ in width.
-        assert_eq!(super::layout_moved(&tracked, &tracked, statement), None);
-        let mut appended = tracked.clone();
-        let mut extra = appended.columns[2].clone();
-        extra.id = 4;
-        extra.name = "c".to_owned();
-        appended.columns.push(extra.clone());
-        assert_eq!(super::layout_moved(&tracked, &appended, statement), None);
-        // Moved since, or dropped and replaced: same width, other order.
-        let mut moved = tracked.clone();
-        moved.columns.swap(1, 2);
-        assert!(super::layout_moved(&tracked, &moved, statement).is_some());
-        let mut replaced = tracked.clone();
-        replaced.columns[2] = extra;
-        assert!(super::layout_moved(&tracked, &replaced, statement).is_some());
-        // A statement that moves a column itself.
-        assert!(
-            super::layout_moved(
-                &tracked,
-                &tracked,
-                "ALTER TABLE events MODIFY a INT AFTER b"
-            )
-            .is_some()
-        );
-        assert!(
-            super::layout_moved(
-                &tracked,
-                &tracked,
-                "ALTER TABLE events CHANGE a x INT FIRST"
-            )
-            .is_some()
-        );
-    }
-
     fn source_table(mode: KeyMode) -> SourceTable {
         SourceTable {
             name: "events".to_owned(),
@@ -7348,117 +6775,6 @@ mod tests {
     }
 
     /// A table tracked exactly as the source declares it: `id`, then `note`.
-    fn tracked_table() -> SourceTable {
-        let mut table = source_table(KeyMode::Primary);
-        table.columns[0].ordinal = 1;
-        let mut note = table.columns[0].clone();
-        note.id = 2;
-        note.name = "note".to_owned();
-        note.nullable = true;
-        note.ordinal = 2;
-        table.columns.push(note);
-        table.source_column_count = 2;
-        table
-    }
-
-    #[test]
-    fn a_column_change_is_worked_out_from_its_statement_when_the_source_moved_on() {
-        let tracked = tracked_table();
-        // The source has since renamed or dropped `extra`: the probe no
-        // longer shows it, and the statement is the only record of it.
-        let as_of = schema_as_of_statement(
-            &tracked,
-            "ALTER TABLE events ADD COLUMN extra INT NULL AFTER id",
-            &["extra".to_owned()],
-            &[],
-            true,
-        )
-        .expect("a plain nullable column is decided by its statement");
-        assert_eq!(
-            as_of
-                .columns
-                .iter()
-                .map(|column| (column.name.as_str(), column.ordinal))
-                .collect::<Vec<_>>(),
-            vec![("id", 1), ("extra", 2), ("note", 3)]
-        );
-        assert_eq!(as_of.source_column_count, 3);
-        assert_eq!(as_of.columns[1].pintail_type, DataType::Int32);
-        assert!(as_of.columns[1].nullable);
-
-        // Read again after a restart, the statement changes nothing.
-        let replayed = schema_as_of_statement(
-            &as_of,
-            "ALTER TABLE events ADD COLUMN extra INT NULL AFTER id",
-            &["extra".to_owned()],
-            &[],
-            true,
-        )
-        .expect("replay");
-        assert_eq!(replayed.columns, as_of.columns);
-
-        // A column since added back at the source is still dropped here.
-        let dropped = schema_as_of_statement(
-            &as_of,
-            "ALTER TABLE events DROP COLUMN extra",
-            &[],
-            &["extra".to_owned()],
-            true,
-        )
-        .expect("drop");
-        assert_eq!(dropped.columns, tracked.columns);
-    }
-
-    #[test]
-    fn a_column_change_its_statement_does_not_decide_still_needs_the_copy() {
-        let tracked = tracked_table();
-        for (statement, added, dropped) in [
-            // The rows already copied need the default.
-            (
-                "ALTER TABLE events ADD COLUMN extra INT NOT NULL DEFAULT 7",
-                "extra",
-                "",
-            ),
-            (
-                "ALTER TABLE events ADD COLUMN extra INT NOT NULL",
-                "extra",
-                "",
-            ),
-            // The collation comes from table defaults the statement lacks.
-            (
-                "ALTER TABLE events ADD COLUMN extra VARCHAR(20) NULL",
-                "extra",
-                "",
-            ),
-            ("ALTER TABLE events DROP COLUMN id", "", "id"),
-        ] {
-            let names = |name: &str| {
-                if name.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![name.to_owned()]
-                }
-            };
-            assert!(
-                schema_as_of_statement(&tracked, statement, &names(added), &names(dropped), true)
-                    .is_err(),
-                "{statement}"
-            );
-        }
-        // A source whose row images carry columns the mirror leaves out:
-        // the statement cannot say where its own column sits in one.
-        assert!(
-            schema_as_of_statement(
-                &tracked,
-                "ALTER TABLE events ADD COLUMN extra INT NULL",
-                &["extra".to_owned()],
-                &[],
-                false,
-            )
-            .is_err()
-        );
-    }
-
     #[test]
     fn oversized_transactions_spill_and_round_trip() {
         let mut pending = PendingTransaction::default();

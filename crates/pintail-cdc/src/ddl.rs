@@ -227,197 +227,6 @@ pub(crate) fn added_columns(statement: &str) -> Option<Vec<AddedColumn>> {
     Some(added)
 }
 
-/// A column an `ALTER TABLE` redeclares, under the name it leaves the
-/// column with, as written.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ModifiedColumn {
-    pub(crate) name: String,
-    /// The declared type as written, for example `VARCHAR(8)`.
-    pub(crate) declared_type: String,
-    /// Declared `NOT NULL`.
-    pub(crate) not_null: bool,
-}
-
-/// The columns `statement` redeclares with `MODIFY` or `CHANGE`, read from
-/// its own text, each under the name the statement leaves it with.
-///
-/// `None` when the statement cannot be parsed or a redeclaration carries
-/// anything that decides stored values beyond its type and nullability - a
-/// generated value, a key, a constraint: the statement is then no record of
-/// what the column became.
-pub(crate) fn modified_columns(statement: &str) -> Option<Vec<ModifiedColumn>> {
-    use sqlparser::ast::ColumnOption;
-    let mut modified = Vec::new();
-    for statement in parse_source_ddl(&column_clauses(statement)).ok()? {
-        let Statement::AlterTable(alter) = statement else {
-            continue;
-        };
-        for operation in alter.operations {
-            let (name, data_type, options) = match operation {
-                AlterTableOperation::ModifyColumn {
-                    col_name,
-                    data_type,
-                    options,
-                    ..
-                } => (col_name, data_type, options),
-                // A `CHANGE` that renames redeclares the column under its
-                // new name; the caller has renamed the tracked column first.
-                AlterTableOperation::ChangeColumn {
-                    new_name,
-                    data_type,
-                    options,
-                    ..
-                } => (new_name, data_type, options),
-                _ => continue,
-            };
-            if !options.iter().all(|option| {
-                matches!(
-                    option,
-                    ColumnOption::Null
-                        | ColumnOption::NotNull
-                        | ColumnOption::Default(_)
-                        | ColumnOption::Comment(_)
-                        | ColumnOption::OnUpdate(_)
-                        | ColumnOption::CharacterSet(_)
-                        | ColumnOption::Collation(_)
-                )
-            }) {
-                return None;
-            }
-            modified.push(ModifiedColumn {
-                name: name.value,
-                declared_type: data_type.to_string(),
-                not_null: options
-                    .iter()
-                    .any(|option| matches!(option, ColumnOption::NotNull)),
-            });
-        }
-    }
-    Some(modified)
-}
-
-/// Whether `statement` places a column with `FIRST` or `AFTER`, or cannot
-/// be read well enough to tell.
-///
-/// A column moved by the statement is where the source's catalogue shows
-/// it only while no later statement has moved it again, and rows written
-/// in between are laid out as this one left them.
-pub(crate) fn moves_columns(statement: &str) -> bool {
-    parse_source_ddl(&column_clauses(statement)).map_or(true, |statements| {
-        statements.iter().any(|statement| {
-            matches!(statement, Statement::AlterTable(alter)
-            if alter.operations.iter().any(|operation| matches!(
-                operation,
-                AlterTableOperation::ModifyColumn {
-                    column_position: Some(_),
-                    ..
-                } | AlterTableOperation::ChangeColumn {
-                    column_position: Some(_),
-                    ..
-                }
-            )))
-        })
-    })
-}
-
-/// Whether `statement` does nothing but `RENAME COLUMN`: the form that
-/// restates no type, so the columns it names keep everything but the name.
-pub(crate) fn renames_columns_only(statement: &str) -> bool {
-    // A conversion beside the renames re-describes the other text columns.
-    !converts_charset(statement)
-        && parse_source_ddl(statement).is_ok_and(|statements| {
-            !statements.is_empty()
-                && statements.iter().all(|statement| {
-                    matches!(statement, Statement::AlterTable(alter)
-                    if alter.operations.iter().all(|operation| {
-                        matches!(operation, AlterTableOperation::RenameColumn { .. })
-                    }))
-                })
-        })
-}
-
-/// A declared type in the terms the source's catalogue reports it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DeclaredTerms {
-    /// As `DATA_TYPE` reports it: `int`, `decimal`.
-    pub(crate) data_type: String,
-    /// As `COLUMN_TYPE` reports it: `int unsigned`, `decimal(10,2)`.
-    pub(crate) column_type: String,
-    pub(crate) precision: Option<u8>,
-    pub(crate) scale: Option<u8>,
-    /// Declared fractional-second digits.
-    pub(crate) fraction: Option<u8>,
-}
-
-/// The catalogue terms of a declared type, for the types whose catalogue
-/// entry the declaration alone decides.
-///
-/// Text types are left out - their character set and collation come from
-/// table and schema defaults the statement does not carry - as are the
-/// types whose reported form depends on the server version.
-pub(crate) fn declared_terms(declared: &str) -> Option<DeclaredTerms> {
-    let terms = |data_type: &str, column_type: String| DeclaredTerms {
-        data_type: data_type.to_owned(),
-        column_type,
-        precision: None,
-        scale: None,
-        fraction: None,
-    };
-    let lower = declared.trim().to_ascii_lowercase();
-    let (head, unsigned) = lower
-        .strip_suffix(" unsigned")
-        .map_or((lower.as_str(), false), |head| (head, true));
-    let (word, arguments) = match head.split_once('(') {
-        Some((word, rest)) => (word.trim(), Some(rest.strip_suffix(')')?.trim())),
-        None => (head.trim(), None),
-    };
-    let sign = if unsigned { " unsigned" } else { "" };
-    match word {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
-            let bare = if word == "integer" { "int" } else { word };
-            // The catalogue keeps a display width only for `tinyint(1)`.
-            let width = if bare == "tinyint" && arguments == Some("1") {
-                "(1)"
-            } else {
-                ""
-            };
-            Some(terms(bare, format!("{bare}{width}{sign}")))
-        }
-        "float" | "double" | "date" if arguments.is_none() && !unsigned => {
-            Some(terms(word, word.to_owned()))
-        }
-        "datetime" | "time" if !unsigned => {
-            let fraction = match arguments {
-                Some(digits) => Some(digits.parse::<u8>().ok().filter(|digits| *digits <= 6)?),
-                None => None,
-            };
-            let full = match fraction {
-                Some(digits) if digits > 0 => format!("{word}({digits})"),
-                _ => word.to_owned(),
-            };
-            Some(DeclaredTerms {
-                fraction,
-                ..terms(word, full)
-            })
-        }
-        "decimal" | "numeric" => {
-            let (precision, scale) = match arguments?.split_once(',') {
-                Some((precision, scale)) => (
-                    precision.trim().parse::<u8>().ok()?,
-                    scale.trim().parse::<u8>().ok()?,
-                ),
-                None => (arguments?.parse::<u8>().ok()?, 0),
-            };
-            Some(DeclaredTerms {
-                precision: Some(precision),
-                scale: Some(scale),
-                ..terms("decimal", format!("decimal({precision},{scale}){sign}"))
-            })
-        }
-        _ => None,
-    }
-}
-
 /// What one DDL statement means for the tracked schema.
 ///
 /// Object names qualified to a DIFFERENT schema are dropped during
@@ -634,9 +443,66 @@ fn without_conversion(statement: &str) -> Option<String> {
         .then(|| format!("{} {}", head.trim_end(), kept.join(", ")))
 }
 
+/// An `ALTER TABLE` read for what it does to the table's columns.
+pub(crate) struct ColumnStatement {
+    /// The clauses, apart from a conversion and the clauses that only say
+    /// how the source carries the change out. Empty for a statement made
+    /// only of rebuild and table-option clauses.
+    pub(crate) operations: Vec<AlterTableOperation>,
+    /// The character set a `CONVERT TO CHARACTER SET` moves every text
+    /// column to.
+    pub(crate) converted_to: Option<String>,
+}
+
+/// `statement` read clause by clause, or `None` when it is not one
+/// `ALTER TABLE` this can read completely.
+pub(crate) fn column_statement(statement: &str) -> Option<ColumnStatement> {
+    let readable = readable_ddl(statement);
+    let (_, _, clauses) = alter_table_parts(&readable)?;
+    let mut converted_to = None;
+    for part in top_level_clauses(clauses.trim().trim_end_matches(';')) {
+        let words = clause_words(part);
+        if let Some(option) = CONVERSION_CLAUSES
+            .iter()
+            .find(|option| starts_with_clause(&words, &[option]))
+        {
+            let name = words[option.len()..]
+                .trim_start_matches([' ', '='])
+                .split_whitespace()
+                .next()?
+                .trim_matches(['`', '\'', '"'])
+                .to_ascii_lowercase();
+            converted_to = Some(name);
+        }
+    }
+    if rebuild_only_alter(&readable) {
+        return Some(ColumnStatement {
+            operations: Vec::new(),
+            converted_to,
+        });
+    }
+    let mut statements = parse_source_ddl(&column_clauses(&readable)).ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let Statement::AlterTable(alter) = statements.pop()? else {
+        return None;
+    };
+    Some(ColumnStatement {
+        operations: alter.operations,
+        converted_to,
+    })
+}
+
+/// Whether a clause changes indexes or constraints and no column.
+pub(crate) fn changes_no_column(operation: &AlterTableOperation) -> bool {
+    index_only(operation)
+}
+
 /// Whether an `ALTER TABLE` converts the table's character set. Such a
 /// statement re-describes every text column, so what it says of the
 /// columns it names is not the table's whole new shape: the re-probe is.
+#[cfg(test)]
 pub(crate) fn converts_charset(statement: &str) -> bool {
     alter_table_parts(&readable_ddl(statement)).is_some_and(|(_, _, clauses)| {
         top_level_clauses(clauses.trim().trim_end_matches(';'))
@@ -1252,9 +1118,6 @@ mod convert_charset_tests {
         assert!(super::converts_charset(statement));
         let added = super::added_columns(statement).expect("the column clause is read");
         assert_eq!(added.len(), 1);
-        assert!(!super::renames_columns_only(
-            "ALTER TABLE orders RENAME COLUMN a TO b, CONVERT TO CHARSET utf8mb4"
-        ));
         // A tool's leading comment, or ONLINE, does not hide the conversion
         // or the column clause beside it.
         for statement in [
@@ -1866,7 +1729,7 @@ mod migration_family_tests {
 
     #[test]
     fn reads_added_columns_from_the_statement() {
-        use crate::ddl::{AddedPosition, added_columns, declared_terms};
+        use crate::ddl::{AddedPosition, added_columns};
         let added = added_columns(
             "ALTER TABLE events ADD COLUMN a INT NULL AFTER id, ADD b DECIMAL(10,2) NOT NULL \
              DEFAULT 1 FIRST, ADD COLUMN c BIGINT UNSIGNED COMMENT 'x'",
@@ -1887,35 +1750,5 @@ mod migration_family_tests {
                 ("c", true, AddedPosition::Last),
             ]
         );
-        let column_type = |declared: &str| declared_terms(declared).map(|terms| terms.column_type);
-        assert_eq!(column_type(&added[0].declared_type).as_deref(), Some("int"));
-        assert_eq!(
-            column_type(&added[1].declared_type).as_deref(),
-            Some("decimal(10,2)")
-        );
-        assert_eq!(
-            column_type(&added[2].declared_type).as_deref(),
-            Some("bigint unsigned")
-        );
-        assert_eq!(column_type("INT(11)").as_deref(), Some("int"));
-        assert_eq!(column_type("TINYINT(1)").as_deref(), Some("tinyint(1)"));
-        assert_eq!(column_type("DATETIME(3)").as_deref(), Some("datetime(3)"));
-        assert!(crate::ddl::renames_columns_only(
-            "ALTER TABLE events RENAME COLUMN a TO b"
-        ));
-        assert!(!crate::ddl::renames_columns_only(
-            "ALTER TABLE events CHANGE COLUMN a b BIGINT"
-        ));
-        // Decided by table defaults or the server, not by the declaration.
-        for declared in [
-            "VARCHAR(20)",
-            "TEXT",
-            "TIMESTAMP",
-            "DECIMAL",
-            "JSON",
-            "ENUM('a')",
-        ] {
-            assert_eq!(declared_terms(declared), None, "{declared}");
-        }
     }
 }
