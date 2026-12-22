@@ -277,47 +277,8 @@ fn alter_table_target(statement: &str) -> Option<(Option<String>, String)> {
 /// statement that begins `ALTER TABLE` (see [`readable_ddl`] for one a tool
 /// tagged with a comment or wrote with `ONLINE`/`IGNORE`).
 fn alter_table_parts(statement: &str) -> Option<(Option<String>, String, &str)> {
-    const HEAD: &str = "ALTER TABLE";
-    let trimmed = statement.trim_start();
-    // A whole keyword: `ALTER TABLESPACE` is not an `ALTER TABLE`, while a
-    // quoted name may follow with no space.
-    if !trimmed.get(..HEAD.len())?.eq_ignore_ascii_case(HEAD)
-        || !trimmed
-            .as_bytes()
-            .get(HEAD.len())
-            .is_some_and(|next| next.is_ascii_whitespace() || *next == b'`')
-    {
-        return None;
-    }
-    let rest = trimmed[HEAD.len()..].trim_start();
-    let rest = rest
-        .strip_prefix("IF EXISTS")
-        .or_else(|| rest.strip_prefix("if exists"))
-        .map_or(rest, str::trim_start);
-    let mut schema = None;
-    let mut name = String::new();
-    let mut chars = rest.char_indices().peekable();
-    let mut quoted = false;
-    let mut end = rest.len();
-    while let Some((offset, character)) = chars.next() {
-        match character {
-            '`' => {
-                quoted = !quoted;
-                if !quoted && chars.peek().map(|&(_, next)| next) != Some('.') {
-                    end = offset + 1;
-                    break;
-                }
-            }
-            // A qualifier means what came before was the schema, not the table.
-            '.' if !quoted => schema = Some(std::mem::take(&mut name)),
-            c if !quoted && (c.is_whitespace() || c == '(') => {
-                end = offset;
-                break;
-            }
-            c => name.push(c),
-        }
-    }
-    (!name.is_empty()).then_some((schema, name, &rest[end..]))
+    let (name, clauses) = Tokens::of(statement).alter_parts(statement)?;
+    Some((name.schema, name.table, clauses))
 }
 
 /// Clauses that rebuild or re-describe a table without changing a row or a
@@ -694,6 +655,11 @@ pub fn table_default_charset(statement: &str) -> TableDefault {
     // Inside `ORDER BY a, b`, whose commas separate columns, not clauses.
     let mut ordering = false;
     for part in top_level_clauses(clauses.trim().trim_end_matches(';')) {
+        // Partition upkeep takes the rest of the statement, and holds no
+        // table option.
+        if starts_with_clause(&clause_words(part), PARTITION_UPKEEP) {
+            return outcome;
+        }
         let Some(tokens) = option_tokens(part) else {
             return TableDefault::Unknown;
         };
@@ -944,6 +910,12 @@ fn parse_source_ddl(statement: &str) -> Result<Vec<Statement>, CdcError> {
 /// at all and the table's declaration moved without the mirror following.
 /// A `/*! ... */` comment is not one to the source: its text is kept.
 pub(crate) fn readable_ddl(statement: &str) -> String {
+    opening_words_spaced(&without_comments(statement))
+}
+
+/// `statement` with its comments gone, white space runs one space, and the
+/// text of executable comments kept, itself without comments.
+fn without_comments(statement: &str) -> String {
     let mut text = String::with_capacity(statement.len());
     let mut chars = statement.chars().peekable();
     let mut quote = None;
@@ -972,14 +944,16 @@ pub(crate) fn readable_ddl(statement: &str) -> String {
                     }
                 }
                 text.push(' ');
+                let mut body = String::new();
                 while let Some(inner) = chars.next() {
                     if inner == '*' && chars.peek() == Some(&'/') {
                         chars.next();
                         break;
                     }
-                    if kept {
-                        text.push(inner);
-                    }
+                    body.push(inner);
+                }
+                if kept {
+                    text.push_str(&without_comments(&body));
                 }
                 text.push(' ');
             }
@@ -1015,7 +989,7 @@ pub(crate) fn readable_ddl(statement: &str) -> String {
             _ => text.push(character),
         }
     }
-    opening_words_spaced(&text)
+    text
 }
 
 /// `text` with the words up to and including TABLE one space apart.
@@ -1169,6 +1143,9 @@ pub(crate) fn parse_ddl_in(
         return Err(CdcError::Ddl(format!(
             "statement with text only MariaDB runs, not read: {statement}"
         )));
+    }
+    if head.verb == "RENAME" {
+        return renamed_by_tokens(statement, &head, database, session);
     }
     let statement = readable_ddl(statement);
     let statement = statement.as_str();
@@ -1507,7 +1484,7 @@ fn other_schema_statement(
                 names_tracked_schema: name.schema.is_some(),
             })
             .unwrap_or_default()),
-        _ if head.temporary => Ok(ParsedDdl::default()),
+        _ if head.temporary || head.changes_no_rows() => Ok(ParsedDdl::default()),
         _ if tokens.may_change_tables() && !head.of_another_database(database, session) => {
             Err(CdcError::Ddl(format!("statement not read: {statement}")))
         }
@@ -1518,6 +1495,86 @@ fn other_schema_statement(
             Ok(ParsedDdl::default())
         }
     }
+}
+
+/// `statement` without MariaDB's `SET STATEMENT ... FOR` before it.
+pub(crate) fn without_set_statement(statement: &str) -> String {
+    Tokens::of(statement)
+        .after_set_statement(statement)
+        .map_or_else(
+            || statement.to_owned(),
+            |inner| inner.trim_start().to_owned(),
+        )
+}
+
+/// A `RENAME TABLE[S]` in every form the servers accept (`IF EXISTS`,
+/// MariaDB's `WAIT n` and `NOWAIT`), from the pairs of names its tokens hold.
+fn renamed_by_tokens(
+    statement: &str,
+    head: &Head,
+    database: &str,
+    session: &str,
+) -> Result<ParsedDdl, CdcError> {
+    if head.names.is_empty() || !head.names.len().is_multiple_of(2) {
+        return Err(CdcError::Ddl(format!("statement not read: {statement}")));
+    }
+    let mut parsed = ParsedDdl::default();
+    for pair in head.names.chunks(2) {
+        let [old, new] = pair else {
+            continue;
+        };
+        let (old_ours, new_ours) = (
+            old.in_database(database, session),
+            new.in_database(database, session),
+        );
+        if old.schema.is_some() && old_ours || new.schema.is_some() && new_ours {
+            parsed.names_tracked_schema = true;
+        }
+        parsed.actions.push(match (old_ours, new_ours) {
+            (true, true) => DdlAction::Alter {
+                table: old.table.clone(),
+                kind: AlterKind::RenameTable {
+                    new_name: new.table.clone(),
+                },
+            },
+            // Out of this database: gone from the mirror's point of view.
+            (true, false) => DdlAction::Drop {
+                table: old.table.clone(),
+            },
+            // In from another database: a new table here.
+            (false, true) => DdlAction::Create {
+                table: new.table.clone(),
+            },
+            (false, false) => continue,
+        });
+    }
+    Ok(parsed)
+}
+
+/// The tables of `database` a table statement names - for a CREATE, the
+/// one it makes - read from its tokens. `None` for a statement of another
+/// kind, whose tables can only be looked for in its text.
+pub(crate) fn tables_named(statement: &str, database: &str, session: &str) -> Option<Vec<String>> {
+    let tokens = Tokens::of(statement);
+    if let Some(inner) = tokens.after_set_statement(statement) {
+        return tables_named(inner, database, session);
+    }
+    let head = tokens.head();
+    if !head.on_tables() {
+        return None;
+    }
+    let names = if head.verb == "CREATE" {
+        &head.names[..head.names.len().min(1)]
+    } else {
+        &head.names[..]
+    };
+    Some(
+        names
+            .iter()
+            .filter(|name| name.in_database(database, session))
+            .map(|name| name.table.clone())
+            .collect(),
+    )
 }
 
 /// `DROP INDEX ix ON t` as the `ALTER TABLE t DROP INDEX ix` it is, for
@@ -1577,56 +1634,35 @@ fn note_kind_not_read(verb: &str, object: &str) {
 /// An `ALTER TABLE` this cannot read whole that has a `RENAME [TO | AS]`
 /// clause, as a rename followed by a copy under the new name.
 fn renamed_and_not_read(statement: &str, database: &str, session: &str) -> Option<ParsedDdl> {
-    let (schema, table, clauses) = alter_table_parts(statement)?;
-    let ours = Name {
-        schema: schema.clone(),
-        table: table.clone(),
+    let head = Tokens::of(statement).head();
+    if head.verb != "ALTER" {
+        return None;
     }
-    .in_database(database, session);
-    let new_name = top_level_clauses(clauses.trim().trim_end_matches(';'))
-        .iter()
-        .find_map(|clause| {
-            let mut words = clause.split_whitespace();
-            if !words.next()?.eq_ignore_ascii_case("RENAME") {
-                return None;
-            }
-            let word = words.next()?;
-            let name = if word.eq_ignore_ascii_case("TO") || word.eq_ignore_ascii_case("AS") {
-                words.next()?
-            } else if ["COLUMN", "INDEX", "KEY"]
-                .iter()
-                .any(|kind| word.eq_ignore_ascii_case(kind))
-            {
-                return None;
-            } else {
-                word
-            };
-            let (schema, name) = match name.rsplit_once('.') {
-                Some((schema, name)) => (Some(schema.trim_matches('`')), name),
-                None => (None, name),
-            };
-            Some((schema.map(str::to_owned), name.trim_matches('`').to_owned()))
-        })?;
-    let (new_schema, new_name) = new_name;
-    // A name without a database is the session's, as the server reads it.
-    let new_ours = Name {
-        schema: new_schema,
-        table: new_name.clone(),
-    }
-    .in_database(database, session);
+    let (old, new) = (head.names.first()?, head.renamed_to.as_ref()?);
+    let (ours, new_ours) = (
+        old.in_database(database, session),
+        new.in_database(database, session),
+    );
     let actions = match (ours, new_ours) {
         (true, true) => copied_under_new_name(DdlAction::Alter {
-            table,
-            kind: AlterKind::RenameTable { new_name },
+            table: old.table.clone(),
+            kind: AlterKind::RenameTable {
+                new_name: new.table.clone(),
+            },
         }),
-        (true, false) => vec![DdlAction::Drop { table }],
+        (true, false) => vec![DdlAction::Drop {
+            table: old.table.clone(),
+        }],
         // In from another database: a new table here.
-        (false, true) => vec![DdlAction::Create { table: new_name }],
+        (false, true) => vec![DdlAction::Create {
+            table: new.table.clone(),
+        }],
         (false, false) => Vec::new(),
     };
     Some(ParsedDdl {
         actions,
-        names_tracked_schema: schema.is_some(),
+        // Either name in this database by its own qualifier.
+        names_tracked_schema: old.schema.is_some() && ours || new.schema.is_some() && new_ours,
     })
 }
 
@@ -2518,6 +2554,170 @@ mod tests {
         }
     }
 
+    /// Every statement kind on a table of this database and of another, in
+    /// the spellings the servers accept and log: quoting, qualification,
+    /// case, white space and comments between any two tokens, IF EXISTS,
+    /// WAIT and NOWAIT, SET STATEMENT, and executable comments. Each form
+    /// reads as its plain form does; none reads as nothing.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn every_spelling_of_every_kind_reads_as_its_plain_form() {
+        // (template, MariaDB only). `{t}`, `{u}` are table names, `{ix}` an
+        // index; words are separated by single spaces, to be varied.
+        const KINDS: &[(&str, bool)] = &[
+            ("TRUNCATE TABLE {t}", false),
+            ("TRUNCATE {t}", false),
+            ("DROP TABLE {t}", false),
+            ("DROP TABLE IF EXISTS {t} , {u}", false),
+            ("RENAME TABLE {t} TO {u}", false),
+            ("RENAME TABLES {t} TO {u}", false),
+            ("RENAME TABLE IF EXISTS {t} TO {u}", true),
+            ("RENAME TABLE {t} WAIT 5 TO {u}", true),
+            ("RENAME TABLE {t} NOWAIT TO {u}", true),
+            ("ALTER TABLE {t} ADD COLUMN c INT", false),
+            ("ALTER TABLE {t} DROP COLUMN c", false),
+            ("ALTER TABLE {t} RENAME COLUMN c TO d", false),
+            ("ALTER TABLE {t} RENAME TO {u}", false),
+            ("ALTER TABLE {t} WAIT 5 RENAME TO {u}", true),
+            ("ALTER TABLE {t} FORCE", false),
+            ("ALTER TABLE {t} ENGINE = InnoDB", false),
+            ("ALTER TABLE {t} ANALYZE PARTITION p0 , p1", false),
+            ("ALTER TABLE {t} ADD INDEX ix ( c )", false),
+            ("CREATE TABLE {t} ( id INT PRIMARY KEY )", false),
+            ("DROP INDEX {ix} ON {t}", false),
+        ];
+        // Deterministic choices, so a failure names its form.
+        let seed = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15_u64);
+        let next = |bound: usize| {
+            let mut value = seed.get();
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            seed.set(value);
+            usize::try_from(value % bound as u64).unwrap_or(0)
+        };
+        let separators = [
+            " ",
+            "\n",
+            "\t",
+            "  ",
+            " /* c */ ",
+            "/* c */",
+            "\r\n -- c\n",
+            " # c\n",
+        ];
+        let mut forms = 0;
+        let mut wrong = Vec::new();
+        for &(template, mariadb) in KINDS {
+            for qualified in [None, Some("app"), Some("other")] {
+                let plain = |name: &str| match qualified {
+                    Some(schema) => format!("{schema}.{name}"),
+                    None => name.to_owned(),
+                };
+                let plain_text = template
+                    .replace("{t}", &plain("t"))
+                    .replace("{u}", &plain("u"))
+                    .replace("{ix}", "ix");
+                let expected = parse_ddl_in(&plain_text, "app", "app")
+                    .unwrap_or_else(|error| panic!("{plain_text}: {error}"))
+                    .actions;
+                if qualified == Some("other") {
+                    assert_eq!(expected, vec![], "{plain_text}");
+                } else {
+                    assert!(!expected.is_empty(), "{plain_text} reads as nothing");
+                }
+                for variant in 0..64 {
+                    let quote = ["", "`", "\""][next(3)];
+                    let name = |name: &str| {
+                        let quoted = |part: &str| format!("{quote}{part}{quote}");
+                        match qualified {
+                            Some(schema) => format!(
+                                "{}{}{}",
+                                quoted(schema),
+                                [".", " . ", "/**/."][next(3)],
+                                quoted(name)
+                            ),
+                            None => quoted(name),
+                        }
+                    };
+                    let words = template.split(' ').map(|word| match word {
+                        "{t}" => name("t"),
+                        "{u}" => name("u"),
+                        "{ix}" => format!("{quote}ix{quote}"),
+                        word => match next(3) {
+                            0 => word.to_ascii_lowercase(),
+                            1 => word.to_owned(),
+                            _ => word
+                                .chars()
+                                .enumerate()
+                                .map(|(at, c)| {
+                                    if at % 2 == 0 {
+                                        c.to_ascii_lowercase()
+                                    } else {
+                                        c.to_ascii_uppercase()
+                                    }
+                                })
+                                .collect(),
+                        },
+                    });
+                    let mut text = String::new();
+                    for (at, word) in words.enumerate() {
+                        if at > 0 {
+                            text.push_str(separators[next(separators.len())]);
+                        }
+                        text.push_str(&word);
+                    }
+                    let text = match variant % 4 {
+                        1 => format!("/* tool */ {text}"),
+                        2 if mariadb => format!("SET STATEMENT max_statement_time=60 FOR {text}"),
+                        // A comment inside an executable one would end it.
+                        3 if !mariadb && !text.contains("/*") => format!("/*!50000 {text} */"),
+                        _ => text,
+                    };
+                    match parse_ddl_in(&text, "app", "app") {
+                        Ok(parsed) if parsed.actions == expected => {}
+                        Ok(parsed) => wrong.push(format!(
+                            "{text:?} reads as {:?}, {plain_text:?} as {expected:?}",
+                            parsed.actions
+                        )),
+                        Err(error) => {
+                            wrong.push(format!("{text:?} not read ({error}); {plain_text:?} is"));
+                        }
+                    }
+                    forms += 1;
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {forms} forms:\n{}",
+            wrong.len(),
+            wrong
+                .iter()
+                .take(25)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(forms > 3_000, "{forms} forms");
+    }
+
+    /// Names are cut from a statement by the tokenizer alone: nothing here
+    /// splits raw text at a dot or trims quotes off a name.
+    #[test]
+    fn no_name_is_cut_from_raw_text() {
+        let source = include_str!("ddl.rs");
+        let (code, _) = source.split_once("#[cfg(test)]").unwrap_or((source, ""));
+        for pattern in [
+            concat!("rsplit_once", "('.')"),
+            concat!("trim_matches", "('`')"),
+        ] {
+            assert!(!code.contains(pattern), "ddl.rs cuts names with {pattern}");
+        }
+        let lib = include_str!("lib.rs");
+        assert!(!lib.contains(concat!("trim_matches", "('`')")));
+    }
+
     #[test]
     fn an_index_drop_reads_as_the_alter_it_is() {
         assert_eq!(
@@ -2540,6 +2740,54 @@ mod tests {
             kind: AlterKind::IndexOnly,
         };
         for (statement, session, expected) in [
+            // Kinds that change no row, whatever their text holds.
+            (
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select truncate(`orders`.`price`,2) AS `p` from `orders`",
+                "app",
+                vec![],
+            ),
+            (
+                "CREATE DEFINER=`root`@`%` TRIGGER tr BEFORE INSERT ON orders FOR EACH ROW SET NEW.total = TRUNCATE(NEW.total, 2)",
+                "app",
+                vec![],
+            ),
+            (
+                "CREATE DEFINER=`root`@`localhost` PROCEDURE `p`() BEGIN DROP TABLE IF EXISTS tmp_x; TRUNCATE TABLE report; END",
+                "app",
+                vec![],
+            ),
+            (
+                "CREATE DEFINER=`root`@`%` EVENT e ON SCHEDULE EVERY 1 DAY DO TRUNCATE TABLE report",
+                "app",
+                vec![],
+            ),
+            (
+                "GRANT CREATE, DROP, LOCK TABLES ON app.* TO 'u'@'%'",
+                "app",
+                vec![],
+            ),
+            ("DROP VIEW IF EXISTS v", "app", vec![]),
+            // Every form of RENAME the servers accept.
+            (
+                "RENAME TABLES staging.report TO app.report",
+                "app",
+                vec![create("report")],
+            ),
+            (
+                "RENAME TABLE staging.report WAIT 5 TO app.report",
+                "app",
+                vec![create("report")],
+            ),
+            (
+                "RENAME TABLE IF EXISTS t NOWAIT TO t2",
+                "app",
+                vec![DdlAction::Alter {
+                    table: table("t"),
+                    kind: AlterKind::RenameTable {
+                        new_name: table("t2"),
+                    },
+                }],
+            ),
             ("TRUNCATE`orders`", "app", vec![truncate("orders")]),
             ("TRUNCATE\norders", "app", vec![truncate("orders")]),
             ("TRUNCATE\ttable `orders`", "app", vec![truncate("orders")]),
@@ -2659,12 +2907,36 @@ mod tests {
             "ALTER OFFLINE TABLE t FROB",
             "DROP TABLE a /*M!100000 , b */",
             "CREATE /*M!100005 OR REPLACE */ TABLE t (id INT)",
+            "ALTER TABLE other.events EXCHANGE PARTITION p0 WITH TABLE app.old",
         ] {
             assert!(
                 parse_ddl_in(statement, "app", "app").is_err(),
                 "{statement}"
             );
         }
+        // Not read, its tables are the ones its head names: both sides of an
+        // exchange, and of a CREATE only the table it makes.
+        assert_eq!(
+            super::tables_named(
+                "ALTER TABLE other.events EXCHANGE PARTITION p0 WITH TABLE app.old",
+                "app",
+                "app"
+            ),
+            Some(vec![table("old")])
+        );
+        assert_eq!(
+            super::tables_named(
+                "CREATE /*M!100005 OR REPLACE */ TABLE lines (id INT, order_id INT, \
+                 FOREIGN KEY (order_id) REFERENCES orders (id))",
+                "app",
+                "app"
+            ),
+            Some(vec![table("lines")])
+        );
+        assert_eq!(
+            super::tables_named("CREATE VIEW v AS SELECT 1", "app", "app"),
+            None
+        );
         // Partition statements that move rows: the table is copied, whether
         // the statement is read or not.
         for statement in [

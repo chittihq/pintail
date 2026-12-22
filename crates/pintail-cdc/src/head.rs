@@ -153,9 +153,31 @@ impl Tokens {
         while let Some(token) = self.token(index) {
             if token.is("TEMPORARY") {
                 temporary = true;
-            } else if !["OR", "REPLACE", "ONLINE", "OFFLINE", "IGNORE"]
-                .iter()
-                .any(|modifier| token.is(modifier))
+            } else if token.is("DEFINER") || token.is("ALGORITHM") {
+                // `DEFINER = user@host`, `ALGORITHM = MERGE`: a view's,
+                // trigger's or routine's.
+                index = self.past_assignment(index + 1);
+                continue;
+            } else if token.is("SQL")
+                && self
+                    .token(index + 1)
+                    .is_some_and(|next| next.is("SECURITY"))
+            {
+                index += 3;
+                continue;
+            } else if ![
+                "OR",
+                "REPLACE",
+                "ONLINE",
+                "OFFLINE",
+                "IGNORE",
+                "AGGREGATE",
+                "UNIQUE",
+                "FULLTEXT",
+                "SPATIAL",
+            ]
+            .iter()
+            .any(|modifier| token.is(modifier))
             {
                 break;
             }
@@ -175,9 +197,12 @@ impl Tokens {
             object,
             temporary,
             names: Vec::new(),
+            renamed_to: None,
         };
         if head.on_tables() {
-            head.names = self.table_names(&head, index);
+            let (names, renamed_to) = self.table_names(&head, index);
+            head.names = names;
+            head.renamed_to = renamed_to;
         } else if head.object == "DATABASE" || head.object == "SCHEMA" {
             head.names = self
                 .name_at(self.past_if_exists(index))
@@ -201,6 +226,41 @@ impl Tokens {
         head
     }
 
+    /// For `ALTER [ONLINE | OFFLINE | IGNORE] TABLE [IF EXISTS] name
+    /// [WAIT n | NOWAIT] clauses`, the name and the text of the clauses.
+    pub(crate) fn alter_parts<'a>(&self, statement: &'a str) -> Option<(Name, &'a str)> {
+        if !self.token(0)?.is("ALTER") {
+            return None;
+        }
+        let mut index = 1;
+        while self
+            .token(index)
+            .is_some_and(|token| ["ONLINE", "OFFLINE", "IGNORE"].iter().any(|m| token.is(m)))
+        {
+            index += 1;
+        }
+        if !self.token(index)?.is("TABLE") {
+            return None;
+        }
+        let (name, after) = self.name_at(self.past_if_exists(index + 1))?;
+        let after = self.past_wait(after);
+        let clauses = self
+            .tokens
+            .get(after)
+            .map_or("", |(_, at)| statement.get(*at..).unwrap_or(""));
+        Some((name, clauses))
+    }
+
+    /// Whether `table` is one of the statement's names, quoted or not, in
+    /// any case: for a statement of a kind whose tables have no place.
+    pub(crate) fn mentions(&self, table: &str) -> bool {
+        self.tokens.iter().any(|(token, _)| {
+            token
+                .identifier()
+                .is_some_and(|name| name.eq_ignore_ascii_case(table))
+        })
+    }
+
     /// For `DROP INDEX ix ON t`, the index and the table.
     pub(crate) fn dropped_index(&self) -> Option<(String, Name)> {
         if !(self.token(0)?.is("DROP") && self.token(1)?.is("INDEX")) {
@@ -212,6 +272,39 @@ impl Tokens {
         }
         let (table, _) = self.name_at(after + 1)?;
         Some((index.table, table))
+    }
+
+    /// Past `= value` at `index`, where the value is a word, a quoted name,
+    /// `user@host` or `CURRENT_USER[()]`.
+    fn past_assignment(&self, mut index: usize) -> usize {
+        if self.token(index) != Some(&Token::Mark('=')) {
+            return index;
+        }
+        index += 1;
+        if self
+            .token(index)
+            .is_some_and(|token| token.identifier().is_some() || *token == Token::Text)
+        {
+            index += 1;
+        }
+        if self.token(index) == Some(&Token::Mark('@')) {
+            index += 2;
+        }
+        if self.token(index) == Some(&Token::Mark('('))
+            && self.token(index + 1) == Some(&Token::Mark(')'))
+        {
+            index += 2;
+        }
+        index
+    }
+
+    /// Past MariaDB's `WAIT n` or `NOWAIT` after a name.
+    fn past_wait(&self, index: usize) -> usize {
+        match self.token(index) {
+            Some(token) if token.is("NOWAIT") => index + 1,
+            Some(token) if token.is("WAIT") => index + 2,
+            _ => index,
+        }
     }
 
     fn past_if_exists(&self, mut index: usize) -> usize {
@@ -253,10 +346,11 @@ impl Tokens {
     /// The tables a table statement names: its first, the rest of a list
     /// (DROP, TRUNCATE, RENAME), both sides of each rename, and the new name
     /// an ALTER renames its table to.
-    fn table_names(&self, head: &Head, index: usize) -> Vec<Name> {
+    fn table_names(&self, head: &Head, index: usize) -> (Vec<Name>, Option<Name>) {
         let mut names = Vec::new();
+        let mut renamed_to = None;
         let Some((first, mut at)) = self.name_at(self.past_if_exists(index)) else {
-            return names;
+            return (names, renamed_to);
         };
         names.push(first);
         match head.verb.as_str() {
@@ -269,7 +363,10 @@ impl Tokens {
                     at = next;
                 }
             }
+            // `RENAME TABLE[S] [IF EXISTS] a [WAIT n | NOWAIT] TO b, ...`:
+            // the names in pairs, old then new.
             "RENAME" => loop {
+                at = self.past_wait(at);
                 if !self.token(at).is_some_and(|token| token.is("TO")) {
                     break;
                 }
@@ -281,7 +378,7 @@ impl Tokens {
                 if self.token(at) != Some(&Token::Mark(',')) {
                     break;
                 }
-                let Some((name, next)) = self.name_at(at + 1) else {
+                let Some((name, next)) = self.name_at(self.past_if_exists(at + 1)) else {
                     break;
                 };
                 names.push(name);
@@ -308,6 +405,20 @@ impl Tokens {
                                 next += 1;
                             }
                             if let Some((name, after)) = self.name_at(next) {
+                                renamed_to = Some(name.clone());
+                                names.push(name);
+                                at = after;
+                                continue;
+                            }
+                        }
+                        // A partition exchanged with a table, or one made a
+                        // table or a table made one (MariaDB): that table is
+                        // named too.
+                        _ if depth == 0
+                            && (token.is("WITH") || token.is("TO") || token.is("CONVERT"))
+                            && self.token(at + 1).is_some_and(|next| next.is("TABLE")) =>
+                        {
+                            if let Some((name, after)) = self.name_at(at + 2) {
                                 names.push(name);
                                 at = after;
                                 continue;
@@ -320,12 +431,13 @@ impl Tokens {
             }
             _ => {}
         }
-        names
+        (names, renamed_to)
     }
 
-    /// Whether the statement may change a table's rows or shape whatever its
-    /// kind: it holds TRUNCATE, or TABLE or TABLES after ALTER, DROP, RENAME
-    /// or CREATE - but not a temporary table's.
+    /// Whether a statement of a kind not known may change a table's rows or
+    /// shape: it holds TRUNCATE, or TABLE or TABLES after ALTER, DROP, RENAME
+    /// or CREATE - but not a temporary table's. A known kind is judged by its
+    /// kind alone (see [`Head::changes_no_rows`]).
     pub(crate) fn may_change_tables(&self) -> bool {
         let mut verb_seen = false;
         let mut previous: Option<&Token> = None;
@@ -362,9 +474,43 @@ pub(crate) struct Head {
     /// For a table statement the tables it names; for a database statement
     /// the database; for `DROP INDEX` the table it is on.
     pub(crate) names: Vec<Name>,
+    /// The name an ALTER renames its table to.
+    pub(crate) renamed_to: Option<Name>,
 }
 
+/// Kinds of object whose CREATE, ALTER or DROP changes no row of a table,
+/// whatever its text holds: a view's or a routine's body runs later, and
+/// what it does then is logged by itself.
+const KINDS_WITHOUT_ROWS: &[&str] = &[
+    "VIEW",
+    "TRIGGER",
+    "PROCEDURE",
+    "FUNCTION",
+    "EVENT",
+    "USER",
+    "ROLE",
+    "SERVER",
+    "TABLESPACE",
+    "LOGFILE",
+    "RESOURCE",
+    "INSTANCE",
+    "SEQUENCE",
+    "PACKAGE",
+    "INDEX",
+    "DATABASE",
+    "SCHEMA",
+];
+
 impl Head {
+    /// Whether the statement is of a kind known to change no table's rows:
+    /// CREATE, ALTER or DROP of a view, trigger, routine, event, user and
+    /// the like, a GRANT or a REVOKE.
+    pub(crate) fn changes_no_rows(&self) -> bool {
+        matches!(self.verb.as_str(), "GRANT" | "REVOKE")
+            || matches!(self.verb.as_str(), "CREATE" | "ALTER" | "DROP")
+                && KINDS_WITHOUT_ROWS.contains(&self.object.as_str())
+    }
+
     /// Whether this is CREATE, ALTER, DROP or RENAME of a table (TABLE or
     /// TABLES), or a TRUNCATE.
     pub(crate) fn on_tables(&self) -> bool {
@@ -489,8 +635,20 @@ mod tests {
             (
                 "CREATE DEFINER=`root`@`%` TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.v = 1",
                 "CREATE",
-                "DEFINER",
+                "TRIGGER",
             ),
+            (
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW v AS SELECT 1",
+                "CREATE",
+                "VIEW",
+            ),
+            (
+                "CREATE DEFINER=CURRENT_USER() PROCEDURE p() BEGIN TRUNCATE TABLE t; END",
+                "CREATE",
+                "PROCEDURE",
+            ),
+            ("CREATE UNIQUE INDEX ux ON t (v)", "CREATE", "INDEX"),
+            ("RENAME TABLES a TO b", "RENAME", "TABLES"),
             ("-- note\nDROP INDEX ix ON t", "DROP", "INDEX"),
         ] {
             let head = Tokens::of(statement).head();
@@ -531,6 +689,20 @@ mod tests {
         assert_eq!(
             names("DROP DATABASE `app-staging`"),
             [of(None, "app-staging")]
+        );
+        assert_eq!(
+            names(
+                "ALTER TABLE other.events EXCHANGE PARTITION p0 WITH TABLE app.old WITHOUT VALIDATION"
+            ),
+            [of(Some("other"), "events"), of(Some("app"), "old")]
+        );
+        assert_eq!(
+            names("ALTER TABLE other.events CONVERT PARTITION p0 TO TABLE app.old"),
+            [of(Some("other"), "events"), of(Some("app"), "old")]
+        );
+        assert_eq!(
+            names("RENAME TABLES IF EXISTS a WAIT 5 TO b, IF EXISTS c NOWAIT TO d"),
+            [of(None, "a"), of(None, "b"), of(None, "c"), of(None, "d")]
         );
         assert_eq!(
             names("DROP INDEX `ux` ON app.t ALGORITHM=INPLACE"),

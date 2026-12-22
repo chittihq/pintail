@@ -1627,7 +1627,9 @@ async fn run_cdc_inner(
                     seal!();
                 }
                 EventData::QueryEvent(query) => {
-                    let statement = query.query().into_owned();
+                    // MariaDB's SET STATEMENT ... FOR runs the statement after
+                    // it with some variables set: everything below reads that.
+                    let statement = ddl::without_set_statement(&query.query());
                     let normalized = statement.trim().to_ascii_uppercase();
                     // MariaDB replaces each event a replica cannot read - the
                     // statement annotation before every row event, among
@@ -1679,13 +1681,30 @@ async fn run_cdc_inner(
                             // Only tables the stream still follows: one a DROP took
                             // out stays in `targets`, and quarantining it as live
                             // hid that a CREATE of the same name makes a new table.
+                            // A table statement names its tables in its
+                            // head - a CREATE only the one it makes; for any
+                            // other kind they are looked for in its text.
+                            let named_in_head =
+                                ddl::tables_named(&statement, &report.database, &query.schema());
                             let named = targets
                                 .iter()
                                 .enumerate()
                                 .filter(|(index, target)| {
                                     target_indexes.get(&target.source.name.to_ascii_lowercase())
                                         == Some(index)
-                                        && statement_names_table(&statement, &target.source.name)
+                                        && named_in_head.as_ref().map_or_else(
+                                            || {
+                                                statement_names_table(
+                                                    &statement,
+                                                    &target.source.name,
+                                                )
+                                            },
+                                            |names| {
+                                                names.iter().any(|name| {
+                                                    name.eq_ignore_ascii_case(&target.source.name)
+                                                })
+                                            },
+                                        )
                                 })
                                 .map(|(index, _)| index)
                                 .collect::<Vec<_>>();
@@ -3506,18 +3525,7 @@ fn created_table_name(statement: &str, database: &str, session: &str) -> Option<
 }
 
 fn statement_names_table(statement: &str, table: &str) -> bool {
-    if table.is_empty() {
-        return false;
-    }
-    let statement = statement.to_ascii_lowercase();
-    let table = table.to_ascii_lowercase();
-    statement.match_indices(&table).any(|(at, _)| {
-        let before = statement[..at].chars().next_back();
-        let after = statement[at + table.len()..].chars().next();
-        let boundary =
-            |ch: Option<char>| ch.is_none_or(|ch| !ch.is_alphanumeric() && ch != '_' && ch != '$');
-        boundary(before) && boundary(after)
-    })
+    !table.is_empty() && head::Tokens::of(statement).mentions(table)
 }
 
 /// The tracked table with each `(old name, new name)` pair applied to its

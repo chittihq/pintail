@@ -1051,6 +1051,9 @@ stays readable as a list of things to fix.
 - A partition statement that moves rows (DROP, TRUNCATE, EXCHANGE, DISCARD
   or IMPORT PARTITION) copies the whole table again: the mirror keeps no
   partitions of its own.
+- A `DROP INDEX` is checked against the source as it is when the stream
+  reads it: a column change the source made right after it shows another
+  table, and the table is copied once.
 
 ## HTTP API and dashboard
 
