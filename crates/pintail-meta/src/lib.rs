@@ -2889,19 +2889,18 @@ impl MetaStore {
     }
 
     /// Records that the marks follow the stream up to the database's
-    /// checkpoint as it stands, for a path that sets the checkpoint itself:
-    /// a copy of the database.
+    /// checkpoint as it stands, for a path that writes marks outside the
+    /// stream's own checkpoints: a copy. Marks not followed to it are dropped
+    /// first, so the record never vouches for them.
     ///
     /// # Errors
     ///
     /// Returns an error when the checkpoint or the setting cannot be
     /// accessed.
     pub fn follow_generation_marks(&self, database_id: &str) -> Result<()> {
-        if let Some(checkpoint) = self.snapshot_checkpoint(database_id)? {
-            let (key, value) = Self::marks_followed_entry(database_id, &checkpoint);
-            self.set_setting(&key, &value)?;
-        }
-        Ok(())
+        // Never a claim for marks it has not seen followed: those go first.
+        self.drop_unfollowed_generation_marks(database_id)
+            .map(|_| ())
     }
 
     /// Drops a table's generation marks, for a path that describes the
@@ -2934,12 +2933,11 @@ impl MetaStore {
     /// accessed.
     pub fn drop_unfollowed_generation_marks(&self, database_id: &str) -> Result<bool> {
         let key = format!("schema_marks_followed:{database_id}");
-        let (Some(followed), Some(checkpoint)) =
-            (self.setting(&key)?, self.snapshot_checkpoint(database_id)?)
-        else {
+        let Some(checkpoint) = self.snapshot_checkpoint(database_id)? else {
             return Ok(false);
         };
-        if followed == checkpoint_text(&checkpoint) {
+        // Without the key nothing says the marks followed the stream at all.
+        if self.setting(&key)?.as_deref() == Some(checkpoint_text(&checkpoint).as_str()) {
             return Ok(false);
         }
         for kind in [
@@ -4036,6 +4034,56 @@ mod tests {
 
     /// A mark counts only on the generation it was written with, and only
     /// while the stream that wrote it is the one that moved the checkpoint.
+    #[test]
+    fn a_mark_without_the_record_that_marks_follow_the_stream_counts_for_nothing() {
+        use super::{GenerationMark, SnapshotCheckpointRecord};
+        let directory = tempfile::tempdir().expect("directory");
+        let mut store = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        store
+            .create_local_database("db-1", "app", "2026-12-22T00:00:00Z")
+            .expect("database");
+        store
+            .begin_local_table("db-1", "orders", "[\"id\"]")
+            .expect("table");
+        store
+            .record_schema_history_marked(
+                "db-1",
+                "orders",
+                1,
+                None,
+                "[]",
+                "2026-12-22T00:00:01Z",
+                &[(GenerationMark::TableCharset, "latin1")],
+            )
+            .expect("generation");
+        let checkpoint = SnapshotCheckpointRecord {
+            kind: "filepos".to_owned(),
+            gtid_set: None,
+            binlog_file: Some("binlog.000001".to_owned()),
+            binlog_pos: Some(100),
+        };
+        store
+            .commit_cdc_checkpoint("db-1", &checkpoint, &[], "2026-12-22T00:00:02Z")
+            .expect("checkpoint");
+        assert!(
+            store
+                .drop_unfollowed_generation_marks("db-1")
+                .expect("drop")
+        );
+        assert_eq!(
+            store
+                .generation_mark("db-1", "orders", GenerationMark::TableCharset)
+                .expect("mark"),
+            None
+        );
+        // Written now, the record keeps the next ones.
+        assert!(
+            !store
+                .drop_unfollowed_generation_marks("db-1")
+                .expect("again")
+        );
+    }
+
     #[test]
     fn a_generation_mark_counts_only_while_nothing_passed_it() {
         use super::{GenerationMark, SnapshotCheckpointRecord};
