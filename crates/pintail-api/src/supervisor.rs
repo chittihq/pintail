@@ -926,7 +926,6 @@ async fn run_cycle(
                     format!("polling skipped tables absent from the source: {names}"),
                 ));
             }
-            let unread = paused + absent.len();
             let poll_targets = present
                 .into_iter()
                 .map(|target| {
@@ -935,6 +934,13 @@ async fn run_cycle(
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(display)?;
+            let (poll_targets, beyond) = set_aside_beyond_poll_versions(
+                state,
+                &state.metadata().map_err(display)?,
+                &database.id,
+                poll_targets,
+            )?;
+            let unread = paused + absent.len() + beyond;
             // Every table paused, quarantined or absent: there is nothing
             // to poll, and the poller refuses an empty target list as a
             // configuration error, which this is not. The source is still
@@ -1001,6 +1007,36 @@ async fn run_cycle(
         }
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
     }
+}
+
+/// Leaves out of a polling cycle, and marks for a new copy, every table
+/// whose rows a cycle cannot write above; answers the others and how many
+/// were left out. That is a table a change stream wrote from a binlog
+/// numbered high enough, once its database is switched to polling: its
+/// cycle would fail every time, and with it the tables after it.
+fn set_aside_beyond_poll_versions(
+    state: &ApiState,
+    metadata: &MetaStore,
+    database_id: &str,
+    targets: Vec<PollTarget>,
+) -> Result<(Vec<PollTarget>, usize), String> {
+    let (beyond, targets): (Vec<_>, Vec<_>) = targets
+        .into_iter()
+        .partition(PollTarget::is_beyond_poll_versions);
+    let reason = "the rows replicated from the binlog are at versions above those polling can \
+                  write; resnapshot required";
+    for target in &beyond {
+        let name = &target.source().name;
+        metadata
+            .mark_table_needs_resync(database_id, name, reason)
+            .map_err(display)?;
+        state.publish(ApiEvent::database(
+            "replication.poll-version",
+            database_id,
+            format!("{name}: {reason}"),
+        ));
+    }
+    Ok((targets, beyond.len()))
 }
 
 /// What a polling pass over `tables` proved. One table's failure fails the
@@ -1692,10 +1728,11 @@ mod tests {
     use super::{
         CycleOutcome, Duration, IncompleteTables, OUTAGES, ProbeReport, Watermark, eligible,
         first_snapshots_never_handed_off, open_targets, report_reached_source,
-        restore_tables_after_restart, superseded,
+        restore_tables_after_restart, set_aside_beyond_poll_versions, superseded,
     };
     use crate::test_support::Node;
     use pintail_meta::{DatabaseRecord, MetaStore};
+    use pintail_poll::PollTarget;
 
     const NOW: &str = "2026-07-30T00:00:00Z";
 
@@ -2337,6 +2374,116 @@ mod tests {
             "pending",
             "the first copy's checkpoint is not a handoff"
         );
+    }
+
+    /// Of two polled tables one holds rows from a binlog numbered 32768,
+    /// above what a poll version can hold: it is marked for a new copy, and
+    /// the other goes on to be polled.
+    #[test]
+    fn a_table_above_the_poll_versions_is_recopied_and_the_others_polled() {
+        use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, StoredRow, Value};
+        let directory = tempfile::tempdir().expect("data directory");
+        let metadata_path = directory.path().join("pintail-meta.db");
+        let state = crate::ApiState::new(
+            directory.path(),
+            &metadata_path,
+            b"test-jwt-secret-with-enough-entropy",
+            &"42".repeat(32),
+        )
+        .expect("api state");
+        let now = "2026-09-05T00:00:00Z";
+        let metadata = MetaStore::open(&metadata_path).expect("metadata");
+        metadata
+            .upsert_database("db-1", "shop", b"secret", now)
+            .expect("database");
+        let target = |name: &str, version: u64| {
+            metadata
+                .upsert_snapshot_table("db-1", name, Some("[\"id\"]"), Some("[\"id\"]"))
+                .expect("register");
+            metadata
+                .complete_snapshot_table("db-1", name)
+                .expect("complete");
+            let source = pintail_probe::SourceTable {
+                name: name.to_owned(),
+                engine: Some("InnoDB".to_owned()),
+                estimated_rows: Some(1),
+                rows_are_exact: false,
+                columns: vec![pintail_probe::SourceColumn {
+                    id: 1,
+                    name: "id".to_owned(),
+                    mysql_data_type: "bigint".to_owned(),
+                    mysql_column_type: "bigint unsigned".to_owned(),
+                    pintail_type: DataType::UInt64,
+                    nullable: false,
+                    character_set: None,
+                    collation: None,
+                    generated_stored: false,
+                    generation_expression: String::new(),
+                    generation_captured: true,
+                    extra: String::new(),
+                    auto_increment: false,
+                    default_value: None,
+                    default_generated: false,
+                    absent_fill: None,
+                    ordinal: 0,
+                }],
+                key: pintail_probe::SourceKey {
+                    mode: KeyMode::Primary,
+                    index_name: Some("PRIMARY".to_owned()),
+                    columns: vec!["id".to_owned()],
+                },
+                unique_keys: Vec::new(),
+                requires_reconciliation: false,
+                foreign_keys: Vec::new(),
+                secondary_indexes: Vec::new(),
+                warnings: Vec::new(),
+                source_column_count: 1,
+            };
+            let mut store = pintail_store::TableStore::open(
+                directory.path().join(name),
+                source.table_schema().expect("schema"),
+                pintail_store::StoreOptions::default(),
+            )
+            .expect("store");
+            store
+                .ingest_cdc(vec![StoredRow::new(
+                    PrimaryKey::new(vec![KeyPart::UInt64(1)]).expect("key"),
+                    vec![Value::UInt64(1)],
+                    version,
+                    false,
+                )])
+                .expect("rows");
+            PollTarget::new(source, store).expect("target")
+        };
+        let targets = vec![
+            target("audit", 32_768 << 48),
+            target("orders", 32_767 << 48),
+        ];
+        let (polled, left_out) =
+            set_aside_beyond_poll_versions(&state, &metadata, "db-1", targets).expect("set aside");
+        assert_eq!(left_out, 1);
+        let names = polled
+            .iter()
+            .map(|target| target.source().name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["orders"]);
+        let tables = metadata.tables("db-1").expect("tables");
+        let audit = tables
+            .iter()
+            .find(|table| table.name == "audit")
+            .expect("audit");
+        assert_eq!(audit.state, "needs_resync");
+        assert!(
+            audit
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("above those polling can write"))
+        );
+        let orders = tables
+            .iter()
+            .find(|table| table.name == "orders")
+            .expect("orders");
+        assert_ne!(orders.state, "needs_resync");
     }
 
     /// A database that IS eligible, so each test below changes exactly one

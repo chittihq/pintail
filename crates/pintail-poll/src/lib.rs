@@ -79,6 +79,15 @@ impl PollTarget {
         &self.store
     }
 
+    /// Whether the table holds rows at versions no polling cycle can write
+    /// above. Row versions from a change stream use all 64 bits, a cycle's
+    /// 63 (see [`next_poll_version`]). Such a table can only be polled once
+    /// it is copied again, which starts its versions over.
+    #[must_use]
+    pub fn is_beyond_poll_versions(&self) -> bool {
+        next_poll_version(0, &self.store).is_err()
+    }
+
     /// Consumes the target and returns its store.
     #[must_use]
     pub fn into_store(self) -> TableStore {
@@ -1042,7 +1051,7 @@ async fn poll_table(
         || contains_case_insensitive(&options.reconcile_tables, &target.source.name);
     let version = next_poll_version(
         previous.as_ref().map_or(0, |state| state.version),
-        target.store.applied_version(),
+        &target.store,
     )?;
 
     let soft_delete = option_for_table(&options.soft_delete_columns, &target.source.name)
@@ -1311,11 +1320,21 @@ fn previous_cursor(
 /// and above every row the table holds. A cycle that failed after storing
 /// rows committed no version; the cycle after it may read other values for
 /// the same keys, and at the same version nothing would say which are newer.
-fn next_poll_version(committed: u64, applied: u64) -> Result<u64, PollError> {
+///
+/// The control plane keeps versions as signed integers, so one past
+/// `i64::MAX` is refused here, before the cycle stores any row at it.
+fn next_poll_version(committed: u64, store: &TableStore) -> Result<u64, PollError> {
     committed
-        .max(applied)
+        .max(store.applied_version())
         .checked_add(1)
-        .ok_or_else(|| PollError::Decode("poll version exceeds UInt64".to_owned()))
+        .filter(|version| i64::try_from(*version).is_ok())
+        .ok_or_else(|| {
+            PollError::Decode(
+                "the table's rows are at versions above those polling can write; \
+                 copy the table again"
+                    .to_owned(),
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1973,7 +1992,7 @@ mod tests {
     };
     use pintail_probe::{SourceColumn, SourceKey, SourceTable};
     use pintail_store::{StoreOptions, TableStore};
-    use pintail_types::{DataType, KeyMode, Value};
+    use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, StoredRow, Value};
 
     fn note_table() -> SourceTable {
         SourceTable {
@@ -2014,15 +2033,45 @@ mod tests {
         }
     }
 
+    /// A store of [`note_table`] whose newest row is at `version`.
+    fn store_at(directory: &std::path::Path, version: u64) -> TableStore {
+        let mut store = TableStore::open(
+            directory,
+            note_table().table_schema().expect("schema"),
+            StoreOptions::default(),
+        )
+        .expect("open store");
+        store
+            .ingest_cdc(vec![StoredRow::new(
+                PrimaryKey::new(vec![KeyPart::UInt64(1)]).expect("key"),
+                vec![Value::Utf8("note".to_owned())],
+                version,
+                false,
+            )])
+            .expect("ingest");
+        store
+    }
+
     #[test]
     fn a_cycle_after_a_failed_one_writes_above_the_rows_it_left() {
-        // The failed cycle stored rows at 8; 7 is the last one committed.
-        assert_eq!(super::next_poll_version(7, 8).unwrap(), 9);
-        assert_eq!(super::next_poll_version(7, 7).unwrap(), 8);
-        // A copied table's rows are at version zero.
-        assert_eq!(super::next_poll_version(0, 0).unwrap(), 1);
-        assert_eq!(super::next_poll_version(7, 0).unwrap(), 8);
-        assert!(super::next_poll_version(u64::MAX, 0).is_err());
+        let directory = tempfile::tempdir().expect("temp store directory");
+        // The failed cycle stored rows at 8.
+        let store = store_at(directory.path(), 8);
+        assert_eq!(super::next_poll_version(7, &store).unwrap(), 9);
+        assert_eq!(super::next_poll_version(8, &store).unwrap(), 9);
+        assert_eq!(super::next_poll_version(11, &store).unwrap(), 12);
+    }
+
+    #[test]
+    fn rows_above_the_poll_versions_are_found_before_a_cycle_writes() {
+        let last = u64::try_from(i64::MAX).expect("positive");
+        for (newest, beyond) in [(last - 1, false), (last, true), (32_768 << 48, true)] {
+            let directory = tempfile::tempdir().expect("temp store directory");
+            let store = store_at(directory.path(), newest);
+            assert_eq!(super::next_poll_version(0, &store).is_err(), beyond);
+            let target = PollTarget::new(note_table(), store).expect("target");
+            assert_eq!(target.is_beyond_poll_versions(), beyond, "{newest}");
+        }
     }
 
     #[test]
