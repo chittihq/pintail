@@ -136,6 +136,28 @@ README form when the artifact carries it. `PINTAIL_BENCHMARK_IMAGE=<tag>`
 reuses an image already built from the commit instead of building one;
 `BENCHMARK_CONCURRENCY=` (empty) skips the concurrency sweep.
 
+## Speed ledger
+
+`speed-ledger.html` shows every release's analytical run and every oracle
+corpus run. `render-speed-ledger.ts` writes its data from the commits that
+hold the artifacts and never from uncommitted files. To add a release:
+
+```sh
+# On the measuring box, with the release's commit checked out and nothing
+# else running: the corpus at scales 1 and 10,000. The oracle stage first
+# writes the cases it reads.
+bun run scripts/validate.ts --stages=oracle
+bun run benchmark/run-corpus.ts --scales 1,10000
+
+# With results.json and corpus/results.csv committed:
+bun run benchmark/render-speed-ledger.ts --release v0.1.8
+```
+
+The last command appends the column, then lists each figure of the prose
+the new data makes stale, with its new value. Rewrite those, and
+`--check` passes. A figure quoted in the prose sits in
+`<span data-n="key">`; `proseFigure` lists the keys.
+
 ## Workload
 
 | Query | Shape |
