@@ -684,6 +684,7 @@ async fn run_cycle(
                             ),
                             // The rows are durable in the log either way.
                             Err(error) => pintail_log::log_error!(
+                                database = &database.id;
                                 "supervisor cycle db={} could not flush after the cycle: {error}",
                                 database.id
                             ),
@@ -706,6 +707,7 @@ async fn run_cycle(
                         pintail_log::report!(
                             pintail_log::ERROR,
                             "schema.quarantine",
+                            database = &database.id, table = &table;
                             "table quarantined db={} table={table}: {reason}",
                             database.id
                         );
@@ -941,6 +943,7 @@ fn open_targets(
         pintail_log::report!(
             pintail_log::ERROR,
             "schema.quarantine",
+            database = database_id;
             "table quarantined db={database_id} tables={}: another source table's name differs \
              only in case",
             ambiguous.join(", ")
@@ -976,6 +979,7 @@ fn open_targets(
                 pintail_log::report!(
                     pintail_log::ERROR,
                     "schema.quarantine",
+                    database = database_id, table = &source.name;
                     "table quarantined db={database_id} table={}: {reason}",
                     source.name
                 );
@@ -1186,6 +1190,7 @@ fn start_cascade_plan(
         Ok(_) => return,
         Err(error) => {
             pintail_log::log_error!(
+                database = &database.id;
                 "cascade reconcile db={} could not read its schedule: {error}",
                 database.id
             );
@@ -1196,6 +1201,7 @@ fn start_cascade_plan(
         Ok(queues) => queues,
         Err(error) => {
             pintail_log::log_error!(
+                database = &database.id;
                 "cascade reconcile db={} could not read its queues: {error}",
                 database.id
             );

@@ -769,6 +769,7 @@ async fn run_cdc_inner(
             Ok(stream) => {
                 if let Some(since) = reconnecting_since.take() {
                     pintail_log::Report::recovered("cdc.reconnect", since.elapsed())
+                        .hashed("database", database_id)
                         .field("attempts", reconnect_attempts)
                         .emit(&format!(
                             "cdc reconnect db={database_id} recovered after {}ms",
@@ -1160,6 +1161,7 @@ async fn run_cdc_inner(
                             // Only the report is late: the cycle's end
                             // writes the same state.
                             Err(error) => pintail_log::log_error!(
+                                database = database_id;
                                 "cdc db={database_id} could not lift the earlier cycle's \
                                  failure: {error:#}"
                             ),
@@ -1493,6 +1495,7 @@ async fn run_cdc_inner(
                             // nothing of its own, so without this the table
                             // just stops replicating with no stated cause.
                             pintail_log::log_error!(
+                                database = database_id, table = &targets[target_index].source.name;
                                 "cdc drift unrecoverable db={database_id} table={} at {}:{}: \
                                  {reason}",
                                 targets[target_index].source.name,
@@ -1568,6 +1571,7 @@ async fn run_cdc_inner(
                         Ok(parsed) => parsed,
                         Err(error) => {
                             pintail_log::log_error!(
+                                database = database_id;
                                 "cdc unreadable ddl db={database_id} \
                                  quarantining the tables it names: {error}"
                             );
@@ -1633,6 +1637,7 @@ async fn run_cdc_inner(
                                     true,
                                 )?;
                                 pintail_log::log_error!(
+                                    database = database_id, table = &table;
                                     "table awaits its first copy db={database_id} table={table}: \
                                      its CREATE could not be read"
                                 );
@@ -1859,6 +1864,7 @@ impl AutoResnapshotContext<'_> {
         pintail_log::report!(
             pintail_log::ERROR,
             "cdc.resnapshot",
+            database = self.database_id;
             "cdc.resnapshot db={} rebuilding after unavailable source position: {error}",
             self.database_id
         );
@@ -2586,6 +2592,7 @@ async fn apply_ddl_actions(
                         pintail_log::report!(
                             pintail_log::ERROR,
                             "schema.quarantine",
+                            database = database_id, table = &source.name;
                             "table quarantined db={database_id} table={}: {reason}",
                             source.name
                         );
@@ -2804,6 +2811,7 @@ fn quarantine_schema_change(
     pintail_log::report!(
         pintail_log::ERROR,
         "schema.quarantine",
+        database = database_id, table = &target.source.name;
         "table quarantined db={database_id} table={}: schema change needs a recopy: {statement}",
         target.source.name
     );
@@ -3685,6 +3693,7 @@ async fn reconnect_from_checkpoint(
     // reports the recovery. Anything else is an error on every attempt.
     if !pintail_probe::source_unavailable(&error) {
         pintail_log::log_error!(
+            database = database_id;
             "cdc reconnect db={database_id} attempt={attempts} delay={}ms reason={error}",
             delay.as_millis(),
             attempts = *attempts
@@ -3693,6 +3702,7 @@ async fn reconnect_from_checkpoint(
         pintail_log::report!(
             pintail_log::WARN,
             "cdc.reconnect",
+            database = database_id;
             "cdc reconnect db={database_id} source unavailable, retrying with backoff: {error}"
         );
     } else {
@@ -3915,6 +3925,7 @@ async fn heal_schema_drift(
             // question is which of the several ways it could decline actually
             // fired. Saying so here costs one line per drift.
             pintail_log::log_error!(
+                database = database_id, table = &table;
                 "cdc drift declined db={database_id} table={table} schema={previous} row image \
                  {row_columns}: {reason}"
             );

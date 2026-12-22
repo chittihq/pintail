@@ -363,6 +363,7 @@ pub(crate) fn warn_at_startup(data_dir: &Path, metadata: &MetaStore) -> usize {
                 count += suspects.len();
             }
             Err(error) => pintail_log::log_error!(
+                database = &database.id;
                 "replication.resync_advised could not check database {}: {error:#}",
                 database.id
             ),

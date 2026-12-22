@@ -121,6 +121,12 @@ pub trait Context {
     fn fields(&self) -> Vec<(&'static str, Value)>;
 }
 
+/// The kind [`Report::recovered`] files under.
+const RECOVERED: &str = "recovered";
+
+/// The fields that name what a failure struck rather than what it was.
+const RESOURCE_FIELDS: [&str; 2] = ["database", "table"];
+
 /// One reported failure or notable event. See the module documentation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
@@ -184,7 +190,7 @@ impl Report {
     #[must_use]
     pub fn recovered(code: &'static str, after: Duration) -> Self {
         Self::new(crate::INFO, code, "recovered")
-            .kind("recovered")
+            .kind(RECOVERED)
             .field("after_ms", after)
     }
 
@@ -211,6 +217,9 @@ impl Report {
     }
 
     /// Adds an identifier as its [`fingerprint`], never as itself.
+    ///
+    /// The names `database` and `table` say what the failure struck
+    /// ([`Self::resource`]): the database's id, and the source table's name.
     #[must_use]
     pub fn hashed(mut self, name: &'static str, identifier: &str) -> Self {
         self.fields
@@ -270,6 +279,28 @@ impl Report {
         &self.fields
     }
 
+    /// The hashed database, and table, this report names as affected.
+    ///
+    /// Not part of [`Self::grouping`]: one cause stays one issue wherever it
+    /// strikes. A sink that holds back repeats does so per resource, so one
+    /// database's failure cannot hide another's.
+    #[must_use]
+    pub fn resource(&self) -> Vec<(&'static str, u64)> {
+        self.fields
+            .iter()
+            .filter_map(|(name, value)| match value {
+                Value::Hash(hash) if RESOURCE_FIELDS.contains(name) => Some((*name, *hash)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether this reports the end of a failure ([`Self::recovered`]).
+    #[must_use]
+    pub fn is_recovery(&self) -> bool {
+        self.kind == Some(RECOVERED)
+    }
+
     /// What groups this report with others of the same cause: the code and
     /// kind, or for an unclassified report its call site.
     #[must_use]
@@ -312,14 +343,26 @@ impl Report {
 ///
 /// `report!(ERROR, "schema.quarantine", "table quarantined db={id} table={name}: {reason}")`
 /// writes the formatted line to the local log, and hands the sink the code
-/// and the format string, never the values. For a kind or fields, build a
-/// [`Report`] and call [`Report::emit`].
+/// and the format string, never the values.
+///
+/// A failure of one database or table names it before the template, and the
+/// report carries its hash:
+/// `report!(ERROR, "schema.quarantine", database = id, table = name; "table ...")`.
+/// For a kind or other fields, build a [`Report`] and call [`Report::emit`].
 #[macro_export]
 macro_rules! report {
     ($level:expr, $code:literal, $template:literal $($rest:tt)*) => {
         if $crate::enabled($level) {
             $crate::Report::new($level, $code, $template)
                 .module(module_path!())
+                .emit(&format!($template $($rest)*));
+        }
+    };
+    ($level:expr, $code:literal, $($name:ident = $identifier:expr),+; $template:literal $($rest:tt)*) => {
+        if $crate::enabled($level) {
+            $crate::Report::new($level, $code, $template)
+                .module(module_path!())
+                $(.hashed(stringify!($name), $identifier))+
                 .emit(&format!($template $($rest)*));
         }
     };
@@ -375,6 +418,26 @@ mod tests {
                 "cascade db={} failed: {error}"
             ]
         );
+    }
+
+    #[test]
+    fn a_resource_is_hashed_and_apart_from_the_grouping() {
+        let report = Report::new(crate::ERROR, "schema.quarantine", "quarantined")
+            .hashed("statement", "ALTER TABLE orders")
+            .hashed("database", "db_one")
+            .hashed("table", "orders");
+        assert_eq!(
+            report.resource(),
+            [
+                ("database", fingerprint("db_one")),
+                ("table", fingerprint("orders"))
+            ]
+        );
+        assert_eq!(report.grouping(), ["schema.quarantine"]);
+        assert!(!report.forwarded_text().contains("orders"));
+        // A count that happens to share the name is not a resource.
+        let counted = Report::new(crate::ERROR, "a.b", "c").field("table", 3_u64);
+        assert!(counted.resource().is_empty());
     }
 
     #[test]

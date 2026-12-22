@@ -707,13 +707,19 @@ impl ApiState {
             // failing source is one issue, not one per table it names.
             let report = given.or_else(|| {
                 (level == pintail_log::ERROR).then(|| {
-                    pintail_log::Report::with_code(
+                    let mut report = pintail_log::Report::with_code(
                         level,
                         event.kind.clone(),
                         "a control-plane operation failed",
                     )
-                    .module(module_path!())
-                    .hashed("database", scope)
+                    .module(module_path!());
+                    if let Some(database) = &event.database_id {
+                        report = report.hashed("database", database);
+                    }
+                    if let Some(table) = &event.table {
+                        report = report.hashed("table", table);
+                    }
+                    report
                 })
             });
             pintail_log::emit_line(

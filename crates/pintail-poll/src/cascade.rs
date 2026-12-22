@@ -644,6 +644,7 @@ pub async fn apply_cascade_plan(
                 .collect::<Vec<_>>();
             let _ = metadata.queue_cascade_keys(database_id, &records);
             pintail_log::log_error!(
+                database = database_id, table = &planned.name;
                 "cascade reconcile db={database_id} table={} failed: {error}",
                 planned.name
             );

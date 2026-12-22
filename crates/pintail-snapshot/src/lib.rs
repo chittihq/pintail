@@ -543,6 +543,7 @@ async fn run_snapshot_inner(
                           would each hold the same rows"
                 .to_owned();
             pintail_log::log_error!(
+                database = database_id, table = &target.source.name;
                 "snapshot table deferred db={database_id} table={} flagged for resync: {reason}",
                 target.source.name
             );
@@ -766,6 +767,7 @@ async fn snapshot_worker(
             Err(error) => {
                 let message = error.to_string();
                 pintail_log::log_error!(
+                    database = &database_id, table = &target.source.name;
                     "snapshot table failed db={database_id} table={} flagged for resync: {message}",
                     target.source.name
                 );

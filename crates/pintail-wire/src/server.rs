@@ -1905,6 +1905,11 @@ impl Backend {
                 );
                 match crate::reporting::query_failure(error) {
                     Some(report) => {
+                        // The database is what the failure struck, and so
+                        // what repeats are held back by. The statement only
+                        // describes it: limited per statement, one database
+                        // timing out on a hundred shapes would be a hundred
+                        // events where one with a count says as much.
                         let report = report
                             .hashed("statement", &recorded.shape)
                             .hashed("database", &database_id);

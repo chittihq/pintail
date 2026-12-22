@@ -325,7 +325,9 @@ std::thread_local! {
 ///
 /// The sink receives an unclassified [`Report`] beside the line: the format
 /// string and the module, never the values. A failure worth its own code
-/// uses [`report!`] instead.
+/// uses [`report!`] instead. A failure of one database or table names it
+/// before the template, and the report carries its hash:
+/// `log_error!(database = id, table = name; "...")`.
 #[macro_export]
 macro_rules! log_error {
     ($template:literal $($rest:tt)*) => {
@@ -334,6 +336,18 @@ macro_rules! log_error {
                 $crate::ERROR,
                 &format!($template $($rest)*),
                 Some(&$crate::Report::unclassified($template, module_path!())),
+            );
+        }
+    };
+    ($($name:ident = $identifier:expr),+; $template:literal $($rest:tt)*) => {
+        if $crate::enabled($crate::ERROR) {
+            $crate::emit_line(
+                $crate::ERROR,
+                &format!($template $($rest)*),
+                Some(
+                    &$crate::Report::unclassified($template, module_path!())
+                        $(.hashed(stringify!($name), $identifier))+
+                ),
             );
         }
     };
