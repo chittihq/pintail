@@ -6930,6 +6930,7 @@ fn build_fused_inner_join_aggregate(
         *state = Some(Box::new(join));
         return Ok(None);
     }
+    left.offer_build_text_keys(*kind, left_key, *key_mode, &join);
     let plan = resolve_join_group_plan(&join.build, &right_group_columns, group_collation)?;
     // Dense direct-address probe (experiments/RESULTS.md e04, 2.4-4.2x; e85):
     // `build_hash_join_state` already finalized `join.build` to a dense,

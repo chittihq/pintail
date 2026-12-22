@@ -524,6 +524,36 @@ impl Fixture {
                 );
             }
         }
+        // Grouped by the small side, the join runs inside the aggregate; its
+        // keys reach the large side's scan there too.
+        let mut newest: BTreeMap<u64, (u64, i64)> = BTreeMap::new();
+        for (seq, n) in &by_hub {
+            let weight = self.model[seq].weight;
+            let entry = newest.entry(*n).or_insert((*seq, weight));
+            *entry = (entry.0.max(*seq), entry.1.max(weight));
+        }
+        let decoded = self.both(
+            stage,
+            "SELECT h.n, ANY_VALUE(h.code), MAX(p.seq), MAX(p.weight) FROM parcels p \
+             JOIN hubs h ON h.hub_ref = p.hub_ref WHERE h.region = 7 GROUP BY h.n",
+            newest
+                .iter()
+                .map(|(n, (seq, weight))| {
+                    vec![
+                        Value::UInt64(*n),
+                        Value::Utf8(hub(*n).code),
+                        Value::UInt64(*seq),
+                        Value::Int64(*weight),
+                    ]
+                })
+                .collect(),
+        );
+        if fresh {
+            assert!(
+                decoded < PARCELS,
+                "{stage}: the grouped join decoded {decoded} values"
+            );
+        }
         let by_code = self.joined(
             |parcel| parcel.carrier.as_ref(),
             |hub| &hub.code,

@@ -6021,6 +6021,27 @@ impl PullOperator {
         }
     }
 
+    /// Names an inner or semi join's probe rows by the build side's text
+    /// keys. Such a key has no range to prune the probe scan by; a small
+    /// build's exact keys reach its rows through the side index instead.
+    fn offer_build_text_keys(
+        &mut self,
+        kind: BoundJoinKind,
+        probe_key: &CompiledExpr,
+        key_mode: JoinKeyMode,
+        built: &HashJoinState,
+    ) {
+        if matches!(kind, BoundJoinKind::Inner | BoundJoinKind::Semi)
+            && !key_mode.null_safe
+            && let KeyForm::CollatedText(collation) = key_mode.form
+            && pintail_store::side_index_enabled()
+            && let Some(position) = probe_key.column_index()
+            && let Some(weights) = built.text_key_weights(INDEX_KEY_SET_VALUES)
+        {
+            self.restrict_probe_text_set(position, collation, &weights);
+        }
+    }
+
     /// Keeps only build rows whose key is in `keys`, the set the probe side
     /// carries. A row whose key no probe row has can match nothing, so for
     /// inner, left, semi and anti joins it contributes nothing to the
@@ -6601,17 +6622,7 @@ impl PullOperator {
                     {
                         left.restrict_probe_range(position, minimum, maximum);
                     }
-                    // A text key has no range; a small build's exact keys
-                    // name the probe rows through the side index instead.
-                    if matches!(kind, BoundJoinKind::Inner | BoundJoinKind::Semi)
-                        && !key_mode.null_safe
-                        && let KeyForm::CollatedText(key_collation) = key_mode.form
-                        && pintail_store::side_index_enabled()
-                        && let Some(position) = left_key.column_index()
-                        && let Some(weights) = built.text_key_weights(INDEX_KEY_SET_VALUES)
-                    {
-                        left.restrict_probe_text_set(position, key_collation, &weights);
-                    }
+                    left.offer_build_text_keys(*kind, left_key, *key_mode, &built);
                     if matches!(kind, BoundJoinKind::Inner | BoundJoinKind::Semi)
                         && !key_mode.null_safe
                         && extra_keys.is_empty()
