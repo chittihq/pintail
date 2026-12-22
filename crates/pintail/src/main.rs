@@ -157,6 +157,9 @@ async fn run() -> Result<()> {
         boot_secrets.secrets().dsn_encryption_key(),
     )?
     .with_query_memory_limit(config.query_memory_limit_bytes());
+    // Before anything can connect: from then on a table mid-creation may be
+    // somebody's.
+    pintail_api::recover_local_databases(&api_state);
 
     let http_listener = TcpListener::bind(config.http_bind())
         .await

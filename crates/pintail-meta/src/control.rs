@@ -1200,6 +1200,32 @@ impl MetaStore {
         Ok(())
     }
 
+    /// [`Self::refresh_database_probe_json`] with the report `render` makes
+    /// from what this store holds, in one transaction: a report read before
+    /// another connection's change is never written after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `render`'s error, or one for a missing database or a storage
+    /// failure.
+    pub fn rebuild_database_probe_json(
+        &self,
+        id: &str,
+        now: &str,
+        render: impl FnOnce() -> Result<String>,
+    ) -> Result<()> {
+        // Holds the write lock from here on, so the reads are of the state
+        // the write replaces.
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .context("failed to begin rebuilding a database's catalog")?;
+        self.refresh_database_probe_json(id, &render()?, now)?;
+        transaction
+            .commit()
+            .context("failed to commit a database's catalog")
+    }
+
     /// Changes the requested replication mode.
     ///
     /// # Errors

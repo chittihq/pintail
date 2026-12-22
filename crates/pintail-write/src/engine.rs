@@ -97,8 +97,9 @@ impl LocalDatabase {
     }
 
     /// Removes tables left mid-creation by a crash, then rebuilds the
-    /// catalog from what actually survived. Idempotent, and safe to call on
-    /// every open.
+    /// catalog from what actually survived. Idempotent. For a server that
+    /// has not begun to serve the database: a table another connection is
+    /// creating looks the same as one a crash left.
     ///
     /// # Errors
     ///
@@ -174,6 +175,9 @@ impl LocalDatabase {
             let columns_json = serde_json::to_string(&plan.table.columns).map_err(internal)?;
             self.metadata()?
                 .record_schema_history(&self.database_id, &name, 1, None, &columns_json, &now())
+                .map_err(internal)?;
+            metadata
+                .finish_local_table(&self.database_id, &name)
                 .map_err(internal)
         })();
         if let Err(error) = published {
@@ -185,9 +189,6 @@ impl LocalDatabase {
             return Err(error);
         }
 
-        metadata
-            .finish_local_table(&self.database_id, &name)
-            .map_err(internal)?;
         self.publish_catalog(&metadata)?;
         Ok(WriteOutcome::TableCreated {
             table: name,
@@ -235,6 +236,15 @@ impl LocalDatabase {
     /// published, so it is derived state rather than an independently
     /// maintained copy that a crash could desynchronize.
     fn publish_catalog(&self, metadata: &MetaStore) -> Result<(), WriteError> {
+        metadata
+            .rebuild_database_probe_json(&self.database_id, &now(), || {
+                self.catalog_report(metadata)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+            })
+            .map_err(internal)
+    }
+
+    fn catalog_report(&self, metadata: &MetaStore) -> Result<String, WriteError> {
         let mut tables = Vec::new();
         for record in metadata
             .tables(&self.database_id)
@@ -261,13 +271,7 @@ impl LocalDatabase {
         tables.sort_by(|left, right| left.name.cmp(&right.name));
 
         let report = local_report(&self.database_id, tables);
-        metadata
-            .refresh_database_probe_json(
-                &self.database_id,
-                &serde_json::to_string(&report).map_err(internal)?,
-                &now(),
-            )
-            .map_err(internal)
+        serde_json::to_string(&report).map_err(internal)
     }
 
     fn metadata(&self) -> Result<MetaStore, WriteError> {

@@ -288,6 +288,50 @@ pub(crate) async fn create_local(
     Ok((StatusCode::CREATED, Json(DatabaseResponse::from(record))))
 }
 
+/// Removes what a `CREATE TABLE` cut short by a crash left in each local
+/// database, so its name can be used again. For the server's start, before
+/// it accepts connections: a table being created looks the same. A database
+/// that cannot be recovered is reported and served as it is.
+pub fn recover_local_databases(state: &ApiState) {
+    let recover = |id: &str| -> Result<Vec<String>, ApiError> {
+        pintail_write::LocalDatabase::new(state.data_dir()?, state.metadata_path()?, id)
+            .recover()
+            .map_err(ApiError::internal)
+    };
+    let local = || -> Result<Vec<String>, ApiError> {
+        let metadata = state.metadata()?;
+        let mut local = Vec::new();
+        for database in metadata.databases().map_err(ApiError::internal)? {
+            if metadata
+                .is_local_database(&database.id)
+                .map_err(ApiError::internal)?
+            {
+                local.push(database.id);
+            }
+        }
+        Ok(local)
+    };
+    let databases = match local() {
+        Ok(databases) => databases,
+        Err(error) => {
+            pintail_log::log_error!("could not list the local databases to recover: {error:?}");
+            return;
+        }
+    };
+    for id in databases {
+        match recover(&id) {
+            Ok(removed) if removed.is_empty() => {}
+            Ok(removed) => pintail_log::log_warn!(
+                "local database {id}: removed tables a stop left half created: {}",
+                removed.join(", ")
+            ),
+            Err(error) => {
+                pintail_log::log_error!("local database {id} could not be recovered: {error:?}");
+            }
+        }
+    }
+}
+
 pub(crate) async fn get(
     Extension(principal): Extension<AuthPrincipal>,
     State(state): State<ApiState>,
@@ -682,5 +726,70 @@ impl DatabaseResponse {
             replication,
             ..Self::from(record)
         })
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use pintail_write::{LocalDatabase, WriteOutcome};
+
+    use super::*;
+
+    /// The server stopped inside a `CREATE TABLE`, with the table's row and
+    /// its files written: after the next start the name can be used.
+    #[test]
+    fn a_table_half_created_by_a_crash_can_be_created_after_a_start() {
+        let data = tempfile::tempdir().expect("data directory");
+        let start = || {
+            ApiState::new(
+                data.path(),
+                data.path().join("meta.db"),
+                b"jwt-secret",
+                &"11".repeat(32),
+            )
+            .expect("state")
+        };
+        let state = start();
+        let metadata = state.metadata().expect("metadata");
+        for id in ["db_one", "db_two"] {
+            metadata
+                .create_local_database(id, id, "2026-09-11T00:00:00Z")
+                .expect("database");
+        }
+        let execute = |state: &ApiState, id: &str, sql: &str| {
+            let statement = pintail_sql::parse_statement(sql).expect("parses");
+            LocalDatabase::new(
+                state.data_dir().expect("data directory"),
+                state.metadata_path().expect("metadata path"),
+                id,
+            )
+            .execute(&statement)
+        };
+        let create = "CREATE TABLE notes (id BIGINT PRIMARY KEY)";
+        let insert = "INSERT INTO notes VALUES (1)";
+        execute(&state, "db_one", create).expect("a table");
+        execute(&state, "db_one", insert).expect("a row");
+        metadata
+            .begin_local_table("db_two", "notes", r#"["id"]"#)
+            .expect("the row of a table being created");
+        let root = data.path().join("databases/db_two/tables");
+        let files = pintail_store::table_directory(&root, "notes");
+        std::fs::create_dir_all(&files).expect("its directory");
+        drop(metadata);
+        execute(&state, "db_two", create).expect_err("the name is taken");
+        drop(state);
+
+        let state = start();
+        recover_local_databases(&state);
+        assert!(!files.exists());
+        let created = execute(&state, "db_two", create).expect("the name is free");
+        assert!(matches!(
+            created,
+            WriteOutcome::TableCreated { existed: false, .. }
+        ));
+        execute(&state, "db_two", insert).expect("a row");
+        // What was finished before the stop is left alone.
+        let refused = execute(&state, "db_one", insert).expect_err("the row is there");
+        assert_eq!(refused.mysql_code(), 1062);
     }
 }

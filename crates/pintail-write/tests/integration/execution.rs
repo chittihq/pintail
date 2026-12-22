@@ -271,6 +271,42 @@ fn a_create_that_fails_leaves_the_table_another_connection_is_creating() {
         .expect("their create ends as if alone");
 }
 
+/// Several connections create tables at once: once all are told of theirs,
+/// every table is in the catalog, whichever connection wrote it last. Each
+/// round is looked at by itself, because the next one's writes would bring
+/// back a table this one lost.
+#[test]
+fn creates_running_together_all_reach_the_catalog() {
+    const CONNECTIONS: usize = 8;
+    const TABLES: usize = 25;
+    let fixture = fixture();
+    let start = std::sync::Barrier::new(CONNECTIONS);
+    std::thread::scope(|threads| {
+        for connection in 0..CONNECTIONS {
+            let (fixture, start) = (&fixture, &start);
+            threads.spawn(move || {
+                let database =
+                    LocalDatabase::new(&fixture.data_dir, &fixture.metadata_path, "db-local");
+                for table in 0..TABLES {
+                    let sql = format!("CREATE TABLE t{connection}_{table} (id BIGINT PRIMARY KEY)");
+                    start.wait();
+                    database
+                        .execute(&parse_statement(&sql).expect("parses"))
+                        .expect("create");
+                    start.wait();
+                    let catalog = database.catalog().expect("catalog");
+                    assert_eq!(catalog.len(), CONNECTIONS * (table + 1));
+                }
+            });
+        }
+    });
+    let catalog = fixture.database.catalog().expect("catalog");
+    assert_eq!(catalog.len(), CONNECTIONS * TABLES);
+    for table in catalog {
+        run(&fixture, &format!("INSERT INTO {} VALUES (1)", table.name)).expect("insert");
+    }
+}
+
 #[test]
 fn a_table_left_mid_creation_is_removed_by_recovery() {
     let fixture = fixture();
