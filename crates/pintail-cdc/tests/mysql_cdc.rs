@@ -26,6 +26,17 @@ use rusqlite::Connection;
 /// Copies, their fences, and the statements around them.
 mod fences;
 
+/// A pool on the source as the product opens one: every connection in
+/// utf8mb4 and UTC, set again after the pool resets it. A reset connection
+/// otherwise has the server's defaults - latin1 on MySQL 5.7 - and two reads
+/// of one table could see two spellings of the same name.
+fn source_pool(opts: Opts) -> Pool {
+    Pool::new(
+        mysql_async::OptsBuilder::from_opts(opts)
+            .setup(vec!["SET NAMES utf8mb4", "SET time_zone = '+00:00'"]),
+    )
+}
+
 const DATABASE_ID: &str = "m4-source";
 const RESTART_WRITER_GATE: &str = "pintail-cdc-restart-writer";
 
@@ -46,7 +57,7 @@ async fn spilled_unique_value_swap_is_never_torn_by_readers() {
              INSERT INTO unique_swap VALUES (1,'left'),(2,'right');",
         )
         .expect("unique-swap source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("unique-swap DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("unique-swap DSN"));
     let report = probe(&pool, "app").await.expect("probe unique-swap source");
     let workspace = tempfile::tempdir().expect("unique-swap workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -363,7 +374,7 @@ async fn ddl_evolution_add_drop_rename_create_truncate_and_orphan() {
              INSERT INTO drop_me VALUES (1,'orphan-retained');",
         )
         .expect("DDL source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DDL DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("DDL DSN"));
     let mut report = probe(&pool, "app").await.expect("probe DDL source");
     let workspace = tempfile::tempdir().expect("DDL workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -670,7 +681,7 @@ async fn cdc_cascade_negative_control_and_scheduled_repair() {
              INSERT INTO cascade_child VALUES (10,1,'first'),(11,2,'second');",
         )
         .expect("cascade source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("cascade DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("cascade DSN"));
     let report = probe(&pool, "app").await.expect("probe cascade source");
     assert!(
         report
@@ -923,7 +934,7 @@ async fn cdc_cascade_parent_key_reuse_replace_and_child_key_moves() {
              INSERT INTO bin_item VALUES ('aa',1,7,3),('aa',1,8,4),('aa',2,9,5);",
         )
         .expect("cascade source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("cascade DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("cascade DSN"));
     let report = probe(&pool, "app").await.expect("probe cascade source");
     let workspace = tempfile::tempdir().expect("cascade workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -1170,7 +1181,7 @@ async fn a_compare_cut_short_leaves_the_tables_below_it_owed() {
              INSERT INTO item VALUES (1,1,1),(1,2,1),(2,1,1);",
         )
         .expect("source");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("DSN"));
     let report = probe(&pool, "app").await.expect("probe");
     let workspace = tempfile::tempdir().expect("workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -1389,7 +1400,7 @@ async fn transient_tables_between_cycles_do_not_stop_the_stream() {
              INSERT INTO anchor VALUES (1,'before');",
         )
         .expect("transient source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("transient DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("transient DSN"));
     let report = probe(&pool, "app").await.expect("probe transient source");
     let workspace = tempfile::tempdir().expect("transient workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -1734,7 +1745,7 @@ async fn streamed(
                ON *.* TO 'pintail'@'%';{tables}"
         ))
         .expect("source");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("DSN"));
     let report = probe(&pool, "app").await.expect("probe");
     let metadata_path = workspace.join("pintail-meta.db");
     let now = "2026-07-30T00:00:00Z";
@@ -1791,7 +1802,7 @@ async fn a_table_recreated_under_a_dropped_name_replaces_the_retained_rows() {
              INSERT INTO later_cycle VALUES (1,1),(1,1);",
         )
         .expect("recreate source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("recreate DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("recreate DSN"));
     let report = probe(&pool, "app").await.expect("probe recreate source");
     let workspace = tempfile::tempdir().expect("recreate workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -1960,7 +1971,7 @@ async fn cdc_restart_survives_sigkill_during_sustained_writes() {
              );",
         )
         .expect("restart source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("restart DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("restart DSN"));
     let report = probe(&pool, "app").await.expect("probe restart source");
     let workspace = tempfile::tempdir().expect("restart workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -2066,7 +2077,7 @@ async fn cdc_crash_worker() {
     let acknowledgement = Arc::new(Mutex::new(
         TcpStream::connect(acknowledgement).expect("connect crash acknowledgement"),
     ));
-    let pool = Pool::new(Opts::from_url(&dsn).expect("crash worker DSN"));
+    let pool = source_pool(Opts::from_url(&dsn).expect("crash worker DSN"));
     let report = probe(&pool, "app").await.expect("crash worker probe");
     let targets = report
         .tables
@@ -2217,7 +2228,7 @@ async fn run_compatibility_variant(variant: &CompatibilityVariant) {
     mysql
         .query_batch(compatibility_schema())
         .unwrap_or_else(|error| panic!("{} schema: {error}", variant.label));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("compatibility DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("compatibility DSN"));
     let report = probe(&pool, "app")
         .await
         .unwrap_or_else(|error| panic!("{} probe: {error}", variant.label));
@@ -2629,7 +2640,7 @@ async fn an_unreadable_ddl_with_nothing_after_it_still_advances_the_checkpoint()
              INSERT INTO quarantine_me VALUES (1,'before');",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("unreadable DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("unreadable DSN"));
     let report = probe(&pool, "app").await.expect("probe unreadable source");
     let workspace = tempfile::tempdir().expect("unreadable workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -2726,7 +2737,7 @@ async fn a_followed_catch_up_reads_ahead_of_a_large_batch_and_applies_what_arriv
              INSERT INTO ahead_rows VALUES (1,0,'seed');",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("ahead DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("ahead DSN"));
     let report = probe(&pool, "app").await.expect("probe ahead source");
     let workspace = tempfile::tempdir().expect("ahead workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -2923,7 +2934,7 @@ async fn a_schema_change_read_again_after_it_was_applied_is_not_a_recopy() {
              INSERT INTO widgets VALUES (1,5),(2,6);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("replay DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("replay DSN"));
     let report = probe(&pool, "app").await.expect("probe replay source");
     let workspace = tempfile::tempdir().expect("replay workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -3046,7 +3057,7 @@ async fn a_column_swap_read_again_after_it_was_applied_is_not_applied_twice() {
              INSERT INTO widgets VALUES (1,5,50),(2,6,60);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("replay DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("replay DSN"));
     let report = probe(&pool, "app").await.expect("probe replay source");
     let workspace = tempfile::tempdir().expect("replay workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -3168,7 +3179,7 @@ async fn a_swap_read_again_after_the_source_moved_on_is_copied() {
              INSERT INTO widgets VALUES (1,5,50),(2,6,60);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("replay DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("replay DSN"));
     let report = probe(&pool, "app").await.expect("probe replay source");
     let workspace = tempfile::tempdir().expect("replay workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -3285,7 +3296,7 @@ async fn a_default_read_after_the_copy_does_not_judge_statements_before_it() {
              INSERT INTO widgets VALUES (1,5),(2,6);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("held DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("held DSN"));
     let report = probe(&pool, "app").await.expect("probe held source");
     let workspace = tempfile::tempdir().expect("held workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -3402,7 +3413,7 @@ async fn a_table_an_older_release_copied_is_marked_when_the_stream_starts() {
              INSERT INTO late VALUES (1,5);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("upgrade DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("upgrade DSN"));
     let report = probe(&pool, "app").await.expect("probe upgrade source");
     let workspace = tempfile::tempdir().expect("upgrade workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -3523,7 +3534,7 @@ async fn marks_another_release_did_not_follow_are_dropped_when_the_stream_starts
              INSERT INTO widgets VALUES (1,5);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("gap DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("gap DSN"));
     let report = probe(&pool, "app").await.expect("probe gap source");
     let workspace = tempfile::tempdir().expect("gap workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -3640,7 +3651,7 @@ async fn the_table_default_reader_agrees_with_the_servers() {
                    DEFAULT CHARSET=utf8mb4;",
             )
             .unwrap_or_else(|error| panic!("{label} schema: {error}"));
-        let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("reader DSN"));
+        let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("reader DSN"));
         let mut connection = pool.get_conn().await.expect("reader connection");
         let mariadb = client == "mariadb";
         let charset_names = [
@@ -3813,7 +3824,7 @@ async fn copied_without_marks(
                ON *.* TO 'pintail'@'%';{schema}"
         ))
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("DSN"));
     let report = probe(&pool, "app").await.expect("probe");
     let workspace = tempfile::tempdir().expect("workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -3966,7 +3977,7 @@ async fn a_virtual_column_added_on_mariadb_stays_in_place_in_the_next_cycle() {
              INSERT INTO t VALUES (1, 1, 2);",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("DSN"));
     let report = probe(&pool, "app").await.expect("probe");
     let workspace = tempfile::tempdir().expect("workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -4199,7 +4210,7 @@ async fn a_table_replaced_by_create_or_replace_keeps_none_of_its_old_rows() {
                  INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');",
             )
             .unwrap_or_else(|error| panic!("{error}"));
-        let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+        let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("DSN"));
         let report = probe(&pool, "app").await.expect("probe");
         let workspace = tempfile::tempdir().expect("workspace");
         let metadata_path = workspace.path().join("pintail-meta.db");
@@ -4303,7 +4314,7 @@ async fn statements_that_change_no_mirrored_rows_copy_nothing() {
                  INSERT INTO t VALUES (1, 1);",
             )
             .unwrap_or_else(|error| panic!("{label}: {error}"));
-        let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+        let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("DSN"));
         let report = probe(&pool, "app").await.expect("probe");
         let workspace = tempfile::tempdir().expect("workspace");
         let metadata_path = workspace.path().join("pintail-meta.db");
@@ -4417,7 +4428,7 @@ async fn a_narrowing_that_rewrote_nothing_is_adopted_in_place() {
              INSERT INTO enum_lost VALUES (1,'alpha'),(2,'beta');",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("narrowing DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("narrowing DSN"));
     let report = probe(&pool, "app").await.expect("probe narrowing source");
     let workspace = tempfile::tempdir().expect("narrowing workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -4586,7 +4597,7 @@ async fn purged_file_position_marks_the_source_for_resnapshot() {
              INSERT INTO events VALUES (1,'before');",
         )
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("purge DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("purge DSN"));
     let report = probe(&pool, "app").await.expect("probe purge source");
     let workspace = tempfile::tempdir().expect("purge workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -4724,7 +4735,7 @@ async fn m4_cdc_crud_gipk_append_and_type_fidelity() {
     mysql
         .query_batch(source_schema())
         .unwrap_or_else(|error| panic!("{error}"));
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("CDC DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("CDC DSN"));
     let report = probe(&pool, "app").await.expect("probe CDC source");
     let workspace = tempfile::tempdir().expect("CDC workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -5439,7 +5450,7 @@ async fn a_probe_leaves_out_tables_dropped_while_it_runs() {
              CREATE TABLE zenith (id BIGINT UNSIGNED PRIMARY KEY, value VARCHAR(64));",
         )
         .expect("churn source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("churn DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("churn DSN"));
     let owner = Pool::new(
         Opts::from_url(
             &mysql
@@ -5537,7 +5548,7 @@ async fn a_followed_catch_up_lifts_an_earlier_failure_once_it_has_caught_up() {
              INSERT INTO tally VALUES (1,10);",
         )
         .expect("lift source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("lift DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("lift DSN"));
     let report = probe(&pool, "app").await.expect("probe lift source");
     let workspace = tempfile::tempdir().expect("lift workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -5698,7 +5709,7 @@ async fn followed_source_on(mysql: Result<MysqlContainer, String>) -> FollowedSo
              INSERT INTO scrolls VALUES (1,'seed');",
         )
         .expect("followed source schema");
-    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("followed DSN"));
+    let pool = source_pool(Opts::from_url(&mysql.dsn()).expect("followed DSN"));
     let report = probe(&pool, "app").await.expect("probe followed source");
     let workspace = tempfile::tempdir().expect("followed workspace");
     let metadata_path = workspace.path().join("pintail-meta.db");
@@ -5911,7 +5922,7 @@ async fn a_followed_catch_up_waits_for_an_event_still_arriving_when_its_window_c
              INSERT INTO scrolls VALUES (3, 'after');"
         ))
         .expect("wide row");
-    let pool = Pool::new(Opts::from_url(&source.mysql.dsn()).expect("followed DSN"));
+    let pool = source_pool(Opts::from_url(&source.mysql.dsn()).expect("followed DSN"));
     let result = run_cdc(
         &pool,
         &source.metadata_path,
@@ -5944,7 +5955,7 @@ async fn a_followed_catch_up_waits_for_an_event_still_arriving_when_its_window_c
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_followed_catch_up_waits_for_transactions_not_for_another_servers_offsets() {
     let mut source = followed_source_on(MysqlContainer::start()).await;
-    let pool = Pool::new(Opts::from_url(&source.mysql.dsn()).expect("failover DSN"));
+    let pool = source_pool(Opts::from_url(&source.mysql.dsn()).expect("failover DSN"));
     let metadata = MetaStore::open(&source.metadata_path).expect("failover metadata");
     let stall = Duration::from_secs(20);
     let wide = 48 * 1024 * 1024;
@@ -6032,7 +6043,7 @@ async fn a_pause_in_a_purge_recovery_leaves_every_row() {
     metadata
         .set_database_mode(DATABASE_ID, "paused", "2026-07-30T00:00:01Z")
         .expect("pause");
-    let pool = Pool::new(Opts::from_url(&source.mysql.dsn()).expect("DSN"));
+    let pool = source_pool(Opts::from_url(&source.mysql.dsn()).expect("DSN"));
     let result = run_cdc(
         &pool,
         &source.metadata_path,
@@ -6081,7 +6092,7 @@ async fn a_stream_that_stops_inside_a_transaction_ends_the_cycle_with_the_reason
     relay
         .hold_after_bytes
         .store(4 * 1024 * 1024, Ordering::SeqCst);
-    let pool = Pool::new(Opts::from_url(&relay.dsn()).expect("relay DSN"));
+    let pool = source_pool(Opts::from_url(&relay.dsn()).expect("relay DSN"));
     let stalled_before = pintail_cdc::streams_stalled();
     let options = || CdcOptions {
         blocking: false,
@@ -6129,7 +6140,7 @@ async fn a_stream_that_stops_inside_a_transaction_ends_the_cycle_with_the_reason
             .expect("reopen target")
         })
         .collect::<Vec<_>>();
-    let pool = Pool::new(Opts::from_url(&relay.dsn()).expect("relay DSN"));
+    let pool = source_pool(Opts::from_url(&relay.dsn()).expect("relay DSN"));
     let result = run_cdc(
         &pool,
         &source.metadata_path,
@@ -6182,7 +6193,7 @@ async fn a_source_killed_inside_a_packet_is_an_outage_and_is_resumed() {
             follow: Some(follow),
             ..CdcOptions::default()
         };
-        let pool = Pool::new(Opts::from_url(&dsn).expect("relay DSN"));
+        let pool = source_pool(Opts::from_url(&dsn).expect("relay DSN"));
         let cycle = run_cdc(
             &pool,
             &source.metadata_path,
@@ -6226,7 +6237,7 @@ async fn a_source_killed_inside_a_packet_is_an_outage_and_is_resumed() {
                 .expect("reopen target")
             })
             .collect::<Vec<_>>();
-        let pool = Pool::new(Opts::from_url(&dsn).expect("relay DSN"));
+        let pool = source_pool(Opts::from_url(&dsn).expect("relay DSN"));
         let result = run_cdc(
             &pool,
             &source.metadata_path,
@@ -6294,7 +6305,7 @@ async fn a_blocking_stream_that_was_cut_reports_its_recovery() {
     let stream = thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("stream runtime");
         runtime.block_on(async {
-            let pool = Pool::new(Opts::from_url(&dsn).expect("DSN"));
+            let pool = source_pool(Opts::from_url(&dsn).expect("DSN"));
             let run = run_cdc(
                 &pool,
                 &metadata_path,
@@ -6347,7 +6358,7 @@ async fn a_blocking_stream_that_was_cut_reports_its_recovery() {
 async fn a_source_that_does_not_report_its_log_end_does_not_hold_a_followed_cycle() {
     let source = followed_source().await;
     let relay = Relay::start(&source.mysql);
-    let pool = Pool::new(Opts::from_url(&relay.dsn()).expect("relay DSN"));
+    let pool = source_pool(Opts::from_url(&relay.dsn()).expect("relay DSN"));
     let unanswered_before = pintail_cdc::log_end_unanswered();
     let cycle = run_cdc(
         &pool,
@@ -6384,7 +6395,7 @@ async fn a_source_that_does_not_report_its_log_end_does_not_hold_a_followed_cycl
 async fn a_followed_cycle_reading_on_past_its_window_gives_up_on_a_silent_stream() {
     let source = followed_source().await;
     let relay = Relay::start(&source.mysql);
-    let pool = Pool::new(Opts::from_url(&relay.dsn()).expect("relay DSN"));
+    let pool = source_pool(Opts::from_url(&relay.dsn()).expect("relay DSN"));
     let extended_before = pintail_cdc::follows_extended();
     let stalled_before = pintail_cdc::streams_stalled();
     let options = || CdcOptions {
@@ -6421,7 +6432,7 @@ async fn a_followed_cycle_reading_on_past_its_window_gives_up_on_a_silent_stream
     assert_eq!(pintail_cdc::streams_stalled(), stalled_before + 1);
     drop(pool);
 
-    let pool = Pool::new(Opts::from_url(&source.mysql.dsn()).expect("followed DSN"));
+    let pool = source_pool(Opts::from_url(&source.mysql.dsn()).expect("followed DSN"));
     let result = run_cdc(
         &pool,
         &source.metadata_path,

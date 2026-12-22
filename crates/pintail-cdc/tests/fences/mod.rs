@@ -42,7 +42,7 @@ impl Mirror {
                    ON *.* TO 'pintail'@'%';{schema}"
             ))
             .expect("source schema");
-        let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+        let pool = super::source_pool(Opts::from_url(&mysql.dsn()).expect("DSN"));
         let workspace = tempfile::tempdir().expect("workspace");
         let mirror = Self {
             metadata_path: workspace.path().join("pintail-meta.db"),
