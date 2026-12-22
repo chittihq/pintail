@@ -983,16 +983,19 @@ mod recovery_tests {
                     continue;
                 }
                 let source = std::fs::read_to_string(&path).expect("source");
-                let code = source
-                    .split("#[cfg(test)]\nmod ")
-                    .next()
-                    .unwrap_or_default();
+                // Up to the first test module written out here. One that is
+                // only named, as `mod simulation;`, has product code after it.
+                let tests = source.match_indices("#[cfg(test)]\nmod ").find(|(at, _)| {
+                    let line = source[*at..].lines().nth(1).unwrap_or_default();
+                    line.ends_with('{')
+                });
+                let code = &source[..tests.map_or(source.len(), |(at, _)| at)];
                 let file = path
                     .strip_prefix(env!("CARGO_MANIFEST_DIR"))
                     .expect("a crate");
                 for writes in [
-                    ".refresh_database_probe_json(",
-                    ".update_database_probe(",
+                    "refresh_database_probe_json",
+                    "update_database_probe",
                     "SET probe_json",
                 ] {
                     let times = code.matches(writes).count();
@@ -1008,10 +1011,12 @@ mod recovery_tests {
             [
                 // Inside the transaction, where an operator's probe settles
                 // the mode as well.
-                "../pintail-api/src/databases.rs: .update_database_probe( x1",
-                // The transaction, and the two statements it can run.
-                "../pintail-meta/src/control.rs: .refresh_database_probe_json( x1",
+                "../pintail-api/src/databases.rs: update_database_probe x1",
+                // The transaction, and the two statements it can run; one
+                // is named in a comment as well.
                 "../pintail-meta/src/control.rs: SET probe_json x2",
+                "../pintail-meta/src/control.rs: refresh_database_probe_json x3",
+                "../pintail-meta/src/control.rs: update_database_probe x1",
                 // A rename, in the transaction that moves the table's rows.
                 "../pintail-meta/src/lib.rs: SET probe_json x1",
             ]
