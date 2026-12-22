@@ -176,9 +176,11 @@ fn answers_match_the_literal_form_whatever_the_subquery_gives() {
             "SELECT id FROM items WHERE grp = 71 AND id % 2 = 0",
         ),
         (
-            "SELECT id FROM items i WHERE grp = (SELECT grp FROM picks WHERE id = 1) \
+            // Group 0 holds ids 1 and 2, which `picks` also holds, so the
+            // dependent EXISTS left in the filter has rows to keep.
+            "SELECT id FROM items i WHERE grp = (SELECT grp - 71 FROM picks WHERE id = 1) \
              AND EXISTS (SELECT 1 FROM picks p WHERE p.id = i.id)",
-            "SELECT id FROM items WHERE grp = 71 AND id IN (1, 2)",
+            "SELECT id FROM items WHERE grp = 0 AND id IN (1, 2)",
         ),
     ] {
         assert_eq!(
@@ -187,4 +189,12 @@ fn answers_match_the_literal_form_whatever_the_subquery_gives() {
             "{subquery}"
         );
     }
+    assert_eq!(
+        fixture
+            .run("SELECT id FROM items WHERE grp = 0 AND id IN (1, 2)")
+            .0
+            .len(),
+        2,
+        "the EXISTS case compares rows, not two empty answers"
+    );
 }
