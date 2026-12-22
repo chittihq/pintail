@@ -1959,6 +1959,8 @@ const MAY_RECOPY = new Set([
   'varchar40>varchar20',
   'uint>bigint',
   'set>varchar40',
+  // A DECIMAL's scale is how its values are stored.
+  'decimal0>decimal2',
 ])
 
 /// A 32-bit mix of the seed and the case number, so neighbouring cases
