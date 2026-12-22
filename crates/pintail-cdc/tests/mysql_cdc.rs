@@ -2447,9 +2447,7 @@ async fn assert_virtual_column_added_mid_stream_is_recopied(
     assert_eq!(flagged.len(), 1, "{label}: {flagged:?}");
     assert_eq!(flagged[0].0, "compat_generated", "{label}");
     assert!(
-        flagged[0]
-            .1
-            .contains("column value_len is declared with a generated value"),
+        flagged[0].1.contains("column value_len is declared with a generated value"),
         "{label}: the table is recopied for the right reason, not a parse failure: {}",
         flagged[0].1
     );
@@ -3605,6 +3603,173 @@ async fn marks_another_release_did_not_follow_are_dropped_when_the_stream_starts
         Some("stale"),
         "a mark from before the gap still counts"
     );
+}
+
+/// The reader of a statement's table default, measured against the servers
+/// themselves: statements are generated from the table-option grammar both
+/// servers accept, run, and the default the server reports afterwards is
+/// compared with what the reader said. A default it says is set must be the
+/// one the server took; one it says is unchanged must be unchanged. "Not
+/// read" is always allowed - it only costs a copy - and is counted.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MySQL 8.4 and MariaDB 11 on the configured Docker host"]
+#[allow(clippy::too_many_lines)]
+async fn the_table_default_reader_agrees_with_the_servers() {
+    for (label, image, client) in [
+        ("defaults-mysql84", "mysql:8.4", "mysql"),
+        ("defaults-mariadb11", "mariadb:11", "mariadb"),
+    ] {
+        let mysql = MysqlContainer::start_variant(
+            label,
+            image,
+            client,
+            &["--server-id=301", "--log-bin=mysql-bin", "--binlog-format=ROW"],
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        mysql
+            .query_batch(
+                "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+                 GRANT ALL ON *.* TO 'pintail'@'%';\
+                 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20), w INT) \
+                   DEFAULT CHARSET=utf8mb4;",
+            )
+            .unwrap_or_else(|error| panic!("{label} schema: {error}"));
+        let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("reader DSN"));
+        let mut connection = pool.get_conn().await.expect("reader connection");
+        let mariadb = client == "mariadb";
+        let charset_names = [
+            "CHARSET",
+            "CHARACTER SET",
+            "CHAR SET",
+            "DEFAULT CHARSET",
+            "DEFAULT CHARACTER SET",
+            "DEFAULT CHAR SET",
+        ];
+        let charsets = ["latin1", "utf8mb4", "'latin1'", "`utf8mb4`", "DEFAULT"];
+        let mut collations = vec!["latin1_bin", "utf8mb4_bin", "latin1_swedish_ci", "'utf8mb4_bin'"];
+        if mariadb {
+            collations.push("uca1400_ai_ci");
+        } else {
+            collations.push("utf8mb4_0900_ai_ci");
+        }
+        let options = [
+            "ENGINE=InnoDB",
+            "ENGINE InnoDB",
+            "ROW_FORMAT=DYNAMIC",
+            "ROW_FORMAT DEFAULT",
+            "AUTO_INCREMENT=100",
+            "STATS_PERSISTENT=DEFAULT",
+            "STATS_PERSISTENT 0",
+            "STATS_AUTO_RECALC=1",
+            "STATS_SAMPLE_PAGES=10",
+            "CHECKSUM=0",
+            "PACK_KEYS=DEFAULT",
+            "AVG_ROW_LENGTH=100",
+            "MAX_ROWS=10",
+            "MIN_ROWS 1",
+            "DELAY_KEY_WRITE=0",
+            "KEY_BLOCK_SIZE=0",
+            "COMMENT 'x'",
+            "COMMENT='a, b'",
+            "COMMENT 'a' 'b'",
+            "COMMENT _utf8mb4'c'",
+            "COMMENT \"d\"",
+        ];
+        let clauses = [
+            "ALGORITHM=COPY",
+            "LOCK=DEFAULT",
+            "ORDER BY id, v",
+            "FORCE",
+            "CONVERT TO CHARACTER SET latin1",
+            "CONVERT TO CHAR SET utf8mb4",
+            "CONVERT TO CHARSET utf8mb4 COLLATE utf8mb4_bin",
+            "CONVERT TO CHARACTER SET DEFAULT",
+        ];
+        let comments = [
+            "/* tool */",
+            "/*!80000 CHARSET latin1 */",
+            "/*!100000 CHARSET latin1 */",
+            "/*M! CHARSET latin1 */",
+            "/*!CHARSET latin1 */",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ u64::from(mariadb);
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(bound).unwrap_or(1)).unwrap_or(0)
+        };
+        let charset_of = |collation: &str| {
+            let collation = collation.to_ascii_lowercase();
+            collation.split('_').next().unwrap_or_default().to_owned()
+        };
+        let (mut accepted, mut unread, mut misread) = (0, 0, Vec::new());
+        let mut added = 0;
+        for _ in 0..400 {
+            let mut items = Vec::new();
+            for _ in 0..=next(3) {
+                let item = match next(9) {
+                    0 | 1 => format!(
+                        "{}{}{}",
+                        charset_names[next(charset_names.len())],
+                        [" ", " = ", "="][next(3)],
+                        charsets[next(charsets.len())]
+                    ),
+                    2 => format!(
+                        "{}COLLATE{}{}",
+                        ["", "DEFAULT "][next(2)],
+                        [" ", " = "][next(2)],
+                        collations[next(collations.len())]
+                    ),
+                    3..=5 => options[next(options.len())].to_owned(),
+                    6 => clauses[next(clauses.len())].to_owned(),
+                    7 => {
+                        added += 1;
+                        format!("ADD COLUMN c{added} INT")
+                    }
+                    _ => comments[next(comments.len())].to_owned(),
+                };
+                items.push(item);
+            }
+            let mut statement = "ALTER TABLE t".to_owned();
+            for (index, item) in items.iter().enumerate() {
+                statement.push_str(if index == 0 || next(2) == 0 { " " } else { ", " });
+                statement.push_str(item);
+            }
+            let before = charset_of(&table_collation(&mut connection).await);
+            if connection.query_drop(&statement).await.is_err() {
+                continue;
+            }
+            accepted += 1;
+            let after = charset_of(&table_collation(&mut connection).await);
+            match pintail_cdc::table_default_charset(&statement) {
+                pintail_cdc::TableDefault::Unknown => unread += 1,
+                pintail_cdc::TableDefault::Unchanged if after != before => {
+                    misread.push(format!("{statement}: unchanged, {before} became {after}"));
+                }
+                pintail_cdc::TableDefault::Set(charset) if charset != after => {
+                    misread.push(format!("{statement}: read {charset}, the server took {after}"));
+                }
+                _ => {}
+            }
+        }
+        eprintln!("{label}: {accepted} statements the server took, {unread} not read");
+        assert!(misread.is_empty(), "{label}: {misread:#?}");
+        assert!(accepted >= 100, "{label}: only {accepted} statements were taken");
+        drop(connection);
+        pool.disconnect().await.expect("disconnect");
+    }
+}
+
+async fn table_collation(connection: &mut mysql_async::Conn) -> String {
+    connection
+        .query_first::<String, _>(
+            "SELECT TABLE_COLLATION FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 't'",
+        )
+        .await
+        .expect("read the default")
+        .expect("the table")
 }
 
 #[tokio::test(flavor = "multi_thread")]

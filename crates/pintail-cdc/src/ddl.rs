@@ -496,7 +496,7 @@ pub(crate) fn column_statement(statement: &str) -> Option<ColumnStatement> {
 
 /// What a statement does to its table's default character set.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum TableDefault {
+pub enum TableDefault {
     /// The statement does not set it.
     Unchanged,
     /// The statement sets it to this set.
@@ -636,10 +636,19 @@ const COLUMN_CLAUSES: &[&str] = &[
 /// the other options and however they are separated. The last one wins, as
 /// at the source. A table option list that is not read completely makes
 /// the answer [`TableDefault::Unknown`].
-pub(crate) fn table_default_charset(statement: &str) -> TableDefault {
+#[must_use]
+pub fn table_default_charset(statement: &str) -> TableDefault {
     // Text MariaDB runs and MySQL reads as a comment: whichever the source
     // is, it may set the default.
     if statement.contains("/*M!") {
+        return TableDefault::Unknown;
+    }
+    // Text a server runs only from some version on: read here, it may not
+    // have run there, and left out, it may have.
+    if statement
+        .match_indices("/*!")
+        .any(|(at, _)| statement[at + 3..].starts_with(|c: char| c.is_ascii_digit()))
+    {
         return TableDefault::Unknown;
     }
     let readable = readable_ddl(statement);
@@ -647,6 +656,8 @@ pub(crate) fn table_default_charset(statement: &str) -> TableDefault {
         return TableDefault::Unchanged;
     };
     let mut outcome = TableDefault::Unchanged;
+    // Inside `ORDER BY a, b`, whose commas separate columns, not clauses.
+    let mut ordering = false;
     for part in top_level_clauses(clauses.trim().trim_end_matches(';')) {
         let Some(tokens) = option_tokens(part) else {
             return TableDefault::Unknown;
@@ -658,21 +669,34 @@ pub(crate) fn table_default_charset(statement: &str) -> TableDefault {
         let Some(first) = upper.first() else {
             continue;
         };
+        if ordering
+            && (upper.len() == 1 || upper.len() == 2 && matches!(upper[1].as_str(), "ASC" | "DESC"))
+        {
+            continue;
+        }
+        ordering = first == "ORDER";
         if first == "CONVERT" {
-            // CONVERT TO {CHARACTER SET | CHARSET} name [COLLATE name]
-            let name = match upper.get(1..4) {
-                Some([to, character, set])
-                    if to == "TO" && character == "CHARACTER" && set == "SET" =>
-                {
-                    tokens.get(4)
-                }
-                _ => match upper.get(1..3) {
-                    Some([to, charset]) if to == "TO" && charset == "CHARSET" => tokens.get(3),
-                    _ => None,
-                },
+            // CONVERT TO {CHARACTER SET | CHAR SET | CHARSET} name
+            //   [COLLATE [=] name], and nothing else.
+            let Some((TableOption::Charset, width)) = upper
+                .get(1)
+                .filter(|to| *to == "TO")
+                .and_then(|_| upper.get(2..).and_then(table_option))
+            else {
+                return TableDefault::Unknown;
             };
-            outcome = match name.map(|name| unquote(name)) {
-                Some(name) if !name.eq_ignore_ascii_case("default") => TableDefault::Set(name),
+            let at = 2 + width;
+            let rest = &upper[(at + 1).min(upper.len())..];
+            let collation_only = match rest {
+                [] => true,
+                [collate, _] => collate == "COLLATE",
+                [collate, equals, _] => collate == "COLLATE" && equals == "=",
+                _ => false,
+            };
+            outcome = match tokens.get(at).map(|name| unquote(name)) {
+                Some(name) if collation_only && !name.eq_ignore_ascii_case("default") => {
+                    TableDefault::Set(name.to_ascii_lowercase())
+                }
                 _ => return TableDefault::Unknown,
             };
             continue;
@@ -695,10 +719,26 @@ pub(crate) fn table_default_charset(statement: &str) -> TableDefault {
             if upper.get(at).is_some_and(|token| token == "=") {
                 at += 1;
             }
-            let Some(value) = tokens.get(at).filter(|value| *value != "=") else {
+            let Some(mut value) = tokens.get(at).filter(|value| *value != "=") else {
                 return TableDefault::Unknown;
             };
             at += 1;
+            // A string with a character-set introducer before it.
+            if value.starts_with('_')
+                && let Some(text) = tokens.get(at).filter(|text| text.starts_with(['\'', '"']))
+            {
+                value = text;
+                at += 1;
+            }
+            // Adjacent strings are one string.
+            if value.starts_with(['\'', '"']) {
+                while tokens
+                    .get(at)
+                    .is_some_and(|text| text.starts_with(['\'', '"']))
+                {
+                    at += 1;
+                }
+            }
             let value = unquote(value);
             match option {
                 TableOption::Charset if !value.eq_ignore_ascii_case("default") => {
@@ -1312,6 +1352,7 @@ mod table_default_tests {
     use super::{TableDefault, table_default_charset};
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn every_form_that_sets_a_default_is_read_wherever_it_stands() {
         let set = |charset: &str| TableDefault::Set(charset.to_owned());
         for (statement, expected) in [
@@ -1344,8 +1385,14 @@ mod table_default_tests {
                 set("utf8mb4"),
             ),
             ("ALTER TABLE t CONVERT TO CHARSET latin1", set("latin1")),
-            ("ALTER TABLE t ENGINE=InnoDB CHAR SET = utf8mb4", set("utf8mb4")),
-            ("ALTER TABLE t ENGINE=InnoDB DEFAULT CHAR SET latin1", set("latin1")),
+            (
+                "ALTER TABLE t ENGINE=InnoDB CHAR SET = utf8mb4",
+                set("utf8mb4"),
+            ),
+            (
+                "ALTER TABLE t ENGINE=InnoDB DEFAULT CHAR SET latin1",
+                set("latin1"),
+            ),
             (
                 "ALTER TABLE t DATA DIRECTORY = '/d' INDEX DIRECTORY '/x' CHARSET=latin1",
                 set("latin1"),
@@ -1354,8 +1401,24 @@ mod table_default_tests {
                 "ALTER TABLE t TABLESPACE ts STORAGE DISK, CHARSET latin1",
                 set("latin1"),
             ),
-            ("ALTER TABLE t ROW_FORMAT=DEFAULT CHARSET=latin1", set("latin1")),
-                        // The last one wins, as at the source.
+            (
+                "ALTER TABLE t ROW_FORMAT=DEFAULT CHARSET=latin1",
+                set("latin1"),
+            ),
+            (
+                "ALTER TABLE t COMMENT 'a' 'b, c' CHARSET latin1",
+                set("latin1"),
+            ),
+            (
+                "ALTER TABLE t COMMENT = _utf8mb4'x' DEFAULT CHARSET latin1",
+                set("latin1"),
+            ),
+            ("ALTER TABLE t CONVERT TO CHAR SET latin1", set("latin1")),
+            (
+                "ALTER TABLE t CONVERT TO CHARSET utf8mb4 COLLATE = utf8mb4_bin",
+                set("utf8mb4"),
+            ),
+            // The last one wins, as at the source.
             (
                 "ALTER TABLE t CHARSET latin1 CHARSET utf8mb4",
                 set("utf8mb4"),
@@ -1375,12 +1438,36 @@ mod table_default_tests {
                 "ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INPLACE, LOCK=NONE",
                 TableDefault::Unchanged,
             ),
-            ("ALTER TABLE t PARTITION BY HASH(id) PARTITIONS 4", TableDefault::Unchanged),
-            ("ALTER TABLE t TRUNCATE PARTITION p0", TableDefault::Unchanged),
+            (
+                "ALTER TABLE t PARTITION BY HASH(id) PARTITIONS 4",
+                TableDefault::Unchanged,
+            ),
+            (
+                "ALTER TABLE t TRUNCATE PARTITION p0",
+                TableDefault::Unchanged,
+            ),
+            (
+                "ALTER TABLE t ORDER BY a, b DESC, c",
+                TableDefault::Unchanged,
+            ),
+            (
+                "ALTER TABLE t ENGINE=InnoDB /*!80000 CHARSET latin1 */",
+                TableDefault::Unknown,
+            ),
+            (
+                "ALTER TABLE t CONVERT TO CHARACTER SET latin1 ENGINE=InnoDB",
+                TableDefault::Unknown,
+            ),
             // Words that are not read as options, or tokens that pair up
             // wrongly: what they hide may be a default.
-            ("ALTER TABLE t ENGINE=InnoDB NEW_OPTION=1", TableDefault::Unknown),
-            ("ALTER TABLE t ENGINE=InnoDB 'x' = latin1", TableDefault::Unknown),
+            (
+                "ALTER TABLE t ENGINE=InnoDB NEW_OPTION=1",
+                TableDefault::Unknown,
+            ),
+            (
+                "ALTER TABLE t ENGINE=InnoDB 'x' = latin1",
+                TableDefault::Unknown,
+            ),
             ("ALTER TABLE t ENGINE = = latin1", TableDefault::Unknown),
             (
                 "ALTER TABLE t ENGINE=InnoDB PARTITION BY HASH(id)",
@@ -1390,7 +1477,7 @@ mod table_default_tests {
                 "ALTER TABLE t ENGINE=InnoDB /*M! CHARSET latin1 */",
                 TableDefault::Unknown,
             ),
-                        // Set, but not in a way that names the set.
+            // Set, but not in a way that names the set.
             ("ALTER TABLE t CHARACTER SET DEFAULT", TableDefault::Unknown),
             (
                 "ALTER TABLE t DEFAULT COLLATE = uca1400_ai_ci",

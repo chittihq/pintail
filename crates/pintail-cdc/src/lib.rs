@@ -16,6 +16,7 @@
 )]
 mod added_fill;
 mod ddl;
+pub use ddl::{TableDefault, table_default_charset};
 mod decoder;
 mod event;
 pub use event::{TRANSACTION_PAYLOAD_EVENT, check_transaction_payload_header};
@@ -3684,8 +3685,7 @@ async fn mark_table_defaults(
                     )
                 });
                 if !same {
-                    metadata
-                        .delete_setting(&GenerationMark::TableCharset.key(database_id, name))?;
+                    metadata.delete_setting(&GenerationMark::TableCharset.key(database_id, name))?;
                     unmarked.push(name.as_str());
                 }
             }
@@ -6801,10 +6801,7 @@ mod table_default_as_of_tests {
         );
         // A log number that outgrew its padding is the later one.
         assert_eq!(
-            table_default_as_of(
-                "latin1 read before server_id=1 binlog.999999:900",
-                "binlog.1000000:4"
-            ),
+            table_default_as_of("latin1 read before server_id=1 binlog.999999:900", "binlog.1000000:4"),
             Some("latin1".to_owned())
         );
         // Renumbered logs start again below the end.

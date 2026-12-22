@@ -4095,11 +4095,7 @@ mod tests {
         store
             .commit_cdc_checkpoint("db-1", &checkpoint, &[], "2026-12-22T00:00:02Z")
             .expect("checkpoint");
-        assert!(
-            store
-                .drop_unfollowed_generation_marks("db-1")
-                .expect("drop")
-        );
+        assert!(store.drop_unfollowed_generation_marks("db-1").expect("drop"));
         assert_eq!(
             store
                 .generation_mark("db-1", "orders", GenerationMark::TableCharset)
@@ -4107,11 +4103,7 @@ mod tests {
             None
         );
         // Written now, the record keeps the next ones.
-        assert!(
-            !store
-                .drop_unfollowed_generation_marks("db-1")
-                .expect("again")
-        );
+        assert!(!store.drop_unfollowed_generation_marks("db-1").expect("again"));
     }
 
     #[test]
