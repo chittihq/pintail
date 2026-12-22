@@ -805,6 +805,10 @@ stays readable as a list of things to fix.
   second for 150,000 rows. Change capture does not do this.
 - In polling mode a table dropped at the source can keep answering when a
   resync of another table has read the source's table list first.
+- With change capture, a table dropped at the source can keep answering with
+  its last rows when another table was copied before the stream had read the
+  `DROP`: that copy already sees the source without the table, and the stream
+  then has nothing to retire.
 - A cursor poll reads its pages with separate `LIMIT ... OFFSET` statements.
   A row updated between two pages shifts the ones after it, and some can be
   missed until the next reconciliation (600 s by default).
