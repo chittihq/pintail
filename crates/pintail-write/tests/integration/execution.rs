@@ -193,8 +193,51 @@ fn creating_the_same_table_twice_is_1050_unless_if_not_exists() {
     assert_eq!(fixture.database.catalog().unwrap().len(), 1);
 }
 
-/// Two connections create a table each, and the first one's statement
-/// fails while the second's table is still being made.
+/// One connection creates tables while every CREATE of another fails: each
+/// table the first was told of is there, with its row and its files.
+#[test]
+fn failing_creates_beside_another_connections_take_none_of_its_tables() {
+    const TABLES: usize = 60;
+    let fixture = fixture();
+    let root = fixture
+        .data_dir
+        .join("databases")
+        .join("db-local")
+        .join("tables");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let connection = || LocalDatabase::new(&fixture.data_dir, &fixture.metadata_path, "db-local");
+    let create = |database: &LocalDatabase, name: &str| {
+        let sql = format!("CREATE TABLE {name} (id BIGINT PRIMARY KEY)");
+        database.execute(&parse_statement(&sql).expect("parses"))
+    };
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let failing = connection();
+            let blocked = table_directory(&root, "blocked");
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::create_dir_all(&blocked).expect("directory in the way");
+                std::fs::write(blocked.join("manifest.ptm"), b"not a manifest").expect("file");
+                create(&failing, "blocked").expect_err("the create fails");
+            }
+        });
+        let ours = connection();
+        let outcomes = (0..TABLES)
+            .map(|index| create(&ours, &format!("ours_{index}")))
+            .collect::<Vec<_>>();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for outcome in outcomes {
+            outcome.expect("a create beside failing ones");
+        }
+    });
+    for index in 0..TABLES {
+        let name = format!("ours_{index}");
+        run(&fixture, &format!("INSERT INTO {name} VALUES (1)")).expect("insert");
+        assert_eq!(stored_rows(&fixture, &name), [[Value::Int64(1)]]);
+    }
+}
+
+/// The same at the one moment that matters: the first connection's
+/// statement fails while the second's table is still being made.
 #[test]
 fn a_create_that_fails_leaves_the_table_another_connection_is_creating() {
     let fixture = fixture();
