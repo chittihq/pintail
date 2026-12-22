@@ -134,3 +134,58 @@ impl<'a> MergeInputs<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{StoreOptions, TableStore};
+    use super::*;
+    use pintail_types::{Column, DataType, KeyPart, Value};
+
+    /// Bases side by side are read one at a time: a merge holds the inputs
+    /// that reach the key it is at, not all of those it takes.
+    #[test]
+    fn a_merge_holds_only_the_inputs_that_reach_its_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let schema =
+            TableSchema::new(1, vec![Column::new(1, "id", DataType::UInt64, false)]).unwrap();
+        let options = StoreOptions {
+            background_compaction: false,
+            compaction_fan_in: 1_000,
+            compaction_file_pressure: 1_000,
+            ..StoreOptions::default()
+        };
+        let mut table = TableStore::open(directory.path(), schema.clone(), options).unwrap();
+        let mut flush = |ids: std::ops::Range<u64>, version| {
+            let rows = ids
+                .map(|id| {
+                    StoredRow::new(
+                        PrimaryKey::new(vec![KeyPart::UInt64(id)]).unwrap(),
+                        vec![Value::UInt64(id)],
+                        version,
+                        false,
+                    )
+                })
+                .collect();
+            table.ingest(rows).unwrap();
+            table.flush().unwrap();
+        };
+        for base in 0..20 {
+            flush(base * 100..(base + 1) * 100, 1);
+        }
+        // Changes over the whole table: one more input at every key.
+        flush(0..2_000, 2);
+        let segments = table.manifest.segments.clone();
+        assert_eq!(segments.len(), 21);
+        let mut inputs = MergeInputs::new(directory.path(), &schema, segments).unwrap();
+        let mut rows = 0;
+        while let Some(row) = inputs.next_winner().unwrap() {
+            assert_eq!(
+                (row.key().parts(), row.version()),
+                (&[KeyPart::UInt64(rows)][..], 2)
+            );
+            rows += 1;
+        }
+        assert_eq!(rows, 2_000);
+        assert_eq!(inputs.most_open, 2);
+    }
+}
