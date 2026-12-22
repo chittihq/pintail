@@ -39,7 +39,6 @@ import {
 
 const repository = resolve(import.meta.dir, '..', '..')
 const DATABASE = 'pintail_migrations'
-const MYSQL_IMAGE = process.env.PINTAIL_E2E_MYSQL_IMAGE ?? 'mysql:8.4'
 const CONTAINER = process.env.PINTAIL_MIGRATIONS_MYSQL ?? 'pintail-migrations-mysql'
 const SUPERVISOR_MS = process.env.PINTAIL_E2E_SUPERVISOR_MS ?? '2500'
 /// A refused migration quarantines the table and the supervisor resyncs it;
@@ -48,6 +47,13 @@ const CONVERGE_MS = Number(process.env.PINTAIL_MIGRATIONS_CONVERGE_MS ?? 90_000)
 /// The source's `binlog_row_metadata`. MINIMAL is what deployed sources run
 /// and the gate's default; FULL puts column names in every row event.
 const ROW_METADATA = process.env.PINTAIL_MIGRATIONS_ROW_METADATA ?? 'MINIMAL'
+/// `mariadb` runs the source as MariaDB, whose server takes other flags and
+/// whose tables the mirror reads through a different catalogue path.
+const FLAVOR = process.env.PINTAIL_MIGRATIONS_FLAVOR ?? 'mysql'
+const SOURCE_IMAGE = process.env.PINTAIL_E2E_MYSQL_IMAGE ?? (FLAVOR === 'mariadb' ? 'mariadb:11.4' : 'mysql:8.4')
+/// A pattern over case names: only the matching cases run. For a quick
+/// look at a few families, or at a flavor some families do not apply to.
+const ONLY = process.env.PINTAIL_MIGRATIONS_ONLY ? new RegExp(process.env.PINTAIL_MIGRATIONS_ONLY, 'i') : undefined
 
 /// One migration family, as an operator would run it.
 ///
@@ -1072,6 +1078,9 @@ type Scenario = {
   setup: string[]
   /// Run with the mirror stopped, and read by it only once it is back.
   downtime?: boolean
+  /// Statements the mirror reads while it streams, before a `downtime`
+  /// run, and the columns it has to agree on before it stops.
+  first?: { run: (table: string) => Promise<void>; columns: string }
   run: (table: string) => Promise<void>
   /// Compared columns.
   columns: string
@@ -1184,6 +1193,282 @@ const scenarios: Scenario[] = [
     },
     columns: 'id, region, code, label, v, extra',
     recopies: false,
+  },
+  // Several column changes the mirror meets at once after a stop. The
+  // probe then shows the table as the last of them left it, and each
+  // earlier statement has to be read without taking that shape for its
+  // own: the rows logged between the statements were written in the
+  // order of the statement just before them.
+  {
+    name: 'a column renamed and moved by CHANGE, a row, then moved back, while the mirror was down',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)',
+    ],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} CHANGE a x INT NULL AFTER b`)
+      await sql(`INSERT INTO ${table} (id, b, x) VALUES (50, 10, 20)`)
+      await sql(`ALTER TABLE ${table} MODIFY x INT NULL AFTER id`)
+      await sql(`INSERT INTO ${table} (id, x, b) VALUES (90, 7, 8)`)
+      await sql(`UPDATE ${table} SET b = 21 WHERE id = 2`)
+    },
+    columns: 'id, x, b',
+  },
+  {
+    name: 'a column moved by MODIFY, a row, then moved back, while the mirror was down',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)',
+    ],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} MODIFY a INT NULL AFTER b`)
+      await sql(`INSERT INTO ${table} (id, b, a) VALUES (50, 10, 20)`)
+      await sql(`ALTER TABLE ${table} MODIFY a INT NULL AFTER id`)
+      await sql(`INSERT INTO ${table} (id, a, b) VALUES (90, 7, 8)`)
+      await sql(`UPDATE ${table} SET b = 21 WHERE id = 2`)
+    },
+    columns: 'id, a, b',
+  },
+  {
+    name: 'a column renamed by CHANGE, a row, then another column moved, while the mirror was down',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)',
+    ],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} CHANGE a x INT NULL`)
+      await sql(`INSERT INTO ${table} (id, x, b) VALUES (50, 20, 10)`)
+      await sql(`ALTER TABLE ${table} MODIFY b INT NULL AFTER id`)
+      await sql(`INSERT INTO ${table} (id, x, b) VALUES (90, 7, 8)`)
+      await sql(`UPDATE ${table} SET b = 21 WHERE id = 2`)
+    },
+    columns: 'id, x, b',
+  },
+  {
+    name: 'a column widened by MODIFY, a row, then another column moved, while the mirror was down',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)',
+    ],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} MODIFY a BIGINT NULL`)
+      await sql(`INSERT INTO ${table} (id, a, b) VALUES (50, 20, 10)`)
+      await sql(`ALTER TABLE ${table} MODIFY b INT NULL AFTER id`)
+      await sql(`INSERT INTO ${table} (id, a, b) VALUES (90, 7, 8)`)
+      await sql(`UPDATE ${table} SET b = 21 WHERE id = 2`)
+    },
+    columns: 'id, a, b',
+  },
+  {
+    name: 'a column renamed by RENAME COLUMN, a row, then another column moved, while the mirror was down',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)',
+    ],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} RENAME COLUMN a TO x`)
+      await sql(`INSERT INTO ${table} (id, x, b) VALUES (50, 20, 10)`)
+      await sql(`ALTER TABLE ${table} MODIFY b INT NULL AFTER id`)
+      await sql(`INSERT INTO ${table} (id, x, b) VALUES (90, 7, 8)`)
+      await sql(`UPDATE ${table} SET b = 21 WHERE id = 2`)
+    },
+    columns: 'id, x, b',
+  },
+  {
+    // The first statement rounds every stored value and the second widens
+    // the column back; the source keeps the rounded values.
+    name: 'a decimal renamed and narrowed by CHANGE, then widened back, while the mirror was down',
+    setup: ['CREATE TABLE {t} (id INT PRIMARY KEY, a DECIMAL(10,2) NULL) DEFAULT CHARACTER SET utf8mb4', 'INSERT INTO {t} VALUES (1, 1.75), (2, 2.25)'],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} CHANGE a b DECIMAL(10,0) NULL`)
+      await sql(`ALTER TABLE ${table} MODIFY b DECIMAL(10,2) NULL`)
+      await sql(`INSERT INTO ${table} (id, b) VALUES (90, 9.99)`)
+      await sql(`UPDATE ${table} SET b = 3.5 WHERE id = 2`)
+    },
+    columns: 'id, b',
+  },
+  {
+    name: 'a decimal narrowed by MODIFY, then widened back, while the mirror was down',
+    setup: ['CREATE TABLE {t} (id INT PRIMARY KEY, a DECIMAL(10,2) NULL) DEFAULT CHARACTER SET utf8mb4', 'INSERT INTO {t} VALUES (1, 1.75), (2, 2.25)'],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} MODIFY a DECIMAL(10,0) NULL`)
+      await sql(`ALTER TABLE ${table} MODIFY a DECIMAL(10,2) NULL`)
+      await sql(`INSERT INTO ${table} (id, a) VALUES (90, 9.99)`)
+      await sql(`UPDATE ${table} SET a = 3.5 WHERE id = 2`)
+    },
+    columns: 'id, a',
+  },
+  {
+    // The key a row is identified by is renamed: every later write, and
+    // every later reopening of the table, has to find it under the new name.
+    name: 'a primary key column renamed by CHANGE',
+    setup: [
+      'CREATE TABLE {t} (id INT NOT NULL, k INT NOT NULL, v INT NULL, PRIMARY KEY (k)) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 100, 1), (2, 200, 2)',
+    ],
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} CHANGE k order_key INT NOT NULL`)
+      await sql(`INSERT INTO ${table} (id, order_key, v) VALUES (90, 900, 9)`)
+      await sql(`UPDATE ${table} SET v = 21 WHERE order_key = 200`)
+      await sql(`DELETE FROM ${table} WHERE order_key = 900`)
+      await sql(`INSERT INTO ${table} (id, order_key, v) VALUES (91, 910, 10)`)
+    },
+    columns: 'id, order_key, v',
+  },
+  {
+    name: 'a primary key column renamed by RENAME COLUMN',
+    setup: [
+      'CREATE TABLE {t} (id INT NOT NULL, k INT NOT NULL, v INT NULL, PRIMARY KEY (k)) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 100, 1), (2, 200, 2)',
+    ],
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} RENAME COLUMN k TO order_key`)
+      await sql(`INSERT INTO ${table} (id, order_key, v) VALUES (90, 900, 9)`)
+      await sql(`UPDATE ${table} SET v = 21 WHERE order_key = 200`)
+      await sql(`DELETE FROM ${table} WHERE order_key = 900`)
+      await sql(`INSERT INTO ${table} (id, order_key, v) VALUES (91, 910, 10)`)
+    },
+    columns: 'id, order_key, v',
+  },
+  {
+    name: 'two columns swap names in one RENAME COLUMN statement',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)',
+    ],
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} RENAME COLUMN a TO b, RENAME COLUMN b TO a`)
+      await sql(`INSERT INTO ${table} (id, a, b) VALUES (90, 7, 8)`)
+      await sql(`UPDATE ${table} SET a = 21 WHERE id = 2`)
+    },
+    columns: 'id, a, b',
+  },
+  {
+    name: 'two columns swap names in one CHANGE statement',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)',
+    ],
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} CHANGE a b INT NULL, CHANGE b a INT NULL`)
+      await sql(`INSERT INTO ${table} (id, a, b) VALUES (90, 7, 8)`)
+      await sql(`UPDATE ${table} SET a = 21 WHERE id = 2`)
+    },
+    columns: 'id, a, b',
+  },
+  {
+    name: 'two columns renamed in one CHANGE statement',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)',
+    ],
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} CHANGE a x INT NULL, CHANGE b y BIGINT NULL`)
+      await sql(`INSERT INTO ${table} (id, x, y) VALUES (90, 7, 8)`)
+      await sql(`UPDATE ${table} SET x = 21 WHERE id = 2`)
+    },
+    columns: 'id, x, y',
+  },
+  {
+    // The drop and the add leave the column count as it was, so a row logged
+    // between the statements has as many values as the table has now.
+    name: 'a column renamed by CHANGE, a row, then one column dropped and another added, while the mirror was down',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a VARCHAR(50) NULL, old_note INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      "INSERT INTO {t} VALUES (1, 'one', 11), (2, 'two', 22)",
+    ],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} CHANGE a b VARCHAR(50) NULL`)
+      await sql(`INSERT INTO ${table} (id, b, old_note) VALUES (50, 'hello', 42)`)
+      await sql(`ALTER TABLE ${table} DROP COLUMN old_note`)
+      await sql(`ALTER TABLE ${table} ADD COLUMN new_count INT NULL`)
+      await sql(`INSERT INTO ${table} (id, b, new_count) VALUES (90, 'later', 9)`)
+      await sql(`UPDATE ${table} SET b = 'changed' WHERE id = 2`)
+    },
+    columns: 'id, b, new_count',
+  },
+  {
+    name: 'a column widened by MODIFY, a row, then one column dropped and another added, while the mirror was down',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a VARCHAR(50) NULL, old_note INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      "INSERT INTO {t} VALUES (1, 'one', 11), (2, 'two', 22)",
+    ],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} MODIFY a VARCHAR(80) NULL`)
+      await sql(`INSERT INTO ${table} (id, a, old_note) VALUES (50, 'hello', 42)`)
+      await sql(`ALTER TABLE ${table} DROP COLUMN old_note`)
+      await sql(`ALTER TABLE ${table} ADD COLUMN new_count INT NULL`)
+      await sql(`INSERT INTO ${table} (id, a, new_count) VALUES (90, 'later', 9)`)
+      await sql(`UPDATE ${table} SET a = 'changed' WHERE id = 2`)
+    },
+    columns: 'id, a, new_count',
+  },
+  {
+    // The dropped column's values stay in the files the table already
+    // wrote; a column added later under the same name must not read them.
+    name: 'a column dropped, then a rename by CHANGE and the column added back while the mirror was down',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, x VARCHAR(20) NULL) DEFAULT CHARACTER SET utf8mb4',
+      "INSERT INTO {t} VALUES (1, 1, 'old-one'), (2, 2, 'old-two')",
+    ],
+    first: {
+      run: async (table) => {
+        await sql(`ALTER TABLE ${table} DROP COLUMN x`)
+        await sql(`INSERT INTO ${table} (id, a) VALUES (40, 4)`)
+      },
+      columns: 'id, a',
+    },
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} CHANGE a b INT NULL`)
+      await sql(`ALTER TABLE ${table} ADD COLUMN x VARCHAR(20) NULL`)
+      await sql(`INSERT INTO ${table} (id, b, x) VALUES (90, 9, 'new')`)
+      await sql(`UPDATE ${table} SET b = 21 WHERE id = 2`)
+    },
+    columns: 'id, b, x',
+  },
+  {
+    name: 'a rename the source undid before the mirror read it',
+    setup: [
+      'CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4',
+      'INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)',
+    ],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} CHANGE a x INT NULL`)
+      await sql(`INSERT INTO ${table} (id, x, b) VALUES (50, 20, 10)`)
+      await sql(`ALTER TABLE ${table} CHANGE x a INT NULL`)
+      await sql(`INSERT INTO ${table} (id, a, b) VALUES (90, 7, 8)`)
+      await sql(`UPDATE ${table} SET a = 21 WHERE id = 2`)
+    },
+    columns: 'id, a, b',
+  },
+  {
+    // VARCHAR keeps a value the ENUM never had; the ENUM again turns it
+    // into the empty label.
+    name: 'an enum made text and an enum again while the mirror was down',
+    setup: [
+      "CREATE TABLE {t} (id INT PRIMARY KEY, e ENUM('p','q','r') NULL) DEFAULT CHARACTER SET utf8mb4",
+      "INSERT INTO {t} VALUES (1, 'p'), (2, 'q')",
+    ],
+    downtime: true,
+    run: async (table) => {
+      await sql(`ALTER TABLE ${table} MODIFY e VARCHAR(10) NULL`)
+      await sql(`INSERT INTO ${table} (id, e) VALUES (50, 'other')`)
+      await sql(`ALTER TABLE ${table} MODIFY e ENUM('p','q','r') NULL`)
+      await sql(`INSERT INTO ${table} (id, e) VALUES (90, 'r')`)
+      await sql(`UPDATE ${table} SET e = 'r' WHERE id = 2`)
+    },
+    columns: 'id, e, e + 0',
   },
 ]
 
@@ -1397,21 +1682,24 @@ function tableName(index: number) {
 async function main() {
   const host = await dockerHost()
   await docker('rm', '--force', '--volumes', CONTAINER).catch(() => undefined)
-  log(`starting ${MYSQL_IMAGE} as ${CONTAINER}`)
+  for (const list of [cases, generatedCases, addedCases, narrowedCases, scenarios] as Array<Array<{ name: string }>>) {
+    if (ONLY) list.splice(0, list.length, ...list.filter((entry) => ONLY.test(entry.name)))
+  }
+  log(`starting ${SOURCE_IMAGE} as ${CONTAINER}`)
   await docker(
     'run', '--detach', '--name', CONTAINER,
     '--publish', '0:3306',
     '--tmpfs', '/var/lib/mysql:rw,size=2g',
     '--env', 'MYSQL_ROOT_PASSWORD=pintail-root',
+    '--env', 'MARIADB_ROOT_PASSWORD=pintail-root',
     '--env', `MYSQL_DATABASE=${DATABASE}`,
-    MYSQL_IMAGE,
+    SOURCE_IMAGE,
     '--server-id=943',
     '--log-bin=mysql-bin',
     '--binlog-format=ROW',
     '--binlog-row-image=FULL',
     `--binlog-row-metadata=${ROW_METADATA}`,
-    '--gtid-mode=ON',
-    '--enforce-gtid-consistency=ON',
+    ...(FLAVOR === 'mariadb' ? [] : ['--gtid-mode=ON', '--enforce-gtid-consistency=ON']),
     '--default-time-zone=+00:00',
     // The source's own default. Under it a narrowing ALTER clips instead of
     // failing, which is exactly the shape this gate is about.
@@ -1423,7 +1711,9 @@ async function main() {
   // Named zones, for the added-column cases that read a time through one.
   await docker(
     'exec', CONTAINER, 'sh', '-c',
-    'mysql_tzinfo_to_sql /usr/share/zoneinfo 2>/dev/null | mysql -uroot -ppintail-root mysql',
+    FLAVOR === 'mariadb'
+      ? 'mariadb-tzinfo-to-sql /usr/share/zoneinfo 2>/dev/null | mariadb -uroot -ppintail-root mysql'
+      : 'mysql_tzinfo_to_sql /usr/share/zoneinfo 2>/dev/null | mysql -uroot -ppintail-root mysql',
   )
   await sql(`USE ${DATABASE}`)
   await sql(`CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail'`)
@@ -1605,6 +1895,11 @@ async function main() {
   for (const [index, scenario] of scenarios.entries()) {
     untouched.set(scenarioTable(index), [1])
     if (!scenario.downtime) await scenario.run(scenarioTable(index))
+    if (scenario.first) {
+      await scenario.first.run(scenarioTable(index))
+      const difference = await converge(scenarioTable(index), scenario.first.columns)
+      record(scenarioTable(index), scenario.name, 'mirrors the first statements before it stops', difference ? 'FAIL' : 'PASS', difference)
+    }
   }
   // The changes a stopped mirror meets all at once when it comes back.
   log('stopping the replica for the schema changes made while it is down')
@@ -1746,7 +2041,7 @@ function publish() {
   const lines = [
     '# Pintail schema-migration differential gate',
     '',
-    `Measured ${new Date().toISOString()} against \`${MYSQL_IMAGE}\`.`,
+    `Measured ${new Date().toISOString()} against \`${SOURCE_IMAGE}\`.`,
     '',
     `**${results.length - failed.length} passed, ${failed.length} failed.**`,
     '',
