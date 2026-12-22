@@ -714,9 +714,11 @@ async fn reconcile_cdc_target(
         )
         .await?
     };
-    if ingested > 0 || tombstone_count > 0 {
-        target.store.checkpoint()?;
-    }
+    // Whatever was counted: a comparison by lookup also writes rows it found
+    // unchanged at first and changed when it verified their keys. They are
+    // on disk before the reconciliation is recorded as done, or a machine
+    // that fails in between would leave them stale until the next one.
+    target.store.checkpoint()?;
     metadata.commit_cdc_reconciliation(
         database_id,
         &target.source.name,
