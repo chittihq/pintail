@@ -786,6 +786,12 @@ stays readable as a list of things to fix.
 
 ## DDL and polling
 
+- A cursor poll reads its pages with separate `LIMIT ... OFFSET` statements.
+  A row updated between two pages shifts the ones after it, and some can be
+  missed until the next reconciliation (600 s by default).
+- A poll cycle that brings many changed versions of existing rows on a table
+  with wide rows is slow: each row is compared by reading a block of every
+  column. 15,000 rows of about 4.5 KB took more than a minute.
 - Polling cannot reproduce intermediate states that exist entirely between
   cycles. Hard deletes and updates below the saved cursor can remain stale
   until scheduled reconciliation; a secondary-UNIQUE collision can trigger
