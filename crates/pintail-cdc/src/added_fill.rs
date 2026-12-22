@@ -879,14 +879,6 @@ fn same_expression(written: &str, printed: &str) -> bool {
         ] {
             text = text.replace(introducer, "");
         }
-        // A string literal with an introducer keeps its quotes in the
-        // statement; the catalogue prints the bare text.
-        if let Some(inner) = text
-            .strip_prefix('\'')
-            .and_then(|rest| rest.strip_suffix('\''))
-        {
-            text = inner.to_owned();
-        }
         text.retain(|character| {
             !character.is_whitespace() && character != '\\' && character != '`'
         });
@@ -981,10 +973,12 @@ mod catalogue_default_tests {
         assert!(catalogue_shows("(CONCAT('t', 'x'))", &expression));
         let literal = column("varchar", "varchar(40)", "concat('t','x')", false);
         assert!(!catalogue_shows("(CONCAT('t', 'x'))", &literal));
-        // A literal with an introducer is the text it quotes.
-        assert!(catalogue_shows(
-            "_utf8mb4'x'",
-            &column("varchar", "varchar(5)", "x", false)
+        // A literal with an introducer is not read as its text: the case
+        // folding of the comparison would take 'Yes' for 'yes'. Such a
+        // column is copied.
+        assert!(!catalogue_shows(
+            "_utf8mb4 'Yes'",
+            &column("varchar", "varchar(5)", "yes", false)
         ));
     }
 }
