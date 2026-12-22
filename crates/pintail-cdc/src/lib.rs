@@ -737,6 +737,7 @@ async fn run_cdc_inner(
                 |mark| fence::load(&metadata, mark, database_id, &target_indexes, &position);
             [marks(CopyMark::Holds)?, marks(CopyMark::ReadTo)?]
         };
+        drop_defaults_behind_copies(&metadata, database_id, &targets, &snapshot_fences)?;
         if !(snapshot_fences.is_empty() && read_to.is_empty()) {
             let end = source_log_end(pool, database_id, options.stream_stall, &position).await;
             for (mark, marks) in [
@@ -3755,6 +3756,35 @@ async fn mark_table_defaults(
         }
     }
     metadata.follow_generation_marks(database_id)?;
+    Ok(())
+}
+
+/// Drops the default of every table whose copy lies past it. This release
+/// reads a copied table's default after the copy, with a log end past the
+/// copy; a copy without one was made by a release that wrote no default, and
+/// a statement the copy holds - one the stream will pass over - may have
+/// changed it.
+fn drop_defaults_behind_copies(
+    metadata: &MetaStore,
+    database_id: &str,
+    targets: &[CdcTarget],
+    fences: &Fences,
+) -> Result<(), CdcError> {
+    for (&index, fence) in fences {
+        let name = &targets[index].source.name;
+        let Some(mark) =
+            metadata.generation_mark(database_id, name, GenerationMark::TableCharset)?
+        else {
+            continue;
+        };
+        let end = mark
+            .split_once(READ_BEFORE)
+            .and_then(|(_, end)| end.split_once(' '))
+            .map(|(_, position)| position);
+        if end.is_none_or(|end| fence.beyond(end)) {
+            metadata.delete_setting(&GenerationMark::TableCharset.key(database_id, name))?;
+        }
+    }
     Ok(())
 }
 

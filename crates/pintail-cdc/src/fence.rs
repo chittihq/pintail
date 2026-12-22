@@ -67,6 +67,18 @@ impl Fence {
         }
     }
 
+    /// Whether this copy lies past `position` (`file:pos`), or cannot be
+    /// ordered against it: another log, or not a position at all.
+    pub(crate) fn beyond(&self, position: &str) -> bool {
+        position
+            .rsplit_once(':')
+            .and_then(|(file, pos)| Some((file, pos.parse::<u64>().ok()?)))
+            .is_none_or(|(file, pos)| {
+                series(file) != series(&self.file)
+                    || log_order(&self.file, self.pos) > log_order(file, pos)
+            })
+    }
+
     /// Whether the copy holds what the event at `place` did.
     pub(crate) fn holds(&self, place: &EventPlace<'_>) -> bool {
         match (&self.gtids, place.gtid) {

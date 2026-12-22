@@ -510,7 +510,9 @@ fn checkpoint_text(checkpoint: &SnapshotCheckpointRecord) -> String {
 /// database's; a pass that finds a default's end on another server or log
 /// drops that default, for every table, paused and blocked ones too; a
 /// RENAME drops a default that does not count at the rename's own position,
-/// since it was read under names the rename has not yet changed; a statement that sets the default in a way not read
+/// since it was read under names the rename has not yet changed;
+/// a copy found lying past a default's end - made by a release that
+/// records no default - drops that default; a statement that sets the default in a way not read
 /// leaves it absent; a generation written without it leaves it stale, which
 /// reads as absent.
 ///
