@@ -2958,6 +2958,12 @@ async fn apply_ddl_actions(
                 )
                 .map_err(|error| CdcError::Ddl(error.to_string()))?;
                 record_target_schema(metadata, database_id, &targets[index], 1, statement)?;
+                // Its default, read after the copy, carries the log end read
+                // with it, as every copy's does; a mark left by a table of
+                // the same name before it does not describe this one.
+                metadata.forget_generation_marks(database_id, &table)?;
+                record_table_charset(pool, metadata, database_id, &refreshed.database, &table)
+                    .await?;
                 // Whole once it is fenced and described, and listed only
                 // then: a run that dies before the list below reads the
                 // CREATE again and copies the table anew, where one listed
