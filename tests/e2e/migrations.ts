@@ -474,7 +474,11 @@ type AddedCase = {
   statements?: string[]
   /// Compared columns; the table starts as `(id, d)`.
   projection: string
-  inPlace: boolean
+  /// Whether the change is adopted in place. Unset for several statements
+  /// run back to back: the mirror reads the first with the next already
+  /// run at the source, so whether it copies the table again depends on
+  /// timing; only the rows are judged.
+  inPlace?: boolean
 }
 
 const addedCases: AddedCase[] = [
@@ -591,7 +595,6 @@ const addedCases: AddedCase[] = [
     name: 'a column added and dropped again',
     alters: ["ADD COLUMN gone INT NOT NULL DEFAULT 7", 'DROP COLUMN gone'],
     projection: 'id, d',
-    inPlace: true,
   },
   {
     // The source keeps the first default in the rows the ADD filled; the
@@ -602,7 +605,6 @@ const addedCases: AddedCase[] = [
       "ALTER COLUMN state SET DEFAULT 'old'",
     ],
     projection: 'id, d, state',
-    inPlace: true,
   },
   {
     name: 'columns added in turn, first and after',
@@ -612,7 +614,6 @@ const addedCases: AddedCase[] = [
       'ADD COLUMN p3 INT DEFAULT 3 AFTER id',
     ],
     projection: 'id, d, p1, p2, p3',
-    inPlace: true,
   },
   {
     name: 'an expression default',
@@ -671,7 +672,6 @@ const addedCases: AddedCase[] = [
       'ADD COLUMN second_note VARCHAR(255) NULL AFTER first_note, ADD COLUMN third_note TEXT NULL',
     ],
     projection: 'id, d, first_note, second_note, third_note',
-    inPlace: true,
   },
   {
     name: 'a column and its index in one statement',
@@ -1123,7 +1123,10 @@ const scenarios: Scenario[] = [
       await sql(`UPDATE ${table} SET v = 21 WHERE id = 2`)
     },
     columns: 'id, v, extra',
-    recopies: false,
+    // Read while later statements are pending, the source no longer shows
+    // the table the first one left, so the table is copied again; the
+    // copy has to match all the same.
+    recopies: true,
   },
   {
     // The first statement is read against a table that no longer has `b`,
@@ -1140,7 +1143,10 @@ const scenarios: Scenario[] = [
       await sql(`UPDATE ${table} SET v = 21 WHERE id = 2`)
     },
     columns: 'id, v, a',
-    recopies: false,
+    // Read while later statements are pending, the source no longer shows
+    // the table the first one left, so the table is copied again; the
+    // copy has to match all the same.
+    recopies: true,
   },
   {
     // An online schema-change tool: build the new shape beside the table,
@@ -1192,7 +1198,9 @@ const scenarios: Scenario[] = [
       await burst(60, 'id, region, code, label, v, extra', (id) => `${id}, 1, 'c${id}', 'l${id}', ${id}, 1`)
     },
     columns: 'id, region, code, label, v, extra',
-    recopies: false,
+    // Statements land between bursts of writes, so the mirror may read one
+    // with the next already run; whether the table is copied again then
+    // depends on timing, and only the rows are judged.
   },
   // Several column changes the mirror meets at once after a stop. The
   // probe then shows the table as the last of them left it, and each
@@ -1470,7 +1478,360 @@ const scenarios: Scenario[] = [
     },
     columns: 'id, e, e + 0',
   },
+  {
+    name: "a column added with a default, a row, then one dropped and another added, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1, 2), (2, 3, 4)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} ADD COLUMN c INT NOT NULL DEFAULT 0".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, b, c) VALUES (50, 1, 42, 7)".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} DROP COLUMN b".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ADD COLUMN d INT NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET a = 21 WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, a, c, d",
+  },
+  {
+    name: "a varchar widened, a row, then another column widened and one added, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a VARCHAR(20) NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 'one', 1), (2, 'two', 2)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY a VARCHAR(80) NULL".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, b) VALUES (50, 'x', 42)".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY b BIGINT NULL".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ADD COLUMN c INT NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET b = 21 WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, a, b, c",
+  },
+  {
+    name: "a varchar widened, a column added, a row, then it dropped and another added, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a VARCHAR(20) NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 'one'), (2, 'two')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY a VARCHAR(80) NULL".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ADD COLUMN c INT NULL".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, c) VALUES (50, 'x', 5)".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} DROP COLUMN c".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ADD COLUMN d INT NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET a = 'changed' WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, a, d",
+  },
+  {
+    name: "a column widened, a row, then an enum reordered, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, e ENUM('p','q') NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1, 'p'), (2, 2, 'q')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY a BIGINT NULL".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, e) VALUES (50, 5, 'p')".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY e ENUM('z','p','q') NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET a = 21 WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, a, e, e + 0",
+  },
+  {
+    name: "a column widened, a row, then a mediumint widened, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, m MEDIUMINT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1, -1), (2, 2, 2)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY a BIGINT NULL".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, m) VALUES (50, 5, -5)".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY m INT NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET a = 21 WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, a, m",
+  },
+  {
+    name: "a decimal narrowed with a bare DECIMAL, then widened back, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, d DECIMAL(10,2) NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1.75), (2, 2.25)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY d DECIMAL NULL".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY d DECIMAL(10,2) NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET d = 3.5 WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, d",
+  },
+  {
+    name: "a set member dropped, then restored, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, s SET('a','b','c') NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 'a,b'), (2, 'c')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY s SET('a','c') NULL".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY s SET('a','b','c') NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET s = 'b' WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, s",
+  },
+  {
+    name: "a timestamp's fraction dropped, then restored, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, ts TIMESTAMP(6) NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, '2026-01-01 00:00:00.123456'), (2, '2026-01-02 00:00:00.5')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY ts TIMESTAMP(0) NULL".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY ts TIMESTAMP(6) NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET ts = '2026-03-03 03:03:03.25' WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, ts",
+  },
+  {
+    name: "a character set narrowed, then restored, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, c VARCHAR(20) CHARACTER SET utf8mb4 NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 'café'), (2, 'plain')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY c VARCHAR(20) CHARACTER SET latin1 NULL".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY c VARCHAR(20) CHARACTER SET utf8mb4 NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET c = 'naïve' WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, c",
+  },
+  {
+    name: "a datetime given fractions, a row, then the fractions dropped, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, t DATETIME NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, '2026-01-01 10:00:00'), (2, '2026-01-02 10:00:00')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY t DATETIME(6) NULL".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, t) VALUES (50, '2026-01-01 10:00:00.700000')".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY t DATETIME NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET t = '2026-05-05 05:05:05' WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, t",
+  },
+  {
+    name: "an enum reordered, a row, then reordered back, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, e ENUM('p','q','r') NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 'p'), (2, 'q')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY e ENUM('p','r','q') NULL".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, e) VALUES (50, 'q')".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY e ENUM('p','q','r') NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET e = 'r' WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, e, e + 0",
+  },
+  {
+    name: "a column widened, a row, then a column added with a default, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 10), (2, 20)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY a BIGINT NULL".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a) VALUES (50, 100)".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ADD COLUMN tag VARCHAR(20) NULL DEFAULT 'init'".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET a = 21 WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, a, tag",
+  },
+  {
+    name: "a column widened, a column added with a default, then its default changed, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 10), (2, 20)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY a BIGINT NULL".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ADD COLUMN s VARCHAR(8) NOT NULL DEFAULT 'new'".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ALTER COLUMN s SET DEFAULT 'old'".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a) VALUES (90, 9)".replaceAll('{t}', table))
+    },
+    columns: "id, a, s",
+  },
+  {
+    name: "an index added, then a column dropped and another added after the first, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL, c INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1, 2, 3), (2, 4, 5, 6)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} ADD INDEX ix_a (a)".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} DROP COLUMN b".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ADD COLUMN d INT NULL AFTER a".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, d, c) VALUES (90, 7, 8, 9)".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET d = 21 WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, a, d, c",
+  },
+  {
+    name: "a rename with a conversion, then a column added back under a dropped name, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, x VARCHAR(20) NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1, 'old-one'), (2, 2, 'old-two')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} DROP COLUMN x".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} RENAME COLUMN a TO b, CONVERT TO CHARACTER SET utf8mb4".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ADD COLUMN x VARCHAR(20) NOT NULL DEFAULT 'fresh'".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, b, x) VALUES (90, 9, 'new')".replaceAll('{t}', table))
+    },
+    columns: "id, b, x",
+  },
+  {
+    name: "a generated column dropped and a column added after a change, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, v INT AS (a + 1) VIRTUAL, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} (id, a, b) VALUES (1, 1, 2), (2, 3, 4)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY a INT NULL COMMENT 'x'".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, b) VALUES (50, 5, 6)".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} DROP COLUMN v".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ADD COLUMN c INT NULL".replaceAll('{t}', table))
+      await sql("UPDATE {t} SET a = 21 WHERE id = 2".replaceAll('{t}', table))
+    },
+    columns: "id, a, b, c",
+  },
+  {
+    name: "a table created again, written, truncated and written again while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1), (2, 2)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("DROP TABLE {t}".replaceAll('{t}', table))
+      await sql("CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL) DEFAULT CHARACTER SET utf8mb4".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} VALUES (1, 10), (2, 20)".replaceAll('{t}', table))
+      await sql("TRUNCATE TABLE {t}".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} VALUES (1, 100), (3, 300)".replaceAll('{t}', table))
+    },
+    columns: "id, a",
+  },
 ]
+
+
+/// Random migrations: a seeded sequence of two to four column changes with
+/// rows written between them, all made while the mirror is down, compared
+/// with the source afterwards. The listed scenarios are the shapes someone
+/// thought of; these are the ones nobody did.
+/// `PINTAIL_MIGRATIONS_GENERATED` sets how many (0 turns them off) and
+/// `PINTAIL_MIGRATIONS_SEED` the seed, which each scenario's name carries.
+const GENERATED = Number(process.env.PINTAIL_MIGRATIONS_GENERATED ?? 24)
+const GENERATED_SEED = Number(process.env.PINTAIL_MIGRATIONS_SEED ?? 1222)
+
+type Kind = 'int' | 'bigint' | 'varchar20' | 'varchar40' | 'decimal2' | 'decimal0' | 'enum' | 'enumr' | 'dt0' | 'dt6'
+const DECLARE: Record<Kind, string> = {
+  int: 'INT NULL',
+  bigint: 'BIGINT NULL',
+  varchar20: 'VARCHAR(20) NULL',
+  varchar40: 'VARCHAR(40) NULL',
+  decimal2: 'DECIMAL(10,2) NULL',
+  decimal0: 'DECIMAL(10,0) NULL',
+  enum: "ENUM('p','q','r') NULL",
+  enumr: "ENUM('r','q','p') NULL",
+  dt0: 'DATETIME NULL',
+  dt6: 'DATETIME(6) NULL',
+}
+/// The declarations a column may move to: within its family, so the rows
+/// written before and after both fit.
+const NEXT: Record<Kind, Kind[]> = {
+  int: ['bigint'],
+  bigint: ['int'],
+  varchar20: ['varchar40'],
+  varchar40: ['varchar20'],
+  decimal2: ['decimal0'],
+  decimal0: ['decimal2'],
+  enum: ['enumr', 'varchar20'],
+  enumr: ['enum'],
+  dt0: ['dt6'],
+  dt6: ['dt0'],
+}
+
+function seeded(seed: number) {
+  let state = seed >>> 0
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    return state / 2 ** 32
+  }
+}
+
+function literal(kind: Kind, next: () => number, id: number): string {
+  switch (kind) {
+    case 'int':
+    case 'bigint':
+      return String(Math.floor(next() * 2000) - 1000)
+    case 'varchar20':
+    case 'varchar40':
+      return `'v${id}-${Math.floor(next() * 1000)}'`
+    case 'decimal2':
+    case 'decimal0':
+      return (next() * 100).toFixed(2)
+    case 'enum':
+    case 'enumr':
+      return `'${['p', 'q', 'r'][Math.floor(next() * 3)]}'`
+    case 'dt0':
+    case 'dt6':
+      return `'2026-0${1 + Math.floor(next() * 9)}-1${Math.floor(next() * 9)} 10:00:0${Math.floor(next() * 9)}.${String(Math.floor(next() * 999999)).padStart(6, '0')}'`
+  }
+}
+
+function generatedScenario(index: number): Scenario {
+  const next = seeded(GENERATED_SEED * 1000 + index)
+  const pick = <T>(items: T[]): T => items[Math.floor(next() * items.length)]
+  const kinds = Object.keys(DECLARE) as Kind[]
+  let columns: Array<{ name: string; kind: Kind }> = ['a', 'b', 'c'].map((name) => ({ name, kind: pick(kinds) }))
+  const initial = columns.map((column) => ({ ...column }))
+  let fresh = 0
+  let row = 100
+  const statements: string[] = []
+  const insert = () => {
+    row += 1
+    statements.push(
+      `INSERT INTO {t} (id, ${columns.map((column) => column.name).join(', ')}) ` +
+        `VALUES (${row}, ${columns.map((column) => literal(column.kind, next, row)).join(', ')})`,
+    )
+  }
+  const position = (moved?: { name: string }) => {
+    const others = columns.filter((column) => column !== moved)
+    const roll = next()
+    if (roll < 0.15) return ' FIRST'
+    if (roll < 0.3 && others.length > 0) return ` AFTER ${pick(others).name}`
+    return ''
+  }
+  const changes = 2 + Math.floor(next() * 3)
+  for (let change = 0; change < changes; change += 1) {
+    const choice = Math.floor(next() * 7)
+    const target = pick(columns)
+    fresh += 1
+    if (choice === 0) {
+      const column = { name: `n${fresh}`, kind: pick(kinds) }
+      const withDefault = column.kind === 'int' && next() < 0.5 ? ' DEFAULT 7' : ''
+      statements.push(`ALTER TABLE {t} ADD COLUMN ${column.name} ${DECLARE[column.kind]}${withDefault}${position()}`)
+      columns.push(column)
+    } else if (choice === 1 && columns.length > 1) {
+      statements.push(`ALTER TABLE {t} DROP COLUMN ${target.name}`)
+      columns = columns.filter((column) => column !== target)
+    } else if (choice === 2) {
+      target.kind = pick(NEXT[target.kind])
+      statements.push(`ALTER TABLE {t} MODIFY ${target.name} ${DECLARE[target.kind]}${position(target)}`)
+    } else if (choice === 3) {
+      const name = `r${fresh}`
+      statements.push(`ALTER TABLE {t} CHANGE ${target.name} ${name} ${DECLARE[target.kind]}`)
+      target.name = name
+    } else if (choice === 4) {
+      const name = `r${fresh}`
+      statements.push(`ALTER TABLE {t} RENAME COLUMN ${target.name} TO ${name}`)
+      target.name = name
+    } else if (choice === 5) {
+      statements.push(`ALTER TABLE {t} ADD INDEX ix_${fresh} (${target.name})`)
+    } else {
+      target.kind = pick(NEXT[target.kind])
+      statements.push(`ALTER TABLE {t} MODIFY ${target.name} ${DECLARE[target.kind]}`)
+    }
+    if (next() < 0.8) insert()
+  }
+  insert()
+  const seedRows = [1, 2].map(
+    (id) => `(${id}, ${initial.map((column) => literal(column.kind, next, id)).join(', ')})`,
+  )
+  const alters = statements
+    .filter((statement) => statement.startsWith('ALTER'))
+    .map((statement) => statement.replace('ALTER TABLE {t} ', ''))
+  return {
+    name: `generated migration ${GENERATED_SEED}/${index}: ${alters.join('; ')}`,
+    setup: [
+      `CREATE TABLE {t} (id INT PRIMARY KEY, ${initial.map((column) => `${column.name} ${DECLARE[column.kind]}`).join(', ')}) ` +
+        'DEFAULT CHARACTER SET utf8mb4',
+      `INSERT INTO {t} (id, ${initial.map((column) => column.name).join(', ')}) VALUES ${seedRows.join(', ')}`,
+    ],
+    downtime: true,
+    run: async (table) => {
+      for (const statement of statements) await sql(statement.replaceAll('{t}', table))
+    },
+    // The columns the table ends with, in the order compared.
+    columns: ['id', ...columns.map((column) => column.name)].join(', '),
+  }
+}
+
+for (let index = 0; index < GENERATED; index += 1) scenarios.push(generatedScenario(index))
 
 function narrowedTable(index: number) {
   return `n_${String(index).padStart(2, '0')}`
@@ -1638,8 +1999,13 @@ async function converge(table: string, columns: string, deadlineMs = CONVERGE_MS
 async function compareUntouched(table: string, columns: string, ids: number[]): Promise<string | undefined> {
   const statement = `SELECT ${columns} FROM ${table} WHERE id IN (${ids.join(',')}) ORDER BY id`
   const expected = await mysqlRows(statement)
-  const actual = await pintailQuery(statement)
-  return diffRows(expected, actual)
+  // A replica that lost a column refuses the query; that is this check
+  // failing, not the gate.
+  try {
+    return diffRows(expected, await pintailQuery(statement))
+  } catch (error) {
+    return String(error)
+  }
 }
 
 async function startPintail() {
@@ -1966,6 +2332,7 @@ async function main() {
   // names each column it filled.
   const output = pintailOutput.join('')
   for (const [index, added] of addedCases.entries()) {
+    if (added.inPlace === undefined) continue
     const table = addedTable(index)
     const quarantine = output
       .split('\n')
