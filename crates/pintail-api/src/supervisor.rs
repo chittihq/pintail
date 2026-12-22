@@ -1107,6 +1107,13 @@ async fn run_cycle(
             )
             .await
             .map(|result| {
+                for name in &result.gone {
+                    // It is retired; a listing that outlives it is put right
+                    // by the next probe.
+                    if let Ok(metadata) = state.metadata() {
+                        let _ = pintail_cdc::forget_missed_table(&metadata, &database.id, name);
+                    }
+                }
                 if !result.gone.is_empty() {
                     let names = result.gone.join(", ");
                     pintail_log::log_info!(

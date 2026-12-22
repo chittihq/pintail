@@ -2025,6 +2025,7 @@ async fn resnapshot_targets(
     for target in &retired {
         let (name, now) = (&target.source.name, Utc::now().to_rfc3339());
         metadata.mark_table_orphaned(database_id, name, SOURCE_LACKS_TABLE, &now)?;
+        forget_missed_table(&metadata, database_id, name)?;
         pintail_log::log_info!(
             "cdc.resnapshot db={database_id} table={name} is retired: {SOURCE_LACKS_TABLE}"
         );
@@ -2260,7 +2261,9 @@ async fn apply_ddl_actions(
                 // here, or its DROP would find no table later on.
                 let mut known = refreshed.clone();
                 if find_source_table(&known, &targets[index].source.name).is_none() {
-                    known.tables.push(targets[index].source.clone());
+                    let mut renamed = targets[index].source.clone();
+                    renamed.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
+                    known.tables.push(renamed);
                 }
                 let probe_json = live_probe_json(metadata, database_id, &known)?;
                 metadata.refresh_database_probe_json(
@@ -2646,6 +2649,7 @@ async fn apply_ddl_actions(
                     statement,
                     &Utc::now().to_rfc3339(),
                 )?;
+                forget_missed_table(metadata, database_id, &table)?;
                 blocked_targets.insert(index);
                 // The retained rows stay readable, but the name no longer
                 // belongs to them: a CREATE or RENAME that reuses it later in
@@ -2877,7 +2881,7 @@ pub fn live_probe_json(
             .filter(|table| table.copy_complete && table.state != "excluded")
             .map(|table| table.name.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
-        for reached in stored.tables {
+        for mut reached in stored.tables {
             if !whole.contains(&reached.name.to_ascii_lowercase()) {
                 continue;
             }
@@ -2886,7 +2890,10 @@ pub fn live_probe_json(
                 .iter_mut()
                 .find(|table| table.name.eq_ignore_ascii_case(&reached.name));
             match shown {
-                None => report.tables.push(reached),
+                None => {
+                    reached.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
+                    report.tables.push(reached);
+                }
                 Some(_) if polling => {}
                 Some(shown) if keyed_as_reached(metadata, database_id, &reached, shown)? => {}
                 Some(shown) => *shown = reached,
@@ -2894,6 +2901,45 @@ pub fn live_probe_json(
         }
     }
     serde_json::to_string(&report).map_err(|error| CdcError::Ddl(error.to_string()))
+}
+
+/// The warning on the entry of a table that a probe did not find and whose
+/// `DROP` has not been read.
+const NOT_IN_LATEST_PROBE: &str = "the latest probe did not find this table at the source";
+
+/// Takes `table`, which was just retired, out of the stored probe if a probe
+/// had already missed it. A dropped table is served until a probe is taken
+/// that lacks it; one that was taken before the drop had been read counts too.
+///
+/// # Errors
+///
+/// Returns an error when the control plane cannot be read or written.
+pub fn forget_missed_table(
+    metadata: &MetaStore,
+    database_id: &str,
+    table: &str,
+) -> Result<(), CdcError> {
+    let stored = metadata
+        .database(database_id)?
+        .and_then(|database| database.probe_json)
+        .and_then(|json| serde_json::from_str::<ProbeReport>(&json).ok());
+    let Some(mut report) = stored else {
+        return Ok(());
+    };
+    let before = report.tables.len();
+    report.tables.retain(|entry| {
+        !(entry.name.eq_ignore_ascii_case(table)
+            && entry
+                .warnings
+                .iter()
+                .any(|warning| warning == NOT_IN_LATEST_PROBE))
+    });
+    if report.tables.len() < before {
+        let json =
+            serde_json::to_string(&report).map_err(|error| CdcError::Ddl(error.to_string()))?;
+        metadata.refresh_database_probe_json(database_id, &json, &Utc::now().to_rfc3339())?;
+    }
+    Ok(())
 }
 
 /// Whether `shown` has the key that the rows of the whole table `reached` are
@@ -6513,6 +6559,17 @@ mod tests {
                 "Away id 1",
             ]
         );
+        // A retired table leaves the stored probe at once if one had missed it.
+        let stored = super::live_probe_json(&metadata, "db", &fresh).expect("stored");
+        metadata
+            .refresh_database_probe_json("db", &stored, now)
+            .expect("stored");
+        for name in ["Away", "stays"] {
+            super::forget_missed_table(&metadata, "db", name).expect("forget");
+        }
+        let stored = metadata.database("db").expect("read").expect("database");
+        let stored = stored.probe_json.expect("probe");
+        assert!(!stored.contains("Away") && stored.contains("stays"));
         metadata
             .set_database_replication_state("db", "polling", now)
             .expect("mode");
