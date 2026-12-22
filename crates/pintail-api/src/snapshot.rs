@@ -755,7 +755,11 @@ async fn run_snapshot_job(
     if !handed_off {
         crate::databases::refuse_keyless(&database, &report)?;
     }
-    let encoded = serde_json::to_string(&report).map_err(display)?;
+    let encoded = if handed_off {
+        pintail_cdc::live_probe_json(&metadata, database_id, &report).map_err(display)?
+    } else {
+        serde_json::to_string(&report).map_err(display)?
+    };
     // Probe JSON only: this must not disturb the lifecycle state, which
     // is what removed a live database from the supervisor's schedule.
     metadata

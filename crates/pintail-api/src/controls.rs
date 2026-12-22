@@ -1182,10 +1182,10 @@ async fn refreshed_probe(
             message: display(&error),
             source_unavailable: error.source_unavailable(),
         })?;
-    let encoded = serde_json::to_string(&refreshed).map_err(display)?;
-    state
-        .metadata()
-        .map_err(display)?
+    let metadata = state.metadata().map_err(display)?;
+    let encoded =
+        pintail_cdc::live_probe_json(&metadata, database_id, &refreshed).map_err(display)?;
+    metadata
         .refresh_database_probe_json(database_id, &encoded, &Utc::now().to_rfc3339())
         .map_err(display)?;
     Ok(refreshed)

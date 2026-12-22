@@ -392,7 +392,8 @@ pub(crate) async fn add(
         // A snapshot on a live database copies from the STORED probe, which
         // predates any table created since it was taken. Probe JSON only:
         // the lifecycle state is not this request's to change.
-        let encoded = serde_json::to_string(&report).map_err(ApiError::internal)?;
+        let encoded =
+            pintail_cdc::live_probe_json(&metadata, &id, &report).map_err(ApiError::internal)?;
         metadata
             .refresh_database_probe_json(&id, &encoded, &now)
             .map_err(ApiError::internal)?;

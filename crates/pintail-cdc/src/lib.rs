@@ -2217,7 +2217,7 @@ async fn apply_ddl_actions(
                 // Best effort: the next probe stores the same.
                 if let Ok(Some(database)) = metadata.database(database_id)
                     && let Some(mode) = database.effective_mode.as_deref()
-                    && let Ok(json) = serde_json::to_string(&refreshed)
+                    && let Ok(json) = live_probe_json(metadata, database_id, &refreshed)
                 {
                     let _ = metadata.update_database_probe(
                         database_id,
@@ -2545,8 +2545,7 @@ async fn apply_ddl_actions(
                 match pintail_probe::stabilize_source_table(&targets[index].source, source) {
                     Ok(source) => {
                         targets[index].source = source;
-                        let probe_json = serde_json::to_string(&refreshed)
-                            .map_err(|error| CdcError::Ddl(error.to_string()))?;
+                        let probe_json = live_probe_json(metadata, database_id, &refreshed)?;
                         metadata.refresh_database_probe_json(
                             database_id,
                             &probe_json,
@@ -2712,8 +2711,7 @@ async fn apply_ddl_actions(
                             Some(&key_json),
                         )?;
                         metadata.fail_table_copy(database_id, &source.name, &reason, true)?;
-                        let probe_json = serde_json::to_string(&refreshed)
-                            .map_err(|error| CdcError::Ddl(error.to_string()))?;
+                        let probe_json = live_probe_json(metadata, database_id, &refreshed)?;
                         metadata.refresh_database_probe_json(
                             database_id,
                             &probe_json,
@@ -2767,8 +2765,7 @@ async fn apply_ddl_actions(
                 // supervisor's next cycle and the query engine's catalog;
                 // without this refresh the auto-included table vanishes from
                 // both once this runner invocation ends.
-                let probe_json = serde_json::to_string(&refreshed)
-                    .map_err(|error| CdcError::Ddl(error.to_string()))?;
+                let probe_json = live_probe_json(metadata, database_id, &refreshed)?;
                 metadata.refresh_database_probe_json(
                     database_id,
                     &probe_json,
@@ -2778,6 +2775,47 @@ async fn apply_ddl_actions(
         }
     }
     Ok(())
+}
+
+/// A probe taken while a database is live, as it is to be stored: with what
+/// the stored one knew of the whole tables this one lacks.
+///
+/// Every cycle opens its tables from the stored probe, and the probe reads the
+/// source as it is now, which can be long after the place the stream has come
+/// to. A table dropped in between is still the stream's: only its DROP takes
+/// the table away, and a CREATE of the name then starts anew. One the stream
+/// no longer opened kept its rows for good, read as caught up, and took the
+/// new table's changes for its own. The same goes for a table that was away
+/// only just then, which nothing in a polling database would ask for again.
+///
+/// # Errors
+///
+/// Returns an error when the control plane cannot be read.
+pub fn live_probe_json(
+    metadata: &MetaStore,
+    database_id: &str,
+    fresh: &ProbeReport,
+) -> Result<String, CdcError> {
+    let mut report = fresh.clone();
+    let stored = metadata
+        .database(database_id)?
+        .and_then(|database| database.probe_json)
+        .and_then(|json| serde_json::from_str::<ProbeReport>(&json).ok());
+    if let Some(stored) = stored {
+        let whole = metadata
+            .tables(database_id)?
+            .into_iter()
+            .filter(|table| table.copy_complete && table.state != "excluded")
+            .map(|table| table.name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        report
+            .tables
+            .extend(stored.tables.into_iter().filter(|table| {
+                whole.contains(&table.name.to_ascii_lowercase())
+                    && find_source_table(fresh, &table.name).is_none()
+            }));
+    }
+    serde_json::to_string(&report).map_err(|error| CdcError::Ddl(error.to_string()))
 }
 
 /// Settings key persisting a mid-stream snapshot fence across runner cycles.

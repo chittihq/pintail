@@ -496,6 +496,17 @@ async fn copies_only_the_incomplete_table(mode: &str, live: &str) {
     set_mode(mode);
     // A whole table that the copy's probe missed is not given up for it.
     away("events_away", "events");
+    if mode == "polling" {
+        // And it is still followed, though no probe has been taken since.
+        let probe = MetaStore::open(&metadata_path)
+            .expect("metadata")
+            .database(&database_id)
+            .expect("read")
+            .and_then(|database| database.probe_json)
+            .expect("a probe");
+        assert!(probe.contains("\"events\""), "{probe}");
+        assert!(probe.contains("\"mark\""), "and it is the fresh one");
+    }
     let activity = json_response(
         request(
             &app,
