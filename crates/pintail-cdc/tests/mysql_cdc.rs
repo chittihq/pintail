@@ -4235,6 +4235,122 @@ async fn a_table_replaced_by_create_or_replace_keeps_none_of_its_old_rows() {
     }
 }
 
+/// Statements that change no mirrored rows, as the servers write them to
+/// their logs - a view, trigger, routines and an event with their definer,
+/// an index made and dropped, ANALYZE, OPTIMIZE, a user and a grant - copy
+/// nothing, on MySQL and on MariaDB.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MySQL 8.4 and MariaDB 11 on the configured Docker host"]
+#[allow(clippy::too_many_lines)]
+async fn statements_that_change_no_mirrored_rows_copy_nothing() {
+    for (label, image, client) in [
+        ("quiet-mysql84", "mysql:8.4", "mysql"),
+        ("quiet-mariadb11", "mariadb:11", "mariadb"),
+    ] {
+        let mysql = MysqlContainer::start_variant(
+            label,
+            image,
+            client,
+            &[
+                "--server-id=313",
+                "--log-bin=mysql-bin",
+                "--binlog-format=ROW",
+                "--binlog-row-image=FULL",
+                "--log-bin-trust-function-creators=1",
+            ],
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        mysql
+            .query_batch(
+                "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+                 GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+                   ON *.* TO 'pintail'@'%';\
+                 CREATE TABLE t (id INT PRIMARY KEY, v INT NULL);\
+                 INSERT INTO t VALUES (1, 1);",
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+        let report = probe(&pool, "app").await.expect("probe");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let metadata_path = workspace.path().join("pintail-meta.db");
+        MetaStore::open(&metadata_path)
+            .expect("metadata")
+            .upsert_database(
+                DATABASE_ID,
+                "app",
+                mysql.dsn().as_bytes(),
+                "2026-12-22T00:00:00Z",
+            )
+            .expect("register source");
+        let snapshot_targets = report
+            .tables
+            .iter()
+            .map(|source| {
+                let store = TableStore::open(
+                    workspace.path().join(&source.name),
+                    source.table_schema().expect("table schema"),
+                    StoreOptions::default(),
+                )
+                .expect("table store");
+                SnapshotTarget::new(source.clone(), store).expect("snapshot target")
+            })
+            .collect();
+        let snapshot = run_snapshot(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            snapshot_targets,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("snapshot");
+        let targets = snapshot
+            .targets
+            .into_iter()
+            .map(|target| {
+                let source = target.source().clone();
+                CdcTarget::new(source, target.into_store()).expect("CDC target")
+            })
+            .collect::<Vec<_>>();
+        mysql
+            .query_batch(
+                "CREATE VIEW v AS SELECT id, v FROM t;\
+                 CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.v = NEW.v + 0;\
+                 CREATE PROCEDURE p() SELECT COUNT(*) FROM t;\
+                 CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1;\
+                 CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM t WHERE id < 0;\
+                 CREATE INDEX ix ON t (v);\
+                 DROP INDEX ix ON t;\
+                 ANALYZE TABLE t;\
+                 OPTIMIZE TABLE t;\
+                 CREATE USER 'reader'@'%' IDENTIFIED BY 'reader';\
+                 GRANT SELECT ON app.t TO 'reader'@'%';\
+                 DROP VIEW v;\
+                 INSERT INTO t VALUES (2, 2);",
+            )
+            .unwrap_or_else(|error| panic!("{label} statements: {error}"));
+        let result = finite_catch_up(&pool, &metadata_path, &report, targets)
+            .await
+            .unwrap_or_else(|error| panic!("{label} catch-up: {error}"));
+        let flagged = MetaStore::open(&metadata_path)
+            .expect("outcome")
+            .tables(DATABASE_ID)
+            .expect("tables")
+            .into_iter()
+            .filter(|table| table.state != "streaming")
+            .map(|table| format!("{}: {}", table.name, table.last_error.unwrap_or_default()))
+            .collect::<Vec<_>>();
+        assert!(flagged.is_empty(), "{label}: copied {flagged:?}");
+        let rows = cdc_target(&result.targets, "t")
+            .store()
+            .snapshot()
+            .scan()
+            .expect("scan");
+        assert_eq!(rows.len(), 2, "{label}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]
