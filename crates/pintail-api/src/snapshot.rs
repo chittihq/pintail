@@ -1595,6 +1595,94 @@ mod tests {
         assert!(has_handed_off(&metadata, &database(&metadata)).expect("judged"));
     }
 
+    /// A table reconciled while the stream has not read a schema change
+    /// must not take the source's new declarations: the rows still in the
+    /// stream's backlog were written under the old ones.
+    #[test]
+    fn a_reconcile_does_not_adopt_a_change_the_stream_has_not_read() {
+        use pintail_probe::{DeclaredColumn, SourceKey, SourceTable, declared_column};
+        let directory = tempfile::tempdir().expect("metadata directory");
+        let mut metadata =
+            MetaStore::open(&directory.path().join("pintail-meta.db")).expect("open");
+        metadata
+            .upsert_database("db-1", "app", b"mysql://source", "2026-12-22T00:00:00Z")
+            .expect("register database");
+        metadata
+            .begin_local_table("db-1", "notes", "[\"id\"]")
+            .expect("register table");
+        let column = |ordinal, name, data_type, column_type, collation| {
+            let mut column = declared_column(&DeclaredColumn {
+                ordinal,
+                name,
+                data_type,
+                column_type,
+                numeric_precision: None,
+                numeric_scale: None,
+                datetime_precision: None,
+                nullable: ordinal != 1,
+                collation,
+            })
+            .expect("declared column");
+            column.id = ordinal;
+            column
+        };
+        let table = |collation| SourceTable {
+            name: "notes".to_owned(),
+            engine: Some("InnoDB".to_owned()),
+            estimated_rows: Some(1),
+            rows_are_exact: false,
+            columns: vec![
+                column(1, "id", "bigint", "bigint", None),
+                column(2, "c", "varchar", "varchar(20)", Some(collation)),
+            ],
+            key: SourceKey {
+                mode: pintail_types::KeyMode::Primary,
+                index_name: Some("PRIMARY".to_owned()),
+                columns: vec!["id".to_owned()],
+            },
+            unique_keys: Vec::new(),
+            requires_reconciliation: false,
+            foreign_keys: Vec::new(),
+            secondary_indexes: Vec::new(),
+            warnings: Vec::new(),
+            source_column_count: 2,
+        };
+        let tracked = table("utf8mb4_0900_ai_ci");
+        metadata
+            .record_schema_history(
+                "db-1",
+                "notes",
+                1,
+                None,
+                &serde_json::to_string(&tracked.columns).expect("columns"),
+                "2026-12-22T00:00:01Z",
+            )
+            .expect("history");
+        let store_directory = directory.path().join("notes");
+        drop(
+            pintail_store::TableStore::open(
+                &store_directory,
+                tracked.table_schema_with_version(1).expect("schema"),
+                pintail_store::StoreOptions::default(),
+            )
+            .expect("store"),
+        );
+        // The source has since moved the column to latin1; the stream has
+        // not read that statement yet.
+        let mut probed = table("latin1_swedish_ci");
+        let opened = super::open_tracked_store(
+            &mut metadata,
+            "db-1",
+            &mut probed,
+            store_directory,
+            false,
+        );
+        assert!(
+            opened.is_err(),
+            "a reconcile adopted a declaration the stream has not reached"
+        );
+    }
+
     #[test]
     fn long_name_lists_are_summarized() {
         assert_eq!(summarize_names(["a", "b"].into_iter()), "a, b");

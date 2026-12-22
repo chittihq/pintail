@@ -2860,6 +2860,114 @@ async fn a_followed_catch_up_reads_ahead_of_a_large_batch_and_applies_what_arriv
 /// recopied when one is: a row copied before the stream, a row the stream
 /// stored in the same pass, or any row at all once the source has changed
 /// the column again.
+/// A restart between a schema change and its checkpoint reads the
+/// statement again with the change already recorded. It finds nothing left
+/// to do; it is no reason to copy the table again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_schema_change_read_again_after_it_was_applied_is_not_a_recopy() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%';\
+             CREATE TABLE widgets (id BIGINT PRIMARY KEY, v INT NULL);\
+             INSERT INTO widgets VALUES (1,5),(2,6);",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("replay DSN"));
+    let report = probe(&pool, "app").await.expect("probe replay source");
+    let workspace = tempfile::tempdir().expect("replay workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    MetaStore::open(&metadata_path)
+        .expect("replay metadata")
+        .upsert_database(
+            DATABASE_ID,
+            "app",
+            mysql.dsn().as_bytes(),
+            "2026-12-22T00:00:00Z",
+        )
+        .expect("register replay source");
+    let snapshot_targets = report
+        .tables
+        .iter()
+        .map(|source| {
+            let store = TableStore::open(
+                workspace.path().join(&source.name),
+                source.table_schema().expect("replay table schema"),
+                StoreOptions::default(),
+            )
+            .expect("replay table store");
+            SnapshotTarget::new(source.clone(), store).expect("replay snapshot target")
+        })
+        .collect();
+    let snapshot = run_snapshot(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        snapshot_targets,
+        SnapshotOptions::default(),
+    )
+    .await
+    .expect("replay baseline snapshot");
+    let targets = snapshot
+        .targets
+        .into_iter()
+        .map(|target| {
+            let source = target.source().clone();
+            CdcTarget::new(source, target.into_store()).expect("replay CDC target")
+        })
+        .collect::<Vec<_>>();
+    // Where a restart that died between the change and its checkpoint
+    // would resume. Only the statement lies past it: rows past it would be
+    // read again under versions already stored, which is another defence.
+    let before = MetaStore::open(&metadata_path)
+        .expect("replay state")
+        .snapshot_checkpoint(DATABASE_ID)
+        .expect("read checkpoint")
+        .expect("a checkpoint after the snapshot");
+    mysql
+        .query_batch("ALTER TABLE widgets ADD COLUMN note VARCHAR(20) NULL;")
+        .expect("replay statements");
+    finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("catch up past the change");
+    MetaStore::open(&metadata_path)
+        .expect("rewind state")
+        .commit_cdc_checkpoint(DATABASE_ID, &before, &[], "2026-12-22T00:00:01Z")
+        .expect("rewind the checkpoint");
+    let report = probe(&pool, "app").await.expect("probe again");
+    let targets = report
+        .tables
+        .iter()
+        .map(|source| {
+            CdcTarget::open_tracked(
+                &metadata_path,
+                DATABASE_ID,
+                source.clone(),
+                workspace.path().join(&source.name),
+                StoreOptions::default(),
+            )
+            .expect("reopen from history")
+        })
+        .collect::<Vec<_>>();
+    finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("read the change again");
+    let flagged = MetaStore::open(&metadata_path)
+        .expect("replay outcome")
+        .tables(DATABASE_ID)
+        .expect("replay tables")
+        .into_iter()
+        .filter(|table| table.state == "needs_resync")
+        .map(|table| table.name)
+        .collect::<Vec<_>>();
+    assert!(flagged.is_empty(), "replayed change recopied {flagged:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]

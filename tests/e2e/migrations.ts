@@ -528,6 +528,15 @@ const addedCases: AddedCase[] = [
     inPlace: true,
   },
   {
+    name: 'bit and hex defaults the catalogue spells another way',
+    alters: [
+      "ADD COLUMN mask BIT(8) DEFAULT b'00000001', ADD COLUMN flag TINYINT NOT NULL DEFAULT b'0', " +
+        'ADD COLUMN sixteen INT DEFAULT 0x10',
+    ],
+    projection: 'id, d, mask + 0, flag, sixteen',
+    inPlace: true,
+  },
+  {
     name: 'bit and binary defaults',
     alters: [
       "ADD COLUMN mask BIT(5) DEFAULT b'101', ADD COLUMN tag BINARY(4) DEFAULT 'ab', " +
@@ -1087,6 +1096,10 @@ type Scenario = {
   /// Whether the table is expected to be taken out of service and copied
   /// again. Unset, the path is recorded and not judged.
   recopies?: boolean
+  /// The most quarantines the table may take over the whole run: a copy
+  /// that keeps a stale description is quarantined again by the next
+  /// statement.
+  quarantinesAtMost?: number
 }
 
 function scenarioTable(index: number) {
@@ -1774,6 +1787,96 @@ const scenarios: Scenario[] = [
     columns: "id, c",
     recopies: false,
   },
+  {
+    name: "a latin1 text column converted, a long row, then made TEXT again, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, c TEXT NULL) DEFAULT CHARACTER SET latin1", "INSERT INTO {t} VALUES (1, 'plain'), (2, 'two')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} CONVERT TO CHARACTER SET utf8mb4".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, c) VALUES (50, REPEAT('x', 100000))".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY c TEXT NULL".replaceAll('{t}', table))
+    },
+    columns: "id, LENGTH(c)",
+  },
+  {
+    name: "a utf8mb4 column of a latin1 table redeclared, then the table converted, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, c VARCHAR(20) CHARACTER SET utf8mb4 NULL) DEFAULT CHARACTER SET latin1", "INSERT INTO {t} VALUES (1, 'őr'), (2, 'two')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY c VARCHAR(20) NULL".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, c) VALUES (50, 'café')".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} CONVERT TO CHARACTER SET utf8mb4".replaceAll('{t}', table))
+    },
+    columns: "id, c, HEX(c)",
+  },
+  {
+    name: "a generated expression changed, then an index added after the mirror restarted",
+    quarantinesAtMost: 1,
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, g INT AS (a * 2) STORED) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} (id, a) VALUES (1, 1), (2, 2)"],
+    first: {
+      run: async (table) => {
+        await sql("ALTER TABLE {t} MODIFY g INT AS (a * 3) STORED".replaceAll('{t}', table))
+      },
+      columns: "id, a, g",
+    },
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} ADD INDEX ix_a (a)".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a) VALUES (50, 5)".replaceAll('{t}', table))
+    },
+    columns: "id, a, g",
+  },
+  {
+    name: "two columns swap names again while the mirror was down, a row, then one moved back",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL, b INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 10, 20), (2, 11, 21)"],
+    first: {
+      run: async (table) => {
+        await sql("ALTER TABLE {t} RENAME COLUMN a TO b, RENAME COLUMN b TO a".replaceAll('{t}', table))
+      },
+      columns: "id, a, b",
+    },
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} RENAME COLUMN a TO b, RENAME COLUMN b TO a".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a, b) VALUES (50, 100, 200)".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY a INT NULL AFTER b".replaceAll('{t}', table))
+    },
+    columns: "id, a, b",
+  },
+  {
+    name: "a latin1 column of a utf8mb4 table redeclared, a row, then the default and the column changed back, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, c TEXT CHARACTER SET latin1 NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 'plain'), (2, 'two')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} MODIFY c TEXT NULL".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, c) VALUES (50, 'café')".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} DEFAULT CHARACTER SET latin1".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY c TEXT NULL".replaceAll('{t}', table))
+    },
+    columns: "id, c, HEX(c)",
+  },
+  {
+    name: "a latin1 tinytext converted, a long row, then made tinytext again, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, c TINYTEXT NULL) DEFAULT CHARACTER SET latin1", "INSERT INTO {t} VALUES (1, 'ok'), (2, 'two')"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} CONVERT TO CHARACTER SET utf8mb4".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, c) VALUES (50, REPEAT('a', 300))".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} MODIFY c TINYTEXT NULL".replaceAll('{t}', table))
+    },
+    columns: "id, LENGTH(c)",
+  },
+  {
+    name: "a column added with an expression default, then given its text as a literal default, while the mirror was down",
+    setup: ["CREATE TABLE {t} (id INT PRIMARY KEY, a INT NULL) DEFAULT CHARACTER SET utf8mb4", "INSERT INTO {t} VALUES (1, 1), (2, 2)"],
+    downtime: true,
+    run: async (table) => {
+      await sql("ALTER TABLE {t} ADD COLUMN token VARCHAR(40) NOT NULL DEFAULT (CONCAT('t', 'x'))".replaceAll('{t}', table))
+      await sql("ALTER TABLE {t} ALTER COLUMN token SET DEFAULT 'concat(t,x)'".replaceAll('{t}', table))
+      await sql("INSERT INTO {t} (id, a) VALUES (90, 9)".replaceAll('{t}', table))
+    },
+    columns: "id, a, token",
+  },
 ]
 
 
@@ -1935,21 +2038,27 @@ function generatedScenario(index: number): Scenario {
     if (roll < 0.3 && others.length > 0) return ` AFTER ${pick(others).name}`
     return ''
   }
-  let reuse = true
+  let charset = 'utf8mb4'
+  // Once the table default has moved, a text column declared or converted
+  // after it changes character set, which a copy answers.
+  let charsetMoved = false
+  const text = (kind: Kind) => ['varchar20', 'varchar40', 'enum', 'enumr', 'set'].includes(kind)
   const newName = () => {
     fresh += 1
     // An old name now and then: one a column had before it was dropped or
     // renamed away.
-    return reuse && gone.length > 0 && next() < 0.3
+    return gone.length > 0 && next() < 0.3
       ? gone.splice(Math.floor(next() * gone.length), 1)[0]
       : `n${fresh}`
   }
   // One clause, applied to the model of the table.
   const clause = (): string | undefined => {
-    const choice = Math.floor(next() * 8)
+    const choice = Math.floor(next() * 9)
     const target = pick(columns)
+    if (charsetMoved && text(target.kind) && [2, 3, 7].includes(choice)) mayRecopy = true
     if (choice === 0) {
       const column = { name: newName(), kind: pick(kinds) }
+      if (charsetMoved && text(column.kind)) mayRecopy = true
       const withDefault = column.kind === 'int' && next() < 0.5 ? ' DEFAULT 7' : ''
       columns.push(column)
       return `ADD COLUMN ${column.name} ${DECLARE[column.kind]}${withDefault}${position(column)}`
@@ -1980,6 +2089,23 @@ function generatedScenario(index: number): Scenario {
       fresh += 1
       return `ADD INDEX ix_${fresh} (${target.name})`
     }
+    if (choice === 6 && columns.length > 1 && next() < 0.5) {
+      // Two columns swap names; their declarations stay where they were.
+      const [first, second] = [columns[0]!, columns[1]!]
+      ;[first.name, second.name] = [second.name, first.name]
+      ;[first.indexed, second.indexed] = [second.indexed, first.indexed]
+      if (first.indexed || second.indexed) mayRecopy = true
+      return `RENAME COLUMN ${second.name} TO ${first.name}, RENAME COLUMN ${first.name} TO ${second.name}`
+    }
+    if (choice === 6) {
+      // The table's default changes; a text column redeclared after it
+      // takes the new one.
+      charset = charset === 'utf8mb4' ? 'latin1' : 'utf8mb4'
+      charsetMoved = true
+      return `DEFAULT CHARACTER SET ${charset}`
+    }
+    if (charsetMoved) mayRecopy = true
+    charset = 'utf8mb4'
     return 'CONVERT TO CHARACTER SET utf8mb4'
   }
   const changes = 2 + Math.floor(next() * 3)
@@ -1987,21 +2113,16 @@ function generatedScenario(index: number): Scenario {
     // Now and then two clauses in one statement: a name the first frees is
     // then not taken by the second, which the source would refuse.
     const clauses = [clause()]
-    if (next() < 0.25 && !clauses[0]!.startsWith('CONVERT')) {
-      // The second clause may neither free a name nor take one the first
-      // freed: the source refuses some of those, and a column added again
-      // under a name the same statement drops is copied again by design.
-      const saved = { columns: columns.map((column) => ({ ...column })), gone: [...gone], mayRecopy }
-      reuse = false
-      const second = clause()
-      reuse = true
-      if (second && !second.startsWith('CONVERT') && gone.length === saved.gone.length) {
-        clauses.push(second)
-      } else {
-        columns = saved.columns
-        gone.splice(0, gone.length, ...saved.gone)
-        mayRecopy = saved.mayRecopy
-      }
+    if (next() < 0.25 && /^(ADD COLUMN|DROP|MODIFY|CHANGE|RENAME COLUMN|ADD INDEX)/.test(clauses[0]!) && !clauses[0]!.includes(', ')) {
+      // A second clause that adds a column under a fresh name: the source
+      // resolves a clause's column names against the table as it was
+      // before the statement, so a second clause naming a column the
+      // first one renamed or added would be refused.
+      fresh += 1
+      const column = { name: `n${fresh}`, kind: pick(kinds) }
+      if (charsetMoved && text(column.kind)) mayRecopy = true
+      columns.push(column)
+      clauses.push(`ADD COLUMN ${column.name} ${DECLARE[column.kind]}`)
     }
     // Two kinds of column change in one statement are copied again by
     // design, and MariaDB's catalogue spells defaults in a form an added
@@ -2010,7 +2131,9 @@ function generatedScenario(index: number): Scenario {
       mayRecopy = true
     }
     const statement = `ALTER TABLE {t} ${clauses.filter(Boolean).join(', ')}`
-    steps.push({ statements: [statement, ...(next() < 0.8 ? writes() : [])], columns: shape() })
+    // Live, a row follows every statement: the mirror is waited for by its
+    // rows, and a statement no row shows would not be waited for at all.
+    steps.push({ statements: [statement, ...(live || next() < 0.8 ? writes() : [])], columns: shape() })
   }
   steps.push({ statements: writes(), columns: shape() })
   const seedRows = [1, 2].map((id) => `(${id}, ${initial.map((column) => literal(column.kind, next, id)).join(', ')})`)
@@ -2599,6 +2722,19 @@ async function main() {
       ok ? 'PASS' : 'FAIL',
       ok ? undefined : quarantine ?? 'expected a recopy and saw none',
     )
+    if (scenario.quarantinesAtMost !== undefined) {
+      const count = pintailOutput
+        .join('')
+        .split('\n')
+        .filter((line) => line.includes(`table quarantined db=${databaseId} table=${table}:`)).length
+      record(
+        table,
+        scenario.name,
+        `quarantined at most ${scenario.quarantinesAtMost} times`,
+        count <= scenario.quarantinesAtMost ? 'PASS' : 'FAIL',
+        count <= scenario.quarantinesAtMost ? undefined : `quarantined ${count} times`,
+      )
+    }
   }
 
   log('restarting the replica and reading every table back from disk')
