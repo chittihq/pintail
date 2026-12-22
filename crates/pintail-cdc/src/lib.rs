@@ -3583,15 +3583,56 @@ pub async fn record_table_charset(
     let Some(charset) = table_charset(pool, database, table).await else {
         return Ok(());
     };
-    let Some(end) = read_source_log_end(pool).await else {
+    let Some(end) = read_mark_end(pool).await else {
         return Ok(());
     };
+    // A mark counts only beside the record that the marks follow the
+    // stream; written first, so that it never vouches for older ones.
+    metadata.follow_generation_marks(database_id)?;
     record_copied_table_charset(
         metadata,
         database_id,
         table,
-        &format!("{charset}{READ_BEFORE}{}:{}", end.file, end.pos),
+        &format!("{charset}{READ_BEFORE}{end}"),
     )
+}
+
+/// The end of the source's log as a mark carries it: the server that wrote
+/// it, then the position. `None` when either cannot be read.
+async fn read_mark_end(pool: &Pool) -> Option<String> {
+    let server = source_identity(pool).await?;
+    let end = read_source_log_end(pool).await?;
+    Some(format!("{server} {}:{}", end.file, end.pos))
+}
+
+/// The server a log position belongs to: its UUID, or its server ID where
+/// it has none (`MariaDB`). `None` when the source does not say.
+async fn source_identity(pool: &Pool) -> Option<String> {
+    let mut connection = pool.get_conn().await.ok()?;
+    if let Ok(Some(uuid)) = connection
+        .query_first::<Option<String>, _>("SELECT @@server_uuid")
+        .await
+        && let Some(uuid) = uuid.filter(|uuid| !uuid.is_empty())
+    {
+        return Some(uuid);
+    }
+    let id = connection
+        .query_first::<u64, _>("SELECT @@server_id")
+        .await
+        .ok()??;
+    Some(format!("server_id={id}"))
+}
+
+/// The server and the log a mark's end was read from.
+fn mark_end_source(mark: &str) -> Option<(&str, &str)> {
+    let (_, end) = mark.split_once(READ_BEFORE)?;
+    let (server, position) = end.split_once(' ')?;
+    let (file, _) = position.rsplit_once(':')?;
+    Some((server, log_base_name(file)))
+}
+
+fn log_base_name(file: &str) -> &str {
+    file.rsplit_once('.').map_or(file, |(base, _)| base)
 }
 
 /// Marks the default of every table that has a generation and no mark - a
@@ -3610,19 +3651,45 @@ async fn mark_table_defaults(
     blocked: &BTreeSet<usize>,
 ) -> Result<(), CdcError> {
     let incomplete = metadata.tables_without_complete_copy(database_id)?;
+    // The server and its log, asked once per pass, and only when a mark
+    // carries an end.
+    let mut source: Option<Option<(String, String)>> = None;
     let mut unmarked = Vec::new();
     for (index, target) in targets.iter().enumerate() {
         let name = &target.source.name;
-        if !blocked.contains(&index)
-            && !incomplete
+        if blocked.contains(&index)
+            || incomplete
                 .iter()
                 .any(|table| table.eq_ignore_ascii_case(name))
-            && !metadata.schema_history(database_id, name)?.is_empty()
-            && metadata
-                .generation_mark(database_id, name, GenerationMark::TableCharset)?
-                .is_none()
+            || metadata.schema_history(database_id, name)?.is_empty()
         {
-            unmarked.push(name.as_str());
+            continue;
+        }
+        match metadata.generation_mark(database_id, name, GenerationMark::TableCharset)? {
+            None => unmarked.push(name.as_str()),
+            Some(mark) if mark.contains(READ_BEFORE) => {
+                if source.is_none() {
+                    source = Some(match source_identity(pool).await {
+                        Some(server) => read_source_log_end(pool)
+                            .await
+                            .map(|end| (server, log_base_name(&end.file).to_owned())),
+                        None => None,
+                    });
+                }
+                // An end another server wrote, or another log, cannot be
+                // ordered against what this pass reads: the mark goes.
+                let same = mark_end_source(&mark).is_some_and(|(writer, base)| {
+                    source.as_ref().and_then(Option::as_ref).is_some_and(
+                        |(server, log)| server == writer && log == base,
+                    )
+                });
+                if !same {
+                    metadata
+                        .delete_setting(&GenerationMark::TableCharset.key(database_id, name))?;
+                    unmarked.push(name.as_str());
+                }
+            }
+            Some(_) => {}
         }
     }
     if unmarked.is_empty() {
@@ -3642,7 +3709,7 @@ async fn mark_table_defaults(
         return Ok(());
     };
     drop(connection);
-    let Some(end) = read_source_log_end(pool).await else {
+    let Some(end) = read_mark_end(pool).await else {
         return Ok(());
     };
     for (table, collation) in rows {
@@ -3653,7 +3720,7 @@ async fn mark_table_defaults(
             continue;
         };
         if let Some(charset) = collation.as_deref().and_then(|c| c.split('_').next()) {
-            let mark = format!("{charset}{READ_BEFORE}{}:{}", end.file, end.pos);
+            let mark = format!("{charset}{READ_BEFORE}{end}");
             record_copied_table_charset(metadata, database_id, name, &mark)?;
         }
     }
@@ -3672,6 +3739,10 @@ fn table_default_as_of(mark: &str, statement_position: &str) -> Option<String> {
     let Some((charset, end)) = mark.split_once(READ_BEFORE) else {
         return Some(mark.to_owned());
     };
+    // Which server and log the end belongs to was checked when this pass of
+    // the stream began (`mark_table_defaults`); a mark without it is
+    // another release's or a damaged one.
+    let (_, end) = end.split_once(' ')?;
     let order = |position: &str| {
         let (file, pos) = position.rsplit_once(':')?;
         Some((file.len(), file.to_owned(), pos.parse::<u64>().ok()?))
@@ -6713,7 +6784,7 @@ mod table_default_as_of_tests {
 
     #[test]
     fn a_default_read_after_a_copy_counts_only_past_the_log_end_read_with_it() {
-        let mark = "latin1 read before binlog.000012:900";
+        let mark = "latin1 read before 3e11fa47-71ca-11e1-9e33-c80aa9429562 binlog.000012:900";
         assert_eq!(
             table_default_as_of("utf8mb4", "binlog.000001:4"),
             Some("utf8mb4".to_owned())
@@ -6730,12 +6801,25 @@ mod table_default_as_of_tests {
         );
         // A log number that outgrew its padding is the later one.
         assert_eq!(
-            table_default_as_of("latin1 read before binlog.999999:900", "binlog.1000000:4"),
+            table_default_as_of(
+                "latin1 read before server_id=1 binlog.999999:900",
+                "binlog.1000000:4"
+            ),
             Some("latin1".to_owned())
         );
         // Renumbered logs start again below the end.
         assert_eq!(table_default_as_of(mark, "binlog.000001:4"), None);
         assert_eq!(table_default_as_of(mark, "not a position"), None);
+        // An end without the server it was read from counts for nothing.
+        assert_eq!(
+            table_default_as_of("latin1 read before binlog.000012:900", "binlog.000013:4"),
+            None
+        );
+        assert_eq!(
+            super::mark_end_source(mark),
+            Some(("3e11fa47-71ca-11e1-9e33-c80aa9429562", "binlog"))
+        );
+        assert_eq!(super::mark_end_source("latin1"), None);
     }
 }
 

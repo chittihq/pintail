@@ -486,6 +486,36 @@ fn checkpoint_text(checkpoint: &SnapshotCheckpointRecord) -> String {
 /// A fact kept beside a table's schema generation, in the settings table so
 /// that a release which does not know it opens the metadata as before and
 /// simply leaves it stale; see [`MetaStore::generation_mark`].
+///
+/// # The rule every reader and writer keeps
+///
+/// **When a mark counts.** Only on the table's latest generation (the stamp
+/// names it), only while `schema_marks_followed:<db>` equals the database's
+/// checkpoint, and - for a table default read from the source after a copy
+/// or at a stream's start - only for statements past the log end it
+/// carries, on the server and log that end names.
+///
+/// **Who writes one.** The stream, in the checkpoint transaction of the
+/// statement that establishes it, together with the followed record;
+/// a generation it writes carries the marks on from the one before. A copy,
+/// and the stream at the start of a pass for a table without a mark, read
+/// the default from the source, then the log end, and write the mark with
+/// that end - after [`MetaStore::follow_generation_marks`], which first
+/// drops every mark not followed to the checkpoint. Nothing else writes one.
+///
+/// **Who drops one.** A copy forgets the marks of the table it copies; a
+/// stream that starts at a checkpoint its marks did not follow - another
+/// release moved it, or the followed record is missing - drops all of the
+/// database's; a pass that finds a default's end on another server or log
+/// drops that default; a statement that sets the default in a way not read
+/// leaves it absent; a generation written without it leaves it stale, which
+/// reads as absent.
+///
+/// **Absent is always safe for the table default:** a text column a
+/// statement declares without a character set is then not judged, and the
+/// table is copied; the next pass marks it again. The statement position is
+/// dropped only where no statement can be read again under it - a copy, or
+/// a stream another release ran.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GenerationMark {
     /// The source position of the statement that made the generation.
