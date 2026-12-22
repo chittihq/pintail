@@ -189,9 +189,10 @@ export function sealShard(repository: string, exitCode: number): ShardRecord {
   }
   const files = Object.fromEntries(
     changedPaths(repository)
-      .filter((path) => existsSync(join(repository, path)))
       .sort()
-      .map((path) => [path, sha256(readFileSync(join(repository, path)))]),
+      // A deleted file cannot be shipped, so sealing it fails the shard: a
+      // stage has no business deleting what the commit holds.
+      .map((path) => [path, existsSync(join(repository, path)) ? sha256(readFileSync(join(repository, path))) : 'deleted']),
   )
   const record: ShardRecord = {
     ...begun,

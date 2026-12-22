@@ -162,6 +162,20 @@ test('source edited under a running stage is refused', () => {
     .toEqual(['shard e2e: scripts/validate.ts changed while its stages ran and is not evidence they write'])
 })
 
+test('a tracked file deleted under a running stage is refused', () => {
+  const run = openRun(repo, 'rc', out, false)
+  beginShard(repo, run.runId, 'rc', 'e2e', {})
+  validated('e2e', { e2e: 'PASS' }, shardToken(run.runId, 'e2e'))
+  rmSync(join(repo, 'ledgers/oracle.md'))
+  sealShard(repo, 0)
+  mkdirSync(dirname(join(out, 'e2e', RECORD_PATH)), { recursive: true })
+  cpSync(join(repo, RECORD_PATH), join(out, 'e2e', RECORD_PATH))
+  expect(verifyShards(run, [EXPECTED[0]], (name) => join(out, name))).toEqual([
+    'shard e2e: ledgers/oracle.md was sealed but not shipped',
+    'shard e2e: ledgers/oracle.md changed while its stages ran and is not evidence they write',
+  ])
+})
+
 test('a shard refuses settings inherited from a reproduction', () => {
   const run = openRun(repo, 'rc', out, false)
   const env = { PATH: '/bin', PINTAIL_DASHBOARD_PREBUILT: '1', PINTAIL_UPGRADE_IMAGE: 'old', MTR_LOCAL_DIR: 'cases' }
