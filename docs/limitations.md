@@ -134,9 +134,9 @@ stays readable as a list of things to fix.
   often Pintail evaluates the expression, which can differ from `MySQL`'s
   (an `ORDER BY` over a computed column makes `MySQL` warn twice per row).
   A `COUNT(expression)` over a join that is counted without making its pairs
-  evaluates the expression once per right row and once for all unpaired left
-  rows, so it warns fewer times than MySQL does, or for a row that pairs with
-  nothing.
+  evaluates the expression once per right row it reads and once for all
+  unpaired left rows, so it warns fewer times than MySQL does, or for a row
+  that pairs with nothing.
   Where such a count is tried and given up and either side is a derived
   aggregate, a warning raised over the sides' rows can be reported twice.
 - A `LATERAL` body that puts an outer column beside an aggregate is refused:
@@ -556,6 +556,14 @@ stays readable as a list of things to fix.
 
 ### Planning and execution
 
+- A grouped `COUNT` over an equality join with a right side of up to about a
+  million rows is counted without making the pairs, and then reads that side
+  whole however few left rows there are, unless the left side is one table
+  under filters whose rows, or whose listed integer keys, are certain to be
+  few beside the right table's, and the join has a plain integer column, or
+  text of one collation, among its keys. A left side that is itself a join, a
+  derived table or a polled table with a second unique key does not count as
+  such, and nor does a join by `<=>`.
 - Concurrent query execution is bounded (`--max-concurrent-queries`,
   default four times the core count with a floor of sixteen). Past the
   bound a query waits up to two seconds for a slot and is then refused
