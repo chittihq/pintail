@@ -419,6 +419,12 @@ export class Context {
     try { return database.query('SELECT * FROM poll_states WHERE db_id=?').all(this.databaseId) as Array<Record<string, any>> }
     finally { database.close() }
   }
+  /** The change stream's committed position, read beside the running process. */
+  committedGtids(): string {
+    const database = new Database(join(this.dataDir, 'pintail-meta.db'), { readonly: true })
+    try { return (database.query('SELECT gtid_set FROM checkpoints WHERE db_id=?').get(this.databaseId) as { gtid_set?: string } | null)?.gtid_set ?? '' }
+    finally { database.close() }
+  }
   async compareExact(): Promise<string | undefined> {
     const tables = (await this.rows(`SELECT table_name FROM information_schema.tables WHERE table_schema='${this.schema}' AND table_type='BASE TABLE' ORDER BY table_name`)).map(row => String(row[0]))
     for (const table of tables) {

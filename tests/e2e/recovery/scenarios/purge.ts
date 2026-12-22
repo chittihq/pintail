@@ -57,6 +57,10 @@ async function renumberedBinlogs(ctx: Context) {
   // lost, and 1236 is then the right answer.
   await ctx.stopChurn()
   await ctx.converge('before-renumber')
+  // The rows can be read a moment before the position that covers them is
+  // committed. Killed in between, the mirror would lack what it has.
+  await until('the position covers the rows', async () =>
+    String((await ctx.rows(`SELECT GTID_SUBSET(@@GLOBAL.gtid_executed,${mysql.escape(ctx.committedGtids())})`))[0][0]) === '1')
   await ctx.stop()
   const old = ctx.durable('before-renumber').checkpoints[0]
   const executed = String((await ctx.rows('SELECT @@GLOBAL.gtid_executed'))[0][0])
