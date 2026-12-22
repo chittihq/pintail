@@ -49,7 +49,8 @@ use pintail_types::{KeyMode, PrimaryKey};
 use crate::{
     CdcReconcileOutcome, CdcReconcileResult, MEMBERSHIP_BATCH, PollError, PollTarget,
     ProjectedChunks, column_ids_named, column_membership_condition, decode_row, fetch_rows_page,
-    key_at, make_durable, reconcile_cdc_target, repair_candidates,
+    key_at, make_durable, reconcile_cdc_target, recorded_version, repair_candidates,
+    repair_version,
 };
 
 /// A replica table as the planning half of a cascade pass reads it.
@@ -774,13 +775,7 @@ async fn apply_table(
             let state = metadata.poll_state(database_id, &target.source.name)?;
             let durable_version = state.as_ref().map_or(0, |state| state.version);
             let prior_count = state.as_ref().map_or(0, |state| state.source_count);
-            let version = snapshot
-                .max_row_version()
-                .unwrap_or(0)
-                .max(target.store.commit_version())
-                .max(durable_version)
-                .checked_add(1)
-                .ok_or_else(|| PollError::Decode("reconcile version exceeds UInt64".to_owned()))?;
+            let version = repair_version(&snapshot, &target.store, durable_version)?;
             let mut written = Vec::new();
             let (refreshed, tombstoned) = repair_candidates(
                 connection,
@@ -845,7 +840,7 @@ async fn apply_table(
                 database_id,
                 &target.source.name,
                 rows,
-                version,
+                recorded_version(version),
                 &Utc::now().to_rfc3339(),
             )?;
             consume(metadata)?;

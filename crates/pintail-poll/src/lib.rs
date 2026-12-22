@@ -686,13 +686,7 @@ async fn reconcile_cdc_target(
     let durable_version = metadata
         .poll_state(database_id, &target.source.name)?
         .map_or(0, |state| state.version);
-    let version = snapshot
-        .max_row_version()
-        .unwrap_or(0)
-        .max(target.store.commit_version())
-        .max(durable_version)
-        .checked_add(1)
-        .ok_or_else(|| PollError::Decode("reconcile version exceeds UInt64".to_owned()))?;
+    let version = repair_version(&snapshot, &target.store, durable_version)?;
     let (ingested, tombstone_count, source_count) = if keys_order_like_mysql(&target.source) {
         reconcile_by_merge(
             connection,
@@ -721,7 +715,7 @@ async fn reconcile_cdc_target(
         database_id,
         &target.source.name,
         source_count,
-        version,
+        recorded_version(version),
         &Utc::now().to_rfc3339(),
     )?;
     Ok(CdcReconcileOutcome {
@@ -1338,6 +1332,36 @@ fn next_poll_version(committed: u64, store: &TableStore) -> Result<u64, PollErro
                     .to_owned(),
             )
         })
+}
+
+/// The version a repair of a CDC table is written at: above every row the
+/// table holds and above the last repair's.
+fn repair_version(
+    snapshot: &pintail_store::TableSnapshot,
+    store: &TableStore,
+    recorded: u64,
+) -> Result<u64, PollError> {
+    snapshot
+        .max_row_version()
+        .unwrap_or(0)
+        .max(store.commit_version())
+        .max(recorded)
+        .checked_add(1)
+        .ok_or_else(|| PollError::Decode("reconcile version exceeds UInt64".to_owned()))
+}
+
+/// What the control plane records of a repair's version. It keeps versions
+/// as signed integers, and one from a binlog numbered 32768 or higher does
+/// not fit: a repair whose rows were written then failed to be recorded, was
+/// due again at once and failed for ever. Zero says nothing is recorded; the
+/// next repair takes its version from the rows the table holds, which are at
+/// least as high.
+fn recorded_version(version: u64) -> u64 {
+    if i64::try_from(version).is_ok() {
+        version
+    } else {
+        0
+    }
 }
 
 /// Puts the rows a table's log holds on disk. The control plane synchronizes
@@ -2109,6 +2133,55 @@ mod tests {
         assert!(store.has_unsynced_rows());
         super::make_durable(&mut store).expect("sync");
         assert!(!store.has_unsynced_rows());
+    }
+
+    /// A repair above what the control plane can hold is recorded all the
+    /// same, and the next one is still written above it.
+    #[test]
+    fn a_repair_above_the_recorded_versions_is_recorded() {
+        let directory = tempfile::tempdir().expect("temp store directory");
+        let newest = 32_768 << 48;
+        let store = store_at(&directory.path().join("table"), newest);
+        let version = super::repair_version(&store.snapshot(), &store, 7).expect("version");
+        assert_eq!(version, newest + 1);
+        let mut metadata =
+            pintail_meta::MetaStore::open(&directory.path().join("meta.db")).expect("metadata");
+        let now = "2026-07-30T00:00:00Z";
+        metadata
+            .upsert_database("db-1", "shop", b"secret", now)
+            .expect("database");
+        metadata
+            .upsert_snapshot_table("db-1", "audit_log", None, None)
+            .expect("table");
+        let later = "2026-07-30T00:10:00Z";
+        for (version, now) in [(9, now), (version, later)] {
+            metadata
+                .commit_cdc_reconciliation(
+                    "db-1",
+                    "audit_log",
+                    1,
+                    super::recorded_version(version),
+                    now,
+                )
+                .expect("recorded");
+        }
+        let recorded = metadata
+            .poll_state("db-1", "audit_log")
+            .expect("state")
+            .expect("recorded state")
+            .version;
+        assert_eq!(recorded, 9);
+        // The rest of the bookkeeping is there: the table is not due again.
+        assert_eq!(
+            metadata.tables("db-1").expect("tables")[0]
+                .last_reconcile_at
+                .as_deref(),
+            Some(later)
+        );
+        assert_eq!(
+            super::repair_version(&store.snapshot(), &store, recorded).expect("version"),
+            newest + 1
+        );
     }
 
     /// A row read twice in one cycle, changed and changed back in between:
