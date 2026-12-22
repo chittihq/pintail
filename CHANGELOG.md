@@ -86,6 +86,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   switches it to that plugin instead of failing the handshake with client
   error 2000, and over plaintext it completes full authentication with
   `--get-server-public-key`.
+- The shipped `docker-compose.yml` passes every documented server setting to
+  the container. Retention, segment upgrade, ingest, merge, index, cache and
+  wire settings did nothing when set in `.env`.
 - A source restart, stop or crash is reported as one interrupted warning
   and one recovered event (codes `cdc.reconnect`, `cdc.reprobe` or
   `cdc.resnapshot`) instead of an error on every replication cycle. The
