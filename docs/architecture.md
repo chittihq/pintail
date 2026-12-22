@@ -173,7 +173,7 @@ as before. An OR whose every branch is such a test, on one column or
 several, is looked up in each column's postings and read at the union of
 the rows they name, provided the postings of all its columns fit the cache
 beside those other lookups used in the last ten minutes; otherwise it
-scans. Column choice is automatic: a scan builds postings the first
+scans. A join's text keys are looked up under the same condition. Column choice is automatic: a scan builds postings the first
 time it probes a column, and a column the index was used on gets a
 postings section written by the table's next flush and compaction (segment
 format 6), so a restart loads rather than rebuilds them.

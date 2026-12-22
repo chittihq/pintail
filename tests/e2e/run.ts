@@ -3925,19 +3925,55 @@ async function waitUntil(
 /// decided. A chunk can end mid-line; the rest of a line waits for its end
 /// so a table's name is never read cut short.
 const pintailLines: string[] = []
+/// What the side index said of each segment it was asked for. The server runs
+/// with that trace on; its lines are kept here and out of the printed log.
+const indexLines: string[] = []
 
 function relayPintail(stream: ReadableStream<Uint8Array>, sink: NodeJS.WriteStream) {
   void (async () => {
     const decoder = new TextDecoder()
     let tail = ''
+    const keep = (line: string, end: string) => {
+      if (line.includes('pintail side index ')) indexLines.push(line)
+      else {
+        sink.write(line + end)
+        pintailLines.push(line)
+      }
+    }
     for await (const chunk of stream) {
-      sink.write(chunk)
       const lines = (tail + decoder.decode(chunk, { stream: true })).split('\n')
       tail = lines.pop() ?? ''
-      pintailLines.push(...lines)
+      for (const line of lines) keep(line, '\n')
     }
-    if (tail) pintailLines.push(tail)
+    if (tail) keep(tail, '')
   })()
+}
+
+/// Asks for calls by either side and requires that a segment was read by the
+/// rows both columns' indexes name. The corpus only compares answers, which
+/// reading the whole table gives as well.
+async function verifyCallsReadByIndex(phase: string) {
+  if (!['snapshot', 'crud', 'ddl', 'restart'].includes(phase)) return
+  for (const name of ['two contacts', 'lists on both sides']) {
+    const query = differentialQueries.find((entry) => entry.name === `calls by either side: ${name}`)!
+    const start = indexLines.length
+    await pintailQuery(query.sql, undefined, query.values)
+    const byBoth = () => {
+      const columns = new Map<string, Set<string>>()
+      for (const line of indexLines.slice(start)) {
+        const used = line.match(/side index used file=(\S+) column=(\d+) /)
+        if (used) columns.set(used[1]!, (columns.get(used[1]!) ?? new Set()).add(used[2]!))
+      }
+      return [...columns.values()].some((set) => set.size === 2)
+    }
+    const seen = await waitUntil(async () => byBoth(), 5_000)
+    record(
+      phase,
+      `index:${query.name} is read by both columns' indexes`,
+      seen ? 'PASS' : 'FAIL',
+      seen ? undefined : indexLines.slice(start).join('\n') || 'the index was not asked',
+    )
+  }
 }
 
 /// The tables each phase is expected to take out of service and copy again.
@@ -4550,6 +4586,7 @@ async function startPintail(queryMemoryLimit?: number, extraEnv: Record<string, 
         // Test cadence: every adoption/auto-include/re-probe wait in the
         // lifecycle phases is a multiple of the supervisor interval.
         PINTAIL_SUPERVISOR_INTERVAL_MS: SUPERVISOR_MS,
+        PINTAIL_SIDE_INDEX_TRACE: '1',
         // jemalloc keeps freed pages for ten seconds by default, and on macOS
         // that shows up in RSS as if it were live; the memory-pressure phase
         // measures RSS, so the local binary returns pages at once, the way the
@@ -4749,6 +4786,7 @@ async function main() {
     await verifyConvergence(name)
     const convergedAt = Date.now()
     await verifyCorpus(name)
+    await verifyCallsReadByIndex(name)
     verifyService(name)
     const done = Date.now()
     phaseTimings.push({

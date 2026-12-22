@@ -95,7 +95,11 @@ against 61, and the OR no faster. A union is now admitted only when it fits
 beside the postings other lookups used in the last ten minutes. The same mix
 builds 907 and stays there.
 
-`PINTAIL_SIDE_INDEX_TRACE=1` logs `union left out` when there is no room.
+A join that hands a scan its text keys asks the same question first: it needs
+one column's postings, and without room for them it reads as if it had
+offered nothing.
+
+`PINTAIL_SIDE_INDEX_TRACE=1` logs `lookup left out` when there is no room.
 
 ## Disk and restarts
 

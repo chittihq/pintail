@@ -1434,6 +1434,16 @@ impl SnapshotStream {
             .collect::<Vec<_>>();
         values.sort_unstable();
         values.dedup();
+        let lookup = pintail_store::IndexLookup {
+            column_id,
+            key: pintail_store::IndexKey::Text(keyer),
+            probe: pintail_store::IndexProbe::Values(values),
+        };
+        // Before anything about the scan changes: without room it reads as
+        // if no keys had been offered.
+        if !stream.has_room_for_postings(std::slice::from_ref(&lookup)) {
+            return;
+        }
         if self.prewhere.is_none() {
             if stream.column_ids().len() < 2 {
                 // Nothing to decode second.
@@ -1461,11 +1471,7 @@ impl SnapshotStream {
         // Beside a lookup the scan already has, not instead of it: which
         // names fewer rows - a label test or these keys - is the segment's
         // to say.
-        stream.add_index_lookup(pintail_store::IndexLookup {
-            column_id,
-            key: pintail_store::IndexKey::Text(keyer),
-            probe: pintail_store::IndexProbe::Values(values),
-        });
+        stream.add_index_lookup(lookup);
     }
 
     /// Makes the integer column at `position` one the filter-first decode

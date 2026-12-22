@@ -71,9 +71,18 @@ fn hubs_schema() -> TableSchema {
                 .with_collation(Some("utf8mb4_general_ci".into())),
             Column::new(5, "zone", DataType::Utf8, false)
                 .with_collation(Some("utf8mb4_bin".into())),
+            Column::new(6, "depot", DataType::Utf8, true)
+                .with_collation(Some("utf8mb4_bin".into())),
         ],
     )
     .expect("schema")
+}
+
+/// The zone a hub's parcels are stored in: none for one hub in five of a
+/// region, and otherwise shared by two of them.
+fn depot(n: u64) -> Option<String> {
+    let place = n / REGIONS;
+    (!place.is_multiple_of(5)).then(|| format!("zone{}", n - (place % 2) * REGIONS))
 }
 
 fn parcels_schema() -> TableSchema {
@@ -208,6 +217,7 @@ impl Fixture {
                             Value::UInt64(hub.region),
                             Value::Utf8(hub.code),
                             Value::Utf8(hub.zone),
+                            text(depot(n).as_ref()),
                         ],
                         1,
                         false,
@@ -421,6 +431,78 @@ impl Fixture {
         );
     }
 
+    /// Grouped joins on a build-side key that is NULL for some hubs and the
+    /// same for others: a NULL key matches nothing, a shared one counts a
+    /// parcel for each of its hubs, and a LEFT join keeps the parcels no
+    /// key names, in the group without a hub.
+    fn check_grouped_by_depot(&self, stage: &str, fresh: bool) {
+        let mut groups: BTreeMap<Option<u64>, (u64, u64)> = BTreeMap::new();
+        let depots = (0..HUBS)
+            .filter(|n| n % REGIONS == 7)
+            .filter_map(|n| Some((n, depot(n)?)))
+            .collect::<Vec<_>>();
+        for (seq, parcel) in &self.model {
+            let mut hubs = depots
+                .iter()
+                .filter(|(_, depot)| {
+                    parcel.zone.as_ref().is_some_and(|zone| {
+                        compare_collated_text(zone, depot, Collation::Utf8mb4Bin)
+                            == std::cmp::Ordering::Equal
+                    })
+                })
+                .map(|(n, _)| Some(*n))
+                .collect::<Vec<_>>();
+            if hubs.is_empty() {
+                hubs.push(None);
+            }
+            for hub in hubs {
+                let group = groups.entry(hub).or_default();
+                *group = (group.0 + 1, group.1.max(*seq));
+            }
+        }
+        let rows = |outer: bool| -> Rows {
+            groups
+                .iter()
+                .filter(|(hub, _)| outer || hub.is_some())
+                .map(|(hub, (count, seq))| {
+                    vec![
+                        hub.map_or(Value::Null, Value::UInt64),
+                        Value::UInt64(*count),
+                        Value::UInt64(*seq),
+                    ]
+                })
+                .collect()
+        };
+        assert!(groups.len() > 5, "{stage}: {} depots", groups.len());
+        let decoded = self.both(
+            stage,
+            "SELECT h.n, COUNT(*), MAX(p.seq) FROM parcels p \
+             JOIN hubs h ON h.depot = p.zone WHERE h.region = 7 GROUP BY h.n",
+            rows(false),
+        );
+        if fresh {
+            assert!(
+                decoded < PARCELS,
+                "{stage}: the join grouped by depot decoded {decoded} values"
+            );
+        }
+        // Its small side filtered beforehand, the LEFT join runs inside the
+        // aggregate; with the filter in its ON, by itself.
+        for hubs in [
+            "(SELECT n, depot FROM hubs WHERE region = 7) h ON h.depot = p.zone",
+            "hubs h ON h.depot = p.zone AND h.region = 7",
+        ] {
+            self.both(
+                stage,
+                &format!(
+                    "SELECT h.n, COUNT(*), MAX(p.seq) FROM parcels p \
+                     LEFT JOIN {hubs} GROUP BY h.n"
+                ),
+                rows(true),
+            );
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn check(&self, stage: &str, fresh: bool) {
         // Every value printable ASCII: partitions fold case only.
@@ -554,6 +636,7 @@ impl Fixture {
                 "{stage}: the grouped join decoded {decoded} values"
             );
         }
+        self.check_grouped_by_depot(stage, fresh);
         let by_code = self.joined(
             |parcel| parcel.carrier.as_ref(),
             |hub| &hub.code,
@@ -668,6 +751,78 @@ fn text_key_lookups_and_joins_answer_as_a_full_read_does() {
     fixture.parcels.flush().expect("flush");
     fixture.parcels.compact().expect("compact");
     fixture.check("compacted", true);
+}
+
+/// A join offers its keys to a scan that never asked for an index. Where the
+/// cache cannot hold the column's postings that must not happen: every run
+/// would build them again and evict the postings other lookups use. The
+/// cache's size is read once a process, so a process of its own runs this.
+#[test]
+fn a_join_leaves_a_cache_that_cannot_hold_its_postings_alone() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "text_key_lookup::joins_with_a_small_cache_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("PINTAIL_SECONDARY_INDEX_CACHE_MB", "1")
+        .output()
+        .expect("run the worker");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "worker of a_join_leaves_a_cache_that_cannot_hold_its_postings_alone"]
+fn joins_with_a_small_cache_worker() {
+    if std::env::var("PINTAIL_SECONDARY_INDEX_CACHE_MB").as_deref() != Ok("1") {
+        return;
+    }
+    let fixture = Fixture::new();
+    // Eight bytes a row: a megabyte does not hold a column of the parcels,
+    // and holds one of the hubs many times over.
+    const { assert!(PARCELS * 8 > 1 << 20 && HUBS * 8 < 1 << 16) };
+    let (found, _) = fixture.run("SELECT n FROM hubs WHERE code = 'CODE5'", true);
+    assert_eq!(found, vec![vec![Value::UInt64(5)]]);
+    // The joins below look the hubs up by region themselves: those postings
+    // are there before anything is counted, so only the parcels' can move it.
+    let (found, _) = fixture.run("SELECT n FROM hubs WHERE region = 7", true);
+    assert_eq!(found.len() as u64, HUBS / REGIONS);
+    let held = pintail_store::side_index_cache_usage();
+    assert_eq!(held.0, 2, "the hubs' postings are not in the cache");
+    let built = pintail_store::side_index_totals().0;
+    for sql in [
+        // Run inside the aggregate, by the join itself, and by the join
+        // beneath a window.
+        "SELECT h.n, COUNT(*), MAX(p.seq) FROM parcels p \
+         JOIN hubs h ON h.hub_ref = p.hub_ref WHERE h.region = 7 GROUP BY h.n ORDER BY h.n",
+        "SELECT p.seq, h.n FROM hubs h JOIN parcels p ON p.hub_ref = h.hub_ref \
+         WHERE h.region = 7 ORDER BY p.seq",
+        "SELECT r.seq, h.n FROM hubs h JOIN (SELECT seq, hub_ref, ROW_NUMBER() OVER \
+         (PARTITION BY hub_ref ORDER BY weight DESC, seq DESC) AS rn FROM parcels) r \
+         ON r.hub_ref = h.hub_ref WHERE h.region = 7 AND r.rn = 1 ORDER BY r.seq",
+    ] {
+        let (expected, _) = fixture.run(sql, false);
+        assert!(!expected.is_empty(), "{sql} matches nothing");
+        for _ in 0..2 {
+            assert_eq!(fixture.run(sql, true).0, expected, "{sql}");
+        }
+        assert_eq!(
+            pintail_store::side_index_totals().0,
+            built,
+            "postings built for {sql}"
+        );
+        assert_eq!(
+            pintail_store::side_index_cache_usage(),
+            held,
+            "the cache changed under {sql}"
+        );
+    }
 }
 
 #[test]

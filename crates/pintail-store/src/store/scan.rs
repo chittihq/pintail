@@ -4292,6 +4292,17 @@ impl ProjectedScanStream {
     /// the postings cache has no room for what the scan's requests of this
     /// kind need beside the postings other statements use.
     pub fn add_index_union(&mut self, lookups: Vec<super::side_index::IndexLookup>) {
+        if self.has_room_for_postings(&lookups) {
+            self.index_unions.push(lookups);
+        }
+    }
+
+    /// Whether the postings cache can hold what `lookups` need, with the
+    /// unions the scan already carries, beside the postings other statements
+    /// use. A lookup asked without room rebuilds its postings every time it
+    /// runs and evicts everyone else's.
+    #[must_use]
+    pub fn has_room_for_postings(&self, lookups: &[super::side_index::IndexLookup]) -> bool {
         let rows = self
             .snapshot
             .manifest
@@ -4299,17 +4310,21 @@ impl ProjectedScanStream {
             .iter()
             .map(|segment| segment.row_count)
             .sum::<u64>();
-        self.index_unions.push(lookups);
-        if !super::side_index::union_fits_cache(
-            &self.snapshot.directory,
-            &self.index_unions.concat(),
-            rows,
-        ) {
-            self.index_unions.pop();
+        let mut asked = self.index_unions.concat();
+        asked.extend_from_slice(lookups);
+        let room = super::side_index::lookups_fit_cache(&self.snapshot.directory, &asked, rows);
+        if !room {
             super::side_index::side_index_note(|| {
-                format!("union left out: no room in the cache for {rows} rows of its columns")
+                format!(
+                    "lookup left out columns={:?}: no room in the cache for {rows} rows of each",
+                    lookups
+                        .iter()
+                        .map(|lookup| lookup.column_id)
+                        .collect::<Vec<_>>()
+                )
             });
         }
+        room
     }
 
     /// Whether the scan carries any side-index request.

@@ -825,12 +825,12 @@ pub(crate) fn order_bound(
 
 /// Whether the postings `lookups` need over `rows` segment rows of the table
 /// in `directory` can stay in the cache together, beside those other
-/// statements are using. A request answered by several columns' postings at
-/// once is worth building only then: otherwise it and the lookups that need
-/// the same room would evict each other's postings and build them again,
-/// statement after statement, and a single lookup that was a few
-/// milliseconds would pay for this one.
-pub(crate) fn union_fits_cache(directory: &Path, lookups: &[IndexLookup], rows: u64) -> bool {
+/// statements are using. A request that needs several columns' postings at
+/// once, or one a join makes unasked, is worth building only then: otherwise
+/// it and the lookups that need the same room would evict each other's
+/// postings and build them again, statement after statement, and a single
+/// lookup that was a few milliseconds would pay for this one.
+pub(crate) fn lookups_fit_cache(directory: &Path, lookups: &[IndexLookup], rows: u64) -> bool {
     union_bytes(lookups, rows).is_some_and(|needed| {
         lock_cache().has_room(directory, lookups, needed, cache_limit(), Instant::now())
     })
@@ -1773,19 +1773,36 @@ mod tests {
     #[test]
     fn narrow_and_wide_postings_name_the_same_rows() {
         let wide = i64::from(u32::MAX) + 1;
-        for shift in [0, wide, -10] {
+        // Values run from `shift` to `shift + 19`: across the largest signed
+        // number and up to the largest unsigned one they are still narrow.
+        let signed = i64::from(i32::MAX) - 7;
+        for (shift, narrow) in [
+            (0, true),
+            (signed, true),
+            (wide - 20, true),
+            (wide - 19, false),
+            (wide, false),
+            (-10, false),
+        ] {
             let pairs = (0..100_i64)
                 .map(|row| ((row * 7) % 20 + shift, u32::try_from(row).expect("small")))
                 .collect::<Vec<_>>();
             let postings = Postings::from_pairs(pairs, 100);
             assert_eq!(
                 matches!(postings.values, PostingValues::Narrow(_)),
-                shift == 0
+                narrow,
+                "shift {shift}"
             );
             let wanted = IndexProbe::Values(vec![i128::from(shift + 7)]);
             assert_eq!(
                 postings.candidate_ranges(&wanted, 0, 100),
                 Some(vec![1..2, 21..22, 41..42, 61..62, 81..82]),
+                "shift {shift}"
+            );
+            let last = IndexProbe::Span(i128::from(shift) + 19, i128::from(shift) + 40);
+            assert_eq!(
+                postings.candidate_ranges(&last, 0, 100),
+                Some(vec![17..18, 37..38, 57..58, 77..78, 97..98]),
                 "shift {shift}"
             );
             let absent = IndexProbe::Values(vec![i128::from(shift) + 40, -400]);

@@ -468,17 +468,22 @@ fn catalog(schema: TableSchema) -> CatalogSnapshot {
 
 /// An OR one side of which the index declines, because it names more rows
 /// than are worth reading apart: what the other side names is then not all
-/// the scan wants, and the segment is read as if there were no index.
+/// the scan wants, and the segment is read as if there were no index. So it
+/// is when each side is worth it alone and the two together are not.
 #[test]
 fn an_or_with_a_common_value_on_one_side_reads_the_segment() {
     let common = |id: u64| id.is_multiple_of(2).then(|| "common".to_owned());
     let fixture = Fixture::holding(
         (1..=4_000)
             .map(|id| {
+                let fifth = |of: u64, name: u64| match id % 5 {
+                    rest if rest == of => "fifth".to_owned(),
+                    _ => format!("name{name}"),
+                };
                 let item = Item {
-                    label: Some(format!("name{}", id % 500)),
+                    label: Some(fifth(0, id % 500)),
                     code: common(id),
-                    tag: Some(format!("name{}", id % 400)),
+                    tag: Some(fifth(1, id % 400)),
                 };
                 (id, item)
             })
@@ -488,6 +493,17 @@ fn an_or_with_a_common_value_on_one_side_reads_the_segment() {
         (
             "SELECT id, tag FROM items WHERE label = 'name7' OR code = 'common' ORDER BY id",
             (|id| id % 2 == 0 || id % 500 == 7) as fn(u64) -> bool,
+            false,
+        ),
+        // A fifth of the rows by either side is worth it, two are not.
+        (
+            "SELECT id, code FROM items WHERE label = 'fifth' OR tag = 'name9' ORDER BY id",
+            |id| id % 5 == 0 || id % 400 == 9,
+            true,
+        ),
+        (
+            "SELECT id, code FROM items WHERE label = 'fifth' OR tag = 'fifth' ORDER BY id",
+            |id| id % 5 < 2,
             false,
         ),
         (
