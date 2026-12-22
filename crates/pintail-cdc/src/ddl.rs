@@ -47,10 +47,21 @@ pub(crate) enum AlterKind {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DdlAction {
-    Alter { table: String, kind: AlterKind },
-    Truncate { table: String },
-    Drop { table: String },
-    Create { table: String },
+    Alter {
+        table: String,
+        kind: AlterKind,
+    },
+    Truncate {
+        table: String,
+    },
+    Drop {
+        table: String,
+    },
+    Create {
+        table: String,
+    },
+    /// The mirrored database dropped: each of its tables.
+    DropDatabase,
 }
 
 /// Where an `ADD COLUMN` puts its column.
@@ -1376,85 +1387,103 @@ pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, Cd
     Ok(parsed)
 }
 
-/// Objects a schema statement can name that hold no mirrored rows.
-const OBJECTS_WITHOUT_ROWS: &[&str] = &[
-    "DATABASE",
-    "SCHEMA",
-    "USER",
-    "ROLE",
-    "VIEW",
-    "TRIGGER",
-    "FUNCTION",
-    "PROCEDURE",
-    "EVENT",
-    "SERVER",
-    "TABLESPACE",
-    "LOGFILE",
-    "RESOURCE",
-    "SPATIAL",
-    "INSTANCE",
-    "SEQUENCE",
-    "PACKAGE",
-    "TEMPORARY",
-];
-
 /// A statement opening with CREATE, ALTER, DROP, RENAME or TRUNCATE that is
-/// none of the table statements read above. One about an object without
-/// rows, or a temporary table, changes nothing mirrored; an index statement
-/// is read as one on the table it names. Anything else is not read: the
-/// caller logs it and copies again every mirrored table it names.
+/// none of the table statements read above. Only a table statement in the
+/// mirrored database can change mirrored rows: one not read is an error, and
+/// the caller copies again every mirrored table it names. A DROP of the
+/// mirrored database drops each of its tables. Anything else - an index, a
+/// view, a trigger, a routine, a user, a temporary table, or a kind not
+/// known here - changes nothing; a kind not known is logged once.
 fn other_schema_statement(
     statement: &str,
     normalized: &str,
     database: &str,
 ) -> Result<ParsedDdl, CdcError> {
     let words = normalized
-        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .split(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '`'))
+        })
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>();
-    if !words
+    let Some(verb) = words
         .first()
-        .is_some_and(|verb| ["CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE"].contains(verb))
-    {
+        .filter(|verb| ["CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE"].contains(verb))
+    else {
         return Ok(ParsedDdl::default());
-    }
-    // The object named after the verb and its modifiers.
-    let object = words
+    };
+    // The object, after the modifiers a table statement can carry.
+    let mut rest = words[1..]
         .iter()
-        .skip(1)
-        .take(8)
-        .find(|word| {
-            OBJECTS_WITHOUT_ROWS.contains(word) || matches!(**word, "INDEX" | "TABLE" | "TABLES")
-        })
-        .copied();
+        .copied()
+        .skip_while(|word| matches!(*word, "OR" | "REPLACE" | "ONLINE" | "IGNORE"));
+    let object = rest.next().unwrap_or_default();
+    let name = || {
+        rest.clone()
+            .find(|word| !matches!(*word, "IF" | "NOT" | "EXISTS"))
+            .map(|name| name.replace('`', ""))
+    };
+    let elsewhere = |name: &str| {
+        name.rsplit_once('.')
+            .is_some_and(|(schema, _)| !schema.eq_ignore_ascii_case(database))
+    };
     match object {
-        Some("INDEX") => {
-            // `... INDEX name ON [schema.]table ...`
-            let table = statement
-                .split_whitespace()
-                .skip_while(|word| !word.eq_ignore_ascii_case("ON"))
-                .nth(1)
-                .map(|name| name.split('(').next().unwrap_or(name).trim_end_matches(';'));
-            let Some(table) = table else {
-                return Err(CdcError::Ddl(format!("statement not read: {statement}")));
-            };
-            let (schema, table) = match table.rsplit_once('.') {
-                Some((schema, table)) => (Some(schema.trim_matches('`')), table),
-                None => (None, table),
-            };
-            if schema.is_some_and(|schema| !schema.eq_ignore_ascii_case(database)) {
-                return Ok(ParsedDdl::default());
-            }
+        "TABLE" | "TABLES" if !name().is_some_and(|name| elsewhere(&name)) => {
+            Err(CdcError::Ddl(format!("statement not read: {statement}")))
+        }
+        "DATABASE" | "SCHEMA"
+            if *verb == "DROP"
+                && name().is_some_and(|name| name.eq_ignore_ascii_case(database)) =>
+        {
             Ok(ParsedDdl {
-                actions: vec![DdlAction::Alter {
-                    table: table.trim_matches('`').to_owned(),
-                    kind: AlterKind::IndexOnly,
-                }],
-                names_tracked_schema: schema.is_some(),
+                actions: vec![DdlAction::DropDatabase],
+                names_tracked_schema: true,
             })
         }
-        Some(object) if OBJECTS_WITHOUT_ROWS.contains(&object) => Ok(ParsedDdl::default()),
-        _ => Err(CdcError::Ddl(format!("statement not read: {statement}"))),
+        _ => {
+            note_kind_not_read(verb, object);
+            Ok(ParsedDdl::default())
+        }
+    }
+}
+
+/// Logs a kind of schema statement that changes nothing mirrored and is
+/// not one of those known to, once per process.
+fn note_kind_not_read(verb: &str, object: &str) {
+    const KNOWN: &[&str] = &[
+        "TABLE",
+        "TEMPORARY",
+        "INDEX",
+        "UNIQUE",
+        "FULLTEXT",
+        "SPATIAL",
+        "VIEW",
+        "TRIGGER",
+        "FUNCTION",
+        "PROCEDURE",
+        "EVENT",
+        "USER",
+        "ROLE",
+        "DATABASE",
+        "SCHEMA",
+        "SERVER",
+        "TABLESPACE",
+        "LOGFILE",
+        "RESOURCE",
+        "INSTANCE",
+        "SEQUENCE",
+        "PACKAGE",
+        "DEFINER",
+        "ALGORITHM",
+        "SQL",
+        "AGGREGATE",
+    ];
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let kind = format!("{verb} {object}");
+    if !KNOWN.contains(&object) && SEEN.lock().is_ok_and(|mut seen| seen.insert(kind.clone())) {
+        pintail_log::log_info!(
+            "cdc schema statement of a kind not read, taken to change nothing mirrored: {kind}"
+        );
     }
 }
 
@@ -2303,35 +2332,38 @@ mod tests {
                 },
             ]
         );
-        // Index statements are read on the table they name.
+        // A DROP of the mirrored database drops each of its tables.
+        for ddl in ["DROP DATABASE app", "DROP SCHEMA IF EXISTS `app`"] {
+            assert_eq!(
+                parse_ddl(ddl, "app").unwrap().actions,
+                vec![DdlAction::DropDatabase],
+                "{ddl}"
+            );
+        }
+        // Nothing mirrored changes: indexes, objects without rows, temporary
+        // tables, another database, and kinds not known.
         for ddl in [
             "CREATE INDEX ix ON events (note)",
             "CREATE UNIQUE INDEX ix ON events(note)",
             "DROP INDEX ix ON app.events",
-        ] {
-            assert_eq!(
-                parse_ddl(ddl, "app").unwrap().actions,
-                vec![DdlAction::Alter {
-                    table: "events".to_owned(),
-                    kind: AlterKind::IndexOnly,
-                }],
-                "{ddl}"
-            );
-        }
-        // Objects without mirrored rows, and temporary tables.
-        for ddl in [
             "CREATE VIEW v AS SELECT 1",
             "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `v` AS select `events`.`id` AS `id` from `events`",
             "CREATE DEFINER=`app`@`%` TRIGGER t BEFORE INSERT ON events FOR EACH ROW SET @x = 1",
             "DROP TEMPORARY TABLE IF EXISTS scratch",
             "CREATE USER 'u'@'%'",
-            "ALTER DATABASE app CHARACTER SET utf8mb4",
+            "DROP DATABASE other",
             "DROP PROCEDURE p",
+            "CREATE STUFF events (id INT)",
+            "ALTER STUFF events",
         ] {
             assert_eq!(parse_ddl(ddl, "app").unwrap().actions, vec![], "{ddl}");
         }
-        // Anything else is not read, so the tables it names are copied.
-        for ddl in ["CREATE STUFF events (id INT)", "ALTER STUFF events"] {
+        // A table statement not read: the tables it names are copied.
+        for ddl in [
+            "ALTER TABLE events FROB",
+            "CREATE OR REPLACE TABLE x LIKE y COMPRESS",
+        ] {
             assert!(parse_ddl(ddl, "app").is_err(), "{ddl}");
         }
     }

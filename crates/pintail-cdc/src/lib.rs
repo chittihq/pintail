@@ -2262,6 +2262,14 @@ async fn apply_ddl_actions(
         .unwrap_or(0);
     while let Some(action) = queue.pop_front() {
         match action {
+            // Each table the database held, as a DROP of it.
+            DdlAction::DropDatabase => {
+                for table in target_indexes.keys() {
+                    queue.push_back(DdlAction::Drop {
+                        table: table.clone(),
+                    });
+                }
+            }
             DdlAction::Alter {
                 table,
                 kind: AlterKind::AddOrDropColumns { .. },
@@ -3441,6 +3449,13 @@ fn created_table_name(statement: &str, database: &str) -> Option<String> {
         return None;
     }
     let mut next = word(&mut rest)?;
+    // MariaDB's CREATE OR REPLACE makes a table as a CREATE does.
+    if next.eq_ignore_ascii_case("or") {
+        if !word(&mut rest)?.eq_ignore_ascii_case("replace") {
+            return None;
+        }
+        next = word(&mut rest)?;
+    }
     if next.eq_ignore_ascii_case("temporary") {
         return None;
     }
