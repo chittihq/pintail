@@ -88,6 +88,31 @@ async function quietAcrossRenumbering(ctx: Context) {
   ctx.noDiagnostic(/cdc\.resnapshot/)
 }
 
+/** The stream stands before a TRUNCATE and the rows after it, the copy behind them, and the same process goes on. */
+async function truncatedBeforeTheCopy(ctx: Context, form: 'resync' | 'partial-snapshot') {
+  const truncated = `TRUNCATE TABLE refilled; INSERT INTO refilled VALUES ${Array.from({ length: 100 }, (_, i) => `(${1000 + i},'after')`).join(',')}`
+  const generation = ctx.restartCount
+  // The copy waits for the lock before it captures its position, and holds
+  // the slot meanwhile: no cycle reads what is written under it.
+  await ctx.sql('LOCK TABLES refilled WRITE')
+  await post(ctx, '/tables/refilled/resync')
+  if (form === 'partial-snapshot') {
+    // That copy gives up on the lock and leaves the table owed; so does each
+    // repair of it, until the snapshot has the slot.
+    await until('the copy gave up', async () => ctx.logLines(/snapshot table (failed|deferred) .*table=refilled /).length > 0)
+    const known = ctx.events.length
+    await until('a partial snapshot has the slot', async () => {
+      await operatorApi(ctx, `${ctx.path}/snapshot`, { method: 'POST', body: { force: false } }).catch(() => {})
+      return ctx.events.slice(known).some(event => /snapshot\.partial_copy/.test(event))
+    })
+  }
+  await ctx.sql(`${truncated}; UNLOCK TABLES`)
+  await settled(ctx, 'after-the-truncate')
+  ctx.check('refilled:every-row', (await ctx.replicaRows('SELECT id FROM refilled')).length === 100)
+  ctx.check('refilled:same-process', ctx.alive && ctx.restartCount === generation)
+  if (form === 'partial-snapshot') ctx.check('refilled:by-a-partial-snapshot', ctx.events.some(event => /snapshot\.partial_copy/.test(event)))
+}
+
 const seeded = (sql: string) => async (ctx: Context) => { await seedStandard(ctx); await ctx.sql(sql) }
 export const fenceScenarios: Scenario[] = [
   ...['cdc.rename.after_metadata@1', 'cdc.rename.after_metadata@2', 'cdc.rename.after_metadata@3', 'cdc.rename.after_directory@1', 'cdc.rename.after_directory@2', 'cdc.ddl.before_checkpoint'].map(site => ({
@@ -100,6 +125,9 @@ export const fenceScenarios: Scenario[] = [
   })),
   ...(['resync', 'backup'] as const).map(action => ({ slug: `new-table-copy-cancelled-by-${action}`, area: 'operator' as const, proxy: true,
     promise: 'crates/pintail-cdc/src/lib.rs: a new table never goes on from an earlier copy', run: (ctx: Context) => newTableCancelled(ctx, action) })),
+  ...(['resync', 'partial-snapshot'] as const).map(form => ({ slug: `truncated-before-a-${form}`, area: 'operator' as const,
+    promise: 'crates/pintail-cdc/src/lib.rs: a statement the copy was made after is not applied to it',
+    seed: seeded("CREATE TABLE refilled(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO refilled VALUES(1,'before'),(2,'before')"), run: (ctx: Context) => truncatedBeforeTheCopy(ctx, form) })),
   { slug: 'recopy-altered-before-its-lock', area: 'schema', proxy: true, promise: 'crates/pintail-snapshot/src/lib.rs: a copy is of the table that was probed',
     seed: seeded("CREATE TABLE graded(id BIGINT,slot INT,grade ENUM('p','q') NOT NULL,a INT,b INT,PRIMARY KEY(id)); INSERT INTO graded VALUES(1,1,'p',1,2),(2,1,'q',3,4)"), run: alteredBeforeTheLock },
   { slug: 'names-rotated-while-down', area: 'schema', seed: seeded(pair), promise: 'crates/pintail-cdc/src/fence.rs: a copy belongs to a name, and holds what the source did to that name', run: rotatedWhileDown },

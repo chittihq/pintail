@@ -721,3 +721,97 @@ async fn a_full_recopy_inside_a_cycle_keeps_each_tables_rows_its_own() {
     mirror.assert_exact("omega");
     mirror.assert_exact("beta");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_truncate_the_copy_was_made_after_does_not_empty_it() {
+    let mirror = Mirror::of(
+        "CREATE TABLE keyed (id INT PRIMARY KEY, v INT); INSERT INTO keyed VALUES (1,1),(2,2);\
+         CREATE TABLE keyless (v INT); INSERT INTO keyless VALUES (1),(2);\
+         CREATE TABLE busy (id INT PRIMARY KEY); FLUSH BINARY LOGS; FLUSH BINARY LOGS;",
+    )
+    .await;
+    let numbers = |from: u32| {
+        (from..from + 100)
+            .map(|number| number.to_string())
+            .collect::<Vec<_>>()
+    };
+    for (round, (tables, renumbered)) in [
+        (vec!["keyed"], false),
+        (vec!["keyed", "keyless"], false),
+        (vec!["keyed"], true),
+        (vec!["keyed", "keyless"], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The stream is caught up, and then falls behind.
+        mirror.cycle().await;
+        let applied = mirror.checkpoint().gtid_set.expect("a GTID set");
+        let from = u32::try_from(round).expect("round") * 1000 + 10;
+        let keyed = numbers(from)
+            .iter()
+            .map(|number| format!("({number},{number})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let keyless = format!("({})", numbers(from).join("),("));
+        let statements = [
+            "TRUNCATE TABLE keyed".to_owned(),
+            format!("INSERT INTO keyed VALUES {keyed}"),
+            "TRUNCATE TABLE keyless".to_owned(),
+            format!("INSERT INTO keyless VALUES {keyless}"),
+        ];
+        mirror.source(&format!("{};", statements.join("; ")));
+        // One table, as a resync copies it, or several in one copy, as a
+        // partial snapshot does.
+        let now = mirror.probe().await;
+        if let [table] = tables[..] {
+            mirror.recopy(&now, table).await.expect("resync");
+        } else {
+            for table in &tables {
+                mirror
+                    .metadata()
+                    .supersede_table_generation(DATABASE_ID, table, false)
+                    .expect("the old copy goes");
+            }
+            mirror.copy(&now, &tables).await.expect("partial copy");
+        }
+        if renumbered {
+            // Another server, with the same transactions in files of its own.
+            let missing = mirror
+                .source(&format!(
+                    "SELECT GTID_SUBTRACT(@@GLOBAL.gtid_executed, '{applied}');"
+                ))
+                .trim()
+                .to_owned();
+            let (server, range) = missing.split_once(':').expect("transactions to come");
+            let first = range
+                .split('-')
+                .next()
+                .and_then(|first| first.parse::<usize>().ok())
+                .expect("the first of them");
+            assert_eq!(range, format!("{first}-{}", first + statements.len() - 1));
+            mirror.source(&format!(
+                "RESET BINARY LOGS AND GTIDS TO 1; SET GLOBAL gtid_purged = '{applied}';"
+            ));
+            for (offset, statement) in statements.iter().enumerate() {
+                mirror.source(&format!(
+                    "SET gtid_next = '{server}:{}'; {statement}; SET gtid_next = 'AUTOMATIC';",
+                    first + offset
+                ));
+            }
+        }
+        mirror.source(&format!(
+            "INSERT INTO keyed VALUES ({0},0); INSERT INTO keyless VALUES ({0}); \
+             INSERT INTO busy VALUES ({0});",
+            from + 500
+        ));
+        mirror.cycle().await;
+        for table in ["keyed", "keyless", "busy"] {
+            mirror.assert_exact(table);
+        }
+        assert_eq!(mirror.mirrored("keyed").len(), 101, "round {round}");
+        assert_eq!(mirror.mirrored("keyless").len(), 101, "round {round}");
+        assert_eq!(mirror.fence("keyed"), None);
+    }
+}
