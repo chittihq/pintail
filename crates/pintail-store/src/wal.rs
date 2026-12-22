@@ -31,6 +31,10 @@ const COMMIT_TABLE_SENTINEL: u64 = u64::MAX;
 pub(crate) struct Wal {
     file: File,
     sync_policy: WalSync,
+    /// Records may be in the log that the disk does not have: set by a write,
+    /// and by an open that finds any, since the process that wrote them may
+    /// have ended before it synchronized them.
+    unsynced: bool,
     #[cfg(test)]
     fail_append_after_bytes: Option<usize>,
 }
@@ -94,12 +98,14 @@ impl Wal {
         }
 
         let recovery = recover(&mut file, true)?;
-        file.seek(SeekFrom::End(0))
+        let end = file
+            .seek(SeekFrom::End(0))
             .map_err(|error| StoreError::io("seek to WAL end", error))?;
         Ok((
             Self {
                 file,
                 sync_policy,
+                unsynced: end > HEADER_LENGTH as u64,
                 #[cfg(test)]
                 fail_append_after_bytes: None,
             },
@@ -141,6 +147,7 @@ impl Wal {
             .file
             .seek(SeekFrom::End(0))
             .map_err(|error| StoreError::io("seek to WAL end", error))?;
+        self.unsynced = true;
         #[cfg(test)]
         let write_result = if let Some(remaining) = self.fail_append_after_bytes.take() {
             write_record(
@@ -222,7 +229,9 @@ impl Wal {
     pub(crate) fn sync_force(&mut self) -> Result<(), StoreError> {
         self.file
             .sync_data()
-            .map_err(|error| StoreError::io("sync WAL commit", error))
+            .map_err(|error| StoreError::io("sync WAL commit", error))?;
+        self.unsynced = false;
+        Ok(())
     }
 
     /// Truncates the log to `offset`, discarding uncommitted tail records.
@@ -242,8 +251,14 @@ impl Wal {
             self.file
                 .sync_data()
                 .map_err(|error| StoreError::io("sync WAL", error))?;
+            self.unsynced = false;
         }
         Ok(())
+    }
+
+    /// Whether the log may hold records the disk does not.
+    pub(crate) const fn has_unsynced(&self) -> bool {
+        self.unsynced
     }
 
     pub(crate) fn reset(&mut self) -> Result<(), StoreError> {
@@ -251,6 +266,7 @@ impl Wal {
             .set_len(HEADER_LENGTH as u64)
             .and_then(|()| self.file.seek(SeekFrom::Start(HEADER_LENGTH as u64)))
             .map_err(|error| StoreError::io("truncate flushed WAL", error))?;
+        self.unsynced = false;
         if self.sync_policy != WalSync::Off {
             self.file
                 .sync_all()

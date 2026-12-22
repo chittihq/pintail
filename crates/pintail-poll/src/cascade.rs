@@ -49,7 +49,7 @@ use pintail_types::{KeyMode, PrimaryKey};
 use crate::{
     CdcReconcileOutcome, CdcReconcileResult, MEMBERSHIP_BATCH, PollError, PollTarget,
     ProjectedChunks, column_ids_named, column_membership_condition, decode_row, fetch_rows_page,
-    key_at, reconcile_cdc_target, repair_candidates,
+    key_at, make_durable, reconcile_cdc_target, repair_candidates,
 };
 
 /// A replica table as the planning half of a cascade pass reads it.
@@ -831,9 +831,7 @@ async fn apply_table(
                 }
             }
             let ingested = refreshed + inserted;
-            if ingested > 0 || tombstoned > 0 {
-                target.store.checkpoint()?;
-            }
+            make_durable(&mut target.store)?;
             // A targeted pass reads the table only when it sweeps; otherwise
             // the count the last full read found stands.
             let rows = if planned.rows_scanned > 0 {

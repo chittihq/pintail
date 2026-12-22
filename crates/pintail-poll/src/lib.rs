@@ -715,10 +715,8 @@ async fn reconcile_cdc_target(
         .await?
     };
     // Whatever was counted: a comparison by lookup also writes rows it found
-    // unchanged at first and changed when it verified their keys. They are
-    // on disk before the reconciliation is recorded as done, or a machine
-    // that fails in between would leave them stale until the next one.
-    target.store.checkpoint()?;
+    // unchanged at first and changed when it verified their keys.
+    make_durable(&mut target.store)?;
     metadata.commit_cdc_reconciliation(
         database_id,
         &target.source.name,
@@ -1154,8 +1152,11 @@ async fn poll_table(
             action: "recovery failpoint".to_owned(),
             source,
         })?;
-        target.store.checkpoint()?;
     }
+    // Not only after a cycle that wrote: the rows one that failed left in
+    // the log are found unchanged by the next, which records the cursor past
+    // them.
+    make_durable(&mut target.store)?;
     pintail_failpoint::hit("poll.before_state_commit").map_err(|source| StoreError::Io {
         action: "recovery failpoint".to_owned(),
         source,
@@ -1337,6 +1338,17 @@ fn next_poll_version(committed: u64, store: &TableStore) -> Result<u64, PollErro
                     .to_owned(),
             )
         })
+}
+
+/// Puts the rows a table's log holds on disk. The control plane synchronizes
+/// what it records by itself, so this comes before recording that a table
+/// was read or repaired: a machine that fails in between would otherwise
+/// come back with the record and without the rows.
+fn make_durable(store: &mut TableStore) -> Result<(), PollError> {
+    if store.has_unsynced_rows() {
+        store.checkpoint()?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2080,6 +2092,23 @@ mod tests {
         assert_eq!(super::next_poll_version(7, &store).unwrap(), 9);
         assert_eq!(super::next_poll_version(8, &store).unwrap(), 9);
         assert_eq!(super::next_poll_version(11, &store).unwrap(), 12);
+    }
+
+    /// The rows a failed cycle left in the log are not known to be on disk
+    /// after a restart, and are once made durable.
+    #[test]
+    fn rows_an_earlier_cycle_left_in_the_log_are_made_durable() {
+        let directory = tempfile::tempdir().expect("temp store directory");
+        drop(store_at(directory.path(), 8));
+        let mut store = TableStore::open(
+            directory.path(),
+            note_table().table_schema().expect("schema"),
+            StoreOptions::default(),
+        )
+        .expect("reopen");
+        assert!(store.has_unsynced_rows());
+        super::make_durable(&mut store).expect("sync");
+        assert!(!store.has_unsynced_rows());
     }
 
     /// A row read twice in one cycle, changed and changed back in between:

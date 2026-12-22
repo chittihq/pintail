@@ -391,6 +391,40 @@ async fn polling_crud_delete_repair_unique_reuse_cascade_and_noop_storage() {
         targets = idle.targets;
     }
     assert_eq!(table_storage_bytes(workspace.path()), before);
+
+    // Rows in the log that no cycle synchronized, as one that failed after
+    // storing them leaves behind: a cycle that finds nothing changed still
+    // has them on disk before it records the table as read.
+    targets = targets
+        .into_iter()
+        .map(|target| {
+            let source = target.source().clone();
+            let directory = target.store().directory().to_path_buf();
+            let schema = target.store().schema().clone();
+            drop(target);
+            let store = TableStore::open(directory, schema, StoreOptions::default())
+                .expect("reopen polled table");
+            PollTarget::new(source, store).expect("poll target")
+        })
+        .collect::<Vec<_>>();
+    let left = |targets: &[PollTarget]| {
+        targets
+            .iter()
+            .filter(|target| target.store().has_unsynced_rows())
+            .count()
+    };
+    assert!(left(&targets) > 0, "no table has rows in its log");
+    let synced = run_poll_cycle(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        options(false),
+    )
+    .await
+    .expect("idle cycle after a restart");
+    assert_eq!(left(&synced.targets), 0);
     pool.disconnect().await.expect("disconnect polling source");
 }
 

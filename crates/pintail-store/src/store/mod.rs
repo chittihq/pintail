@@ -1449,6 +1449,14 @@ impl TableStore {
         self.wal.sync()
     }
 
+    /// Whether [`Self::checkpoint`] has something to do: rows of this table
+    /// may be in its log and not on disk. Rows found in the log at open
+    /// count, whoever wrote them may have ended before it synchronized them.
+    #[must_use]
+    pub const fn has_unsynced_rows(&self) -> bool {
+        self.wal.has_unsynced()
+    }
+
     /// Publishes a compatible metadata-only schema evolution.
     ///
     /// Existing rows are flushed first. Segment readers then project columns
