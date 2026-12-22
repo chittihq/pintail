@@ -1069,6 +1069,9 @@ stays readable as a list of things to fix.
   manifest.
 - Restore is side-by-side and detached. It does not recover or expose the
   encrypted source DSN and never overwrites an active replica.
+- With 4 GB of memory and many concurrent clients, statements can time out or
+  be refused while a backlog is merged. Memory used by queries and log replay
+  is not fully counted against the query budget.
 - Recovery events are info level: with `PINTAIL_LOG=warn` or `error` they are
   not sent to Sentry, so a source outage that ended still looks open there.
 - A Sentry event counts as sent once it is handed to the exporter. One lost

@@ -89,6 +89,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- After an outage, merging a table's backlog no longer holds a block of every
+  segment in memory at once; only segments whose keys overlap are open
+  together. With 32 clients and a large backlog, that had the server killed
+  at 4 GB.
 - A background merge no longer brings back an older or deleted row when two
   writes of a row carry the same version, which polled tables and repairs
   could produce. A polled cycle after a failed one no longer reuses its
