@@ -1286,7 +1286,11 @@ async fn statements_are_read_however_the_servers_log_them() {
              CREATE TABLE parted (id INT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 2; INSERT INTO parted VALUES (1),(2);\
              CREATE TABLE emptied (id INT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 2; INSERT INTO emptied VALUES (1),(2);\
              CREATE TABLE same_name (id INT PRIMARY KEY); INSERT INTO same_name VALUES (1);\
-             CREATE DATABASE other; CREATE TABLE other.same_name (id INT PRIMARY KEY);",
+             CREATE TABLE swapped (id INT PRIMARY KEY); INSERT INTO swapped VALUES (1);\
+             CREATE TABLE waited (id INT PRIMARY KEY); INSERT INTO waited VALUES (1);\
+             CREATE DATABASE other; CREATE TABLE other.same_name (id INT PRIMARY KEY);\
+             CREATE TABLE other.parted_x (id INT PRIMARY KEY) PARTITION BY RANGE (id) \
+               (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE);",
         )
         .await;
         let mariadb = client == "mariadb";
@@ -1299,11 +1303,21 @@ async fn statements_are_read_however_the_servers_log_them() {
              ALTER TABLE parted ANALYZE PARTITION p0, p1;\
              ALTER TABLE emptied TRUNCATE PARTITION p0;\
              USE other; ALTER TABLE same_name PARTITION BY HASH(id) PARTITIONS 2; TRUNCATE same_name; USE app;\
+             ALTER TABLE other.parted_x EXCHANGE PARTITION p0 WITH TABLE app.swapped;\
+             CREATE VIEW vt AS SELECT TRUNCATE(v, 2) AS t FROM indexed;\
+             CREATE TRIGGER tq BEFORE INSERT ON quoted FOR EACH ROW SET NEW.id = TRUNCATE(NEW.id, 0);\
+             {}\
+             INSERT INTO waited_b VALUES (2);\
              INSERT INTO same_name VALUES (2); INSERT INTO parted VALUES (3); INSERT INTO indexed VALUES (2,2);",
             if mariadb {
                 "SET STATEMENT max_statement_time=60 FOR TRUNCATE TABLE set_for; INSERT INTO set_for VALUES (5);"
             } else {
                 "TRUNCATE TABLE set_for; INSERT INTO set_for VALUES (5);"
+            },
+            if mariadb {
+                "RENAME TABLE waited WAIT 5 TO waited_b;"
+            } else {
+                "RENAME TABLES waited TO waited_b;"
             }
         ));
         mirror.cycle().await;
@@ -1314,12 +1328,14 @@ async fn statements_are_read_however_the_servers_log_them() {
             "indexed",
             "parted",
             "same_name",
+            "waited_b",
         ] {
             mirror.assert_exact(table);
         }
-        // The key a keyless table was read by is gone, and a partition's
-        // rows with it: each is copied again.
-        for table in ["ukeyed", "emptied"] {
+        // The key a keyless table was read by is gone, a partition's rows
+        // with it, and a table's rows exchanged with another database's
+        // partition: each is copied again.
+        for table in ["ukeyed", "emptied", "swapped"] {
             assert!(
                 mirror.flagged(table),
                 "{label}: {table} {:?}",
@@ -1504,4 +1520,96 @@ async fn a_table_renamed_in_from_another_database_takes_the_name() {
         mirror.states()
     );
     mirror.assert_exact("report");
+}
+
+/// The rename of a table set aside as one the source lacks, read while no
+/// table is open, does not stop the stream: there is nothing of it to move.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn the_rename_of_a_retired_table_with_no_table_open_is_passed() {
+    let mirror = Mirror::of("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);").await;
+    mirror
+        .metadata()
+        .mark_table_orphaned(DATABASE_ID, "t", pintail_meta::SOURCE_LACKS_TABLE, NOW)
+        .expect("retire");
+    mirror.source("RENAME TABLE t TO t_v2; INSERT INTO t_v2 VALUES (2);");
+    assert!(mirror.open().1.is_empty());
+    for _ in 0..2 {
+        let (report, targets) = mirror.open();
+        run_cdc(
+            &mirror.pool,
+            &mirror.metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            CdcOptions {
+                blocking: false,
+                new_table_includes: ["t".to_owned()].into(),
+                new_table_root: Some(mirror.root.clone()),
+                ..CdcOptions::default()
+            },
+        )
+        .await
+        .expect("the stream goes past the rename");
+    }
+}
+
+/// A name the mirror followed stays followed when a table is renamed in
+/// under it, whatever the rules for new tables say: beside a rename of the
+/// table that had it, and after a run that died between setting that table
+/// aside and copying the new one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_followed_name_stays_followed_when_a_table_is_renamed_in() {
+    const PUBLISH: &str = "RENAME TABLE app.report TO archive.report, staging.report TO app.report";
+    for (case, statement) in [
+        (
+            "beside a rename here",
+            "RENAME TABLE app.report TO app.report_old, staging.report TO app.report",
+        ),
+        ("after a death", PUBLISH),
+    ] {
+        let mirror = Mirror::of(
+            "CREATE TABLE report (id INT PRIMARY KEY, v VARCHAR(20)); INSERT INTO report VALUES (1,'old');\
+             CREATE TABLE anchor (id INT PRIMARY KEY);\
+             CREATE DATABASE staging; CREATE DATABASE archive;\
+             CREATE TABLE staging.report (id INT PRIMARY KEY, v VARCHAR(20));\
+             INSERT INTO staging.report VALUES (1,'new'),(2,'new');",
+        )
+        .await;
+        if statement == PUBLISH {
+            // What the run that died left: the table set aside by this
+            // statement, the one renamed in not yet copied.
+            mirror
+                .metadata()
+                .mark_table_orphaned(DATABASE_ID, "report", PUBLISH, NOW)
+                .expect("set aside");
+        }
+        mirror.source(&format!(
+            "{statement}; INSERT INTO report VALUES (3,'after');"
+        ));
+        let (report, targets) = mirror.open();
+        run_cdc(
+            &mirror.pool,
+            &mirror.metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            CdcOptions {
+                blocking: false,
+                auto_include_new_tables: false,
+                new_table_root: Some(mirror.root.clone()),
+                ..CdcOptions::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(
+            mirror.states().get("report").map(String::as_str),
+            Some("streaming"),
+            "{case}: {:?}",
+            mirror.states()
+        );
+        mirror.assert_exact("report");
+    }
 }
