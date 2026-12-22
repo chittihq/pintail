@@ -3171,7 +3171,9 @@ fn retire_table(
     blocked_targets.insert(index);
     target_indexes.remove(&name.to_ascii_lowercase());
     snapshot_fences.remove(&index);
-    drop_table(metadata, database_id, targets, &name)
+    drop_table(metadata, database_id, targets, &name)?;
+    // Gone from the stored probe as well, as a table a DROP took is.
+    forget_missed_table(metadata, database_id, &name)
 }
 
 /// Removes the row of a table that is mirrored but not followed - its copy
