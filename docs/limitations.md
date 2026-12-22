@@ -811,9 +811,6 @@ stays readable as a list of things to fix.
   every other table changes too: that repair counts as a reconciliation. The
   database does not read as caught up meanwhile, and the rows go with the next
   reconciliation once it stops.
-- A poll cycle that brings many changed versions of existing rows on a table
-  with wide rows is slow: each row is compared by reading a block of every
-  column. 15,000 rows of about 4.5 KB took more than a minute.
 - Polling cannot reproduce intermediate states that exist entirely between
   cycles. Hard deletes and updates below the saved cursor can remain stale
   until scheduled reconciliation; a secondary-UNIQUE collision can trigger
@@ -825,6 +822,29 @@ stays readable as a list of things to fix.
 - Cursor reconciliation materializes the full projected source rows and current
   replica rows in memory. Large cursor tables therefore need memory proportional
   to their row data during a full reconciliation.
+- After an upgrade from a release before 0.1.8 each polled table of a source
+  whose own time zone is not UTC, or whose character set is not utf8mb4, is
+  compared in full once. A table whose key has a text or other non-integer,
+  non-binary column, or a `TINYINT(1)` one, or that has a soft-delete column
+  set, is held in memory for it, and the tables after it wait. A database with
+  300,000 rows under a text key and as many in a second table took 11 s, and
+  942 MB of memory at its peak where the earlier release had taken 427 MB.
+- A `TINYINT(1)` column is read as a boolean, and a key with one is wrong for a
+  table that holds other numbers than 0 and 1 in it. Under change capture a
+  full comparison of such a table with more than 10,000 rows removes live rows
+  (of 40,000 rows with -1 and 0 in the key, 10,000 were left) or, with 2 in
+  the key, never ends: it holds the database's replication, and its memory
+  grows until the server no longer answers, by more than 5 GB in the first
+  minute. The operator's reconcile of the table starts one, and so does the
+  repair of a table below a cascading foreign key when it compares in full.
+  Copying the table again puts removed rows back. With negative numbers in the
+  key and more than 100,000 rows the table cannot be copied at all: it is
+  flagged for a resync that fails each time, and answers that it is still
+  being copied, never with wrong rows. Rows that differ only in such numbers
+  are one row here.
+- Under polling `caught_up` can read true for one cycle after a full
+  comparison although rows changed behind the page it was reading; the next
+  cycle brings them.
 - Source-key reconciliation materializes the full source and replica keysets in
   memory, so very large tables need memory proportional to their key inventory
   until a bloom-assisted or partitioned anti-join is implemented.
@@ -1181,6 +1201,13 @@ but may be wrong.
 - In file-position mode, which every MariaDB source uses, a failover to
   another server is not detected: positions from the two servers are compared
   as if they were one log, so `caught_up` can be claimed wrongly after one.
+
+- Every connection to a source is set to UTC and utf8mb4 and asked once whether
+  it is. A proxy that keeps those settings for a new connection and loses them
+  when a pooled one is reset is not noticed: TIMESTAMP values are then read in
+  the server's own time zone, and characters its default set lacks as `?`. One
+  that ignores the settings from the start is refused, with an error that
+  says what it answers instead.
 
 - A database with tables polled by a cursor reports `caught_up` only right
   after a reconciliation. Between two of them a deleted row can still be
