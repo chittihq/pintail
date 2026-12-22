@@ -697,3 +697,43 @@ async fn a_full_copy_that_cannot_reach_its_source_reports_an_outage() {
         "{kinds:?}"
     );
 }
+
+/// A cycle with no whole table reached its source, and that is all: the
+/// database mirrors nothing, and does not read as if it did.
+#[test]
+fn a_database_without_a_whole_table_does_not_read_as_live() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let path = directory.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&path).expect("metadata");
+    metadata
+        .upsert_database("db", "shop", b"secret", NOW)
+        .expect("database");
+    let cycle_ends = |expected: &str| {
+        metadata
+            .set_database_replication_state("db", "cdc", NOW)
+            .expect("a cycle ends");
+        assert_eq!(record(&metadata, "db").state, expected);
+        // As the stream does all the while.
+        metadata
+            .upsert_snapshot_checkpoint("db", "gtid", Some("a:1-5"), None, None, NOW)
+            .expect("position");
+        let position = metadata.snapshot_checkpoint("db").expect("read");
+        MetaStore::open(&path)
+            .expect("the stream's own")
+            .commit_cdc_checkpoint("db", &position.expect("position"), &[], NOW)
+            .expect("a checkpoint");
+        assert_eq!(record(&metadata, "db").state, expected);
+    };
+    for name in ["baskets", "basket_lines"] {
+        metadata
+            .upsert_snapshot_table("db", name, None, None)
+            .expect("register");
+    }
+    metadata.set_database_mode("db", "cdc", NOW).expect("mode");
+    metadata.abandon_table_copies("db", "failed").expect("flag");
+    cycle_ends("error");
+    metadata
+        .finish_table_resnapshot("db", "baskets", "streaming")
+        .expect("one is whole");
+    cycle_ends("streaming");
+}

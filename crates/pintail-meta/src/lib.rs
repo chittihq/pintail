@@ -491,6 +491,13 @@ fn queue_cascade_keys(
     Ok(())
 }
 
+/// Of the database `?1`: every table waits for its copy. Whatever reached the
+/// source then mirrors nothing, and the database is not live.
+pub(crate) const NO_WHOLE_TABLE: &str = "\
+    EXISTS (SELECT 1 FROM tables WHERE db_id = ?1 AND state = 'needs_resync') \
+    AND NOT EXISTS (SELECT 1 FROM tables \
+      WHERE db_id = ?1 AND state != 'excluded' AND copy_complete = 1)";
+
 /// The row versions a CDC apply is writing past the durable checkpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CdcApplyIntent {
@@ -1639,8 +1646,11 @@ impl MetaStore {
         // lands after a cdc-to-polling switch must not flip the mode back.
         transaction
             .execute(
-                "UPDATE databases SET state = 'streaming', effective_mode = 'cdc', \
-                   updated_at = ?2 WHERE id = ?1 AND mode IN ('cdc', 'auto')",
+                &format!(
+                    "UPDATE databases SET effective_mode = 'cdc', updated_at = ?2, \
+                       state = CASE WHEN {NO_WHOLE_TABLE} THEN 'error' ELSE 'streaming' END \
+                     WHERE id = ?1 AND mode IN ('cdc', 'auto')"
+                ),
                 (database_id, now),
             )
             .context("failed to mark database streaming")?;

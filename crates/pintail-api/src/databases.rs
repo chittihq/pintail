@@ -114,8 +114,14 @@ fn included_keyless_tables(
         .tables
         .iter()
         .filter(|table| {
-            (include.is_empty() || include.iter().any(|name| name == &table.name))
-                && !exclude.iter().any(|name| name == &table.name)
+            // As the copy selects them: without regard to case.
+            let named = |names: &[String]| {
+                names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&table.name))
+            };
+            (include.is_empty() || named(include))
+                && !named(exclude)
                 && table.key.mode == pintail_types::KeyMode::AppendRowId
         })
         .map(|table| table.name.clone())
@@ -811,5 +817,23 @@ mod recovery_tests {
         // What was finished before the stop is left alone.
         let refused = execute(&state, "db_one", insert).expect_err("the row is there");
         assert_eq!(refused.mysql_code(), 1062);
+    }
+}
+
+#[cfg(test)]
+mod reject_tests {
+    /// The copy selects tables without regard to case, so the refusal does too.
+    #[test]
+    fn a_keyless_table_is_refused_by_any_spelling_of_its_name() {
+        let mut report = crate::supervisor::baskets("CASCADE");
+        for table in &mut report.tables {
+            table.key.mode = pintail_types::KeyMode::AppendRowId;
+        }
+        let found = |include: &[&str], exclude: &[&str]| {
+            let list = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+            super::included_keyless_tables(&report, &list(include), &list(exclude))
+        };
+        assert_eq!(found(&["BASKETS"], &[]), ["baskets"]);
+        assert_eq!(found(&[], &["Baskets", "Basket_Lines"]), [""; 0]);
     }
 }

@@ -1316,8 +1316,12 @@ impl MetaStore {
         // the newer request wins and this completion is dropped.
         let changed = transaction
             .execute(
-                "UPDATE databases SET effective_mode = ?2, state = ?3, updated_at = ?4 \
-                 WHERE id = ?1 AND mode IN (?2, 'auto')",
+                &format!(
+                    "UPDATE databases SET effective_mode = ?2, updated_at = ?4, \
+                       state = CASE WHEN {} THEN 'error' ELSE ?3 END \
+                     WHERE id = ?1 AND mode IN (?2, 'auto')",
+                    crate::NO_WHOLE_TABLE
+                ),
                 (id, effective_mode, database_state, now),
             )
             .context("failed to update database replication state")?;
