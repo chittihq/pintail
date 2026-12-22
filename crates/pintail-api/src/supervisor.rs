@@ -863,16 +863,9 @@ async fn run_cycle(
             }
             let result = match streamed {
                 Ok(mut outcome) => {
-                    // A stream that has read to the end of the source's log is
-                    // past every copy made before this cycle, whatever their
-                    // places are called in it. Not past one it made itself:
-                    // the end may have been asked for before that.
-                    if outcome.stream.watermark == Watermark::Reached {
-                        let metadata = MetaStore::open(&metadata_path).map_err(display)?;
-                        for hold in &held_before {
-                            metadata.release_cascade_hold(hold).map_err(display)?;
-                        }
-                    }
+                    let metadata = MetaStore::open(&metadata_path).map_err(display)?;
+                    end_holds(&metadata, &held_before, outcome.stream.watermark)?;
+                    drop(metadata);
                     // Leave little for the next cycle's open to replay. A
                     // waiting operator is not made to wait for it: the cycle
                     // after theirs settles the same rows.
@@ -1439,6 +1432,23 @@ fn cascade_targeted(report: &ProbeReport, table: &str) -> bool {
                         })
                 })
         })
+}
+
+/// Ends the holds a cycle found when it began, if it has read to the end of
+/// the source's log: that is past every copy made before it, whatever their
+/// places are called there. Not past one it made itself, whose hold is not
+/// among them: the end may have been asked for before that.
+fn end_holds(
+    metadata: &MetaStore,
+    held_before: &[pintail_meta::CascadeHold],
+    watermark: Watermark,
+) -> Result<(), String> {
+    if watermark == Watermark::Reached {
+        for hold in held_before {
+            metadata.release_cascade_hold(hold).map_err(display)?;
+        }
+    }
+    Ok(())
 }
 
 /// The children no pass may touch yet, in lower case: a parent of theirs was
@@ -2225,6 +2235,21 @@ mod tests {
         assert!(metadata.cascade_holds("db-held").unwrap().is_empty());
         let pending = metadata.cascade_pending("db-held", "basket_lines").unwrap();
         assert!(pending.sweep, "and what it was owed is left");
+
+        // At the end of the source's log, those a cycle began with end. One
+        // of a copy it made itself is of a place that may be past that end.
+        let mut copy = || {
+            crate::snapshot::settle_cascades(&mut writer, "db-held", &report, &copied, &captured)
+                .expect("settle");
+            metadata.cascade_holds("db-held").expect("holds")
+        };
+        reads(100);
+        let before = copy();
+        super::end_holds(&metadata, &before, Watermark::Unknown).expect("not there yet");
+        assert_eq!(copy().len(), 2);
+        super::end_holds(&metadata, &before, Watermark::Reached).expect("the end");
+        assert_eq!(metadata.cascade_holds("db-held").expect("holds").len(), 1);
+        assert!(due().is_empty(), "the later copy still holds it");
     }
 
     /// Through the endpoints an operator uses: whatever a cycle proved before
