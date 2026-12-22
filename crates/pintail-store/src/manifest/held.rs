@@ -322,6 +322,9 @@ mod tests {
         let ours = publish(scratch.path(), 6);
         let written = File::open(&path).unwrap();
         std::fs::rename(&foreign, &path).unwrap();
+        // Long enough after that a look at the name would call the foreign
+        // file settled and take it for the one written.
+        std::thread::sleep(CLOCK_TICK * 3);
         published(scratch.path(), &written, 0, &ours);
         assert_eq!(generation_read(scratch.path()), 5);
     }

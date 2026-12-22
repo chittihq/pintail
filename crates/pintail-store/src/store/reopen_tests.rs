@@ -202,8 +202,11 @@ fn a_flush_between_the_manifest_and_the_log_is_not_missed() {
     let mut table = open(scratch.path());
     flush_segments(&mut table, 0, 2, "a");
     table.ingest(rows(4..9, "a")).unwrap();
+    // The writer stays open: the lineage says nothing of a flush.
+    let table = std::rc::Rc::new(std::cell::RefCell::new(table));
+    let writer = std::rc::Rc::clone(&table);
     snapshot::BEFORE_THE_LOG.set(Some(Box::new(move || {
-        table.flush().unwrap();
+        writer.borrow_mut().flush().unwrap();
     })));
     assert_eq!(read(scratch.path()).unwrap().len(), 9);
 }
@@ -563,7 +566,9 @@ fn a_directory_swapped_between_the_manifest_and_the_log_is_read_whole() {
         for row in rows {
             assert_eq!(row.values()[1], Value::Utf8("new".into()));
         }
-        assert_eq!(after.manifest.segments.len(), 3);
+        // The rows come from the files; the aggregates, from the manifest.
+        let published = std::fs::read(live.join(manifest::FILE_NAME)).unwrap();
+        assert_eq!(manifest::encode(&after.manifest).unwrap(), published);
         drop(writer);
     }
 }
