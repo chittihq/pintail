@@ -3306,19 +3306,13 @@ impl Handler for Backend {
         let literals = match values
             .iter()
             .enumerate()
-            .map(|(index, value)| match value {
-                BinaryValue::Bytes(bytes)
-                    if statement.integer_cast_parameters.get(index) == Some(&true) =>
-                {
-                    Ok(parameter_integer(&String::from_utf8_lossy(bytes)).to_string())
-                }
-                value => pintail_sql::with_parse_mode(statement.parse_mode, || {
-                    encoded_parameter_literal(
-                        value,
-                        client_charset
-                            .filter(|_| matches!(types[index].column_type, 15 | 253 | 254)),
-                    )
-                }),
+            .map(|(index, value)| {
+                execute_literal(
+                    &statement,
+                    index,
+                    value,
+                    client_charset.filter(|_| matches!(types[index].column_type, 15 | 253 | 254)),
+                )
             })
             .collect::<Result<Vec<_>, _>>()
         {
@@ -5140,7 +5134,13 @@ fn placeholder_preview_literals(sql: &str) -> Vec<String> {
         if let Some(start) = word_start.take() {
             let word = String::from_utf8_lossy(&code[start..index]).to_ascii_lowercase();
             let context = limit_context.last_mut().expect("root preview context");
-            if matches!(word.as_str(), "limit" | "offset") {
+            // A word after a qualifier's dot is a name (`t.offset`), and
+            // OFFSET is a keyword only after LIMIT, which already opened the
+            // pagination context: a column called `offset` opens nothing.
+            let qualified = code[..start].trim_ascii_end().last() == Some(&b'.');
+            if qualified {
+                // A name, whatever it spells.
+            } else if word == "limit" {
                 *context = true;
             } else if matches!(
                 word.as_str(),
@@ -5339,6 +5339,53 @@ fn integer_cast_parameters(sql: &str) -> Vec<bool> {
         .collect()
 }
 
+/// One EXECUTE parameter as the SQL text substituted for it.
+fn execute_literal(
+    statement: &Prepared,
+    index: usize,
+    value: &BinaryValue,
+    text_charset: Option<pintail_types::CharacterSet>,
+) -> Result<String, String> {
+    match value {
+        BinaryValue::Bytes(bytes)
+            if statement.integer_cast_parameters.get(index) == Some(&true) =>
+        {
+            Ok(parameter_integer(&String::from_utf8_lossy(bytes)).to_string())
+        }
+        // A text LIMIT or OFFSET is the count MySQL reads from it; quoted,
+        // it would be no count at all.
+        BinaryValue::Bytes(bytes) if statement.limit_parameters.get(index) == Some(&true) => {
+            Ok(parameter_count(&String::from_utf8_lossy(bytes)).to_string())
+        }
+        value => pintail_sql::with_parse_mode(statement.parse_mode, || {
+            encoded_parameter_literal(value, text_charset)
+        }),
+    }
+}
+
+/// The row count `MySQL` reads from a text parameter bound to LIMIT or
+/// OFFSET: blanks skipped, then an optional sign and the digits that
+/// follow, the rest ignored (`' 2 '`, `'2.9'` and `'2abc'` are 2; `''` and
+/// `'abc'` are 0). A negative count wraps to the largest unsigned count and
+/// one past the range saturates there, so both mean every row.
+fn parameter_count(text: &str) -> u64 {
+    let text = text.trim_start_matches(|character: char| character.is_ascii_whitespace());
+    let (negative, rest) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let digits = &rest[..rest.bytes().take_while(u8::is_ascii_digit).count()];
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        0
+    } else if negative {
+        u64::MAX
+    } else {
+        digits.parse().unwrap_or(u64::MAX)
+    }
+}
+
 /// A string converted to BIGINT the way `MySQL` converts a string parameter:
 /// its leading number, rounded half away from zero and saturated at the
 /// signed range. Text with no leading number is 0.
@@ -5464,22 +5511,12 @@ fn substitute_parameters(sql: &str, parameters: &[String]) -> Result<String, Str
     if offsets.len() != parameters.len() {
         return Err("prepared statement parameter count does not match".to_owned());
     }
-    // MySQL reads a text parameter bound to LIMIT or OFFSET that holds an
-    // unsigned integer as that integer. Substituted as the quoted literal
-    // it would be a syntax error, and a client that binds every parameter
-    // as text could not page at all.
-    let counts = placeholder_preview_literals(sql);
     let mut output =
         String::with_capacity(sql.len() + parameters.iter().map(String::len).sum::<usize>());
     let mut start = 0;
-    for (index, (offset, value)) in offsets.into_iter().zip(parameters).enumerate() {
+    for (offset, value) in offsets.into_iter().zip(parameters) {
         output.push_str(&sql[start..offset]);
-        let count = value
-            .strip_prefix('\'')
-            .and_then(|value| value.strip_suffix('\''))
-            .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-            .filter(|_| counts.get(index).is_some_and(|preview| preview == "0"));
-        output.push_str(count.unwrap_or(value));
+        output.push_str(value);
         start = offset + 1;
     }
     output.push_str(&sql[start..]);
@@ -6652,23 +6689,40 @@ mod tests {
     }
 
     #[test]
-    fn a_text_parameter_holding_a_count_is_a_count_in_limit_and_offset() {
-        let sql = "SELECT id FROM events WHERE name = ? ORDER BY id LIMIT ? OFFSET ?";
-        let text = |value: &str| format!("'{value}'");
+    fn a_text_parameter_in_limit_or_offset_is_the_count_mysql_reads() {
+        // Measured against MySQL 8.4 over the binary protocol.
+        for (text, count) in [
+            ("20", 20),
+            (" 2 ", 2),
+            ("2.9", 2),
+            ("2abc", 2),
+            ("+3", 3),
+            ("003", 3),
+            ("", 0),
+            ("abc", 0),
+            ("-0", 0),
+            ("-1", u64::MAX),
+            ("99999999999999999999999", u64::MAX),
+        ] {
+            assert_eq!(super::parameter_count(text), count, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_limit_and_offset_parameters_are_counts() {
+        // `offset` qualified, or as a column of its own, is a name: the
+        // parameter after it is an ordinary value and keeps its text.
         assert_eq!(
-            substitute_parameters(sql, &[text("12"), text("20"), text("10")]).unwrap(),
-            "SELECT id FROM events WHERE name = '12' ORDER BY id LIMIT 20 OFFSET 10"
+            placeholder_preview_literals("SELECT t.offset, ? AS code FROM t"),
+            vec!["NULL"]
         );
-        // Only a plain unsigned count: anything else stays the literal it
-        // was, for the statement to refuse as before.
         assert_eq!(
-            substitute_parameters(sql, &[text("a"), text("-1"), text("1e2")]).unwrap(),
-            "SELECT id FROM events WHERE name = 'a' ORDER BY id LIMIT '-1' OFFSET '1e2'"
+            placeholder_preview_literals("SELECT offset, ? AS code FROM t LIMIT ?"),
+            vec!["NULL", "0"]
         );
         assert_eq!(
-            substitute_parameters("SELECT ? LIMIT ?, ?", &[text("5"), text("3"), text("4")])
-                .unwrap(),
-            "SELECT '5' LIMIT 3, 4"
+            placeholder_preview_literals("SELECT t.limit, ? FROM t LIMIT ? OFFSET ?"),
+            vec!["NULL", "0", "0"]
         );
     }
 
