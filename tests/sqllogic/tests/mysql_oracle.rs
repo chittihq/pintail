@@ -50,7 +50,7 @@ const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 const FUZZ_MYSQL_BATCH_CASES: usize = 1_000;
 /// Generated parametric loops + hand-written edges + typed multi-table diversify cases.
 /// Prefer `bun run scripts/oracle-coverage.ts` over this count when judging diversity.
-const EXPECTED_CASES: usize = 4440;
+const EXPECTED_CASES: usize = 4442;
 /// orders.status declaration order - deliberately disagrees with the
 /// alphabetical order at every adjacent pair.
 const ENUM_LABELS: [&str; 5] = ["pending", "processing", "shipped", "delivered", "cancelled"];
@@ -2137,6 +2137,16 @@ fn hand_written_cases() -> Vec<OracleCase> {
             "json comparison",
             "SELECT id FROM events \
              ORDER BY JSON_EXTRACT(CONCAT('{\"n\":', id * 7 % 5, '}'), '$.n'), id",
+        ),
+        // BETWEEN with an untyped NULL bound is chosen by the other bound,
+        // and `CASE v WHEN json` follows the same rule as `CASE json WHEN v`.
+        ordered(
+            "json comparison",
+            "SELECT id, meta->'$.tags[0]' BETWEEN 'a' AND NULL, meta->'$.items[0]' BETWEEN 2 AND NULL, meta->'$.items[0]' BETWEEN NULL AND 2, CAST('\"5\"' AS JSON) BETWEEN 10 AND NULL FROM orders ORDER BY id",
+        ),
+        ordered(
+            "json comparison",
+            "SELECT id, CASE 'premium' WHEN meta->'$.tags[0]' THEN 'text' ELSE 'other' END, CASE '\"premium\"' WHEN meta->'$.tags[0]' THEN 'json text' ELSE 'other' END, CASE 1 WHEN meta->'$.items[0]' THEN 'one' ELSE 'other' END, CASE TRUE WHEN meta->'$.items[0]' THEN 'true' ELSE 'other' END FROM orders ORDER BY id",
         ),
         // The written form decides a truth value beside JSON, not the shape
         // it binds to: `x IS TRUE` and `a <=> b` are JSON booleans, a
