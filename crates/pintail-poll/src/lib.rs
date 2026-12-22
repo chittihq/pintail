@@ -1038,12 +1038,12 @@ async fn poll_table(
             .as_ref()
             .and_then(|state| state.source_token_json.as_deref())
             != Some(token_json.as_str());
-    let mut version = previous.as_ref().map_or(0, |state| state.version);
     let reconcile_requested = options.reconcile
         || contains_case_insensitive(&options.reconcile_tables, &target.source.name);
-    version = version
-        .checked_add(1)
-        .ok_or_else(|| PollError::Decode("poll version exceeds UInt64".to_owned()))?;
+    let version = next_poll_version(
+        previous.as_ref().map_or(0, |state| state.version),
+        target.store.applied_version(),
+    )?;
 
     let soft_delete = option_for_table(&options.soft_delete_columns, &target.source.name)
         .map(|column| resolve_column(&target.source, column))
@@ -1305,6 +1305,17 @@ fn previous_cursor(
         .map(CursorValue::decode)
         .transpose()
         .map(|cursor| cursor.map(CursorValue::into_mysql))
+}
+
+/// The version of the rows a cycle writes: above the last committed cycle's
+/// and above every row the table holds. A cycle that failed after storing
+/// rows committed no version; the cycle after it may read other values for
+/// the same keys, and at the same version nothing would say which are newer.
+fn next_poll_version(committed: u64, applied: u64) -> Result<u64, PollError> {
+    committed
+        .max(applied)
+        .checked_add(1)
+        .ok_or_else(|| PollError::Decode("poll version exceeds UInt64".to_owned()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2001,6 +2012,17 @@ mod tests {
             warnings: Vec::new(),
             source_column_count: 0,
         }
+    }
+
+    #[test]
+    fn a_cycle_after_a_failed_one_writes_above_the_rows_it_left() {
+        // The failed cycle stored rows at 8; 7 is the last one committed.
+        assert_eq!(super::next_poll_version(7, 8).unwrap(), 9);
+        assert_eq!(super::next_poll_version(7, 7).unwrap(), 8);
+        // A copied table's rows are at version zero.
+        assert_eq!(super::next_poll_version(0, 0).unwrap(), 1);
+        assert_eq!(super::next_poll_version(7, 0).unwrap(), 8);
+        assert!(super::next_poll_version(u64::MAX, 0).is_err());
     }
 
     #[test]
