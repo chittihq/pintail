@@ -660,13 +660,14 @@ pub struct CdcApplyIntent {
 }
 
 /// What a table rename stores beside the moved rows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct TableRename<'a> {
     /// Names the source statement and which of its renames this is.
     pub step: &'a str,
     /// The source as probed after the statement: the inventory a later run
-    /// opens its tables from, which must know the new name from now on.
-    pub probe_json: &'a str,
+    /// opens its tables from, which must know the new name from now on. Made
+    /// in the transaction, from the names before the rename.
+    pub probe_json: &'a dyn Fn() -> Result<String>,
     /// When.
     pub now: &'a str,
 }
@@ -2220,6 +2221,7 @@ impl MetaStore {
         transaction
             .pragma_update(None, "defer_foreign_keys", true)
             .context("failed to defer foreign keys for a table rename")?;
+        let probe_json = (rename.probe_json)()?;
         let taken: i64 = transaction
             .query_row(
                 "SELECT COUNT(*) FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
@@ -2279,7 +2281,7 @@ impl MetaStore {
         transaction
             .execute(
                 "UPDATE databases SET probe_json = ?2, updated_at = ?3 WHERE id = ?1",
-                (database_id, rename.probe_json, rename.now),
+                (database_id, &probe_json, rename.now),
             )
             .context("failed to store the probe that names the renamed table")?;
         transaction
@@ -4236,7 +4238,7 @@ mod tests {
             .expect("queue");
         let rename = super::TableRename {
             step: "server:7#1",
-            probe_json: "{}",
+            probe_json: &|| Ok("{}".to_owned()),
             now: "2026-12-22T00:00:00Z",
         };
         store

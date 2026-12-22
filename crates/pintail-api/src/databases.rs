@@ -859,8 +859,8 @@ mod recovery_tests {
     }
 
     /// How often of 300 times the table stayed listed when a probe that
-    /// missed it was stored beside `other`.
-    fn kept_beside(other: impl Fn(&MetaStore) + Sync) -> usize {
+    /// missed it was stored beside `other`, and its `DROP` was read `after`.
+    fn kept_beside(other: impl Fn(&MetaStore) + Sync, after: impl Fn(&MetaStore)) -> usize {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("meta.db");
         let metadata = MetaStore::open(&path).expect("open");
@@ -882,6 +882,7 @@ mod recovery_tests {
                             .expect("store the probe");
                     });
                 });
+                after(&metadata);
                 lists_the_dropped(&metadata)
             })
             .count()
@@ -889,7 +890,7 @@ mod recovery_tests {
 
     #[test]
     fn a_probe_beside_the_stream_keeps_no_table_whose_drop_is_read() {
-        assert_eq!(kept_beside(read_the_drop), 0);
+        assert_eq!(kept_beside(read_the_drop, |_| {}), 0);
     }
 
     /// The copy's position is past the `DROP`: the stream never reads it.
@@ -899,7 +900,122 @@ mod recovery_tests {
             crate::snapshot::store_copys_probe(metadata, "db", &found(&["stays"]), false)
                 .expect("the copy's probe");
         };
-        assert_eq!(kept_beside(copied), 0);
+        assert_eq!(kept_beside(copied, |_| {}), 0);
+    }
+
+    /// A statement's own probe, or a repair's, still saw the table; an
+    /// operator's missed it. In whichever order they are stored, it is marked.
+    #[test]
+    fn a_probe_beside_another_writer_loses_no_mark() {
+        let seen = found(&["stays", "dropped"]);
+        let other = |metadata: &MetaStore| {
+            pintail_cdc::store_live_probe(metadata, "db", &seen).expect("store");
+        };
+        assert_eq!(kept_beside(other, read_the_drop), 0);
+    }
+
+    /// Another table leaves the stored probe while the probe is stored.
+    #[test]
+    fn a_probe_beside_another_tables_drop_loses_no_mark() {
+        let leaves = |metadata: &MetaStore| {
+            pintail_cdc::forget_missed_table(metadata, "db", "gone").expect("forget");
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("meta.db");
+        let metadata = MetaStore::open(&path).expect("open");
+        let mut kept = 0;
+        for _ in 0..300 {
+            with_two_tables(&metadata);
+            metadata
+                .upsert_snapshot_table("db", "gone", Some("[\"id\"]"), None)
+                .expect("table");
+            metadata
+                .complete_snapshot_table("db", "gone")
+                .expect("whole");
+            let mut before = found(&["stays", "dropped", "gone"]);
+            pintail_cdc::store_live_probe(&metadata, "db", &before).expect("store");
+            before.tables.retain(|table| table.name != "gone");
+            pintail_cdc::store_live_probe(&metadata, "db", &before).expect("store");
+            let now = Utc::now().to_rfc3339();
+            metadata
+                .mark_table_orphaned("db", "gone", "DROP TABLE gone", &now)
+                .expect("retire");
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let store = MetaStore::open(&path).expect("open");
+                    together.wait();
+                    leaves(&store);
+                });
+                threads.spawn(|| {
+                    let store = MetaStore::open(&path).expect("open");
+                    together.wait();
+                    store_live_probe(&store, "db", found(&["stays"]), Utc::now(), None)
+                        .expect("store the probe");
+                });
+            });
+            read_the_drop(&metadata);
+            kept += usize::from(lists_the_dropped(&metadata));
+            metadata.remove_table("db", "gone").expect("start over");
+        }
+        assert_eq!(kept, 0);
+    }
+
+    /// Every writer of the stored probe makes it from what is stored, in one
+    /// transaction: read and written in two steps, it loses what an operator's
+    /// probe stored in between.
+    #[test]
+    fn no_other_code_writes_the_stored_probe() {
+        let mut found = Vec::new();
+        let mut directories = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(&directory).expect("read").flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != "tests" && name != "target" {
+                        directories.push(path);
+                    }
+                    continue;
+                }
+                let rust = path.extension().is_some_and(|kind| kind == "rs");
+                if !rust || name.ends_with("tests.rs") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).expect("source");
+                let code = source
+                    .split("#[cfg(test)]\nmod ")
+                    .next()
+                    .unwrap_or_default();
+                let file = path
+                    .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+                    .expect("a crate");
+                for writes in [
+                    ".refresh_database_probe_json(",
+                    ".update_database_probe(",
+                    "SET probe_json",
+                ] {
+                    let times = code.matches(writes).count();
+                    if times > 0 {
+                        found.push(format!("{}: {writes} x{times}", file.display()));
+                    }
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                // Inside the transaction, where an operator's probe settles
+                // the mode as well.
+                "../pintail-api/src/databases.rs: .update_database_probe( x1",
+                // The transaction, and the two statements it can run.
+                "../pintail-meta/src/control.rs: .refresh_database_probe_json( x1",
+                "../pintail-meta/src/control.rs: SET probe_json x2",
+                // A rename, in the transaction that moves the table's rows.
+                "../pintail-meta/src/lib.rs: SET probe_json x1",
+            ]
+        );
     }
 
     /// A probe that counts large tables can end long after the table it saw

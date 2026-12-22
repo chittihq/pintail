@@ -1028,6 +1028,14 @@ stays readable as a list of things to fix.
   statements it can refuse queries, or be copied an extra time; with the same
   key columns in another order it opens, and changes from before that can add
   a second version of a row. The copy those statements lead to ends either.
+- A probe that was taken before a table existed can be stored after that
+  table was added over the API, for instance by a copy that was running. The
+  table is then not mirrored, and has to be added again.
+- A probe that counts large tables for minutes can bring back the old key of a
+  table that was dropped, made again and copied meanwhile. The table can
+  refuse queries until it is copied once more; with the same key columns in
+  another order nothing copies it, and changes can add a second version of a
+  row until the table is resynced.
 - A table without a primary key whose `UNIQUE` key gets the same columns in
   another order does not get such a copy when a probe was taken before the
   stream read the `ALTER`. An update then adds a second version of a row and a

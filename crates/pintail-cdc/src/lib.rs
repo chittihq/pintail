@@ -2854,12 +2854,7 @@ async fn apply_ddl_actions(
                                 deferred_settings,
                             )?;
                         }
-                        let probe_json = live_probe_json(metadata, database_id, &refreshed)?;
-                        metadata.refresh_database_probe_json(
-                            database_id,
-                            &probe_json,
-                            &Utc::now().to_rfc3339(),
-                        )?;
+                        store_live_probe(metadata, database_id, &refreshed)?;
                     }
                     Err(reason) => {
                         quarantine_schema_change(
@@ -3053,12 +3048,7 @@ async fn apply_ddl_actions(
                             Some(&key_json),
                         )?;
                         metadata.fail_table_copy(database_id, &source.name, &reason, true)?;
-                        let probe_json = live_probe_json(metadata, database_id, &refreshed)?;
-                        metadata.refresh_database_probe_json(
-                            database_id,
-                            &probe_json,
-                            &Utc::now().to_rfc3339(),
-                        )?;
+                        store_live_probe(metadata, database_id, &refreshed)?;
                         pintail_log::report!(
                             pintail_log::ERROR,
                             "schema.quarantine",
@@ -3118,12 +3108,7 @@ async fn apply_ddl_actions(
                 // supervisor's next cycle and the query engine's catalog;
                 // without this refresh the auto-included table vanishes from
                 // both once this runner invocation ends.
-                let probe_json = live_probe_json(metadata, database_id, &refreshed)?;
-                metadata.refresh_database_probe_json(
-                    database_id,
-                    &probe_json,
-                    &Utc::now().to_rfc3339(),
-                )?;
+                store_live_probe(metadata, database_id, &refreshed)?;
                 // Parents the source deleted before the copy are not in it,
                 // and their deletes lie behind its fence.
                 let children = children_of(targets, &table);
@@ -3212,6 +3197,54 @@ pub fn live_probe_json(
 /// `DROP` has not been read.
 const NOT_IN_LATEST_PROBE: &str = "the latest probe did not find this table at the source";
 
+/// Stores [`live_probe_json`] of `fresh`, made and stored in one transaction:
+/// an operator's probe runs beside the stream and beside every copy, and one
+/// stored in between would lose what it had marked as missed.
+///
+/// # Errors
+///
+/// Returns an error when the control plane cannot be read or written.
+pub fn store_live_probe(
+    metadata: &MetaStore,
+    database_id: &str,
+    fresh: &ProbeReport,
+) -> Result<(), CdcError> {
+    metadata.rebuild_database_probe_json(database_id, &Utc::now().to_rfc3339(), || {
+        Ok(live_probe_json(metadata, database_id, fresh)?)
+    })?;
+    Ok(())
+}
+
+/// Changes the stored probe where `edit` says that it did, in one transaction
+/// with what it read. Nothing is written otherwise: each write has every
+/// reader look at its tables again.
+fn edit_stored_probe(
+    metadata: &MetaStore,
+    database_id: &str,
+    edit: impl Fn(&mut ProbeReport) -> bool,
+) -> Result<(), CdcError> {
+    let edited = || -> anyhow::Result<(String, bool)> {
+        let stored = metadata
+            .database(database_id)?
+            .and_then(|database| database.probe_json)
+            .unwrap_or_default();
+        let Ok(mut report) = serde_json::from_str::<ProbeReport>(&stored) else {
+            return Ok((stored, false));
+        };
+        Ok(if edit(&mut report) {
+            (serde_json::to_string(&report)?, true)
+        } else {
+            (stored, false)
+        })
+    };
+    if edited()?.1 {
+        metadata.rebuild_database_probe_json(database_id, &Utc::now().to_rfc3339(), || {
+            Ok(edited()?.0)
+        })?;
+    }
+    Ok(())
+}
+
 /// Takes `table`, which was just retired, out of the stored probe if a probe
 /// had already missed it. A dropped table is served until a probe is taken
 /// that lacks it; one that was taken before the drop had been read counts too.
@@ -3224,27 +3257,17 @@ pub fn forget_missed_table(
     database_id: &str,
     table: &str,
 ) -> Result<(), CdcError> {
-    let stored = metadata
-        .database(database_id)?
-        .and_then(|database| database.probe_json)
-        .and_then(|json| serde_json::from_str::<ProbeReport>(&json).ok());
-    let Some(mut report) = stored else {
-        return Ok(());
-    };
-    let before = report.tables.len();
-    report.tables.retain(|entry| {
-        !(entry.name.eq_ignore_ascii_case(table)
-            && entry
-                .warnings
-                .iter()
-                .any(|warning| warning == NOT_IN_LATEST_PROBE))
-    });
-    if report.tables.len() < before {
-        let json =
-            serde_json::to_string(&report).map_err(|error| CdcError::Ddl(error.to_string()))?;
-        metadata.refresh_database_probe_json(database_id, &json, &Utc::now().to_rfc3339())?;
-    }
-    Ok(())
+    edit_stored_probe(metadata, database_id, |report| {
+        let before = report.tables.len();
+        report.tables.retain(|entry| {
+            !(entry.name.eq_ignore_ascii_case(table)
+                && entry
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == NOT_IN_LATEST_PROBE))
+        });
+        report.tables.len() < before
+    })
 }
 
 const fn renames_a_table(action: &DdlAction) -> bool {
@@ -3307,14 +3330,14 @@ fn follow_rename(
         renamed.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
         known.tables.push(renamed);
     }
-    let mut stored: ProbeReport =
-        serde_json::from_str(&live_probe_json(metadata, database_id, &known)?)
-            .map_err(|error| CdcError::Ddl(error.to_string()))?;
-    stored
-        .tables
-        .retain(|table| !table.name.eq_ignore_ascii_case(&old_name) || table.warnings.is_empty());
-    let probe_json =
-        serde_json::to_string(&stored).map_err(|error| CdcError::Ddl(error.to_string()))?;
+    let inventory = || {
+        let mut stored: ProbeReport =
+            serde_json::from_str(&live_probe_json(metadata, database_id, &known)?)?;
+        stored.tables.retain(|table| {
+            !table.name.eq_ignore_ascii_case(&old_name) || table.warnings.is_empty()
+        });
+        Ok(serde_json::to_string(&stored)?)
+    };
     // The rows first, then the directory. Until it has moved the table is
     // set aside: a crash between the two leaves files under a name nobody
     // looks at, and the new name would open empty.
@@ -3324,7 +3347,7 @@ fn follow_rename(
         new_name,
         &TableRename {
             step,
-            probe_json: &probe_json,
+            probe_json: &inventory,
             now: &Utc::now().to_rfc3339(),
         },
     )?;
@@ -4146,29 +4169,16 @@ fn store_source_column_count(
     database_id: &str,
     source: &SourceTable,
 ) -> Result<(), CdcError> {
-    let Some(probe_json) = metadata
-        .database(database_id)?
-        .and_then(|database| database.probe_json)
-    else {
-        return Ok(());
-    };
-    let mut report: ProbeReport =
-        serde_json::from_str(&probe_json).map_err(|error| CdcError::Ddl(error.to_string()))?;
-    let Some(stored) = report
-        .tables
-        .iter_mut()
-        .find(|table| table.name.eq_ignore_ascii_case(&source.name))
-    else {
-        return Ok(());
-    };
-    if stored.source_column_count == source.source_column_count {
-        return Ok(());
-    }
-    stored.source_column_count = source.source_column_count;
-    let probe_json =
-        serde_json::to_string(&report).map_err(|error| CdcError::Ddl(error.to_string()))?;
-    metadata.refresh_database_probe_json(database_id, &probe_json, &Utc::now().to_rfc3339())?;
-    Ok(())
+    edit_stored_probe(metadata, database_id, |report| {
+        let stored = report
+            .tables
+            .iter_mut()
+            .find(|table| table.name.eq_ignore_ascii_case(&source.name))
+            .filter(|table| table.source_column_count != source.source_column_count);
+        stored
+            .map(|table| table.source_column_count = source.source_column_count)
+            .is_some()
+    })
 }
 
 fn first_generation_charset_key(database_id: &str, table: &str) -> String {

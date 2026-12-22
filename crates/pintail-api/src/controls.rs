@@ -1149,11 +1149,7 @@ async fn remove_absent_table(
         .remove_table(database_id, table)
         .map_err(ApiError::internal)?;
     // While it was tracked the stored probe kept it.
-    let probe = pintail_cdc::live_probe_json(&metadata, database_id, &report)
-        .map_err(ApiError::internal)?;
-    metadata
-        .refresh_database_probe_json(database_id, &probe, &Utc::now().to_rfc3339())
-        .map_err(ApiError::internal)
+    pintail_cdc::store_live_probe(&metadata, database_id, &report).map_err(ApiError::internal)
 }
 
 /// The tracked table a pause or resume names, spelled as metadata has it.
@@ -1227,11 +1223,7 @@ async fn refreshed_probe(
             source_unavailable: error.source_unavailable(),
         })?;
     let metadata = state.metadata().map_err(display)?;
-    let encoded =
-        pintail_cdc::live_probe_json(&metadata, database_id, &refreshed).map_err(display)?;
-    metadata
-        .refresh_database_probe_json(database_id, &encoded, &Utc::now().to_rfc3339())
-        .map_err(display)?;
+    pintail_cdc::store_live_probe(&metadata, database_id, &refreshed).map_err(display)?;
     Ok(refreshed)
 }
 
