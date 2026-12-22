@@ -70,6 +70,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   condition it implies, pushed below the join, with the OR still applied
   above (TPC-H SF1 Q7: 314 to 43 ms on an 8-vCPU box, on top of the packed
   filters below).
+- An OR of equality or IN tests on several indexed columns, such as
+  `a = 'x' OR b = 'x'` on two text columns, reads only the rows the side
+  indexes name. On 20 million rows it takes 6.5 ms instead of 760 ms. The
+  first such statement after a start builds the lookup in about a second. A
+  join's text keys and such an OR use the indexes only while the cache has
+  room for them, so they no longer push out other statements' lookups.
 - An inner or semi hash join whose build side is empty no longer reads its
   probe side (a TPC-H SF1 Q9 shape matching no part: 811 to 444 ms).
 - Filters answer `AND`/`OR`/`NOT` predicates over comparisons as packed
