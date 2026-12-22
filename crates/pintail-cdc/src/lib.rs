@@ -1152,10 +1152,14 @@ async fn run_cdc_inner(
                                         )?;
                                     }
                                     EventData::QueryEvent(query) => {
+                                        // Passed over only as the main loop
+                                        // passes it over: BEGIN, or a text that
+                                        // is nothing but comments.
                                         let statement = query.query();
                                         let statement = statement.trim();
                                         if !statement.eq_ignore_ascii_case("BEGIN")
-                                            && !statement.starts_with('#')
+                                            && !(statement.starts_with('#')
+                                                && ddl::readable_ddl(statement).trim().is_empty())
                                         {
                                             break 'ahead false;
                                         }
@@ -3347,11 +3351,18 @@ fn retire_table(
     forget_missed_table(metadata, database_id, &name)
 }
 
-/// Whether a later action of the statement makes a table under `name`.
+/// Whether a later action of the statement puts a table under `name`: one
+/// it makes or renames in from another database, or one of this database it
+/// renames onto the name, as an online schema change's swap does.
 fn made_later(queue: &VecDeque<DdlAction>, name: &str) -> bool {
-    queue
-        .iter()
-        .any(|next| matches!(next, DdlAction::Create { table } if table.eq_ignore_ascii_case(name)))
+    queue.iter().any(|next| match next {
+        DdlAction::Create { table } => table.eq_ignore_ascii_case(name),
+        DdlAction::Alter {
+            kind: AlterKind::RenameTable { new_name },
+            ..
+        } => new_name.eq_ignore_ascii_case(name),
+        _ => false,
+    })
 }
 
 /// Removes the row of a table that is mirrored but not followed - its copy

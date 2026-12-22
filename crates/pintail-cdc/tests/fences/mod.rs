@@ -1556,8 +1556,8 @@ async fn the_rename_of_a_retired_table_with_no_table_open_is_passed() {
 
 /// A name the mirror followed stays followed when a table is renamed in
 /// under it, whatever the rules for new tables say: beside a rename of the
-/// table that had it, and after a run that died between setting that table
-/// aside and copying the new one.
+/// table that had it, after a run that died between setting that table
+/// aside and copying the new one, and at an online schema change's swap.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_followed_name_stays_followed_when_a_table_is_renamed_in() {
@@ -1568,6 +1568,13 @@ async fn a_followed_name_stays_followed_when_a_table_is_renamed_in() {
             "RENAME TABLE app.report TO app.report_old, staging.report TO app.report",
         ),
         ("after a death", PUBLISH),
+        // An online schema change's swap, its new table never followed.
+        (
+            "swapped in from here",
+            "CREATE TABLE _report_new (id INT PRIMARY KEY, v VARCHAR(20));\
+             INSERT INTO _report_new VALUES (5,'swap');\
+             RENAME TABLE report TO _report_old, _report_new TO report",
+        ),
     ] {
         let mirror = Mirror::of(
             "CREATE TABLE report (id INT PRIMARY KEY, v VARCHAR(20)); INSERT INTO report VALUES (1,'old');\

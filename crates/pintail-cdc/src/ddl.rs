@@ -295,6 +295,10 @@ const REBUILD_ONLY_CLAUSES: &[&str] = &[
     "ALGORITHM",
     "LOCK",
     "KEY_BLOCK_SIZE",
+    // A dump's restore around each table's rows: index upkeep switched off
+    // and on.
+    "DISABLE KEYS",
+    "ENABLE KEYS",
     // An index under another name, or hidden from the source's planner.
     "RENAME INDEX",
     "RENAME KEY",
@@ -1146,6 +1150,9 @@ pub(crate) fn parse_ddl_in(
     }
     if head.verb == "RENAME" {
         return renamed_by_tokens(statement, &head, database, session);
+    }
+    if let Some(plain) = tokens.alter_without_wait(statement) {
+        return parse_ddl_in(&plain, database, session);
     }
     let statement = readable_ddl(statement);
     let statement = statement.as_str();
@@ -2580,6 +2587,10 @@ mod tests {
             ("ALTER TABLE {t} RENAME TO {u}", false),
             ("ALTER TABLE {t} WAIT 5 RENAME TO {u}", true),
             ("ALTER TABLE {t} FORCE", false),
+            ("ALTER TABLE {t} DISABLE KEYS", false),
+            // One table of another database beside one named as the rest.
+            ("DROP TABLE other.x , {t}", false),
+            ("RENAME TABLE other.x TO {t}", false),
             ("ALTER TABLE {t} ENGINE = InnoDB", false),
             ("ALTER TABLE {t} ANALYZE PARTITION p0 , p1", false),
             ("ALTER TABLE {t} ADD INDEX ix ( c )", false),
@@ -2608,7 +2619,10 @@ mod tests {
         ];
         let mut forms = 0;
         let mut wrong = Vec::new();
-        for &(template, mariadb) in KINDS {
+        for (&(template, mariadb), session) in KINDS
+            .iter()
+            .flat_map(|kind| ["app", "other"].map(|session| (kind, session)))
+        {
             for qualified in [None, Some("app"), Some("other")] {
                 let plain = |name: &str| match qualified {
                     Some(schema) => format!("{schema}.{name}"),
@@ -2618,14 +2632,17 @@ mod tests {
                     .replace("{t}", &plain("t"))
                     .replace("{u}", &plain("u"))
                     .replace("{ix}", "ix");
-                let expected = parse_ddl_in(&plain_text, "app", "app")
-                    .unwrap_or_else(|error| panic!("{plain_text}: {error}"))
-                    .actions;
-                if qualified == Some("other") {
-                    assert_eq!(expected, vec![], "{plain_text}");
-                } else {
-                    assert!(!expected.is_empty(), "{plain_text} reads as nothing");
-                }
+                let plain_read = parse_ddl_in(&plain_text, "app", session)
+                    .unwrap_or_else(|error| panic!("{plain_text}: {error}"));
+                let (expected, expected_tracked) =
+                    (plain_read.actions, plain_read.names_tracked_schema);
+                // Ours by its qualifier, or unqualified in our session.
+                let ours = qualified.map_or(session, |schema| schema) == "app";
+                assert_eq!(
+                    !expected.is_empty(),
+                    ours,
+                    "{plain_text} in {session}: {expected:?}"
+                );
                 for variant in 0..64 {
                     let quote = ["", "`", "\""][next(3)];
                     let name = |name: &str| {
@@ -2674,11 +2691,14 @@ mod tests {
                         3 if !mariadb && !text.contains("/*") => format!("/*!50000 {text} */"),
                         _ => text,
                     };
-                    match parse_ddl_in(&text, "app", "app") {
-                        Ok(parsed) if parsed.actions == expected => {}
+                    match parse_ddl_in(&text, "app", session) {
+                        Ok(parsed)
+                            if parsed.actions == expected
+                                && parsed.names_tracked_schema == expected_tracked => {}
                         Ok(parsed) => wrong.push(format!(
-                            "{text:?} reads as {:?}, {plain_text:?} as {expected:?}",
-                            parsed.actions
+                            "{text:?} in {session} reads as {:?} ({}), {plain_text:?} as \
+                             {expected:?} ({expected_tracked})",
+                            parsed.actions, parsed.names_tracked_schema
                         )),
                         Err(error) => {
                             wrong.push(format!("{text:?} not read ({error}); {plain_text:?} is"));
@@ -2699,7 +2719,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        assert!(forms > 3_000, "{forms} forms");
+        assert!(forms > 7_000, "{forms} forms");
     }
 
     /// Names are cut from a statement by the tokenizer alone: nothing here
@@ -2707,7 +2727,10 @@ mod tests {
     #[test]
     fn no_name_is_cut_from_raw_text() {
         let source = include_str!("ddl.rs");
-        let (code, _) = source.split_once("#[cfg(test)]").unwrap_or((source, ""));
+        // Up to the first test module: test helpers stand between the code.
+        let (code, _) = source
+            .split_once("#[cfg(test)]\nmod ")
+            .unwrap_or((source, ""));
         for pattern in [
             concat!("rsplit_once", "('.')"),
             concat!("trim_matches", "('`')"),
@@ -2955,6 +2978,24 @@ mod tests {
             });
             assert!(copied, "{statement}");
         }
+        // How long to wait for a lock changes nothing: a rename alone.
+        assert_eq!(
+            parse_ddl_in("ALTER TABLE t WAIT 5 RENAME TO u", "app", "app")
+                .unwrap()
+                .actions,
+            parse_ddl_in("ALTER TABLE t RENAME TO u", "app", "app")
+                .unwrap()
+                .actions
+        );
+        assert_eq!(
+            parse_ddl_in("/*!40000 ALTER TABLE `t` DISABLE KEYS */", "app", "app")
+                .unwrap()
+                .actions,
+            vec![DdlAction::Alter {
+                table: table("t"),
+                kind: AlterKind::IndexOnly,
+            }]
+        );
         // Read, and the modifier dropped.
         assert_eq!(
             parse_ddl_in("ALTER OFFLINE TABLE t ADD COLUMN c INT", "app", "app")

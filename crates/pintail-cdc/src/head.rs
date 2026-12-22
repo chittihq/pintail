@@ -226,9 +226,9 @@ impl Tokens {
         head
     }
 
-    /// For `ALTER [ONLINE | OFFLINE | IGNORE] TABLE [IF EXISTS] name
-    /// [WAIT n | NOWAIT] clauses`, the name and the text of the clauses.
-    pub(crate) fn alter_parts<'a>(&self, statement: &'a str) -> Option<(Name, &'a str)> {
+    /// For `ALTER [ONLINE | OFFLINE | IGNORE] TABLE [IF EXISTS] name`, the
+    /// name and the index of the token after it.
+    fn altered(&self) -> Option<(Name, usize)> {
         if !self.token(0)?.is("ALTER") {
             return None;
         }
@@ -242,13 +242,40 @@ impl Tokens {
         if !self.token(index)?.is("TABLE") {
             return None;
         }
-        let (name, after) = self.name_at(self.past_if_exists(index + 1))?;
-        let after = self.past_wait(after);
-        let clauses = self
-            .tokens
-            .get(after)
-            .map_or("", |(_, at)| statement.get(*at..).unwrap_or(""));
-        Some((name, clauses))
+        self.name_at(self.past_if_exists(index + 1))
+    }
+
+    fn text_from<'a>(&self, statement: &'a str, index: usize) -> &'a str {
+        self.tokens
+            .get(index)
+            .map_or("", |(_, at)| statement.get(*at..).unwrap_or(""))
+    }
+
+    /// For `ALTER [ONLINE | OFFLINE | IGNORE] TABLE [IF EXISTS] name
+    /// [WAIT n | NOWAIT] clauses`, the name and the text of the clauses.
+    pub(crate) fn alter_parts<'a>(&self, statement: &'a str) -> Option<(Name, &'a str)> {
+        let (name, after) = self.altered()?;
+        Some((name, self.text_from(statement, self.past_wait(after))))
+    }
+
+    /// An ALTER with MariaDB's `WAIT n` or `NOWAIT` after its table, as the
+    /// same ALTER without it: how long to wait for a lock changes nothing.
+    /// `None` for any other statement.
+    pub(crate) fn alter_without_wait(&self, statement: &str) -> Option<String> {
+        let (name, after) = self.altered()?;
+        let clauses_at = self.past_wait(after);
+        if clauses_at == after {
+            return None;
+        }
+        let quote = |part: &str| format!("`{}`", part.replace('`', "``"));
+        let table = match &name.schema {
+            Some(schema) => format!("{}.{}", quote(schema), quote(&name.table)),
+            None => quote(&name.table),
+        };
+        Some(format!(
+            "ALTER TABLE {table} {}",
+            self.text_from(statement, clauses_at)
+        ))
     }
 
     /// Whether `table` is one of the statement's names, quoted or not, in
