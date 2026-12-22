@@ -292,39 +292,44 @@ impl MysqlContainer {
     }
 
     fn query_batch(&self, sql: &str) -> Result<String, String> {
-        let mut child = Command::new("docker")
-            .args([
-                "exec",
-                "--interactive",
-                &self.name,
-                &self.client,
-                "--user=root",
-                "--password=pintail-root",
-                "--database=app",
-                "--default-character-set=utf8mb4",
-                "--batch",
-                "--raw",
-                "--skip-column-names",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("spawn MySQL client: {error}"))?;
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| "MySQL stdin was not piped".to_owned())?
-            .write_all(sql.as_bytes())
-            .map_err(|error| format!("write MySQL batch: {error}"))?;
-        let output = child
-            .wait_with_output()
-            .map_err(|error| format!("wait for MySQL batch: {error}"))?;
-        if output.status.success() {
-            String::from_utf8(output.stdout).map_err(|error| error.to_string())
-        } else {
-            Err(format_output_error("execute MySQL batch", &output))
-        }
+        query_container(&self.name, &self.client, sql)
+    }
+}
+
+/// Runs SQL as root in a source container.
+fn query_container(name: &str, client: &str, sql: &str) -> Result<String, String> {
+    let mut child = Command::new("docker")
+        .args([
+            "exec",
+            "--interactive",
+            name,
+            client,
+            "--user=root",
+            "--password=pintail-root",
+            "--database=app",
+            "--default-character-set=utf8mb4",
+            "--batch",
+            "--raw",
+            "--skip-column-names",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("spawn MySQL client: {error}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| "MySQL stdin was not piped".to_owned())?
+        .write_all(sql.as_bytes())
+        .map_err(|error| format!("write MySQL batch: {error}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("wait for MySQL batch: {error}"))?;
+    if output.status.success() {
+        String::from_utf8(output.stdout).map_err(|error| error.to_string())
+    } else {
+        Err(format_output_error("execute MySQL batch", &output))
     }
 }
 

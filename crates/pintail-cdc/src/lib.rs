@@ -55,7 +55,7 @@ use mysql_async::{
     prelude::Queryable as _,
 };
 use pintail_meta::{
-    CascadeKeyRecord, CdcApplyIntent, GenerationMark, MetaStore, SOURCE_LACKS_TABLE,
+    CascadeKeyRecord, CdcApplyIntent, CopyMark, GenerationMark, MetaStore, SOURCE_LACKS_TABLE,
     SnapshotCheckpointRecord, TableRename,
 };
 use pintail_probe::{
@@ -594,6 +594,9 @@ async fn run_cdc_inner(
     // both). Read at the head of the loop below, with the checkpoint they
     // are measured against.
     let mut snapshot_fences: Fences;
+    // And how far the source had got when each of those copies read its
+    // table by name.
+    let mut read_to: Fences;
     // Tables whose drift heal already failed once. A source that keeps
     // disagreeing must not be re-probed per row: one attempt, then the
     // decoder's quarantine path owns it.
@@ -717,18 +720,20 @@ async fn run_cdc_inner(
         if batch.is_empty() {
             position.carry = metadata.cdc_version_carry(database_id)?;
         }
-        snapshot_fences = fence::load(&metadata, database_id, &target_indexes, &position)?;
-        if snapshot_fences.values().any(Fence::unnamed)
-            && let Some(end) =
-                source_log_end(pool, database_id, options.stream_stall, &position).await
-        {
+        [snapshot_fences, read_to] = {
+            let marks =
+                |mark| fence::load(&metadata, mark, database_id, &target_indexes, &position);
+            [marks(CopyMark::Holds)?, marks(CopyMark::ReadTo)?]
+        };
+        if !snapshot_fences.is_empty() {
+            let end = source_log_end(pool, database_id, options.stream_stall, &position).await;
             recopy_where_the_fence_is_lost(
                 &metadata,
                 database_id,
                 &targets,
                 &mut snapshot_fences,
                 &mut blocked_targets,
-                |fence| fence.past_the_end(&end),
+                |fence| fence.lost(position.kind, end.as_ref()),
             )?;
         }
         // A full copy above may have left tables behind, flagged.
@@ -757,13 +762,19 @@ async fn run_cdc_inner(
                 commits += flushed.transactions;
                 mutations += flushed.mutations;
                 observed.applied(flushed.oldest_event);
-                fence::lift_passed(
-                    &metadata,
-                    database_id,
-                    &mut snapshot_fences,
-                    &flushed.checkpoint,
-                    |index| &targets[index].source.name,
-                )?;
+                for (mark, marks) in [
+                    (CopyMark::Holds, &mut snapshot_fences),
+                    (CopyMark::ReadTo, &mut read_to),
+                ] {
+                    fence::lift_passed(
+                        &metadata,
+                        mark,
+                        database_id,
+                        marks,
+                        &flushed.checkpoint,
+                        |index| &targets[index].source.name,
+                    )?;
+                }
                 progress(CdcProgress {
                     commits,
                     mutations,
@@ -1441,16 +1452,7 @@ async fn run_cdc_inner(
                         // A GTID resume names no file; the source picks one,
                         // and this preamble is the only place it says which.
                         // MySQL's carries a clean name.
-                        let resumed = sanitize_binlog_filename(&rotate.name())?;
-                        recopy_where_the_fence_is_lost(
-                            &metadata,
-                            database_id,
-                            &targets,
-                            &mut snapshot_fences,
-                            &mut blocked_targets,
-                            |fence| fence.off_the_way(&position.file, &resumed),
-                        )?;
-                        position.file = resumed;
+                        position.file = sanitize_binlog_filename(&rotate.name())?;
                     }
                 }
                 EventData::RowsEvent(rows_event) => {
@@ -1800,6 +1802,7 @@ async fn run_cdc_inner(
                             &mut target_indexes,
                             &mut blocked_targets,
                             &mut snapshot_fences,
+                            &read_to,
                             &mut metadata,
                             &options,
                             &statement,
@@ -2011,7 +2014,7 @@ impl AutoResnapshotContext<'_> {
         let order = targets
             .iter()
             .enumerate()
-            .map(|(index, target)| (target.source.name.clone(), index))
+            .map(|(index, target)| (target.source.name.to_ascii_lowercase(), index))
             .collect::<HashMap<_, _>>();
         let owned_targets = std::mem::take(targets);
         let gone;
@@ -2024,7 +2027,7 @@ impl AutoResnapshotContext<'_> {
             self.snapshot_options.clone(),
         )
         .await?;
-        targets.sort_by_key(|target| order.get(&target.source.name).copied());
+        targets.sort_by_key(|target| order.get(&target.source.name.to_ascii_lowercase()).copied());
         pintail_failpoint::hit("cdc.resnapshot.after_targets").map_err(|source| {
             StoreError::Io {
                 action: "recovery failpoint".to_owned(),
@@ -2189,6 +2192,7 @@ async fn apply_ddl_actions(
     target_indexes: &mut BTreeMap<String, usize>,
     blocked_targets: &mut BTreeSet<usize>,
     snapshot_fences: &mut Fences,
+    read_to: &Fences,
     metadata: &mut MetaStore,
     options: &CdcOptions,
     statement: &str,
@@ -2197,6 +2201,7 @@ async fn apply_ddl_actions(
     actions: Vec<DdlAction>,
     deferred_settings: &mut Vec<(String, String)>,
 ) -> Result<(), CdcError> {
+    let statement_position = &format!("{}:{}", place.file, place.pos);
     // Only the tables' shapes are wanted: an exact count would scan every
     // table on the source for each DDL statement, holding the stream with it.
     let refreshed = probe_with(pool, &report.database, RowCounts::Estimated).await?;
@@ -2302,13 +2307,43 @@ async fn apply_ddl_actions(
                 let old = target_indexes.get(&table.to_ascii_lowercase()).copied();
                 let new = target_indexes.get(&new_name.to_ascii_lowercase()).copied();
                 let old_moves = old.filter(|&index| !holds(index));
-                rename_referenced_table(targets, &holds, &table, &new_name);
+                // As the source's catalogue spells it, where it still has the
+                // name: a server that keeps names in lower case logs them as
+                // they were typed, and the files are found by the spelling.
+                let new_name = find_source_table(&refreshed, &new_name)
+                    .map_or(new_name, |source| source.name.clone());
+                watch_renamed_parent(targets, &table, &new_name);
+                // Read by name after the source had renamed it, though the
+                // copy is of a moment before: the rows are those of whatever
+                // took the name.
+                if let Some(index) = old_moves
+                    && read_to
+                        .get(&index)
+                        .is_some_and(|read_to| read_to.holds(place))
+                {
+                    owe_copy(
+                        metadata,
+                        database_id,
+                        &targets[index].source.name,
+                        index,
+                        blocked_targets,
+                        "it was renamed while it waited to be copied, and the copy read the table \
+                         that took its name",
+                    )?;
+                }
                 sweep_children(metadata, database_id, targets, &new_name)?;
                 match (old_moves, new) {
                     // The new name's copy was made after this statement, so
                     // it is the renamed table already. What the old name
                     // still holds is the same table from before.
                     (moved, Some(taken)) if holds(taken) => {
+                        owe_unfinished_copy(
+                            metadata,
+                            database_id,
+                            targets,
+                            taken,
+                            blocked_targets,
+                        )?;
                         if let Some(index) = moved {
                             retire_table(
                                 metadata,
@@ -2751,26 +2786,7 @@ async fn apply_ddl_actions(
                 let wanted = owed.contains(&table.to_ascii_lowercase())
                     || options.auto_include_new_tables && new_table_matches(&table, options);
                 if let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) {
-                    // Followed already, and yet this is the first time its
-                    // CREATE is passed: the copy made here was cut short,
-                    // and a probe stored since lists the table. A half with
-                    // a fence would pass over the rows it does not have.
-                    let name = &targets[index].source.name;
-                    if !blocked_targets.contains(&index)
-                        && metadata
-                            .tables_without_complete_copy(database_id)?
-                            .contains(name)
-                    {
-                        let reason = "its first copy was cut short";
-                        metadata.fail_table_copy(database_id, name, reason, true)?;
-                        blocked_targets.insert(index);
-                        pintail_log::report!(
-                            pintail_log::ERROR,
-                            "schema.quarantine",
-                            database = database_id, table = name;
-                            "table quarantined db={database_id} table={name}: {reason}"
-                        );
-                    }
+                    owe_unfinished_copy(metadata, database_id, targets, index, blocked_targets)?;
                     continue;
                 }
                 if !wanted {
@@ -2787,6 +2803,7 @@ async fn apply_ddl_actions(
                 let Some(source) = find_source_table(&refreshed, &table).cloned() else {
                     continue;
                 };
+                let table = source.name.clone();
                 let root = options
                     .new_table_root
                     .clone()
@@ -2904,7 +2921,7 @@ async fn apply_ddl_actions(
                 targets.push(target);
                 target_indexes.insert(table.to_ascii_lowercase(), index);
                 // Stored by the copy itself, before it read a row.
-                if let Some(stored) = metadata.snapshot_fence(database_id, &table)? {
+                if let Some(stored) = metadata.copy_mark(CopyMark::Holds, database_id, &table)? {
                     snapshot_fences.insert(index, Fence::new(stored, place.kind));
                 }
                 recovery_point("cdc.create.after_copy")?;
@@ -3204,22 +3221,27 @@ fn drop_table(
     Ok(())
 }
 
-/// The foreign keys that referenced `table` follow it to `new_name`, as they
-/// do at the source. A table whose copy already holds the rename was
-/// described after it.
-fn rename_referenced_table(
-    targets: &mut [CdcTarget],
-    holds: &impl Fn(usize) -> bool,
-    table: &str,
-    new_name: &str,
-) {
-    for (index, target) in targets.iter_mut().enumerate() {
-        if holds(index) {
-            continue;
-        }
-        for key in &mut target.source.foreign_keys {
-            if key.referenced_table.eq_ignore_ascii_case(table) {
-                new_name.clone_into(&mut key.referenced_table);
+/// Children of `table` watch it under `new_name` too. At the source the
+/// foreign key itself moves, but what is known of it here comes from a probe
+/// that can be from after the statement, or from between two of its renames
+/// when it is read again: moved once more, it would name the wrong parent. A
+/// name too many costs nothing: the pass over a child looks only for the
+/// parents its foreign keys name.
+fn watch_renamed_parent(targets: &mut [CdcTarget], table: &str, new_name: &str) {
+    for target in targets {
+        let renamed = target
+            .source
+            .foreign_keys
+            .iter()
+            .filter(|key| key.referenced_table.eq_ignore_ascii_case(table))
+            .map(|key| pintail_probe::SourceForeignKey {
+                referenced_table: new_name.to_owned(),
+                ..key.clone()
+            })
+            .collect::<Vec<_>>();
+        for key in renamed {
+            if !target.source.foreign_keys.contains(&key) {
+                target.source.foreign_keys.push(key);
             }
         }
     }
@@ -3243,6 +3265,50 @@ fn sweep_children(
     Ok(metadata.queue_cascade_sweep(database_id, parent, children)?)
 }
 
+/// Sets a table aside until it is copied again, and answers nobody from it
+/// until then: what it holds is not an older state of the table, but no
+/// state of it.
+fn owe_copy(
+    metadata: &MetaStore,
+    database_id: &str,
+    name: &str,
+    index: usize,
+    blocked_targets: &mut BTreeSet<usize>,
+    reason: &str,
+) -> Result<(), CdcError> {
+    metadata.fail_table_copy(database_id, name, reason, true)?;
+    blocked_targets.insert(index);
+    pintail_log::report!(
+        pintail_log::ERROR,
+        "schema.quarantine",
+        database = database_id, table = name;
+        "table quarantined db={database_id} table={name}: {reason}"
+    );
+    Ok(())
+}
+
+/// Sets a table aside that is followed though the copy the stream made of it
+/// was cut short: a probe stored since lists it. Its fence stands from the
+/// first row, so the half would pass over the rows it does not have.
+fn owe_unfinished_copy(
+    metadata: &MetaStore,
+    database_id: &str,
+    targets: &[CdcTarget],
+    index: usize,
+    blocked_targets: &mut BTreeSet<usize>,
+) -> Result<(), CdcError> {
+    let name = &targets[index].source.name;
+    if blocked_targets.contains(&index)
+        || !metadata
+            .tables_without_complete_copy(database_id)?
+            .contains(name)
+    {
+        return Ok(());
+    }
+    let reason = "its first copy was cut short";
+    owe_copy(metadata, database_id, name, index, blocked_targets, reason)
+}
+
 /// Flags the tables whose fence cannot be placed in the source's log, for
 /// the reason `lost` gives. A copy whose place is not known neither takes
 /// the stream's changes nor passes them over: it is made again.
@@ -3260,16 +3326,9 @@ fn recopy_where_the_fence_is_lost(
         .collect::<Vec<_>>();
     for (index, reason) in reasons {
         let name = &targets[index].source.name;
-        metadata.mark_table_needs_resync(database_id, name, &reason)?;
-        metadata.clear_snapshot_fence(database_id, name)?;
+        owe_copy(metadata, database_id, name, index, blocked_targets, &reason)?;
+        metadata.clear_copy_mark(CopyMark::Holds, database_id, name)?;
         fences.remove(&index);
-        blocked_targets.insert(index);
-        pintail_log::report!(
-            pintail_log::ERROR,
-            "schema.quarantine",
-            database = database_id, table = name;
-            "table quarantined db={database_id} table={name}: {reason}"
-        );
     }
     Ok(())
 }

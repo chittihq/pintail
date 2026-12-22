@@ -34,7 +34,7 @@ pub use control::{
     InviteRecord, NewApiKey, NewAuditEvent, NewInvite, SyncRunRecord, TableRecord, UserRecord,
     WorkspaceMemberRecord, WorkspaceRecord,
 };
-pub use fences::SnapshotFence;
+pub use fences::{CopyMark, SnapshotFence};
 pub use maintenance::AgePrune;
 
 const CURRENT_SCHEMA_VERSION: u32 = 26;
@@ -642,6 +642,7 @@ pub struct TableStanding {
     state: String,
     last_error: Option<String>,
     copy_complete: bool,
+    copy_pending: bool,
 }
 
 fn table_rename_key(database_id: &str) -> String {
@@ -2254,10 +2255,11 @@ impl MetaStore {
             )
             .context("failed to record the rename")?;
         // The files move after this commit. Until they have, the table must
-        // not read as whole: opened where nothing is, it would be empty.
+        // answer nobody and be owed a copy: opened where nothing is, it
+        // would be empty.
         let whole = transaction
             .query_row(
-                "SELECT state, last_error, copy_complete FROM tables \
+                "SELECT state, last_error, copy_complete, copy_pending FROM tables \
                  WHERE db_id = ?1 AND name = ?2",
                 (database_id, new_name),
                 |row| {
@@ -2265,15 +2267,16 @@ impl MetaStore {
                         state: row.get(0)?,
                         last_error: row.get(1)?,
                         copy_complete: row.get(2)?,
+                        copy_pending: row.get(3)?,
                     })
                 },
             )
             .context("failed to read the renamed table")?;
         transaction
             .execute(
-                "UPDATE tables SET state = 'needs_resync', copy_complete = 0, \
+                "UPDATE tables SET state = 'needs_resync', copy_complete = 0, copy_pending = 1, \
                    last_error = 'it was renamed, and its files had not moved yet' \
-                 WHERE db_id = ?1 AND name = ?2 AND state != 'needs_resync'",
+                 WHERE db_id = ?1 AND name = ?2",
                 (database_id, new_name),
             )
             .context("failed to set the renamed table aside")?;
@@ -2297,7 +2300,8 @@ impl MetaStore {
     ) -> Result<()> {
         self.connection
             .execute(
-                "UPDATE tables SET state = ?3, last_error = ?4, copy_complete = ?5 \
+                "UPDATE tables SET state = ?3, last_error = ?4, copy_complete = ?5, \
+                   copy_pending = ?6 \
                  WHERE db_id = ?1 AND name = ?2",
                 (
                     database_id,
@@ -2305,6 +2309,7 @@ impl MetaStore {
                     &standing.state,
                     &standing.last_error,
                     standing.copy_complete,
+                    standing.copy_pending,
                 ),
             )
             .with_context(|| format!("failed to finish renaming {database_id}.{table}"))?;

@@ -1,6 +1,6 @@
 //! Renaming a tracked table moves every row the metadata store keys by its
 //! name, in one transaction, and refuses a name already tracked.
-use pintail_meta::{MetaStore, SnapshotFence, TableRename};
+use pintail_meta::{CopyMark, MetaStore, SnapshotFence, TableRename};
 
 const NOW: &str = "2026-09-07T00:00:00Z";
 const RENAME: TableRename<'static> = TableRename {
@@ -88,16 +88,17 @@ fn a_fence_follows_a_rename_in_any_spelling() {
     };
     for (old, new) in [("Orders", "ArchivedOrders"), ("events", "Old_Events")] {
         meta.upsert_snapshot_table("db", old, None, None).unwrap();
-        meta.set_snapshot_fence("db", old, &fence).unwrap();
+        meta.set_copy_mark(CopyMark::Holds, "db", old, &fence)
+            .unwrap();
         meta.set_setting(
             &format!("cdc_snapshot_fence:db:{}", new.to_ascii_lowercase()),
             "binlog.000009:9",
         )
         .unwrap();
         meta.rename_table("db", old, new, &RENAME).unwrap();
-        assert_eq!(meta.snapshot_fence("db", old).unwrap(), None);
+        assert_eq!(meta.copy_mark(CopyMark::Holds, "db", old).unwrap(), None);
         assert_eq!(
-            meta.snapshot_fence("db", &new.to_ascii_lowercase())
+            meta.copy_mark(CopyMark::Holds, "db", &new.to_ascii_lowercase())
                 .unwrap(),
             Some(fence.clone())
         );
@@ -130,13 +131,31 @@ fn a_renamed_table_is_not_whole_until_its_files_have_moved() {
                 .unwrap()
                 .into_iter()
                 .find(|row| row.name == name)
-                .map(|row| (row.state, row.last_error, row.copy_complete))
+                .map(|row| {
+                    (
+                        row.state,
+                        row.last_error,
+                        row.copy_complete,
+                        row.copy_pending,
+                    )
+                })
                 .unwrap()
         };
         let before = named(table);
         let renamed = format!("{table}_2");
         let standing = meta.rename_table("db", table, &renamed, &RENAME).unwrap();
-        assert!(meta.tables_needing_resync("db").unwrap().contains(&renamed));
+        // Owed a copy, so that no query is answered from it, and any table
+        // is repaired, a keyless one under the strictest policy too.
+        let (state, _, whole, pending) = named(&renamed);
+        assert_eq!(
+            (state.as_str(), whole, pending),
+            ("needs_resync", false, true)
+        );
+        assert!(
+            meta.tables_needing_auto_resync_under("db", false)
+                .unwrap()
+                .contains(&renamed)
+        );
         assert_eq!(
             meta.last_table_rename("db").unwrap().as_deref(),
             Some(RENAME.step)

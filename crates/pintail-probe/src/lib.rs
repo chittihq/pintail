@@ -167,16 +167,37 @@ pub struct SourceForeignKey {
 }
 
 impl SourceTable {
-    /// Whether two probes describe the same columns and row identity: what a
-    /// copied row, and the stream's rows after it, are read by. Defaults
-    /// count: a column added later is filled from what the statements before
-    /// it said.
+    /// Whether two probes describe the same table: everything recorded of it
+    /// that a statement can change. The stream passes over the statements a
+    /// copy was made after, so whatever one of them changed must be known
+    /// from the probe - the foreign keys its rows are deleted by as much as
+    /// the columns they are read by.
     #[must_use]
     pub fn same_shape(&self, other: &Self) -> bool {
-        self.columns == other.columns
-            && self.key == other.key
-            && self.source_column_count == other.source_column_count
-            && self.engine == other.engine
+        // By name, so that a field added later is decided here too.
+        let Self {
+            name,
+            engine,
+            estimated_rows: _,
+            rows_are_exact: _,
+            columns,
+            key,
+            unique_keys,
+            requires_reconciliation,
+            foreign_keys,
+            secondary_indexes,
+            warnings: _,
+            source_column_count,
+        } = self;
+        *name == other.name
+            && *engine == other.engine
+            && *columns == other.columns
+            && *key == other.key
+            && *unique_keys == other.unique_keys
+            && *requires_reconciliation == other.requires_reconciliation
+            && *foreign_keys == other.foreign_keys
+            && *secondary_indexes == other.secondary_indexes
+            && *source_column_count == other.source_column_count
     }
 
     /// Builds the logical Pintail schema discovered by the probe.
@@ -888,8 +909,31 @@ pub async fn probe_with(
     })
 }
 
+/// When each table of a database was created, as the source tells it. A
+/// rename keeps it, so it tells two tables of one shape apart, unless they
+/// were made in the same second. The source's own number for a table takes
+/// a privilege the connected account is not asked to have.
+///
+/// # Errors
+///
+/// Returns a protocol error.
+pub async fn table_creation_times(
+    pool: &Pool,
+    database: &str,
+) -> Result<BTreeMap<String, Option<String>>, ProbeError> {
+    let mut connection = pool.get_conn().await?;
+    let rows: Vec<(String, Option<String>)> = connection
+        .exec(
+            "SELECT TABLE_NAME, CAST(CREATE_TIME AS CHAR) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
+            (database,),
+        )
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Reads one table's shape as the source holds it now, its row estimate left
-/// out. `None` when the source has no such table.
+/// out, and when it was created. `None` when the source has no such table.
 ///
 /// # Errors
 ///
@@ -899,19 +943,19 @@ pub async fn probe_table_shape(
     database: &str,
     table: &str,
     flavor: SourceFlavor,
-) -> Result<Option<SourceTable>, ProbeError> {
+) -> Result<Option<(SourceTable, Option<String>)>, ProbeError> {
     let mut connection = pool.get_conn().await?;
-    let engine: Option<Option<String>> = connection
+    let listed: Option<(Option<String>, Option<String>)> = connection
         .exec_first(
-            "SELECT ENGINE FROM information_schema.TABLES \
+            "SELECT ENGINE, CAST(CREATE_TIME AS CHAR) FROM information_schema.TABLES \
              WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'BASE TABLE'",
             (database, table),
         )
         .await?;
-    let Some(engine) = engine else {
+    let Some((engine, created)) = listed else {
         return Ok(None);
     };
-    probe_table(
+    let shape = probe_table(
         &mut connection,
         database,
         table.to_owned(),
@@ -920,7 +964,8 @@ pub async fn probe_table_shape(
         false,
         flavor,
     )
-    .await
+    .await?;
+    Ok(shape.map(|shape| (shape, created)))
 }
 
 /// Keeps the probed tables whose names a later listing of the source still

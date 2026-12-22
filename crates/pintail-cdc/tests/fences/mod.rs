@@ -6,12 +6,14 @@
 
 use std::path::PathBuf;
 
-use pintail_snapshot::{SnapshotError, SnapshotResult};
+use pintail_snapshot::{
+    SnapshotError, SnapshotProgress, SnapshotResult, run_snapshot_with_progress,
+};
 
 use super::{
     BTreeMap, CdcError, CdcOptions, CdcTarget, Connection, DATABASE_ID, MetaStore, MysqlContainer,
     Opts, Pool, ProbeReport, SnapshotOptions, SnapshotTarget, StoreOptions, TableStore, Value,
-    probe, run_cdc, run_snapshot,
+    probe, run_cdc,
 };
 
 const NOW: &str = "2026-12-22T00:00:00Z";
@@ -95,6 +97,17 @@ impl Mirror {
         report: &ProbeReport,
         tables: &[&str],
     ) -> Result<SnapshotResult, SnapshotError> {
+        self.copy_watched(report, tables, |_| {}).await
+    }
+
+    /// [`Self::copy`], table after table in name order, with `watch` called
+    /// after each chunk while the tables after it are still to be read.
+    async fn copy_watched(
+        &self,
+        report: &ProbeReport,
+        tables: &[&str],
+        watch: impl Fn(SnapshotProgress) + Send + Sync + 'static,
+    ) -> Result<SnapshotResult, SnapshotError> {
         let targets = report
             .tables
             .iter()
@@ -111,13 +124,17 @@ impl Mirror {
                 SnapshotTarget::new(table.clone(), store).expect("target")
             })
             .collect();
-        run_snapshot(
+        run_snapshot_with_progress(
             &self.pool,
             &self.metadata_path,
             DATABASE_ID,
             report,
             targets,
-            SnapshotOptions::default(),
+            SnapshotOptions {
+                workers: 1,
+                ..SnapshotOptions::default()
+            },
+            watch,
         )
         .await
     }
@@ -535,38 +552,157 @@ async fn a_fence_goes_once_the_checkpoint_has_passed_it_without_a_row_of_its_tab
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn an_old_fence_is_read_across_a_longer_log_name_and_refused_when_it_cannot_be_placed() {
-    // Keyless, so a row applied twice shows.
+async fn an_old_fence_is_passed_across_a_longer_log_name_and_never_guessed_at() {
     let mirror = Mirror::of(
         "CREATE TABLE quiet (v INT); INSERT INTO quiet VALUES (1); CREATE TABLE busy (id INT PRIMARY KEY);",
     )
     .await;
     mirror.renumber_logs(999_999);
     mirror.copy_everything_again().await;
-    // Copied behind rows the stream has yet to read; the fence is as an
-    // earlier release stored it, without the transactions.
-    mirror.source("INSERT INTO quiet VALUES (2); INSERT INTO busy VALUES (1);");
-    let now = mirror.probe().await;
-    mirror.recopy(&now, "quiet").await.expect("recopy");
-    mirror.forget_fence_transactions("quiet");
-    mirror.source("FLUSH BINARY LOGS; INSERT INTO quiet VALUES (3);");
+    let old = |fence: &str| {
+        let key = pintail_cdc::snapshot_fence_key(DATABASE_ID, "quiet");
+        mirror
+            .metadata()
+            .set_setting(&key, fence)
+            .expect("an old fence");
+    };
+    // As an earlier release left it, and the stream has long passed it.
+    old("mysql-bin.999999:4");
+    mirror.source("FLUSH BINARY LOGS; INSERT INTO busy VALUES (1);");
+    mirror.cycle().await;
+    assert_eq!(
+        mirror.checkpoint().binlog_file.as_deref(),
+        Some("mysql-bin.1000000")
+    );
+    old("mysql-bin.999999:900");
+    mirror.source("INSERT INTO quiet VALUES (2);");
     mirror.cycle().await;
     mirror.assert_exact("quiet");
     assert_eq!(mirror.fence("quiet"), None);
 
-    // One past everything the source has written belongs to another log.
-    mirror
-        .metadata()
-        .set_setting(
-            &pintail_cdc::snapshot_fence_key(DATABASE_ID, "quiet"),
-            "mysql-bin.2000000:4",
-        )
-        .expect("an old fence");
-    mirror.source("INSERT INTO quiet VALUES (4);");
+    // One the stream has not passed names a place in some server's files,
+    // and the stream goes by transactions: it may be on another server.
+    old("mysql-bin.1000000:900000");
+    mirror.source("INSERT INTO quiet VALUES (3);");
     mirror.cycle().await;
     assert!(mirror.flagged("quiet"), "{:?}", mirror.mirrored("quiet"));
     assert_eq!(mirror.fence("quiet"), None);
     assert!(!mirror.flagged("busy"));
+}
+
+/// The source fails over to a replica that never got the last transactions,
+/// which a table was copied with.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_copy_of_transactions_the_source_lost_is_made_again() {
+    let mirror = Mirror::of(
+        "CREATE TABLE kept (id INT PRIMARY KEY, v INT); INSERT INTO kept VALUES (1,1);\
+         CREATE TABLE busy (id INT PRIMARY KEY);",
+    )
+    .await;
+    let applied = mirror.checkpoint().gtid_set.expect("a GTID set");
+    mirror.source("INSERT INTO kept VALUES (2,2);");
+    let now = mirror.probe().await;
+    mirror.recopy(&now, "kept").await.expect("recopy");
+    mirror.source(&format!(
+        "SET sql_log_bin = 0; DELETE FROM kept WHERE id = 2; SET sql_log_bin = 1;\
+         RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged = '{applied}';\
+         SET gtid_next = 'e1d2c3b4-a5f6-4789-8abc-0000000009a1:900'; INSERT INTO busy VALUES (1); SET gtid_next = 'AUTOMATIC';"
+    ));
+    mirror.cycle().await;
+    assert!(mirror.flagged("kept"), "{:?}", mirror.mirrored("kept"));
+    assert_eq!(mirror.fence("kept"), None);
+    let now = mirror.probe().await;
+    mirror.recopy(&now, "kept").await.expect("repair");
+    mirror.cycle().await;
+    mirror.assert_exact("kept");
+    mirror.assert_exact("busy");
+}
+
+/// A name the server keeps in lower case is logged as it was typed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_name_typed_in_other_letters_finds_its_rows() {
+    let mysql = MysqlContainer::start_variant(
+        "mysql84-lower-case",
+        "mysql:8.4",
+        "mysql",
+        &[
+            "--server-id=186",
+            "--log-bin=mysql-bin",
+            "--gtid-mode=ON",
+            "--enforce-gtid-consistency=ON",
+            "--lower-case-table-names=1",
+        ],
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let mirror = Mirror::on(
+        mysql,
+        "CREATE TABLE plain (id INT PRIMARY KEY, v INT); INSERT INTO plain VALUES (1,1);",
+    )
+    .await;
+    mirror.source(
+        "RENAME TABLE plain TO Renamed; CREATE TABLE Fresh (id INT PRIMARY KEY, v INT); INSERT INTO Fresh VALUES (5,5);",
+    );
+    mirror.cycle().await;
+    mirror.source("INSERT INTO Renamed VALUES (2,2); INSERT INTO Fresh VALUES (6,6);");
+    mirror.cycle().await;
+    mirror.assert_exact("renamed");
+    mirror.assert_exact("fresh");
+}
+
+/// The probe stored when a statement is read again, or before it is read at
+/// all, can be from after it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_child_probed_after_its_parents_were_swapped_watches_the_right_one() {
+    let mirror = Mirror::of(
+        "CREATE TABLE live (id INT PRIMARY KEY); CREATE TABLE spare (id INT PRIMARY KEY);\
+         CREATE TABLE line (id INT PRIMARY KEY, live_id INT NOT NULL, KEY (live_id),\
+           CONSTRAINT line_live FOREIGN KEY (live_id) REFERENCES live (id) ON DELETE CASCADE);\
+         INSERT INTO live VALUES (1),(2); INSERT INTO spare VALUES (7); INSERT INTO line VALUES (1,1),(2,2);",
+    )
+    .await;
+    mirror.source("RENAME TABLE live TO between_names, spare TO live, between_names TO spare;");
+    let after = mirror.probe().await;
+    mirror.store_probe(&after);
+    mirror.source("DELETE FROM spare WHERE id = 1;");
+    mirror.cycle().await;
+    let queued = mirror
+        .metadata()
+        .cascade_pending(DATABASE_ID, "line")
+        .expect("queue");
+    assert!(
+        queued
+            .keys
+            .iter()
+            .any(|(parent, key)| parent == "spare" && key.contains('1')),
+        "{queued:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_copy_of_a_table_whose_cascade_changed_since_its_probe_is_refused() {
+    let mirror = Mirror::of(
+        "CREATE TABLE basket (id INT PRIMARY KEY); CREATE TABLE crate (id INT PRIMARY KEY);\
+         CREATE TABLE basket_line (id INT PRIMARY KEY, basket_id INT NOT NULL, KEY (basket_id));\
+         INSERT INTO basket VALUES (1); INSERT INTO crate VALUES (1); INSERT INTO basket_line VALUES (1,1);",
+    )
+    .await;
+    for change in [
+        "ADD CONSTRAINT line_parent FOREIGN KEY (basket_id) REFERENCES basket (id) ON DELETE CASCADE",
+        // The same but for the parent whose deletes are to be looked for.
+        "DROP FOREIGN KEY line_parent, ADD CONSTRAINT line_parent_2 FOREIGN KEY (basket_id) REFERENCES crate (id) ON DELETE CASCADE",
+    ] {
+        let before = mirror.probe().await;
+        mirror.source(&format!("ALTER TABLE basket_line {change};"));
+        let refused = mirror.recopy(&before, "basket_line").await;
+        assert!(
+            refused.is_err() && mirror.flagged("basket_line"),
+            "copied with the cascade it had before: {change}"
+        );
+    }
 }
 
 impl Mirror {
@@ -576,12 +712,6 @@ impl Mirror {
             .begin_resnapshot(DATABASE_ID, NOW)
             .expect("begin the copy");
         self.copy_everything().await;
-    }
-
-    fn forget_fence_transactions(&self, table: &str) {
-        self.metadata()
-            .delete_setting(&format!("cdc_snapshot_fence_gtids:{DATABASE_ID}:{table}"))
-            .expect("forget the transactions");
     }
 }
 
@@ -679,45 +809,11 @@ async fn a_full_recopy_inside_a_cycle_keeps_each_tables_rows_its_own() {
          SET gtid_next = 'e1d2c3b4-a5f6-4789-8abc-0000000009a1:1';\
          INSERT INTO beta VALUES (3,'beta'); SET gtid_next = 'AUTOMATIC';",
     );
-    let (report, targets) = mirror.open();
-    let relay = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let copied = std::sync::Arc::clone(&relay);
-    let run = run_cdc(
-        &mirror.pool,
-        &mirror.metadata_path,
-        DATABASE_ID,
-        &report,
-        targets,
-        CdcOptions {
-            blocking: false,
-            follow: Some(std::time::Duration::from_secs(12)),
-            new_table_root: Some(mirror.root.clone()),
-            ..CdcOptions::default()
-        },
-    );
-    let write = async {
-        for _ in 0..200 {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let states = mirror.states();
-            let whole = mirror
-                .metadata()
-                .tables(DATABASE_ID)
-                .expect("tables")
-                .iter()
-                .all(|table| table.rows_synced > 0);
-            if states.contains_key("omega")
-                && whole
-                && states.values().all(|state| state == "streaming")
-            {
-                copied.store(true, std::sync::atomic::Ordering::Relaxed);
-                break;
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        mirror.source("INSERT INTO omega VALUES (9,'omega'); INSERT INTO beta VALUES (9,'beta');");
-    };
-    let (result, ()) = tokio::join!(run, write);
-    drop(result.expect("catch-up"));
+    mirror
+        .cycle_writing_after_a_full_copy(
+            "INSERT INTO omega VALUES (9,'omega'); INSERT INTO beta VALUES (9,'beta');",
+        )
+        .await;
     mirror.assert_exact("omega");
     mirror.assert_exact("beta");
 }
@@ -813,5 +909,159 @@ async fn a_truncate_the_copy_was_made_after_does_not_empty_it() {
         assert_eq!(mirror.mirrored("keyed").len(), 101, "round {round}");
         assert_eq!(mirror.mirrored("keyless").len(), 101, "round {round}");
         assert_eq!(mirror.fence("keyed"), None);
+    }
+}
+
+impl Mirror {
+    /// Runs a cycle that copies everything anew, and writes at the source
+    /// once it has, while the cycle goes on.
+    async fn cycle_writing_after_a_full_copy(&self, writes: &str) {
+        let (report, targets) = self.open();
+        let run = run_cdc(
+            &self.pool,
+            &self.metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            CdcOptions {
+                blocking: false,
+                follow: Some(std::time::Duration::from_secs(12)),
+                new_table_root: Some(self.root.clone()),
+                ..CdcOptions::default()
+            },
+        );
+        let write = async {
+            for _ in 0..160 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let tables = self.metadata().tables(DATABASE_ID).expect("tables");
+                if tables
+                    .iter()
+                    .all(|table| table.rows_synced > 0 && table.state == "streaming")
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            self.source(writes);
+        };
+        let (result, ()) = tokio::join!(run, write);
+        drop(result.expect("catch-up"));
+    }
+
+    /// A full copy during which `sql` runs at the source, after the first
+    /// table was read and before the others are.
+    async fn copy_everything_while(&self, report: &ProbeReport, sql: String) {
+        self.store_probe(report);
+        self.metadata()
+            .begin_resnapshot(DATABASE_ID, NOW)
+            .expect("begin the copy");
+        let once = std::sync::Mutex::new(Some(sql));
+        let container = self.mysql.name.clone();
+        let names = report
+            .tables
+            .iter()
+            .map(|table| table.name.as_str())
+            .collect::<Vec<_>>();
+        self.copy_watched(report, &names, move |_| {
+            if let Some(sql) = once.lock().expect("once").take() {
+                super::query_container(&container, "mysql", &sql).expect("meanwhile");
+            }
+        })
+        .await
+        .expect("full copy");
+    }
+}
+
+/// A table is read long after the copy's position is taken, by name, and a
+/// name can be another table's by then: the source answers an old snapshot
+/// with the rows of whatever has the name now.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_renamed_while_it_waits_to_be_copied_is_not_taken_for_another() {
+    let mirror =
+        Mirror::of("CREATE TABLE a_first (id INT PRIMARY KEY); INSERT INTO a_first VALUES (1);")
+            .await;
+    // Created in one second, or each in its own: only then can the copy tell
+    // them apart by when they were made. The stream always can.
+    for (prefix, pause) in [("m", ""), ("n", "DO SLEEP(1.2);")] {
+        let table = |name: &str| format!("{prefix}_{name}");
+        for (name, rows) in [
+            ("left", "was left"),
+            ("right", "was right"),
+            ("stock", "was old"),
+            ("stock_new", "was new"),
+        ] {
+            mirror.source(&format!(
+                "CREATE TABLE {0} (id INT PRIMARY KEY, v VARCHAR(20)); \
+                 INSERT INTO {0} VALUES (1,'{rows}'); {pause}",
+                table(name)
+            ));
+        }
+        let report = mirror.probe().await;
+        mirror
+            .copy_everything_while(
+                &report,
+                format!(
+                    "INSERT INTO {prefix}_left VALUES (2,'was left'); \
+                     RENAME TABLE {prefix}_left TO {prefix}_x, {prefix}_right TO {prefix}_left, {prefix}_x TO {prefix}_right; \
+                     RENAME TABLE {prefix}_stock TO {prefix}_stock_old, {prefix}_stock_new TO {prefix}_stock;"
+                ),
+            )
+            .await;
+        if !pause.is_empty() {
+            for name in ["left", "right", "stock", "stock_new"] {
+                assert!(mirror.flagged(&table(name)), "{name} was taken for another");
+            }
+        }
+        mirror.cycle().await;
+        let names = ["left", "right", "stock", "stock_old"].map(table);
+        for name in &names {
+            if !mirror.flagged(name) {
+                mirror.assert_exact(name);
+            }
+            // Another table's rows are not an old state of this one: any
+            // policy repairs them, and until then nobody is answered.
+            let repairable = mirror
+                .metadata()
+                .tables_needing_auto_resync_under(DATABASE_ID, false)
+                .expect("repairs");
+            assert_eq!(repairable.contains(name), mirror.flagged(name), "{name}");
+        }
+        mirror.assert_exact("a_first");
+        let now = mirror.probe().await;
+        for name in &names {
+            if mirror.flagged(name) {
+                mirror.recopy(&now, name).await.expect("repair");
+            }
+            mirror.source(&format!("INSERT INTO {name} VALUES (9,'live');"));
+        }
+        mirror.cycle().await;
+        for name in &names {
+            mirror.assert_exact(name);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_name_in_other_letters_keeps_every_table_its_own_through_a_full_copy() {
+    let mirror = Mirror::of(
+        "CREATE TABLE alpha (id INT PRIMARY KEY, v VARCHAR(20)); INSERT INTO alpha VALUES (1,'alpha');\
+         CREATE TABLE beta (id INT PRIMARY KEY, v VARCHAR(20)); INSERT INTO beta VALUES (1,'beta');\
+         CREATE TABLE omega (id INT PRIMARY KEY, v VARCHAR(20)); INSERT INTO omega VALUES (1,'omega');",
+    )
+    .await;
+    // The stream never reads the rename: its log is gone.
+    mirror.source("RENAME TABLE omega TO OMEGA; FLUSH BINARY LOGS;");
+    let status = mirror.source("SHOW BINARY LOG STATUS;");
+    let current = status.split('\t').next().expect("file");
+    mirror.source(&format!("PURGE BINARY LOGS TO '{current}';"));
+    mirror
+        .cycle_writing_after_a_full_copy(
+            "INSERT INTO alpha VALUES (9,'alpha'); INSERT INTO beta VALUES (9,'beta');",
+        )
+        .await;
+    for table in ["alpha", "beta"] {
+        mirror.assert_exact(table);
     }
 }

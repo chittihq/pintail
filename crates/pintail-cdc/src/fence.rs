@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use pintail_meta::{MetaStore, SnapshotFence};
+use pintail_meta::{CopyMark, MetaStore, SnapshotFence};
 
 use crate::{
     CdcCheckpoint, CdcError, GtidIdentity, PositionKind, SourceLogEnd, StreamPosition,
@@ -87,47 +87,31 @@ impl Fence {
         }
     }
 
-    /// Whether only the file and offset say where the copy stands.
-    pub(crate) const fn unnamed(&self) -> bool {
-        self.gtids.is_none()
-    }
-
-    /// Why this fence cannot belong to the log the source is writing, which
-    /// ends at `end`. A copy is never ahead of its source, so one past the
-    /// end was read from another server's log, or before this one was
-    /// renumbered: nothing says which changes it holds.
-    pub(crate) fn past_the_end(&self, end: &SourceLogEnd) -> Option<String> {
-        let elsewhere = series(&self.file) != series(&end.file)
-            || log_order(&self.file, self.pos) > log_order(&end.file, end.pos);
-        (self.unnamed() && elsewhere).then(|| {
-            format!(
-                "its copy was read at {}:{}, which is not in the source's log, now at {}:{}: the \
-                 log was renumbered, and which changes the copy holds is not known",
-                self.file, self.pos, end.file, end.pos
-            )
-        })
-    }
-
-    /// Why this fence cannot be on the way of a stream that stood in the
-    /// file `from` and was resumed by the names of its transactions in the
-    /// file `resumed`. The same server goes on in that file or a later one,
-    /// and no later than the copy, which the stream has yet to pass. A
-    /// server also names each file it goes on to, once the stream is there.
-    pub(crate) fn off_the_way(&self, from: &str, resumed: &str) -> Option<String> {
-        let order = |file| log_order(file, 0);
-        (self.unnamed()
-            && !from.is_empty()
-            && from != resumed
-            && (series(from) != series(resumed)
-                || order(resumed) < order(from)
-                || order(resumed) > order(&self.file)))
-        .then(|| {
-            format!(
-                "its copy was read at {}:{}, and the stream went on from {from} in {resumed}: \
-                 the source's log was renumbered, and which changes the copy holds is not known",
-                self.file, self.pos
-            )
-        })
+    /// Why this fence cannot be used on the log the source is writing, which
+    /// ends at `end`. A copy is never ahead of its source, so one that is was
+    /// read from another server, or before the log was renumbered.
+    pub(crate) fn lost(&self, kind: PositionKind, end: Option<&SourceLogEnd>) -> Option<String> {
+        let why = match &self.gtids {
+            Some(held) => end
+                .and_then(|end| end.gtid_set.as_ref())
+                .is_some_and(|executed| held.missing_from(executed) > 0)
+                .then_some("of a source that had transactions this one lacks"),
+            // A stream resumed by the names of transactions can be on another
+            // server than the copy was, and nothing here would show it.
+            None if matches!(kind, PositionKind::MysqlGtid) => {
+                Some("by a release that did not record its transactions")
+            }
+            None => end
+                .is_some_and(|end| {
+                    series(&self.file) != series(&end.file)
+                        || log_order(&self.file, self.pos) > log_order(&end.file, end.pos)
+                })
+                .then_some("which is not in the source's log"),
+        }?;
+        Some(format!(
+            "its copy was read at {}:{}, {why}: which changes it holds is not known",
+            self.file, self.pos
+        ))
     }
 }
 
@@ -136,20 +120,21 @@ fn series(file: &str) -> &str {
     file.rsplit_once('.').map_or(file, |(series, _)| series)
 }
 
-/// The stored fences of the tracked tables, less those the checkpoint has
-/// passed, whether or not a row of the table was among what it passed.
+/// The stored marks of the tracked tables' copies, less those the checkpoint
+/// has passed, whether or not a row of the table was among what it passed.
 pub(crate) fn load(
     metadata: &MetaStore,
+    mark: CopyMark,
     database_id: &str,
     tables: &BTreeMap<String, usize>,
     position: &StreamPosition,
 ) -> Result<Fences, CdcError> {
     let mut fences = Fences::new();
     for (name, &index) in tables {
-        if let Some(stored) = metadata.snapshot_fence(database_id, name)? {
+        if let Some(stored) = metadata.copy_mark(mark, database_id, name)? {
             let fence = Fence::new(stored, position.kind);
             if fence.passed_by(position.gtid_set.as_ref(), &position.file, position.pos) {
-                metadata.clear_snapshot_fence(database_id, name)?;
+                metadata.clear_copy_mark(mark, database_id, name)?;
             } else {
                 fences.insert(index, fence);
             }
@@ -158,11 +143,12 @@ pub(crate) fn load(
     Ok(fences)
 }
 
-/// Lifts the fences `checkpoint`, just made durable, has passed. Not before:
+/// Lifts the marks `checkpoint`, just made durable, has passed. Not before:
 /// a replay from a checkpoint still behind the copy would apply what the
 /// copy holds.
 pub(crate) fn lift_passed<'a>(
     metadata: &MetaStore,
+    mark: CopyMark,
     database_id: &str,
     fences: &mut Fences,
     checkpoint: &CdcCheckpoint,
@@ -189,7 +175,7 @@ pub(crate) fn lift_passed<'a>(
         .collect::<Vec<_>>();
     for index in passed {
         fences.remove(&index);
-        metadata.clear_snapshot_fence(database_id, name(index))?;
+        metadata.clear_copy_mark(mark, database_id, name(index))?;
     }
     Ok(())
 }
@@ -279,36 +265,33 @@ mod tests {
     }
 
     #[test]
-    fn an_old_fence_on_a_renumbered_log_is_not_guessed_at() {
-        let end = |file: &str, pos| SourceLogEnd {
+    fn a_fence_that_cannot_be_placed_is_not_guessed_at() {
+        let end = |file: &str, pos, set: Option<&str>| SourceLogEnd {
             file: file.to_owned(),
             pos,
-            gtid_set: None,
+            gtid_set: set.map(|set| MysqlGtidSet::parse(&format!("{SERVER}:{set}")).expect("set")),
             clock_offset_ms: None,
             diverged: false,
         };
+        let lost = |fence: &Fence, kind, end| fence.lost(kind, Some(&end)).is_some();
+        let (names, files) = (PositionKind::MysqlGtid, PositionKind::FilePosition);
         let old = fence("binlog.000462", 500, None);
-        assert!(old.past_the_end(&end("binlog.000003", 900)).is_some());
-        assert!(old.past_the_end(&end("binlog.000462", 499)).is_some());
-        assert!(old.past_the_end(&end("binlog.000462", 500)).is_none());
-        assert!(old.past_the_end(&end("binlog.1000000", 4)).is_none());
-        assert!(old.past_the_end(&end("mysql-bin.000900", 4)).is_some());
-        assert!(old.off_the_way("binlog.000460", "binlog.000460").is_none());
-        assert!(old.off_the_way("binlog.000460", "binlog.000462").is_none());
-        assert!(old.off_the_way("binlog.000460", "binlog.000003").is_some());
-        assert!(old.off_the_way("binlog.000460", "binlog.000500").is_some());
-        assert!(
-            old.off_the_way("binlog.000460", "mysql-bin.000461")
-                .is_some()
-        );
-        assert!(old.off_the_way("", "binlog.000500").is_none());
-        assert!(old.off_the_way("binlog.000463", "binlog.000463").is_none());
-        let named = fence("binlog.000462", 500, Some("1-9"));
-        assert!(named.past_the_end(&end("binlog.000003", 900)).is_none());
-        assert!(
-            named
-                .off_the_way("binlog.000460", "binlog.000003")
-                .is_none()
-        );
+        for (file, pos, expected) in [
+            ("binlog.000003", 900, true),
+            ("binlog.000462", 499, true),
+            ("binlog.000462", 500, false),
+            ("binlog.1000000", 4, false),
+            ("mysql-bin.000900", 4, true),
+        ] {
+            assert_eq!(lost(&old, files, end(file, pos, None)), expected, "{file}");
+            // By names, the stream can be on another server.
+            assert!(lost(&old, names, end(file, pos, Some("1-900"))));
+        }
+        assert!(old.lost(files, None).is_none());
+        let latest = fence("binlog.000462", 500, Some("1-9"));
+        assert!(!lost(&latest, names, end("binlog.000003", 4, Some("1-9"))));
+        assert!(lost(&latest, names, end("binlog.000900", 4, Some("1-8"))));
+        assert!(!lost(&latest, names, end("binlog.000003", 4, None)));
+        assert!(latest.lost(names, None).is_none());
     }
 }

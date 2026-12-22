@@ -1,6 +1,6 @@
 //! Copy fences: the older release's key beside the transactions, and the
 //! fences that go with every copy of a database.
-use pintail_meta::{MetaStore, SnapshotFence};
+use pintail_meta::{CopyMark, MetaStore, SnapshotFence};
 
 const NOW: &str = "2026-12-22T00:00:00Z";
 
@@ -15,7 +15,8 @@ fn a_fence_rewritten_by_an_older_release_loses_its_transactions() {
         position: 1234,
         gtid_set: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-9".to_owned()),
     };
-    meta.set_snapshot_fence("db", "orders", &fence).unwrap();
+    meta.set_copy_mark(CopyMark::Holds, "db", "orders", &fence)
+        .unwrap();
     assert_eq!(
         meta.setting("cdc_snapshot_fence:db:orders").unwrap(),
         Some("binlog.000003:1234".to_owned())
@@ -27,9 +28,16 @@ fn a_fence_rewritten_by_an_older_release_loses_its_transactions() {
         position: 7,
         gtid_set: None,
     };
-    assert_eq!(meta.snapshot_fence("db", "orders").unwrap(), Some(fence));
-    meta.clear_snapshot_fence("db", "ORDERS").unwrap();
-    assert_eq!(meta.snapshot_fence("db", "orders").unwrap(), None);
+    assert_eq!(
+        meta.copy_mark(CopyMark::Holds, "db", "orders").unwrap(),
+        Some(fence)
+    );
+    meta.clear_copy_mark(CopyMark::Holds, "db", "ORDERS")
+        .unwrap();
+    assert_eq!(
+        meta.copy_mark(CopyMark::Holds, "db", "orders").unwrap(),
+        None
+    );
     assert_eq!(
         meta.setting("cdc_snapshot_fence_gtids:db:orders").unwrap(),
         None
@@ -50,17 +58,22 @@ fn a_full_copy_and_a_reset_drop_every_fence_of_the_database() {
     for id in ["db", "db_2"] {
         meta.upsert_database(id, id, b"dsn", NOW).unwrap();
     }
-    for reset in [false, true] {
-        meta.set_snapshot_fence("db", "orders", &fence).unwrap();
-        meta.set_snapshot_fence("db_2", "orders", &fence).unwrap();
+    for (reset, mark) in [
+        (false, CopyMark::Holds),
+        (true, CopyMark::Holds),
+        (false, CopyMark::ReadTo),
+        (true, CopyMark::ReadTo),
+    ] {
+        meta.set_copy_mark(mark, "db", "orders", &fence).unwrap();
+        meta.set_copy_mark(mark, "db_2", "orders", &fence).unwrap();
         if reset {
             meta.reset_database_replication("db", NOW).unwrap();
         } else {
             meta.begin_resnapshot("db", NOW).unwrap();
         }
-        assert_eq!(meta.snapshot_fence("db", "orders").unwrap(), None);
+        assert_eq!(meta.copy_mark(mark, "db", "orders").unwrap(), None);
         assert_eq!(
-            meta.snapshot_fence("db_2", "orders").unwrap(),
+            meta.copy_mark(mark, "db_2", "orders").unwrap(),
             Some(fence.clone())
         );
     }

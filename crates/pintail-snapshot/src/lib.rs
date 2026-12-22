@@ -14,7 +14,7 @@
     deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)
 )]
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt::Write as _,
     ops::Bound,
     path::{Path, PathBuf},
@@ -29,7 +29,7 @@ use chrono::Utc;
 use mysql_async::{
     IsolationLevel, Params, Pool, Row, Transaction, TxOpts, Value as MysqlValue, prelude::Queryable,
 };
-use pintail_meta::{MetaStore, SnapshotChunkStatus, SnapshotFence};
+use pintail_meta::{CopyMark, MetaStore, SnapshotChunkStatus, SnapshotFence};
 use pintail_probe::{ProbeReport, SourceColumn, SourceFlavor, SourceTable};
 use pintail_store::{StoreError, TableStore};
 use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, SchemaError, StoredRow, Value};
@@ -160,6 +160,13 @@ async fn start_copy_transaction(
 /// for metadata locks and `innodb_lock_wait_timeout` for row locks).
 fn is_lock_wait_timeout(error: &mysql_async::Error) -> bool {
     matches!(error, mysql_async::Error::Server(server) if server.code == 1205)
+}
+
+/// Whether a source error says that a table is not the one an open snapshot
+/// began with: dropped (`ER_NO_SUCH_TABLE`), or made again since by an
+/// `ALTER`, a `TRUNCATE` or a `CREATE` (`ER_TABLE_DEF_CHANGED`).
+fn is_table_gone_or_rebuilt(error: &mysql_async::Error) -> bool {
+    matches!(error, mysql_async::Error::Server(server) if matches!(server.code, 1146 | 1412))
 }
 
 /// Seconds a snapshot waits for a lock another session holds - the global
@@ -610,6 +617,14 @@ async fn run_snapshot_inner(
         coordinator.query_drop("UNLOCK TABLES").await?;
     }
     drop(coordinator);
+    let created = pintail_probe::table_creation_times(pool, &report.database)
+        .await
+        .map_err(|error| match error {
+            pintail_probe::ProbeError::Mysql(error) => SnapshotError::Mysql(error),
+            invalid @ pintail_probe::ProbeError::InvalidMetadata(_) => {
+                SnapshotError::InvalidConfiguration(invalid.to_string())
+            }
+        })?;
 
     let mut queues = (0..worker_count)
         .map(|_| Vec::new())
@@ -624,14 +639,19 @@ async fn run_snapshot_inner(
         .zip(queues)
         .map(|(transaction, queue)| {
             snapshot_worker(
-                pool.clone(),
-                report
-                    .tables
-                    .iter()
-                    .filter(|table| queue.iter().any(|target| target.source.name == table.name))
-                    .cloned()
-                    .collect(),
-                report.server.flavor,
+                CopyOrigin {
+                    pool: pool.clone(),
+                    flavor: report.server.flavor,
+                    probed: report
+                        .tables
+                        .iter()
+                        .filter(|table| queue.iter().any(|target| target.source.name == table.name))
+                        .cloned()
+                        .collect(),
+                    created: created.clone(),
+                    captured: captured_position.clone(),
+                    streamed: !matches!(position, SnapshotPosition::Unavailable),
+                },
                 transaction,
                 queue,
                 metadata_path.clone(),
@@ -747,7 +767,120 @@ fn fence_targets(
         return Ok(());
     }
     let ahead = position != captured;
-    let fence = match captured {
+    let fence = fence_at(captured);
+    for target in targets {
+        let name = &target.source.name;
+        let resumed = metadata
+            .snapshot_chunks(database_id, name)?
+            .iter()
+            .any(|chunk| chunk.status == SnapshotChunkStatus::Completed);
+        if resumed {
+            continue;
+        }
+        metadata.clear_copy_mark(CopyMark::ReadTo, database_id, name)?;
+        match (&fence, ahead) {
+            (_, false) => metadata.clear_copy_mark(CopyMark::Holds, database_id, name)?,
+            (Some(fence), true) => {
+                metadata.set_copy_mark(CopyMark::Holds, database_id, name, fence)?;
+            }
+            (None, true) => {
+                return Err(SnapshotError::InvalidConfiguration(
+                    "source did not report a binlog position for the snapshot, so its tables \
+                     cannot be fenced against replaying their own rows"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a worker knows of the tables it copies from before it reads them.
+struct CopyOrigin {
+    pool: Pool,
+    flavor: SourceFlavor,
+    /// The tables as they were probed for this copy.
+    probed: Vec<SourceTable>,
+    /// When each was created, asked just after the copy's position.
+    created: BTreeMap<String, Option<String>>,
+    captured: SnapshotPosition,
+    /// Whether a stream reads on from before this copy or from it.
+    streamed: bool,
+}
+
+/// Takes hold of a table for this copy, or refuses one that is not the table
+/// the copy was given.
+///
+/// The copy's position is captured first, and its tables are read by name,
+/// one after another, for as long as that takes. A statement up to the
+/// position is passed over by the stream as already in the copy, so an
+/// `ALTER` between the probe and the position would be in neither. And by
+/// the time a table is read its name can be another table's: a rename
+/// changes nothing an open snapshot looks at, and the source answers it with
+/// that table's rows.
+///
+/// A read that asks for no row locks the table's definition and its name
+/// until this worker's transaction ends. What is asked after it therefore
+/// stays true: the shape and the time of creation have to be the ones known
+/// before. Two tables made in one second pass for each other, so how far the
+/// source had got is recorded too: a rename the stream finds between the
+/// copy's position and that one was in the way.
+async fn hold_table(
+    transaction: &mut Transaction<'static>,
+    metadata: &mut MetaStore,
+    database_id: &str,
+    database: &str,
+    origin: &CopyOrigin,
+    name: &str,
+) -> Result<(), SnapshotError> {
+    let gone = || SnapshotError::TableChanged("the source no longer has it".to_owned());
+    transaction
+        .query_drop(format!(
+            "SELECT 1 FROM {}.{} LIMIT 0",
+            quote_identifier(database),
+            quote_identifier(name)
+        ))
+        .await?;
+    let refused = |error| match error {
+        pintail_probe::ProbeError::Mysql(error) => SnapshotError::Mysql(error),
+        invalid @ pintail_probe::ProbeError::InvalidMetadata(_) => {
+            SnapshotError::TableChanged(invalid.to_string())
+        }
+    };
+    let (shape, created) =
+        pintail_probe::probe_table_shape(&origin.pool, database, name, origin.flavor)
+            .await
+            .map_err(refused)?
+            .ok_or_else(gone)?;
+    if !origin
+        .probed
+        .iter()
+        .any(|table| table.name == name && table.same_shape(&shape))
+    {
+        return Err(SnapshotError::TableChanged(
+            "its columns, keys or foreign keys are not the ones that were probed".to_owned(),
+        ));
+    }
+    if origin.created.get(name) != Some(&created) {
+        return Err(SnapshotError::TableChanged(
+            "the name is another table's by now".to_owned(),
+        ));
+    }
+    if origin.streamed {
+        let mut connection = origin.pool.get_conn().await?;
+        let now = capture_position(&mut connection, origin.flavor).await?;
+        if now != origin.captured
+            && let Some(now) = fence_at(&now)
+        {
+            metadata.set_copy_mark(CopyMark::ReadTo, database_id, name, &now)?;
+        }
+    }
+    Ok(())
+}
+
+/// The position as a mark on a table's copy, where the source names one.
+fn fence_at(position: &SnapshotPosition) -> Option<SnapshotFence> {
+    match position {
         SnapshotPosition::Gtid {
             set,
             file: Some(file),
@@ -763,70 +896,12 @@ fn fence_targets(
             gtid_set: None,
         }),
         SnapshotPosition::Gtid { .. } | SnapshotPosition::Unavailable => None,
-    };
-    for target in targets {
-        let name = &target.source.name;
-        let resumed = metadata
-            .snapshot_chunks(database_id, name)?
-            .iter()
-            .any(|chunk| chunk.status == SnapshotChunkStatus::Completed);
-        if resumed {
-            continue;
-        }
-        match (&fence, ahead) {
-            (_, false) => metadata.clear_snapshot_fence(database_id, name)?,
-            (Some(fence), true) => metadata.set_snapshot_fence(database_id, name, fence)?,
-            (None, true) => {
-                return Err(SnapshotError::InvalidConfiguration(
-                    "source did not report a binlog position for the snapshot, so its tables \
-                     cannot be fenced against replaying their own rows"
-                        .to_owned(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Refuses a table whose shape is not the one it was probed with.
-///
-/// The copy was probed before its position was captured, and the stream
-/// passes over every statement up to that position as already in the copy.
-/// An `ALTER` in between would be in neither. Asked after the position was
-/// captured and this worker's snapshot opened, an unchanged shape is the
-/// shape at that position too; a statement after it is the stream's.
-async fn refuse_changed_table(
-    pool: &Pool,
-    database: &str,
-    probed: &[SourceTable],
-    name: &str,
-    flavor: SourceFlavor,
-) -> Result<(), SnapshotError> {
-    let given = probed.iter().find(|table| table.name == name);
-    let now = pintail_probe::probe_table_shape(pool, database, name, flavor)
-        .await
-        .map_err(|error| match error {
-            pintail_probe::ProbeError::Mysql(error) => SnapshotError::Mysql(error),
-            invalid @ pintail_probe::ProbeError::InvalidMetadata(_) => {
-                SnapshotError::TableChanged(invalid.to_string())
-            }
-        })?;
-    match (given, now) {
-        (Some(given), Some(now)) if given.same_shape(&now) => Ok(()),
-        (_, Some(_)) => Err(SnapshotError::TableChanged(
-            "its columns or keys are not the ones that were probed".to_owned(),
-        )),
-        (_, None) => Err(SnapshotError::TableChanged(
-            "the source no longer has it".to_owned(),
-        )),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn snapshot_worker(
-    pool: Pool,
-    probed: Vec<SourceTable>,
-    flavor: SourceFlavor,
+    origin: CopyOrigin,
     mut transaction: Transaction<'static>,
     mut targets: Vec<SnapshotTarget>,
     metadata_path: PathBuf,
@@ -840,23 +915,31 @@ async fn snapshot_worker(
     let mut failures = Vec::new();
     for target in &mut targets {
         let name = target.source.name.clone();
-        let result =
-            match refuse_changed_table(&pool, &source_database, &probed, &name, flavor).await {
-                Ok(()) => {
-                    snapshot_table(
-                        &mut transaction,
-                        &mut metadata,
-                        &database_id,
-                        &source_database,
-                        target,
-                        &options,
-                        &newly_completed,
-                        &progress,
-                    )
-                    .await
-                }
-                refused => refused,
-            };
+        let result = match hold_table(
+            &mut transaction,
+            &mut metadata,
+            &database_id,
+            &source_database,
+            &origin,
+            &name,
+        )
+        .await
+        {
+            Ok(()) => {
+                snapshot_table(
+                    &mut transaction,
+                    &mut metadata,
+                    &database_id,
+                    &source_database,
+                    target,
+                    &options,
+                    &newly_completed,
+                    &progress,
+                )
+                .await
+            }
+            refused => refused,
+        };
         // A lock another session holds on this table past the copy's wait
         // is this table's condition, not the source's: the server rolls
         // back only the statement that waited, so the transaction and the
@@ -864,6 +947,9 @@ async fn snapshot_worker(
         let result = match result {
             Err(SnapshotError::Mysql(error)) if is_lock_wait_timeout(&error) => {
                 Err(SnapshotError::TableLocked(error.to_string()))
+            }
+            Err(SnapshotError::Mysql(error)) if is_table_gone_or_rebuilt(&error) => {
+                Err(SnapshotError::TableChanged(error.to_string()))
             }
             other => other,
         };

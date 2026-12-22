@@ -275,6 +275,19 @@ async fn m3_snapshot_basic_resume_type_fidelity_and_pk_matrix() {
 
 /// Global `Com_select` on the source: how many SELECTs every session has
 /// issued since the server started.
+/// Rows the server has read from its own tables, the catalogue's left out.
+async fn source_rows_read(pool: &Pool) -> u64 {
+    let mut connection = pool.get_conn().await.expect("status connection");
+    connection
+        .query_first::<(String, String), _>("SHOW GLOBAL STATUS LIKE 'Innodb_rows_read'")
+        .await
+        .expect("read Innodb_rows_read")
+        .expect("Innodb_rows_read row")
+        .1
+        .parse()
+        .expect("Innodb_rows_read value")
+}
+
 async fn source_selects(pool: &Pool) -> u64 {
     let mut connection = pool.get_conn().await.expect("status connection");
     let row: Option<(String, String)> = connection
@@ -335,6 +348,7 @@ async fn a_resumed_snapshot_does_not_reread_the_chunks_it_already_holds() {
     drop(first);
 
     let before = source_selects(&pool).await;
+    let rows_before = source_rows_read(&pool).await;
     let resumed = run_snapshot(
         &pool,
         &metadata_path,
@@ -345,13 +359,20 @@ async fn a_resumed_snapshot_does_not_reread_the_chunks_it_already_holds() {
     )
     .await
     .expect("resume over a complete journal");
+    let rows_read = source_rows_read(&pool).await - rows_before;
     let selects = source_selects(&pool).await - before;
     assert_eq!(resumed.tables[0].chunks, 100);
     assert_eq!(resumed.tables[0].rows, RESUME_ROWS);
-    // The tail page that proves the table ended, plus the status reads
-    // around it; a hundred and more means the chunks were read again.
+    // Not one chunk's worth of its hundred thousand rows.
     assert!(
-        selects <= 4,
+        rows_read < 1_000,
+        "a resume over a complete journal read {rows_read} rows at the source"
+    );
+    // The tail page that proves the table ended, the status reads around
+    // it, and the six that make sure it is still the same table; a hundred
+    // and more means the chunks were read again.
+    assert!(
+        selects <= 4 + 6,
         "a resume over a complete journal issued {selects} SELECTs against the source"
     );
     pool.disconnect().await.expect("disconnect source pool");
@@ -418,7 +439,12 @@ async fn a_resumed_keyless_table_skips_its_completed_pages() {
     .expect("resume over a complete journal");
     let selects = source_selects(&pool).await - before;
     assert_eq!(resumed.tables[0].rows, 3);
-    assert!(selects <= 4, "a keyless resume issued {selects} SELECTs");
+    // Six of these make sure it is still the same table; its three pages
+    // read again would be three more.
+    assert!(
+        selects <= 4 + 6,
+        "a keyless resume issued {selects} SELECTs"
+    );
     pool.disconnect().await.expect("disconnect source pool");
 }
 
