@@ -105,8 +105,8 @@ pub(crate) enum DeclaredDefault {
     /// written, and for the rows already stored, the statement's time.
     CurrentTimestamp,
     /// Anything else: a function, an expression, a literal with an
-    /// introducer or in a form this does not read.
-    Other,
+    /// introducer or in a form this does not read, as written.
+    Other(String),
 }
 
 fn declared_default(options: &[sqlparser::ast::ColumnOptionDef]) -> DeclaredDefault {
@@ -125,7 +125,7 @@ fn declared_default(options: &[sqlparser::ast::ColumnOptionDef]) -> DeclaredDefa
             Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
                 DeclaredDefault::Text(text.clone())
             }
-            _ => DeclaredDefault::Other,
+            _ => DeclaredDefault::Other(expression.to_string()),
         },
         Expr::UnaryOp {
             op: operator @ (UnaryOperator::Minus | UnaryOperator::Plus),
@@ -139,9 +139,9 @@ fn declared_default(options: &[sqlparser::ast::ColumnOptionDef]) -> DeclaredDefa
                         number.clone()
                     })
                 }
-                _ => DeclaredDefault::Other,
+                _ => DeclaredDefault::Other(expression.to_string()),
             },
-            _ => DeclaredDefault::Other,
+            _ => DeclaredDefault::Other(expression.to_string()),
         },
         Expr::Function(function)
             if matches!(
@@ -159,7 +159,7 @@ fn declared_default(options: &[sqlparser::ast::ColumnOptionDef]) -> DeclaredDefa
         {
             DeclaredDefault::CurrentTimestamp
         }
-        _ => DeclaredDefault::Other,
+        _ => DeclaredDefault::Other(expression.to_string()),
     }
 }
 

@@ -103,7 +103,9 @@ pub(crate) fn source_conversion(
 fn filled_with_statement_time(column: &SourceColumn, declared: &DeclaredDefault) -> bool {
     match declared {
         DeclaredDefault::CurrentTimestamp => true,
-        DeclaredDefault::Other => current_timestamp_precision(column).is_some(),
+        DeclaredDefault::Other(written) => {
+            catalogue_shows(written, column) && current_timestamp_precision(column).is_some()
+        }
         _ => false,
     }
 }
@@ -117,7 +119,11 @@ fn timestamp_literal<'a>(
 ) -> Option<&'a str> {
     match declared {
         DeclaredDefault::Text(literal) => Some(literal.trim()),
-        DeclaredDefault::Other if !column.default_generated => column.default_value.as_deref(),
+        DeclaredDefault::Other(written)
+            if !column.default_generated && catalogue_shows(written, column) =>
+        {
+            column.default_value.as_deref()
+        }
         _ => None,
     }
 }
@@ -222,7 +228,18 @@ fn added_column_fill(
                 ),
             }
         }
-        DeclaredDefault::Other => catalogue_fill(column, Some(declared), context),
+        // An expression or a literal this does not read is filled from the
+        // catalogue only while the catalogue still shows what the statement
+        // wrote: a default dropped or changed since would fill every stored
+        // row with a value the source never gave it.
+        DeclaredDefault::Other(written) if catalogue_shows(written, column) => {
+            catalogue_fill(column, Some(declared), context)
+        }
+        DeclaredDefault::Other(_) => Err(
+            "the source's default is no longer the expression or literal the statement \
+             declared"
+                .to_owned(),
+        ),
     }
 }
 
@@ -679,7 +696,7 @@ fn declared_agrees(
     value: &Value,
 ) -> bool {
     let written = match declared {
-        DeclaredDefault::Other => return true,
+        DeclaredDefault::Other(written) => return same_expression(written, printed),
         DeclaredDefault::Absent | DeclaredDefault::Null | DeclaredDefault::CurrentTimestamp => {
             return false;
         }
@@ -793,6 +810,66 @@ pub(crate) fn statement_clock(
 /// The columns `statement` adds, when it is an `ALTER TABLE` that does.
 pub(crate) fn declared_columns(statement: &str) -> Option<Vec<AddedColumn>> {
     ddl::added_columns(statement)
+}
+
+/// Whether the catalogue still shows the default `written` declared.
+fn catalogue_shows(written: &str, column: &SourceColumn) -> bool {
+    column
+        .default_value
+        .as_deref()
+        .is_some_and(|printed| same_expression(written, printed))
+}
+
+/// Whether a declared default and the catalogue's rendering of it are one
+/// expression: the catalogue lower-cases functions, adds character-set
+/// introducers and escapes quotes, and drops the parentheses around an
+/// expression default.
+fn same_expression(written: &str, printed: &str) -> bool {
+    fn canonical(text: &str) -> String {
+        let mut text = text.to_ascii_lowercase();
+        for introducer in [
+            "_utf8mb4", "_utf8mb3", "_utf8", "_latin1", "_binary", "_ascii",
+        ] {
+            text = text.replace(introducer, "");
+        }
+        text.retain(|character| {
+            !character.is_whitespace() && character != '\\' && character != '`'
+        });
+        loop {
+            let inner = text
+                .strip_prefix('(')
+                .and_then(|inner| inner.strip_suffix(')'))
+                .filter(|inner| balanced(inner));
+            match inner {
+                Some(inner) => text = inner.to_owned(),
+                None => break,
+            }
+        }
+        if let Some(hex) = text
+            .strip_prefix("x'")
+            .and_then(|hex| hex.strip_suffix('\''))
+        {
+            text = format!("0x{hex}");
+        }
+        text
+    }
+    fn balanced(text: &str) -> bool {
+        let mut depth = 0_i32;
+        for character in text.chars() {
+            match character {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        depth == 0
+    }
+    canonical(written) == canonical(printed)
 }
 
 #[cfg(test)]
