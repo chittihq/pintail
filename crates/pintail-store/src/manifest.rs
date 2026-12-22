@@ -1,4 +1,4 @@
-use std::{fs::OpenOptions, io::Write, path::Path};
+use std::{fs::OpenOptions, io::Write, path::Path, sync::Arc};
 
 use pintail_types::{KeyMode, TableSchema};
 use xxhash_rust::xxh3::xxh3_64;
@@ -12,6 +12,9 @@ use crate::{
     },
     sketch::{DistinctSketch, SKETCH_REGISTERS},
 };
+
+mod held;
+pub(crate) use held::forget_under;
 
 pub(crate) const FILE_NAME: &str = "manifest.ptm";
 const MAGIC: &[u8; 5] = b"PTMAN";
@@ -58,9 +61,13 @@ impl Manifest {
     }
 }
 
-pub(crate) fn load(directory: &Path, schema: &TableSchema) -> Result<Manifest, StoreError> {
-    let Some(manifest) = read(directory)? else {
-        return Ok(Manifest::empty(schema));
+/// The manifest published in `directory`, checked against `schema`. Decoded
+/// only when its file is not the one this process last wrote or read (see
+/// [`held`]), so an open whose table did not change shares the manifest
+/// the open before it had.
+pub(crate) fn load(directory: &Path, schema: &TableSchema) -> Result<Arc<Manifest>, StoreError> {
+    let Some(manifest) = held::current(directory)? else {
+        return Ok(Arc::new(Manifest::empty(schema)));
     };
     if manifest.schema_version > schema.version() {
         return Err(StoreError::SchemaMismatch {
@@ -82,6 +89,14 @@ pub(crate) fn load(directory: &Path, schema: &TableSchema) -> Result<Manifest, S
             "table key mode cannot change after data is created".into(),
         ));
     }
+    if manifest.schema_version < schema.version() {
+        // What scans resolve is kept with the manifest and was resolved
+        // under the schema it names: an open under a newer one keeps its
+        // own.
+        let mut manifest = manifest.as_ref().clone();
+        manifest.layer_index = crate::store::LayerIndexSlot::default();
+        return Ok(Arc::new(manifest));
+    }
     Ok(manifest)
 }
 
@@ -89,7 +104,7 @@ pub(crate) fn load(directory: &Path, schema: &TableSchema) -> Result<Manifest, S
 /// committed version or any segment's newest row - without the schema a
 /// full open checks it against. `None` when the table has no manifest.
 pub(crate) fn highest_version_at_rest(directory: &Path) -> Result<Option<u64>, StoreError> {
-    Ok(read(directory)?.map(|manifest| {
+    Ok(held::current(directory)?.map(|manifest| {
         manifest
             .segments
             .iter()
@@ -107,7 +122,7 @@ pub(crate) fn columns_with_null_rows_at_rest(
     directory: &Path,
     column_ids: &[u32],
 ) -> Result<Vec<u32>, StoreError> {
-    let Some(manifest) = read(directory)? else {
+    let Some(manifest) = held::current(directory)? else {
         return Ok(Vec::new());
     };
     Ok(column_ids
@@ -131,32 +146,18 @@ pub(crate) fn columns_with_null_rows_at_rest(
 /// The segment files the published manifest names, without reading the
 /// segments or holding the table's writer lock; empty when there is none.
 pub(crate) fn segment_files_at_rest(directory: &Path) -> Result<Vec<String>, StoreError> {
-    Ok(read(directory)?.map_or_else(Vec::new, |manifest| {
+    Ok(held::current(directory)?.map_or_else(Vec::new, |manifest| {
         manifest
             .segments
-            .into_iter()
+            .iter()
             .map(|segment| segment.file_name.clone())
             .collect()
     }))
 }
 
-/// Decodes the published manifest, checking its own integrity but not that
-/// it fits any schema. `None` when there is none.
-#[allow(clippy::too_many_lines)]
-fn read(directory: &Path) -> Result<Option<Manifest>, StoreError> {
-    let path = directory.join(FILE_NAME);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(StoreError::io(
-                format!("read manifest {}", path.display()),
-                error,
-            ));
-        }
-    };
+/// The checksum a manifest file ends in, once its bytes are proven to match
+/// it.
+fn checksum_of(bytes: &[u8]) -> Result<u64, StoreError> {
     if bytes.len() < MAGIC.len() + 1 + size_of::<u64>() {
         return Err(StoreError::corrupt_manifest(0, "manifest is too short"));
     }
@@ -172,7 +173,16 @@ fn read(directory: &Path) -> Result<Option<Manifest>, StoreError> {
             "checksum mismatch",
         ));
     }
+    Ok(expected)
+}
 
+/// Decodes a manifest file whose checksum was proven ([`checksum_of`]),
+/// checking its own integrity but not that it fits any schema.
+#[allow(clippy::too_many_lines)]
+fn decode(bytes: &[u8]) -> Result<Manifest, StoreError> {
+    #[cfg(test)]
+    DECODED.with(|decoded| decoded.set(decoded.get() + 1));
+    let checksum_offset = bytes.len().saturating_sub(size_of::<u64>());
     let mut decoder = Decoder::new(&bytes[..checksum_offset]);
     if decoder
         .take(MAGIC.len())
@@ -294,7 +304,7 @@ fn read(directory: &Path) -> Result<Option<Manifest>, StoreError> {
         ));
     }
 
-    Ok(Some(Manifest {
+    Ok(Manifest {
         generation,
         schema_version,
         schema_fingerprint: stored_fingerprint,
@@ -305,10 +315,18 @@ fn read(directory: &Path) -> Result<Option<Manifest>, StoreError> {
         committed_version,
         segments,
         layer_index: crate::store::LayerIndexSlot::default(),
-    }))
+    })
 }
 
-pub(crate) fn publish(directory: &Path, manifest: &Manifest) -> Result<(), StoreError> {
+#[cfg(test)]
+thread_local! {
+    /// How many manifests this thread decoded from their files.
+    pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes `manifest` the table's, durably, and leaves it for the opens that
+/// follow, which then share it instead of decoding the file.
+pub(crate) fn publish(directory: &Path, manifest: &Arc<Manifest>) -> Result<(), StoreError> {
     let bytes = encode(manifest)?;
     let temporary = directory.join(".manifest.ptm.tmp");
     let destination = directory.join(FILE_NAME);
@@ -323,7 +341,9 @@ pub(crate) fn publish(directory: &Path, manifest: &Manifest) -> Result<(), Store
         .map_err(|error| StoreError::io("write temporary manifest", error))?;
     std::fs::rename(&temporary, &destination)
         .map_err(|error| StoreError::io("publish manifest", error))?;
-    sync_directory(directory)
+    sync_directory(directory)?;
+    held::published(directory, checksum_of(&bytes)?, manifest);
+    Ok(())
 }
 
 pub(crate) fn encode(manifest: &Manifest) -> Result<Vec<u8>, StoreError> {

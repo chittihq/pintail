@@ -51,6 +51,14 @@ pub struct TableSnapshot {
     pub(super) estimated_bytes: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next open, between the manifest and the
+    /// log.
+    pub(super) static BEFORE_THE_LOG: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The instance a reader open of `directory` under `schema` carries.
 ///
 /// An instance used to be new for every open, so a reader that reopened a
@@ -431,8 +439,12 @@ impl TableSnapshot {
         // an instance of its own.
         let lineage = crate::publication::lineage(&directory);
         for _ in 0..8 {
-            let manifest = Arc::new(manifest::load(&directory, &schema)?);
+            let manifest = manifest::load(&directory, &schema)?;
             register_pinned_manifest(&directory, &manifest);
+            #[cfg(test)]
+            if let Some(interruption) = BEFORE_THE_LOG.take() {
+                interruption();
+            }
             let recovery = crate::wal::recover_read_only(&directory.join(WAL_FILE))?;
             let latest = manifest::load(&directory, &schema)?;
             if manifest.generation != latest.generation

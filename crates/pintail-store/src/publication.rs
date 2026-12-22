@@ -249,6 +249,7 @@ pub fn publish_changes_under(path: &Path) {
         entry.begin_lineage();
         entry.writers > 0
     });
+    crate::manifest::forget_under(&path);
     directories_changed();
 }
 
@@ -353,6 +354,7 @@ impl Publisher {
     /// Follows the table to `directory` after its files, lock file included,
     /// moved there.
     pub(crate) fn relocate(&mut self, directory: &Path) {
+        crate::manifest::forget_under(&self.directory);
         let mut registry = registry();
         if let Some(entry) = registry.get_mut(self.directory.as_ref()) {
             entry.writers = entry.writers.saturating_sub(1);

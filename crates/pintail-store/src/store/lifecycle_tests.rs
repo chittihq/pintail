@@ -1540,8 +1540,9 @@ mod resumed_copy {
             }
             manifest.generation += 1;
             manifest.epoch += 1;
+            let manifest = Arc::new(manifest);
             manifest::publish(directory.path(), &manifest).unwrap();
-            table.manifest = Arc::new(manifest);
+            table.manifest = manifest;
             assert_eq!(visible(&table), first, "the duplicates change no answer");
             assert!(table.snapshot().sma_fold_state().is_none());
         }

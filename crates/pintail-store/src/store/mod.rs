@@ -6,6 +6,8 @@ mod layer_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 mod merge_inputs;
+#[cfg(test)]
+mod reopen_tests;
 mod scan;
 pub(crate) mod side_index;
 mod snapshot;
@@ -823,7 +825,6 @@ impl TableStore {
                 .map(|segment| segment.max_version)
                 .fold(commit_version, u64::max);
         }
-        let manifest = Arc::new(manifest);
         if !changed {
             opening.unchanged();
         }
@@ -1336,9 +1337,10 @@ impl TableStore {
                 .checked_add(STAGED_SEGMENT_IDS)
                 .ok_or(StoreError::SequenceOverflow)?;
             let _published = self.publication.publishing();
+            let next_manifest = Arc::new(next_manifest);
             manifest::publish(&self.directory, &next_manifest)?;
             self.staged_ids = base..next_manifest.next_segment_id;
-            self.manifest = Arc::new(next_manifest);
+            self.manifest = next_manifest;
         }
         let id = self.staged_ids.start;
         self.staged_ids.start += 1;
@@ -1415,6 +1417,7 @@ impl TableStore {
         }
         if published > 0 {
             let _published = self.publication.publishing();
+            let next_manifest = Arc::new(next_manifest);
             if let Err(error) = manifest::publish(&self.directory, &next_manifest) {
                 for segment in next_manifest.segments.iter().rev().take(published) {
                     let path = self.directory.join(&segment.file_name);
@@ -1423,7 +1426,7 @@ impl TableStore {
                 }
                 return Err(error);
             }
-            self.manifest = Arc::new(next_manifest);
+            self.manifest = next_manifest;
             self.commit_version = applied;
         }
         for path in repeated {
@@ -1504,9 +1507,10 @@ impl TableStore {
             .ok_or(StoreError::SequenceOverflow)?;
         next_manifest.schema_version = schema.version();
         next_manifest.schema_fingerprint = segment::schema_fingerprint(&schema);
+        let next_manifest = Arc::new(next_manifest);
         manifest::publish(&self.directory, &next_manifest)?;
         self.schema = schema;
-        self.manifest = Arc::new(next_manifest);
+        self.manifest = next_manifest;
         Ok(())
     }
 
@@ -1538,6 +1542,7 @@ impl TableStore {
             .checked_add(1)
             .ok_or(StoreError::SequenceOverflow)?;
         next_manifest.next_segment_id = self.manifest.next_segment_id;
+        let next_manifest = Arc::new(next_manifest);
         manifest::publish(&self.directory, &next_manifest)?;
 
         self.memtable.clear();
@@ -1547,7 +1552,7 @@ impl TableStore {
             // The copy that follows starts the table's versions again.
             self.commit_version = 0;
         }
-        let previous = std::mem::replace(&mut self.manifest, Arc::new(next_manifest));
+        let previous = std::mem::replace(&mut self.manifest, next_manifest);
         let paths = previous
             .segments
             .iter()
@@ -1721,8 +1726,9 @@ impl TableStore {
         next_manifest
             .segments
             .retain(|meta| !superseded.contains(&meta.file_name));
+        let next_manifest = Arc::new(next_manifest);
         manifest::publish(&self.directory, &next_manifest)?;
-        let previous = std::mem::replace(&mut self.manifest, Arc::new(next_manifest));
+        let previous = std::mem::replace(&mut self.manifest, next_manifest);
         if !superseded.is_empty() {
             self.retired.push(RetiredGeneration {
                 readers: Arc::downgrade(&previous),
@@ -1833,10 +1839,11 @@ impl TableStore {
             .checked_add(1)
             .ok_or(StoreError::SequenceOverflow)?;
         next_manifest.segments.push(segment);
+        let next_manifest = Arc::new(next_manifest);
         manifest::publish(&self.directory, &next_manifest)?;
         crash_point("store.flush.after_manifest")?;
 
-        self.manifest = Arc::new(next_manifest);
+        self.manifest = next_manifest;
         Ok(segment_path)
     }
 
@@ -2006,9 +2013,10 @@ impl TableStore {
         let upgraded = retired_paths.len();
         let _published = self.publication.publishing();
         crash_point(sites.before_publish)?;
+        let next_manifest = Arc::new(next_manifest);
         manifest::publish(&self.directory, &next_manifest)?;
         crash_point(sites.after_publish)?;
-        let previous = std::mem::replace(&mut self.manifest, Arc::new(next_manifest));
+        let previous = std::mem::replace(&mut self.manifest, next_manifest);
         self.retired.push(RetiredGeneration {
             readers: Arc::downgrade(&previous),
             paths: retired_paths,
@@ -2072,9 +2080,10 @@ impl TableStore {
             .checked_add(RESERVED_SEGMENT_IDS)
             .ok_or(StoreError::SequenceOverflow)?;
         let _published = self.publication.publishing();
+        let next_manifest = Arc::new(next_manifest);
         manifest::publish(&self.directory, &next_manifest)?;
         crash_point(sites.after_reserve)?;
-        self.manifest = Arc::new(next_manifest);
+        self.manifest = next_manifest;
         Ok(id_base)
     }
 
@@ -2485,9 +2494,10 @@ impl TableStore {
             .segments
             .split_off(self.manifest.segments.len());
         replace_inputs(&mut next_manifest.segments, &plan.indices, outputs);
+        let next_manifest = Arc::new(next_manifest);
         manifest::publish(&self.directory, &next_manifest)?;
 
-        let previous = std::mem::replace(&mut self.manifest, Arc::new(next_manifest));
+        let previous = std::mem::replace(&mut self.manifest, next_manifest);
         self.retired.push(RetiredGeneration {
             readers: Arc::downgrade(&previous),
             paths: retired_paths,
@@ -3435,19 +3445,22 @@ pub(crate) fn lock_writer(lock: &File, context: &'static str) -> Result<(), Stor
 /// and fingerprint.
 fn publish_schema_upgrade(
     directory: &Path,
-    manifest: &mut Manifest,
+    manifest: &mut Arc<Manifest>,
     schema: &TableSchema,
 ) -> Result<(), StoreError> {
-    manifest.generation = manifest
+    let mut next_manifest = manifest.as_ref().clone();
+    next_manifest.layer_index = LayerIndexSlot::default();
+    next_manifest.generation = next_manifest
         .generation
         .checked_add(1)
         .ok_or(StoreError::SequenceOverflow)?;
-    manifest.epoch = manifest
+    next_manifest.epoch = next_manifest
         .epoch
         .checked_add(1)
         .ok_or(StoreError::SequenceOverflow)?;
-    manifest.schema_version = schema.version();
-    manifest.schema_fingerprint = segment::schema_fingerprint(schema);
+    next_manifest.schema_version = schema.version();
+    next_manifest.schema_fingerprint = segment::schema_fingerprint(schema);
+    *manifest = Arc::new(next_manifest);
     manifest::publish(directory, manifest)
 }
 
@@ -3521,7 +3534,7 @@ fn adapt_recovered_row(
 /// span, row count and version span; only those have their bytes compared.
 fn collapse_identical_segments(
     directory: &Path,
-    manifest: &mut Manifest,
+    manifest: &mut Arc<Manifest>,
 ) -> Result<bool, StoreError> {
     let mut order = (0..manifest.segments.len()).collect::<Vec<_>>();
     order.sort_by(|left, right| {
@@ -3560,20 +3573,23 @@ fn collapse_identical_segments(
     if duplicates.is_empty() {
         return Ok(false);
     }
+    let mut next_manifest = manifest.as_ref().clone();
+    next_manifest.layer_index = LayerIndexSlot::default();
     let mut index = 0;
-    manifest.segments.retain(|_| {
+    next_manifest.segments.retain(|_| {
         let keep = !duplicates.contains(&index);
         index += 1;
         keep
     });
-    manifest.generation = manifest
+    next_manifest.generation = next_manifest
         .generation
         .checked_add(1)
         .ok_or(StoreError::SequenceOverflow)?;
-    manifest.epoch = manifest
+    next_manifest.epoch = next_manifest
         .epoch
         .checked_add(1)
         .ok_or(StoreError::SequenceOverflow)?;
+    *manifest = Arc::new(next_manifest);
     manifest::publish(directory, manifest)?;
     Ok(true)
 }
