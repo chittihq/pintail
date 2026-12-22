@@ -3937,6 +3937,150 @@ async fn a_paused_table_loses_a_default_read_on_another_server() {
     );
 }
 
+/// On MariaDB the mirror places columns by the table's count of source
+/// columns. A VIRTUAL column added in place changes that count; the next
+/// cycle opens the table from the stored probe, as the supervisor does, and
+/// must still place every row.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MariaDB 11 on the configured Docker host"]
+#[allow(clippy::too_many_lines)]
+async fn a_virtual_column_added_on_mariadb_stays_in_place_in_the_next_cycle() {
+    let mysql = MysqlContainer::start_variant(
+        "virtual-count",
+        "mariadb:11",
+        "mariadb",
+        &[
+            "--server-id=311",
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+            "--binlog-row-image=FULL",
+        ],
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%';\
+             CREATE TABLE t (id INT PRIMARY KEY, a INT NULL, b INT NULL);\
+             INSERT INTO t VALUES (1, 1, 2);",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(
+            DATABASE_ID,
+            "app",
+            mysql.dsn().as_bytes(),
+            "2026-12-22T00:00:00Z",
+        )
+        .expect("register source");
+    // The supervisor's table inventory.
+    metadata
+        .refresh_database_probe_json(
+            DATABASE_ID,
+            &serde_json::to_string(&report).expect("probe JSON"),
+            "2026-12-22T00:00:00Z",
+        )
+        .expect("stored probe");
+    drop(metadata);
+    let snapshot_targets = report
+        .tables
+        .iter()
+        .map(|source| {
+            let store = TableStore::open(
+                workspace.path().join(&source.name),
+                source.table_schema().expect("table schema"),
+                StoreOptions::default(),
+            )
+            .expect("table store");
+            SnapshotTarget::new(source.clone(), store).expect("snapshot target")
+        })
+        .collect();
+    let snapshot = run_snapshot(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        snapshot_targets,
+        SnapshotOptions::default(),
+    )
+    .await
+    .expect("snapshot");
+    let mut metadata = MetaStore::open(&metadata_path).expect("generations");
+    for source in &report.tables {
+        pintail_cdc::freeze_first_generation(&mut metadata, DATABASE_ID, source)
+            .expect("first generation");
+    }
+    drop(metadata);
+    let targets = snapshot
+        .targets
+        .into_iter()
+        .map(|target| {
+            let source = target.source().clone();
+            CdcTarget::new(source, target.into_store()).expect("CDC target")
+        })
+        .collect::<Vec<_>>();
+    mysql
+        .query_batch(
+            "ALTER TABLE t ADD COLUMN v INT AS (a + 1) VIRTUAL;\
+             INSERT INTO t (id, a, b) VALUES (2, 10, 20);",
+        )
+        .expect("a VIRTUAL column");
+    finite_catch_up(&pool, &metadata_path, &report, targets)
+        .await
+        .expect("the cycle that reads the ALTER");
+    // The next cycle, opened from what is stored.
+    let stored: ProbeReport = serde_json::from_str(
+        &MetaStore::open(&metadata_path)
+            .expect("stored probe")
+            .database(DATABASE_ID)
+            .expect("database")
+            .and_then(|database| database.probe_json)
+            .expect("probe JSON"),
+    )
+    .expect("stored report");
+    let targets = stored
+        .tables
+        .iter()
+        .map(|source| {
+            CdcTarget::open_tracked(
+                &metadata_path,
+                DATABASE_ID,
+                source.clone(),
+                workspace.path().join(&source.name),
+                StoreOptions::default(),
+            )
+            .expect("reopen from history")
+        })
+        .collect::<Vec<_>>();
+    mysql
+        .query_batch("INSERT INTO t (id, a, b) VALUES (3, 30, 40);")
+        .expect("a row in the next cycle");
+    let result = finite_catch_up(&pool, &metadata_path, &stored, targets)
+        .await
+        .expect("the next cycle");
+    let flagged = MetaStore::open(&metadata_path)
+        .expect("outcome")
+        .tables(DATABASE_ID)
+        .expect("tables")
+        .into_iter()
+        .filter(|table| table.state == "needs_resync")
+        .map(|table| format!("{}: {}", table.name, table.last_error.unwrap_or_default()))
+        .collect::<Vec<_>>();
+    assert!(flagged.is_empty(), "copied in the next cycle: {flagged:?}");
+    let rows = cdc_target(&result.targets, "t")
+        .store()
+        .snapshot()
+        .scan()
+        .expect("scan");
+    assert_eq!(rows.len(), 3);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]
