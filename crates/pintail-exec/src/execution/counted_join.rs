@@ -2086,11 +2086,11 @@ mod tests {
     /// The rows a filter turned away are not held with those it passed.
     #[test]
     fn a_look_holds_only_the_rows_that_pass() {
-        let row = |id: u64| {
+        let row = |id: u64, passing: u64, width: usize| {
             vec![
                 Stored::UInt64(id),
-                Stored::Int64(i64::from(id.is_multiple_of(100))),
-                Stored::Utf8("x".repeat(1_000)),
+                Stored::Int64(i64::from(id % 100 < passing)),
+                Stored::Utf8("x".repeat(width)),
             ]
         };
         let memory = MemoryTracker::new(32 << 20);
@@ -2100,13 +2100,13 @@ mod tests {
             Collation::default(),
         )
         .expect("integers");
-        let left = |rows: u64, every: bool| super::PullOperator::Filter {
+        let left = |rows: u64, passing: u64, width: usize| super::PullOperator::Filter {
             input: Box::new(super::PullOperator::Rows {
-                rows: (0..rows).map(row).collect(),
+                rows: (0..rows).map(|id| row(id, passing, width)).collect(),
                 cursor: 0,
                 column_types: vec![DataType::UInt64, DataType::Int64, DataType::Utf8],
             }),
-            predicate: super::CompiledExpr::Column(usize::from(!every)),
+            predicate: super::CompiledExpr::Column(1),
             storage: false,
         };
         let look = |mut left: super::PullOperator| {
@@ -2117,10 +2117,60 @@ mod tests {
             looked.map(|(_, keys)| (keys.len(), held))
         };
         // Four megabytes are read; forty rows of them are held.
-        let (keys, held) = look(left(4_000, false)).expect("held");
+        let (keys, held) = look(left(4_000, 1, 1_000)).expect("held");
         assert_eq!(keys, 40);
         assert!(held < 200_000, "{held}");
-        assert!(look(left(4_000, true)).is_none());
+        assert!(look(left(4_000, 100, 1_000)).is_none());
+        // Where most rows pass, the batch is held whole: three megabytes for
+        // under two of rows.
+        assert!(look(left(3_000, 55, 1_000)).is_none());
+        // Of narrow rows the keys take the most.
+        let (_, held) = look(left(7_000, 100, 0)).expect("held");
+        assert!((1_000_000..=2 << 20).contains(&held), "{held}");
+        assert!(look(left(13_000, 100, 0)).is_none());
+    }
+
+    /// Text of two collations is not read through one side's keys.
+    #[test]
+    fn keys_of_two_collations_are_not_read_through() {
+        let sql = "SELECT a.pair, COUNT(b.few) FROM readings a LEFT JOIN readings b \
+                   ON a.note = b.note GROUP BY a.pair";
+        with_plan(sql, 1, |mut plan, _| {
+            let PhysicalPlan::HashAggregate { input, .. } = aggregate(&mut plan) else {
+                unreachable!("an aggregate was found")
+            };
+            let PhysicalPlan::HashJoin {
+                left_key,
+                right_key,
+                ..
+            } = &mut **input
+            else {
+                unreachable!("a hash join was found")
+            };
+            let mode = super::hash_join_key_mode(
+                left_key.data_type,
+                right_key.data_type,
+                Collation::default(),
+            )
+            .expect("text");
+            let pairing = super::Pairing::Equal {
+                left: vec![(super::CompiledExpr::Column(0), mode)],
+                right: vec![(super::CompiledExpr::Column(0), mode)],
+                rows: 0,
+                by_key: std::collections::HashMap::new(),
+            };
+            let through = |right_key: &super::BoundExpr, null_safe: bool| {
+                super::read_through(&[(&*left_key, right_key, null_safe)], &pairing).is_some()
+            };
+            assert!(through(right_key, false));
+            assert!(!through(right_key, true));
+            let mut other = (*right_key).clone();
+            let super::BoundExprKind::Column(column) = &mut other.kind else {
+                panic!("a plain column")
+            };
+            column.collation = Some("utf8mb4_bin".to_owned());
+            assert!(!through(&other, false));
+        });
     }
 
     /// A row whose key is NULL pairs with nothing and is not one of those

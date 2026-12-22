@@ -565,7 +565,7 @@ fn the_right_side_is_read_through_a_small_left_sides_keys() {
     let ids = [0, 1, 7, 13, 26, 900, 901];
     // The condition, the keys either side is paired by, and whether the
     // first of them is one to read through.
-    let cases: [Case; 8] = [
+    let cases: [Case; 9] = [
         ("a.pair = b.pair", vec![(pair, pair)], true),
         // Unsigned beside signed, and the left table's own key.
         ("a.id = b.pair", vec![(id, pair)], true),
@@ -582,6 +582,7 @@ fn the_right_side_is_read_through_a_small_left_sides_keys() {
         ("a.pair = b.pair + 0", vec![(pair, pair)], false),
         ("a.pair = b.pair + 0e0", vec![(pair, pair)], false),
         ("a.half <=> b.half", vec![(halved, halved)], false),
+        ("a.pair <=> b.pair", vec![(pair, pair)], false),
     ];
     for (on, keys, through) in cases {
         let null_safe = on.contains("<=>");
@@ -624,7 +625,7 @@ fn the_right_side_is_read_through_a_small_left_sides_keys() {
             } else {
                 assert!(
                     counters.counted_join_right_rows == ROWS
-                        || counters.counted_join_declined_rows > 0,
+                        || counters.counted_join_declined_rows >= 1_024,
                     "{sql}"
                 );
             }
@@ -835,11 +836,10 @@ fn a_costly_side_warns_once() {
             0,
         ),
         ("COUNT(1 / b.pair)", grouped, "a.pair = b.pair", 4),
-        // The same with rows of no known number, given up after the last.
+        // The same given up only after the last of its few rows.
         (
             "COUNT(1 / b.pair)",
-            "(SELECT c.pair, c.id FROM readings c JOIN readings e ON e.id = c.id \
-             GROUP BY c.pair, c.id)",
+            "(SELECT pair, id FROM readings WHERE id < 900 GROUP BY pair, id)",
             "a.pair = b.pair",
             4,
         ),
