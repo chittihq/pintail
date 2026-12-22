@@ -184,6 +184,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the source, and empties no table before the copy that refills it has begun.
 - After an outage of the source, the changes that waited are applied before
   any table is copied, so a large copy does not hold up all other tables.
+- A statement that waits for the metadata store's lock no longer fails with
+  "database is locked" while others keep getting it. Under many writers the
+  one that had waited longest asked least often, and gave up after five
+  seconds.
 - Renaming a key or indexed column copies the table again instead of failing
   its reads, and swapping two names in one `RENAME COLUMN` no longer stops
   the database's stream.
