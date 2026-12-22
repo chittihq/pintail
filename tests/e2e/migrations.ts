@@ -45,6 +45,8 @@ const SUPERVISOR_MS = process.env.PINTAIL_E2E_SUPERVISOR_MS ?? '2500'
 /// A refused migration quarantines the table and the supervisor resyncs it;
 /// the copies here are a handful of rows, so the wait is for the cadence.
 const CONVERGE_MS = Number(process.env.PINTAIL_MIGRATIONS_CONVERGE_MS ?? 90_000)
+/// The end of any one wait, however much the stream and the copies move.
+const WAIT_LIMIT_MS = Number(process.env.PINTAIL_MIGRATIONS_WAIT_LIMIT_MS ?? 600_000)
 /// The source's `binlog_row_metadata`. MINIMAL is what deployed sources run
 /// and the gate's default; FULL puts column names in every row event.
 const ROW_METADATA = process.env.PINTAIL_MIGRATIONS_ROW_METADATA ?? 'MINIMAL'
@@ -2359,7 +2361,7 @@ function streamPosition(): LogPosition | undefined {
 /// A table's standing in the metadata store, and the queue of automatic
 /// copies as one text: the tables set aside and the ones being copied. The
 /// queue moved when that text changed.
-function copyStanding(table: string): { waiting: boolean; reason: string | null; queue: string; entries: string[] } | undefined {
+function copyStanding(table: string): { waiting: boolean; reason: string | null; queue: string; entries: { name: string; copying: boolean; reason: string | null }[] } | undefined {
   const meta = new Database(join(pintailDataDir, 'pintail-meta.db'), { readonly: true })
   try {
     const rows = meta
@@ -2371,9 +2373,9 @@ function copyStanding(table: string): { waiting: boolean; reason: string | null;
       waiting: !!own && waits(own.state),
       reason: own?.last_error ?? null,
       queue: rows.filter((row) => waits(row.state)).map((row) => `${row.name}:${row.state}`).join(','),
-      // Who waits, and why: a table that leaves the queue and comes back for
-      // the same reason goes round.
-      entries: rows.filter((row) => waits(row.state)).map((row) => `${row.name}: ${row.last_error ?? ''}`),
+      // Who waits, and why. The reason is cleared when a copy begins: a table
+      // being copied stands for the one it was set aside for (`converge`).
+      entries: rows.filter((row) => waits(row.state)).map((row) => ({ name: row.name, copying: row.state === 'snapshotting', reason: row.last_error })),
     }
   } catch {
     return undefined
@@ -2389,18 +2391,20 @@ function copyStanding(table: string): { waiting: boolean; reason: string | null;
 /// failure, and fails once it has stood still for a window, so a stopped
 /// stream is one. A table set aside for an automatic copy waits as long as
 /// the queue of copies moves, and its window counts from the end of its own
-/// copy; it fails when the queue stands still for a window, when another
+/// copy; it fails when the queue stands still for a window, when a
 /// table comes back into it for the same reason while this one waits (the
 /// queue then moves without coming nearer), or when the table is set aside
-/// again for the same reason after its copy.
+/// again for the same reason after its copy. Whatever moves, it fails after
+/// `WAIT_LIMIT_MS`.
 async function converge(table: string, columns: string, deadlineMs = CONVERGE_MS): Promise<string | undefined> {
   const statement = `SELECT ${columns} FROM ${table} ORDER BY id`
   const target = await sourceLogEnd()
   let passedAt: number | undefined = target ? undefined : Date.now()
+  const startedAt = Date.now()
   let seen = streamPosition()
-  let movedAt = Date.now()
+  let movedAt = startedAt
   let last: string | undefined = 'never compared'
-  let waited: { reason: string | null; queue: string; movedAt: number; inside: Set<string>; left: Set<string> } | undefined
+  let waited: { reason: string | null; queue: string; movedAt: number; inside: Map<string, string>; begun: Set<string> } | undefined
   let copied: { reason: string | null } | undefined
   for (;;) {
     const expected = await mysqlRows(statement)
@@ -2417,16 +2421,29 @@ async function converge(table: string, columns: string, deadlineMs = CONVERGE_MS
       movedAt = now
     }
     if (passedAt === undefined && position && target && laterOrSame(position, target)) passedAt = now
+    if (now > startedAt + WAIT_LIMIT_MS) return `${last} (still waiting after ${WAIT_LIMIT_MS / 1000} s, whatever moved)`
     const standing = copyStanding(table)
     if (standing?.waiting) {
-      if (copied && standing.reason === copied.reason) {
+      if (copied?.reason && standing.reason === copied.reason) {
         return `${last} (set aside again after its copy, for the same reason: ${standing.reason})`
       }
-      waited ??= { reason: standing.reason, queue: standing.queue, movedAt: now, inside: new Set(standing.entries), left: new Set() }
-      const back = standing.entries.find((entry) => waited!.left.has(entry))
-      if (back) return `${last} (waits for its copy while another table goes round: ${back})`
-      for (const entry of waited.inside) if (!standing.entries.includes(entry)) waited.left.add(entry)
-      waited.inside = new Set(standing.entries)
+      waited ??= { reason: null, queue: standing.queue, movedAt: now, inside: new Map(), begun: new Set() }
+      waited.reason = standing.reason ?? waited.reason
+      // Set aside, copied, and set aside again for the same reason: a table
+      // that has begun its copy, or left the queue, must not be back in it.
+      const told = (name: string, reason: string) => `${name}: ${reason}`
+      const inside = new Map<string, string>()
+      for (const { name, copying, reason: given } of standing.entries) {
+        const reason = given ?? waited.inside.get(name)
+        if (!reason) continue
+        if (!copying && waited.begun.has(told(name, reason))) {
+          return `${last} (waits for its copy while a table goes round: ${told(name, reason)})`
+        }
+        inside.set(name, reason)
+        if (copying) waited.begun.add(told(name, reason))
+      }
+      for (const [name, reason] of waited.inside) if (inside.get(name) !== reason) waited.begun.add(told(name, reason))
+      waited.inside = inside
       if (waited.queue !== standing.queue) {
         waited.queue = standing.queue
         waited.movedAt = now
