@@ -1567,11 +1567,15 @@ async fn a_purge_recovery_goes_on_without_a_table_that_is_gone() {
         &mysql,
         workspace.path(),
         "CREATE TABLE a_gone (id INT PRIMARY KEY); CREATE TABLE stays (id INT PRIMARY KEY);\
-         INSERT INTO a_gone VALUES (1), (2); INSERT INTO stays VALUES (1);",
+         CREATE TABLE c_gone (id INT PRIMARY KEY);\
+         INSERT INTO a_gone VALUES (1), (2); INSERT INTO c_gone VALUES (1), (2);\
+         INSERT INTO stays VALUES (1);",
     )
     .await;
     mysql
-        .query_batch("DROP TABLE a_gone; INSERT INTO stays VALUES (2); FLUSH BINARY LOGS;")
+        .query_batch(
+            "DROP TABLE a_gone; DROP TABLE c_gone; INSERT INTO stays VALUES (2); FLUSH BINARY LOGS;",
+        )
         .expect("drop");
     let active = mysql.query_batch("SHOW BINARY LOG STATUS;").expect("log");
     let active = active.split_whitespace().next().expect("file").to_owned();
@@ -1579,20 +1583,64 @@ async fn a_purge_recovery_goes_on_without_a_table_that_is_gone() {
         .query_batch(&format!("PURGE BINARY LOGS TO '{active}';"))
         .expect("purge");
     let metadata_path = workspace.path().join("pintail-meta.db");
-    let recovered = finite_catch_up(&pool, &metadata_path, &report, targets).await;
-    let targets = recovered.expect("the recovery").targets;
-    let rows = |targets: &[CdcTarget], name: &str| {
-        let rows = cdc_target(targets, name).store().snapshot().scan();
+    // The same run goes on after the recovery, and finds each table's rows.
+    let written = std::thread::spawn({
+        let metadata_path = metadata_path.clone();
+        move || {
+            let metadata = MetaStore::open(&metadata_path).expect("metadata");
+            let recovered = || {
+                let tables = metadata.tables(DATABASE_ID).expect("tables");
+                let gone = tables.iter().any(|table| table.orphaned_at.is_some());
+                gone && metadata
+                    .snapshot_checkpoint(DATABASE_ID)
+                    .is_ok_and(|at| at.is_some())
+                    && tables.iter().all(|table| table.copy_complete)
+            };
+            while !recovered() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            mysql
+                .query_batch(
+                    "INSERT INTO stays VALUES (3);\
+                     CREATE TABLE a_gone (id INT PRIMARY KEY, again INT);\
+                     INSERT INTO a_gone VALUES (9, 9);",
+                )
+                .expect("writes after the recovery");
+            mysql
+        }
+    });
+    let options = CdcOptions {
+        blocking: false,
+        follow: Some(std::time::Duration::from_secs(6)),
+        new_table_root: Some(workspace.path().join("auto-created")),
+        ..CdcOptions::default()
+    };
+    let run = run_cdc(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        options,
+    );
+    let targets = run.await.expect("the recovery").targets;
+    drop(written.join().expect("writer"));
+    let rows = |name: &str| {
+        let mut newest_first = targets.iter().rev();
+        let target = newest_first.find(|target| target.source().name == name);
+        let rows = target.expect(name).store().snapshot().scan();
         rows.expect("scan").len()
     };
-    assert_eq!((rows(&targets, "stays"), rows(&targets, "a_gone")), (2, 2));
+    let rows = ["a_gone", "c_gone", "stays"].map(rows);
+    assert_eq!(rows, [1, 2, 3]);
     let metadata = MetaStore::open(&metadata_path).expect("metadata");
     let standing = metadata.tables(DATABASE_ID).expect("tables");
-    let standing = standing
+    let gone = standing
         .iter()
-        .map(|table| (table.name.as_str(), table.orphaned_at.is_some()))
+        .filter(|table| table.orphaned_at.is_some())
+        .map(|table| table.name.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(standing, [("a_gone", true), ("stays", false)]);
+    assert_eq!(gone, ["c_gone"]);
     pool.disconnect().await.expect("disconnect");
 }
 

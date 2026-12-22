@@ -81,7 +81,31 @@ async function newIdentity(ctx: Context) {
   await ctx.diagnostic(/cdc\.resnapshot .*at or below the \d+ already stored/)
   await until('recopy returns to streaming', async () => (await ctx.status()).state === 'streaming')
 }
+/**
+ * A table made again with its key columns in another order, in the part of the
+ * log that was purged. A store opens under either order; under the wrong one an
+ * update adds a second row and a delete misses its own.
+ */
+async function keyReorderedInPurgedLog(ctx: Context) {
+  await ctx.sql(`CREATE TABLE parts(tenant INT, id INT, v INT, PRIMARY KEY(tenant,id)); INSERT INTO parts VALUES(1,7,1)`)
+  await until('mirrored', async () => (await ctx.replicaRows('SELECT v FROM parts').catch(() => [])).length === 1)
+  await ctx.stop()
+  await ctx.sql(`DROP TABLE parts; CREATE TABLE parts(tenant INT, id INT, v INT, PRIMARY KEY(id,tenant)); INSERT INTO parts VALUES(1,100,5),(1,200,5),(2,100,5)`)
+  await purgeWhileDown(ctx)
+  await ctx.start()
+  await ctx.diagnostic(/cdc\.resnapshot .*unavailable source position/)
+  const rows = async () => (await ctx.replicaRows('SELECT tenant,id,v FROM parts ORDER BY id,tenant').catch(() => [])).map(row => row.join(' ')).join()
+  await until('its new rows are copied', async () => await rows() === '1 100 5,2 100 5,1 200 5' && (await ctx.status()).state === 'streaming')
+  // By another cycle than the one that copied it.
+  await Bun.sleep(3_000)
+  await ctx.sql('UPDATE parts SET v=6 WHERE id=100; DELETE FROM parts WHERE id=200')
+  await ctx.stopChurn()
+  await ctx.converge('after the changes')
+  ctx.check('purge:key-reordered:rows', await rows() === '1 100 6,2 100 6', await rows())
+  await ctx.startChurn()
+}
 export const purgeScenarios: Scenario[] = [
+  { slug: 'purge-key-reordered', area: 'purge', promise: 'docs/limitations.md: a table made again with another key in the purged log', run: keyReorderedInPurgedLog },
   { slug: 'renumbered-binlogs-resume', area: 'purge', promise: 'crates/pintail-cdc/src/lib.rs: a GTID resume names no file', run: renumberedBinlogs },
   { slug: 'new-source-identity-recopies', area: 'purge', promise: 'crates/pintail-cdc/src/lib.rs: a transaction versioned below the stored rows is refused', run: newIdentity },
   { slug: 'purge-cascade-planned-before', area: 'purge', promise: 'crates/pintail-api/src/supervisor.rs: a cascade plan does not outlive the copies of a purge recovery', run: plannedBeforePurge },
