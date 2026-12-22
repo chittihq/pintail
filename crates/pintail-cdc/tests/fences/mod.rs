@@ -4,7 +4,7 @@
 //! accepts a table that is flagged for a recopy: a wrong table that reads as
 //! healthy is what none of them may leave.
 
-use std::{fmt::Write as _, path::PathBuf};
+use std::{collections::BTreeSet, fmt::Write as _, path::PathBuf};
 
 use pintail_snapshot::{
     SnapshotError, SnapshotProgress, SnapshotResult, run_snapshot_with_progress,
@@ -1382,11 +1382,19 @@ async fn a_statement_behind_a_comment_is_read_beside_a_large_batch() {
     mirror.assert_exact("loaded");
 }
 
+/// Which new tables a cycle takes in by themselves.
+#[derive(Clone, Copy, Debug)]
+enum Takes {
+    Any,
+    Only(&'static str),
+    None,
+}
+
 impl Mirror {
     /// Runs a cycle, and one of `changes` at the source each time the copy of
     /// the new `table` has begun and has not read it yet: a held table makes
     /// a copy wait before it takes its position. Returns how many ran.
-    async fn cycle_changing(&self, table: &str, changes: &[&str]) -> usize {
+    async fn cycle_changing(&self, table: &str, changes: &[&str], takes: Takes) -> usize {
         use mysql_async::prelude::Queryable as _;
 
         let mut holder = self.pool.get_conn().await.expect("holder");
@@ -1397,7 +1405,7 @@ impl Mirror {
         let mut writer = self.pool.get_conn().await.expect("writer");
         let ended = std::sync::atomic::AtomicBool::new(false);
         let run = async {
-            self.cycle().await;
+            self.cycle_taking(takes).await;
             ended.store(true, std::sync::atomic::Ordering::Release);
         };
         let change = async {
@@ -1417,6 +1425,31 @@ impl Mirror {
         let ((), ran) = tokio::join!(run, change);
         holder.query_drop("UNLOCK TABLES").await.expect("let go");
         ran
+    }
+
+    /// A cycle under the rules for new tables that `takes` says.
+    async fn cycle_taking(&self, takes: Takes) {
+        let (report, targets) = self.open();
+        let only = match takes {
+            Takes::Only(name) => BTreeSet::from([name.to_owned()]),
+            Takes::Any | Takes::None => BTreeSet::new(),
+        };
+        let options = CdcOptions {
+            blocking: false,
+            new_table_root: Some(self.root.clone()),
+            auto_include_new_tables: !matches!(takes, Takes::None),
+            new_table_includes: only,
+            ..CdcOptions::default()
+        };
+        let run = run_cdc(
+            &self.pool,
+            &self.metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            options,
+        );
+        Box::pin(run).await.expect("catch-up");
     }
 
     fn states_of_all(&self) -> BTreeMap<String, String> {
@@ -1440,19 +1473,24 @@ const HELD: &str = "CREATE TABLE held (id INT PRIMARY KEY);\
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_new_table_changed_before_its_copy_is_copied_as_it_is_then() {
     let mirror = Mirror::of(HELD).await;
-    for (change, name) in [
+    // Under a list that names the table as it was made, too: followed once, it
+    // is followed under any name.
+    for (change, name, takes) in [
         (
             "ALTER TABLE made ADD COLUMN note VARCHAR(20) DEFAULT 'n' AFTER id",
             "made",
+            Takes::Any,
         ),
-        ("RENAME TABLE made TO moved", "moved"),
-        ("DROP TABLE made", ""),
+        ("RENAME TABLE made TO moved", "moved", Takes::Any),
+        ("RENAME TABLE made TO moved", "moved", Takes::Only("made")),
+        ("DROP TABLE made", "", Takes::Any),
+        ("DROP TABLE made", "", Takes::Only("made")),
     ] {
         mirror.source(
             "CREATE TABLE made (id INT PRIMARY KEY, v INT); INSERT INTO made VALUES (1,10);",
         );
         assert_eq!(
-            mirror.cycle_changing("made", &[change]).await,
+            mirror.cycle_changing("made", &[change], takes).await,
             1,
             "{change}"
         );
@@ -1463,7 +1501,7 @@ async fn a_new_table_changed_before_its_copy_is_copied_as_it_is_then() {
             "{change}"
         );
         // The source had sent the end of its log before the change ran.
-        mirror.cycle().await;
+        mirror.cycle_taking(takes).await;
         let states = mirror.states_of_all();
         assert_eq!(
             states.contains_key("made"),
@@ -1480,7 +1518,7 @@ async fn a_new_table_changed_before_its_copy_is_copied_as_it_is_then() {
         mirror.source(&format!(
             "INSERT INTO {name} (id,v) VALUES (2,20); UPDATE {name} SET v = 11 WHERE id = 1;"
         ));
-        mirror.cycle().await;
+        mirror.cycle_taking(takes).await;
         assert!(
             !mirror.flagged(name),
             "{change}: {:?}",
@@ -1488,7 +1526,7 @@ async fn a_new_table_changed_before_its_copy_is_copied_as_it_is_then() {
         );
         mirror.assert_exact(name);
         mirror.source(&format!("DROP TABLE {name};"));
-        mirror.cycle().await;
+        mirror.cycle_taking(takes).await;
         mirror
             .metadata()
             .remove_table(DATABASE_ID, name)
@@ -1515,25 +1553,113 @@ async fn a_new_table_changed_before_every_copy_does_not_hold_the_stream() {
         "ALTER TABLE made ADD COLUMN d INT",
         "ALTER TABLE made ADD COLUMN e INT",
     ];
-    assert_eq!(mirror.cycle_changing("made", &changes).await, 3);
+    assert_eq!(mirror.cycle_changing("made", &changes, Takes::Any).await, 3);
     assert!(mirror.flagged("made"), "{:?}", mirror.states_of_all());
     mirror.assert_exact("beside");
     let now = mirror.probe().await;
-    let table = now.tables.iter().find(|table| table.name == "made");
+    let made = now.tables.iter().find(|table| table.name == "made");
+    // The files are of the third probe's shape, before the last change.
+    let mut third = made.expect("made").clone();
+    third.columns.retain(|column| column.name != "c");
     let store = TableStore::open(
         pintail_store::table_directory(&mirror.root, "made"),
-        table.expect("made").table_schema().expect("schema"),
+        third.table_schema().expect("schema"),
         StoreOptions::default(),
-    );
-    // Files of an earlier shape do not open; if they do, no row is in them.
-    if let Ok(store) = store {
-        assert!(store.snapshot().scan().expect("scan").is_empty());
-    }
+    )
+    .expect("the third copy's store");
+    assert!(store.snapshot().scan().expect("scan").is_empty());
+    drop(store);
     mirror
         .recopy(&now, "made")
         .await
         .expect("the repair's copy");
     mirror.source("INSERT INTO made (id,v) VALUES (2,20);");
+    mirror.cycle().await;
+    mirror.assert_exact("made");
+}
+
+/// A followed name is given to another table, and that one is renamed before
+/// it was copied. New tables are not taken in by themselves, and it is no new
+/// one: the name was followed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_new_table_of_a_followed_name_stays_followed_when_renamed_before_its_copy() {
+    let schema = format!(
+        "{HELD} CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (1,1);\
+         CREATE DATABASE staging; CREATE TABLE staging.report (id INT PRIMARY KEY, v INT);\
+         INSERT INTO staging.report VALUES (5,50);"
+    );
+    let mirror = Mirror::of(&schema).await;
+    mirror.source("RENAME TABLE app.report TO app.report_old, staging.report TO app.report;");
+    let change = "RENAME TABLE report TO report_v2";
+    let ran = mirror
+        .cycle_changing("report", &[change], Takes::None)
+        .await;
+    assert_eq!(ran, 1);
+    mirror.source("INSERT INTO report_v2 VALUES (6,60); INSERT INTO report_old VALUES (2,2);");
+    mirror.cycle_taking(Takes::None).await;
+    let states = mirror.states_of_all();
+    assert!(!states.contains_key("report"), "{states:?}");
+    for table in ["report_v2", "report_old"] {
+        assert!(!mirror.flagged(table), "{table}: {states:?}");
+        mirror.assert_exact(table);
+    }
+}
+
+/// A run ended after the refusal, and the table was dropped before the next
+/// one read its CREATE. It is not left owed a copy nobody can make.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_new_table_refused_by_an_earlier_run_and_dropped_since_leaves_no_row() {
+    let mirror = Mirror::of(HELD).await;
+    mirror.source("CREATE TABLE made (id INT PRIMARY KEY); DROP TABLE made;");
+    let metadata = mirror.metadata();
+    metadata
+        .upsert_snapshot_table(DATABASE_ID, "made", None, None)
+        .expect("row");
+    metadata
+        .fail_table_copy(DATABASE_ID, "made", "changed", true)
+        .expect("flag");
+    drop(metadata);
+    mirror.cycle().await;
+    let states = mirror.states_of_all();
+    assert!(!states.contains_key("made"), "{states:?}");
+}
+
+/// The source went away between the refusal and the next probe, or the process
+/// ended there: the row of the new table is flagged, a refused copy's fence is
+/// stored, there are no files, and the CREATE is read again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_new_table_whose_next_probe_failed_is_copied_by_the_next_cycle() {
+    let mirror = Mirror::of(HELD).await;
+    mirror.source(
+        "CREATE TABLE made (id INT PRIMARY KEY, v INT); INSERT INTO made VALUES (1,10);\
+         ALTER TABLE made ADD COLUMN note VARCHAR(20) DEFAULT 'n';\
+         INSERT INTO made VALUES (2,20,'later');",
+    );
+    let metadata = mirror.metadata();
+    metadata
+        .upsert_snapshot_table(DATABASE_ID, "made", None, None)
+        .expect("row");
+    let refused = "the table changed after it was probed for this copy";
+    metadata
+        .fail_table_copy(DATABASE_ID, "made", refused, true)
+        .expect("flag");
+    let place = mirror.checkpoint();
+    let fence = pintail_meta::SnapshotFence {
+        file: place.binlog_file.expect("file"),
+        position: place.binlog_pos.expect("position"),
+        gtid_set: place.gtid_set,
+    };
+    metadata
+        .set_copy_mark(pintail_meta::CopyMark::Holds, DATABASE_ID, "made", &fence)
+        .expect("fence");
+    drop(metadata);
+    mirror.cycle().await;
+    assert!(!mirror.flagged("made"), "{:?}", mirror.states_of_all());
+    mirror.assert_exact("made");
+    mirror.source("UPDATE made SET v = 11 WHERE id = 1;");
     mirror.cycle().await;
     mirror.assert_exact("made");
 }

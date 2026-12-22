@@ -2913,6 +2913,8 @@ async fn apply_ddl_actions(
                     {
                         owed.insert(table.to_ascii_lowercase());
                     }
+                    let root = options.new_table_root.as_deref();
+                    forget_table_never_copied(metadata, database_id, targets, &table, root)?;
                     continue;
                 };
                 let version = next_schema_version(targets[index].store.schema().version())?;
@@ -2956,10 +2958,23 @@ async fn apply_ddl_actions(
                 // left the checkpoint before the CREATE, so every cycle
                 // replayed it and failed the same way.
                 let Some(source) = find_source_table(&refreshed, &table).cloned() else {
-                    // Gone since its copy was refused: a row left here would
-                    // be a table nobody can copy.
-                    if refused.contains_key(&table.to_ascii_lowercase()) {
-                        metadata.remove_table(database_id, &table)?;
+                    // Gone since a copy of it was refused, by this run or by
+                    // one that ended there. Its row says that the table is
+                    // followed, whatever it is called by now: the RENAME
+                    // still to be read looks for it. A DROP removes it.
+                    let owed_a_copy = metadata.tables(database_id)?.into_iter().find(|row| {
+                        row.name.eq_ignore_ascii_case(&table)
+                            && row.orphaned_at.is_none()
+                            && !row.copy_complete
+                            && row.state != "excluded"
+                    });
+                    if let Some(row) = owed_a_copy {
+                        metadata.mark_table_orphaned(
+                            database_id,
+                            &row.name,
+                            SOURCE_LACKS_TABLE,
+                            &Utc::now().to_rfc3339(),
+                        )?;
                     }
                     continue;
                 };
@@ -3054,8 +3069,21 @@ async fn apply_ddl_actions(
                         *refused.entry(table.to_ascii_lowercase()).or_default() += 1;
                         let tracked = target_indexes.values().copied().collect();
                         remove_generation_files(&root, targets, &tracked, &table)?;
-                        refreshed =
-                            probe_with(pool, &report.database, RowCounts::Estimated).await?;
+                        // This table alone: a probe of them all can take
+                        // longer than the source needs for its next ALTER.
+                        let (database, flavor) = (&report.database, report.server.flavor);
+                        let shape =
+                            pintail_probe::probe_table_shape(pool, database, &table, flavor)
+                                .await?;
+                        refreshed.tables.retain(|known| known.name != table);
+                        if let Some((shape, _)) = shape {
+                            refreshed.tables.push(SourceTable {
+                                estimated_rows: source.estimated_rows,
+                                rows_are_exact: source.rows_are_exact,
+                                ..shape
+                            });
+                            refreshed.tables.sort_by(|a, b| a.name.cmp(&b.name));
+                        }
                         queue.push_front(DdlAction::Create { table });
                         continue;
                     }
@@ -3456,6 +3484,33 @@ fn drop_owed_table(
         }
         _ => Ok(false),
     }
+}
+
+/// Removes the row of a dropped table that was gone before it could be
+/// copied. One that has files keeps both: its rows are there to be read.
+fn forget_table_never_copied(
+    metadata: &MetaStore,
+    database_id: &str,
+    targets: &[CdcTarget],
+    table: &str,
+    root: Option<&Path>,
+) -> Result<(), CdcError> {
+    let row = metadata.tables(database_id)?.into_iter().find(|row| {
+        row.name.eq_ignore_ascii_case(table)
+            && row.last_error.as_deref() == Some(SOURCE_LACKS_TABLE)
+            && !row.copy_complete
+    });
+    let root = root.or_else(|| {
+        targets
+            .first()
+            .and_then(|target| target.store.directory().parent())
+    });
+    if let (Some(row), Some(root)) = (row, root)
+        && !new_table_directory(root, &row.name).exists()
+    {
+        metadata.remove_table(database_id, &row.name)?;
+    }
+    Ok(())
 }
 
 /// Removes a table's files, then everything the control plane holds of it.
