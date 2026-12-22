@@ -2447,7 +2447,9 @@ async fn assert_virtual_column_added_mid_stream_is_recopied(
     assert_eq!(flagged.len(), 1, "{label}: {flagged:?}");
     assert_eq!(flagged[0].0, "compat_generated", "{label}");
     assert!(
-        flagged[0].1.contains("column value_len is declared with a generated value"),
+        flagged[0]
+            .1
+            .contains("column value_len is declared with a generated value"),
         "{label}: the table is recopied for the right reason, not a parse failure: {}",
         flagged[0].1
     );
@@ -3623,7 +3625,11 @@ async fn the_table_default_reader_agrees_with_the_servers() {
             label,
             image,
             client,
-            &["--server-id=301", "--log-bin=mysql-bin", "--binlog-format=ROW"],
+            &[
+                "--server-id=301",
+                "--log-bin=mysql-bin",
+                "--binlog-format=ROW",
+            ],
         )
         .unwrap_or_else(|error| panic!("{label}: {error}"));
         mysql
@@ -3646,7 +3652,12 @@ async fn the_table_default_reader_agrees_with_the_servers() {
             "DEFAULT CHAR SET",
         ];
         let charsets = ["latin1", "utf8mb4", "'latin1'", "`utf8mb4`", "DEFAULT"];
-        let mut collations = vec!["latin1_bin", "utf8mb4_bin", "latin1_swedish_ci", "'utf8mb4_bin'"];
+        let mut collations = vec![
+            "latin1_bin",
+            "utf8mb4_bin",
+            "latin1_swedish_ci",
+            "'utf8mb4_bin'",
+        ];
         if mariadb {
             collations.push("uca1400_ai_ci");
         } else {
@@ -3733,7 +3744,11 @@ async fn the_table_default_reader_agrees_with_the_servers() {
             }
             let mut statement = "ALTER TABLE t".to_owned();
             for (index, item) in items.iter().enumerate() {
-                statement.push_str(if index == 0 || next(2) == 0 { " " } else { ", " });
+                statement.push_str(if index == 0 || next(2) == 0 {
+                    " "
+                } else {
+                    ", "
+                });
                 statement.push_str(item);
             }
             let before = charset_of(&table_collation(&mut connection).await);
@@ -3748,14 +3763,19 @@ async fn the_table_default_reader_agrees_with_the_servers() {
                     misread.push(format!("{statement}: unchanged, {before} became {after}"));
                 }
                 pintail_cdc::TableDefault::Set(charset) if charset != after => {
-                    misread.push(format!("{statement}: read {charset}, the server took {after}"));
+                    misread.push(format!(
+                        "{statement}: read {charset}, the server took {after}"
+                    ));
                 }
                 _ => {}
             }
         }
         eprintln!("{label}: {accepted} statements the server took, {unread} not read");
         assert!(misread.is_empty(), "{label}: {misread:#?}");
-        assert!(accepted >= 100, "{label}: only {accepted} statements were taken");
+        assert!(
+            accepted >= 100,
+            "{label}: only {accepted} statements were taken"
+        );
         drop(connection);
         pool.disconnect().await.expect("disconnect");
     }

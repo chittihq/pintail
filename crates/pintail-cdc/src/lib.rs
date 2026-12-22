@@ -3680,12 +3680,14 @@ async fn mark_table_defaults(
                 // An end another server wrote, or another log, cannot be
                 // ordered against what this pass reads: the mark goes.
                 let same = mark_end_source(&mark).is_some_and(|(writer, base)| {
-                    source.as_ref().and_then(Option::as_ref).is_some_and(
-                        |(server, log)| server == writer && log == base,
-                    )
+                    source
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|(server, log)| server == writer && log == base)
                 });
                 if !same {
-                    metadata.delete_setting(&GenerationMark::TableCharset.key(database_id, name))?;
+                    metadata
+                        .delete_setting(&GenerationMark::TableCharset.key(database_id, name))?;
                     unmarked.push(name.as_str());
                 }
             }
@@ -6801,7 +6803,10 @@ mod table_default_as_of_tests {
         );
         // A log number that outgrew its padding is the later one.
         assert_eq!(
-            table_default_as_of("latin1 read before server_id=1 binlog.999999:900", "binlog.1000000:4"),
+            table_default_as_of(
+                "latin1 read before server_id=1 binlog.999999:900",
+                "binlog.1000000:4"
+            ),
             Some("latin1".to_owned())
         );
         // Renumbered logs start again below the end.
