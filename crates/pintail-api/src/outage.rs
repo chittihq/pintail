@@ -181,7 +181,8 @@ fn repairs_queued(
             .as_deref()
             .and_then(|json| serde_json::from_str::<ProbeReport>(json).ok())
     {
-        let cdc = crate::snapshot::effective_mode(database, &report) == "cdc";
+        // The mode it runs in, not the one its latest probe would choose.
+        let cdc = crate::snapshot::running_mode(database) == Some("cdc");
         queued.retain(|queued| {
             cdc && report.tables.iter().any(|table| {
                 table.requires_reconciliation && table.name.eq_ignore_ascii_case(queued)
@@ -1006,6 +1007,17 @@ mod tests {
             )
             .expect("queue");
         assert_eq!(of(&metadata).pending_repair_tables, 1);
+
+        // It runs under change capture still, whatever its latest probe would
+        // choose for a database that begins now.
+        let mut probe = crate::supervisor::baskets("CASCADE");
+        "order_lines".clone_into(&mut probe.tables[1].name);
+        probe.capabilities.recommended_mode = pintail_probe::RecommendedMode::Polling;
+        let probe = serde_json::to_string(&probe).expect("probe");
+        metadata
+            .refresh_database_probe_json("db-paused", &probe, now)
+            .expect("probe");
+        assert_eq!(of(&metadata).pending_repair_tables, 1, "change capture");
     }
 
     #[test]
