@@ -2495,11 +2495,17 @@ impl TableStore {
         let mut output_path = None;
         let window = plan.window.as_ref();
         let mut was_inside = false;
+        let mut over_bases = OverBases::default();
         while let Some(winner) = inputs.next_winner()? {
             // A windowed merge closes its output at each boundary of the
             // window and drops deletes only inside it.
             let inside = in_merge_window(window, winner.key());
-            if window.is_some() && inside != was_inside && !rows.is_empty() {
+            let boundary = window.is_some_and(|window| {
+                let first = rows.is_empty() || inside != was_inside;
+                (!inside && over_bases.closes_before(&window.left_out, &winner, first))
+                    || inside != was_inside
+            });
+            if boundary && !rows.is_empty() {
                 let path = write_compaction_chunk(
                     &self.directory,
                     &self.schema,
@@ -3029,7 +3035,11 @@ impl TableStore {
                 changes.push(candidate);
             }
         }
-        let oldest = *changes.first()?;
+        // Of those as old, the first in key order: a window that starts further
+        // on leaves two stretches to come back for.
+        let oldest = *changes
+            .iter()
+            .min_by_key(|change| (change.min_version, &change.minimum))?;
         if bases.len() < 2 {
             return None;
         }
@@ -3037,13 +3047,27 @@ impl TableStore {
         let first = bases
             .iter()
             .position(|base| base.maximum >= oldest.minimum)?;
-        let change_rows = changes.iter().map(|change| change.row_count).sum::<u64>();
-        let mut rows = change_rows;
+        // Only what the merge reads counts: the bases of the window, the
+        // changes that reach it, and what has to go with those for its ties.
+        // Changes over other bases, which earlier windows left, wait for
+        // theirs.
+        let rows_read = |end: usize| {
+            let (low, high) = (&bases[first].minimum, bases.get(end));
+            let mut read = bases[first..end]
+                .iter()
+                .chain(changes.iter().filter(|change| {
+                    (first == 0 || change.maximum >= *low)
+                        && high.is_none_or(|high| change.minimum < high.minimum)
+                }))
+                .map(|input| input.index)
+                .collect::<Vec<_>>();
+            widen_for_ties(&self.manifest.segments, &mut read);
+            read.iter()
+                .map(|index| self.manifest.segments[*index].row_count)
+                .sum::<u64>()
+        };
         let mut end = first;
-        while end < bases.len()
-            && rows.saturating_add(bases[end].row_count) <= self.options.max_compaction_input_rows
-        {
-            rows = rows.saturating_add(bases[end].row_count);
+        while end < bases.len() && rows_read(end + 1) <= self.options.max_compaction_input_rows {
             end += 1;
         }
         if end == first || oldest.minimum > bases[end - 1].maximum {
@@ -3071,8 +3095,17 @@ impl TableStore {
         if !closed || (low.is_none() && high.is_none()) {
             return None;
         }
+        let left_out = bases[..first]
+            .iter()
+            .chain(&bases[end..])
+            .map(|base| (base.minimum.clone(), base.maximum.clone(), base.max_version))
+            .collect();
         let mut plan = plan_for(&selected);
-        plan.window = Some((low, high));
+        plan.window = Some(MergeWindow {
+            low,
+            high,
+            left_out,
+        });
         Some(plan)
     }
 
@@ -3237,9 +3270,69 @@ impl CompactionCandidate {
     }
 }
 
-/// The key range a merge folds: from the first key (inclusive, `None` for
-/// the lowest) up to the second (exclusive, `None` for the highest).
-type MergeWindow = (Option<PrimaryKey>, Option<PrimaryKey>);
+/// The key range a merge folds, and the bases left out on both sides of it.
+#[derive(Clone)]
+struct MergeWindow {
+    /// The first key of the range; `None` for a range that starts below all.
+    low: Option<PrimaryKey>,
+    /// The first key behind the range; `None` for one that ends above all.
+    high: Option<PrimaryKey>,
+    /// In key order: the first and the last key, and the newest version.
+    left_out: Arc<[(PrimaryKey, PrimaryKey, u64)]>,
+}
+
+/// Where a merge of one key range closes its outputs outside that range, so
+/// that each of them lies over every base it reaches.
+///
+/// The changes a window leaves are of several ages. Behind the window they
+/// are as old as the bases there, which no window has folded yet. In front of
+/// it they came after the windows before this one, each of which left bases
+/// as new as itself. One output of both would hold rows older than a base it
+/// reaches, and a segment tells its versions only as a range: the base would
+/// lie under that output no longer, and be read, and merged, as one more
+/// change. After a few windows every base folded so far was one, and the
+/// whole table had to be merged.
+#[derive(Default)]
+struct OverBases {
+    /// The bases that start at or below the last row.
+    passed: usize,
+    /// The oldest row of the output, and the newest base it reaches.
+    oldest: u64,
+    newest_under: u64,
+}
+
+impl OverBases {
+    /// Whether the output closes before `row`; `first` when it has none yet.
+    fn closes_before(
+        &mut self,
+        left_out: &[(PrimaryKey, PrimaryKey, u64)],
+        row: &StoredRow,
+        first: bool,
+    ) -> bool {
+        let mut newest_under = self.newest_under;
+        while let Some((minimum, _, version)) = left_out.get(self.passed)
+            && minimum <= row.key()
+        {
+            newest_under = newest_under.max(*version);
+            self.passed += 1;
+        }
+        let under_row = self
+            .passed
+            .checked_sub(1)
+            .map(|base| &left_out[base])
+            .filter(|(_, maximum, _)| row.key() <= maximum)
+            .map_or(0, |(_, _, version)| *version);
+        let oldest = self.oldest.min(row.version());
+        if first || oldest < newest_under {
+            self.oldest = row.version();
+            self.newest_under = under_row;
+            return !first;
+        }
+        self.oldest = oldest;
+        self.newest_under = newest_under;
+        false
+    }
+}
 
 struct CompactionPlan {
     indices: Vec<usize>,
@@ -3259,8 +3352,9 @@ struct CompactionPlan {
 
 /// Whether `key` lies inside a merge's window; every key does without one.
 fn in_merge_window(window: Option<&MergeWindow>, key: &PrimaryKey) -> bool {
-    window.is_none_or(|(low, high)| {
-        low.as_ref().is_none_or(|low| key >= low) && high.as_ref().is_none_or(|high| key < high)
+    window.is_none_or(|window| {
+        window.low.as_ref().is_none_or(|low| key >= low)
+            && window.high.as_ref().is_none_or(|high| key < high)
     })
 }
 
@@ -3367,6 +3461,7 @@ fn run_background_merge(
     let mut next_id = id_base;
     let mut outputs = Vec::new();
     let mut was_inside = false;
+    let mut over_bases = OverBases::default();
     // Answers the bytes written, which the merge's write budget counts.
     let mut write_chunk = |rows: &[StoredRow], next_id: &mut u64| -> Result<u64, StoreError> {
         let output = segment::write(
@@ -3391,10 +3486,16 @@ fn run_background_merge(
             return Err(merge_yielded());
         }
         ticket.pace_row();
-        // A windowed merge closes its output at each boundary of the window
-        // and drops deletes only inside it.
+        // A windowed merge closes its output at each boundary of the window,
+        // and outside it where a base begins that is newer than some of it,
+        // and drops deletes only inside the window.
         let inside = in_merge_window(window, winner.key());
-        if window.is_some() && inside != was_inside && !rows.is_empty() {
+        let boundary = window.is_some_and(|window| {
+            let first = rows.is_empty() || inside != was_inside;
+            (!inside && over_bases.closes_before(&window.left_out, &winner, first))
+                || inside != was_inside
+        });
+        if boundary && !rows.is_empty() {
             let written = write_chunk(&rows, &mut next_id)?;
             ticket.pace(written);
             rows.clear();

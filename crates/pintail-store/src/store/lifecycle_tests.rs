@@ -2980,3 +2980,110 @@ fn a_fused_round_cut_short_decodes_the_first_slices_and_keeps_the_rest_in_order(
         );
     }
 }
+
+/// A table larger than the row budget of a merge is folded a key range at a
+/// time. What each window leaves on both sides must lie over the bases there,
+/// or those folded already count as changes, and after a few windows the whole
+/// table is merged at once.
+#[test]
+fn windows_walk_a_table_and_leave_every_base_a_base() {
+    for background in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            block_rows: 16,
+            background_compaction: false,
+            compaction_fan_in: 1_000,
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 700,
+            ..StoreOptions::default()
+        };
+        let mut table = TableStore::open(directory.path(), wide_schema(), options).unwrap();
+        for base in 0..30_u64 {
+            let rows = base * 100..base * 100 + 100;
+            table
+                .ingest(rows.map(|id| wide_row(id, "first", 1, false)).collect())
+                .unwrap();
+            table.flush().unwrap();
+        }
+        table.options.background_compaction = background;
+        let mut expected = (0..3_000)
+            .map(|id| (id, Some("first".to_owned())))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut changed = Vec::new();
+        for version in 2..400_u64 {
+            // Keys all over the table, some of them deleted.
+            let rows = (0..8_u64)
+                .map(|n| (version * 977 + n * 389) % 3_000)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|id| {
+                    let deleted = (id + version) % 11 == 0;
+                    let body = format!("version {version}");
+                    expected.insert(id, (!deleted).then(|| body.clone()));
+                    wide_row(id, &body, version, deleted)
+                })
+                .collect::<Vec<_>>();
+            table.ingest(rows).unwrap();
+            table.flush().unwrap();
+            if version % 8 != 0 {
+                continue;
+            }
+            let plan = table.compaction_step().unwrap().unwrap();
+            assert!(!plan.catching_up, "version {version} is past the budget");
+            let segments = &table.manifest.segments;
+            let rows = plan.indices.iter().map(|at| segments[*at].row_count);
+            assert!(rows.sum::<u64>() <= options.max_compaction_input_rows);
+            if background {
+                table.spawn_background_merge().unwrap();
+                table.settle_background_merge();
+                assert_eq!(table.last_background_error, None);
+            } else {
+                table.compact().unwrap();
+            }
+            let segments = &table.manifest.segments;
+            // Changes lie far apart; a base holds most keys of its range.
+            let is_base = |meta: &&segment::SegmentMeta| {
+                let id = |key: &PrimaryKey| match key.parts() {
+                    [KeyPart::UInt64(id)] => *id,
+                    other => panic!("{other:?}"),
+                };
+                meta.row_count > 20 && meta.row_count * 2 > id(&meta.max_key) - id(&meta.min_key)
+            };
+            for base in segments.iter().filter(is_base) {
+                for other in segments {
+                    assert!(
+                        other.id == base.id
+                            || other.min_key > base.max_key
+                            || other.max_key < base.min_key
+                            || other.min_version >= base.max_version,
+                        "version {version}: {} is no base any more under {}",
+                        base.file_name,
+                        other.file_name
+                    );
+                }
+            }
+            changed.push(segments.len() - segments.iter().filter(is_base).count());
+        }
+        // The walk keeps up: no more files of changes in the end than after
+        // it had gone round once.
+        assert!(changed.last().unwrap() <= &12, "{changed:?}");
+        let visible = expected
+            .iter()
+            .filter_map(|(id, body)| body.as_ref().map(|body| (*id, body.clone())))
+            .collect::<Vec<_>>();
+        let read = table
+            .snapshot()
+            .scan()
+            .unwrap()
+            .into_iter()
+            .map(|row| match row.values() {
+                [
+                    pintail_types::Value::UInt64(id),
+                    pintail_types::Value::Utf8(body),
+                ] => (*id, body.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(read, visible);
+    }
+}
