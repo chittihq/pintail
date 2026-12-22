@@ -1245,6 +1245,12 @@ but may be wrong.
   signed by a private authority needs `verify_ca=false`, which also turns off
   the host name check.
 
+- A database that is pointed at another server by its DSN does not read as
+  caught up afterwards, though its tables are copied from the new server and
+  follow it: its position still names transactions of the former server that
+  the new one never had. A restart and a resync of single tables do not change
+  that; a forced snapshot does. Measured with GTIDs, on a database whose first
+  copy was unfinished when its DSN was changed.
 - In file-position mode, which every MariaDB source uses, a failover to
   another server is not detected: positions from the two servers are compared
   as if they were one log, so `caught_up` can be claimed wrongly after one.

@@ -223,7 +223,8 @@ const all: Scenario[] = [
     await Bun.sleep(5_000)
     await subject.prove()
   })),
-  // Known to fail, with no version set for it: every table holds and follows the other server's rows, and the database never reads as caught up.
+  // Known to fail until 0.1.9 (docs/limitations.md): every table holds and follows the other server's rows, and the database does not
+  // read as caught up, as the position still names the former server's transactions. Says at the end what helps.
   owed('owed-new-source', with_('int', 'cdc', async (ctx, subject) => {
     const other = new Source()
     try {
@@ -245,7 +246,12 @@ const all: Scenario[] = [
       if (quiet.length) {
         await subject.sql("INSERT INTO a_side VALUES(7000,1,'first')")
         const written = await subject.settle('after-the-first-write', 30_000)
-        ctx.check('owed:another-server-is-followed', false, `while it is quiet: ${told(quiet)}; after the first write there: ${told(written)}`)
+        const helps: string[] = []
+        const tried = async (what: string) => { helps.push(`${what}: ${(await subject.settle(what.replaceAll(' ', '-'), 30_000)).length ? 'no' : 'yes'}`) }
+        await ctx.restart(); await tried('a restart')
+        await subject.ask('/tables/a_side/resync'); await tried('a resync of a table')
+        await subject.ask('/snapshot', { force: true }); await tried('a forced snapshot')
+        ctx.check('owed:another-server-is-followed', false, `while it is quiet: ${told(quiet)}; after the first write there: ${told(written)}; is it caught up after ${helps.join(', ')}`)
       }
       await subject.prove()
     } finally { await other.close() }
