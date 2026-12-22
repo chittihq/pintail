@@ -20,7 +20,8 @@ use std::{
 use chrono::Utc;
 use mysql_async::{Conn, Params, Pool, Row, Value as MysqlValue, prelude::Queryable as _};
 use pintail_meta::{
-    MetaStore, PollChunkStateRecord, PollChunkStateUpdate, PollStateRecord, PollStateUpdate,
+    CascadeKeyRecord, MetaStore, PollChunkStateRecord, PollChunkStateUpdate, PollStateRecord,
+    PollStateUpdate,
 };
 use pintail_probe::{ProbeReport, SourceColumn, SourceTable};
 use pintail_snapshot::SnapshotError;
@@ -478,6 +479,7 @@ pub async fn run_cdc_reconciliation(
             &report.database,
             target,
             chunk_rows,
+            &[],
         )
         .await?;
         outcome.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -661,6 +663,9 @@ async fn repair_candidates(
     Ok((refreshed, tombstoned))
 }
 
+/// Called when a full compare is about to store a repair.
+type BeforeRepair<'a> = &'a mut (dyn FnMut() -> Result<(), PollError> + Send);
+
 async fn reconcile_cdc_target(
     connection: &mut Conn,
     metadata: &mut MetaStore,
@@ -668,6 +673,7 @@ async fn reconcile_cdc_target(
     source_database: &str,
     target: &mut PollTarget,
     chunk_rows: usize,
+    below: &[CascadeKeyRecord],
 ) -> Result<CdcReconcileOutcome, PollError> {
     // A cascade-affected table can be the largest in the source. Holding
     // its every row twice - the replica's and the source's - while comparing
@@ -687,6 +693,13 @@ async fn reconcile_cdc_target(
         .poll_state(database_id, &target.source.name)?
         .map_or(0, |state| state.version);
     let version = repair_version(&snapshot, &target.store, durable_version)?;
+    let mut told = below.is_empty();
+    let mut before_repair = || -> Result<(), PollError> {
+        if !std::mem::replace(&mut told, true) {
+            metadata.queue_cascade_keys(database_id, below)?;
+        }
+        Ok(())
+    };
     let (ingested, tombstone_count, source_count) = if keys_order_like_mysql(&target.source) {
         reconcile_by_merge(
             connection,
@@ -695,6 +708,7 @@ async fn reconcile_cdc_target(
             &snapshot,
             version,
             chunk_rows,
+            &mut before_repair,
         )
         .await?
     } else {
@@ -705,6 +719,7 @@ async fn reconcile_cdc_target(
             &snapshot,
             version,
             chunk_rows,
+            &mut before_repair,
         )
         .await?
     };
@@ -856,6 +871,7 @@ async fn reconcile_by_merge(
     snapshot: &pintail_store::TableSnapshot,
     version: u64,
     chunk_rows: usize,
+    before_repair: BeforeRepair<'_>,
 ) -> Result<(usize, usize, u64), PollError> {
     let order = poll_order(&target.source, None);
     let source = target.source.clone();
@@ -904,6 +920,7 @@ async fn reconcile_by_merge(
         ingested += page.len();
         repairs.extend(page.into_values());
         if !repairs.is_empty() {
+            before_repair()?;
             target.store.ingest(repairs)?;
         }
         last_key = Some(page_last);
@@ -917,6 +934,7 @@ async fn reconcile_by_merge(
             .map(|(key, values)| StoredRow::new(key, values, version, true))
             .collect::<Vec<_>>();
         tombstones += repairs.len();
+        before_repair()?;
         target.store.ingest(repairs)?;
     }
     Ok((ingested, tombstones, source_count))
@@ -933,6 +951,7 @@ async fn reconcile_by_lookup(
     snapshot: &pintail_store::TableSnapshot,
     version: u64,
     chunk_rows: usize,
+    before_repair: BeforeRepair<'_>,
 ) -> Result<(usize, usize, u64), PollError> {
     let order = poll_order(&target.source, None);
     let mut ingested = 0;
@@ -968,14 +987,22 @@ async fn reconcile_by_lookup(
             }
         }
         if !mutations.is_empty() {
+            before_repair()?;
             target.store.ingest(mutations)?;
         }
         if fetched < chunk_rows {
             break;
         }
     }
-    let tombstones =
-        tombstone_absent_keys(connection, source_database, target, snapshot, version).await?;
+    let tombstones = tombstone_absent_keys(
+        connection,
+        source_database,
+        target,
+        snapshot,
+        version,
+        before_repair,
+    )
+    .await?;
     Ok((ingested, tombstones, source_count))
 }
 
@@ -1735,6 +1762,7 @@ async fn tombstone_absent_keys(
     target: &mut PollTarget,
     snapshot: &pintail_store::TableSnapshot,
     version: u64,
+    before_repair: BeforeRepair<'_>,
 ) -> Result<usize, PollError> {
     let Some((first, last)) = snapshot.key_bounds() else {
         return Ok(0);
@@ -1749,17 +1777,25 @@ async fn tombstone_absent_keys(
             .iter()
             .filter_map(|values| key_at(values, &positions))
             .collect::<Vec<_>>();
-        let (_, tombstoned) = repair_candidates(
-            connection,
-            source_database,
-            target,
-            snapshot,
-            &keys,
-            version,
-            None,
-        )
-        .await?;
-        count += tombstoned;
+        // A batch at a time, so that nothing waits between the tombstones and
+        // the word of them. The rows still at the source are written again as
+        // they are, which is no repair.
+        for keys in keys.chunks(MEMBERSHIP_BATCH) {
+            let (_, tombstoned) = repair_candidates(
+                connection,
+                source_database,
+                target,
+                snapshot,
+                keys,
+                version,
+                None,
+            )
+            .await?;
+            if tombstoned > 0 {
+                before_repair()?;
+            }
+            count += tombstoned;
+        }
     }
     Ok(count)
 }

@@ -741,6 +741,19 @@ async fn apply_table(
                 reason.as_deref().unwrap_or("it is due")
             );
             let comparing = Instant::now();
+            // Which rows change is not known afterwards, so the flagged
+            // tables below this one are compared in full on their next pass.
+            // Said before the first repair is stored: one cut short leaves
+            // the rows it had repaired looking right to the next, which then
+            // finds nothing that would call for a pass below.
+            let below = children
+                .iter()
+                .map(|child| CascadeKeyRecord {
+                    child: child.clone(),
+                    parent: name.clone(),
+                    key_json: String::new(),
+                })
+                .collect::<Vec<_>>();
             let full = reconcile_cdc_target(
                 connection,
                 metadata,
@@ -748,6 +761,7 @@ async fn apply_table(
                 &report.database,
                 &mut targets[index],
                 chunk_rows,
+                &below,
             )
             .await?;
             pintail_log::log_info!(
@@ -765,19 +779,6 @@ async fn apply_table(
             outcome.source_verified = full.source_verified;
             outcome.version = full.version;
             consume(metadata)?;
-            // Which rows changed is not known here, so the flagged tables
-            // below this one are compared in full on their next pass.
-            if full.ingested + full.tombstones > 0 {
-                let records = children
-                    .iter()
-                    .map(|child| CascadeKeyRecord {
-                        child: child.clone(),
-                        parent: name.clone(),
-                        key_json: String::new(),
-                    })
-                    .collect::<Vec<_>>();
-                metadata.queue_cascade_keys(database_id, &records)?;
-            }
         }
         Work::Repair { candidates, fetch } => {
             let index = target_index(targets, name)?;

@@ -1121,6 +1121,121 @@ async fn cdc_cascade_parent_key_reuse_replace_and_child_key_moves() {
     pool.disconnect().await.expect("disconnect cascade pool");
 }
 
+/// A full compare that is cut short has stored some of its repairs, and the
+/// next one finds those rows right. The tables below are owed a compare from
+/// the first repair on, or their rows would stay under the old keys for good.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_compare_cut_short_leaves_the_tables_below_it_owed() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%';\
+             CREATE TABLE shelf (id INT PRIMARY KEY);\
+             CREATE TABLE box (shelf INT, id INT, PRIMARY KEY (shelf, id),\
+               FOREIGN KEY (shelf) REFERENCES shelf(id) ON UPDATE CASCADE);\
+             CREATE TABLE item (shelf INT, box INT, n INT, PRIMARY KEY (shelf, box, n),\
+               FOREIGN KEY (shelf, box) REFERENCES box(shelf, id) ON UPDATE CASCADE);\
+             INSERT INTO shelf VALUES (1), (2);\
+             INSERT INTO box VALUES (1,1),(1,2);\
+             SET SESSION cte_max_recursion_depth = 40000;\
+             INSERT INTO box WITH RECURSIVE n(i) AS \
+               (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 30000) SELECT 2, i FROM n;\
+             INSERT INTO item VALUES (1,1,1),(1,2,1),(2,1,1);",
+        )
+        .expect("source");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let mut metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(
+            DATABASE_ID,
+            "app",
+            mysql.dsn().as_bytes(),
+            "2026-07-30T00:00:00Z",
+        )
+        .expect("register");
+    let store = |source: &pintail_probe::SourceTable| {
+        TableStore::open(
+            workspace.path().join(&source.name),
+            source.table_schema().expect("schema"),
+            StoreOptions::default(),
+        )
+        .expect("store")
+    };
+    let copies = report
+        .tables
+        .iter()
+        .map(|source| SnapshotTarget::new(source.clone(), store(source)).expect("target"))
+        .collect();
+    let options = SnapshotOptions::default();
+    let first = run_snapshot(&pool, &metadata_path, DATABASE_ID, &report, copies, options)
+        .await
+        .expect("copy");
+    drop(first);
+    mysql
+        .query_batch("UPDATE shelf SET id = 0 WHERE id = 1;")
+        .expect("move");
+    metadata
+        .queue_cascade_compare(DATABASE_ID, "shelf", vec!["box".to_owned()])
+        .expect("owe the compare");
+
+    let compare = |name: &str, rows: usize| {
+        let due = vec![name.to_owned()];
+        let targets = report
+            .tables
+            .iter()
+            .map(|source| PollTarget::new(source.clone(), store(source)).expect("target"))
+            .collect::<Vec<_>>();
+        let (pool, metadata_path, report) = (&pool, &metadata_path, &report);
+        async move {
+            let scope = CdcReconcileScope::Cascade(&due);
+            run_cdc_reconciliation(
+                pool,
+                metadata_path,
+                DATABASE_ID,
+                report,
+                targets,
+                scope,
+                rows,
+            )
+            .await
+            .expect("compare")
+        }
+    };
+    let owed = |name: &str| {
+        let pending = metadata.cascade_pending(DATABASE_ID, name);
+        pending.expect("queue").full
+    };
+    // A row at a time: the moved ones come first, and it is far from the end.
+    let cut = tokio::time::timeout(std::time::Duration::from_secs(1), compare("box", 1)).await;
+    assert!(cut.is_err() && owed("box"), "cut short");
+    let halfway = {
+        let boxes = report.tables.iter().find(|table| table.name == "box");
+        let boxes = boxes.expect("box");
+        let target = PollTarget::new(boxes.clone(), store(boxes)).expect("target");
+        replica_text(&[target], "box")
+    };
+    assert!(halfway.lines().any(|row| row.starts_with('0')), "repaired");
+    assert!(owed("item"), "the tables below are owed from then on");
+
+    drop(compare("box", 10_000).await);
+    assert!(!owed("box") && owed("item"));
+    let done = compare("item", 10_000).await;
+    assert_eq!(
+        replica_text(&done.targets, "item"),
+        source_text(&mysql, "SELECT shelf, box, n FROM item;"),
+    );
+    assert!(!owed("item"));
+    drop(done);
+    pool.disconnect().await.expect("disconnect");
+}
+
 /// A table that exists only between two catch-up cycles - created and
 /// dropped, or created and renamed - is gone from the source by the time its
 /// CREATE is replayed. Neither may stop the stream, and a table renamed into
