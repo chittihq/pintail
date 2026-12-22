@@ -2262,6 +2262,12 @@ async fn apply_ddl_actions(
         .unwrap_or(0);
     while let Some(action) = queue.pop_front() {
         match action {
+            // Applied with the rename before it; a table the rename copied
+            // anew holds what the statement left.
+            DdlAction::Alter {
+                kind: AlterKind::CopyAfterRename,
+                ..
+            } => {}
             // Each table the database held, as a DROP of it.
             DdlAction::DropDatabase => {
                 for table in target_indexes.keys() {
@@ -2410,6 +2416,25 @@ async fn apply_ddl_actions(
                         }
                     }
                     (Some(index), None) => {
+                        // A rename that did more than this follows: the table
+                        // is owed its copy before it moves, so that a crash
+                        // in between cannot leave the new name followed whole.
+                        if matches!(
+                            queue.front(),
+                            Some(DdlAction::Alter {
+                                table: copied,
+                                kind: AlterKind::CopyAfterRename,
+                            }) if copied.eq_ignore_ascii_case(&new_name)
+                        ) {
+                            owe_copy(
+                                metadata,
+                                database_id,
+                                &targets[index].source.name,
+                                index,
+                                blocked_targets,
+                                &format!("{statement}; it does more than rename the table"),
+                            )?;
+                        }
                         follow_rename(
                             metadata,
                             database_id,

@@ -43,6 +43,10 @@ pub(crate) enum AlterKind {
         new_name: String,
     },
     RequiresResnapshot,
+    /// After a rename that did more than this follows: the table is copied
+    /// under its new name. Applied with the rename, before it moves the
+    /// table, and never to a table the rename itself copied anew.
+    CopyAfterRename,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1669,7 +1673,7 @@ fn copied_under_new_name(action: DdlAction) -> Vec<DdlAction> {
             },
             DdlAction::Alter {
                 table: new_name,
-                kind: AlterKind::RequiresResnapshot,
+                kind: AlterKind::CopyAfterRename,
             },
         ],
         other => vec![other],
@@ -2392,7 +2396,7 @@ mod tests {
             },
             DdlAction::Alter {
                 table: "archived_events".to_owned(),
-                kind: AlterKind::RequiresResnapshot,
+                kind: AlterKind::CopyAfterRename,
             },
         ];
         for ddl in [
