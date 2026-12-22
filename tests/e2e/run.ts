@@ -4022,6 +4022,15 @@ async function replicaCount(table: string): Promise<number | undefined> {
   }
 }
 
+/// Whether the replica's own catalog names the table.
+async function tableListed(table: string): Promise<boolean> {
+  const rows = await pintailQuery(
+    `SELECT COUNT(*) FROM information_schema.tables ` +
+      `WHERE table_schema = DATABASE() AND table_name = '${table}'`,
+  )
+  return Number(rows[0][0]) > 0
+}
+
 async function sourceCount(table: string): Promise<number> {
   const rows = await mysqlRows(`SELECT COUNT(*) FROM \`${table}\``)
   return Number(rows[0][0])
@@ -4276,8 +4285,29 @@ async function phaseDropTablePolling() {
     )
     if (seeded === 'FAIL') return
 
+    const runs = () =>
+      api<Array<{ id: string; kind: string; status: string }>>(
+        `/api/activity?db=${databaseId}&limit=100`,
+      )
+    const earlier = new Set((await runs()).map((run) => run.id))
     await api(`/api/databases/${databaseId}/mode`, { method: 'POST', body: { mode: 'polling' } })
     try {
+      // The cycle that was running stays on the stream, and would read the
+      // statements below there: the phase then tested change capture. A poll
+      // that ended is the first to have been the source's only reader.
+      const polled = await waitUntil(
+        async () =>
+          (await runs()).some(
+            (run) => !earlier.has(run.id) && run.kind === 'polling' && run.status === 'completed',
+          ),
+        120_000,
+      )
+      record(
+        phase,
+        'polling:a poll cycle ended before anything is dropped',
+        polled ? 'PASS' : 'FAIL',
+        polled ? undefined : await replicationDiagnostics(),
+      )
       const healthy = await ordersStillReplicate()
       record(
         phase,
@@ -4326,10 +4356,6 @@ async function phaseDropTablePolling() {
     } finally {
       // Leaving the database in polling mode would cascade into every later
       // phase, exactly as the control-plane mode check guards against.
-      const runs = () =>
-        api<Array<{ id: string; kind: string; status: string }>>(
-          `/api/activity?db=${databaseId}&limit=50`,
-        )
       const seen = new Set((await runs()).map((run) => run.id))
       await api(`/api/databases/${databaseId}/mode`, { method: 'POST', body: { mode: 'cdc' } })
       // Returning to cdc after polling rebuilds the handoff with a forced
@@ -4342,17 +4368,10 @@ async function phaseDropTablePolling() {
       // waiting on state alone returns before the rebuild even starts;
       // only a snapshot run that did not exist before the switch proves it
       // ran.
-      // The rebuild only exists when polling actually checkpointed: a fast
-      // cadence can leave the phase's failing-poll window with no polling
-      // checkpoint at all, and CDC then resumes directly - correct, and no
-      // snapshot ever appears. Accept either shape: a completed rebuild
-      // snapshot, or thirty seconds of streaming-with-rows during which no
-      // new snapshot run has appeared (a pending rebuild fires within one
-      // supervisor cadence, so a quiet half minute proves none is coming).
+      // A poll cycle ended above, so the position is polling's and the
+      // rebuild always comes.
       const rebuilt = Date.now() + 240_000
-      let quietSince = Date.now()
       let lastTrace = 0
-      const known = new Set(seen)
       for (;;) {
         const current = await runs()
         // Completion is judged against the ORIGINAL pre-switch set: a run
@@ -4363,30 +4382,15 @@ async function phaseDropTablePolling() {
         if (done && ((await replicaCount('customers')) ?? 0) > 0) {
           break
         }
-        // The quiet clock resets on any run id never sampled before.
-        const fresh = current.filter((run) => !known.has(run.id) && run.kind === 'snapshot')
-        if (fresh.length > 0) {
-          for (const run of fresh) known.add(run.id)
-          quietSince = Date.now()
-        }
-        const rows = (await replicaCount('customers')) ?? 0
-        const status = await api<{ state: string }>(`/api/databases/${databaseId}`)
-        if (
-          status.state === 'streaming'
-          && rows > 0
-          && Date.now() - quietSince > 30_000
-        ) {
-          break
-        }
         if (Date.now() - lastTrace > 5_000) {
           lastTrace = Date.now()
           const active = current
             .filter((run) => run.status === 'running' || run.status === 'pending')
             .map((run) => `${run.kind}:${run.status}:${run.id.slice(0, 12)}`)
             .join(' ')
+          const { state } = await api<{ state: string }>(`/api/databases/${databaseId}`)
           log(
-            `handoff wait: state=${status.state} rows=${rows} fresh=${fresh.length} ` +
-              `known=${known.size} quiet=${((Date.now() - quietSince) / 1000).toFixed(0)}s` +
+            `handoff wait: state=${state} rows=${(await replicaCount('customers')) ?? 0}` +
               (active ? ` active=[${active}]` : ' active=[]'),
           )
         }
@@ -4399,7 +4403,18 @@ async function phaseDropTablePolling() {
   } finally {
     await sql(`DROP TABLE IF EXISTS ${dropped}`)
     await sql(`DROP TABLE IF EXISTS ${truncated}`)
+    // At once: the probe runs beside the DROP the stream is reading. Whichever
+    // is first, the table leaves the catalog without another probe.
     await reprobe()
+    for (const table of [dropped, truncated]) {
+      const gone = await waitUntil(async () => !(await tableListed(table)), 60_000)
+      record(
+        phase,
+        `drop-table:${table === dropped ? 'dropped under polling' : 'dropped beside a probe'} leaves the catalog`,
+        gone ? 'PASS' : 'FAIL',
+        gone ? undefined : `information_schema.tables still lists ${table}`,
+      )
+    }
   }
 }
 
