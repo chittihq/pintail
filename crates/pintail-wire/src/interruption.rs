@@ -17,7 +17,7 @@
 //! already keeps. The payload carries hashes, never statement text or table
 //! names: a literal is a row value, and a name is a schema detail.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::{self, Write as _};
 use std::time::{Duration, Instant};
 
@@ -27,9 +27,10 @@ pub enum InterruptCause {
     /// Its `max_execution_time` (session or hint) elapsed.
     #[default]
     Timeout,
-    /// It was cancelled: `KILL QUERY`, a dropped connection, or the memory
-    /// watchdog choosing it.
+    /// It was cancelled: `KILL QUERY` or a dropped connection.
     Cancelled,
+    /// The memory watchdog chose it to free memory.
+    MemoryPressure,
 }
 
 impl InterruptCause {
@@ -39,6 +40,7 @@ impl InterruptCause {
         match self {
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
+            Self::MemoryPressure => "memory_pressure",
         }
     }
 }
@@ -209,9 +211,12 @@ impl InterruptDiagnostics {
             if matches!(kind, "Scan" | "KeyRuns") {
                 self.rows_scanned = self.rows_scanned.saturating_add(operator.rows);
             }
-            self.construction_us = self
-                .construction_us
-                .saturating_add(micros(operator.construction));
+            // An operator's construction holds its inputs'.
+            if operator.depth == 0 {
+                self.construction_us = self
+                    .construction_us
+                    .saturating_add(micros(operator.construction));
+            }
             self.peak_reserved_bytes = self
                 .peak_reserved_bytes
                 .max(u64::try_from(operator.peak_reserved).unwrap_or(u64::MAX));
@@ -362,7 +367,14 @@ impl pintail_log::Context for InterruptDiagnostics {
         if let Some(age) = self.replica_age_ms {
             fields.push(("replica_age_ms", Value::U64(age)));
         }
-        if let Some((phase, micros)) = self.phases_us.last() {
+        // The last phase that ended, and how long after it the statement was
+        // stopped: `take` closes the list with that remainder.
+        let mut phases = self.phases_us.as_slice();
+        if let [ended @ .., (STOPPED_IN, micros)] = phases {
+            fields.push(("stopped_after_us", Value::U64(*micros)));
+            phases = ended;
+        }
+        if let Some((phase, micros)) = phases.last() {
             fields.push(("last_phase", Value::Word(phase)));
             fields.push(("last_phase_us", Value::U64(*micros)));
         }
@@ -426,6 +438,10 @@ fn millis(micros: u64) -> String {
     format!("{}.{}", micros / 1_000, (micros % 1_000) / 100)
 }
 
+/// The entry closing a statement's phases: the time from the last phase that
+/// ended to the stop.
+const STOPPED_IN: &str = "interrupted";
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 fn fnv(hash: u64, bytes: &[u8]) -> u64 {
@@ -438,15 +454,66 @@ thread_local! {
     /// The diagnostics of the statement this thread is running, filled in
     /// as the layers that know each part give up.
     static PENDING: RefCell<Option<InterruptDiagnostics>> = const { RefCell::new(None) };
+    /// The time limit the statement set itself, when it is the one that
+    /// applies: when it runs out, and its length in milliseconds.
+    static HINTED: Cell<Option<(Instant, u64)>> = const { Cell::new(None) };
+    /// Whether somebody will take the diagnostics (see [`Collecting`]).
+    static COLLECTING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Forgets whatever an earlier statement on this thread left.
-pub(crate) fn clear() {
+/// Records that the statement on this thread carries its own time limit,
+/// and that `deadline`, `limit_ms` from now, is the one that applies.
+pub(crate) fn note_hinted_limit(deadline: Instant, limit_ms: u64, received: Instant) {
+    if COLLECTING.with(Cell::get) {
+        HINTED.with(|hinted| hinted.set(Some((deadline, limit_ms))));
+        crate::trace::keep_phases(received);
+    }
+}
+
+/// Collects a statement's diagnostics on this thread until dropped.
+///
+/// Only the wire server reads them, so only it collects. The engine also
+/// runs statements for the HTTP API and for the server's own checks, on
+/// threads later statements reuse, and nothing there would take them back.
+#[must_use]
+pub(crate) struct Collecting(());
+
+/// Starts collecting for the statement this thread is about to run,
+/// forgetting whatever an earlier one left.
+pub(crate) fn collect() -> Collecting {
+    forget();
+    COLLECTING.with(|collecting| collecting.set(true));
+    Collecting(())
+}
+
+impl Drop for Collecting {
+    /// Also when the statement panicked, or was declined before it ended.
+    /// Its trace was taken by whoever carries it on; one still here has
+    /// nobody left to take it.
+    fn drop(&mut self) {
+        COLLECTING.with(|collecting| collecting.set(false));
+        forget();
+        drop(crate::trace::take());
+    }
+}
+
+fn forget() {
     PENDING.with(|pending| pending.borrow_mut().take());
+    HINTED.with(Cell::take);
 }
 
 fn update(change: impl FnOnce(&mut InterruptDiagnostics)) {
-    PENDING.with(|pending| change(pending.borrow_mut().get_or_insert_with(Default::default)));
+    if COLLECTING.with(Cell::get) {
+        PENDING.with(|pending| change(pending.borrow_mut().get_or_insert_with(Default::default)));
+    }
+}
+
+/// Whether this thread holds anything of a statement's.
+#[cfg(test)]
+pub(crate) fn holds_nothing() -> bool {
+    PENDING.with(|pending| pending.borrow().is_none())
+        && HINTED.with(Cell::get).is_none()
+        && crate::trace::phase_durations().is_empty()
 }
 
 /// Records an interrupted execution's profile. `complete` says whether the
@@ -486,9 +553,14 @@ pub(crate) fn table_hash(name: &str) -> u64 {
 /// does.
 pub(crate) struct Statement<'a> {
     pub(crate) sql: &'a str,
-    pub(crate) cause: InterruptCause,
+    /// Why the statement was asked to stop, if it was. One that also ran
+    /// past its limit is reported as a timeout.
+    pub(crate) cancelled: Option<InterruptCause>,
     pub(crate) received: Instant,
+    /// The session's limit, and when it runs out for this statement. The
+    /// statement's own hint, when tighter, takes their place.
     pub(crate) limit_ms: Option<u64>,
+    pub(crate) deadline: Option<Instant>,
     pub(crate) concurrent_statements: usize,
 }
 
@@ -498,11 +570,19 @@ pub(crate) fn take(statement: &Statement<'_>) -> InterruptDiagnostics {
     let mut diagnostics = PENDING
         .with(|pending| pending.borrow_mut().take())
         .unwrap_or_default();
-    diagnostics.cause = statement.cause;
+    let (deadline, limit_ms) = HINTED.with(Cell::take).map_or(
+        (statement.deadline, statement.limit_ms),
+        |(deadline, limit_ms)| (Some(deadline), Some(limit_ms)),
+    );
+    let timed_out = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    diagnostics.cause = statement
+        .cancelled
+        .filter(|_| !timed_out)
+        .unwrap_or(InterruptCause::Timeout);
     diagnostics.statement_fingerprint =
         crate::trace::statement_hash(&crate::observe::digest(statement.sql));
     diagnostics.elapsed_us = micros(statement.received.elapsed());
-    diagnostics.limit_ms = statement.limit_ms;
+    diagnostics.limit_ms = limit_ms;
     diagnostics.concurrent_statements = statement.concurrent_statements;
     diagnostics.phases_us = crate::trace::phase_durations();
     // The time after the last phase that ended is the one the statement
@@ -511,7 +591,7 @@ pub(crate) fn take(statement: &Statement<'_>) -> InterruptDiagnostics {
     if !diagnostics.phases_us.is_empty() {
         diagnostics
             .phases_us
-            .push(("interrupted", diagnostics.elapsed_us.saturating_sub(marked)));
+            .push((STOPPED_IN, diagnostics.elapsed_us.saturating_sub(marked)));
     }
     diagnostics
 }
@@ -529,7 +609,7 @@ mod tests {
             plan_complete: true,
             elapsed_us: 1_234_567,
             limit_ms: Some(1_000),
-            phases_us: vec![("parsed", 120), ("started", 900)],
+            phases_us: vec![("parsed", 120), ("started", 900), ("interrupted", 400)],
             rows_scanned: 42,
             largest: vec![OperatorRows {
                 kind: "Scan".to_owned(),
@@ -551,7 +631,7 @@ mod tests {
             "plan=00000000000000cd",
             "elapsed_ms=1234",
             "limit_ms=1000",
-            "phases_ms=parsed:0.1,started:0.9",
+            "phases_ms=parsed:0.1,started:0.9,interrupted:0.4",
             "rows_scanned=42",
             "largest=Scan:42",
             "concurrent=3",
@@ -572,6 +652,11 @@ mod tests {
         assert_eq!(
             field("last_phase"),
             Some(pintail_log::Value::Word("started"))
+        );
+        assert_eq!(field("last_phase_us"), Some(pintail_log::Value::U64(900)));
+        assert_eq!(
+            field("stopped_after_us"),
+            Some(pintail_log::Value::U64(400))
         );
         assert_eq!(
             field("largest_operator"),

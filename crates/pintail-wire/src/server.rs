@@ -1420,7 +1420,7 @@ impl<F> StatementRun<F> {
             Lane::Worker => "worker",
         });
         let _ = pintail_exec::take_exec_counters();
-        crate::interruption::clear();
+        let _collecting = crate::interruption::collect();
         let Self {
             engine,
             database_id,
@@ -1509,15 +1509,17 @@ impl<F> StatementRun<F> {
                 };
                 crate::trace::label_exec_counters();
                 let interrupted = matches!(answer, Err(QueryError::Interrupted)).then(|| {
-                    let timed_out = deadline.is_some_and(|deadline| Instant::now() >= deadline);
                     Box::new(crate::interruption::take(&crate::interruption::Statement {
                         sql,
-                        cause: if !timed_out && cancellation.is_cancelled() {
-                            crate::interruption::InterruptCause::Cancelled
-                        } else {
-                            crate::interruption::InterruptCause::Timeout
-                        },
+                        cancelled: cancellation.is_cancelled().then(|| {
+                            if cancellation.is_cancelled_for_memory() {
+                                crate::interruption::InterruptCause::MemoryPressure
+                            } else {
+                                crate::interruption::InterruptCause::Cancelled
+                            }
+                        }),
                         received,
+                        deadline,
                         limit_ms: (session.max_execution_time_ms > 0)
                             .then_some(session.max_execution_time_ms),
                         concurrent_statements: STATEMENTS_IN_FLIGHT
@@ -1903,7 +1905,10 @@ impl Backend {
                     "wire query failed db={database} key={key} {error}: {}",
                     recorded.shape
                 );
-                match crate::reporting::query_failure(error) {
+                match crate::reporting::query_failure(
+                    error,
+                    interrupted.map(|interrupted| interrupted.cause),
+                ) {
                     Some(report) => {
                         // The database is what the failure struck, and so
                         // what repeats are held back by. The statement only

@@ -50,14 +50,15 @@ fn interrupted(
     Result<QueryOutput, QueryError>,
     crate::interruption::InterruptDiagnostics,
 ) {
-    crate::interruption::clear();
+    let _collecting = crate::interruption::collect();
     let received = Instant::now();
     let answer = engine.execute_with_deadline("db", sql, 1000, received.checked_add(limit));
     let diagnostics = crate::interruption::take(&crate::interruption::Statement {
         sql,
-        cause: crate::interruption::InterruptCause::Timeout,
+        cancelled: None,
         received,
         limit_ms: Some(u64::try_from(limit.as_millis()).unwrap()),
+        deadline: received.checked_add(limit),
         concurrent_statements: 1,
     });
     (answer, diagnostics)
@@ -72,7 +73,9 @@ fn a_statement_stopped_while_running_reports_its_plan_rows_and_tables() {
     // Loads the replica, so the deadline covers the statement alone.
     engine.execute("db", "SELECT COUNT(*) FROM a", 10).unwrap();
     let sql = "SELECT x.id, y.id, x.label FROM a x JOIN a y ON x.n = y.n ORDER BY x.label, y.id";
-    let limit = Duration::from_millis(30);
+    // Long enough that a loaded machine has the plan built and its scans
+    // read, and far short of the join's 2.3 million sorted rows.
+    let limit = Duration::from_millis(300);
     let (answer, diagnostics) = interrupted(&engine, sql, limit);
     assert!(
         matches!(answer, Err(QueryError::Interrupted)),
@@ -81,7 +84,7 @@ fn a_statement_stopped_while_running_reports_its_plan_rows_and_tables() {
     );
     assert!(diagnostics.plan_complete, "{diagnostics}");
     assert!(diagnostics.plan_fingerprint.is_some(), "{diagnostics}");
-    assert!(diagnostics.elapsed_us >= 30_000, "{diagnostics}");
+    assert!(diagnostics.elapsed_us >= 300_000, "{diagnostics}");
     // Both sides of the join scanned the table at least once.
     assert!(diagnostics.rows_scanned >= 4000, "{diagnostics}");
     let executed = diagnostics.operators;
@@ -91,6 +94,11 @@ fn a_statement_stopped_while_running_reports_its_plan_rows_and_tables() {
     );
     assert!(!diagnostics.largest.is_empty(), "{diagnostics}");
     assert!(diagnostics.peak_reserved_bytes > 0, "{diagnostics}");
+    // Built once, inside the time the statement ran.
+    assert!(
+        diagnostics.construction_us <= diagnostics.elapsed_us,
+        "{diagnostics}"
+    );
     // One table read, with its rows waiting in the memtable.
     assert_eq!(diagnostics.tables.len(), 1, "{diagnostics}");
     let table = diagnostics.tables[0];
@@ -127,6 +135,7 @@ fn a_statement_stopped_while_being_built_reports_what_was_built() {
     let sql = "SELECT COUNT(*) FROM a x JOIN a y ON x.n < y.n JOIN a z ON z.n = x.n";
     let (answer, diagnostics) = interrupted(&engine, sql, Duration::from_millis(30));
     assert!(matches!(answer, Err(QueryError::Interrupted)));
+    assert!(!diagnostics.plan_complete, "{diagnostics}");
     assert!(diagnostics.plan_fingerprint.is_some(), "{diagnostics}");
     assert!(diagnostics.rows_scanned > 0, "{diagnostics}");
     assert!(!diagnostics.tables.is_empty(), "{diagnostics}");
@@ -136,7 +145,7 @@ fn a_statement_stopped_while_being_built_reports_what_was_built() {
 #[test]
 fn a_statement_that_finishes_leaves_no_diagnostics() {
     let (_directory, engine) = engine(100);
-    crate::interruption::clear();
+    let _collecting = crate::interruption::collect();
     engine
         .execute_with_deadline(
             "db",
@@ -147,11 +156,121 @@ fn a_statement_that_finishes_leaves_no_diagnostics() {
         .unwrap();
     let left = crate::interruption::take(&crate::interruption::Statement {
         sql: "SELECT COUNT(*) FROM a",
-        cause: crate::interruption::InterruptCause::Timeout,
+        cancelled: None,
         received: Instant::now(),
         limit_ms: None,
+        deadline: None,
         concurrent_statements: 1,
     });
     assert!(left.plan_fingerprint.is_none());
     assert!(left.tables.is_empty());
+}
+
+/// A limit the statement sets itself is the one reported, whether the
+/// session has none or a looser one, and its phases are kept.
+#[test]
+fn a_hinted_limit_is_the_one_reported() {
+    let (_directory, engine) = engine(4000);
+    engine.execute("db", "SELECT COUNT(*) FROM a", 10).unwrap();
+    let sql = "SELECT /*+ MAX_EXECUTION_TIME(30) */ x.id, y.id FROM a x JOIN a y ON x.n = y.n \
+               ORDER BY x.label, y.id";
+    for session in [None, Some(60_000)] {
+        let _collecting = crate::interruption::collect();
+        let received = Instant::now();
+        let deadline = session.map(|limit| received + Duration::from_millis(limit));
+        let answer = engine.execute_with_deadline("db", sql, 1000, deadline);
+        assert!(matches!(answer, Err(QueryError::Interrupted)));
+        let diagnostics = crate::interruption::take(&crate::interruption::Statement {
+            sql,
+            // Past its limit it is a timeout, whatever else stopped it.
+            cancelled: Some(crate::interruption::InterruptCause::Cancelled),
+            received,
+            limit_ms: session,
+            deadline,
+            concurrent_statements: 1,
+        });
+        assert_eq!(diagnostics.limit_ms, Some(30), "{diagnostics}");
+        assert_eq!(
+            diagnostics.cause,
+            crate::interruption::InterruptCause::Timeout,
+            "{diagnostics}"
+        );
+        let phases = diagnostics
+            .phases_us
+            .iter()
+            .map(|(phase, _)| *phase)
+            .collect::<Vec<_>>();
+        assert_eq!(phases.first(), Some(&"hinted"), "{diagnostics}");
+        assert_eq!(phases.last(), Some(&"interrupted"), "{diagnostics}");
+        let fields = pintail_log::Context::fields(&diagnostics);
+        let last = fields.iter().find(|(name, _)| *name == "last_phase");
+        assert!(
+            matches!(last, Some((_, pintail_log::Value::Word(word))) if *word != "interrupted"),
+            "{last:?}"
+        );
+    }
+}
+
+/// Stopped on request before its limit, a statement did not time out.
+#[test]
+fn a_cancelled_statement_is_not_a_timeout() {
+    let _collecting = crate::interruption::collect();
+    let received = Instant::now();
+    let diagnostics = crate::interruption::take(&crate::interruption::Statement {
+        sql: "SELECT 1",
+        cancelled: Some(crate::interruption::InterruptCause::Cancelled),
+        received,
+        limit_ms: Some(60_000),
+        deadline: Some(received + Duration::from_secs(60)),
+        concurrent_statements: 1,
+    });
+    assert_eq!(
+        diagnostics.cause,
+        crate::interruption::InterruptCause::Cancelled
+    );
+}
+
+/// The HTTP API and the server's own checks run statements on threads that
+/// go on to others, and take no diagnostics: a hinted statement, finished
+/// or stopped, leaves nothing there for the next ones to add to.
+#[test]
+fn a_statement_nobody_collects_for_leaves_nothing_on_the_thread() {
+    let (_directory, engine) = engine(4000);
+    engine.execute("db", "SELECT COUNT(*) FROM a", 10).unwrap();
+    engine
+        .execute(
+            "db",
+            "SELECT /*+ MAX_EXECUTION_TIME(60000) */ COUNT(*) FROM a",
+            10,
+        )
+        .unwrap();
+    assert!(crate::interruption::holds_nothing());
+    let stopped = engine.execute(
+        "db",
+        "SELECT /*+ MAX_EXECUTION_TIME(30) */ x.id, y.id FROM a x JOIN a y ON x.n = y.n \
+         ORDER BY x.label, y.id",
+        1000,
+    );
+    assert!(matches!(stopped, Err(QueryError::Interrupted)));
+    assert!(crate::interruption::holds_nothing());
+    for id in 1..=20 {
+        engine
+            .execute("db", &format!("SELECT n FROM a WHERE id = {id}"), 10)
+            .unwrap();
+        assert!(crate::interruption::holds_nothing(), "statement {id}");
+    }
+}
+
+/// Whoever collects cleans up however the statement ended.
+#[test]
+fn a_statement_that_panics_leaves_nothing_on_the_thread() {
+    let panicked = std::panic::catch_unwind(|| {
+        let _collecting = crate::interruption::collect();
+        let now = Instant::now();
+        crate::interruption::note_hinted_limit(now, 1, now);
+        assert!(!crate::interruption::holds_nothing());
+        panic!("the statement");
+    });
+    assert!(panicked.is_err());
+    assert!(crate::interruption::holds_nothing());
 }

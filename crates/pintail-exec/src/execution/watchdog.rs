@@ -10,6 +10,8 @@ use std::{
 #[derive(Debug)]
 struct QueryState {
     cancelled: AtomicBool,
+    /// Whether the watchdog cancelled it, to free memory.
+    for_memory: AtomicBool,
     /// The query's deadline as nanoseconds after [`deadline_epoch`];
     /// `u64::MAX` when it has none.
     deadline: AtomicU64,
@@ -24,6 +26,7 @@ impl Default for QueryState {
     fn default() -> Self {
         Self {
             cancelled: AtomicBool::new(false),
+            for_memory: AtomicBool::new(false),
             deadline: AtomicU64::new(u64::MAX),
             bytes: AtomicUsize::new(0),
             waiting: AtomicBool::new(false),
@@ -66,6 +69,12 @@ impl ExecutionCancellation {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.state.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Whether the memory watchdog requested the cancellation.
+    #[must_use]
+    pub fn is_cancelled_for_memory(&self) -> bool {
+        self.state.for_memory.load(Ordering::Acquire)
     }
 
     /// Gives the query a deadline, or an earlier one than it had.
@@ -174,6 +183,7 @@ impl Registry {
             })
             .filter(|(_, bytes)| *bytes > 0)
             .max_by_key(|(_, bytes)| *bytes)?;
+        victim.0.for_memory.store(true, Ordering::Release);
         victim.0.cancelled.store(true, Ordering::Release);
         Some(victim.1)
     }
@@ -218,6 +228,7 @@ mod tests {
             large.state.bytes.load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+        assert!(large.is_cancelled_for_memory() && !small.is_cancelled_for_memory());
         assert_eq!(registry.cancel_under_pressure(950, 1000), Some(100));
         assert_eq!(registry.cancel_under_pressure(950, 1000), None);
     }
@@ -242,6 +253,7 @@ mod tests {
         assert!(!registry.must_yield(&idle.state));
         // Once the younger is gone, the older is the youngest holder left.
         younger.cancel();
+        assert!(younger.is_cancelled() && !younger.is_cancelled_for_memory());
         assert!(registry.must_yield(&older.state));
     }
 

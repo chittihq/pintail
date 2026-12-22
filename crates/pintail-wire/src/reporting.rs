@@ -12,14 +12,18 @@ use std::io;
 use pintail_log::{ERROR, INFO, Report, WARN};
 
 use crate::QueryError;
+use crate::interruption::InterruptCause;
 
 /// The report for a failed statement, or `None` when the failure is the
 /// client's own mistake: an unknown database, table or column, a syntax
 /// error, a value the statement's types refuse. Those are the client's to
 /// see, in its error packet, and the local log's at info.
 ///
+/// `cause` is why an interrupted statement stopped, where that is known: one
+/// killed on request did not run past a limit.
+///
 /// The caller adds what identifies the statement, as hashes.
-pub(crate) fn query_failure(error: &QueryError) -> Option<Report> {
+pub(crate) fn query_failure(error: &QueryError, cause: Option<InterruptCause>) -> Option<Report> {
     let report = match error {
         QueryError::DatabaseNotFound | QueryError::Rejected { .. } => return None,
         QueryError::Invalid(message) => {
@@ -42,11 +46,19 @@ pub(crate) fn query_failure(error: &QueryError) -> Option<Report> {
             Report::new(ERROR, "wire.query_failed", "the engine failed a statement")
                 .kind("internal")
         }
-        QueryError::Interrupted => Report::new(
-            WARN,
-            "wire.timeout",
-            "a statement ran past its execution time limit",
-        ),
+        QueryError::Interrupted => match cause {
+            None | Some(InterruptCause::Timeout) => Report::new(
+                WARN,
+                "wire.timeout",
+                "a statement ran past its execution time limit",
+            ),
+            Some(cause) => Report::new(
+                WARN,
+                "wire.cancelled",
+                "a statement was cancelled before it finished",
+            )
+            .kind(cause.as_str()),
+        },
         QueryError::Overloaded => Report::new(
             WARN,
             "wire.overloaded",
@@ -124,6 +136,7 @@ mod tests {
     use tokio_rustls::rustls;
 
     use super::{connection_report, query_failure};
+    use crate::interruption::InterruptCause;
     use crate::{QueryError, SqlRejection};
 
     /// What an invented deployment would put in its errors: none of it may
@@ -162,22 +175,33 @@ mod tests {
             },
             QueryError::Invalid("You have an error in your SQL syntax near 'orders'".to_owned()),
         ] {
-            assert!(query_failure(&error).is_none(), "{error:?} was reported");
+            assert!(
+                query_failure(&error, None).is_none(),
+                "{error:?} was reported"
+            );
         }
     }
 
     #[test]
     fn every_reported_class_has_a_code_and_carries_no_identifier() {
+        let timeout = Some(InterruptCause::Timeout);
+        let cancelled = Some(InterruptCause::Cancelled);
+        let memory = Some(InterruptCause::MemoryPressure);
         let cases = [
             (
                 QueryError::Internal("decoding column customer_email of orders failed".to_owned()),
+                None,
                 "wire.query_failed",
                 ERROR,
             ),
-            (QueryError::Interrupted, "wire.timeout", WARN),
-            (QueryError::Overloaded, "wire.overloaded", WARN),
+            (QueryError::Interrupted, timeout, "wire.timeout", WARN),
+            (QueryError::Interrupted, cancelled, "wire.cancelled", WARN),
+            // One code, but an issue of its own: nobody asked for it.
+            (QueryError::Interrupted, memory, "wire.cancelled", WARN),
+            (QueryError::Overloaded, None, "wire.overloaded", WARN),
             (
                 QueryError::NotReady("shop_prod is still copying orders".to_owned()),
+                None,
                 "wire.not_ready",
                 WARN,
             ),
@@ -185,13 +209,14 @@ mod tests {
                 QueryError::Invalid(
                     "unsupported expression: customer_email SOUNDS LIKE x".to_owned(),
                 ),
+                None,
                 "wire.unsupported",
                 WARN,
             ),
         ];
         let mut codes = Vec::new();
-        for (error, code, level) in cases {
-            let report = finish(query_failure(&error).expect("reported"));
+        for (error, cause, code, level) in cases {
+            let report = finish(query_failure(&error, cause).expect("reported"));
             assert_eq!(report.code(), code);
             assert_eq!(report.level(), level, "{code}");
             let forwarded = report.forwarded_text();
@@ -204,13 +229,13 @@ mod tests {
             codes.push(report.grouping());
         }
         // Two different statements failing the same way are one issue.
-        let one = finish(query_failure(&QueryError::Interrupted).expect("reported"));
-        let two = query_failure(&QueryError::Interrupted)
+        let one = finish(query_failure(&QueryError::Interrupted, timeout).expect("reported"));
+        let two = query_failure(&QueryError::Interrupted, timeout)
             .expect("reported")
             .hashed("statement", "SELECT 1 FROM widgets");
         assert_eq!(one.grouping(), two.grouping());
         codes.dedup();
-        assert_eq!(codes.len(), 5, "each class groups on its own");
+        assert_eq!(codes.len(), 7, "each class groups on its own");
     }
 
     #[test]

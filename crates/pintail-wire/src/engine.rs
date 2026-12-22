@@ -1615,7 +1615,7 @@ impl ReplicaEngine {
         let table_count = replica.targets.len();
         crate::trace::mark("catalog");
         let execution_time_hint = pintail_sql::max_execution_time_hint(&statement);
-        let deadline = hinted_deadline(execution_time_hint, deadline);
+        let deadline = hinted_deadline(execution_time_hint, deadline, started);
         let facts = replica.facts();
         match execute_metadata(&statement, catalog, Some(&replica.database.name), facts) {
             Ok(result) => {
@@ -1866,7 +1866,7 @@ impl ReplicaEngine {
                 .ok_or(QueryError::Overloaded)?
         };
         crate::trace::mark("admitted");
-        let deadline = hinted_deadline(kept.execution_time_hint, deadline);
+        let deadline = hinted_deadline(kept.execution_time_hint, deadline, started);
         // Preparation installs the database name its statement resolves
         // unqualified names in; an execution reads it from the same place.
         pintail_sql::set_session_database_name(Some(&replica.database.name));
@@ -2434,12 +2434,20 @@ pub fn take_small_read_seen() -> bool {
 /// whatever the session already allows - never loosens it, so a hint cannot
 /// be used to escape an administrator's ceiling. A hint of 0 means "no
 /// ceiling" in `MySQL` and simply leaves the session's in force.
-fn hinted_deadline(hint: Option<u64>, deadline: Option<Instant>) -> Option<Instant> {
-    match hint {
-        Some(milliseconds) if milliseconds > 0 => Instant::now()
-            .checked_add(Duration::from_millis(milliseconds))
-            .map(|hinted| deadline.map_or(hinted, |held| held.min(hinted)))
-            .or(deadline),
+fn hinted_deadline(
+    hint: Option<u64>,
+    deadline: Option<Instant>,
+    received: Instant,
+) -> Option<Instant> {
+    let hinted = hint.filter(|limit_ms| *limit_ms > 0).and_then(|limit_ms| {
+        let hinted = Instant::now().checked_add(Duration::from_millis(limit_ms))?;
+        Some((hinted, limit_ms))
+    });
+    match hinted {
+        Some((hinted, limit_ms)) if deadline.is_none_or(|held| hinted < held) => {
+            crate::interruption::note_hinted_limit(hinted, limit_ms, received);
+            Some(hinted)
+        }
         _ => deadline,
     }
 }

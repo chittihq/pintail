@@ -228,6 +228,18 @@ pub(crate) fn take() -> Option<Trace> {
     CURRENT.with(|current| current.borrow_mut().take())
 }
 
+/// Keeps the phases of a statement found to have a time limit only once it
+/// was parsed, by its own hint. What came before is one phase, `hinted`.
+pub(crate) fn keep_phases(received: Instant) {
+    CURRENT.with(|current| {
+        current.borrow_mut().get_or_insert_with(|| {
+            let mut trace = Trace::quiet(received);
+            trace.mark("hinted");
+            trace
+        });
+    });
+}
+
 /// Marks the end of `phase` on this thread's trace, if there is one.
 pub(crate) fn mark(phase: &'static str) {
     CURRENT.with(|current| {
