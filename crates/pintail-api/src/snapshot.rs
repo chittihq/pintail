@@ -943,7 +943,19 @@ async fn run_snapshot_job(
     // A full repair replaces the affected rows too. Clear only dead letters
     // belonging to successful copies, before CDC resumes and can create new
     // ones. Failed copies must retain their diagnostic evidence.
-    let metadata = state.metadata().map_err(display)?;
+    let mut metadata = state.metadata().map_err(display)?;
+    // The first generation of each copied table, now that the copy has
+    // registered it: without one, its default has nothing to mark and the
+    // first text column the hand-over reads would be copied again.
+    for target in &result.targets {
+        if !failed
+            .iter()
+            .any(|failure| failure.table == target.source().name)
+        {
+            pintail_cdc::freeze_first_generation(&mut metadata, database_id, target.source())
+                .map_err(display)?;
+        }
+    }
     record_copied_defaults(
         &pool,
         &metadata,
