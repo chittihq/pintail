@@ -89,6 +89,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Opening a table costs what changed since the last open, not how many files
+  it has. Every open checked each data file again, so on a table of 74,000
+  small files the first statement after a pause took one to two seconds, and
+  several on slow disks; it takes 16 to 35 milliseconds now. The checks a file
+  gets at its first use stay, and files are looked at again in turns.
+- A backup reads and checks every data file it stores, also those it takes
+  over from an earlier backup, and fails by name on a damaged one. It could
+  store a truncated file and report success.
+- A table whose directory is replaced while a statement or a replication cycle
+  opens it is read from one directory, never from the old file list and the
+  new log.
 - After an outage, merging a table's backlog no longer holds a block of every
   segment in memory at once; only segments whose keys overlap are open
   together. With 32 clients and a large backlog, that had the server killed
