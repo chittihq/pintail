@@ -167,6 +167,18 @@ pub struct SourceForeignKey {
 }
 
 impl SourceTable {
+    /// Whether two probes describe the same columns and row identity: what a
+    /// copied row, and the stream's rows after it, are read by. Defaults
+    /// count: a column added later is filled from what the statements before
+    /// it said.
+    #[must_use]
+    pub fn same_shape(&self, other: &Self) -> bool {
+        self.columns == other.columns
+            && self.key == other.key
+            && self.source_column_count == other.source_column_count
+            && self.engine == other.engine
+    }
+
     /// Builds the logical Pintail schema discovered by the probe.
     ///
     /// # Errors
@@ -874,6 +886,41 @@ pub async fn probe_with(
         tables,
         warnings,
     })
+}
+
+/// Reads one table's shape as the source holds it now, its row estimate left
+/// out. `None` when the source has no such table.
+///
+/// # Errors
+///
+/// Returns a protocol error or rejects inconsistent source metadata.
+pub async fn probe_table_shape(
+    pool: &Pool,
+    database: &str,
+    table: &str,
+    flavor: SourceFlavor,
+) -> Result<Option<SourceTable>, ProbeError> {
+    let mut connection = pool.get_conn().await?;
+    let engine: Option<Option<String>> = connection
+        .exec_first(
+            "SELECT ENGINE FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'BASE TABLE'",
+            (database, table),
+        )
+        .await?;
+    let Some(engine) = engine else {
+        return Ok(None);
+    };
+    probe_table(
+        &mut connection,
+        database,
+        table.to_owned(),
+        engine,
+        None,
+        false,
+        flavor,
+    )
+    .await
 }
 
 /// Keeps the probed tables whose names a later listing of the source still

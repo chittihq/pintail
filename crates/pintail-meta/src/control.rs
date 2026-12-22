@@ -1490,6 +1490,7 @@ impl MetaStore {
         transaction
             .execute("DELETE FROM checkpoints WHERE db_id = ?1", [id])
             .context("failed to clear the replication checkpoint")?;
+        crate::fences::remove_all(&transaction, id)?;
         transaction
             .execute("DELETE FROM dlq WHERE db_id = ?1", [id])
             .context("failed to clear quarantined events")?;

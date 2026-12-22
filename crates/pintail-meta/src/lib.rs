@@ -22,6 +22,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, types::ValueRef};
 
 mod backup;
 mod control;
+mod fences;
 mod maintenance;
 
 pub use backup::{
@@ -33,6 +34,7 @@ pub use control::{
     InviteRecord, NewApiKey, NewAuditEvent, NewInvite, SyncRunRecord, TableRecord, UserRecord,
     WorkspaceMemberRecord, WorkspaceRecord,
 };
+pub use fences::SnapshotFence;
 pub use maintenance::AgePrune;
 
 const CURRENT_SCHEMA_VERSION: u32 = 26;
@@ -1097,12 +1099,7 @@ impl MetaStore {
                 (database_id, &name),
             )
             .with_context(|| format!("failed to clear dead letters of {database_id}.{name}"))?;
-        transaction
-            .execute(
-                "DELETE FROM settings WHERE key = ?1 COLLATE NOCASE",
-                [format!("cdc_snapshot_fence:{database_id}:{name}")],
-            )
-            .context("failed to clear the snapshot fence of a removed table")?;
+        fences::remove(&transaction, database_id, &name)?;
         clear_cascade_queue(&transaction, database_id, Some(&name))?;
         transaction
             .execute(
@@ -2207,15 +2204,7 @@ impl MetaStore {
                     format!("failed to move queued cascade repairs of {database_id}.{old_name}")
                 })?;
         }
-        transaction
-            .execute(
-                "UPDATE settings SET key = ?2 WHERE key = ?1",
-                (
-                    format!("cdc_snapshot_fence:{database_id}:{old_name}"),
-                    format!("cdc_snapshot_fence:{database_id}:{new_name}"),
-                ),
-            )
-            .context("failed to move the snapshot fence")?;
+        fences::rename(&transaction, database_id, old_name, new_name)?;
         transaction
             .commit()
             .context("failed to commit table rename")
@@ -3000,12 +2989,7 @@ impl MetaStore {
                 )
                 .with_context(|| format!("failed to clear {table} rows of {database_id}.{name}"))?;
         }
-        transaction
-            .execute(
-                "DELETE FROM settings WHERE key = ?1 COLLATE NOCASE",
-                [format!("cdc_snapshot_fence:{database_id}:{name}")],
-            )
-            .context("failed to clear the snapshot fence of an orphaned table")?;
+        fences::remove(&transaction, database_id, &name)?;
         clear_cascade_queue(&transaction, database_id, Some(&name))?;
         transaction
             .execute(
@@ -3080,6 +3064,7 @@ impl MetaStore {
             .execute("DELETE FROM checkpoints WHERE db_id = ?1", [database_id])
             .context("failed to clear source checkpoint")?;
         clear_cascade_queue(&transaction, database_id, None)?;
+        fences::remove_all(&transaction, database_id)?;
         transaction
             .execute(
                 "UPDATE tables SET state = 'snapshotting', rows_synced = 0, \
