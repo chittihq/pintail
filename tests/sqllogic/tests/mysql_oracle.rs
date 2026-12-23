@@ -57,7 +57,7 @@ const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 const FUZZ_MYSQL_BATCH_CASES: usize = 1_000;
 /// Generated parametric loops + hand-written edges + typed multi-table diversify cases.
 /// Prefer `bun run scripts/oracle-coverage.ts` over this count when judging diversity.
-const EXPECTED_CASES: usize = 4503;
+const EXPECTED_CASES: usize = 4504;
 /// orders.status declaration order - deliberately disagrees with the
 /// alphabetical order at every adjacent pair.
 const ENUM_LABELS: [&str; 5] = ["pending", "processing", "shipped", "delivered", "cancelled"];
@@ -6089,6 +6089,15 @@ fn engine_error_cases() -> Vec<OracleCase> {
             "SELECT EXTRACT(MINUTE FROM '2001000001-01-01T'), EXTRACT(HOUR FROM '2001000001-01-01'), \
                     EXTRACT(HOUR_SECOND FROM '200100-01-01'), EXTRACT(DAY_MINUTE FROM '12345-01-01'), \
                     EXTRACT(MINUTE FROM '20016100-01-01')",
+        ),
+        // A list that opens with a subquery is a list, not that subquery.
+        ordered(
+            "in list opening with a subquery",
+            "SELECT id, id IN ((SELECT 1), 3), id NOT IN ((SELECT MAX(id) FROM users), 2), \
+                    id IN ((SELECT NULL), 2), id IN ((SELECT 2), (SELECT 3)), \
+                    status IN ((SELECT MIN(status) FROM orders), 'x') \
+             FROM orders WHERE id IN ((SELECT MIN(p.id) FROM orders p WHERE p.user_id = orders.user_id), \
+                                      2, 3) ORDER BY id",
         ),
         // Text written with an exponent casts to DECIMAL with the point
         // moved; an exponent too large to apply answers the top of the type.

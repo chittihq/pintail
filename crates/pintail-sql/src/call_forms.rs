@@ -21,6 +21,8 @@
 //! - `UTC_DATE`, `UTC_TIME` and `UTC_TIMESTAMP` written bare are the calls
 //!   with no arguments;
 //! - `x REGEXP NULL` is `x REGEXP (NULL)`;
+//! - `x IN ((SELECT ...), y)` is `x IN (COALESCE((SELECT ...)), y)`: the
+//!   parser takes a list that opens with a subquery for that subquery alone;
 //! - `WEIGHT_STRING(x AS CHAR(n))` becomes a call under an internal name,
 //!   which the binder answers for by the name the statement wrote.
 use std::collections::BTreeMap;
@@ -158,7 +160,7 @@ fn last_inside(
 }
 
 pub(crate) fn rewrite(tokens: &mut Vec<TokenWithSpan>) -> Result<(), ParserError> {
-    const TRIGGERS: [&str; 6] = ["CHAR", "NCHAR", "CAST", "CONVERT", "TRIM", "TABLE"];
+    const TRIGGERS: [&str; 7] = ["CHAR", "NCHAR", "CAST", "CONVERT", "TRIM", "TABLE", "IN"];
     const WEIGHT: &str = "WEIGHT_STRING";
     if !tokens.iter().any(|token| {
         is_any_word(&token.token, &TRIGGERS)
@@ -222,6 +224,10 @@ fn call_form(tokens: &[TokenWithSpan], significant: &[usize], at: usize, edits: 
         }
         return;
     }
+    if is_word(head, "IN") {
+        list_opening_with_a_subquery(tokens, significant, at, edits);
+        return;
+    }
     if is_any_word(head, &UTC_CLOCKS) {
         // Reserved words, so a bare one is never a column.
         if token(at + 1) != Some(&Token::LParen)
@@ -267,6 +273,36 @@ fn call_form(tokens: &[TokenWithSpan], significant: &[usize], at: usize, edits: 
         char_using(tokens, significant, at, close, edits);
     } else if is_word(head, "CAST") || is_word(head, "CONVERT") {
         cast_type(tokens, significant, at, close, edits);
+    }
+}
+
+/// `IN ((SELECT ...), ...)` at the `IN` at `at`: the first member becomes a
+/// `COALESCE` of itself, which has its value and its type. A single
+/// subquery in extra parentheses has no comma after it and stays the
+/// subquery `IN` reads.
+fn list_opening_with_a_subquery(
+    tokens: &[TokenWithSpan],
+    significant: &[usize],
+    at: usize,
+    edits: &mut Edits,
+) {
+    let token = |position: usize| significant.get(position).map(|&index| &tokens[index].token);
+    if token(at + 1) != Some(&Token::LParen) || token(at + 2) != Some(&Token::LParen) {
+        return;
+    }
+    let mut start = at + 3;
+    while token(start) == Some(&Token::LParen) {
+        start += 1;
+    }
+    if !token(start).is_some_and(|word| is_any_word(word, &["SELECT", "WITH"])) {
+        return;
+    }
+    let Some(close) = closing(tokens, significant, at + 2) else {
+        return;
+    };
+    if token(close + 1) == Some(&Token::Comma) {
+        edits.before(significant[at + 2], [word_token("COALESCE"), Token::LParen]);
+        edits.after(significant[close], [Token::RParen]);
     }
 }
 
@@ -613,6 +649,19 @@ mod tests {
             ),
             ("SELECT MID(a, 2, 3)", "SELECT MID(a, 2, 3)"),
             ("SELECT a REGEXP NULL", "SELECT a REGEXP (NULL)"),
+            (
+                "SELECT a IN ((SELECT 1), 0)",
+                "SELECT a IN (COALESCE((SELECT 1)), 0)",
+            ),
+            ("SELECT a IN ((SELECT 1))", "SELECT a IN ((SELECT 1))"),
+            (
+                "SELECT a IN ((SELECT 1) UNION (SELECT 2))",
+                "SELECT a IN ((SELECT 1) UNION (SELECT 2))",
+            ),
+            (
+                "SELECT (a, b) IN ((1, 2), (3, 4))",
+                "SELECT (a, b) IN ((1, 2), (3, 4))",
+            ),
             ("SELECT a NOT RLIKE NULL, 1", "SELECT a NOT RLIKE (NULL), 1"),
             (
                 "SELECT UTC_DATE, utc_time, UTC_TIMESTAMP()",
