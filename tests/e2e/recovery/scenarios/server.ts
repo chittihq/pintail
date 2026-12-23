@@ -76,6 +76,8 @@ const pointAt = async (subject: Subject, source: Source) => { await subject.conf
 /** To the replica and back again. Each server numbers its own transactions, and nothing is copied. */
 const promoted = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await level(primary, replica)
+  // What set the replica up, its accounts among it: the primary has its own, and cannot apply these later.
+  const setUp = (await value(replica, `SELECT GTID_SUBTRACT(@@GLOBAL.gtid_executed,'${(await value(primary, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')}')`)).replaceAll('\n', '')
   const copied = await copies(subject)
   await promote(replica)
   await pointAt(subject, replica)
@@ -88,6 +90,7 @@ const promoted = (ctx: Context) => pair(ctx, async (subject, primary, replica) =
   await ctx.restart()
   await subject.sql(`UPDATE a_side SET extra=8 WHERE id=6; UPDATE a_side SET body='again',seq=99 WHERE id=3`)
   wrong.push(...await exact(subject, 'after-a-restart'))
+  await statement(primary, `SET GLOBAL gtid_purged='+${setUp}'`)
   await replicate(replica, primary, false)
   await level(replica, primary)
   await promote(primary)
@@ -326,6 +329,18 @@ async function tagged(ctx: Context) {
       const [[executed]] = await subject.rows('SELECT @@GLOBAL.gtid_executed')
       ctx.check('server:tags-stand-in-one-entry', !executed.includes(',') && /:blue:.*:red:/.test(executed), executed)
       const early = await copied()
+      // Killed between the rows and the checkpoint: read again, the same
+      // transactions have to come out as the same rows, a table without a key
+      // holding each of them once.
+      for (const [index, site] of ['cdc.after_ingest', 'cdc.after_first_table_sync', 'cdc.before_checkpoint_commit'].entries()) {
+        await ctx.restart(site)
+        const n = 20 + index * 3
+        await subject.sql(round(n)); await under('blue', n + 1); await subject.sql(round(n + 2))
+        await ctx.fired(site)
+        await ctx.start()
+        wrong.push(...await exact(subject, `killed-at-${site}`))
+        early.push(...ctx.logLines(/cdc\.resnapshot db=/))
+      }
       const errors = [...new Set((await subject.activity()).filter(r => r.status === 'error').map(r => `${r.kind}: ${r.error?.slice(0, 200)}`))]
       ctx.check('server:tagged-transactions-are-followed', !wrong.length && !errors.length, [...errors, ...wrong].join(' || '))
       ctx.check('server:tags-copy-nothing', !early.length, early.join(', '))
