@@ -143,7 +143,9 @@ read late, and on converted character sets.
   being rewritten whole again and again; in a simulation of 100 million rows
   merges wrote a third fewer bytes. Rows of 2 KB and more are written in
   smaller blocks, and a merge of them holds less memory. 0.1.8-rc4 reads such
-  files.
+  files. A table with rows of about 4 KB and more that an earlier release
+  copied can take up to twice its disk space once it is folded, as a merge
+  that leaves a segment out compresses less.
 - Planning a merge over some hundreds of overlapping small files took seconds
   to a minute and held up replication: 52 seconds for 800 files, now less than
   a tenth of a second.
