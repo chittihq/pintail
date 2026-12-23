@@ -1947,6 +1947,71 @@ async fn a_followed_name_stays_followed_after_a_death_before_its_new_table_is_co
     }
 }
 
+/// A table is set aside for a copy, and the source's next statement about it
+/// is ahead when a probe is stored: no table is open for it when that is
+/// read. The statement counts for it all the same.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_statement_about_a_table_that_is_not_open_counts() {
+    for (statement, copied_ahead) in [
+        ("DROP TABLE report", None),
+        ("DROP DATABASE app; CREATE DATABASE app", None),
+        ("RENAME TABLE report TO moved", Some("moved")),
+        (
+            "RENAME TABLE app.report TO staging.gone, staging.fresh TO app.report",
+            None,
+        ),
+        // Its copy is of the second table: the DROP is of the first.
+        (
+            "DROP TABLE report; CREATE TABLE report (id INT PRIMARY KEY, v INT)",
+            Some("report"),
+        ),
+    ] {
+        let mirror = Mirror::of(
+            "CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (1,1);\
+             CREATE DATABASE staging; CREATE TABLE staging.fresh (id INT PRIMARY KEY, v INT);\
+             INSERT INTO staging.fresh VALUES (5,50);",
+        )
+        .await;
+        mirror
+            .metadata()
+            .mark_table_needs_resync(DATABASE_ID, "report", "for a copy")
+            .expect("set aside");
+        mirror.source(&format!("{statement};"));
+        let ahead = mirror.probe().await;
+        if let Some(table) = copied_ahead {
+            mirror.recopy(&ahead, table).await.expect("its copy");
+        }
+        let mut unlisted = ahead;
+        unlisted.tables.retain(|table| table.name != "report");
+        mirror.store_probe(&unlisted);
+        assert!(
+            mirror
+                .open()
+                .1
+                .iter()
+                .all(|table| table.source().name != "report")
+        );
+        mirror.cycle_taking(Takes::Only("nobody")).await;
+
+        let live = mirror.states().into_keys().collect::<Vec<_>>();
+        match statement.split(' ').next() {
+            Some("DROP") if copied_ahead.is_none() => {
+                assert!(live.is_empty(), "{statement}: {live:?}");
+            }
+            Some("RENAME") if copied_ahead.is_some() => {
+                assert_eq!(live, ["moved"], "{statement}");
+            }
+            _ => {
+                assert_eq!(live, ["report"], "{statement}");
+                if copied_ahead.is_none() {
+                    mirror.assert_exact("report");
+                }
+            }
+        }
+    }
+}
+
 /// A run dies inside the rename of a followed table that was never copied: its
 /// old name is given up, and the copy under the new one has not begun. Alone,
 /// and as the second of two renames in one statement.

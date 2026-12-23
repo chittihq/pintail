@@ -2419,8 +2419,11 @@ async fn apply_ddl_actions(
                         table: table.clone(),
                     });
                 }
+                // And the followed ones that no table is open for.
                 for row in metadata.tables(database_id)? {
-                    if waits_for_its_table(&row) {
+                    if !target_indexes.contains_key(&row.name.to_ascii_lowercase())
+                        && is_followed(&row)
+                    {
                         queue.push_back(DdlAction::Drop { table: row.name });
                     }
                 }
@@ -2563,11 +2566,18 @@ async fn apply_ddl_actions(
                                 index,
                                 name_followed,
                             )?;
-                        } else if let Some(row) = row.filter(waits_for_its_table)
-                            && !name_followed
+                        } else if let (None, Some(row)) = (old, row)
+                            && !copied_since(metadata, database_id, &row, place)?
                         {
                             let root = options.new_table_root.as_deref();
-                            drop_table(metadata, database_id, targets, &row.name, root, false)?;
+                            drop_table(
+                                metadata,
+                                database_id,
+                                targets,
+                                &row.name,
+                                root,
+                                name_followed,
+                            )?;
                         }
                     }
                     // What the new name holds is not the table this
@@ -2633,7 +2643,9 @@ async fn apply_ddl_actions(
                         if old.is_some() || row.is_some() || handed_on {
                             let now = Utc::now().to_rfc3339();
                             metadata.follow_name(database_id, &new_name, &now)?;
-                            if let (None, Some(row)) = (old, row) {
+                            if let (None, Some(row)) = (old, row)
+                                && !copied_since(metadata, database_id, &row, place)?
+                            {
                                 drop_table(
                                     metadata,
                                     database_id,
@@ -3024,12 +3036,29 @@ async fn apply_ddl_actions(
                     let set_aside_here = row.as_ref().is_some_and(|row| {
                         row.orphaned_at.is_some() && row.last_error.as_deref() == Some(statement)
                     });
-                    let waiting = row.filter(waits_for_its_table);
+                    let followed = row.filter(is_followed);
+                    if let Some(row) = &followed
+                        && copied_since(metadata, database_id, row, place)?
+                    {
+                        continue;
+                    }
                     if made_later(&queue, &table) {
-                        if set_aside_here || waiting.is_some() {
+                        if set_aside_here || followed.is_some() {
                             owed.insert(table.to_ascii_lowercase());
                         }
-                    } else if let Some(row) = waiting {
+                        // Set aside as an open one is, for the table that has
+                        // the name next. One that waits is that already.
+                        if let Some(row) = followed.filter(|row| row.orphaned_at.is_none()) {
+                            let now = Utc::now().to_rfc3339();
+                            metadata.mark_table_orphaned(
+                                database_id,
+                                &row.name,
+                                statement,
+                                &now,
+                            )?;
+                            forget_missed_table(metadata, database_id, &row.name)?;
+                        }
+                    } else if let Some(row) = followed {
                         let root = options.new_table_root.as_deref();
                         forget_followed_name(
                             metadata,
@@ -3039,6 +3068,7 @@ async fn apply_ddl_actions(
                             root,
                             statement,
                         )?;
+                        forget_missed_table(metadata, database_id, &row.name)?;
                     }
                     continue;
                 };
@@ -3465,8 +3495,28 @@ fn followed_row(
     database_id: &str,
     name: &str,
 ) -> Result<Option<TableRecord>, CdcError> {
-    Ok(named_row(metadata, database_id, name)?
-        .filter(|row| waits_for_its_table(row) || row.orphaned_at.is_none()))
+    Ok(named_row(metadata, database_id, name)?.filter(is_followed))
+}
+
+/// See [`followed_row`].
+fn is_followed(row: &TableRecord) -> bool {
+    waits_for_its_table(row) || row.orphaned_at.is_none()
+}
+
+/// Whether the rows of a table that is not open are a copy made after the
+/// statement at `place`: that copy is of whatever had the name by then, and
+/// the statement says nothing of it.
+fn copied_since(
+    metadata: &MetaStore,
+    database_id: &str,
+    row: &TableRecord,
+    place: &EventPlace<'_>,
+) -> Result<bool, CdcError> {
+    Ok(row.copy_complete
+        && row.orphaned_at.is_none()
+        && metadata
+            .copy_mark(CopyMark::Holds, database_id, &row.name)?
+            .is_some_and(|mark| Fence::new(mark, place.kind).holds(place)))
 }
 
 /// Whether the source did not have the table of this followed name when it
