@@ -57,7 +57,7 @@ const pick = <T>(values: T[]) => values[Math.floor(rand() * values.length)]
 
 const sites = [
   'store.flush.after_segment', 'store.flush.after_manifest', 'store.flush.after_wal_reset',
-  'store.merge.after_reserve', 'store.merge.before_publish', 'store.merge.after_publish',
+  'store.merge.after_reserve', 'store.merge.before_publish', 'store.merge.after_publish', 'store.reclaim.after_delete',
   'cdc.after_ingest', 'cdc.after_table_ingest', 'cdc.after_first_table_sync', 'cdc.before_checkpoint_commit', 'cdc.after_checkpoint_commit',
   'store.wal.before_sync', 'cdc.ddl.after_evolve', 'cdc.ddl.after_history',
 ]

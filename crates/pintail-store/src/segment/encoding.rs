@@ -531,6 +531,42 @@ pub(super) fn decoded_heap_upper_bound(
     Ok(heap_bytes)
 }
 
+/// The bytes the values of a text block take once decoded, from an encoding
+/// that stores a repeated value once.
+pub(super) fn repeated_text_bytes(
+    bytes: &[u8],
+    encoding: Encoding,
+    value_count: usize,
+) -> Result<usize, String> {
+    let mut decoder = Decoder::new(bytes);
+    let entries = decoder.u32()? as usize;
+    let mut total = 0_usize;
+    if encoding == Encoding::RunLength {
+        for _ in 0..entries {
+            let length = decoder.u32()? as usize;
+            total = total.saturating_add(decoder.bytes()?.len().saturating_mul(length));
+        }
+        return Ok(total);
+    }
+    let mut lengths = Vec::new();
+    for _ in 0..entries {
+        lengths.push(decoder.bytes()?.len());
+    }
+    let width = if encoding == Encoding::NarrowDictionary {
+        dictionary_index_width(&mut decoder)?
+    } else {
+        4
+    };
+    for _ in 0..value_count {
+        let index = dictionary_index(&mut decoder, width)?;
+        let length = lengths
+            .get(index)
+            .ok_or_else(|| format!("dictionary index {index} is out of bounds"))?;
+        total = total.saturating_add(*length);
+    }
+    Ok(total)
+}
+
 /// The most entries a column's segment-wide dictionary holds before its
 /// blocks go back to dictionaries of their own.
 const COLUMN_DICTIONARY_ENTRIES: usize = 1024;

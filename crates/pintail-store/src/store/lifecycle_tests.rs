@@ -25,7 +25,9 @@ fn dropping_store_keeps_writer_lock_until_background_output_finishes() {
         worker,
         receiver,
         input_files: Vec::new(),
+        depth: 1,
         upgrade: None,
+        for_fewer_files: false,
     });
     let (dropping, started) = mpsc::channel();
     let (dropped, done) = mpsc::channel();
@@ -107,7 +109,9 @@ fn reset_discards_completed_unpublished_compaction_outputs() {
             .iter()
             .map(|segment| segment.file_name.clone())
             .collect(),
+        depth: 1,
         upgrade: None,
+        for_fewer_files: false,
     });
     sent.recv_timeout(Duration::from_secs(2)).unwrap();
     table.reset_for_resnapshot().unwrap();
@@ -3132,5 +3136,1763 @@ fn a_part_of_a_table_is_folded_a_key_range_at_a_time() {
             merges += 1;
         }
         assert!(merges > 1, "{merges} merges");
+    }
+}
+
+fn inline_merges() -> StoreOptions {
+    StoreOptions {
+        background_compaction: false,
+        ..StoreOptions::default()
+    }
+}
+
+fn small_row(id: u64, version: u64) -> StoredRow {
+    wide_row(id, "a body", version, false)
+}
+
+fn small_rows(keys: std::ops::Range<u64>, version: u64) -> Vec<StoredRow> {
+    keys.map(|key| small_row(key, version)).collect()
+}
+
+/// A table with one segment for each of `segments`, in order.
+fn table_of(directory: &Path, options: StoreOptions, segments: &[Vec<StoredRow>]) -> TableStore {
+    let mut table = TableStore::open(directory, wide_schema(), options).unwrap();
+    for rows in segments {
+        table.ingest(rows.clone()).unwrap();
+        table.flush().unwrap();
+    }
+    table
+}
+
+/// A segment flushed while a merge ran lies after the merge's inputs;
+/// published, the merge's output must not come to lie after it.
+#[test]
+fn a_segment_flushed_during_a_merge_still_wins_a_tie() {
+    let tied = |note: &str| wide_row(1, note, 7, false);
+    let directory = tempfile::tempdir().unwrap();
+    let mut segments = (1..40)
+        .map(|n| small_rows(n * 10 + 1..n * 10 + 11, 1))
+        .collect::<Vec<_>>();
+    segments.insert(0, vec![tied("earlier")]);
+    let background = StoreOptions::default();
+    let mut table = table_of(directory.path(), background, &segments);
+    assert!(table.maintain().unwrap(), "a merge runs");
+    // Held here, so that no write publishes it however soon it is done.
+    let held = table.background.take();
+    table.ingest(vec![tied("later")]).unwrap();
+    table.flush().unwrap();
+    assert_eq!(table.manifest.segments.len(), 41);
+    table.background = held;
+    while !table.poll_background_merge().unwrap() {
+        assert!(table.background.is_some(), "the merge failed");
+        std::thread::yield_now();
+    }
+    assert_eq!(table.manifest.segments.len(), 2);
+    assert_eq!(table.snapshot().scan().unwrap()[0], tied("later"));
+    drop(table);
+    let reopened = TableStore::open(directory.path(), wide_schema(), background).unwrap();
+    assert_eq!(reopened.snapshot().scan().unwrap()[0], tied("later"));
+}
+
+/// Merges taken for fewer files: how many a table only appended to is left
+/// with, and that no answer changes on the way.
+mod piles {
+    use super::*;
+
+    /// The table as a process opens it that wrote none of its segments: a
+    /// manifest held from an earlier open keeps their sizes with it.
+    fn opened_anew(directory: &Path, options: StoreOptions) -> TableStore {
+        crate::manifest::forget_under(directory);
+        let table = TableStore::open(directory, wide_schema(), options).unwrap();
+        let mut segments = table.manifest.segments.iter();
+        assert!(segments.all(|segment| segment.known_decoded().is_none()));
+        table
+    }
+
+    /// Merges the table until nothing is left to do, and answers how often.
+    fn settle(table: &mut TableStore) -> usize {
+        let mut passes = 0;
+        while table.merge_pile().unwrap() || table.compact().unwrap().input_segments() > 0 {
+            table.reclaim_obsolete_segments().unwrap();
+            passes += 1;
+            assert!(passes < 500, "the table never came to rest");
+        }
+        passes
+    }
+
+    /// One merge takes as many small neighbours as an output segment holds,
+    /// not the fan-in: a table of hundreds of small files is healed by a
+    /// few merges.
+    #[test]
+    fn one_merge_takes_all_the_small_neighbours_an_output_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let segments = (0..300)
+            .map(|n| small_rows(n * 10 + 1..n * 10 + 11, 1))
+            .collect::<Vec<_>>();
+        let mut table = table_of(directory.path(), inline_merges(), &segments);
+        let before = visible_ids(&table.snapshot());
+        assert_eq!(table.compact().unwrap().input_segments(), 300);
+        assert_eq!(table.segment_count(), 1);
+        assert_eq!(visible_ids(&table.snapshot()), before);
+        assert_eq!(table.reclaim_obsolete_segments().unwrap(), 300);
+    }
+
+    /// Segments of a table that grows by one flush at a time stay few beyond
+    /// those its rows fill, however large the flushes and however long it
+    /// grows, and a row is not rewritten by every merge. Small ones between
+    /// two larger were left there for good once, a few for every full one.
+    #[test]
+    fn a_table_only_appended_to_keeps_few_small_files() {
+        for (flushed, rewrites) in [(5_u64, 6), (60, 3), (250, 2)] {
+            let directory = tempfile::tempdir().unwrap();
+            let options = StoreOptions {
+                max_compaction_rows: 2_000,
+                ..inline_merges()
+            };
+            let mut table = table_of(directory.path(), options, &[]);
+            let (mut beyond, mut rewritten) = (0, 0);
+            for n in 0..1_500_u64 {
+                table
+                    .ingest(small_rows(n * flushed..(n + 1) * flushed, n + 1))
+                    .unwrap();
+                table.flush().unwrap();
+                rewritten += table.compact().unwrap().output_rows();
+                table.reclaim_obsolete_segments().unwrap();
+                let filled = usize::try_from((n + 1) * flushed / 2_000).unwrap();
+                beyond = beyond.max(table.segment_count() - filled);
+            }
+            let rows = 1_500 * flushed;
+            assert!(beyond <= 40, "{flushed} a flush: {beyond} segments beyond");
+            assert!(
+                rewritten as u64 <= rows * rewrites,
+                "{rewritten} rows written by merges of {rows}"
+            );
+            assert_eq!(table.snapshot().scan().unwrap().len() as u64, rows);
+        }
+    }
+
+    /// Changes to a table's rows overlap after every flush, and the merge
+    /// that resolves them must not keep a backlog of small files waiting
+    /// for ever.
+    #[test]
+    fn overlapping_changes_do_not_keep_a_backlog_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut segments = (0..200)
+            .map(|n| small_rows(n * 10 + 1..n * 10 + 11, 1))
+            .collect::<Vec<_>>();
+        // A row changed a few times over, far above the small files.
+        segments.push(small_rows(1_000_000..1_000_010, 1));
+        for version in 2..5 {
+            segments.push(small_rows(1_000_000..1_000_010, version));
+        }
+        let mut table = table_of(directory.path(), inline_merges(), &segments);
+        let before = table.snapshot().scan().unwrap();
+        assert_eq!(table.pile_files().unwrap(), 204);
+        assert!(table.merge_pile().unwrap());
+        assert!(
+            table.segment_count() < 10,
+            "{} segments after one merge",
+            table.segment_count()
+        );
+        assert_eq!(table.snapshot().scan().unwrap(), before);
+    }
+
+    /// No segment left out of a merge for fewer files overlaps one in it.
+    fn assert_closed(table: &TableStore, chosen: &[usize]) {
+        let segments = &table.manifest.segments;
+        for (index, left) in segments.iter().enumerate() {
+            assert!(
+                chosen.contains(&index)
+                    || chosen.iter().all(|taken| {
+                        let taken = &segments[*taken];
+                        left.max_key < taken.min_key || left.min_key > taken.max_key
+                    }),
+                "segment {index} overlaps the merge of {chosen:?}"
+            );
+        }
+    }
+
+    /// Every flush of a table with random keys spans all of them, so a merge
+    /// of its small files has them all open at once. It takes as many as it
+    /// may hold open, and the table heals in a few passes instead of one.
+    #[test]
+    fn files_that_all_overlap_are_merged_as_many_at_a_time_as_may_be_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let segments = (0..600_u64)
+            .map(|n| {
+                (0..5)
+                    .map(|key| small_row((n * 7_919 + key * 1_000_003) % 5_000_011, n + 1))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut table = table_of(directory.path(), inline_merges(), &segments);
+        let before = table.snapshot().scan().unwrap();
+        let plan = table.pile_plan().unwrap().unwrap();
+        // Nothing else of this process merges.
+        let most_open = super::super::merge_inputs::most_open(2);
+        assert_eq!(plan.indices.len(), most_open);
+        assert!(plan.open.inputs > most_open / 2);
+        let passes = settle(&mut table);
+        assert!(passes <= 12, "{passes} merges");
+        assert_eq!(table.manifest.segments.len(), 1);
+        assert_eq!(table.snapshot().scan().unwrap(), before);
+    }
+
+    /// The same pile over segments that are full already. The planner took
+    /// minutes to weigh each of its files against all the others; it takes
+    /// the oldest of them, next to one another, without looking.
+    #[test]
+    fn a_pile_of_small_files_over_full_ones_heals() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 2_000,
+            ..inline_merges()
+        };
+        let mut segments = (0..4)
+            .map(|n| small_rows(n * 2_000..n * 2_000 + 2_000, 1))
+            .collect::<Vec<_>>();
+        segments.extend((0..1_500_u64).map(|n| {
+            (0..5)
+                .map(|key| small_row((n * 7_919 + key * 1_603) % 8_000, n + 2))
+                .collect::<Vec<_>>()
+        }));
+        let mut table = table_of(directory.path(), options, &segments);
+        let before = table.snapshot().scan().unwrap();
+        let plan = table.pile_plan().unwrap().unwrap();
+        assert_eq!(plan.indices, (4..4 + plan.open.inputs).collect::<Vec<_>>());
+        assert_eq!(table.pile_files().unwrap(), 1_500);
+        let passes = settle(&mut table);
+        assert!(passes <= 60, "{passes} merges");
+        let left = table.manifest.segments.len();
+        assert!(left <= 40, "{left} segments after {passes} merges");
+        assert_eq!(table.snapshot().scan().unwrap(), before);
+    }
+
+    /// `segments` files of rows of `megabytes` each, all over one key range,
+    /// where the table's first segment holds nothing in the wide column.
+    fn wide_layers(directory: &Path, segments: u64, rows: u64, megabytes: usize) -> TableStore {
+        let wide = |id, version, bytes: usize| wide_row(id, &"x".repeat(bytes), version, false);
+        let mut layers = vec![
+            (0..400)
+                .map(|id| wide(1_000 + id, 1, 0))
+                .collect::<Vec<_>>(),
+        ];
+        layers.extend((0..segments).map(|n| {
+            (0..rows)
+                .map(|id| wide(id * 10, n + 2, megabytes * 1024 * 1024))
+                .collect()
+        }));
+        let options = StoreOptions {
+            // Nothing is merged while the layers are written.
+            compaction_disk_reserve_bytes: u64::MAX,
+            ..inline_merges()
+        };
+        let mut table = table_of(directory, options, &layers);
+        table.options = inline_merges();
+        table
+    }
+
+    /// Every merge is cut to the blocks it may hold, a fold as well as one of
+    /// a pile, and the table is folded all the same, some layers at a time.
+    #[test]
+    fn a_merge_of_wide_rows_is_done_in_steps() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut table = wide_layers(directory.path(), 10, 1, 60);
+        let before = visible_ids(&table.snapshot());
+        let limit = super::super::decoded_of_one();
+        let everything = (0..table.segment_count()).collect::<Vec<_>>();
+        assert!(table.open_for(&everything).decoded > 2 * limit);
+        let mut merges = 0;
+        while let Some(plan) = table.compaction_step().unwrap() {
+            assert!(plan.open.decoded <= limit, "{} inputs", plan.indices.len());
+            assert!(table.compact().unwrap().input_segments() > 0);
+            merges += 1;
+            assert!(merges < 20, "comes to rest");
+        }
+        assert!(merges > 1);
+        let left = (0..table.segment_count()).collect::<Vec<_>>();
+        assert_eq!(table.open_for(&left).inputs, 1, "folded");
+        assert_eq!(visible_ids(&table.snapshot()), before);
+    }
+
+    /// A copy and two changes over it, all in the blocks of an older build,
+    /// and the limit of a merge lowered so that no two of these fit. `body` is
+    /// what a row holds.
+    fn undivided_layers(directory: &Path, body: impl Fn(u64) -> usize) -> Vec<StoredRow> {
+        let rows = |of: std::ops::Range<u64>, step: usize, version| {
+            of.step_by(step)
+                .map(|id| {
+                    wide_row(
+                        id,
+                        &"x".repeat(body(id)),
+                        version,
+                        version > 1 && id % 7 == 0,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let layers = [rows(0..100, 1, 1), rows(0..100, 2, 2), rows(0..100, 3, 3)];
+        let table = table_of(directory, inline_merges(), &layers);
+        let largest = table.manifest.segments[0].known_decoded().unwrap().block;
+        super::super::merge_inputs::TEST_LIMIT
+            .store(largest + 1_000, std::sync::atomic::Ordering::Relaxed);
+        table.snapshot().scan().unwrap()
+    }
+
+    fn undivided_in(table: &TableStore) -> usize {
+        let segments = table.manifest.segments.iter();
+        segments
+            .filter(|meta| {
+                let (decoded, _) = meta.decoded(&table.directory, &table.schema).unwrap();
+                decoded.undivided(StoreOptions::default().block_rows)
+            })
+            .count()
+    }
+
+    /// Segments an older build wrote in blocks as large as all a merge may
+    /// hold are written again one by one before anything is merged. No row,
+    /// version or place changes by that, and it is done once.
+    #[test]
+    fn blocks_an_older_build_wrote_are_divided_before_a_merge() {
+        let directory = tempfile::tempdir().unwrap();
+        let before = undivided_layers(directory.path(), |_| 2_000);
+        let ranges = |table: &TableStore| {
+            let segments = table.manifest.segments.iter();
+            segments
+                .map(|meta| (meta.min_version, meta.max_version))
+                .collect::<Vec<_>>()
+        };
+        let mut table = opened_anew(directory.path(), StoreOptions::default());
+        assert_eq!(undivided_in(&table), 3);
+        // One table does this at a time.
+        let other = crate::maintenance::UpgradeRunning::start();
+        assert!(!table.maintain().unwrap());
+        drop(other);
+        assert!(table.maintain().unwrap());
+        // Nor does an upgrade to a newer format run beside it on this one.
+        assert!(!table.start_segment_upgrade().unwrap());
+        table.settle_background_merge();
+        assert_eq!(undivided_in(&table), 0);
+        assert_eq!(ranges(&table), [(1, 1), (2, 2), (3, 3)]);
+        assert_eq!(table.snapshot().scan().unwrap(), before);
+        // Then it is folded like any other.
+        assert!(table.maintain().unwrap());
+        table.settle_background_merge();
+        assert_eq!(ranges(&table), [(1, 3)]);
+        assert_eq!(table.snapshot().scan().unwrap(), before);
+    }
+
+    /// A block that one row fills stays as large as that row. It is not
+    /// written again for that, turn after turn, and is folded all the same.
+    #[test]
+    fn a_block_filled_by_one_row_is_divided_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let before = undivided_layers(directory.path(), |id| if id == 30 { 200_000 } else { 10 });
+        let mut table = opened_anew(directory.path(), inline_merges());
+        let mut divided = 0;
+        for turn in 0.. {
+            assert!(turn < 10, "comes to rest");
+            let Some(plan) = table.compaction_step().unwrap() else {
+                break;
+            };
+            divided += usize::from(plan.divides);
+            table.merge_inline(&plan).unwrap();
+            assert_eq!(undivided_in(&table), 0, "turn {turn}");
+            assert_eq!(table.snapshot().scan().unwrap(), before);
+        }
+        assert_eq!((divided, table.segment_count()), (1, 1));
+    }
+
+    /// What a segment's rows take in memory is told by whoever wrote it, and
+    /// read from its blocks by a process that did not: for every type, also
+    /// those a file holds as numbers and a row as text, with NULLs and
+    /// without, stored one by one, in a dictionary and in runs.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one entry per type
+    fn sizes_read_from_a_segment_are_those_it_was_written_with() {
+        type Make = fn(u64) -> pintail_types::Value;
+        fn text(text: String) -> pintail_types::Value {
+            pintail_types::Value::Utf8(text)
+        }
+        let decimal = |precision, scale| DataType::Decimal { precision, scale };
+        let types: [(&str, DataType, Make); 16] = [
+            ("each", DataType::Utf8, |n| {
+                text(format!("{n}").repeat(usize::try_from(n % 90).unwrap()))
+            }),
+            // The long ones come late: a sample would miss them.
+            ("few", DataType::Utf8, |n| {
+                text("f".repeat(if n < 1_000 { 3 } else { 3_000 }))
+            }),
+            ("one", DataType::Utf8, |_| text("the same text".into())),
+            ("json", DataType::Json, |n| text(format!("{{\"n\": {n}}}"))),
+            ("binary", DataType::Binary, |n| {
+                pintail_types::Value::Binary(n.to_le_bytes().repeat(3))
+            }),
+            ("date", DataType::Date32, |n| {
+                text(format!("20{:02}-03-{:02}", n % 90, 1 + n % 28))
+            }),
+            ("second", DataType::DateTime64 { fsp: 0 }, |n| {
+                text(format!("2026-03-{:02} 10:20:{:02}", 1 + n % 28, n % 60))
+            }),
+            ("micro", DataType::DateTime64 { fsp: 6 }, |n| {
+                text(format!("2026-03-11 10:20:30.{n:06}"))
+            }),
+            ("zero", DataType::DateTime64 { fsp: 3 }, |n| {
+                text(if n % 3 == 0 {
+                    "0000-00-00 00:00:00.000".into()
+                } else {
+                    format!("2026-03-11 10:20:30.{:03}", n % 1_000)
+                })
+            }),
+            ("money", decimal(18, 2), |n| {
+                text(format!("{}.25", n * n * 7_919))
+            }),
+            ("debt", decimal(10, 0), |n| text(format!("-{}", n + 1))),
+            ("wide", decimal(38, 4), |n| {
+                text(format!("{n}12345678901234567890.1234"))
+            }),
+            ("boolean", DataType::Boolean, |n| {
+                pintail_types::Value::Boolean(n % 2 == 0)
+            }),
+            ("signed", DataType::Int64, |n| {
+                pintail_types::Value::Int64(-i64::try_from(n).unwrap())
+            }),
+            ("unsigned", DataType::UInt64, pintail_types::Value::UInt64),
+            ("real", DataType::Float64, |n| {
+                let real = f64::from(u32::try_from(n).unwrap()) / 7.0;
+                pintail_types::Value::Float64(pintail_types::Float64::new(real))
+            }),
+        ];
+        for (name, data_type, make) in types {
+            for nulls in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let schema = TableSchema::new(
+                    1,
+                    vec![
+                        Column::new(1, "id", DataType::UInt64, false),
+                        Column::new(2, name, data_type, true),
+                    ],
+                )
+                .unwrap();
+                let rows = (0..2_500_u64)
+                    .map(|n| {
+                        let value = if nulls && n % 5 == 0 {
+                            pintail_types::Value::Null
+                        } else {
+                            make(n)
+                        };
+                        StoredRow::new(
+                            PrimaryKey::new(vec![KeyPart::UInt64(n)]).unwrap(),
+                            vec![pintail_types::Value::UInt64(n), value],
+                            1,
+                            false,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let bytes =
+                    |rows: &[StoredRow]| rows.iter().map(StoredRow::estimated_bytes).sum::<usize>();
+                let options = StoreOptions {
+                    block_rows: 400,
+                    ..inline_merges()
+                };
+                let mut table =
+                    TableStore::open(directory.path(), schema.clone(), options).unwrap();
+                table.ingest(rows.clone()).unwrap();
+                table.flush().unwrap();
+                let written = table.manifest.segments[0].known_decoded().unwrap();
+                assert_eq!(written.rows, bytes(&rows), "{name}");
+                let largest = rows.chunks(400).map(bytes).max().unwrap();
+                assert_eq!(written.block, largest, "{name}");
+
+                let path = directory.path().join(&table.manifest.segments[0].file_name);
+                let (read, _) = segment::read_decoded(&path, &schema).unwrap();
+                for (read, written) in [(read.rows, written.rows), (read.block, written.block)] {
+                    // A key lies in the file with its length and its type.
+                    assert!(
+                        read >= written && read <= written + 13 * rows.len(),
+                        "{name}, NULLs {nulls}: {read} read, {written} written"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A segment that cannot be read keeps no other from being merged, by a
+    /// process that has to ask the files for their sizes.
+    #[test]
+    fn a_segment_whose_size_cannot_be_read_is_left_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let segments = (0..90)
+            .map(|n| small_rows(n * 10..n * 10 + 10, 1))
+            .collect::<Vec<_>>();
+        drop(table_of(directory.path(), inline_merges(), &segments));
+        let mut table = opened_anew(directory.path(), inline_merges());
+        let lost = directory
+            .path()
+            .join(&table.manifest.segments[80].file_name);
+        let aside = directory.path().join("aside");
+        std::fs::rename(&lost, &aside).unwrap();
+        assert_eq!(table.pile_files().unwrap(), 89);
+        assert!(table.merge_pile().unwrap());
+        assert_eq!(table.segment_count(), 11);
+        std::fs::rename(&aside, &lost).unwrap();
+        assert_eq!(visible_ids(&table.snapshot()).len(), 900);
+    }
+
+    /// Wide rows lie in blocks of a few megabytes, other rows in blocks of as
+    /// many as ever, and one very large row does not make every block small.
+    #[test]
+    fn only_blocks_of_wide_rows_are_divided() {
+        let megabyte = 1024 * 1024;
+        let largest = |sizes: &[usize]| {
+            let directory = tempfile::tempdir().unwrap();
+            let rows = sizes.iter().zip(0..);
+            let rows = rows.map(|(size, id)| wide_row(id, &"x".repeat(*size), 1, false));
+            let rows = rows.collect::<Vec<_>>();
+            segment::write(
+                directory.path(),
+                1,
+                &wide_schema(),
+                &rows,
+                1_024,
+                segment::Compression::AdaptiveLz4,
+                true,
+            )
+            .unwrap();
+            let meta = directory.path().join("segment-00000000000000000001.ptseg");
+            segment::read_decoded(&meta, &wide_schema())
+                .unwrap()
+                .0
+                .block
+        };
+        assert!(largest(&[20_000; 1_024]) > 18 * megabyte, "left alone");
+        let divided = largest(&[100_000; 1_024]);
+        assert!(
+            divided <= 9 * megabyte && divided > 3 * megabyte,
+            "{divided}"
+        );
+        let mut one = vec![20_000; 1_024];
+        one[500] = 30 * megabyte;
+        let beside = largest(&one);
+        assert!(
+            beside > 30 * megabyte && beside <= 61 * megabyte,
+            "{beside}"
+        );
+    }
+
+    /// Segments of wide rows are full by their bytes, long before they are by
+    /// their rows. They were taken for unfinished ones, and the same few were
+    /// merged into the same few again on every pass.
+    #[test]
+    fn full_segments_of_wide_rows_come_to_rest() {
+        let directory = tempfile::tempdir().unwrap();
+        let body = "wide ".repeat(400);
+        let options = StoreOptions {
+            max_compaction_output_bytes: 100 * wide_row(1, &body, 1, false).estimated_bytes(),
+            ..inline_merges()
+        };
+        // The first rows are narrow, as those older than a column are.
+        let mut segments = vec![small_rows(0..300, 1)];
+        segments.extend((0..60_u64).map(|n| {
+            (0..40)
+                .map(|key| wide_row(1_000 + (n * 211 + key * 613) % 8_001, &body, n + 2, false))
+                .collect()
+        }));
+        let mut table = table_of(directory.path(), options, &segments);
+        let before = table.snapshot().scan().unwrap();
+        let passes = settle(&mut table);
+        assert!(passes <= 12, "{passes} merges");
+        assert_eq!(table.snapshot().scan().unwrap(), before);
+        // And again when nothing is known of the segments but their files.
+        drop(table);
+        let mut table = opened_anew(directory.path(), options);
+        assert_eq!(settle(&mut table), 0);
+    }
+
+    /// The bases by the first key of each that a window over `table` folds or
+    /// leaves out, whatever is cut from it.
+    fn window_of(table: &TableStore) -> super::super::CompactionPlan {
+        let plan = table.compaction_plan().unwrap().unwrap();
+        assert!(plan.window.is_some(), "{plan:?}");
+        plan
+    }
+
+    /// Of two segments of one version the later one's rows count. One with an
+    /// earlier segment as old over the same keys is no base for it: a merge
+    /// of the changes alone would carry the older rows past it.
+    #[test]
+    fn a_segment_behind_one_of_its_version_is_no_base() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 460,
+            ..inline_merges()
+        };
+        let mut segments = vec![
+            (0..60)
+                .map(|id| wide_row(id, "old", 10, id == 50))
+                .collect::<Vec<_>>(),
+            (0..100).map(|id| wide_row(id, "new", 10, false)).collect(),
+        ];
+        segments.extend((1..8).map(|n| small_rows(n * 100..n * 100 + 100, 1)));
+        segments.extend((0..5_u64).map(|n| {
+            (1..61)
+                .map(|key| wide_row(key * 13 + 1, "changed", 11 + n, false))
+                .collect()
+        }));
+        let mut table = table_of(directory.path(), options, &segments);
+        let before = table.snapshot().scan().unwrap();
+        assert!(!super::super::pile::is_base(&table.manifest.segments, 1));
+        for step in 0..60 {
+            super::super::pile::note_failure(directory.path(), 8, true);
+            let whole = table.compaction_plan().unwrap();
+            assert!(whole.is_none_or(|plan| !plan.bases.contains(&1) || step > 0));
+            let Some(plan) = table.compaction_step().unwrap() else {
+                return;
+            };
+            table.merge_inline(&plan).unwrap();
+            assert_eq!(table.snapshot().scan().unwrap(), before, "step {step}");
+        }
+        panic!("the table never came to rest");
+    }
+
+    /// A cut never takes layers that would carry a row past one of its
+    /// version left out, and answers none when there are no others.
+    #[test]
+    fn a_cut_takes_no_layers_around_a_tie() {
+        let directory = tempfile::tempdir().unwrap();
+        let versions = [5, 5, 6, 7];
+        let segments = versions.map(|version| small_rows(0..10, version));
+        let table = table_of(directory.path(), inline_merges(), &segments);
+        // The second is left out of what may be taken, as a base would be.
+        assert_eq!(table.layers_that_fit(&[0, 2], 4), None);
+        assert_eq!(table.layers_that_fit(&[0, 2, 3], 4), Some(vec![2, 3]));
+        assert_eq!(table.layers_that_fit(&[1, 2, 3], 4), Some(vec![1, 2, 3]));
+    }
+
+    /// The net under every plan: a merge that would change which of two rows
+    /// of one version counts does not run, inline or in the background, and
+    /// the table plans nothing for a while instead of the same again.
+    #[test]
+    fn a_merge_that_would_change_the_order_of_rows_is_thrown_away() {
+        for background in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let segments = ["first", "second", "third"]
+                .map(|body| (0..10).map(|id| wide_row(id, body, 5, false)).collect());
+            let mut table = table_of(directory.path(), inline_merges(), &segments);
+            let before = table.snapshot().scan().unwrap();
+            assert!(table.compaction_step().unwrap().is_some());
+            let wrong = super::super::CompactionPlan {
+                indices: vec![0, 2],
+                ..Default::default()
+            };
+            if background {
+                table.spawn_planned_merge(&wrong).unwrap();
+                table.settle_background_merge();
+            } else {
+                assert_eq!(table.merge_inline(&wrong).unwrap().input_segments(), 0);
+            }
+            assert_eq!(table.segment_count(), 3);
+            assert_eq!(table.snapshot().scan().unwrap(), before);
+            assert!(table.compaction_step().unwrap().is_none(), "it waits");
+        }
+    }
+
+    /// Changes that reach no base, behind the last one or between two, do not
+    /// decide where to fold: the ones over the bases are folded a key range
+    /// at a time, and the table is not merged whole for them.
+    #[test]
+    fn changes_beside_every_base_do_not_hold_up_the_fold() {
+        for behind in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let options = StoreOptions {
+                max_compaction_rows: 100,
+                max_compaction_input_rows: 400,
+                ..inline_merges()
+            };
+            let mut segments = (0..10)
+                .map(|n| small_rows(n * 100..n * 100 + 100, 1))
+                .collect::<Vec<_>>();
+            // One row written and deleted within a flush of new ones.
+            segments.push(
+                (1_000..1_060)
+                    .map(|id| wide_row(id, "new", 2, id == 1_010))
+                    .collect(),
+            );
+            if behind {
+                segments.push(small_rows(1_100..1_200, 3));
+            }
+            segments.push(
+                (0..40)
+                    .map(|n| wide_row(300 + n * 23, "changed", 4, false))
+                    .collect(),
+            );
+            let mut table = table_of(directory.path(), options, &segments);
+            let before = table.snapshot().scan().unwrap();
+            let plan = window_of(&table);
+            assert!(plan.bases.contains(&3), "the first base changed: {plan:?}");
+            let mut most = 0;
+            while let Some(plan) = table.compaction_step().unwrap() {
+                most = most.max(table.rows_of(&plan.indices));
+                table.merge_inline(&plan).unwrap();
+                assert_eq!(table.snapshot().scan().unwrap(), before);
+            }
+            assert!(most <= 400, "{most} rows in one merge");
+        }
+    }
+
+    /// A pile is merged around a full base that none of its segments touches:
+    /// one output over both sides of it, with rows older than it has, would
+    /// end it as a base.
+    #[test]
+    fn a_pile_on_both_sides_of_a_base_leaves_it_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 100,
+            ..inline_merges()
+        };
+        // Forty flushes on each side, then the base that was merged from
+        // others as old, then forty newer ones.
+        let mut segments = (0..80_u64)
+            .map(|n| small_rows(n % 2 * 9_000 + n * 10..n % 2 * 9_000 + n * 10 + 1, n + 2))
+            .collect::<Vec<_>>();
+        segments.push(
+            (0..100)
+                .map(|n| small_row(5_000 + n, if n == 7 { 100 } else { 1 }))
+                .collect(),
+        );
+        segments.extend((0..90_u64).map(|n| {
+            small_rows(
+                n % 2 * 9_000 + n * 10 + 5..n % 2 * 9_000 + n * 10 + 6,
+                n + 101,
+            )
+        }));
+        let mut table = table_of(directory.path(), options, &segments);
+        let before = table.snapshot().scan().unwrap();
+        let base = table.manifest.segments[80].file_name.clone();
+        let weights = table.weights();
+        let run =
+            super::super::pile::oldest_small_run(&table.manifest.segments, &weights, 1_000, 64);
+        assert_eq!(run.unwrap()[0], 81, "those newer than the base only");
+        while table.merge_pile().unwrap() || table.compact().unwrap().input_segments() > 0 {
+            let segments = &table.manifest.segments;
+            let place = segments.iter().position(|kept| kept.file_name == base);
+            assert!(place.is_none_or(|place| super::super::pile::is_base(segments, place)));
+            assert_eq!(table.snapshot().scan().unwrap(), before);
+        }
+        assert!(
+            table.segment_count() < 20,
+            "{} files",
+            table.segment_count()
+        );
+    }
+
+    /// A plan reads no more from the files than its share, and what it did not
+    /// get to is asked by the next ones; a segment that many rows make large
+    /// whatever is in them is not read at all.
+    #[test]
+    fn sizes_are_read_over_several_plans() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            block_rows: 1,
+            max_compaction_output_bytes: 1_000_000,
+            ..inline_merges()
+        };
+        // About three thousand blocks each, a few of them in one read.
+        let body = "x".repeat(8_000);
+        let mut segments = (0..70_u64)
+            .map(|n| {
+                (0..60)
+                    .map(|key| wide_row(n * 1_000 + key, &body, 1, false))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        segments.push(small_rows(100_000..104_500, 1));
+        drop(table_of(directory.path(), options, &segments));
+        let table = opened_anew(directory.path(), options);
+        let known = |table: &TableStore| {
+            let segments = table.manifest.segments.iter();
+            segments
+                .filter(|meta| meta.known_decoded().is_some())
+                .count()
+        };
+        table.weights();
+        let first = known(&table);
+        assert!(first > 0 && first < 70, "{first} known after one plan");
+        for _ in 0..10 {
+            table.weights();
+        }
+        assert_eq!(known(&table), 70, "all but the one of many rows");
+    }
+
+    /// Planning does not read the sizes of all that a merge takes. The merge
+    /// reads those itself, and ends before it writes when they are larger than
+    /// one may hold; the next plan is cut.
+    #[test]
+    fn a_merge_reads_the_sizes_of_its_inputs_itself() {
+        let directory = tempfile::tempdir().unwrap();
+        let table = wide_layers(directory.path(), 10, 1, 60);
+        let before = visible_ids(&table.snapshot());
+        drop(table);
+        let mut table = opened_anew(directory.path(), StoreOptions::default());
+        // Past what planning may read, as when large bases are in the plan.
+        for index in 0..table.segment_count() {
+            let meta = &table.manifest.segments[index];
+            assert!(meta.known_decoded().is_none(), "{index}");
+        }
+        let plan = super::super::CompactionPlan {
+            indices: (0..table.segment_count()).collect(),
+            ..Default::default()
+        };
+        let (files, segments) = (segment_files(directory.path()), table.segment_count());
+        table.spawn_planned_merge(&plan).unwrap();
+        table.settle_background_merge();
+        assert_eq!(table.segment_count(), segments, "it was too large");
+        assert_eq!(segment_files(directory.path()), files, "and wrote nothing");
+        let mut inputs = table.manifest.segments.iter();
+        assert!(inputs.all(|meta| meta.known_decoded().is_some()));
+        assert!(super::super::pile::open_after_failures(directory.path()).is_some());
+        let mut merges = 0;
+        while table.maintain().unwrap() {
+            table.settle_background_merge();
+            merges += 1;
+            assert!(merges < 40, "no end");
+        }
+        assert!(merges > 1, "{merges} merges");
+        assert_eq!(visible_ids(&table.snapshot()), before);
+    }
+
+    /// What a merge learned of its inputs goes with the manifest held between
+    /// two cycles. The plan that turned out too large does not come again for
+    /// that: the next one reads the sizes itself, and is cut.
+    #[test]
+    fn a_plan_that_was_too_large_does_not_come_again() {
+        let directory = tempfile::tempdir().unwrap();
+        drop(wide_layers(directory.path(), 10, 1, 60));
+        let mut merges = 0;
+        for turn in 0..2 {
+            let mut table = opened_anew(directory.path(), StoreOptions::default());
+            if turn == 0 {
+                let whole = super::super::CompactionPlan {
+                    indices: (0..table.segment_count()).collect(),
+                    ..Default::default()
+                };
+                table.spawn_planned_merge(&whole).unwrap();
+            } else {
+                let plan = table.compaction_step().unwrap().unwrap();
+                assert!(plan.open.decoded <= super::super::decoded_of_one());
+                table.spawn_planned_merge(&plan).unwrap();
+            }
+            let segments = table.segment_count();
+            table.settle_background_merge();
+            merges += usize::from(table.segment_count() < segments);
+        }
+        assert_eq!(merges, 1, "the second one ran");
+    }
+
+    /// A merge asked to stop while it reads the sizes of its inputs stops
+    /// there. And once it knows them it gives back what it does not need.
+    #[test]
+    fn a_merge_of_unknown_size_stops_and_gives_back() {
+        use super::super::merge_inputs::{Open, OpenInputs, decoded_left_of_all};
+        let directory = tempfile::tempdir().unwrap();
+        let table = wide_layers(directory.path(), 10, 1, 60);
+        let inputs = &table.manifest.segments;
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let stopped = super::super::sizes_allow(
+            directory.path(),
+            &wide_schema(),
+            StoreOptions::default(),
+            inputs,
+            &stop,
+        );
+        assert!(stopped.is_err_and(|error| error.to_string().contains("yielded")));
+        assert!(!super::super::pile::was_too_large(directory.path()));
+        let schema = wide_schema();
+        let opened = MergeInputs::new(directory.path(), &schema, inputs.clone(), Some(&stop));
+        assert!(opened.is_err_and(|error| error.to_string().contains("yielded")));
+
+        let free = decoded_left_of_all();
+        let whole = Open {
+            inputs: 2,
+            decoded: super::super::decoded_of_one(),
+        };
+        let mut taken = OpenInputs::take(whole, 3).unwrap();
+        assert_eq!(decoded_left_of_all(), free - whole.decoded);
+        taken.keep(Open {
+            inputs: 2,
+            decoded: 1_000,
+        });
+        assert_eq!(decoded_left_of_all(), free - 1_000);
+        drop(taken);
+        assert_eq!(decoded_left_of_all(), free);
+    }
+
+    /// A plan never asks a file for its size beyond what planning may read.
+    #[test]
+    fn a_plan_leaves_the_sizes_it_did_not_need_to_the_merge() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            // Two in three of these are large by their rows alone.
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 1_000,
+            ..inline_merges()
+        };
+        let mut segments = (0..5)
+            .map(|n| small_rows(n * 100..n * 100 + 100, 1))
+            .collect::<Vec<_>>();
+        segments.push((0..50).map(|n| small_row(n * 10, 2)).collect());
+        drop(table_of(directory.path(), options, &segments));
+        let table = opened_anew(
+            directory.path(),
+            StoreOptions {
+                background_compaction: true,
+                ..options
+            },
+        );
+        let plan = table.compaction_step().unwrap().unwrap();
+        assert_eq!(plan.indices.len(), 6);
+        let unknown = plan
+            .indices
+            .iter()
+            .filter(|index| table.manifest.segments[**index].known_decoded().is_none());
+        assert_eq!(unknown.count(), 5, "the bases were not read");
+    }
+
+    /// What stays out of a cut fold has to be newer than all that is written,
+    /// the base included: a remainder of an older change that shares keys with
+    /// the base only would end up under it.
+    #[test]
+    fn a_cut_fold_leaves_nothing_older_over_its_base() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 350,
+            ..inline_merges()
+        };
+        let mut segments = (0..3)
+            .map(|n| small_rows(n * 100..n * 100 + 100, 1))
+            .collect::<Vec<_>>();
+        segments.extend((7..11).map(|version| small_rows(0..51, version)));
+        // Of the sixth version, but written by the last merge.
+        segments.push(small_rows(51..101, 6));
+        let mut table = table_of(directory.path(), options, &segments);
+        let before = table.snapshot().scan().unwrap();
+        for step in 0..20 {
+            super::super::pile::note_failure(directory.path(), 8, true);
+            let Some(plan) = table.compaction_step().unwrap() else {
+                return;
+            };
+            let folds = plan.window.as_ref().is_some_and(|window| window.folds);
+            table.merge_inline(&plan).unwrap();
+            assert_eq!(table.snapshot().scan().unwrap(), before);
+            let segments = &table.manifest.segments;
+            let base = segments
+                .iter()
+                .position(|meta| meta.min_key == *before[0].key() && meta.row_count == 100);
+            assert!(
+                !folds || base.is_some_and(|base| super::super::pile::is_base(segments, base)),
+                "step {step}: {plan:?}"
+            );
+        }
+        panic!("the table never came to rest");
+    }
+
+    /// Between bases folded before, the changes over one with very large
+    /// blocks cannot be merged with new ones but by cutting them at each base.
+    /// They are folded instead, however few they are: cut again after every
+    /// flush, they would be more files each time and the base never folded.
+    #[test]
+    fn a_base_of_large_blocks_between_newer_ones_is_folded() {
+        use std::sync::atomic::Ordering;
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 480,
+            ..inline_merges()
+        };
+        let body = "wide ".repeat(400);
+        let mut segments = vec![
+            small_rows(0..100, 100),
+            (100..200)
+                .map(|id| wide_row(id, &body, 10, false))
+                .collect(),
+            small_rows(200..300, 100),
+            (100..200).step_by(5).map(|id| small_row(id, 15)).collect(),
+        ];
+        let flush = |n: u64| {
+            (0..300)
+                .step_by(4)
+                .map(|id| small_row(id, 101 + n))
+                .collect()
+        };
+        segments.push(flush(0));
+        let mut table = table_of(directory.path(), options, &segments);
+        let largest = table.manifest.segments[1].known_decoded().unwrap().block;
+        super::super::merge_inputs::TEST_LIMIT.store(largest + 1_000, Ordering::Relaxed);
+        let mut most = 0;
+        for n in 1..12 {
+            let plan = table.compaction_step().unwrap().unwrap();
+            table.merge_inline(&plan).unwrap();
+            most = most.max(table.segment_count());
+            table.ingest(flush(n)).unwrap();
+            table.flush().unwrap();
+        }
+        super::super::merge_inputs::TEST_LIMIT.store(0, Ordering::Relaxed);
+        assert!(most <= 8, "{most} files");
+        let mut segments = table.manifest.segments.iter();
+        assert!(
+            segments.all(|meta| meta.min_version > 10 || meta.max_version > 100),
+            "the base was never folded"
+        );
+    }
+
+    /// Segments side by side, and what the test says they weigh, in hundredths
+    /// of an output, with blocks of `block` bytes.
+    fn weighed(
+        directory: &Path,
+        parts: &[u64],
+        block: usize,
+    ) -> (TableStore, Vec<super::super::pile::Weight>) {
+        let segments = (0..parts.len() as u64)
+            .map(|n| small_rows(n * 10..n * 10 + 5, 1))
+            .collect::<Vec<_>>();
+        let weights = parts.iter().map(|part| super::super::pile::Weight {
+            of_output: super::super::pile::FULL * part / 100,
+            block,
+        });
+        (
+            table_of(directory, inline_merges(), &segments),
+            weights.collect(),
+        )
+    }
+
+    /// A pile is merged from its oldest on, but what an earlier merge made
+    /// waits until as much has come behind it, or every merge would write it
+    /// again. One merge writes sixteen outputs and holds its share of blocks
+    /// at most.
+    #[test]
+    fn a_pile_is_taken_by_the_rule_of_the_half_and_within_its_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut parts = vec![1; 100];
+        parts[0] = 45;
+        parts[1] = 40;
+        let (table, weights) = weighed(directory.path(), &parts, 10);
+        let run = |weights: &[_], width| {
+            super::super::pile::oldest_small_run(&table.manifest.segments, weights, width, 64)
+        };
+        // 45 of 45 + 40 + 1 is more than half; so is 40 of 40 + 1 + 1.
+        assert_eq!(run(&weights, 3).unwrap(), [2, 3, 4]);
+        // Of all of them it is less.
+        assert_eq!(run(&weights, 1_000).unwrap().len(), 100);
+
+        let of = |part: u64, block| {
+            let of_output = super::super::pile::FULL * part / 100;
+            vec![super::super::pile::Weight { of_output, block }; 100]
+        };
+        assert_eq!(
+            run(&of(40, 10), 1_000).unwrap().len(),
+            40,
+            "sixteen outputs"
+        );
+        let block = super::super::decoded_of_one() / 20;
+        assert_eq!(run(&of(1, block), 1_000).unwrap().len(), 20, "its blocks");
+    }
+
+    /// Neighbours are merged into one output at most. Whatever the largest of
+    /// them weighs, they are when that finishes it; and a finished one is not
+    /// taken again.
+    #[test]
+    fn neighbours_are_merged_until_a_segment_is_finished() {
+        let chosen = |parts: &[u64]| {
+            let directory = tempfile::tempdir().unwrap();
+            let (table, weights) = weighed(directory.path(), parts, 10);
+            super::super::pile::neighbours(&table.manifest.segments, &weights, 4, 4)
+        };
+        let small = [1; 6];
+        assert_eq!(chosen(&[&[60][..], &small].concat()).unwrap().len(), 7);
+        assert_eq!(
+            chosen(&[&[50][..], &small].concat()).unwrap(),
+            [1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            chosen(&[&[70][..], &small].concat()).unwrap(),
+            [1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(chosen(&[30; 9]).unwrap().len(), 3, "one output");
+    }
+
+    /// An output takes the place of its last input. In front of a base as old
+    /// as itself it would end that as one, and behind it not.
+    #[test]
+    fn a_base_as_old_as_the_run_is_in_the_way_only_behind_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let segments = [
+            small_rows(0..5, 7),
+            small_rows(50..60, 7),
+            small_rows(100..105, 7),
+            small_rows(20..25, 7),
+        ];
+        let table = table_of(directory.path(), inline_merges(), &segments);
+        let segments = &table.manifest.segments;
+        let in_the_way =
+            |run: &[usize]| super::super::pile::bases_in_the_way(segments, run, |_| true);
+        assert_eq!(in_the_way(&[0, 2]), [3]);
+        assert_eq!(in_the_way(&[2, 3]), Vec::<usize>::new());
+        assert_eq!(in_the_way(&[0, 3]), Vec::<usize>::new());
+    }
+
+    /// A change beside the base it is folded with overlaps nothing there. Those
+    /// two alone would be written again as they are, on every pass.
+    #[test]
+    fn a_deep_fold_takes_changes_that_lie_over_something() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 250,
+            compaction_fan_in: 1_000,
+            ..inline_merges()
+        };
+        // The oldest change has most of the rows, and lies in front of both
+        // bases; the eight behind it lie over everything.
+        let mut segments = vec![
+            small_rows(100..200, 1),
+            small_rows(200..300, 1),
+            (0..60).map(|id| wide_row(id, "old", 2, id == 7)).collect(),
+        ];
+        segments.extend((0..8_u64).map(|n| {
+            (0..5)
+                .map(|key| small_row(key * 60 + n, n + 3))
+                .collect::<Vec<_>>()
+        }));
+        let mut table = table_of(directory.path(), options, &segments);
+        let before = table.snapshot().scan().unwrap();
+        for _ in 0..20 {
+            super::super::pile::note_failure(directory.path(), 8, true);
+            let Some(plan) = table.compaction_step().unwrap() else {
+                return;
+            };
+            assert!(plan.open.inputs > 1, "{plan:?}");
+            table.merge_inline(&plan).unwrap();
+            assert_eq!(table.snapshot().scan().unwrap(), before);
+        }
+        panic!("the table never came to rest");
+    }
+
+    /// A fold too deep to be done at once does not begin with a few of many
+    /// changes: those are merged with each other first, and the bases are
+    /// written once for all of them.
+    #[test]
+    fn a_deep_fold_begins_when_its_oldest_changes_are_half_of_all() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 500,
+            compaction_fan_in: 1_000,
+            ..inline_merges()
+        };
+        let mut segments = (0..3)
+            .map(|n| small_rows(n * 100..n * 100 + 100, 1))
+            .collect::<Vec<_>>();
+        segments.extend((0..12_u64).map(|n| {
+            let rows = if n < 6 { 5 } else { 60 };
+            (0..rows)
+                .map(|key| small_row(key * 4 + n % 4, n + 2))
+                .collect()
+        }));
+        let mut table = table_of(directory.path(), options, &segments);
+        super::super::pile::note_failure(directory.path(), 8, true);
+        let plan = table.compaction_step().unwrap().unwrap();
+        assert!(plan.bases.is_empty(), "{plan:?}");
+        let mut folds = 0;
+        while let Some(plan) = table.compaction_step().unwrap() {
+            let mut inputs = plan.indices.iter();
+            let base = |index: &usize| table.manifest.segments[*index].min_version == 1;
+            folds += usize::from(inputs.any(base));
+            table.merge_inline(&plan).unwrap();
+        }
+        assert!((1..=3).contains(&folds), "{folds} folds of three bases");
+    }
+
+    /// A merge of one key range that is cut leaves the bases of the range out,
+    /// so it has to keep the deletes over them. Taken for the merge of the
+    /// range all the same, it would drop them, and the rows would be back.
+    #[test]
+    fn a_window_that_is_cut_keeps_its_deletes() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 700,
+            ..inline_merges()
+        };
+        let mut segments = (0..10)
+            .map(|n| small_rows(n * 100..n * 100 + 100, 1))
+            .collect::<Vec<_>>();
+        // Not small, so that no merge for fewer files comes before the fold.
+        segments.extend((0..8_u64).map(|n| {
+            (0..60)
+                .map(|key| wide_row(key * 16 + n, "changed", n + 2, key % 3 == 0))
+                .collect()
+        }));
+        let mut table = table_of(directory.path(), options, &segments);
+        let before = visible_ids(&table.snapshot());
+        assert_eq!(before.len(), 1_000 - 8 * 20);
+        let mut cut = 0;
+        for _ in 0..40 {
+            // Four may be open at a time from now on.
+            super::super::pile::note_failure(directory.path(), 8, true);
+            let whole = table.compaction_plan().unwrap();
+            let Some(plan) = table.compaction_step().unwrap() else {
+                break;
+            };
+            let window = whole.is_some_and(|whole| {
+                whole.window.is_some() && whole.indices.len() > plan.indices.len()
+            });
+            table.merge_inline(&plan).unwrap();
+            assert_eq!(visible_ids(&table.snapshot()), before, "{cut} cut before");
+            cut += usize::from(window);
+        }
+        assert!(cut > 0, "no window was cut");
+    }
+
+    /// Two inputs are merged however much they hold.
+    #[test]
+    fn two_segments_of_very_wide_rows_are_still_merged() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut table = wide_layers(directory.path(), 3, 1, 140);
+        for layers in [2, 1] {
+            let plan = table.compaction_step().unwrap().unwrap();
+            assert!(plan.open.decoded > super::super::decoded_of_one());
+            assert_eq!(plan.open.inputs, 2);
+            table.compact().unwrap();
+            let left = (0..table.segment_count()).collect::<Vec<_>>();
+            assert_eq!(table.open_for(&left).inputs, layers);
+        }
+        assert_eq!(visible_ids(&table.snapshot()).len(), 401);
+    }
+
+    /// What a fold of one key range leaves of a change file is as old as the
+    /// bases the fold wrote. Merged with later flushes, it would make their
+    /// output lie over those bases no longer.
+    #[test]
+    fn a_pile_is_merged_without_the_rest_of_a_fold() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 2_000,
+            max_compaction_input_rows: 8_000,
+            ..inline_merges()
+        };
+        // Bases a fold wrote, one row of each at the change's version; the
+        // rest of that change behind them; then flushes over all keys.
+        let mut segments = (0..5_u64)
+            .map(|n| {
+                let mut rows = small_rows(n * 2_000..n * 2_000 + 1_999, 1);
+                rows.push(small_row(n * 2_000 + 1_999, 200));
+                rows
+            })
+            .collect::<Vec<_>>();
+        segments.push(
+            (0..20)
+                .map(|n| small_row(10_000 + n * 9, 100 + n))
+                .collect(),
+        );
+        segments.extend((0..90_u64).map(|n| {
+            (0..5)
+                .map(|key| small_row((n * 7_919 + key * 2_311) % 10_200, n + 201))
+                .collect::<Vec<_>>()
+        }));
+        let mut table = table_of(directory.path(), options, &segments);
+        let before = table.snapshot().scan().unwrap();
+        let plan = table.pile_plan().unwrap().unwrap();
+        assert_eq!(plan.indices[0], 6, "behind the rest of the fold");
+        assert!(table.merge_pile().unwrap());
+        assert_eq!(table.snapshot().scan().unwrap(), before);
+    }
+
+    /// A merge takes its share of what may be open from its start, and gives
+    /// it back when it ends, whether it worked or not. While too little is
+    /// left nothing is planned, and it is planned again afterwards.
+    #[test]
+    fn a_running_merge_holds_its_share_until_it_ends() {
+        use super::super::merge_inputs::{OpenInputs, left_of_all};
+        let directory = tempfile::tempdir().unwrap();
+        let segments = (1..=12)
+            .map(|version| small_rows(1..6, version))
+            .collect::<Vec<_>>();
+        let mut table = table_of(directory.path(), StoreOptions::default(), &segments);
+        let left = OpenInputs::leave(3);
+        assert!(!table.maintain().unwrap(), "three are not worth a merge");
+        drop(left);
+
+        let free = left_of_all();
+        for works in [false, true] {
+            // Every merge slot is taken, so the merge waits for one: it is
+            // too narrow to be one of a table that is behind, which would not.
+            let slots = (0..crate::maintenance::merge_threads())
+                .map(|_| {
+                    let mut ticket = crate::maintenance::MergeTicket::queue(0, false);
+                    assert!(ticket.admit(&std::sync::atomic::AtomicBool::new(false)));
+                    ticket
+                })
+                .collect::<Vec<_>>();
+            let file = directory.path().join(&table.manifest.segments[0].file_name);
+            let aside = directory.path().join("aside");
+            if !works {
+                std::fs::rename(&file, &aside).unwrap();
+            }
+            let held = {
+                let plan = table.compaction_step().unwrap().unwrap();
+                let depth = plan.open.inputs;
+                table.spawn_planned_merge(&plan).unwrap();
+                depth
+            };
+            assert_eq!(held, 4);
+            assert_eq!(left_of_all(), free - held);
+            drop(slots);
+            table.settle_background_merge();
+            assert_eq!(left_of_all(), free, "given back");
+            if works {
+                assert_eq!(table.manifest.segments.len(), 9);
+            } else {
+                assert!(table.last_background_error.is_some());
+                std::fs::rename(&aside, &file).unwrap();
+            }
+        }
+    }
+
+    /// A table larger than an output segment, with random keys and a flush
+    /// every cycle, that gets a merge when it has a backlog and otherwise
+    /// only every 115 cycles. Files of every size stay few, and the changes
+    /// are folded into the bases, however long it goes on.
+    #[test]
+    fn a_table_with_random_keys_levels_off_beside_many_others() {
+        for flushed in [5_u64, 60, 250, 800] {
+            let directory = tempfile::tempdir().unwrap();
+            let options = StoreOptions {
+                max_compaction_rows: 2_000,
+                max_compaction_input_rows: 12_000,
+                ..inline_merges()
+            };
+            let bases = (0..10)
+                .map(|n| small_rows(n * 2_000..n * 2_000 + 2_000, 1))
+                .collect::<Vec<_>>();
+            let mut table = table_of(directory.path(), options, &bases);
+            let _left = super::super::merge_inputs::OpenInputs::leave(40);
+            let (mut most, mut over_bases) = (Vec::new(), Vec::new());
+            for cycle in 0..1_600_u64 {
+                let rows = (0..flushed)
+                    .map(|key| small_row((cycle * 7_919 + key * 1_603) % 20_000, cycle + 2))
+                    .collect();
+                table.ingest(rows).unwrap();
+                table.flush().unwrap();
+                table.merge_pile().unwrap();
+                if cycle % 115 == 0 {
+                    table.compact().unwrap();
+                    table.reclaim_obsolete_segments().unwrap();
+                }
+                let segments = &table.manifest.segments;
+                if cycle % 400 == 0 {
+                    most.push(0);
+                    over_bases.push(0);
+                }
+                let rows = segments.iter().map(|meta| meta.row_count).sum::<u64>();
+                *most.last_mut().unwrap() = segments.len().max(*most.last().unwrap());
+                *over_bases.last_mut().unwrap() =
+                    rows.saturating_sub(20_000).max(*over_bases.last().unwrap());
+            }
+            let told =
+                format!("{flushed} rows a flush: files {most:?}, rows not folded {over_bases:?}");
+            assert!(most.iter().all(|files| *files <= 120), "{told}");
+            assert!(most[3] <= most[1] + 20, "{told}");
+            assert!(over_bases[3] <= over_bases[1] * 2, "{told}");
+            assert_eq!(table.snapshot().scan().unwrap().len(), 20_000);
+        }
+    }
+
+    /// The check that a merge folds no segment into only some of those it
+    /// lies over gives the answer its definition does.
+    #[test]
+    fn splitting_a_layer_is_told_as_it_is_defined() {
+        use super::super::{CompactionCandidate, splits_a_layer};
+        let mut state = 7_u64;
+        let mut below = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut split = 0;
+        for _ in 0..4_000 {
+            let candidates = (0..usize::try_from(2 + below(8)).unwrap())
+                .map(|index| {
+                    let (first, version) = (below(20), below(6));
+                    let key = |id| PrimaryKey::new(vec![KeyPart::UInt64(id)]).unwrap();
+                    CompactionCandidate {
+                        index,
+                        size: 1,
+                        row_count: 1,
+                        minimum: key(first),
+                        maximum: key(first + below(12)),
+                        min_version: version,
+                        max_version: version + below(3),
+                        unique_keys: true,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let selected = candidates
+                .iter()
+                .filter(|_| below(2) == 0)
+                .collect::<Vec<_>>();
+            let left_out = |candidate: &CompactionCandidate| {
+                selected
+                    .iter()
+                    .all(|member| member.index != candidate.index)
+            };
+            let defined = selected.iter().any(|over| {
+                selected.iter().any(|under| {
+                    over.lies_over(under)
+                        && candidates.iter().any(|left| {
+                            left_out(left) && over.lies_over(left) && !under.lies_over(left)
+                        })
+                })
+            });
+            assert_eq!(splits_a_layer(&selected, &candidates), defined);
+            split += usize::from(defined);
+        }
+        assert!(split > 100, "{split} of the layouts split a layer");
+    }
+
+    /// A merge cut down to what may be open leaves out segments that overlap
+    /// its inputs. With rows of equal versions and deletes among them, the
+    /// table still reads the same after every one.
+    #[test]
+    fn merges_cut_down_to_what_may_be_open_change_no_answer() {
+        let mut narrowed = 0;
+        for seed in 0..40_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut below = |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let segments = (0..30 + below(50))
+                .map(|n| {
+                    (0..2 + below(20))
+                        .map(|_| {
+                            let (key, version) = (1 + below(60), 1 + below(3));
+                            wide_row(key, &format!("segment {n}"), version, below(4) == 0)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let mut table = table_of(directory.path(), inline_merges(), &segments);
+            let before = table.snapshot().scan().unwrap();
+            let left = super::super::merge_inputs::OpenInputs::leave(8);
+            let mut passes = 0;
+            while let Some(plan) = table.compaction_step().unwrap() {
+                assert!(
+                    plan.open.inputs <= 8,
+                    "seed {seed}: {} open",
+                    plan.open.inputs
+                );
+                narrowed += usize::from(plan.open.inputs == 8);
+                table.options.background_compaction = seed % 2 == 1;
+                if seed % 2 == 1 {
+                    assert!(table.maintain().unwrap());
+                    table.settle_background_merge();
+                    assert_eq!(table.last_background_error, None);
+                } else {
+                    table.compact().unwrap();
+                }
+                passes += 1;
+                assert!(passes < 200, "seed {seed}: the table never came to rest");
+                assert_eq!(
+                    table.snapshot().scan().unwrap(),
+                    before,
+                    "seed {seed}, merge {passes}"
+                );
+            }
+            drop(left);
+        }
+        assert!(narrowed > 100, "{narrowed} merges cut down");
+    }
+
+    /// The plan is the same for the same segments, so a merge that fails is
+    /// not simply planned again: one that ran out of descriptors makes the
+    /// next narrower, any other is tried once more and then waits.
+    #[test]
+    fn a_merge_that_failed_is_not_repeated_as_it_was() {
+        let directory = tempfile::tempdir().unwrap();
+        let segments = (0..100)
+            .map(|n| small_rows(n * 10 + 1..n * 10 + 11, 1))
+            .collect::<Vec<_>>();
+        let mut table = table_of(directory.path(), StoreOptions::default(), &segments);
+        let inputs = |table: &TableStore| {
+            table
+                .compaction_step()
+                .unwrap()
+                .map_or(0, |plan| plan.indices.len())
+        };
+        assert_eq!(inputs(&table), 100);
+        // Its inputs lie side by side: it is another's descriptors that ran
+        // out, and taking fewer would save none.
+        let descriptors = StoreError::io("open", std::io::Error::from_raw_os_error(24));
+        table.note_failed_rewrite(&descriptors, 100, 1, false);
+        assert_eq!(inputs(&table), 100);
+        table.note_failed_rewrite(&descriptors, 100, 1, false);
+        assert_eq!(inputs(&table), 0, "the third waits");
+        super::super::pile::let_failures_expire(directory.path());
+
+        // After one that worked the count starts anew. A file that cannot be
+        // read stops the merges as well.
+        table.ingest(small_rows(1_001..1_002, 1)).unwrap();
+        table.flush().unwrap();
+        let run = |table: &mut TableStore| {
+            assert!(table.maintain().unwrap(), "a merge runs");
+            table.settle_background_merge();
+        };
+        let lost = directory.path().join(&table.manifest.segments[1].file_name);
+        let elsewhere = directory.path().join("elsewhere");
+        std::fs::rename(&lost, &elsewhere).unwrap();
+        super::super::pile::note_success(directory.path(), true);
+        for _ in 0..2 {
+            run(&mut table);
+            assert!(table.last_background_error.is_some());
+            assert_eq!(table.manifest.segments.len(), 101);
+        }
+        assert!(!table.maintain().unwrap(), "the third waits");
+        assert_eq!(table.pile_files().unwrap(), 0);
+        std::fs::rename(&elsewhere, &lost).unwrap();
+        // Nothing is given up for good.
+        super::super::pile::let_failures_expire(directory.path());
+        assert_eq!(table.pile_files().unwrap(), 101);
+        run(&mut table);
+        assert_eq!(table.manifest.segments.len(), 1);
+        assert_eq!(
+            visible_ids(&table.snapshot()),
+            (1..=1_001).collect::<Vec<u64>>()
+        );
+    }
+
+    /// A merge whose thread ended without a result failed as well, and a
+    /// table that closes with one says so: a stream closes its tables every
+    /// cycle, so it is there that most failures are seen.
+    #[test]
+    fn a_merge_whose_thread_ended_counts_as_failed_when_the_table_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        let segments = (0..100)
+            .map(|n| small_rows(n * 10 + 1..n * 10 + 11, 1))
+            .collect::<Vec<_>>();
+        let mut table = table_of(directory.path(), StoreOptions::default(), &segments);
+        for _ in 0..2 {
+            assert!(table.compaction_step().unwrap().is_some());
+            let (sender, receiver) = std::sync::mpsc::channel();
+            table.background = Some(BackgroundMerge {
+                worker: std::thread::spawn(move || drop(sender)),
+                receiver,
+                input_files: Vec::new(),
+                depth: 1,
+                upgrade: None,
+                for_fewer_files: false,
+            });
+            table.settle_background_merge();
+            assert!(table.last_background_error.is_some());
+        }
+        assert!(
+            table.compaction_step().unwrap().is_none(),
+            "the third waits"
+        );
+    }
+
+    /// Of files that overlap, half as many are open in the next merge when
+    /// one ran out of descriptors, until that has been forgotten.
+    #[test]
+    fn a_merge_that_ran_out_of_descriptors_is_followed_by_a_narrower_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let segments = (1..=100)
+            .map(|version| small_rows(1..6, version))
+            .collect::<Vec<_>>();
+        let mut table = table_of(directory.path(), StoreOptions::default(), &segments);
+        let depth = |table: &TableStore| table.compaction_step().unwrap().unwrap().open.inputs;
+        let first = depth(&table);
+        let descriptors = StoreError::io("open", std::io::Error::from_raw_os_error(24));
+        table.note_failed_rewrite(&descriptors, first, first, false);
+        assert_eq!(depth(&table), first / 2);
+        table.note_failed_rewrite(&descriptors, first / 2, first / 2, false);
+        assert_eq!(depth(&table), first / 4);
+        super::super::pile::let_failures_expire(directory.path());
+        assert_eq!(depth(&table), first);
+    }
+
+    /// Any layout of small segments - overlapping or not, with deletes and
+    /// rows of equal versions - reads the same after every merge.
+    #[test]
+    fn random_layouts_read_the_same_after_every_merge() {
+        let mut planned = 0;
+        for seed in 0..60_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut below = |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let count = 20 + below(100);
+            let segments = (0..count)
+                .map(|n| {
+                    let base = if below(4) == 0 { below(count) } else { n } * 20;
+                    (0..=below(19))
+                        .map(|_| {
+                            let key = base + 1 + below(20);
+                            let (version, deleted) = (1 + below(3), below(5) == 0);
+                            wide_row(key, &format!("segment {n}"), version, deleted)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let options = StoreOptions {
+                max_compaction_output_bytes: small_row(1, 1).estimated_bytes()
+                    * (50 + usize::try_from(below(500)).unwrap()),
+                ..inline_merges()
+            };
+            let mut table = table_of(directory.path(), options, &segments);
+            let before = table.snapshot().scan().unwrap();
+            let mut passes = 0;
+            loop {
+                let neighbours = super::super::pile::neighbours(
+                    &table.manifest.segments,
+                    &table.weights(),
+                    options.compaction_fan_in,
+                    options.compaction_file_pressure,
+                );
+                if let Some(neighbours) = neighbours {
+                    assert_closed(&table, &neighbours);
+                    planned += 1;
+                }
+                // Half of the layouts merge as a stream's tables do.
+                table.options.background_compaction = seed % 2 == 1;
+                let merged = if seed % 2 == 1 {
+                    let merged = table.maintain().unwrap();
+                    table.settle_background_merge();
+                    assert_eq!(table.last_background_error, None);
+                    merged
+                } else {
+                    table.compact().unwrap().input_segments() > 0
+                };
+                if !merged {
+                    break;
+                }
+                passes += 1;
+                assert!(passes < 500, "seed {seed}: the table never came to rest");
+                assert_eq!(
+                    table.snapshot().scan().unwrap(),
+                    before,
+                    "seed {seed}, merge {passes}"
+                );
+            }
+        }
+        assert!(planned > 60, "{planned} merges for fewer files planned");
+    }
+
+    /// Set for the child process the crash test below runs.
+    #[cfg(feature = "failpoints")]
+    const CRASH_DIRECTORY: &str = "PINTAIL_FEWER_FILES_CRASH_DIRECTORY";
+
+    #[cfg(feature = "failpoints")]
+    fn merge_in_the_background(table: &mut TableStore) {
+        assert!(
+            (table.merge_pile().unwrap() || table.maintain().unwrap()),
+            "a merge runs"
+        );
+        while table.maintain().unwrap() {
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    #[ignore = "child process with an isolated failpoint configuration"]
+    fn crash_worker() {
+        let Some(directory) = std::env::var_os(CRASH_DIRECTORY) else {
+            return;
+        };
+        let mut table =
+            TableStore::open(&directory, wide_schema(), StoreOptions::default()).unwrap();
+        // The failpoint aborts the process somewhere in here.
+        merge_in_the_background(&mut table);
+        panic!("the merge finished without reaching its failpoint");
+    }
+
+    /// A process killed at any step of a merge of many files - with the
+    /// outputs unpublished, published, or half of the inputs deleted -
+    /// reopens to the same rows and no stray file, and finishes the merge.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn a_crash_at_each_step_of_a_merge_of_many_files_recovers() {
+        for (site, published) in [
+            ("store.merge.after_reserve", false),
+            ("store.merge.before_publish", false),
+            ("store.merge.after_publish", true),
+            ("store.reclaim.after_delete", true),
+            ("store.reclaim.after_delete@60", true),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut segments = (0..120)
+                .map(|n| small_rows(n * 10 + 1..n * 10 + 11, 1))
+                .collect::<Vec<_>>();
+            // A deleted row and a changed one, over two of the files.
+            segments.push(vec![
+                wide_row(15, "a body", 2, true),
+                wide_row(25, "changed", 2, false),
+            ]);
+            let table = table_of(directory.path(), StoreOptions::default(), &segments);
+            let expected = table.snapshot().scan().unwrap();
+            assert_eq!(expected.len(), 1_199);
+            drop(table);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::lifecycle_tests::piles::crash_worker",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("PINTAIL_FAILPOINT", site)
+                .env(CRASH_DIRECTORY, directory.path())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{site}: the child did not stop");
+            assert!(stderr.contains(": aborting"), "{site}: {stderr}");
+            let mut reopened =
+                TableStore::open(directory.path(), wide_schema(), StoreOptions::default()).unwrap();
+            assert_eq!(
+                reopened.snapshot().scan().unwrap(),
+                expected,
+                "{site}: rows after the crash"
+            );
+            assert_eq!(
+                reopened.segment_count(),
+                if published { 1 } else { 121 },
+                "{site}"
+            );
+            assert_eq!(
+                segment_files(directory.path()),
+                reopened.segment_count(),
+                "{site}: stray files"
+            );
+            if !published {
+                merge_in_the_background(&mut reopened);
+            }
+            assert_eq!(reopened.segment_count(), 1, "{site}");
+            assert_eq!(
+                reopened.snapshot().scan().unwrap(),
+                expected,
+                "{site}: rows once merged"
+            );
+            assert_eq!(segment_files(directory.path()), 1, "{site}");
+        }
     }
 }

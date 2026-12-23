@@ -6,6 +6,7 @@ mod layer_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 mod merge_inputs;
+mod pile;
 #[cfg(test)]
 mod reopen_tests;
 mod scan;
@@ -38,7 +39,9 @@ use std::{
 use fs2::FileExt;
 use pintail_types::{KeyMode, KeyPart, PrimaryKey, StoredRow, TableSchema};
 
-use merge_inputs::MergeInputs;
+pub(crate) use merge_inputs::decoded_of_one;
+use merge_inputs::{MergeInputs, Open, OpenInputs};
+use pile::Weight;
 
 use crate::{
     StoreError,
@@ -83,6 +86,13 @@ const SIZE_TIER_RATIO: u64 = 4;
 /// Segments one size-tier pass takes at most when the tier holds more than
 /// the fan-in.
 const MAX_WIDENED_FAN_IN: usize = 64;
+/// Segments whose size one plan reads from their files at most, where the
+/// process does not know it yet, and the reads that may take. A small file
+/// takes one or two, one of many blocks some for each of them.
+const ASKED_PER_PLAN: usize = 2048;
+const READS_PER_PLAN: usize = 2 * ASKED_PER_PLAN;
+/// Merges a cut looks at for one that leaves every base a base.
+const OFFERS_WEIGHED: usize = 16;
 static PROJECTED_SCAN_POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
 
 /// Threads available to decode projected column chunks.
@@ -481,6 +491,8 @@ pub struct TableStore {
     memtable: Memtable,
     manifest: Arc<Manifest>,
     retired: Vec<RetiredGeneration>,
+    /// The merge of the table's pile as last planned, and of which manifest.
+    planned_pile: Option<(u64, CompactionPlan)>,
     last_sequence: u64,
     /// Highest committed local-transaction version (transactional mode).
     commit_version: u64,
@@ -513,9 +525,13 @@ struct BackgroundMerge {
     /// The outputs: one group for a merge, one per input for an upgrade.
     receiver: std::sync::mpsc::Receiver<Result<Vec<Vec<segment::SegmentMeta>>, StoreError>>,
     input_files: Vec<String>,
+    /// The most inputs the rewrite holds open at one key.
+    depth: usize,
     /// Set for the rewrite of old-format segments into the current format:
     /// the bytes it rewrites.
     upgrade: Option<u64>,
+    /// It only makes fewer files.
+    for_fewer_files: bool,
 }
 
 /// The crash-consistency boundaries of one kind of background rewrite.
@@ -543,6 +559,9 @@ const RESERVED_SEGMENT_IDS: u64 = 65_536;
 /// alone is larger: a replication stream's tables wait for a rewrite they
 /// started before they close, so one is kept to a few seconds of work.
 const UPGRADE_GROUP_BYTES: u64 = 64 * 1024 * 1024;
+/// The same for segments written again in smaller blocks: this takes the
+/// place of a merge, which reads as much.
+const DIVIDED_AT_ONCE: u64 = 1024 * 1024 * 1024;
 
 /// Counts the segment files the manifest at rest in `directory` names, by
 /// the format version each was written in. Reads the manifest and each
@@ -672,20 +691,29 @@ impl TableStore {
             worker,
             receiver,
             input_files,
+            depth,
             upgrade,
+            for_fewer_files,
         } = merge;
+        let (inputs, is_upgrade) = (input_files.len(), upgrade.is_some());
         let outcome = receiver.recv();
         let _ = worker.join();
         match outcome {
             Ok(Ok(outputs)) => {
-                if let Err(error) = self.publish_merge(&input_files, outputs, upgrade) {
-                    self.last_background_error = Some(error.to_string());
+                if let Err(error) =
+                    self.publish_merge(&input_files, outputs, upgrade, !for_fewer_files)
+                {
+                    self.note_failed_rewrite(&error, inputs, depth, is_upgrade);
                 } else {
                     let _ = self.reclaim_obsolete_segments();
                 }
             }
-            Ok(Err(error)) => self.last_background_error = Some(error.to_string()),
-            Err(_) => {}
+            Ok(Err(error)) => {
+                self.note_failed_rewrite(&error, inputs, depth, is_upgrade);
+            }
+            Err(_) => {
+                self.note_failed_rewrite(&thread_ended(), inputs, depth, is_upgrade);
+            }
         }
     }
 
@@ -900,6 +928,7 @@ impl TableStore {
             last_sequence: recovery_last_sequence.max(manifest.flushed_sequence),
             manifest,
             retired: Vec::new(),
+            planned_pile: None,
             next_append_row_id,
             table_id,
             truncate_wal_on_flush,
@@ -1948,6 +1977,12 @@ impl TableStore {
         })
     }
 
+    /// The segments this table's manifest names.
+    #[must_use]
+    pub fn segment_count(&self) -> usize {
+        self.manifest.segments.len()
+    }
+
     /// Moves compaction forward without stalling ingest: publishes a
     /// finished background merge, spawns a new one when pressure calls for
     /// it, or falls back to the inline pass when backgrounding is off.
@@ -1977,9 +2012,10 @@ impl TableStore {
             Ok(outcome) => outcome,
             Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let (inputs, depth) = (merge.input_files.len(), merge.depth);
+                let upgrade = merge.upgrade.is_some();
                 self.background = None;
-                self.last_background_error =
-                    Some("background merge thread exited without a result".to_owned());
+                self.note_failed_rewrite(&thread_ended(), inputs, depth, upgrade);
                 return Ok(false);
             }
         };
@@ -1993,11 +2029,21 @@ impl TableStore {
                 // The merge is optional: unmerged segments still resolve by
                 // streaming merge-on-read, and orphan chunk files are swept
                 // at the next open. Record and move on.
-                self.last_background_error = Some(error.to_string());
+                self.note_failed_rewrite(
+                    &error,
+                    merge.input_files.len(),
+                    merge.depth,
+                    merge.upgrade.is_some(),
+                );
                 return Ok(false);
             }
         };
-        self.publish_merge(&merge.input_files, outputs, merge.upgrade)?;
+        self.publish_merge(
+            &merge.input_files,
+            outputs,
+            merge.upgrade,
+            !merge.for_fewer_files,
+        )?;
         Ok(true)
     }
 
@@ -2010,6 +2056,7 @@ impl TableStore {
         input_files: &[String],
         groups: Vec<Vec<segment::SegmentMeta>>,
         upgrade: Option<u64>,
+        folds: bool,
     ) -> Result<(), StoreError> {
         let sites = if upgrade.is_some() {
             &UPGRADE_SITES
@@ -2065,14 +2112,8 @@ impl TableStore {
             // what the table answers; the inputs still answer correctly, and
             // the next open sweeps the output.
             if places.len() != input_files.len()
-                || !passed_by(&next_manifest.segments, &places).is_empty()
+                || self.changes_order(&next_manifest.segments, &places)
             {
-                pintail_log::log_error!(
-                    "pintail store table {} discarded a merge of {} segments: its output would \
-                     change the order rows of one version are read in",
-                    self.directory.display(),
-                    input_files.len()
-                );
                 return Ok(());
             }
             replace_inputs(
@@ -2092,6 +2133,7 @@ impl TableStore {
             readers: Arc::downgrade(&previous),
             paths: retired_paths,
         });
+        pile::note_success(&self.directory, folds && upgrade.is_none());
         if let Some(bytes) = upgrade {
             crate::maintenance::segments_upgraded(upgraded, bytes);
             self.note_upgrade_finished();
@@ -2216,10 +2258,27 @@ impl TableStore {
         if group.is_empty() {
             return Ok(false);
         }
+        self.rewrite_each(&group, None)
+    }
+
+    /// Writes each segment of `group` again on its own, on a background
+    /// thread. The rows and their versions are what they were and the output
+    /// takes the place of its segment, so nothing that orders segments sees
+    /// the table change. `open` is what one of them holds in memory, where
+    /// that is much.
+    fn rewrite_each(
+        &mut self,
+        group: &[(usize, segment::WrittenAs, u64)],
+        open: Option<Open>,
+    ) -> Result<bool, StoreError> {
         let bytes = group.iter().map(|(_, _, size)| *size).sum::<u64>();
         let available = fs2::available_space(&self.directory)
             .map_err(|error| StoreError::io("inspect free space for upgrade", error))?;
         if available < bytes.saturating_add(self.options.compaction_disk_reserve_bytes) {
+            return Ok(false);
+        }
+        let open_inputs = open.map(|open| OpenInputs::take(open, self.schema.columns().len()));
+        if open_inputs.as_ref().is_some_and(Option::is_none) {
             return Ok(false);
         }
         let jobs = group
@@ -2238,7 +2297,7 @@ impl TableStore {
             })
             .collect::<Vec<_>>();
         pintail_log::log_debug!(
-            "pintail store table {} upgrades {} segments to format {} ({bytes} bytes)",
+            "pintail store table {} rewrites {} segments one by one in format {} ({bytes} bytes)",
             self.directory.display(),
             jobs.len(),
             segment::WRITTEN_SEGMENT_FORMAT,
@@ -2284,6 +2343,7 @@ impl TableStore {
                 } else {
                     Err(merge_yielded())
                 };
+                drop(open_inputs);
                 drop(ticket);
                 drop(running);
                 let _ = sender.send(result);
@@ -2293,7 +2353,9 @@ impl TableStore {
             worker,
             receiver,
             input_files,
+            depth: 1,
             upgrade: Some(bytes),
+            for_fewer_files: false,
         });
         Ok(true)
     }
@@ -2334,15 +2396,77 @@ impl TableStore {
         let Some(plan) = self.compaction_step()? else {
             return Ok(());
         };
-        if !self.merge_fits_on_disk(&plan)? {
+        if !plan.divides {
+            return self.spawn_planned_merge(&plan);
+        }
+        // One table at a time: a block may be larger than its share.
+        if crate::maintenance::upgrades_running() > 0 {
             return Ok(());
         }
+        let mut group = Vec::with_capacity(plan.indices.len());
+        for index in &plan.indices {
+            let meta = &self.manifest.segments[*index];
+            let written = segment::written_as(&self.directory.join(&meta.file_name))?;
+            group.push((*index, written, self.segment_length(meta)?));
+        }
+        self.rewrite_each(&group, Some(plan.open)).map(|_| ())
+    }
+
+    /// Starts the merge this table's pile of small files calls for, if it has
+    /// one and no merge runs already, and says whether it did. It only makes
+    /// fewer files; what folds changes into their bases is [`Self::maintain`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a manifest cannot be published or a segment
+    /// cannot be read.
+    pub fn merge_pile(&mut self) -> Result<bool, StoreError> {
+        if self.background.is_some() {
+            return Ok(false);
+        }
+        // The one just planned to rank the tables, if nothing changed since.
+        let plan = match self.planned_pile.take() {
+            Some((generation, plan)) if generation == self.manifest.generation => plan,
+            _ => match self.pile_plan()? {
+                Some(plan) => plan,
+                None => return Ok(false),
+            },
+        };
+        if !self.options.background_compaction {
+            let merged = self.merge_inline(&plan)?.input_segments() > 0;
+            self.reclaim_obsolete_segments()?;
+            return Ok(merged);
+        }
+        self.spawn_planned_merge(&plan)?;
+        Ok(self.background.is_some())
+    }
+
+    /// The small files of a pile that [`Self::merge_pile`] would make fewer.
+    /// Zero without one, or while a merge of the table runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the size of a segment file cannot be read.
+    pub fn pile_files(&mut self) -> Result<usize, StoreError> {
+        if self.background.is_some() {
+            return Ok(0);
+        }
+        let plan = self.pile_plan()?;
+        let waiting = plan.as_ref().map_or(0, |plan| plan.waiting);
+        self.planned_pile = plan.map(|plan| (self.manifest.generation, plan));
+        Ok(waiting)
+    }
+
+    /// Whether `plan` is one of a table that is behind on merges; says so in the
+    /// log when it was not before.
+    fn note_behind(&mut self, plan: &CompactionPlan) -> bool {
         // A pass this wide is one the planner widened because segments
         // arrive faster than merges retire them. It runs ahead of the
         // statements it would otherwise give way to: every read of the
         // table pays for each of those files, and a merge that keeps
         // yielding never catches up.
-        let behind = plan.catching_up || plan.indices.len() >= crate::maintenance::BEHIND_INPUTS;
+        let behind = plan.catching_up
+            || (!plan.for_fewer_files && plan.indices.len() >= crate::maintenance::BEHIND_INPUTS);
         if behind && !self.merges_behind {
             pintail_log::log_info!(
                 "pintail store table {} is behind on merges: {} of {} segments, {} bytes, in \
@@ -2354,6 +2478,30 @@ impl TableStore {
             );
         }
         self.merges_behind = behind;
+        behind
+    }
+
+    fn spawn_planned_merge(&mut self, plan: &CompactionPlan) -> Result<(), StoreError> {
+        if self.changes_order(&self.manifest.segments, &plan.indices) {
+            return Ok(());
+        }
+        if !self.merge_fits_on_disk(plan)? {
+            return Ok(());
+        }
+        // Taken before anything is written for the merge, and given back
+        // wherever it does not start.
+        let unknown = plan
+            .indices
+            .iter()
+            .any(|index| self.manifest.segments[*index].known_decoded().is_none());
+        let mut open = plan.open;
+        if unknown {
+            open.decoded = decoded_of_one();
+        }
+        let Some(mut open_inputs) = OpenInputs::take(open, self.schema.columns().len()) else {
+            return Ok(());
+        };
+        let behind = self.note_behind(plan);
         let full_merge = plan.indices.len() == self.manifest.segments.len();
         let drop_tombstones = merge_drops_tombstones(&self.manifest.segments, &plan.indices);
         let window = plan.window.clone();
@@ -2391,21 +2539,30 @@ impl TableStore {
             .name("pintail-compaction".to_owned())
             .spawn(move || {
                 let result = if ticket.admit(&yield_flag) {
-                    run_background_merge(
-                        &directory,
-                        &schema,
-                        options,
-                        &input_metas,
-                        compression,
-                        drop_tombstones,
-                        window.as_ref(),
-                        id_base,
-                        &yield_flag,
-                        &mut ticket,
-                    )
+                    let sized = if unknown {
+                        sizes_allow(&directory, &schema, options, &input_metas, &yield_flag)
+                            .map(|open| open_inputs.keep(open))
+                    } else {
+                        Ok(())
+                    };
+                    sized.and_then(|()| {
+                        run_background_merge(
+                            &directory,
+                            &schema,
+                            options,
+                            &input_metas,
+                            compression,
+                            drop_tombstones,
+                            window.as_ref(),
+                            id_base,
+                            &yield_flag,
+                            &mut ticket,
+                        )
+                    })
                 } else {
                     Err(merge_yielded())
                 };
+                drop(open_inputs);
                 drop(ticket);
                 // The owner joins this worker before releasing its writer
                 // lock; the next open may then sweep unpublished chunks.
@@ -2416,7 +2573,9 @@ impl TableStore {
             worker,
             receiver,
             input_files,
+            depth: plan.open.inputs,
             upgrade: None,
+            for_fewer_files: plan.for_fewer_files,
         });
         Ok(())
     }
@@ -2432,7 +2591,6 @@ impl TableStore {
     ///
     /// Returns an error when input validation, output writing, or atomic
     /// manifest publication fails.
-    #[allow(clippy::too_many_lines)]
     pub fn compact(&mut self) -> Result<CompactionOutcome, StoreError> {
         if self.background.is_some() {
             self.poll_background_merge()?;
@@ -2453,7 +2611,57 @@ impl TableStore {
                 deferred: None,
             });
         };
-        if !self.merge_fits_on_disk(&plan)? {
+        self.merge_inline(&plan)
+    }
+
+    /// Whether a merge of `inputs` would carry a row past one of the same
+    /// version, which has to stay the later of the two. No plan does. This is
+    /// the net under all of them: such a merge does not run and its output
+    /// is not published, and the table plans none for a while.
+    fn changes_order(&self, segments: &[segment::SegmentMeta], inputs: &[usize]) -> bool {
+        if passed_by(segments, inputs).is_empty() {
+            return false;
+        }
+        pile::note_discarded(&self.directory);
+        pintail_log::log_error!(
+            "pintail store table {} discarded a merge of {} segments: its output would \
+             change the order rows of one version are read in",
+            self.directory.display(),
+            inputs.len()
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn merge_inline(&mut self, plan: &CompactionPlan) -> Result<CompactionOutcome, StoreError> {
+        if plan.divides {
+            let mut all = CompactionOutcome {
+                input_segments: 0,
+                output_rows: 0,
+                output_path: None,
+                deferred: None,
+            };
+            // From the last on, so that the places of the others stay theirs.
+            for index in plan.indices.iter().rev() {
+                let one = self.merge_inline(&CompactionPlan {
+                    indices: vec![*index],
+                    open: plan.open,
+                    ..CompactionPlan::default()
+                })?;
+                all.input_segments += one.input_segments;
+                all.output_rows += one.output_rows;
+            }
+            return Ok(all);
+        }
+        if self.changes_order(&self.manifest.segments, &plan.indices) {
+            return Ok(CompactionOutcome {
+                input_segments: 0,
+                output_rows: 0,
+                output_path: None,
+                deferred: Some("the planned merge would change the order of rows"),
+            });
+        }
+        if !self.merge_fits_on_disk(plan)? {
             // Correctness does not depend on merging: the unmerged segments
             // still resolve through streaming merge-on-read. Filling the
             // volume mid-write would put that at risk, so defer instead.
@@ -2464,6 +2672,14 @@ impl TableStore {
                 deferred: Some("free disk space cannot cover the planned merge"),
             });
         }
+        let Some(_open_inputs) = OpenInputs::take(plan.open, self.schema.columns().len()) else {
+            return Ok(CompactionOutcome {
+                input_segments: 0,
+                output_rows: 0,
+                output_path: None,
+                deferred: Some("the merges running leave too little to open"),
+            });
+        };
         let full_merge = plan.indices.len() == self.manifest.segments.len();
         let drop_tombstones = merge_drops_tombstones(&self.manifest.segments, &plan.indices);
         let _published = self.publication.publishing();
@@ -2472,7 +2688,7 @@ impl TableStore {
             .iter()
             .map(|index| self.manifest.segments[*index].clone())
             .collect::<Vec<_>>();
-        let mut inputs = MergeInputs::new(&self.directory, &self.schema, input_metas)?;
+        let mut inputs = MergeInputs::new(&self.directory, &self.schema, input_metas, None)?;
 
         let mut next_manifest = self.manifest.as_ref().clone();
         next_manifest.layer_index = LayerIndexSlot::default();
@@ -2530,7 +2746,7 @@ impl TableStore {
                 buffered_bytes = 0;
             }
             was_inside = inside;
-            let drops = if window.is_some() {
+            let drops = if window.is_some_and(|window| window.folds) {
                 inside
             } else {
                 drop_tombstones
@@ -2609,26 +2825,38 @@ impl TableStore {
     ///
     /// Returns an error when an eligible obsolete file cannot be removed.
     pub fn reclaim_obsolete_segments(&mut self) -> Result<usize, StoreError> {
+        if self.retired.is_empty() {
+            return Ok(0);
+        }
         let published = self.publication.publishing();
+        let retired = std::mem::take(&mut self.retired);
         let mut reclaimed = 0;
         let mut retained = Vec::new();
         // A reader that opened the table from its files holds a manifest of
         // its own, which this writer's retired generations know nothing of:
-        // the files it names are pinned through the registry instead.
+        // the files it names are pinned through the registry instead. One
+        // merge may retire thousands of files, so each manifest is walked
+        // once and not once a file.
         let pinned = pinned_manifests(&self.directory);
+        let still_named = {
+            let retired_names = retired
+                .iter()
+                .flat_map(|generation| &generation.paths)
+                .filter_map(|path| path.file_name()?.to_str())
+                .collect::<std::collections::HashSet<_>>();
+            pinned
+                .iter()
+                .flat_map(|manifest| &manifest.segments)
+                .map(|segment| segment.file_name.as_str())
+                .filter(|name| retired_names.contains(name))
+                .collect::<std::collections::HashSet<_>>()
+        };
         let read_elsewhere = |path: &PathBuf| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    pinned.iter().any(|manifest| {
-                        manifest
-                            .segments
-                            .iter()
-                            .any(|segment| segment.file_name == name)
-                    })
-                })
+                .is_some_and(|name| still_named.contains(name))
         };
-        for generation in self.retired.drain(..) {
+        for generation in retired {
             if generation.readers.upgrade().is_some() || generation.paths.iter().any(read_elsewhere)
             {
                 retained.push(generation);
@@ -2647,6 +2875,7 @@ impl TableStore {
                         ));
                     }
                 }
+                crash_point("store.reclaim.after_delete")?;
             }
         }
         self.retired = retained;
@@ -2741,11 +2970,30 @@ impl TableStore {
         if self.manifest.segments.len() < 2 {
             return Ok(None);
         }
+        // Another try after a failure is not due yet, or the merges running
+        // now leave next to nothing to open: asked again once they are done.
+        let most_open = self.most_open();
+        if most_open < merge_inputs::FEWEST_OPEN {
+            return Ok(None);
+        }
+        // The merges below weigh each segment against all the others. A table
+        // with a large pile that lies deeper than one merge may hold open gets
+        // fewer of them first.
+        let weights = self.weights();
+        let everything = (0..weights.len()).collect::<Vec<_>>();
+        if self.open_for(&everything).inputs > most_open
+            && let Some(indices) = pile::oldest_small_run(
+                &self.manifest.segments,
+                &weights,
+                most_open,
+                2 * pile::BACKLOG_FILES,
+            )
+        {
+            return self.plan_of_pile(indices).map(Some);
+        }
         let mut candidates = Vec::with_capacity(self.manifest.segments.len());
         for (index, meta) in self.manifest.segments.iter().enumerate() {
-            let size = std::fs::metadata(self.directory.join(&meta.file_name))
-                .map_err(|error| StoreError::io("inspect segment for compaction", error))?
-                .len();
+            let size = self.segment_length(meta)?;
             candidates.push(CompactionCandidate {
                 index,
                 size,
@@ -2767,6 +3015,7 @@ impl TableStore {
                 if !self.admits_window(&selected)
                     || !ranges_overlap(&selected)
                     || splits_a_layer(&selected, &candidates)
+                    || waits_for_a_fold(&selected, &candidates)
                 {
                     continue;
                 }
@@ -2796,50 +3045,9 @@ impl TableStore {
                 return Ok(Some(plan_for(&selected)));
             }
         }
-        // No full-width window qualified. An overlapping pair still earns
-        // its rewrite, and it is the shape a table takes right after a
-        // flush: one large base and one small tail covering the rows that
-        // changed. The size tier deliberately refuses that pairing, since
-        // rewriting a base to absorb a tail a hundredth its size is poor
-        // value when the only prize is fewer files. Overlap is the case
-        // where the prize is the scan, so the tier does not apply - the
-        // per-pass row budget still does, so one pass stays bounded.
         candidates.sort_by(|left, right| left.minimum.cmp(&right.minimum));
-        for window in candidates.windows(2) {
-            let selected = window.iter().collect::<Vec<_>>();
-            if !ranges_overlap(&selected) {
-                continue;
-            }
-            let rows = selected
-                .iter()
-                .map(|candidate| candidate.row_count)
-                .sum::<u64>();
-            if rows <= self.options.max_compaction_input_rows {
-                let cluster = self.overlap_cluster(&candidates, selected);
-                // A cluster the budget cannot take whole is folded a key
-                // range at a time rather than a few of its segments at a
-                // time.
-                if splits_a_layer(&cluster, &candidates) {
-                    if let Some(plan) = self.windowed_plan(&candidates, &cluster) {
-                        return Ok(Some(plan));
-                    }
-                    // No key range of the cluster can be folded within the
-                    // budget: the changes alone outweigh it, or the cluster
-                    // has no bases left to fold a range between. Merging
-                    // the pair instead folds a base into some of what lies
-                    // over it and keeps the deletes for the rest, so the
-                    // output is no base any more; a few such passes leave a
-                    // cluster nothing can fold, read row by row, taking
-                    // one segment per pass while flushes add several. The
-                    // whole cluster is merged, past the budget: its deletes
-                    // go, its output is bases again, and the table is
-                    // behind until it is done.
-                    let mut plan = plan_for(&reached_by(&candidates, &cluster));
-                    plan.catching_up = true;
-                    return Ok(Some(plan));
-                }
-                return Ok(Some(plan_for(&cluster)));
-            }
+        if let Some(plan) = self.overlap_plan(&candidates) {
+            return Ok(Some(plan));
         }
         // A segment no other reaches that still carries deletes (or a key
         // twice) is what a windowed merge leaves of the changes that fell
@@ -2856,15 +3064,15 @@ impl TableStore {
             return Ok(Some(plan_for(&[lone])));
         }
         // Nothing overlaps, so no merge would collapse a row version. Merging
-        // still pays for itself once the manifest holds many files: every scan
-        // opens and prunes each one. Take neighbours in key order so the
-        // output stays disjoint from everything it did not consume, which is
-        // what keeps SMA value pruning eligible.
-        if self.manifest.segments.len() < self.options.compaction_file_pressure {
-            return Ok(None);
-        }
-        candidates.sort_by(|left, right| left.minimum.cmp(&right.minimum));
-        Ok(self.fewer_files_plan(&candidates))
+        // still pays for itself once the manifest holds many files.
+        pile::neighbours(
+            &self.manifest.segments,
+            &weights,
+            self.options.compaction_fan_in,
+            self.options.compaction_file_pressure,
+        )
+        .map(|indices| self.plan_of_pile(indices))
+        .transpose()
     }
 
     /// The planned merge in the order reads resolve ties by.
@@ -2885,87 +3093,519 @@ impl TableStore {
         let planned = plan.indices.len();
         widen_for_ties(&self.manifest.segments, &mut plan.indices);
         if plan.indices.len() > planned {
-            let mut rows = 0_u64;
-            plan.debt_bytes = 0;
-            for index in &plan.indices {
-                let meta = &self.manifest.segments[*index];
-                rows = rows.saturating_add(meta.row_count);
-                plan.debt_bytes = plan.debt_bytes.saturating_add(
-                    std::fs::metadata(self.directory.join(&meta.file_name))
-                        .map_err(|error| StoreError::io("inspect segment for compaction", error))?
-                        .len(),
-                );
-            }
-            plan.catching_up |= rows > self.options.max_compaction_input_rows;
+            self.weigh(&mut plan)?;
+            plan.catching_up |=
+                self.rows_of(&plan.indices) > self.options.max_compaction_input_rows;
         }
+        Ok(self.cut_to_fit(&mut plan)?.then_some(plan))
+    }
+
+    /// How large each segment is, as merges for fewer files see it. What the
+    /// process does not know is read from the files, a part of them per plan:
+    /// a table of very many files is not asked for all at once, and those left
+    /// are not merged until they are.
+    fn weights(&self) -> Vec<Weight> {
+        let part = |of: usize, whole: usize| {
+            let share = u128::from(pile::FULL) * of as u128 / whole.max(1) as u128;
+            u64::try_from(share).unwrap_or(u64::MAX).min(pile::FULL)
+        };
+        let most_rows = usize::try_from(self.options.max_compaction_rows).unwrap_or(usize::MAX);
+        let most_bytes = self.options.max_compaction_output_bytes;
+        let row = segment::row_bytes_at_least(&self.schema);
+        let (mut asked, mut reads) = (0, 0);
+        self.manifest
+            .segments
+            .iter()
+            .map(|meta| {
+                let by_rows = part(
+                    usize::try_from(meta.row_count).unwrap_or(usize::MAX),
+                    most_rows,
+                );
+                let at_least = usize::try_from(meta.row_count)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(row);
+                let decoded = match meta.known_decoded() {
+                    Some(known) => known,
+                    // Large by its rows, or by what so many take when every
+                    // text in them is empty: nothing here has to know more.
+                    None if by_rows.max(part(at_least, most_bytes)) > pile::FULL / 2 => {
+                        return Weight::UNKNOWN;
+                    }
+                    None if asked == ASKED_PER_PLAN || reads >= READS_PER_PLAN => {
+                        return Weight::UNKNOWN;
+                    }
+                    None => {
+                        asked += 1;
+                        // One that cannot be read is left alone, and keeps
+                        // no other from being merged.
+                        match meta.decoded(&self.directory, &self.schema) {
+                            Ok((decoded, took)) => {
+                                reads += took;
+                                decoded
+                            }
+                            Err(_) => return Weight::UNKNOWN,
+                        }
+                    }
+                };
+                Weight {
+                    of_output: by_rows.max(part(decoded.rows, most_bytes)).max(1),
+                    block: decoded.block,
+                }
+            })
+            .collect()
+    }
+
+    /// The most inputs of one of this table's merges that may be open at one
+    /// key: what it may have of descriptors and buffers, less after a merge
+    /// that ran out of them. Zero while none is to be planned.
+    fn most_open(&self) -> usize {
+        pile::open_after_failures(&self.directory).map_or(0, |open| {
+            merge_inputs::most_open(self.schema.columns().len()).min(open)
+        })
+    }
+
+    /// What a merge of `indices` holds open at one key.
+    fn open_for(&self, indices: &[usize]) -> Open {
+        // Every input's size is known before a merge starts; until then the
+        // depth is what is asked for.
+        let block =
+            |meta: &segment::SegmentMeta| meta.known_decoded().map_or(0, |known| known.block);
+        merge_inputs::deepest_overlap(indices.iter().map(|index| {
+            let meta = &self.manifest.segments[*index];
+            (meta, block(meta))
+        }))
+    }
+
+    fn rows_of(&self, indices: &[usize]) -> u64 {
+        indices
+            .iter()
+            .map(|index| self.manifest.segments[*index].row_count)
+            .sum()
+    }
+
+    fn weigh(&self, plan: &mut CompactionPlan) -> Result<(), StoreError> {
+        plan.debt_bytes = 0;
+        for index in &plan.indices {
+            plan.debt_bytes = plan
+                .debt_bytes
+                .saturating_add(self.segment_length(&self.manifest.segments[*index])?);
+        }
+        plan.open = self.open_for(&plan.indices);
+        Ok(())
+    }
+
+    /// Cuts a plan down to what one merge may hold open at one key, in inputs
+    /// and in bytes of their blocks. What is left out is merged by a later
+    /// pass, over fewer layers than this one.
+    ///
+    /// The cut goes through the changes only. Bases of a window stay out of it:
+    /// merged with some of the changes over them they would be a change
+    /// themselves. A window over one layer of changes is never cut.
+    ///
+    /// A base stays one: the merge closes its outputs where one it leaves out
+    /// begins that is newer than some of them.
+    ///
+    /// Answers whether there is a merge left to run.
+    fn cut_to_fit(&self, plan: &mut CompactionPlan) -> Result<bool, StoreError> {
+        let segments = &self.manifest.segments;
+        // A merge with a thread of its own reads the sizes not known yet
+        // there, beside other merges and with an eye on a stop. One that
+        // cannot be read fails the merge, which says so.
+        // After one that ended as too large they are read here: what it learned
+        // goes when the manifest is let go of.
+        if !self.options.background_compaction || pile::was_too_large(&self.directory) {
+            for index in &plan.indices {
+                let _ = segments[*index].decoded(&self.directory, &self.schema);
+            }
+        }
+        self.weigh(plan)?;
+        let most_open = self.most_open().max(merge_inputs::FEWEST_OPEN);
+        if plan.open.inputs <= most_open && plan.open.decoded <= decoded_of_one() {
+            return Ok(true);
+        }
+        // What an older build wrote in blocks as large as all a merge may hold
+        // comes first, whatever it is and whatever lies over it: written again
+        // on its own it has small ones for good, and from then on more layers
+        // fit than flushes come between two merges.
+        let undivided = self.undivided(&plan.indices)?;
+        if !undivided.is_empty() {
+            *plan = CompactionPlan {
+                indices: undivided,
+                divides: true,
+                ..CompactionPlan::default()
+            };
+            self.weigh(plan)?;
+            plan.open.inputs = 1;
+            return Ok(true);
+        }
+        if plan.window.is_none() {
+            // Asked only here: a cluster may hold tens of thousands.
+            let is_base = |index: &usize| pile::is_base(segments, *index);
+            plan.bases = plan.indices.iter().copied().filter(is_base).collect();
+        }
+        let changes = plan
+            .indices
+            .iter()
+            .copied()
+            .filter(|index| !plan.bases.contains(index))
+            .collect::<Vec<_>>();
+        if self.open_for(&changes).inputs < 2 {
+            // One layer of changes over bases side by side.
+            return Ok(true);
+        }
+        // A fold goes on with its oldest changes when these hold half of the
+        // rows to fold. A few of many are merged with each other first, or
+        // the bases would be written again for little: unless that would cut
+        // the changes at every base folded before, into as many files or
+        // more. A table that gets new changes between any two merges would
+        // merge those for ever and never fold.
+        let oldest = self.oldest_changes(&plan.bases, &changes, most_open);
+        let half = self.rows_of(&changes) / 2;
+        let enough = oldest
+            .as_ref()
+            .is_some_and(|oldest| self.rows_of(oldest) >= half);
+        let merged = if enough {
+            None
+        } else {
+            self.layers_that_fit(&changes, most_open)
+        };
+        let clean = merged
+            .as_ref()
+            .is_some_and(|taken| self.bases_beside(taken).is_empty());
+        if let Some(oldest) = oldest
+            && !clean
+        {
+            plan.indices = [&plan.bases[..], &oldest].concat();
+            plan.indices.sort_unstable();
+            let last = plan.indices.last().copied();
+            if let Some(window) = &mut plan.window {
+                window.left_out = left_out_of(segments, plan.beside.clone(), last);
+            }
+            self.weigh(plan)?;
+            return Ok(true);
+        }
+        let Some(taken) = merged else {
+            return Ok(false);
+        };
+        // Not every segment that reaches the range is an input any more, so
+        // nothing is folded and no delete is dropped for the range's sake.
+        let left_out = self.bases_beside(&taken);
+        plan.window = (!left_out.is_empty()).then(|| MergeWindow {
+            folds: false,
+            low: None,
+            high: None,
+            left_out: left_out_of(segments, left_out, taken.last().copied()),
+        });
+        plan.indices = taken;
+        plan.bases = Vec::new();
+        plan.beside = Vec::new();
+        plan.catching_up = false;
+        self.weigh(plan)?;
+        Ok(true)
+    }
+
+    /// Those of `indices` an older build wrote in blocks this one would divide,
+    /// as many as [`DIVIDED_AT_ONCE`] of files hold and at least one.
+    fn undivided(&self, indices: &[usize]) -> Result<Vec<usize>, StoreError> {
+        let mut bytes = 0_u64;
+        let mut chosen = Vec::new();
+        for index in indices {
+            let meta = &self.manifest.segments[*index];
+            let known = meta.known_decoded();
+            if known.is_none_or(|known| !known.undivided(self.options.block_rows)) {
+                continue;
+            }
+            bytes = bytes.saturating_add(self.segment_length(meta)?);
+            if !chosen.is_empty() && bytes > DIVIDED_AT_ONCE {
+                break;
+            }
+            chosen.push(*index);
+        }
+        Ok(chosen)
+    }
+
+    /// Of `changes` over `bases`, the oldest: as many as one merge may hold
+    /// open with the bases, or one layer. What stays lies over all that is written,
+    /// so what was a base is one again. `None` without bases, or when what
+    /// is older and what is newer cannot be told apart.
+    fn oldest_changes(
+        &self,
+        bases: &[usize],
+        changes: &[usize],
+        most_open: usize,
+    ) -> Option<Vec<usize>> {
+        let segments = &self.manifest.segments;
+        if bases.is_empty() {
+            return None;
+        }
+        let mut by_age = changes.to_vec();
+        by_age.sort_by_key(|index| {
+            let change = &segments[*index];
+            (change.min_version, change.max_version, *index)
+        });
+        (1..by_age.len()).rev().find_map(|count| {
+            let (oldest, newer) = by_age.split_at(count);
+            let mut taken = [bases, oldest].concat();
+            taken.sort_unstable();
+            let open = self.open_for(&taken);
+            let few = open.inputs <= most_open && open.decoded <= decoded_of_one();
+            // Side by side they would be written again as they are.
+            if open.inputs < 2 || !(few || open.inputs == 2) {
+                return None;
+            }
+            let inside = || taken.iter().map(|index| &segments[*index]);
+            let low = inside().map(|input| &input.min_key).min();
+            let high = inside().map(|input| &input.max_key).max();
+            let newest = inside().map(|input| input.max_version).max()?;
+            let stay_over = newer.iter().all(|index| {
+                let over = &segments[*index];
+                Some(&over.max_key) < low
+                    || Some(&over.min_key) > high
+                    || over.min_version > newest
+                    || (over.min_version == newest && Some(index) > taken.last())
+            });
+            (stay_over && passed_by(segments, &taken).is_empty()).then(|| oldest.to_vec())
+        })
+    }
+
+    /// The bases that a merge of `taken` alone would leave under some of its
+    /// rows only. Small ones do not count: they are merged away before long.
+    fn bases_beside(&self, taken: &[usize]) -> Vec<usize> {
+        let segments = &self.manifest.segments;
+        let rows = self.options.max_compaction_rows;
+        let bytes = self.options.max_compaction_output_bytes;
+        pile::bases_in_the_way(segments, taken, |index| {
+            let known = segments[index].known_decoded();
+            segments[index].row_count.saturating_mul(2) > rows
+                || known.is_none_or(|known| known.rows.saturating_mul(2) > bytes)
+        })
+    }
+
+    /// Of `indices`, neighbours that one merge may hold open. Segments side by
+    /// side in key order are one layer, as a merge or a copy of the table
+    /// wrote them, and are taken whole: half a layer would leave its output
+    /// across the rest. Of the layers next to one another that fit, those that
+    /// write the fewest rows for each layer that is gone after it, so layers
+    /// of one size are merged with each other, and a row is written again as
+    /// often as their number can be halved. Two layers when no more fit,
+    /// whatever they hold.
+    ///
+    /// Never a merge that would carry a row past one of the same version, as
+    /// it would past a base left out: `None` when there is no other. One that
+    /// leaves every base a base comes first, if a cheap one does.
+    fn layers_that_fit(&self, indices: &[usize], most_open: usize) -> Option<Vec<usize>> {
+        let segments = &self.manifest.segments;
+        // Where each layer starts, and the largest block in it.
+        let mut layers: Vec<(usize, usize)> = Vec::new();
+        for (at, index) in indices.iter().enumerate() {
+            let block = segments[*index]
+                .known_decoded()
+                .map_or(0, |known| known.block);
+            match layers.last_mut() {
+                Some((_, largest))
+                    if segments[indices[at - 1]].max_key < segments[*index].min_key =>
+                {
+                    *largest = block.max(*largest);
+                }
+                _ => layers.push((at, block)),
+            }
+        }
+        let run = |first: usize, end: usize| {
+            let end = layers.get(end).map_or(indices.len(), |(at, _)| *at);
+            &indices[layers[first].0..end]
+        };
+        let mut offers = Vec::new();
+        for first in 0..layers.len().saturating_sub(1) {
+            let mut held = 0_usize;
+            let fit = layers[first..]
+                .iter()
+                .take(most_open)
+                .take_while(|(_, block)| {
+                    held = held.saturating_add(*block);
+                    held <= decoded_of_one()
+                })
+                .count();
+            let mut offer = |end: usize, fewer: bool| {
+                let taken = run(first, end);
+                let depth = self.open_for(taken).inputs;
+                if depth > 1 {
+                    let gone = u64::try_from(depth - 1).unwrap_or(u64::MAX);
+                    offers.push((fewer, self.rows_of(taken) / gone, taken));
+                }
+                depth > 1
+            };
+            // As far as it takes to reach two that overlap. Half as many, and
+            // so on, are for when none of these will do.
+            let mut end = first + fit.max(2);
+            while end <= layers.len() && !offer(end, false) {
+                end += 1;
+            }
+            let mut fewer = fit / 2;
+            while fewer >= 2 && offer(first + fewer, true) {
+                fewer /= 2;
+            }
+        }
+        offers.sort_unstable();
+        let mut tieless = offers
+            .iter()
+            .filter(|(_, _, taken)| passed_by(segments, taken).is_empty());
+        let cheapest = tieless.next()?;
+        std::iter::once(cheapest)
+            .chain(tieless.take(OFFERS_WEIGHED))
+            .take_while(|(fewer, _, _)| *fewer == cheapest.0)
+            .find(|(_, _, taken)| self.bases_beside(taken).is_empty())
+            .or(Some(cheapest))
+            .map(|(_, _, taken)| taken.to_vec())
+    }
+
+    /// The merge for this table's pile (rule 4 of
+    /// `docs/design/merge-planning.md`), or `None` when it has none.
+    fn pile_plan(&self) -> Result<Option<CompactionPlan>, StoreError> {
+        // Asked of every table every cycle, so what costs nothing comes first.
+        let segments = &self.manifest.segments;
+        if segments.len() <= pile::BACKLOG_FILES {
+            return Ok(None);
+        }
+        let most_open = self.most_open();
+        if most_open < merge_inputs::FEWEST_OPEN {
+            return Ok(None);
+        }
+        let weights = self.weights();
+        let small = weights.iter().filter(|weight| weight.is_small()).count();
+        if small <= pile::BACKLOG_FILES {
+            return Ok(None);
+        }
+        if let Some(indices) = pile::neighbours(
+            segments,
+            &weights,
+            self.options.compaction_fan_in,
+            self.options.compaction_file_pressure,
+        ) && indices.len() > pile::BACKLOG_FILES
+        {
+            let open = self.open_for(&indices);
+            if open.inputs <= most_open && open.decoded <= decoded_of_one() {
+                let mut plan = self.plan_of_pile(indices)?;
+                plan.waiting = small;
+                return Ok(Some(plan));
+            }
+        }
+        let Some(indices) =
+            pile::oldest_small_run(segments, &weights, most_open, pile::BACKLOG_FILES)
+        else {
+            return Ok(None);
+        };
+        let mut plan = self.plan_of_pile(indices)?;
+        plan.waiting = small;
         Ok(Some(plan))
     }
 
-    /// A merge of neighbours in key order, taken for fewer files alone:
-    /// nothing in `candidates`, sorted by key, overlaps.
-    fn fewer_files_plan(&self, candidates: &[CompactionCandidate]) -> Option<CompactionPlan> {
-        // A merge writes its rows back in chunks of a bounded size, so
-        // neighbours that already fill their chunks come back out as the
-        // same files: a table of them was merged again on every pass,
-        // forever, for nothing. Only a merge that leaves fewer files than
-        // it took is worth its rewrite here, where fewer files is the
-        // whole prize; and a segment already a full chunk is left alone.
-        let chunk_rows = candidates
-            .first()
-            .and_then(|candidate| self.merge_chunk_rows(candidate.index));
-        for window in candidates.windows(self.options.compaction_fan_in) {
-            let selected = window.iter().collect::<Vec<_>>();
-            if !self.admits_window(&selected) {
-                continue;
-            }
-            if let Some(chunk_rows) = chunk_rows {
-                // A margin, since rows of one table are not all one size.
-                let full = chunk_rows.saturating_sub(chunk_rows / 10).max(1);
-                let rows = selected
-                    .iter()
-                    .map(|candidate| candidate.row_count)
-                    .sum::<u64>();
-                let fewer = u64::try_from(selected.len().saturating_sub(1)).unwrap_or(u64::MAX);
-                if selected.iter().any(|candidate| candidate.row_count >= full)
-                    || rows > fewer.saturating_mul(full)
-                {
-                    continue;
-                }
-            }
-            return Some(plan_for(&selected));
-        }
-        None
+    fn plan_of_pile(&self, indices: Vec<usize>) -> Result<CompactionPlan, StoreError> {
+        let mut plan = CompactionPlan {
+            indices,
+            for_fewer_files: true,
+            ..CompactionPlan::default()
+        };
+        self.weigh(&mut plan)?;
+        Ok(plan)
     }
 
-    /// Rows one output chunk of a merge of this table holds, estimated
-    /// from the first rows of the segment at `index`: the merge closes a
-    /// chunk at a row count or at a size in memory, whichever comes first.
-    /// `None` when the segment cannot be read, which leaves the planner as
-    /// it was without the estimate.
-    fn merge_chunk_rows(&self, index: usize) -> Option<u64> {
-        const SAMPLED_ROWS: usize = 256;
-        let meta = self.manifest.segments.get(index)?;
-        let mut stream =
-            segment::SegmentRowStream::open(&self.directory, meta, &self.schema).ok()?;
-        let mut bytes = 0_usize;
-        let mut rows = 0_usize;
-        while rows < SAMPLED_ROWS {
-            let Ok(Some(row)) = stream.next_row() else {
-                break;
-            };
-            bytes = bytes.saturating_add(row.estimated_bytes());
-            rows += 1;
+    /// Logs a background rewrite that failed and has the next merge planned
+    /// with that in mind. One that was asked to yield did not fail.
+    fn note_failed_rewrite(
+        &mut self,
+        error: &StoreError,
+        inputs: usize,
+        depth: usize,
+        upgrade: bool,
+    ) {
+        self.last_background_error = Some(error.to_string());
+        let source = match error {
+            StoreError::Io { source, .. } => Some(source),
+            _ => None,
+        };
+        if source.is_some_and(|source| source.kind() == std::io::ErrorKind::Interrupted) {
+            return;
         }
-        if rows == 0 || bytes == 0 {
-            return None;
+        if upgrade {
+            pintail_log::log_debug!(
+                "pintail store table {} could not upgrade {inputs} segments: {error}",
+                self.directory.display()
+            );
+            pile::note_failure(&self.directory, depth, false);
+            return;
         }
-        let by_size = self.options.max_compaction_output_bytes / (bytes / rows).max(1);
-        Some(
-            u64::try_from(by_size)
-                .unwrap_or(u64::MAX)
-                .min(self.options.max_compaction_rows)
-                .max(1),
-        )
+        // ENOMEM, ENFILE and EMFILE.
+        let resources = source
+            .and_then(std::io::Error::raw_os_error)
+            .is_some_and(|code| matches!(code, 12 | 23 | 24));
+        pile::note_failure(&self.directory, depth, resources);
+        pintail_log::log_error!(
+            "pintail store table {} could not merge {inputs} of {} segments and goes on answering \
+             from them: {error}",
+            self.directory.display(),
+            self.manifest.segments.len()
+        );
+    }
+
+    /// The length of a segment's file, asked of the file system only when
+    /// this process has neither verified nor written it.
+    fn segment_length(&self, meta: &segment::SegmentMeta) -> Result<u64, StoreError> {
+        if let Some(length) = meta.known_length() {
+            return Ok(length);
+        }
+        std::fs::metadata(self.directory.join(&meta.file_name))
+            .map(|metadata| metadata.len())
+            .map_err(|error| StoreError::io("inspect segment for compaction", error))
+    }
+
+    /// The merge of the first segments that overlap, of `candidates` in key
+    /// order.
+    fn overlap_plan(&self, candidates: &[CompactionCandidate]) -> Option<CompactionPlan> {
+        // No full-width window qualified. An overlapping pair still earns
+        // its rewrite, and it is the shape a table takes right after a
+        // flush: one large base and one small tail covering the rows that
+        // changed. The size tier deliberately refuses that pairing, since
+        // rewriting a base to absorb a tail a hundredth its size is poor
+        // value when the only prize is fewer files. Overlap is the case
+        // where the prize is the scan, so the tier does not apply - the
+        // per-pass row budget still does, so one pass stays bounded.
+        for window in candidates.windows(2) {
+            let selected = window.iter().collect::<Vec<_>>();
+            if !ranges_overlap(&selected) {
+                continue;
+            }
+            let rows = selected
+                .iter()
+                .map(|candidate| candidate.row_count)
+                .sum::<u64>();
+            if rows <= self.options.max_compaction_input_rows {
+                let cluster = self.overlap_cluster(candidates, selected);
+                // A cluster the budget cannot take whole is folded a key
+                // range at a time rather than a few of its segments at a
+                // time.
+                if splits_a_layer(&cluster, candidates) {
+                    if let Some(plan) = self.windowed_plan(candidates, &cluster) {
+                        return Some(plan);
+                    }
+                    // No key range of the cluster can be folded within the
+                    // budget: the changes alone outweigh it, or the cluster
+                    // has no bases left to fold a range between. Merging
+                    // the pair instead folds a base into some of what lies
+                    // over it and keeps the deletes for the rest, so the
+                    // output is no base any more; a few such passes leave a
+                    // cluster nothing can fold, read row by row, taking
+                    // one segment per pass while flushes add several. The
+                    // whole cluster is merged, past the budget: its deletes
+                    // go, its output is bases again, and the table is
+                    // behind until it is done.
+                    let mut plan = plan_for(&reached_by(candidates, &cluster));
+                    plan.catching_up = true;
+                    return Some(plan);
+                }
+                return Some(plan_for(&cluster));
+            }
+        }
+        None
     }
 
     /// Grows an overlapping pair to every segment its key span reaches, while
@@ -2979,6 +3619,10 @@ impl TableStore {
         candidates: &'a [CompactionCandidate],
         pair: Vec<&'a CompactionCandidate>,
     ) -> Vec<&'a CompactionCandidate> {
+        let mut chosen = pair
+            .iter()
+            .map(|candidate| candidate.index)
+            .collect::<std::collections::HashSet<_>>();
         let mut selected = pair;
         loop {
             let (Some(low), Some(high)) = (
@@ -2992,9 +3636,7 @@ impl TableStore {
                 .filter(|candidate| {
                     candidate.minimum <= *high
                         && candidate.maximum >= *low
-                        && !selected
-                            .iter()
-                            .any(|chosen| chosen.index == candidate.index)
+                        && !chosen.contains(&candidate.index)
                 })
                 .collect::<Vec<_>>();
             if reached.is_empty() {
@@ -3008,6 +3650,7 @@ impl TableStore {
             if rows > self.options.max_compaction_input_rows {
                 return selected;
             }
+            chosen.extend(reached.iter().map(|candidate| candidate.index));
             selected.extend(reached);
         }
     }
@@ -3035,7 +3678,10 @@ impl TableStore {
             let under_everything = cluster.iter().all(|other| {
                 other.index == candidate.index
                     || !other.overlaps(candidate)
-                    || other.min_version >= candidate.max_version
+                    || other.min_version > candidate.max_version
+                    // Of one version the row further on counts.
+                    || (other.min_version == candidate.max_version
+                        && other.index > candidate.index)
             });
             if candidate.unique_keys
                 && under_everything
@@ -3109,13 +3755,15 @@ impl TableStore {
         if !closed || (low.is_none() && high.is_none()) {
             return None;
         }
-        let left_out = bases[..first]
-            .iter()
-            .chain(&bases[end..])
-            .map(|base| (base.minimum.clone(), base.maximum.clone(), base.max_version))
-            .collect();
+        let beside = bases[..first].iter().chain(&bases[end..]);
+        let beside = beside.map(|base| base.index).collect::<Vec<_>>();
+        let last = selected.iter().map(|member| member.index).max();
+        let left_out = left_out_of(&self.manifest.segments, beside.clone(), last);
         let mut plan = plan_for(&selected);
+        plan.bases = bases[first..end].iter().map(|base| base.index).collect();
+        plan.beside = beside;
         plan.window = Some(MergeWindow {
+            folds: true,
             low,
             high,
             left_out,
@@ -3155,10 +3803,18 @@ fn passed_by(segments: &[segment::SegmentMeta], selected: &[usize]) -> Vec<usize
     let Some(last) = selected.last() else {
         return Vec::new();
     };
+    let inputs = || selected.iter().map(|index| &segments[*index]);
+    let low = inputs().map(|meta| &meta.min_key).min();
+    let high = inputs().map(|meta| &meta.max_key).max();
     (selected[0]..*last)
         .filter(|index| selected.binary_search(index).is_err())
         .filter(|index| {
             let between = &segments[*index];
+            // Thousands of inputs of a table of many more: a segment outside
+            // all their keys is not compared with each.
+            if low > Some(&between.max_key) || high < Some(&between.min_key) {
+                return false;
+            }
             selected
                 .iter()
                 .take_while(|earlier| *earlier < index)
@@ -3209,8 +3865,7 @@ fn plan_for(window: &[&CompactionCandidate]) -> CompactionPlan {
     CompactionPlan {
         indices: window.iter().map(|candidate| candidate.index).collect(),
         debt_bytes: window.iter().map(|candidate| candidate.size).sum(),
-        window: None,
-        catching_up: false,
+        ..CompactionPlan::default()
     }
 }
 
@@ -3221,19 +3876,38 @@ fn reached_by<'a>(
     seed: &[&'a CompactionCandidate],
 ) -> Vec<&'a CompactionCandidate> {
     let mut cluster = seed.to_vec();
+    let mut found = seed
+        .iter()
+        .map(|member| member.index)
+        .collect::<std::collections::HashSet<_>>();
     loop {
         let reached = candidates
             .iter()
             .filter(|candidate| {
-                !cluster.iter().any(|member| member.index == candidate.index)
+                !found.contains(&candidate.index)
                     && cluster.iter().any(|member| member.overlaps(candidate))
             })
             .collect::<Vec<_>>();
         if reached.is_empty() {
             return cluster;
         }
+        found.extend(reached.iter().map(|member| member.index));
         cluster.extend(reached);
     }
+}
+
+/// Whether changes at least as large as all of `selected` lie under it, over
+/// segments of their own: an earlier merge of changes that no fold has taken
+/// yet. Where more flushes come between two merges of a table than one tier
+/// takes, another merge of the newest of them would come first every time,
+/// and nothing would ever be folded.
+fn waits_for_a_fold(selected: &[&CompactionCandidate], candidates: &[CompactionCandidate]) -> bool {
+    let rows = selected.iter().map(|member| member.row_count).sum::<u64>();
+    candidates.iter().any(|changes| {
+        changes.row_count >= rows
+            && selected.iter().any(|over| over.lies_over(changes))
+            && candidates.iter().any(|under| changes.lies_over(under))
+    })
 }
 
 /// Whether merging `selected` would fold a segment into only some of the
@@ -3243,18 +3917,22 @@ fn reached_by<'a>(
 /// left out - neither a base nor wholly newer than one - and a scan can no
 /// longer tell the changes from what they changed.
 fn splits_a_layer(selected: &[&CompactionCandidate], candidates: &[CompactionCandidate]) -> bool {
-    let chosen = |candidate: &CompactionCandidate| {
-        selected
-            .iter()
-            .any(|member| member.index == candidate.index)
-    };
+    let chosen = selected
+        .iter()
+        .map(|member| member.index)
+        .collect::<std::collections::HashSet<_>>();
+    if chosen.len() == candidates.len() {
+        return false;
+    }
     selected.iter().any(|over| {
-        selected.iter().any(|under| {
-            over.lies_over(under)
-                && candidates
-                    .iter()
-                    .any(|left| !chosen(left) && over.lies_over(left) && !under.lies_over(left))
-        })
+        let left_out = candidates
+            .iter()
+            .filter(|left| over.lies_over(left) && !chosen.contains(&left.index))
+            .collect::<Vec<_>>();
+        !left_out.is_empty()
+            && selected.iter().any(|under| {
+                over.lies_over(under) && left_out.iter().any(|left| !under.lies_over(left))
+            })
     })
 }
 
@@ -3278,20 +3956,25 @@ impl CompactionCandidate {
     /// everything here is at least as new as everything there, some of it
     /// newer.
     fn lies_over(&self, other: &Self) -> bool {
-        self.overlaps(other)
-            && self.min_version >= other.max_version
+        // The versions first: they are cheaper to compare than keys.
+        self.min_version >= other.max_version
             && self.max_version > other.max_version
+            && self.overlaps(other)
     }
 }
 
 /// The key range a merge folds, and the bases left out on both sides of it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct MergeWindow {
+    /// Whether the merge folds the range at all. One that was cut only keeps
+    /// off the bases left out.
+    folds: bool,
     /// The first key of the range; `None` for a range that starts below all.
     low: Option<PrimaryKey>,
     /// The first key behind the range; `None` for one that ends above all.
     high: Option<PrimaryKey>,
-    /// In key order: the first and the last key, and the newest version.
+    /// In key order: the first and the last key, and the version from which
+    /// on a segment lies over it.
     left_out: Arc<[(PrimaryKey, PrimaryKey, u64)]>,
 }
 
@@ -3348,12 +4031,14 @@ impl OverBases {
     }
 }
 
+#[derive(Debug, Default)]
 struct CompactionPlan {
     indices: Vec<usize>,
     debt_bytes: u64,
     /// When set, the merge folds only this key range: there every selected
     /// segment's rows resolve to one per key and deletes are dropped, since
-    /// every segment that reaches the range is selected. Rows of the
+    /// every segment that reaches the range is selected, or lies over all
+    /// that are. Rows of the
     /// selected segments outside it are written through as they are - the
     /// newest version of a key, a delete kept - into segments of their own,
     /// so no output spans a boundary of the range.
@@ -3362,12 +4047,43 @@ struct CompactionPlan {
     /// smaller would bring the table's cluster back to bases: the table
     /// is behind, and the merge does not give way to statements.
     catching_up: bool,
+    /// The merge resolves nothing a read would have to: however many files
+    /// it takes, it gives way to statements.
+    for_fewer_files: bool,
+    /// Every input is written again on its own, in smaller blocks.
+    divides: bool,
+    /// The small files that wait in the pile it is of.
+    waiting: usize,
+    /// The bases a merge of one key range or of a whole cluster folds.
+    bases: Vec<usize>,
+    /// The bases of its cluster on both sides of the range.
+    beside: Vec<usize>,
+    /// What the merge holds open at one key.
+    open: Open,
+}
+
+/// The bases a merge leaves out, for its outputs to keep off.
+fn left_out_of(
+    segments: &[segment::SegmentMeta],
+    mut bases: Vec<usize>,
+    last_input: Option<usize>,
+) -> Arc<[(PrimaryKey, PrimaryKey, u64)]> {
+    bases.sort_by(|left, right| segments[*left].min_key.cmp(&segments[*right].min_key));
+    bases
+        .into_iter()
+        .map(|index| {
+            let base = &segments[index];
+            let from = pile::over_from(segments, index, last_input);
+            (base.min_key.clone(), base.max_key.clone(), from)
+        })
+        .collect()
 }
 
 /// Whether `key` lies inside a merge's window; every key does without one.
 fn in_merge_window(window: Option<&MergeWindow>, key: &PrimaryKey) -> bool {
     window.is_none_or(|window| {
-        window.low.as_ref().is_none_or(|low| key >= low)
+        window.folds
+            && window.low.as_ref().is_none_or(|low| key >= low)
             && window.high.as_ref().is_none_or(|high| key < high)
     })
 }
@@ -3441,6 +4157,60 @@ fn apply_latest(rows: &mut BTreeMap<PrimaryKey, StoredRow>, row: StoredRow) {
     }
 }
 
+/// The error of a merge whose thread ended without saying how.
+fn thread_ended() -> StoreError {
+    StoreError::FormatLimit("its thread ended without a result".to_owned())
+}
+
+/// Reads the sizes of `inputs` that nobody in this process knows yet, and
+/// answers what the merge holds open. A plan made without them that turns out
+/// too large ends here, before anything is written; the next one is cut.
+fn sizes_allow(
+    directory: &Path,
+    schema: &TableSchema,
+    options: StoreOptions,
+    inputs: &[segment::SegmentMeta],
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Open, StoreError> {
+    let mut undivided = false;
+    let mut sized = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(merge_yielded());
+        }
+        // One that cannot be read fails the merge, which says so.
+        let block = input.decoded(directory, schema).map_or(0, |(decoded, _)| {
+            undivided |= decoded.undivided(options.block_rows);
+            decoded.block
+        });
+        sized.push((input, block));
+    }
+    let open = merge_inputs::deepest_overlap(sized.into_iter());
+    if (open.inputs > 2 || undivided) && open.decoded > decoded_of_one() {
+        pile::note_too_large(directory);
+        pintail_log::log_info!(
+            "pintail store table {} starts no merge of {} segments: their blocks take {} bytes, \
+             in {} layers; the next one takes fewer",
+            directory.display(),
+            inputs.len(),
+            open.decoded,
+            open.inputs
+        );
+        return Err(merge_too_large());
+    }
+    Ok(open)
+}
+
+fn merge_too_large() -> StoreError {
+    StoreError::io(
+        "background merge",
+        std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "the inputs are larger than one merge may hold; planned again with their sizes",
+        ),
+    )
+}
+
 /// The error a merge ends with when it was asked to stop early.
 fn merge_yielded() -> StoreError {
     StoreError::io(
@@ -3468,7 +4238,7 @@ fn run_background_merge(
     yield_flag: &std::sync::atomic::AtomicBool,
     ticket: &mut crate::maintenance::MergeTicket,
 ) -> Result<Vec<segment::SegmentMeta>, StoreError> {
-    let mut inputs = MergeInputs::new(directory, schema, input_metas.to_vec())?;
+    let mut inputs = MergeInputs::new(directory, schema, input_metas.to_vec(), Some(yield_flag))?;
     let output_row_limit = usize::try_from(options.max_compaction_rows).unwrap_or(usize::MAX);
     let mut rows = Vec::with_capacity(output_row_limit.min(64 * 1024));
     let mut buffered_bytes = 0_usize;
@@ -3516,7 +4286,7 @@ fn run_background_merge(
             buffered_bytes = 0;
         }
         was_inside = inside;
-        let drops = if window.is_some() {
+        let drops = if window.is_some_and(|window| window.folds) {
             inside
         } else {
             drop_tombstones

@@ -260,8 +260,8 @@ fn disjoint_segments_consolidate_only_under_file_pressure() {
     let mut table = TableStore::open(directory.path(), schema(), pressured).expect("reopen");
     assert_eq!(
         table.compact().expect("pressured compact").input_segments(),
-        2,
-        "file pressure consolidates key-adjacent neighbours"
+        4,
+        "file pressure consolidates every key-adjacent neighbour an output holds"
     );
     assert_eq!(table.snapshot().scan().expect("scan after"), expected);
     assert_eq!(
@@ -269,7 +269,7 @@ fn disjoint_segments_consolidate_only_under_file_pressure() {
             .compaction_status()
             .expect("status after")
             .segment_count(),
-        3
+        1
     );
 }
 

@@ -231,6 +231,11 @@ impl Drop for UpgradeRunning {
     }
 }
 
+/// The rewrites of single segments running in this process.
+pub(crate) fn upgrades_running() -> usize {
+    UPGRADES_RUNNING.load(Ordering::Acquire)
+}
+
 /// Counts `segments` segments of `bytes` input bytes rewritten into the
 /// current format and published.
 pub(crate) fn segments_upgraded(segments: usize, bytes: u64) {

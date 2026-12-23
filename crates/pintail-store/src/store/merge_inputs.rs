@@ -9,11 +9,225 @@
 //! closed at its last row, so what is held follows how many segments overlap
 //! at one key rather than how many the merge takes.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use pintail_types::{PrimaryKey, StoredRow, TableSchema};
 
 use crate::{StoreError, segment};
+
+/// Inputs one merge may hold open at one key, however much there is of
+/// everything else: each key looks at every open input.
+const MOST_OPEN: usize = 256;
+/// Inputs below which a merge is not cut down any further.
+pub(super) const FEWEST_OPEN: usize = 4;
+/// The part of the process's descriptors one merge may take, and the part
+/// all of them may. Every database merges on its own, beside the
+/// connections, logs and scans of all.
+const DESCRIPTORS_OF_ONE: u64 = 8;
+const DESCRIPTORS_OF_ALL: u64 = 4;
+/// Bytes of read buffers one merge may hold, and all of them: one buffer
+/// for each column of each open input.
+const BUFFERS_OF_ONE: usize = 64 * 1024 * 1024;
+const BUFFERS_OF_ALL: usize = 128 * 1024 * 1024;
+const READ_BUFFER: usize = 8 * 1024;
+/// Bytes of decoded rows a merge may hold, and all merges: each open input
+/// holds one block of its rows, and a few hundred files of a whole block
+/// each would be gigabytes. Two inputs are merged whatever they hold, or
+/// a table of very wide rows would never be merged again.
+const DECODED_OF_ONE: usize = 256 * 1024 * 1024;
+
+/// What the blocks one merge holds open may take.
+pub(crate) fn decoded_of_one() -> usize {
+    #[cfg(test)]
+    if let Some(limit) =
+        std::num::NonZero::new(TEST_LIMIT.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return limit.get();
+    }
+    DECODED_OF_ONE
+}
+
+/// Lets a test with small rows reach the limit; zero leaves it alone.
+#[cfg(test)]
+pub(super) static TEST_LIMIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+const DECODED_OF_ALL: usize = 512 * 1024 * 1024;
+/// Key, version and delete flag, stored beside a table's own columns.
+const STORED_BESIDE: usize = 3;
+
+/// What the running merges may hold open together.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Taken {
+    inputs: usize,
+    buffers: usize,
+    decoded: usize,
+}
+
+static TAKEN: Mutex<Taken> = Mutex::new(Taken {
+    inputs: 0,
+    buffers: 0,
+    decoded: 0,
+});
+
+fn taken() -> MutexGuard<'static, Taken> {
+    TAKEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One merge's part of the descriptors and buffers, from its start until it
+/// ends.
+pub(super) struct OpenInputs(Taken);
+
+impl OpenInputs {
+    /// Takes what a merge needs that holds `open` of a table with `columns`
+    /// columns open at one key, or nothing at all when the merges running
+    /// leave less: a plan is made before this, and another database may have
+    /// made its own meanwhile. Two inputs of very large rows count as what
+    /// one merge may hold, so that none waits until there is no other.
+    pub(super) fn take(open: Open, columns: usize) -> Option<Self> {
+        let inputs = open.inputs;
+        let buffers = inputs.saturating_mul(buffers_of_input(columns));
+        let decoded = open.decoded.min(decoded_of_one());
+        let mut taken = taken();
+        let all = Taken {
+            inputs: taken.inputs.saturating_add(inputs),
+            buffers: taken.buffers.saturating_add(buffers),
+            decoded: taken.decoded.saturating_add(decoded),
+        };
+        if all.inputs > part(descriptor_limit(), DESCRIPTORS_OF_ALL)
+            || all.buffers > BUFFERS_OF_ALL
+            || all.decoded > DECODED_OF_ALL
+        {
+            return None;
+        }
+        *taken = all;
+        Some(Self(Taken {
+            inputs,
+            buffers,
+            decoded,
+        }))
+    }
+}
+
+#[cfg(test)]
+impl OpenInputs {
+    /// Takes all but `left` of what every merge together may hold open.
+    pub(super) fn leave(left: usize) -> Self {
+        let inputs = left_of_all() - left;
+        taken().inputs += inputs;
+        Self(Taken {
+            inputs,
+            ..Taken::default()
+        })
+    }
+}
+
+/// What all merges together may hold open, less what they do.
+#[cfg(test)]
+pub(super) fn left_of_all() -> usize {
+    part(descriptor_limit(), DESCRIPTORS_OF_ALL) - taken().inputs
+}
+
+#[cfg(test)]
+pub(super) fn decoded_left_of_all() -> usize {
+    DECODED_OF_ALL - taken().decoded
+}
+
+impl OpenInputs {
+    /// Gives back what was taken for blocks whose size was not known, once
+    /// it is.
+    pub(super) fn keep(&mut self, open: Open) {
+        let decoded = open.decoded.min(self.0.decoded);
+        taken().decoded -= self.0.decoded - decoded;
+        self.0.decoded = decoded;
+    }
+}
+
+impl Drop for OpenInputs {
+    fn drop(&mut self) {
+        let mut taken = taken();
+        taken.inputs -= self.0.inputs;
+        taken.buffers -= self.0.buffers;
+        taken.decoded -= self.0.decoded;
+    }
+}
+
+/// One of `of` equal parts of the process's descriptors.
+fn part(descriptors: u64, of: u64) -> usize {
+    usize::try_from(descriptors / of).unwrap_or(usize::MAX)
+}
+
+fn buffers_of_input(columns: usize) -> usize {
+    READ_BUFFER * (columns + STORED_BESIDE)
+}
+
+/// The process's limit of open files; what Docker gives by default where it
+/// cannot be asked.
+fn descriptor_limit() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::getrlimit(rustix::process::Resource::Nofile)
+            .current
+            .unwrap_or(u64::MAX)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        1024
+    }
+}
+
+/// How many inputs a merge of a table with `columns` columns may hold open
+/// at one key: of what one merge may have and of what the running ones
+/// leave, the smaller.
+pub(super) fn most_open(columns: usize) -> usize {
+    most_open_within(columns, descriptor_limit(), *taken())
+}
+
+fn most_open_within(columns: usize, descriptors: u64, taken: Taken) -> usize {
+    let by_descriptors = part(descriptors, DESCRIPTORS_OF_ONE)
+        .min(part(descriptors, DESCRIPTORS_OF_ALL).saturating_sub(taken.inputs));
+    let by_buffers = BUFFERS_OF_ONE.min(BUFFERS_OF_ALL.saturating_sub(taken.buffers))
+        / buffers_of_input(columns);
+    MOST_OPEN.min(by_descriptors).min(by_buffers)
+}
+
+/// What a merge holds open at one key: how many inputs, and the bytes of
+/// their decoded blocks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Open {
+    pub(super) inputs: usize,
+    pub(super) decoded: usize,
+}
+
+/// The most of `inputs` whose key ranges meet at one key, and the most bytes
+/// their blocks take there: each input comes with those of one of its own.
+pub(super) fn deepest_overlap<'a>(
+    inputs: impl Iterator<Item = (&'a segment::SegmentMeta, usize)>,
+) -> Open {
+    let mut by_start = inputs.collect::<Vec<_>>();
+    by_start.sort_by(|(left, _), (right, _)| left.min_key.cmp(&right.min_key));
+    let mut open = std::collections::BinaryHeap::new();
+    let mut deepest = Open::default();
+    let mut decoded = 0_usize;
+    for (input, bytes) in by_start {
+        while open
+            .peek()
+            .is_some_and(|(std::cmp::Reverse(end), _)| *end < &input.min_key)
+        {
+            if let Some((_, ended)) = open.pop() {
+                decoded -= ended;
+            }
+        }
+        open.push((std::cmp::Reverse(&input.max_key), bytes));
+        decoded += bytes;
+        deepest.inputs = deepest.inputs.max(open.len());
+        deepest.decoded = deepest.decoded.max(decoded);
+    }
+    deepest
+}
 
 /// An input the merge is reading.
 struct OpenInput {
@@ -43,8 +257,12 @@ impl<'a> MergeInputs<'a> {
         directory: &'a Path,
         schema: &'a TableSchema,
         inputs: Vec<segment::SegmentMeta>,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self, StoreError> {
         for meta in &inputs {
+            if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(super::merge_yielded());
+            }
             segment::verify(directory, meta, schema)?;
         }
         let mut waiting = inputs.into_iter().enumerate().collect::<Vec<_>>();
@@ -141,6 +359,66 @@ mod tests {
     use super::*;
     use pintail_types::{Column, DataType, KeyPart, Value};
 
+    #[test]
+    fn merges_open_no_more_than_their_share_of_descriptors_and_buffers() {
+        let within = |columns, descriptors, inputs, buffers| {
+            let taken = Taken {
+                inputs,
+                buffers,
+                decoded: 0,
+            };
+            most_open_within(columns, descriptors, taken)
+        };
+        // Docker's default soft limit, the bare binary's, the compose file's.
+        assert_eq!(within(3, 1_024, 0, 0), 128);
+        assert_eq!(within(3, 65_536, 0, 0), 256);
+        assert_eq!(within(40, 1_024, 0, 0), 128);
+        assert_eq!(within(40, 65_536, 0, 0), 190);
+        assert_eq!(within(40, 1_048_576, 0, 0), 190);
+        // The others' merges count: of 1,024 descriptors all take 256.
+        assert_eq!(within(40, 1_024, 100, 0), 128);
+        assert_eq!(within(40, 1_024, 200, 0), 56);
+        assert_eq!(within(40, 1_024, 300, 0), 0);
+        let megabyte = 1024 * 1024;
+        assert_eq!(within(40, 65_536, 190, 64 * megabyte), 190);
+        assert_eq!(within(40, 65_536, 380, 127 * megabyte), 2);
+    }
+
+    /// The merges of a process share one budget: the third finds what the
+    /// first two left, and all of it once they are done.
+    #[test]
+    fn merges_take_from_one_budget_and_give_it_back() {
+        let open = |inputs| Open { inputs, decoded: 0 };
+        let left = OpenInputs::leave(100);
+        let first = OpenInputs::take(open(most_open(2).min(40)), 2).unwrap();
+        let second = OpenInputs::take(open(most_open(2).min(40)), 2).unwrap();
+        assert_eq!(most_open(2), 20);
+        // One that planned with the same forty in mind gets none of them.
+        assert!(OpenInputs::take(open(40), 2).is_none());
+        assert_eq!(most_open(2), 20, "all or nothing");
+        let third = OpenInputs::take(open(20), 2).unwrap();
+        assert_eq!(most_open(2), 0);
+        drop((first, second, third));
+        assert_eq!(most_open(2), 100);
+        // Buffers count the same way: a hundred inputs of 2,000 columns need
+        // more than all merges may have.
+        assert!(OpenInputs::take(open(100), 2_000).is_none());
+        drop(left);
+        // And so do decoded blocks. None waits until there is no other: two
+        // inputs that hold more than one merge may count as what it may.
+        let decoding = |megabytes: usize| Open {
+            inputs: 2,
+            decoded: megabytes * 1024 * 1024,
+        };
+        let first = OpenInputs::take(decoding(200), 2).unwrap();
+        let second = OpenInputs::take(decoding(3_000), 2).unwrap();
+        assert!(OpenInputs::take(decoding(100), 2).is_none());
+        drop(first);
+        assert!(OpenInputs::take(decoding(100), 2).is_some());
+        drop(second);
+        assert_eq!(*taken(), Taken::default());
+    }
+
     /// Bases side by side are read one at a time: a merge holds the inputs
     /// that reach the key it is at, not all of those it takes.
     #[test]
@@ -176,7 +454,9 @@ mod tests {
         flush(0..2_000, 2);
         let segments = table.manifest.segments.clone();
         assert_eq!(segments.len(), 21);
-        let mut inputs = MergeInputs::new(directory.path(), &schema, segments).unwrap();
+        let open = deepest_overlap(segments.iter().map(|meta| (meta, 10)));
+        assert_eq!((open.inputs, open.decoded), (2, 20));
+        let mut inputs = MergeInputs::new(directory.path(), &schema, segments, None).unwrap();
         let mut rows = 0;
         while let Some(row) = inputs.next_winner().unwrap() {
             assert_eq!(

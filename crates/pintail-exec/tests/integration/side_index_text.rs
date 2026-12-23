@@ -22,7 +22,7 @@ use pintail_exec::{
     compare_collated_text,
 };
 use pintail_sql::{Binder, parse_statement};
-use pintail_store::{StoreOptions, TableStore, override_side_index};
+use pintail_store::{StoreOptions, TableSnapshot, TableStore, override_side_index};
 use pintail_types::{Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchema, Value};
 
 const DATABASE_ID: DatabaseId = DatabaseId::new(1);
@@ -191,40 +191,7 @@ impl Fixture {
     /// The rows, and how many slices of segments the scan read through the
     /// side index.
     fn run_counted(&self, sql: &str, index: bool) -> (Vec<Vec<Value>>, usize) {
-        override_side_index(Some(index));
-        let snapshot = self.store.snapshot();
-        let provider =
-            SnapshotScanProvider::new([(DATABASE_ID, TABLE_ID, &snapshot)]).expect("provider");
-        let statement = parse_statement(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        let bound = Binder::new(&self.catalog, Some("app"))
-            .bind(&statement)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
-        let logical = Optimizer::optimize(LogicalPlanner::plan(bound));
-        let physical = PhysicalPlanner::plan(logical, Collation::default()).expect("plan");
-        let mut execution =
-            Execution::start(physical, &provider, 512 * 1024 * 1024, Collation::default())
-                .expect("start");
-        let mut rows = Vec::new();
-        while let Some(batch) = execution
-            .next_batch()
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        {
-            for index in batch.selection().selected_rows() {
-                rows.push(
-                    batch
-                        .columns()
-                        .iter()
-                        .map(|column| column.value(index).cloned().expect("value"))
-                        .collect::<Vec<_>>(),
-                );
-            }
-        }
-        override_side_index(None);
-        let slices = provider
-            .scan_stats(DATABASE_ID, TABLE_ID)
-            .unwrap_or_default()
-            .index_slices;
-        (rows, slices)
+        answer(&self.catalog, &self.store.snapshot(), sql, index)
     }
 
     fn expect(&self, pick: Pick, literals: &[&str], collation: Collation) -> Vec<u64> {
@@ -452,6 +419,49 @@ impl Fixture {
     }
 }
 
+/// The rows of `sql` over `snapshot`, and how many slices of segments the scan
+/// read through the side index.
+fn answer(
+    catalog: &CatalogSnapshot,
+    snapshot: &TableSnapshot,
+    sql: &str,
+    index: bool,
+) -> (Vec<Vec<Value>>, usize) {
+    override_side_index(Some(index));
+    let provider =
+        SnapshotScanProvider::new([(DATABASE_ID, TABLE_ID, snapshot)]).expect("provider");
+    let statement = parse_statement(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let bound = Binder::new(catalog, Some("app"))
+        .bind(&statement)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let logical = Optimizer::optimize(LogicalPlanner::plan(bound));
+    let physical = PhysicalPlanner::plan(logical, Collation::default()).expect("plan");
+    let mut execution =
+        Execution::start(physical, &provider, 512 * 1024 * 1024, Collation::default())
+            .expect("start");
+    let mut rows = Vec::new();
+    while let Some(batch) = execution
+        .next_batch()
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    {
+        for index in batch.selection().selected_rows() {
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| column.value(index).cloned().expect("value"))
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    override_side_index(None);
+    let slices = provider
+        .scan_stats(DATABASE_ID, TABLE_ID)
+        .unwrap_or_default()
+        .index_slices;
+    (rows, slices)
+}
+
 fn catalog(schema: TableSchema) -> CatalogSnapshot {
     let entry = TableEntry::new(
         TABLE_ID,
@@ -524,6 +534,68 @@ fn an_or_with_a_common_value_on_one_side_reads_the_segment() {
         assert_eq!(found, expected, "{sql}");
         assert_eq!(slices > 0, by_index, "{slices} slices by the index: {sql}");
     }
+}
+
+/// Statements that look rows up through the side index keep their answer while
+/// merges replace the segments they read and delete them, and the next
+/// statement finds the same rows in what the merges wrote.
+#[test]
+fn an_or_lookup_keeps_its_answer_while_merges_replace_the_segments() {
+    let mut fixture = Fixture::holding((1..=20_000).map(|id| (id, initial(id))).collect());
+    fixture.change(1);
+    fixture.store.flush().expect("flush");
+    let sql = "SELECT id FROM items WHERE label = 'NAME17' OR code = 'NAME5' ORDER BY id";
+    let (before, slices) = fixture.run_counted(sql, true);
+    assert!(slices > 0 && before.len() > 20, "{} rows", before.len());
+    let snapshot = fixture.store.snapshot();
+    let catalog = fixture.catalog.clone();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let mut merges = 0;
+    std::thread::scope(|scope| {
+        let readers = [(); 3].map(|()| {
+            scope.spawn(|| {
+                let mut read = 0;
+                while read < 3 || !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let (rows, slices) = answer(&catalog, &snapshot, sql, true);
+                    assert_eq!(rows, before, "read {read}");
+                    assert!(slices > 0);
+                    read += 1;
+                }
+                read
+            })
+        });
+        // A pile over the table, then the folds that empty it.
+        for id in 1..=90_u64 {
+            fixture.version += 1;
+            let item = initial(id * 7 + 1);
+            let changed = row(id * 200, &item, fixture.version, false, false);
+            fixture.store.ingest_cdc(vec![changed]).expect("change");
+            fixture.model.insert(id * 200, item);
+            fixture.store.flush().expect("flush");
+        }
+        while fixture.store.merge_pile().expect("pile")
+            || fixture.store.compact().expect("compact").input_segments() > 0
+        {
+            fixture.store.reclaim_obsolete_segments().expect("reclaim");
+            merges += 1;
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in readers {
+            assert!(reader.join().expect("reader") >= 3);
+        }
+    });
+    assert!(merges >= 2, "{merges} merges");
+    drop(snapshot);
+    fixture.store.reclaim_obsolete_segments().expect("reclaim");
+    let (indexed, slices) = fixture.run_counted(sql, true);
+    assert!(slices > 0);
+    assert_eq!(indexed, fixture.run(sql, false));
+    let expected = fixture.expect(
+        |item| item.label.as_ref(),
+        &["NAME17"],
+        Collation::Utf8mb4GeneralCi,
+    );
+    assert!(indexed.len() >= expected.len());
 }
 
 #[test]

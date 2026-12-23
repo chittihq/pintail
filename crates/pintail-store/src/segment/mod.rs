@@ -172,12 +172,15 @@ impl DecodePosition for Decoder<'_> {
 struct SharedFile {
     file: std::sync::Arc<File>,
     offset: u64,
+    /// Reads made so far.
+    reads: usize,
 }
 
 impl Read for SharedFile {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         let read = read_at(&self.file, bytes, self.offset)?;
         self.offset += read as u64;
+        self.reads += 1;
         Ok(read)
     }
 }
@@ -213,7 +216,11 @@ impl FileDecoder {
     /// its own and no descriptor of its own.
     fn over(file: std::sync::Arc<File>) -> Self {
         Self {
-            reader: BufReader::new(SharedFile { file, offset: 0 }),
+            reader: BufReader::new(SharedFile {
+                file,
+                offset: 0,
+                reads: 0,
+            }),
             position: 0,
             format_version: None,
         }
@@ -392,14 +399,15 @@ pub(crate) struct SegmentMeta {
 
 impl SegmentMeta {
     pub(crate) fn new(facts: SegmentFacts) -> Self {
-        Self::entered(facts, None)
+        Self::entered(facts, None, None)
     }
 
-    fn entered(facts: SegmentFacts, written: Option<u64>) -> Self {
+    fn entered(facts: SegmentFacts, written: Option<u64>, decoded: Option<Decoded>) -> Self {
         Self {
             entry: std::sync::Arc::new(SegmentEntry {
                 facts,
                 written,
+                decoded: decoded.map_or_else(std::sync::OnceLock::new, Into::into),
                 verified: std::sync::Mutex::new(None),
             }),
             scan: None,
@@ -410,11 +418,34 @@ impl SegmentMeta {
     /// as the last verification found it, or else as this process wrote it.
     /// `None` when neither has happened. For choosing what to merge, never
     /// for deciding that the file is the one it was.
-    #[allow(dead_code)] // the merge planner's, which stats every file today
     pub(crate) fn known_length(&self) -> Option<u64> {
         self.verified()
             .map(|known| known.identity.length)
             .or(self.entry.written)
+    }
+
+    /// What this segment's rows take in memory, where this process wrote the
+    /// segment or has asked for it before.
+    pub(crate) fn known_decoded(&self) -> Option<Decoded> {
+        self.entry.decoded.get().copied()
+    }
+
+    /// What this segment's rows take in memory: known, or read once from the
+    /// headers of its blocks, and the reads that took.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read.
+    pub(crate) fn decoded(
+        &self,
+        directory: &Path,
+        schema: &TableSchema,
+    ) -> Result<(Decoded, usize), StoreError> {
+        if let Some(known) = self.known_decoded() {
+            return Ok((known, 0));
+        }
+        let (read, reads) = read_decoded(&directory.join(&self.file_name), schema)?;
+        Ok((*self.entry.decoded.get_or_init(|| read), reads))
     }
 
     /// This entry as one scan reads it: what the scan learns of the
@@ -590,6 +621,9 @@ struct SegmentEntry {
     /// The bytes written to the file, when this process wrote it. Says
     /// nothing of the file on disk, so it verifies nothing.
     written: Option<u64>,
+    /// What the rows take in memory. Never in a manifest on disk: it says
+    /// nothing an older build would know, and is read again when it is lost.
+    decoded: std::sync::OnceLock<Decoded>,
     /// The last successful verification of the file. Kept with the entry,
     /// which consecutive manifests share, so it is there for as long as the
     /// segment is in the table and goes when the segment does. A set of its
@@ -611,6 +645,40 @@ struct Verified {
     lineage: Option<u64>,
     /// When an open last looked at the file.
     looked: std::time::Instant,
+}
+
+/// The bytes a segment's rows take in memory, about.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Decoded {
+    /// Of all of them.
+    pub(crate) rows: usize,
+    /// Of those in its largest block, which a reader of rows holds at once.
+    pub(crate) block: usize,
+    /// The rows a block of it was given at most.
+    block_rows: usize,
+}
+
+impl Decoded {
+    fn of_blocks(block_rows: usize, blocks: impl Iterator<Item = usize>) -> Self {
+        let none = Self {
+            rows: 0,
+            block: 0,
+            block_rows,
+        };
+        blocks.fold(none, |all, block| Self {
+            rows: all.rows.saturating_add(block),
+            block: all.block.max(block),
+            block_rows,
+        })
+    }
+
+    /// Whether its blocks are large only because an older build wrote it, with
+    /// `block_rows` rows in each whatever they hold: written again it has
+    /// small ones. Twice what is divided, because the sizes read from a file
+    /// are a little more than those of its rows.
+    pub(crate) fn undivided(&self, block_rows: usize) -> bool {
+        self.block > 2 * wide_block_bytes() && self.block_rows >= block_rows.max(2)
+    }
 }
 
 /// A segment as the manifest records it.
@@ -1385,6 +1453,7 @@ fn write_columns(
         ));
     }
 
+    let (block_rows, decoded) = divide_into_blocks(rows, block_rows);
     let fingerprint = schema_fingerprint(schema);
     let min_version = rows.iter().map(StoredRow::version).min().unwrap_or(0);
     let max_version = rows.iter().map(StoredRow::version).max().unwrap_or(0);
@@ -1568,7 +1637,205 @@ fn write_columns(
             smas: Some(compute_segment_smas(schema, rows, &sketches, spread)),
         },
         Some(written),
+        Some(decoded),
     ))
+}
+
+/// A block of rows wider than this in all is divided, 32 MB: eight of them
+/// are what one merge may hold.
+fn wide_block_bytes() -> usize {
+    crate::store::decoded_of_one() / 8
+}
+/// What the blocks of such a segment hold at most, 8 MB, unless one row is
+/// larger.
+fn divided_block_bytes() -> usize {
+    crate::store::decoded_of_one() / 32
+}
+
+/// How many rows a block of `rows` holds, and what they take in memory. A
+/// reader of rows, and every merge, holds a block of each segment it reads,
+/// so a block of `block_rows` documents would be hundreds of megabytes. The
+/// format has always named the number, so any build reads another one.
+fn divide_into_blocks(rows: &[StoredRow], block_rows: usize) -> (usize, Decoded) {
+    let bytes = rows
+        .iter()
+        .map(StoredRow::estimated_bytes)
+        .collect::<Vec<_>>();
+    let decoded = |block_rows: usize| {
+        let blocks = bytes.chunks(block_rows).map(|block| block.iter().sum());
+        Decoded::of_blocks(block_rows, blocks)
+    };
+    let mut block_rows = block_rows;
+    let mut held = decoded(block_rows);
+    if held.block > wide_block_bytes() {
+        // One very large row is a block of its own size, and no reason to
+        // leave the others in blocks of a few rows.
+        let widest = bytes.iter().copied().max().unwrap_or(0);
+        let most = divided_block_bytes().max(widest.saturating_mul(2));
+        // At least once: that is how a divided one is known.
+        while block_rows > 1 {
+            block_rows /= 2;
+            held = decoded(block_rows);
+            if held.block <= most {
+                break;
+            }
+        }
+    }
+    (block_rows, held)
+}
+
+/// What a row takes in memory without the text in it.
+pub(crate) fn row_bytes_at_least(schema: &TableSchema) -> usize {
+    size_of::<StoredRow>() + schema.columns().len() * size_of::<Value>()
+}
+
+/// Reads what a segment's rows take in memory from the headers of its
+/// blocks. A block of values stored one by one says how long they are; one
+/// that stores a repeated value once has to be looked into.
+pub(crate) fn read_decoded(
+    path: &Path,
+    schema: &TableSchema,
+) -> Result<(Decoded, usize), StoreError> {
+    let mut decoder = FileDecoder::open(path)?;
+    let here = |decoder: &FileDecoder, reason| corrupt_here(path, decoder, reason);
+    let magic = decoder
+        .raw(MAGIC.len())
+        .map_err(|reason| here(&decoder, reason))?;
+    if magic.as_slice() != MAGIC {
+        return Err(corrupt(path, 0, "invalid segment magic"));
+    }
+    let format_version = read_format_version(path, &mut decoder)?;
+    // Schema version and fingerprint, rows, then columns and rows a block.
+    let mut header = || -> Result<(usize, usize), String> {
+        decoder.skip(4 + 8 + 8)?;
+        Ok((decoder.u32()? as usize, decoder.u32()? as usize))
+    };
+    let (columns, block_rows) = header().map_err(|reason| corrupt(path, 0, reason))?;
+    let each_row = row_bytes_at_least(schema);
+    let mut blocks: Vec<usize> = Vec::new();
+    for _ in 0..columns {
+        let mut head = || -> Result<(u32, u8, usize), String> {
+            Ok((decoder.u32()?, decoder.u8()?, decoder.u32()? as usize))
+        };
+        let (id, logical_type, count) = head().map_err(|reason| here(&decoder, reason))?;
+        let logical_type =
+            LogicalType::decode(logical_type).map_err(|reason| here(&decoder, reason))?;
+        // Dates and decimals lie in the file as numbers and in a row as text.
+        let as_text = (logical_type == LogicalType::Int64)
+            .then(|| schema.columns().iter().find(|column| column.id() == id))
+            .flatten()
+            .and_then(|column| NativeUnits::for_data_type(column.data_type()));
+        for block in 0..count {
+            let read =
+                read_decoded_block(path, &mut decoder, logical_type, as_text, format_version)?;
+            if block == blocks.len() {
+                blocks.push(read.row_count.saturating_mul(each_row));
+            }
+            blocks[block] = blocks[block].saturating_add(read.bytes);
+        }
+    }
+    let reads = decoder.reader.get_ref().reads;
+    Ok((Decoded::of_blocks(block_rows, blocks.into_iter()), reads))
+}
+
+struct DecodedBlock {
+    row_count: usize,
+    /// What its values take beside their places in the rows.
+    bytes: usize,
+}
+
+fn read_decoded_block(
+    path: &Path,
+    decoder: &mut FileDecoder,
+    logical_type: LogicalType,
+    as_text: Option<NativeUnits>,
+    format_version: u8,
+) -> Result<DecodedBlock, StoreError> {
+    let start = decoder.decode_position();
+    let mut head = || -> Result<(usize, usize, usize, Encoding, usize), String> {
+        let payload = decoder.u32()? as usize;
+        let row_count = decoder.u32()? as usize;
+        // One bit a row, and none where nothing is NULL.
+        let bitmap = decoder.u32()? as usize;
+        if bitmap > row_count.div_ceil(8) {
+            return Err("invalid null bitmap length".to_owned());
+        }
+        let nulls = decoder.raw(bitmap)?;
+        let nulls = nulls.iter().map(|bits| bits.count_ones() as usize).sum();
+        let encoding = Encoding::decode(decoder.u8()?)?;
+        decoder.u8()?;
+        let uncompressed = decoder.u32()? as usize;
+        Ok((payload, row_count, nulls, encoding, uncompressed))
+    };
+    let (payload, row_count, nulls, encoding, uncompressed) =
+        head().map_err(|reason| corrupt(path, start, reason))?;
+    let at = |decoder: &FileDecoder, reason| corrupt_here(path, decoder, reason);
+    let stored = row_count.saturating_sub(nulls);
+    // The payload, its length before it and its checksum behind it.
+    let end = start.saturating_add(payload).saturating_add(12);
+    let on_heap = matches!(
+        logical_type,
+        LogicalType::Utf8 | LogicalType::Binary | LogicalType::PrimaryKey
+    );
+    let repeats = matches!(
+        encoding,
+        Encoding::Dictionary | Encoding::NarrowDictionary | Encoding::RunLength
+    );
+    let looked_into = matches!(as_text, Some(NativeUnits::Decimal { .. })) || (on_heap && repeats);
+    let bytes = if looked_into {
+        decoder
+            .seek_to(start)
+            .map_err(|reason| at(decoder, reason))?;
+        let bytes = decoder
+            .raw(payload.saturating_add(12))
+            .map_err(|reason| at(decoder, reason))?;
+        let mut block = Decoder::with_base_offset(&bytes, start);
+        let parsed = parse_block(path, &mut block, format_version)?;
+        let mut owned = Vec::new();
+        let values = if parsed.compression == Compression::None {
+            parsed.compressed
+        } else {
+            decompress_block_into(
+                parsed.compression,
+                parsed.compressed,
+                parsed.uncompressed_length,
+                &mut owned,
+            )
+            .map_err(|reason| corrupt(path, parsed.compressed_offset, reason))?;
+            &owned
+        };
+        match as_text {
+            Some(units) => {
+                encoding::decode_payload(values, logical_type, encoding, stored).map(|cells| {
+                    let text = |cell: &Cell| match cell {
+                        Cell::Int64(value) => units.format(*value).map_or(0, |text| text.len()),
+                        _ => 0,
+                    };
+                    cells.iter().map(text).sum()
+                })
+            }
+            None => encoding::repeated_text_bytes(values, encoding, stored),
+        }
+        .map_err(|reason| corrupt(path, parsed.compressed_offset, reason))?
+    } else {
+        decoder
+            .skip(end.saturating_sub(decoder.decode_position()))
+            .map_err(|reason| at(decoder, reason))?;
+        match as_text {
+            // All of one length, but for the NULLs.
+            Some(units) => {
+                let length = units.format(0).map_or(0, |text| text.len());
+                stored.saturating_mul(length)
+            }
+            // Each with its length before it.
+            None if matches!(logical_type, LogicalType::Utf8 | LogicalType::Binary) => {
+                uncompressed.saturating_sub(stored.saturating_mul(4))
+            }
+            None if on_heap => uncompressed,
+            None => 0,
+        }
+    };
+    Ok(DecodedBlock { row_count, bytes })
 }
 
 pub(crate) fn read(
