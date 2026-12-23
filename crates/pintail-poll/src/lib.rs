@@ -1776,7 +1776,13 @@ fn select_cursor(
         return Ok(None);
     }
     if let Some(override_name) = option_for_table(&options.cursor_overrides, &table.name) {
-        return resolve_column(table, override_name).cloned().map(Some);
+        let column = resolve_column(table, override_name)?;
+        // The source sorts these by a number that no change moves on, and
+        // takes the text of the first two for their greatest.
+        let by_number = ["enum", "set", "bit"]
+            .iter()
+            .any(|data_type| column.mysql_data_type.eq_ignore_ascii_case(data_type));
+        return Ok((!by_number).then(|| column.clone()));
     }
     for candidate in ["updated_at", "updatedAt", "modified_at", "created_at"] {
         if let Some(column) = table

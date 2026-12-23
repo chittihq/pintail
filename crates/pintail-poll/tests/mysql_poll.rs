@@ -1740,6 +1740,80 @@ async fn labels_reordered_since_the_probe_cost_no_row() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// An operator may name any column as the cursor. One that the source sorts
+/// by a number moves nowhere when a row changes, and `MAX` takes it for text:
+/// such a table is compared by its checksums.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_column_sorted_by_a_number_is_no_cursor() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE jobs (id INT PRIMARY KEY, stage ENUM('z','b','a') NOT NULL,\
+               picked SET('y','x') NOT NULL, bits BIT(12) NOT NULL);\
+             INSERT INTO jobs VALUES (1,'z','y',1),(2,'b','y',49),(3,'b','y',50);",
+        )
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let mut wrong = Vec::new();
+    for (at, cursor) in ["stage", "picked", "bits"].into_iter().enumerate() {
+        let metadata_path = workspace.path().join(format!("{cursor}.db"));
+        let metadata = MetaStore::open(&metadata_path).expect("metadata");
+        metadata
+            .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+            .expect("register the source");
+        let mut targets = empty_targets(
+            &report,
+            &metadata,
+            &workspace.path().join(cursor),
+            &["jobs"],
+        );
+        for sql in [
+            "SELECT 1;".to_owned(),
+            format!(
+                "INSERT INTO jobs VALUES ({},'a','x',4000),({},'z','y',52);",
+                at * 2 + 10,
+                at * 2 + 11
+            ),
+        ] {
+            mysql.query_batch(&sql).expect("source");
+            targets = run_poll_cycle(
+                &pool,
+                &metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                PollOptions {
+                    chunk_rows: 10,
+                    source_defaults_agree: true,
+                    cursor_overrides: [("jobs".to_owned(), cursor.to_owned())].into(),
+                    ..PollOptions::default()
+                },
+            )
+            .await
+            .expect("poll")
+            .targets;
+        }
+        let source =
+            mysql.query_batch("SELECT CONCAT_WS('|', id, stage, picked, bits + 0) FROM jobs;");
+        let mut source = source
+            .expect("source rows")
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        source.sort();
+        let held = shown(&targets, "jobs");
+        if held != source {
+            wrong.push(format!("{cursor}: {held:?} of {source:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    pool.disconnect().await.expect("disconnect");
+}
+
 /// Rows change without a pause while tables are compared in full. A table
 /// without a key keeps every row that nobody deleted. None that changed in
 /// the pass after the comparison, or whose walk was cut short, is taken for
