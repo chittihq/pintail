@@ -214,7 +214,8 @@ const ended = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
 const held = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await level(primary, replica)
   const copied = await copies(subject)
-  await statement(primary, "INSTALL PLUGIN rpl_semi_sync_source SONAME 'semisync_source.so'; SET GLOBAL rpl_semi_sync_source_timeout=600000; SET GLOBAL rpl_semi_sync_source_enabled=ON")
+  // The server is asked for its state under its own sql_mode, in which a backslash can be a plain character.
+  await statement(primary, "SET GLOBAL sql_mode=CONCAT(@@GLOBAL.sql_mode,',NO_BACKSLASH_ESCAPES'); INSTALL PLUGIN rpl_semi_sync_source SONAME 'semisync_source.so'; SET GLOBAL rpl_semi_sync_source_timeout=600000; SET GLOBAL rpl_semi_sync_source_enabled=ON")
   const writer = await primary.connect(subject.schema)
   const commit = writer.query("INSERT INTO a_side VALUES(9100,1,'held back')")
   const lands = await until('the mirror has it', async () => (await subject.replicaRows('SELECT COUNT(*) FROM a_side WHERE id=9100'))[0][0] === '1', 30_000).then(() => true, () => false)

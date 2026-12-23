@@ -440,7 +440,8 @@ async fn executed_by(connection: &mut Conn) -> Result<MysqlGtidSet, CdcError> {
 async fn waits_for_acknowledgement(connection: &mut Conn) -> bool {
     connection
         .query::<(String, String), _>(
-            "SHOW GLOBAL STATUS LIKE 'Rpl\\_semi\\_sync\\_%wait\\_sessions'",
+            "SHOW GLOBAL STATUS WHERE Variable_name IN \
+             ('Rpl_semi_sync_source_wait_sessions','Rpl_semi_sync_master_wait_sessions')",
         )
         .await
         .is_ok_and(|rows| rows.iter().any(|(_, sessions)| sessions != "0"))
