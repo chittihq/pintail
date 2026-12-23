@@ -1340,8 +1340,9 @@ async fn poll_table(
     } else {
         PollStrategy::KeyedChecksum
     };
-    let token = cheap_probe(connection, source_database, &target.source, cursor.as_ref()).await?;
-    let token_json = token.encode()?;
+    let mut token =
+        cheap_probe(connection, source_database, &target.source, cursor.as_ref()).await?;
+    let mut token_json = token.encode()?;
     let token_changed = options.force
         || previous
             .as_ref()
@@ -1380,8 +1381,8 @@ async fn poll_table(
         .and_then(|state| state.cursor_json.clone());
     // After an upgrade every row can differ, in a table of any size, and the
     // tables after it wait. Both sides are streamed by key then, a page at a
-    // time; paging by offset over a table held in memory is for what that
-    // cannot do. The checksums below find the rows right already.
+    // time; reading the whole table into memory is for what that cannot do. The
+    // checksums below find the rows right already.
     let streamed = if read_otherwise
         && strategy != PollStrategy::AppendRebuild
         && soft_delete.is_none()
@@ -1411,8 +1412,8 @@ async fn poll_table(
             // The inclusive boundary only sees rows whose cursor has kept
             // pace. Reconciliation must also repair unchanged or backdated
             // cursor values, using the same value/soft-delete comparison.
-            let (ingested, soft_tombstones) = if streamed.is_some() {
-                (0, 0)
+            let (ingested, soft_tombstones, reached) = if streamed.is_some() {
+                (0, 0, None)
             } else {
                 let previous_cursor = if reconcile_requested {
                     None
@@ -1428,9 +1429,14 @@ async fn poll_table(
                     soft_delete.as_ref(),
                     version,
                     options.chunk_rows,
+                    token.count,
                 )
                 .await?
             };
+            if let Some(reached) = reached {
+                token.maximum = reached;
+                token_json = token.encode()?;
+            }
             // An earlier release, started again on this directory, would read
             // the cursor in the source's own time zone and pass over hours of
             // changes. Without one it reads the table from the start.
@@ -1753,6 +1759,9 @@ fn make_durable(store: &mut TableStore) -> Result<(), PollError> {
     Ok(())
 }
 
+/// Reads the rows from `previous_cursor` on and stores what changed. Returns
+/// (live rows, tombstones) written, and where the read stopped if that was
+/// before the end: the next cycle goes on from there.
 #[allow(clippy::too_many_arguments)]
 async fn sync_cursor_rows(
     connection: &mut Conn,
@@ -1763,20 +1772,16 @@ async fn sync_cursor_rows(
     soft_delete: Option<&SourceColumn>,
     version: u64,
     chunk_rows: usize,
-) -> Result<(usize, usize), PollError> {
-    let condition = previous_cursor
-        .as_ref()
-        .map(|_| format!(" WHERE {} >= ?", quote_identifier(&cursor.name)))
-        .unwrap_or_default();
-    let order = poll_order(&target.source, Some(cursor));
-    let rows = fetch_rows(
+    source_count: u64,
+) -> Result<(usize, usize, Option<CursorValue>), PollError> {
+    let (rows, reached) = fetch_from_cursor(
         connection,
         database,
         &target.source,
-        &condition,
-        previous_cursor.into_iter().collect(),
-        &order,
+        cursor,
+        previous_cursor,
         chunk_rows,
+        source_count,
     )
     .await?;
     let current = target
@@ -1810,7 +1815,7 @@ async fn sync_cursor_rows(
     // Compared with the stored rows already: looking each up again took longer
     // than reading them where most of a table changed.
     target.store.ingest(changes.rows)?;
-    Ok((changes.ingested, changes.tombstones))
+    Ok((changes.ingested, changes.tombstones, reached))
 }
 
 /// What the rows read from a source table change in its replica.
@@ -2343,6 +2348,72 @@ fn key_part_mysql_value(part: &pintail_types::KeyPart) -> MysqlValue {
         pintail_types::KeyPart::UInt64(value) => MysqlValue::UInt(*value),
         pintail_types::KeyPart::Utf8(value) => MysqlValue::Bytes(value.as_bytes().to_vec()),
         pintail_types::KeyPart::Binary(value) => MysqlValue::Bytes(value.clone()),
+    }
+}
+
+/// The rows from `from` on, in the order of the cursor and then the key. Each
+/// page begins after the last row of the one before, wherever the rows
+/// between them went: a row that is changed meanwhile moves to the end and is
+/// read there, once more if it was read already.
+///
+/// Rows can move there faster than they are read. The walk stops a page past
+/// the `count` rows the table had, and then says which cursor it came to:
+/// what it has not read has that one or a later one.
+async fn fetch_from_cursor(
+    connection: &mut Conn,
+    database: &str,
+    table: &SourceTable,
+    cursor: &SourceColumn,
+    from: Option<MysqlValue>,
+    chunk_rows: usize,
+    count: u64,
+) -> Result<(Vec<Row>, Option<CursorValue>), PollError> {
+    let mut columns = vec![cursor];
+    for key in key_columns(table)? {
+        if key.id != cursor.id {
+            columns.push(key);
+        }
+    }
+    let places = columns
+        .iter()
+        .filter_map(|column| table.columns.iter().position(|other| other.id == column.id))
+        .collect::<Vec<_>>();
+    let order = poll_order(table, Some(cursor));
+    let mut condition = from
+        .as_ref()
+        .map(|_| format!(" WHERE {} >= ?", quote_identifier(&cursor.name)))
+        .unwrap_or_default();
+    let mut parameters = from.into_iter().collect::<Vec<_>>();
+    let enough = usize::try_from(count)
+        .unwrap_or(usize::MAX)
+        .saturating_add(chunk_rows);
+    let mut output = Vec::new();
+    loop {
+        let rows = fetch_rows_page(
+            connection,
+            database,
+            table,
+            &condition,
+            std::mem::take(&mut parameters),
+            &order,
+            chunk_rows,
+            0,
+        )
+        .await?;
+        let fetched = rows.len();
+        output.extend(rows);
+        let Some(last) = output.last().filter(|_| fetched == chunk_rows) else {
+            return Ok((output, None));
+        };
+        let last = places
+            .iter()
+            .map(|place| last.as_ref(*place).cloned().unwrap_or(MysqlValue::NULL))
+            .collect::<Vec<_>>();
+        if output.len() > enough {
+            let reached = last.into_iter().next().unwrap_or(MysqlValue::NULL);
+            return Ok((output, Some(reached.into())));
+        }
+        (condition, parameters) = page_after(&columns, Some(&last));
     }
 }
 

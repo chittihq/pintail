@@ -714,8 +714,8 @@ fn shown(targets: &[PollTarget], name: &str) -> Vec<String> {
 /// The one full comparison after an upgrade, in pages of two rows: for each
 /// kind of key both sides order alike, with rows gone, new and changed at a
 /// page's edge, before the first key and past the last. A text key and a
-/// soft-delete column are compared the other way, which pages by offset; the
-/// source's own log says which way was taken.
+/// soft-delete column are compared the other way, which reads by the cursor;
+/// the source's own log says which way was taken.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 #[allow(clippy::too_many_lines)]
@@ -896,16 +896,16 @@ async fn a_comparison_streamed_by_key_ends_as_the_source_is() {
             "{name}"
         );
         assert!(outcome(&polled, name).compared_in_full, "{name}");
-        let by_offset = mysql
+        let by_cursor = mysql
             .query_batch(&format!(
                 "SELECT COUNT(*) FROM mysql.general_log WHERE command_type = 'Execute' \
-                   AND argument LIKE '%FROM `app`.`{name}`%LIMIT 2 OFFSET 2%';"
+                   AND argument LIKE '%FROM `app`.`{name}`%ORDER BY `updated_at`%LIMIT 2 %';"
             ))
             .expect("the source's log");
         assert_eq!(
-            by_offset.trim() != "0",
+            by_cursor.trim() != "0",
             matches!(name, "words" | "marked" | "flags"),
-            "{name} read {by_offset} pages by offset"
+            "{name} read {by_cursor} pages by its cursor"
         );
     }
     before.disconnect().await.expect("disconnect");
@@ -1435,6 +1435,103 @@ async fn keys_the_source_sorts_by_number_are_compared_whole() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+    pool.disconnect().await.expect("disconnect");
+}
+
+/// Rows change while a cursor table is read in pages, those at the front
+/// first: each moves to the end, and the ones after it come one place
+/// forward. All of them are read. With rows moving as fast as they are read
+/// the cycle ends all the same, and the one after a quiet source has them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn rows_updated_between_two_cursor_pages_hide_no_other() {
+    const ROWS: usize = 4_000;
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(&format!(
+            "SET SESSION cte_max_recursion_depth = 10000;\
+             CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE notes (id INT PRIMARY KEY, body VARCHAR(20), updated_at DATETIME(6) NOT NULL);\
+             INSERT INTO notes WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < {ROWS})\
+               SELECT n, 'first', '2026-07-01 10:00:00' + INTERVAL n SECOND FROM d;"
+        ))
+        .expect("polling schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let targets = empty_targets(&report, &metadata, workspace.path(), &["notes"]);
+    let cycle = |targets, chunk_rows| {
+        run_poll_cycle(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            PollOptions {
+                chunk_rows,
+                source_defaults_agree: true,
+                ..PollOptions::default()
+            },
+        )
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let changing = async {
+        let mut connection = mysql_async::Conn::from_url(format!(
+            "mysql://root:pintail-root@{}:{}/app",
+            dsn_host(&mysql.host),
+            mysql.port
+        ))
+        .await
+        .expect("root");
+        let mut rounds = 0_usize;
+        // The first quarter only: the next cycle reads whatever has moved, and
+        // would hide that a row in the rest was passed over.
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            let first = rounds * 5 % (ROWS / 4) + 1;
+            connection
+                .query_drop(format!(
+                    "UPDATE notes SET body = 'moved', updated_at = NOW(6) \
+                       WHERE id BETWEEN {first} AND {}",
+                    first + 4
+                ))
+                .await
+                .expect("a change");
+            rounds += 1;
+        }
+        connection.disconnect().await.expect("disconnect");
+        rounds
+    };
+    let reading = async {
+        let polled =
+            tokio::time::timeout(std::time::Duration::from_secs(60), cycle(targets, 2)).await;
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        polled
+    };
+    let (polled, rounds) = tokio::join!(reading, changing);
+    assert!(
+        rounds > 100,
+        "only {rounds} changes while the pages were read"
+    );
+    let polled = polled.expect("the cycle ends").expect("the first poll");
+    let polled = cycle(polled.targets, 10_000).await.expect("the next poll");
+    assert!(!outcome(&polled, "notes").compared_in_full);
+    let source = mysql
+        .query_batch("SELECT CONCAT_WS('|', id, body, updated_at) FROM notes;")
+        .expect("source rows");
+    let mut source = source.lines().map(str::to_owned).collect::<Vec<_>>();
+    source.sort();
+    let held = shown(&polled.targets, "notes");
+    let differing = source.iter().filter(|row| !held.contains(row)).count();
+    assert_eq!(
+        (held.len(), differing),
+        (ROWS, 0),
+        "after {rounds} changes while the pages were read"
+    );
     pool.disconnect().await.expect("disconnect");
 }
 

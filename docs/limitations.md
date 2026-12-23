@@ -894,9 +894,6 @@ stays readable as a list of things to fix.
 - In polling mode a keyless table is emptied and filled again whenever it
   changed, and a statement in between sees too few rows or none: about half a
   second for 150,000 rows. Change capture does not do this.
-- A cursor poll reads its pages with separate `LIMIT ... OFFSET` statements.
-  A row updated between two pages shifts the ones after it, and some can be
-  missed until the next reconciliation (600 s by default).
 - Rows deleted from a table that is polled by a cursor stay for as long as
   each poll finds a row replaced by another with the same `UNIQUE` value, and
   every other table changes too: that repair counts as a reconciliation. The
