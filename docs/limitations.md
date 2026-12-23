@@ -246,11 +246,20 @@ stays readable as a list of things to fix.
   `GREATEST` and `LEAST` of a MEDIUMINT UNSIGNED and a signed column, a
   YEAR beside a column of another integer type, and `LAG` or `LEAD` with a
   negative or a MEDIUMINT's written default.
+- A parameter of a prepared statement is typed by the value bound to it,
+  where `MySQL` 8.4 types it by what stands beside it: over an integer
+  column, `IFNULL(col, ?)`, `IF(c, col, ?)` and `UNION ... SELECT ?` are
+  DOUBLE there for a fraction, a string or NULL, and DECIMAL, text or the
+  column's type here, and beside a YEAR column `MySQL` cuts the parameter
+  to a YEAR.
 - The column of a recursive CTE takes its anchor's type, and a member's value
   past that type is answered where MySQL refuses it with error 1264 (`SELECT
   tinyint_col ... UNION ALL SELECT n + 100 ...`). A prepared statement then
   declares the column BIGINT; a prepared result large enough to be streamed
   has been declared by then, and ends with an error at that value instead.
+  A member's `WHERE a AND b` computes `b` for a row `a` already refused, so
+  `n > 0 AND ABS(n) < 5` is refused with error 1690 where `n` is the lowest
+  BIGINT.
 - JSON paths support member steps, numeric and `last`-relative indexes,
   ranges (`[M to N]`), wildcards (`.*`, `[*]`) and recursive descent (`**`)
   in the multi-target functions (`JSON_EXTRACT`, `JSON_CONTAINS_PATH`), with
@@ -509,7 +518,10 @@ stays readable as a list of things to fix.
   member of that size is stored, so resync a table whose documents hold
   such doubles.
 - A set operation of a `FLOAT` column and a `BIT` column is a FLOAT, where
-  MySQL makes it a DOUBLE.
+  MySQL makes it a DOUBLE, and one of a `FLOAT` and a `MEDIUMINT` column a
+  DOUBLE, where MySQL makes it a FLOAT. A `LEAST` or `GREATEST` that is a
+  FLOAT prints a whole number it takes from an integer column with every
+  digit, where MySQL prints a FLOAT with six (`-8388610` for `-8388608`).
 - `MIN` and `MAX` of a `BIT` column answer its number, where MySQL answers
   its bytes, and a `BIT` key of `GROUP BY ... WITH ROLLUP` its bytes where
   MySQL answers the number once it copies the rows (under `ORDER BY`, in a

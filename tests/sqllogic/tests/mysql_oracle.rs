@@ -9531,28 +9531,50 @@ fn run_prepared() -> Result<(), String> {
     mysql.query_batch(oracle_prepared::WIDTHS_SQL)?;
     let cases = oracle_prepared::cases();
     let swept = oracle_prepared::sweep(oracle_transport::options(&mysql)?, &cases)?;
-    println!(
-        "prepared rows: {} statements, {} as MySQL, {} answered only here, {} refused",
-        cases.len(),
+    let other_types = swept.types.values().map(Vec::len).sum::<usize>();
+    let counts = [
         swept.same,
+        swept.streamed,
+        other_types,
         swept.only_here.len(),
-        swept.refused.len()
+        swept.refused.len(),
+    ];
+    println!(
+        "prepared rows: {} statements; as MySQL, of them streamed, of them under another type, \
+         answered only here, refused: {counts:?}",
+        cases.len()
     );
+    let types = swept
+        .types
+        .iter()
+        .flat_map(|((theirs, ours), cases)| {
+            cases
+                .iter()
+                .map(move |sql| format!("{theirs:?} -> {ours:?} {sql}"))
+        })
+        .collect::<Vec<_>>();
     let _ = std::fs::create_dir_all("../../validate-out");
     let _ = std::fs::write(
         "../../validate-out/oracle-prepared.txt",
-        [&swept.wrong, &swept.refused, &swept.only_here]
+        [&swept.wrong, &swept.refused, &swept.only_here, &types]
             .map(|list| list.join("\n"))
             .join("\n\n== next ==\n\n"),
     );
-    if swept.wrong.is_empty() {
-        return Ok(());
+    if !swept.wrong.is_empty() {
+        return Err(format!(
+            "{} statements give a client other rows than MySQL, the first ten:\n{}",
+            swept.wrong.len(),
+            swept.wrong[..swept.wrong.len().min(10)].join("\n")
+        ));
     }
-    Err(format!(
-        "{} statements give a client other rows than MySQL, the first ten:\n{}",
-        swept.wrong.len(),
-        swept.wrong[..swept.wrong.len().min(10)].join("\n")
-    ))
+    if counts != oracle_prepared::PINNED {
+        return Err(format!(
+            "the statements came out {counts:?}, pinned as {:?}; see \
+             validate-out/oracle-prepared.txt",
+            oracle_prepared::PINNED
+        ));
+    }
+    Ok(())
 }
 
 /// Every statement of [`oracle_column_types`] answers `MySQL`'s rows under

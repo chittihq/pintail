@@ -7,8 +7,26 @@
 //! error. Every statement here therefore runs four times, and the decoded
 //! prepared row has to be `MySQL`'s; where `MySQL` refuses a statement that
 //! Pintail answers, Pintail's prepared row has to say what its text row says.
+//! The types the columns are declared with are compared too, and how many
+//! statements ended which way is pinned: a statement that stops being
+//! compared fails the test as a wrong answer does.
+//!
+//! Not covered: the order of the rows, which are sorted before they are
+//! compared; display lengths and the flags other than UNSIGNED; whether the
+//! answer to preparing a statement declares what executing it does; character
+//! sets other than utf8mb4; display widths (`INT(8)`), which `MySQL` 8.4
+//! does not report; columns of `BOOLEAN`, `TIMESTAMP`, `JSON`, `SET`,
+//! `TEXT` and spatial types; choices between types other than integers; BIT
+//! beside FLOAT, and MIN, MAX and ROLLUP of BIT, which are documented
+//! limitations.
 
-use mysql_async::{Conn, Opts, OptsBuilder, Pool, Row, Value, prelude::Queryable as _};
+use std::collections::BTreeMap;
+
+use mysql_async::{
+    Conn, Opts, OptsBuilder, Params, Pool, Row, Value,
+    consts::{ColumnFlags, ColumnType},
+    prelude::Queryable as _,
+};
 use pintail_meta::{MetaStore, NewApiKey};
 use pintail_store::{StoreOptions, TableStore};
 use pintail_types::{KeyPart, PrimaryKey, StoredRow, Value as Stored};
@@ -31,7 +49,40 @@ pub const WIDTHS_SQL: &str = "SET SESSION sql_mode='';\
         -9223372036854775808, 3, 1901, -0.25, -3, -1.10, '0000-00-00', '0000-00-00',\
         '838:59:59', '17', 'b', ''),\
        (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,\
-        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);";
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);\
+     SET SESSION cte_max_recursion_depth = 10000;\
+     CREATE TABLE many (m INT PRIMARY KEY);\
+     INSERT INTO many WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c \
+       WHERE n < 6000) SELECT n FROM c;";
+
+/// Rows of the two tables. Joined, `widths` and `many` give a result too
+/// large to be held whole, whose columns are declared before it is read.
+const WIDTHS_ROWS: usize = 3;
+const MANY_ROWS: usize = 6_000;
+
+/// How the statements come out: with `MySQL`'s rows, of those streamed, of
+/// those under another type, answered only here, refused. A change in either
+/// direction is looked at and pinned again.
+pub const PINNED: [usize; 5] = [4_517, 499, 304, 13, 922];
+
+/// One statement of the sweep, with the parameters it is prepared with.
+pub struct Case {
+    pub sql: String,
+    pub parameters: Vec<Value>,
+    pub area: Area,
+}
+
+/// What a statement tries, which decides what it may be refused with.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Area {
+    SetOperation,
+    Recursion,
+    Expression,
+    /// Answered as a stream: the result has to be that large.
+    Streamed,
+    /// Only prepared: the parameters have no text form.
+    Parameters,
+}
 
 const BITS: [&str; 4] = ["b1", "b8", "b16", "b64"];
 const INTEGERS: [&str; 11] = [
@@ -45,10 +96,11 @@ fn set_operations(cases: &mut Vec<String>) {
     let columns = BITS.iter().chain(&INTEGERS).chain(&OTHERS);
     for left in columns.clone() {
         for right in columns.clone() {
-            // A FLOAT beside a BIT is a DOUBLE in MySQL and a FLOAT here, a
-            // documented limitation that shows in the digits.
-            if [left, right].contains(&&"f") && BITS.iter().any(|bit| [left, right].contains(&bit))
-            {
+            // A FLOAT beside a BIT is a DOUBLE in MySQL and a FLOAT here,
+            // and beside a MEDIUMINT the other way round: a documented
+            // limitation that shows in the digits.
+            let apart = |other: &&str| BITS.contains(other) || other.ends_with("24");
+            if [left, right].contains(&&"f") && [left, right].into_iter().any(apart) {
                 continue;
             }
             for operator in ["UNION ALL", "UNION", "INTERSECT", "EXCEPT"] {
@@ -207,19 +259,223 @@ fn recursion(cases: &mut Vec<String>) {
     }
 }
 
-pub fn cases() -> Vec<String> {
+/// Integer arithmetic, bits and what else computes an unsigned number.
+fn arithmetic(cases: &mut Vec<String>) {
+    for column in INTEGERS {
+        for expression in [
+            "{c} + 0",
+            "{c} * 1",
+            "0 + {c}",
+            "{c} DIV 1",
+            "{c} % 7",
+            "~{c}",
+            "{c} | 1",
+            "{c} & 3",
+        ] {
+            cases.push(format!(
+                "SELECT {} FROM widths",
+                expression.replace("{c}", column)
+            ));
+        }
+        cases.push(format!(
+            "SELECT ANY_VALUE({column}), MAX({column}) FROM widths GROUP BY id"
+        ));
+        cases.push(format!(
+            "SELECT GREATEST(d, {column}), GREATEST({column}, 1.5) FROM widths"
+        ));
+        if !column.ends_with("24") {
+            cases.push(format!("SELECT LEAST(f, {column}) FROM widths"));
+        }
+    }
+    for sql in [
+        "SELECT u64 + 1 FROM widths WHERE id > 1",
+        "SELECT ~0, 1 | 2, 5 & 3, 1 << 3",
+        "SELECT GREATEST(d, n), GREATEST(f, n), GREATEST(d, 1.5), LEAST(d, n, 0) FROM widths",
+        "SELECT COUNT(*) + 1, SUM(u64) + 1 FROM widths",
+        "SELECT u8 + u8, u8 * u16, u64 + u8 FROM widths WHERE id > 1",
+    ] {
+        cases.push(sql.to_owned());
+    }
+}
+
+/// Window functions that hand on a value or a default.
+fn windows(cases: &mut Vec<String>) {
+    for left in INTEGERS {
+        for right in INTEGERS
+            .iter()
+            .chain(&["1.5", "1e0", "NULL", "'x'", "n", "d"])
+        {
+            cases.push(format!(
+                "SELECT LAG({left}, 1, {right}) OVER (ORDER BY id) FROM widths"
+            ));
+        }
+        cases.push(format!(
+            "SELECT LAG({left}) OVER (ORDER BY id), FIRST_VALUE({left}) OVER (ORDER BY id), \
+             MAX({left}) OVER (ORDER BY id) FROM widths"
+        ));
+    }
+}
+
+/// Results past what is held whole before it is sent.
+fn streamed(cases: &mut Vec<String>) {
+    let both = "FROM widths CROSS JOIN many";
+    for left in INTEGERS {
+        for right in INTEGERS {
+            cases.push(format!("SELECT IFNULL({left}, {right}) {both}"));
+            cases.push(format!(
+                "SELECT LAG({left}, 1, {right}) OVER (PARTITION BY many.m ORDER BY id) {both}"
+            ));
+            if (left == "y") == (right == "y") {
+                cases.push(format!(
+                    "SELECT {left} AS x {both} UNION ALL SELECT {right} FROM widths"
+                ));
+            }
+        }
+        for expression in [
+            "IFNULL({c}, 300)",
+            "COALESCE({c}, 5000000000)",
+            "{c} + 0",
+            "{c} * 1",
+            "~{c}",
+            "GREATEST(d, {c})",
+            "GREATEST({c}, 1.5)",
+            "IF(id = 1, {c}, -1)",
+            "NULLIF({c}, 300)",
+            "LAG({c}, 1, 1.5) OVER (PARTITION BY many.m ORDER BY id)",
+        ] {
+            cases.push(format!("SELECT {} {both}", expression.replace("{c}", left)));
+        }
+        cases.push(format!(
+            "SELECT ANY_VALUE({left}), MAX({left}) {both} GROUP BY id, many.m"
+        ));
+        cases.push(format!(
+            "WITH RECURSIVE c AS (SELECT {left} AS n {both} UNION ALL \
+             SELECT n FROM c WHERE n < -1000000000000000000000) SELECT n FROM c"
+        ));
+    }
+    for column in OTHERS {
+        cases.push(format!("SELECT {column} {both}"));
+        cases.push(format!(
+            "SELECT ANY_VALUE({column}) {both} GROUP BY id, many.m"
+        ));
+    }
+    for expression in [
+        "GREATEST(d, n)",
+        "GREATEST(f, n)",
+        "GREATEST(d, 1.5)",
+        "s32 * 1.5",
+        "b8",
+        "b64",
+    ] {
+        cases.push(format!("SELECT {expression} {both}"));
+    }
+}
+
+/// Statements whose values arrive as parameters. `MySQL` types a parameter
+/// that is no integer DOUBLE beside an integer column, and takes a YEAR's
+/// from the column; both are documented limitations, so an answer that holds
+/// the parameter takes integers alone, beside any column but a YEAR.
+fn parameters(cases: &mut Vec<Case>) {
+    let values = [
+        Value::Int(300),
+        Value::Int(-1),
+        Value::Int(5_000_000_000),
+        Value::UInt(u64::MAX),
+        Value::Double(1.5),
+        Value::Bytes(b"17".to_vec()),
+        Value::NULL,
+    ];
+    for column in INTEGERS.iter().filter(|column| **column != "y") {
+        for value in &values {
+            for sql in [
+                "SELECT IFNULL({c}, ?) FROM widths",
+                "SELECT IF(id = 1, {c}, ?) FROM widths",
+                "SELECT {c} AS x FROM widths UNION ALL SELECT ?",
+                "SELECT id FROM widths WHERE {c} = ?",
+                "SELECT id FROM widths WHERE {c} < ? OR {c} IS NULL",
+            ] {
+                let answered = !sql.contains("WHERE");
+                if answered && !matches!(value, Value::Int(_) | Value::UInt(_)) {
+                    continue;
+                }
+                cases.push(Case {
+                    sql: sql.replace("{c}", column),
+                    parameters: vec![value.clone()],
+                    area: Area::Parameters,
+                });
+            }
+        }
+    }
+}
+
+pub fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
-    set_operations(&mut cases);
-    choices(&mut cases);
-    stored(&mut cases);
-    recursion(&mut cases);
+    for (area, generate) in [
+        (Area::SetOperation, set_operations as fn(&mut Vec<String>)),
+        (Area::Expression, choices),
+        (Area::Expression, stored),
+        (Area::Expression, arithmetic),
+        (Area::Expression, windows),
+        (Area::Recursion, recursion),
+        (Area::Streamed, streamed),
+    ] {
+        let mut generated = Vec::new();
+        generate(&mut generated);
+        cases.extend(generated.into_iter().map(|sql| Case {
+            sql,
+            parameters: Vec::new(),
+            area,
+        }));
+    }
+    parameters(&mut cases);
     cases
 }
 
-/// A value as either protocol gives it to the client, spelled one way.
-fn spelled(value: &Value) -> String {
-    match value {
-        Value::NULL => "NULL".to_owned(),
+/// How a column is declared, as far as a client decodes it by that.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Declared {
+    Integer { bytes: u8, unsigned: bool },
+    Year,
+    Bit,
+    Decimal { scale: u8 },
+    Single,
+    Double,
+    Calendar,
+    Text,
+}
+
+fn declared(column: &mysql_async::Column) -> Declared {
+    let integer = |bytes| Declared::Integer {
+        bytes,
+        unsigned: column.flags().contains(ColumnFlags::UNSIGNED_FLAG),
+    };
+    match column.column_type() {
+        ColumnType::MYSQL_TYPE_TINY => integer(1),
+        ColumnType::MYSQL_TYPE_SHORT => integer(2),
+        // A MEDIUMINT is declared INT here, the same bytes on the wire.
+        ColumnType::MYSQL_TYPE_INT24 | ColumnType::MYSQL_TYPE_LONG => integer(4),
+        ColumnType::MYSQL_TYPE_LONGLONG => integer(8),
+        ColumnType::MYSQL_TYPE_YEAR => Declared::Year,
+        ColumnType::MYSQL_TYPE_BIT => Declared::Bit,
+        ColumnType::MYSQL_TYPE_NEWDECIMAL => Declared::Decimal {
+            scale: column.decimals(),
+        },
+        ColumnType::MYSQL_TYPE_FLOAT => Declared::Single,
+        ColumnType::MYSQL_TYPE_DOUBLE => Declared::Double,
+        ColumnType::MYSQL_TYPE_DATE
+        | ColumnType::MYSQL_TYPE_DATETIME
+        | ColumnType::MYSQL_TYPE_TIME => Declared::Calendar,
+        _ => Declared::Text,
+    }
+}
+
+/// A value as either protocol gives it to the client, spelled one way. Only
+/// what the spelling alone decides is taken out, and only from a column
+/// declared as such: the digits of a float, the fraction of a time. Every
+/// other cell is compared as the digits it was sent as.
+fn spelled(value: &Value, declared: Declared) -> String {
+    let text = match value {
+        Value::NULL => return "NULL".to_owned(),
         Value::Bytes(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) if !text.contains(|character: char| character.is_control()) => text.to_owned(),
             _ => format!("{bytes:?}"),
@@ -236,68 +492,194 @@ fn spelled(value: &Value) -> String {
             if *negative { "-" } else { "" },
             days * 24 + u32::from(*hours)
         ),
-    }
-}
-
-/// A row's text without what only the spelling decides: the fraction digits
-/// a calendar value or a double shows.
-fn plain(cell: &str) -> String {
-    if let Ok(number) = cell.parse::<f64>()
-        && cell.contains(['.', 'e', 'E'])
-    {
-        return number.to_string();
-    }
-    let clock = cell.contains(':');
-    let trimmed = if clock && cell.contains('.') {
-        cell.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        cell
     };
-    trimmed
-        .strip_suffix(" 00:00:00")
-        .unwrap_or(trimmed)
-        .to_owned()
+    match declared {
+        Declared::Single | Declared::Double => text
+            .parse::<f64>()
+            .map_or(text, |number| number.to_string()),
+        Declared::Calendar => {
+            let whole = if text.contains('.') {
+                text.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                &text
+            };
+            whole.strip_suffix(" 00:00:00").unwrap_or(whole).to_owned()
+        }
+        _ => text,
+    }
 }
 
-type Rows = Result<Vec<Vec<String>>, String>;
+/// One answer: its columns, and its rows in one order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    columns: Vec<Declared>,
+    rows: Vec<Vec<String>>,
+}
 
-fn rows(answer: Result<Vec<Row>, mysql_async::Error>) -> Rows {
-    let mut rows = answer
-        .map_err(|error| error.to_string())?
+/// Why a statement was not answered.
+#[derive(Clone, Debug)]
+pub enum Failure {
+    /// The server refused it.
+    Refused(String),
+    /// The connection or its decoding failed, which says nothing of the
+    /// statement.
+    Broken(String),
+}
+
+type Outcome = Result<Answer, Failure>;
+
+async fn ask(conn: &mut Conn, case: &Case, prepared: bool) -> Outcome {
+    let failed = |error: mysql_async::Error| match error {
+        mysql_async::Error::Server(error) => Failure::Refused(error.to_string()),
+        error => Failure::Broken(error.to_string()),
+    };
+    let read = |columns: Option<std::sync::Arc<[mysql_async::Column]>>, rows: Vec<Row>| {
+        let columns = columns
+            .iter()
+            .flat_map(|columns| columns.iter().map(declared))
+            .collect::<Vec<_>>();
+        let mut rows = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .iter()
+                    .zip(&columns)
+                    .map(|(value, declared)| spelled(value, *declared))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        Answer { columns, rows }
+    };
+    if prepared {
+        let parameters = if case.parameters.is_empty() {
+            Params::Empty
+        } else {
+            Params::Positional(case.parameters.clone())
+        };
+        let mut result = conn
+            .exec_iter(&case.sql, parameters)
+            .await
+            .map_err(failed)?;
+        let columns = result.columns();
+        Ok(read(columns, result.collect().await.map_err(failed)?))
+    } else {
+        let mut result = conn.query_iter(&case.sql).await.map_err(failed)?;
+        let columns = result.columns();
+        Ok(read(columns, result.collect().await.map_err(failed)?))
+    }
+}
+
+/// A statement's four answers: text, then prepared.
+pub struct Answers {
+    pub theirs: [Outcome; 2],
+    pub ours: [Outcome; 2],
+}
+
+/// How a statement came out.
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    /// `MySQL`'s rows in both protocols; `Some` where a prepared column is
+    /// declared another type, `MySQL`'s and ours.
+    Same(Option<(Declared, Declared)>),
+    /// Answered here, refused by `MySQL`; the two protocols agree.
+    OnlyHere,
+    /// Refused here in both protocols, for a reason its area allows.
+    Refused,
+    Wrong(&'static str),
+}
+
+/// What `case` may be refused with: branches whose types have no common one
+/// here, a recursive member of another type than its anchor, a member's
+/// arithmetic past BIGINT where `MySQL` refuses the statement as well, and
+/// the `ABS` a member's `AND` need not have reached, a documented limitation.
+fn refusal_allowed(case: &Case, message: &str, theirs: &Outcome) -> bool {
+    match case.area {
+        Area::SetOperation => message.contains("UNION ALL column") && message.contains("has types"),
+        Area::Recursion => {
+            message.contains("unknown table app.c")
+                || (message.contains("out of range")
+                    && (matches!(theirs, Err(Failure::Refused(_))) || message.contains("'abs(")))
+        }
+        _ => false,
+    }
+}
+
+pub fn judge(case: &Case, answers: &Answers) -> Verdict {
+    let [theirs, theirs_prepared] = &answers.theirs;
+    let [ours, ours_prepared] = &answers.ours;
+    if let Some(broken) = [theirs, theirs_prepared, ours, ours_prepared]
         .into_iter()
-        .map(|row| row.unwrap().iter().map(spelled).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
-    rows.sort();
-    Ok(rows)
+        .position(|outcome| matches!(outcome, Err(Failure::Broken(_))))
+    {
+        return Verdict::Wrong(
+            [
+                "MySQL's connection broke",
+                "MySQL's connection broke while prepared",
+                "our connection broke",
+                "our prepared rows could not be decoded",
+            ][broken],
+        );
+    }
+    let (ours, ours_prepared) = match (ours, ours_prepared) {
+        (Ok(ours), Ok(prepared)) => (ours, prepared),
+        (Err(Failure::Refused(one)), Err(Failure::Refused(other))) => {
+            return if refusal_allowed(case, one, theirs) && refusal_allowed(case, other, theirs) {
+                Verdict::Refused
+            } else {
+                Verdict::Wrong("refused for a new reason")
+            };
+        }
+        _ => return Verdict::Wrong("only one of our protocols answers"),
+    };
+    if case.area == Area::Streamed && ours_prepared.rows.len() <= pintail_wire::STREAM_AFTER_ROWS {
+        return Verdict::Wrong("the result was not large enough to be streamed");
+    }
+    let (theirs, theirs_prepared) = match (theirs, theirs_prepared) {
+        (Ok(theirs), Ok(prepared)) => (theirs, prepared),
+        (Err(_), Err(_)) if ours.rows == ours_prepared.rows => return Verdict::OnlyHere,
+        (Err(_), Err(_)) => return Verdict::Wrong("our protocols differ"),
+        _ => return Verdict::Wrong("only one of MySQL's protocols answers"),
+    };
+    if theirs.rows == theirs_prepared.rows {
+        if ours.rows != theirs.rows {
+            return Verdict::Wrong("the text rows differ");
+        }
+        if ours_prepared.rows != theirs.rows {
+            return Verdict::Wrong("the prepared rows differ");
+        }
+    } else if ours.rows != theirs.rows
+        || (ours_prepared.rows != theirs_prepared.rows && ours_prepared.rows != theirs.rows)
+    {
+        // MySQL declares a YEAR beside a TINYINT as TINYINT and cuts it in a
+        // prepared row, and rounds a FLOAT in its text alone. Its text is
+        // the answer; a prepared row may be that or MySQL's own.
+        return Verdict::Wrong("the rows differ where MySQL's protocols do");
+    }
+    Verdict::Same(
+        theirs_prepared
+            .columns
+            .iter()
+            .zip(&ours_prepared.columns)
+            .find(|(theirs, ours)| theirs != ours)
+            .map(|(theirs, ours)| (*theirs, *ours)),
+    )
 }
-
-fn plain_rows(rows: &[Vec<String>]) -> Vec<Vec<String>> {
-    let mut rows = rows
-        .iter()
-        .map(|row| row.iter().map(|cell| plain(cell)).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
-    rows.sort();
-    rows
-}
-
-/// What a statement of the sweep may be refused with: branches whose types
-/// have no common one here, a recursive member of another type than its
-/// anchor, and arithmetic past BIGINT.
-const KNOWN_REFUSALS: [&str; 3] = ["UNION ALL column", "unknown table", "out of range"];
 
 /// What came of the sweep.
 #[derive(Default)]
 pub struct Sweep {
     pub same: usize,
-    /// Answered here, refused by `MySQL`; the two protocols agree.
+    pub streamed: usize,
     pub only_here: Vec<String>,
-    /// Refused here in either protocol.
     pub refused: Vec<String>,
+    /// Right rows under another type, by `MySQL`'s type and ours.
+    pub types: BTreeMap<(Declared, Declared), Vec<String>>,
     pub wrong: Vec<String>,
 }
 
-/// Copies `widths` out of the `MySQL` at `source` into a replica under
-/// `data`, and records it as a finished snapshot does.
+/// Copies the sweep's tables out of the `MySQL` at `source` into a replica
+/// under `data`, and records them as a finished snapshot does.
 async fn copy(source: &Opts, data: &std::path::Path) -> Result<std::path::PathBuf, String> {
     const DATABASE: &str = "db-1";
     const NOW: &str = "2026-01-01T00:00:00Z";
@@ -306,47 +688,67 @@ async fn copy(source: &Opts, data: &std::path::Path) -> Result<std::path::PathBu
     let mut report = pintail_probe::probe(&pool, "app")
         .await
         .map_err(|error| text(&error))?;
-    report.tables.retain(|table| table.name == "widths");
-    let table = report
+    let sizes = [("widths", WIDTHS_ROWS), ("many", MANY_ROWS)];
+    report
         .tables
-        .first()
-        .ok_or("widths was not probed")?
-        .clone();
-    let mut conn = pool.get_conn().await.map_err(|error| text(&error))?;
-    let copied: Vec<Row> = conn
-        .exec("SELECT * FROM widths ORDER BY id", ())
-        .await
-        .map_err(|error| text(&error))?;
-    drop(conn);
-    pool.disconnect().await.map_err(|error| text(&error))?;
-    let mut stored = Vec::new();
-    for (index, row) in copied.into_iter().enumerate() {
-        let values = row
-            .unwrap()
-            .into_iter()
-            .zip(&table.columns)
-            .map(|(value, column)| pintail_snapshot::map_mysql_value("widths", column, value))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| text(&error))?;
-        let Stored::Int64(id) = values[0] else {
-            return Err("widths has no integer key".to_owned());
-        };
-        let key = PrimaryKey::new(vec![KeyPart::Int64(id)]).map_err(|error| text(&error))?;
-        stored.push(StoredRow::new(key, values, index as u64 + 1, false));
+        .retain(|table| sizes.iter().any(|(name, _)| table.name == *name));
+    if report.tables.len() != sizes.len() {
+        return Err("the sweep's tables were not probed".to_owned());
     }
     let metadata_path = data.join("pintail-meta.db");
     let mut metadata = MetaStore::open(&metadata_path).map_err(|error| text(&error))?;
     let secret = b"secret";
-    let report = serde_json::to_string(&report).map_err(|error| text(&error))?;
-    let key = Some(r#"["id"]"#);
+    let probed = serde_json::to_string(&report).map_err(|error| text(&error))?;
     metadata
         .upsert_database(DATABASE, "app", b"unused", NOW)
-        .and_then(|()| metadata.update_database_probe(DATABASE, &report, "polling", NOW))
-        .and_then(|()| metadata.upsert_snapshot_table(DATABASE, "widths", key, key))
-        .and_then(|()| metadata.start_snapshot_chunk(DATABASE, "widths", "all", None, None))
-        .and_then(|()| metadata.complete_snapshot_chunk(DATABASE, "widths", "all", 3))
-        .and_then(|()| metadata.complete_snapshot_table(DATABASE, "widths"))
-        .and_then(|()| metadata.set_database_replication_state(DATABASE, "polling", NOW))
+        .and_then(|()| metadata.update_database_probe(DATABASE, &probed, "polling", NOW))
+        .map_err(|error| text(&error))?;
+    let root = data.join("databases").join(DATABASE).join("tables");
+    let mut conn = pool.get_conn().await.map_err(|error| text(&error))?;
+    for table in &report.tables {
+        let name = table.name.as_str();
+        let copied: Vec<Row> = conn
+            .exec(format!("SELECT * FROM {name}"), ())
+            .await
+            .map_err(|error| text(&error))?;
+        let mut stored = Vec::new();
+        for (index, row) in copied.into_iter().enumerate() {
+            let values = row
+                .unwrap()
+                .into_iter()
+                .zip(&table.columns)
+                .map(|(value, column)| pintail_snapshot::map_mysql_value(name, column, value))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| text(&error))?;
+            let Stored::Int64(id) = values[0] else {
+                return Err(format!("{name} has no integer key"));
+            };
+            let key = PrimaryKey::new(vec![KeyPart::Int64(id)]).map_err(|error| text(&error))?;
+            stored.push(StoredRow::new(key, values, index as u64 + 1, false));
+        }
+        let key = format!("[{:?}]", table.columns[0].name);
+        let key = Some(key.as_str());
+        metadata
+            .upsert_snapshot_table(DATABASE, name, key, key)
+            .and_then(|()| metadata.start_snapshot_chunk(DATABASE, name, "all", None, None))
+            .and_then(|()| {
+                metadata.complete_snapshot_chunk(DATABASE, name, "all", stored.len() as u64)
+            })
+            .and_then(|()| metadata.complete_snapshot_table(DATABASE, name))
+            .map_err(|error| text(&error))?;
+        TableStore::open(
+            pintail_wire::table_directory(&root, name),
+            table.table_schema().map_err(|error| text(&error))?,
+            StoreOptions::default(),
+        )
+        .map_err(|error| text(&error))?
+        .ingest(stored)
+        .map_err(|error| text(&error))?;
+    }
+    drop(conn);
+    pool.disconnect().await.map_err(|error| text(&error))?;
+    metadata
+        .set_database_replication_state(DATABASE, "polling", NOW)
         .and_then(|()| {
             metadata.create_api_key(&NewApiKey {
                 id: "key",
@@ -361,21 +763,26 @@ async fn copy(source: &Opts, data: &std::path::Path) -> Result<std::path::PathBu
             })
         })
         .map_err(|error| text(&error))?;
-    let root = data.join("databases").join(DATABASE).join("tables");
-    TableStore::open(
-        pintail_wire::table_directory(&root, "widths"),
-        table.table_schema().map_err(|error| text(&error))?,
-        StoreOptions::default(),
-    )
-    .map_err(|error| text(&error))?
-    .ingest(stored)
-    .map_err(|error| text(&error))?;
     Ok(metadata_path)
 }
 
+/// Fails unless `conn` reads both tables whole.
+async fn loaded(conn: &mut Conn) -> Result<(), String> {
+    for (table, rows) in [("widths", WIDTHS_ROWS), ("many", MANY_ROWS)] {
+        let counted: Option<usize> = conn
+            .query_first(format!("SELECT COUNT(*) FROM {table}"))
+            .await
+            .map_err(|error| format!("count {table}: {error}"))?;
+        if counted != Some(rows) {
+            return Err(format!("{table} holds {counted:?} rows, not {rows}"));
+        }
+    }
+    Ok(())
+}
+
 /// Runs `cases` against the `MySQL` at `source` and a wire server over a
-/// copy of its `widths`.
-pub fn sweep(source: OptsBuilder, cases: &[String]) -> Result<Sweep, String> {
+/// copy of its tables.
+pub fn sweep(source: OptsBuilder, cases: &[Case]) -> Result<Sweep, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -409,58 +816,209 @@ pub fn sweep(source: OptsBuilder, cases: &[String]) -> Result<Sweep, String> {
             |opts: Opts| async move { Conn::new(opts).await.map_err(|error| error.to_string()) };
         let mut mysql = connect(source).await?;
         mysql
-            .query_drop("SET SESSION max_execution_time = 5000")
+            .query_drop("SET SESSION max_execution_time = 60000")
             .await
             .map_err(|error| error.to_string())?;
         let mut pintail = connect(here.clone()).await?;
+        loaded(&mut mysql).await?;
+        loaded(&mut pintail).await?;
         let mut sweep = Sweep::default();
-        for sql in cases {
-            let theirs = rows(mysql.query(sql).await);
-            let theirs_prepared = rows(mysql.exec(sql, ()).await);
-            let ours = rows(pintail.query(sql).await);
-            let ours_prepared = rows(pintail.exec(sql, ()).await);
-            // A row the client could not decode leaves its connection unusable.
-            if ours_prepared.is_err() {
+        for case in cases {
+            let prepared = [
+                ask(&mut mysql, case, true).await,
+                ask(&mut pintail, case, true).await,
+            ];
+            // A row that could not be decoded leaves its connection unusable.
+            if matches!(prepared[1], Err(Failure::Broken(_))) {
                 pintail = connect(here.clone()).await?;
             }
-            let wrong = |what: &str| {
-                format!(
-                    "{sql}\n  {what}\n  MySQL    {theirs:?}\n  prepared {theirs_prepared:?}\n  \
-                     ours     {ours:?}\n  prepared {ours_prepared:?}"
-                )
+            let [theirs_prepared, ours_prepared] = prepared;
+            let answers = if case.area == Area::Parameters {
+                Answers {
+                    theirs: [theirs_prepared.clone(), theirs_prepared],
+                    ours: [ours_prepared.clone(), ours_prepared],
+                }
+            } else {
+                Answers {
+                    theirs: [ask(&mut mysql, case, false).await, theirs_prepared],
+                    ours: [ask(&mut pintail, case, false).await, ours_prepared],
+                }
             };
-            match (&theirs, &theirs_prepared, &ours, &ours_prepared) {
-                (_, _, Err(error), Err(_))
-                    if KNOWN_REFUSALS.iter().any(|known| error.contains(known)) =>
-                {
-                    sweep.refused.push(format!("{sql} -- {error}"));
+            // Nothing after this would be compared with MySQL.
+            for outcome in &answers.theirs {
+                if let Err(Failure::Broken(error)) = outcome {
+                    return Err(format!("MySQL's connection broke at {}: {error}", case.sql));
                 }
-                (_, _, Err(_), Err(_)) => sweep.wrong.push(wrong("refused for a new reason")),
-                (_, _, Err(_), Ok(_)) | (_, _, Ok(_), Err(_)) => {
-                    sweep.wrong.push(wrong("only one protocol answers"));
+            }
+            let shown = |outcome: &Outcome| {
+                let mut text = format!("{outcome:?}");
+                if let Some((end, _)) = text.char_indices().nth(400) {
+                    text.truncate(end);
                 }
-                (Ok(theirs), Ok(theirs_prepared), Ok(ours), Ok(ours_prepared)) => {
-                    let ours = [plain_rows(ours), plain_rows(ours_prepared)];
-                    let theirs = [plain_rows(theirs), plain_rows(theirs_prepared)];
-                    // MySQL's own protocols disagree where it declares a YEAR
-                    // a TINYINT and cuts it: there both of ours have to give
-                    // the answer it does not cut.
-                    if ours == theirs || (ours[0] == ours[1] && theirs.contains(&ours[0])) {
-                        sweep.same += 1;
-                    } else {
-                        sweep.wrong.push(wrong("the rows differ"));
+                text
+            };
+            let sql = format!("{} {:?}", case.sql, case.parameters);
+            match judge(case, &answers) {
+                Verdict::Same(types) => {
+                    sweep.same += 1;
+                    sweep.streamed += usize::from(case.area == Area::Streamed);
+                    if let Some(types) = types {
+                        sweep.types.entry(types).or_default().push(sql);
                     }
                 }
-                (_, _, Ok(ours), Ok(ours_prepared)) => {
-                    if plain_rows(ours) == plain_rows(ours_prepared) {
-                        sweep.only_here.push(sql.clone());
-                    } else {
-                        sweep.wrong.push(wrong("our protocols differ"));
-                    }
-                }
+                Verdict::OnlyHere => sweep.only_here.push(sql),
+                Verdict::Refused => sweep.refused.push(sql),
+                Verdict::Wrong(what) => sweep.wrong.push(format!(
+                    "{sql}\n  {what}\n  MySQL    {}\n  prepared {}\n  ours     {}\n  prepared {}",
+                    shown(&answers.theirs[0]),
+                    shown(&answers.theirs[1]),
+                    shown(&answers.ours[0]),
+                    shown(&answers.ours[1]),
+                )),
             }
         }
         server.abort();
         Ok(sweep)
     })
+}
+
+/// Each way the sweep once passed without having compared, or having
+/// compared less than it said, planted and judged.
+mod tests {
+    use super::{Answer, Answers, Area, Case, Declared, Failure, Outcome, Value, Verdict};
+    use super::{judge, spelled};
+
+    const BIG: Declared = Declared::Integer {
+        bytes: 8,
+        unsigned: false,
+    };
+
+    fn case(area: Area) -> Case {
+        Case {
+            sql: "SELECT s8 FROM widths".to_owned(),
+            parameters: Vec::new(),
+            area,
+        }
+    }
+
+    fn answered(declared: Declared, cell: &str) -> Answer {
+        Answer {
+            columns: vec![declared],
+            rows: vec![vec![spelled(&Value::Bytes(cell.into()), declared)]],
+        }
+    }
+
+    fn refused(message: &str) -> Outcome {
+        Err(Failure::Refused(message.to_owned()))
+    }
+
+    fn verdict(area: Area, theirs: [Outcome; 2], ours: [Outcome; 2]) -> Verdict {
+        judge(&case(area), &Answers { theirs, ours })
+    }
+
+    #[test]
+    fn equal_answers_are_the_same() {
+        let one = || Ok(answered(BIG, "1"));
+        assert_eq!(
+            verdict(Area::Expression, [one(), one()], [one(), one()]),
+            Verdict::Same(None)
+        );
+    }
+
+    #[test]
+    fn a_table_that_is_not_there_is_no_allowed_refusal() {
+        let one = || Ok(answered(BIG, "1"));
+        let missing = || refused("ERROR 1146 (42S02): unknown table app.widths");
+        for area in [Area::SetOperation, Area::Recursion, Area::Expression] {
+            assert!(matches!(
+                verdict(area, [one(), one()], [missing(), missing()]),
+                Verdict::Wrong(_)
+            ));
+        }
+        // Nor is a second protocol's own reason hidden behind an allowed one.
+        let anchor = || refused("unknown table app.c");
+        assert!(matches!(
+            verdict(Area::Recursion, [one(), one()], [anchor(), missing()]),
+            Verdict::Wrong(_)
+        ));
+        assert_eq!(
+            verdict(Area::Recursion, [one(), one()], [anchor(), anchor()]),
+            Verdict::Refused
+        );
+    }
+
+    #[test]
+    fn a_run_that_failed_on_mysql_alone_is_not_an_answer_only_here() {
+        let one = || Ok(answered(BIG, "1"));
+        for theirs in [
+            [one(), refused("ERROR 3024 (HY000): interrupted")],
+            [refused("ERROR 3024 (HY000): interrupted"), one()],
+        ] {
+            assert!(matches!(
+                verdict(Area::Expression, theirs, [one(), one()]),
+                Verdict::Wrong(_)
+            ));
+        }
+        let no = || refused("ERROR 1264 (22003): Out of range value");
+        assert_eq!(
+            verdict(Area::Expression, [no(), no()], [one(), one()]),
+            Verdict::OnlyHere
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_is_never_taken_for_an_answer() {
+        for lost in 0..4 {
+            let mut outcomes = [(); 4].map(|()| Ok(answered(BIG, "1")));
+            outcomes[lost] = Err(Failure::Broken("connection closed".to_owned()));
+            let [text, prepared, ours, ours_prepared] = outcomes;
+            assert!(matches!(
+                verdict(Area::Expression, [text, prepared], [ours, ours_prepared]),
+                Verdict::Wrong(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn digits_past_a_double_are_compared() {
+        let declared = Declared::Decimal { scale: 2 };
+        let theirs = || Ok(answered(declared, "9223372036854775807.00"));
+        for other in ["9223372036854775800.00", "9223372036854775807"] {
+            assert_eq!(
+                verdict(
+                    Area::SetOperation,
+                    [theirs(), theirs()],
+                    [theirs(), Ok(answered(declared, other))]
+                ),
+                Verdict::Wrong("the prepared rows differ")
+            );
+        }
+    }
+
+    #[test]
+    fn mysqls_cut_prepared_row_is_not_right_as_text() {
+        let (whole, cut) = (|| Ok(answered(BIG, "1901")), || Ok(answered(BIG, "109")));
+        assert!(matches!(
+            verdict(Area::Expression, [whole(), cut()], [cut(), cut()]),
+            Verdict::Wrong(_)
+        ));
+        assert_eq!(
+            verdict(Area::Expression, [whole(), cut()], [whole(), whole()]),
+            Verdict::Same(None)
+        );
+    }
+
+    #[test]
+    fn another_type_and_a_result_held_whole_are_seen() {
+        let one = || Ok(answered(BIG, "1"));
+        let text = || Ok(answered(Declared::Text, "1"));
+        assert_eq!(
+            verdict(Area::Expression, [one(), one()], [text(), text()]),
+            Verdict::Same(Some((BIG, Declared::Text)))
+        );
+        assert!(matches!(
+            verdict(Area::Streamed, [one(), one()], [one(), one()]),
+            Verdict::Wrong(_)
+        ));
+    }
 }
