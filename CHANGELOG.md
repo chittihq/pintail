@@ -200,7 +200,9 @@ read late, and on converted character sets.
   several `ALTER` statements while an older release was stopped or behind.
 - `ALTER TABLE ... CONVERT TO CHARACTER SET` is kept with the table's schema
   history. A later replication cycle could go back to the old character set
-  and store new text garbled. Resync a table converted under an older release.
+  and store new text garbled. A table converted under an older release goes on
+  doing so after the upgrade, and nothing names it: resync it then, also when
+  it was resynced before.
 - A column added with a default that the source changed or dropped before the
   mirror read the `ALTER` could have the stored rows filled with the later
   default. The table is copied again when the source no longer shows the
@@ -250,10 +252,10 @@ read late, and on converted character sets.
   gives the database's job back, and one table whose copy keeps failing does
   not hold up the others. A database none of whose tables could be copied
   stays in `error` after a cycle instead of turning `streaming`.
-- A table without a primary or unique key whose first or forced copy was cut
-  short, by a restart or a lost connection, could keep the rows written
-  meanwhile twice, for good; this was reproduced on 0.1.8-rc4. The upgrade
-  does not repair such a table: compare its `COUNT(*)` with the source, and
+- A table without a primary or unique key could keep rows twice, for good,
+  when Pintail was stopped or killed during the database's first copy and rows
+  were written meanwhile; this was reproduced on 0.1.7, 0.1.8-rc4 and
+  0.1.8-rc5. The upgrade does not repair such a table: compare its `COUNT(*)` with the source, and
   resync it if they differ.
 - The keyless policy `reject` compares table names without regard to case, as
   the copy does.
@@ -285,7 +287,8 @@ read late, and on converted character sets.
   are. Up to now a copy from a server in another time zone stored its
   `TIMESTAMP` values off by the difference, and one from a server whose
   default character set is not utf8mb4 stored `?` for characters that set
-  lacks, while the tables read as healthy. After the upgrade polled tables of
+  lacks, while the tables read as healthy; one with other characters outside
+  ASCII, such as `é` under latin1, could not be copied at all. After the upgrade polled tables of
   such a source are compared in full once, by themselves. Under change capture
   the tables an earlier release copied are named in the log and in their
   status (`resync_advised`) until they are copied again: resync them after the
