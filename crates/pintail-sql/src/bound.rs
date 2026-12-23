@@ -2601,6 +2601,29 @@ impl BoundQuery {
     /// away `SELECT name FROM legacy`, which has exactly one right answer.
     ///
     /// Projections therefore enter only when something orders them: `DISTINCT`
+    /// The BIT width of output column `index`: the widest branch's, where
+    /// every branch of a set operation is a BIT or NULL. Beside anything else
+    /// the column is that type's.
+    #[must_use]
+    pub fn output_bit_width(&self, index: usize) -> Option<u8> {
+        let mut widest = None;
+        let branches = self
+            .union_all
+            .iter()
+            .chain(self.set_ops.iter().map(|(_, branch)| branch));
+        let own = self.projection.get(index)?;
+        if !matches!(own.expr.kind, BoundExprKind::Literal(Value::Null)) {
+            widest = Some(self.result_bit_width(&own.expr)?);
+        }
+        for branch in branches {
+            let other = branch.projection.get(index)?;
+            if !matches!(other.expr.kind, BoundExprKind::Literal(Value::Null)) {
+                widest = widest.max(Some(branch.output_bit_width(index)?));
+            }
+        }
+        widest
+    }
+
     /// compares every projected row against every other, and an `ORDER BY` key
     /// is a projection index.
     #[must_use]

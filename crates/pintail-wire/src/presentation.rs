@@ -2,8 +2,9 @@
 use pintail_catalog::CatalogSnapshot;
 use pintail_protocol::{Column, ColumnFlags, ColumnType};
 use pintail_sql::{
-    AggregateFunction, BinaryOp, BoundAggregate, BoundExpr, BoundExprKind, BoundJoinKind,
-    BoundQuery, DatePart, ScalarFunction, SourceFacts, SpatialFunction, WindowFunction,
+    AggregateFunction, BinaryOp, BoundAggregate, BoundColumn, BoundExpr, BoundExprKind,
+    BoundJoinKind, BoundQuery, DatePart, ScalarFunction, SourceFacts, SpatialFunction,
+    WindowFunction,
 };
 use pintail_types::{DataType, Value};
 
@@ -21,12 +22,12 @@ pub(crate) fn columns(
         .map(|(index, projection)| {
             let mut column = projected(query, index, catalog, facts)
                 .unwrap_or_else(|| expression(&projection.expr, query, catalog, facts));
-            if let Some(width) = query.result_bit_width(&projection.expr) {
+            if let Some(width) = query.output_bit_width(index) {
                 column.coltype = ColumnType::MysqlTypeBit;
                 column.column_length = u32::from(width);
                 column.character_set = 63;
                 column.decimals = 0;
-                column.colflags |= ColumnFlags::BINARY_FLAG;
+                column.colflags |= ColumnFlags::BINARY_FLAG | ColumnFlags::UNSIGNED_FLAG;
             }
             column.column.clone_from(&projection.name);
             // The hidden columns sort the totals after their groups; any
@@ -101,6 +102,8 @@ fn projected(
         _ => expression(&projection.expr, query, catalog, facts),
     };
     let mut known = !is_null_literal(&projection.expr);
+    let rank = |medium: bool| if medium { 2 } else { 3 };
+    let mut int = rank(medium(query, index, catalog, facts));
     for branch in query
         .union_all
         .iter()
@@ -117,9 +120,13 @@ fn projected(
         let Some(right) = projected(branch, index, catalog, facts) else {
             continue;
         };
+        // A branch that is a set operation itself is an INT where it says so.
+        let other = rank(!united(branch) && medium(branch, index, catalog, facts));
         if known {
-            unite(&mut column, &right, projection.expr.data_type);
+            unite(&mut column, &right, (int, other), projection.expr.data_type);
+            int = int.max(other);
         } else {
+            int = other;
             column = right;
             column.colflags.set(ColumnFlags::NOT_NULL_FLAG, false);
             known = true;
@@ -132,6 +139,24 @@ fn is_null_literal(expr: &BoundExpr) -> bool {
     matches!(expr.kind, BoundExprKind::Literal(Value::Null))
 }
 
+/// Gives the integer `column` the type that holds the integer `right` too.
+fn hold_both(column: &mut Column, right: &Column) {
+    let widest =
+        |column: &Column| unsigned(column) && column.coltype == ColumnType::MysqlTypeLonglong;
+    let unified = match (unsigned(column), unsigned(right)) {
+        (true, true) => DataType::UInt64,
+        (left, other) if left && widest(column) || other && widest(right) => DataType::Decimal {
+            precision: 20,
+            scale: 0,
+        },
+        _ => DataType::Int64,
+    };
+    let nullable = !column.colflags.contains(ColumnFlags::NOT_NULL_FLAG);
+    // No column says here that its INT is a MEDIUMINT.
+    unite(column, right, (3, 3), Some(unified));
+    column.colflags.set(ColumnFlags::NOT_NULL_FLAG, !nullable);
+}
+
 /// Gives `column` the declaration `MySQL` gives a set operation's column
 /// that holds both `column` and `right`, whose values were unified to
 /// `unified`. The declared type has to agree with it: a prepared statement's
@@ -142,7 +167,10 @@ fn is_null_literal(expr: &BoundExpr) -> bool {
 /// otherwise the next type above the unsigned one does - SMALLINT for
 /// TINYINT beside TINYINT UNSIGNED, DECIMAL past BIGINT UNSIGNED. A DECIMAL
 /// has room for the most digits either side has before and after the point.
-fn unite(column: &mut Column, right: &Column, unified: Option<DataType>) {
+///
+/// `ints` is the rank of an INT on either side: `MySQL` has a MEDIUMINT
+/// below it, which is declared INT here.
+fn unite(column: &mut Column, right: &Column, ints: (u8, u8), unified: Option<DataType>) {
     let left = column.clone();
     column.column_length = left.column_length.max(right.column_length);
     column.colflags.set(
@@ -163,8 +191,16 @@ fn unite(column: &mut Column, right: &Column, unified: Option<DataType>) {
                 whole(&left).max(whole(right)) + u32::from(scale) + 1 + u32::from(scale > 0);
             column.colflags.set(ColumnFlags::UNSIGNED_FLAG, false);
         }
+        // A FLOAT beside a number it cannot count is a DOUBLE, and its
+        // values are written as one.
+        Some(DataType::Float64) if left.coltype == ColumnType::MysqlTypeFloat => {
+            column.coltype = ColumnType::MysqlTypeDouble;
+            column.column_length = 22;
+            column.decimals = 31;
+        }
         Some(unified) => {
-            let Some((left_rank, right_rank)) = integer_rank(&left).zip(integer_rank(right)) else {
+            let ranks = integer_rank(&left, ints.0).zip(integer_rank(right, ints.1));
+            let Some((left_rank, right_rank)) = ranks else {
                 return;
             };
             let unsigned_result =
@@ -188,14 +224,54 @@ fn unite(column: &mut Column, right: &Column, unified: Option<DataType>) {
     }
 }
 
-/// An integer declaration's place among `MySQL`'s five widths. A MEDIUMINT
-/// is declared INT here and told apart by its display width.
-fn integer_rank(column: &Column) -> Option<u8> {
+/// Whether output column `index` of `query` hands on a MEDIUMINT column. The
+/// display width does not tell: an INT(8) holds every INT.
+fn medium(
+    query: &BoundQuery,
+    index: usize,
+    catalog: &CatalogSnapshot,
+    facts: &SourceFacts,
+) -> bool {
+    let Some(item) = query.projection.get(index) else {
+        return false;
+    };
+    // Beside a branch of the other sign the column is converted.
+    let read = match &item.expr.kind {
+        BoundExprKind::Scalar {
+            function: ScalarFunction::Cast(DataType::Int64),
+            args,
+        } if args.len() == 1 => &args[0],
+        _ => &item.expr,
+    };
+    let BoundExprKind::Column(reference) = &read.kind else {
+        return false;
+    };
+    column_fact(reference, catalog, facts)
+        .is_some_and(|fact| fact.mysql_data_type.as_deref() == Some("mediumint"))
+}
+
+/// What the source says of the stored column `reference`.
+fn column_fact<'a>(
+    reference: &BoundColumn,
+    catalog: &CatalogSnapshot,
+    facts: &'a SourceFacts,
+) -> Option<&'a pintail_sql::ColumnFacts> {
+    let database = catalog.database_by_id(reference.database_id)?;
+    let table = database.table_by_id(reference.table_id)?;
+    facts.columns.iter().find(|fact| {
+        fact.database.eq_ignore_ascii_case(database.name())
+            && fact.table.eq_ignore_ascii_case(table.name())
+            && fact.column.eq_ignore_ascii_case(&reference.name)
+    })
+}
+
+/// An integer declaration's place among `MySQL`'s five widths, an INT's
+/// being `int`.
+fn integer_rank(column: &Column, int: u8) -> Option<u8> {
     match column.coltype {
         ColumnType::MysqlTypeTiny => Some(0),
         ColumnType::MysqlTypeShort => Some(1),
-        ColumnType::MysqlTypeLong if column.column_length <= 9 => Some(2),
-        ColumnType::MysqlTypeLong => Some(3),
+        ColumnType::MysqlTypeLong => Some(int),
         ColumnType::MysqlTypeLonglong => Some(4),
         _ => None,
     }
@@ -421,17 +497,16 @@ fn expression(
                     {
                         column.decimals = 0;
                     }
-                    // A materialized derived table stores a computed integer
-                    // of up to eleven digits as INT (measured against MySQL
-                    // 8.4); a merged one keeps the type, and so does a set
-                    // operation, whose rows are stored under its own.
+                    // A materialized derived table stores a short computed
+                    // integer as INT; a merged one keeps the type, and so
+                    // does a set operation, whose rows are stored under its
+                    // own.
                     if rollup(input) && rollup_key(&projection.expr, input) {
                         copied_rollup_key(&mut column);
                     } else if materialized_derived(input)
                         && !united(input)
                         && !stored_column(&projection.expr, input)
-                        && integer(&column)
-                        && column.column_length <= 11
+                        && stored_as_int(&column, resolved_expr(&projection.expr, input))
                     {
                         column.coltype = ColumnType::MysqlTypeLong;
                     }
@@ -450,11 +525,7 @@ fn expression(
             }
             if let Some(database) = catalog.database_by_id(reference.database_id)
                 && let Some(table) = database.table_by_id(reference.table_id)
-                && let Some(fact) = facts.columns.iter().find(|fact| {
-                    fact.database.eq_ignore_ascii_case(database.name())
-                        && fact.table.eq_ignore_ascii_case(table.name())
-                        && fact.column.eq_ignore_ascii_case(&reference.name)
-                })
+                && let Some(fact) = column_fact(reference, catalog, facts)
             {
                 database.name().clone_into(&mut column.schema);
                 column.table.clone_from(&reference.relation_name);
@@ -512,6 +583,9 @@ fn expression(
                 column.column_length = u32::MAX;
                 column.colflags |= ColumnFlags::from_bits(16 | 128);
             }
+            if reference.bit_width.is_some() {
+                column.colflags |= ColumnFlags::UNSIGNED_FLAG;
+            }
         }
         BoundExprKind::GroupKey(index) => {
             if let Some(expr) = query.group_by.get(*index) {
@@ -563,6 +637,19 @@ fn expression(
                             column
                                 .colflags
                                 .set(ColumnFlags::NOT_NULL_FLAG, !default.nullable);
+                            // The default is a value of the column too, and
+                            // the rows are stored to answer the window.
+                            let other = expression(default, query, catalog, facts);
+                            if !is_null_literal(default)
+                                && integer(&column)
+                                && integer(&other)
+                                && !matches!(default.kind, BoundExprKind::Column(_))
+                            {
+                                hold_both(&mut column, &other);
+                                if stored_as_int(&column, default) {
+                                    column.coltype = ColumnType::MysqlTypeLong;
+                                }
+                            }
                         }
                         if column.coltype == ColumnType::MysqlTypeString {
                             column.coltype = ColumnType::MysqlTypeVarString;
@@ -781,18 +868,43 @@ fn expression(
                     _ if spatial.result_type() == DataType::Float64 => column.column_length = 23,
                     _ => {}
                 },
-                ScalarFunction::Coalesce
-                | ScalarFunction::NullIf
-                | ScalarFunction::Greatest { .. }
-                | ScalarFunction::Least { .. } => {
-                    if let Some(widest) = inputs.iter().max_by_key(|column| column.column_length) {
-                        column.column_length = widest.column_length;
-                        if column.character_set == 63 && inputs.iter().all(integer) {
-                            column.coltype = widest.coltype;
+                // NULLIF answers its first argument or nothing.
+                ScalarFunction::NullIf => {
+                    if let Some(first) = first {
+                        column.column_length = first.column_length;
+                        if column.character_set == 63 && integer(first) {
+                            column.coltype = first.coltype;
                             column
                                 .colflags
-                                .set(ColumnFlags::UNSIGNED_FLAG, inputs.iter().all(unsigned));
+                                .set(ColumnFlags::UNSIGNED_FLAG, unsigned(first));
                         }
+                    }
+                }
+                // Each argument may be the answer, so the type holds them
+                // all: `IFNULL(tinyint_col, 300)` is no TINYINT.
+                ScalarFunction::Coalesce
+                | ScalarFunction::Greatest { .. }
+                | ScalarFunction::Least { .. } => {
+                    let mut known = args
+                        .iter()
+                        .zip(&inputs)
+                        .filter(|(arg, _)| !is_null_literal(arg))
+                        .map(|(_, input)| input);
+                    let numbers = column.character_set == 63 && known.clone().all(integer);
+                    if let Some(widest) = known.clone().map(|input| input.column_length).max() {
+                        column.column_length = widest;
+                    }
+                    if numbers && let Some(first) = known.next() {
+                        let mut holds = first.clone();
+                        for input in known {
+                            hold_both(&mut holds, input);
+                        }
+                        column.coltype = holds.coltype;
+                        column.decimals = holds.decimals;
+                        column.column_length = holds.column_length;
+                        column
+                            .colflags
+                            .set(ColumnFlags::UNSIGNED_FLAG, unsigned(&holds));
                     }
                 }
                 ScalarFunction::Round { .. } | ScalarFunction::Truncate { .. } => {
@@ -1149,6 +1261,21 @@ fn united(query: &BoundQuery) -> bool {
     (!query.union_all.is_empty() || !query.set_ops.is_empty()) && !rollup(query)
 }
 
+/// The most digits, a sign counted among them, that a computed integer may
+/// have for `MySQL` 8.4 to store it as an INT: every number they spell fits.
+const STORED_INT_DIGITS: u32 = 9;
+
+/// Whether `MySQL` stores the computed integer `expr`, presented as
+/// `column`, as an INT when it copies the rows. It counts a sign for a
+/// written number, which is presented here by its digits alone.
+fn stored_as_int(column: &Column, expr: &BoundExpr) -> bool {
+    let sign = u32::from(matches!(
+        expr.kind,
+        BoundExprKind::Literal(Value::Int64(0..) | Value::UInt64(_))
+    ));
+    integer(column) && column.column_length.saturating_add(sign) <= STORED_INT_DIGITS
+}
+
 /// The grouping key `expr` reads, as a slot of either spelling.
 fn key_of<'a>(expr: &BoundExpr, query: &'a BoundQuery) -> Option<&'a BoundExpr> {
     match &expr.kind {
@@ -1172,12 +1299,15 @@ fn stored_column(expr: &BoundExpr, query: &BoundQuery) -> bool {
 
 /// A key of `GROUP BY ... WITH ROLLUP` as `MySQL` stores it when it copies
 /// the rollup's rows, to sort them or for the query around it: the key is an
-/// expression there, NULL in the totals, so one of up to eleven digits is an
-/// INT whatever the column was - a YEAR is INT UNSIGNED (measured against
-/// `MySQL` 8.4). A rollup sent as it is produced keeps the column's type.
+/// expression there, NULL in the totals, so a short one is an INT whatever
+/// the column was - a YEAR is INT UNSIGNED - and an INT itself a BIGINT
+/// (measured against `MySQL` 8.4). A rollup sent as it is produced keeps the
+/// column's type.
 fn copied_rollup_key(column: &mut Column) {
     let year = column.coltype == ColumnType::MysqlTypeYear;
-    if year || (integer(column) && column.column_length <= 11) {
+    if integer(column) && column.column_length > STORED_INT_DIGITS {
+        column.coltype = ColumnType::MysqlTypeLonglong;
+    } else if year || integer(column) {
         column.coltype = ColumnType::MysqlTypeLong;
         if year {
             // INT UNSIGNED, without YEAR's zero-filled display.
@@ -1196,9 +1326,9 @@ fn group_key(column: &mut Column, expr: &BoundExpr) {
             column.coltype = ColumnType::MysqlTypeBlob;
             column.colflags |= ColumnFlags::from_bits(16);
         }
-        // The grouping temporary table stores an integer of up to eleven
-        // digits as INT; a wider one - `id + 1`, NTILE - stays BIGINT.
-        if integer(column) && column.column_length <= 11 {
+        // The grouping temporary table stores a short integer as INT; a
+        // wider one - `id + 1`, NTILE - stays BIGINT.
+        if stored_as_int(column, expr) {
             column.coltype = ColumnType::MysqlTypeLong;
             column.colflags.set(ColumnFlags::BINARY_FLAG, false);
         }
@@ -1722,6 +1852,8 @@ mod tests {
             ("u8", DataType::UInt8, "tinyint unsigned"),
             ("u16", DataType::UInt16, "smallint unsigned"),
             ("u24", DataType::UInt32, "mediumint unsigned"),
+            ("old_u32", DataType::UInt32, "int(8) unsigned"),
+            ("old_s64", DataType::Int64, "bigint(10)"),
             ("u32", DataType::UInt32, "int unsigned"),
             ("u64", DataType::UInt64, "bigint unsigned"),
             ("y", DataType::Year, "year"),
@@ -1831,6 +1963,57 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A prepared statement sends as many bytes as the declaration says, so
+    /// it has to hold every value the expression can give. Types as `MySQL`
+    /// 8.4 declares them; a server before 8.0.19 reports display widths, and
+    /// an INT(8) or BIGINT(10) is no narrower for its own.
+    #[test]
+    fn a_declaration_holds_every_value_of_its_column() {
+        use ColumnType::{
+            MysqlTypeLong as Int, MysqlTypeLonglong as Big, MysqlTypeNewdecimal as Dec,
+            MysqlTypeTiny as Tiny,
+        };
+        for (sql, expected) in [
+            ("SELECT IFNULL(s8, 300) FROM widths", (Big, false)),
+            ("SELECT COALESCE(s8, NULL, 0) FROM widths", (Big, false)),
+            ("SELECT IFNULL(s32, 5000000000) FROM widths", (Big, false)),
+            ("SELECT IFNULL(u32, s8) FROM widths", (Big, false)),
+            ("SELECT IFNULL(s8, s32) FROM widths", (Int, false)),
+            ("SELECT IFNULL(s64, u64) FROM widths", (Dec, false)),
+            ("SELECT GREATEST(s8, u32) FROM widths", (Big, false)),
+            ("SELECT NULLIF(s8, 300) FROM widths", (Tiny, false)),
+            ("SELECT MAX(IFNULL(s8, 300)) FROM widths", (Big, false)),
+            (
+                "SELECT LAG(s8, 1, 300) OVER (ORDER BY id) FROM widths",
+                (Int, false),
+            ),
+            (
+                "SELECT LAG(s32, 1, 5000000000) OVER (ORDER BY id) FROM widths",
+                (Big, false),
+            ),
+            (
+                "SELECT old_u32 FROM widths UNION ALL SELECT s8 FROM widths",
+                (Big, false),
+            ),
+            (
+                "SELECT old_s64 FROM widths GROUP BY old_s64 WITH ROLLUP ORDER BY old_s64",
+                (Big, false),
+            ),
+            (
+                "SELECT k FROM (SELECT DISTINCT 9999999999 AS k FROM widths) d",
+                (Big, false),
+            ),
+            (
+                "SELECT k FROM (SELECT DISTINCT 99999999 AS k FROM widths) d",
+                (Int, false),
+            ),
+            ("SELECT u32 + u32 AS k FROM widths GROUP BY k", (Big, true)),
+        ] {
+            let (coltype, unsigned, _) = declared(sql)[0];
+            assert_eq!((coltype, unsigned), expected, "{sql}");
         }
     }
 

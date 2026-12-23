@@ -502,6 +502,12 @@ stays readable as a list of things to fix.
   repaired on read, because the positional text is also how a DECIMAL
   member of that size is stored, so resync a table whose documents hold
   such doubles.
+- A set operation of a `FLOAT` column and a `BIT` column is a FLOAT, where
+  MySQL makes it a DOUBLE.
+- `MIN` and `MAX` of a `BIT` column answer its number, where MySQL answers
+  its bytes, and a `BIT` key of `GROUP BY ... WITH ROLLUP` its bytes where
+  MySQL answers the number once it copies the rows (under `ORDER BY`, in a
+  derived table); `ANY_VALUE` of one answers the number in both.
 - `IF` and `CASE` over `BIT` values of different widths answer every value
   at the widest width (`0x0032` for a `BIT(8)` value beside a `BIT(16)`
   one), where MySQL answers each at its own. Grouped by, such an
