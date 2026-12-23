@@ -922,9 +922,6 @@ stays readable as a list of things to fix.
   delete of one of them removes it. The source has no index in that order, so
   a full comparison of a table with other numbers than 0 and 1 in its key has
   it read and sort the table once for every 10,000 rows.
-- Under polling `caught_up` can read true for one cycle after a full
-  comparison although rows changed behind the page it was reading; the next
-  cycle brings them.
 - Source-key reconciliation materializes the full source and replica keysets in
   memory, so very large tables need memory proportional to their key inventory
   until a bloom-assisted or partitioned anti-join is implemented.
@@ -1376,6 +1373,9 @@ but may be wrong.
 - A database with tables polled by a cursor reports `caught_up` only right
   after a reconciliation. Between two of them a deleted row can still be
   served, so its state is unknown and `unverified_tables` counts the tables.
+  It stays unknown after a reconciliation too when rows were deleted from such
+  a table while it ran, until the next one. A row updated then without a later
+  value in its cursor column is not seen.
 
 - A DOUBLE group key of negative zero prints as `0` on the packed grouping
   path, where MySQL prints the first zero the group met: `-0` for a group

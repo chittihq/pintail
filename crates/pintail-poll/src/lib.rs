@@ -146,6 +146,7 @@ pub enum PollStrategy {
 
 /// Durable result for one table cycle.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent findings, not states
 pub struct TablePollOutcome {
     /// Source table.
     pub table: String,
@@ -165,6 +166,12 @@ pub struct TablePollOutcome {
     pub reconciled: bool,
     /// Whether every row was compared with the source, asked for or not.
     pub compared_in_full: bool,
+    /// Whether the replica is known to hold what the source held. A table
+    /// followed by its cursor was read only from where the last cycle
+    /// stopped, and a row deleted below that, or changed without moving its
+    /// cursor, stays as it was: such a table is known to be current only by a
+    /// full comparison that nothing was changed behind.
+    pub verified: bool,
     /// Source aggregate chunks checked during this cycle.
     pub chunks_scanned: usize,
     /// Mismatched chunks whose full rows were fetched.
@@ -301,10 +308,107 @@ impl PollError {
 /// A table the source no longer has is retired, and the others go on. Polling
 /// reads no `DROP`, and the table's own answer is as good as one.
 ///
+/// A cycle that compares a table in full can take minutes, and rows change
+/// meanwhile behind the page it reads and in the tables before it. An
+/// ordinary cycle follows it here and brings those; its answer says which
+/// tables are known to be current ([`TablePollOutcome::verified`]).
+///
 /// # Errors
 ///
 /// Returns the first source, mapping, storage, or metadata failure.
 pub async fn run_poll_cycle(
+    pool: &Pool,
+    metadata_path: &Path,
+    database_id: &str,
+    report: &ProbeReport,
+    targets: Vec<PollTarget>,
+    options: PollOptions,
+) -> Result<PollResult, PollError> {
+    let after = PollOptions {
+        reconcile: false,
+        force: false,
+        reconcile_tables: BTreeSet::new(),
+        ..options.clone()
+    };
+    let mut compared =
+        poll_every_table(pool, metadata_path, database_id, report, targets, options).await?;
+    if !compared.tables.iter().any(|table| table.compared_in_full) {
+        return Ok(compared);
+    }
+    let (gone, targets) = compared
+        .targets
+        .into_iter()
+        .partition::<Vec<_>, _>(|target| compared.gone.contains(&target.source.name));
+    let next = poll_every_table(
+        pool,
+        metadata_path,
+        database_id,
+        report,
+        targets,
+        after.clone(),
+    )
+    .await?;
+    for table in &mut compared.tables {
+        let Some(outcome) = next
+            .tables
+            .iter()
+            .find(|outcome| outcome.table == table.table)
+        else {
+            table.verified = false;
+            continue;
+        };
+        if table.strategy == PollStrategy::Cursor && table.compared_in_full {
+            let still = outcome.source_count == table.source_count
+                && !outcome.changed
+                && (outcome.ingested, outcome.tombstones) == (0, 0);
+            // Rows the source marks as deleted are counted there and not kept
+            // here, so the two counts say nothing about such a table.
+            table.verified = if option_for_table(&after.soft_delete_columns, &table.table).is_some()
+            {
+                still
+            } else {
+                let target = next
+                    .targets
+                    .iter()
+                    .find(|target| target.source.name == table.table);
+                target.map(live_rows).transpose()? == Some(outcome.source_count)
+            };
+        } else {
+            table.verified = outcome.verified;
+        }
+        table.changed |= outcome.changed;
+        table.ingested += outcome.ingested;
+        table.tombstones += outcome.tombstones;
+        table.unique_repairs += outcome.unique_repairs;
+        table.source_count = outcome.source_count;
+        table.version = outcome.version;
+    }
+    compared.gone.extend(next.gone);
+    compared.targets = next.targets;
+    compared.targets.extend(gone);
+    compared
+        .targets
+        .sort_by(|left, right| left.source.name.cmp(&right.source.name));
+    Ok(compared)
+}
+
+/// The rows a table holds.
+fn live_rows(target: &PollTarget) -> Result<u64, PollError> {
+    let snapshot = target.store.snapshot();
+    let Some((first, last)) = snapshot.key_bounds() else {
+        return Ok(0);
+    };
+    let column_ids = column_ids_named(&snapshot, &target.source.name, &target.source.key.columns)?;
+    let mut chunks = ProjectedChunks::open(&snapshot, &first, &last, &column_ids)?;
+    let mut count = 0;
+    while let Some(rows) = chunks.next()? {
+        count += u64::try_from(rows.len()).unwrap_or(u64::MAX);
+    }
+    Ok(count)
+}
+
+/// One pass over the tables (see [`run_poll_cycle`]).
+async fn poll_every_table(
     pool: &Pool,
     metadata_path: &Path,
     database_id: &str,
@@ -1582,6 +1686,7 @@ async fn poll_table(
         version,
         reconciled: sync.reconciled,
         compared_in_full: reconcile_requested,
+        verified: strategy != PollStrategy::Cursor,
         chunks_scanned: sync.chunks_scanned,
         chunks_redumped: sync.chunks_redumped,
         unique_repairs: sync.unique_repairs,

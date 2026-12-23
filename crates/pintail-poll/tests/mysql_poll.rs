@@ -329,6 +329,9 @@ async fn polling_crud_delete_repair_unique_reuse_cascade_and_noop_storage() {
     .await
     .expect("cursor sync before reconcile");
     assert_eq!(outcome(&blind, "cursor_rows").ingested, 1);
+    // The deleted row is still held, and nothing in this cycle can tell.
+    assert!(!outcome(&blind, "cursor_rows").verified);
+    assert!(outcome(&blind, "keyed_rows").verified);
     assert_eq!(
         MetaStore::open(&metadata_path)
             .unwrap()
@@ -352,6 +355,7 @@ async fn polling_crud_delete_repair_unique_reuse_cascade_and_noop_storage() {
     .await
     .expect("scheduled delete reconciliation");
     assert_eq!(outcome(&reconciled, "cursor_rows").tombstones, 1);
+    assert!(outcome(&reconciled, "cursor_rows").verified);
     targets = reconciled.targets;
     assert_ids(&targets, "cursor_rows", &[4, 5]);
 
@@ -629,6 +633,7 @@ async fn a_pass_writes_only_the_rows_that_changed() {
                 [(3, 0), (2, 0), (0, 1), (1, 0)][step],
                 "{name} after {sql}"
             );
+            assert!(outcome.verified, "{name} after {sql}");
             let rows = table(&polled.targets, name)
                 .store()
                 .snapshot()
@@ -899,13 +904,13 @@ async fn a_comparison_streamed_by_key_ends_as_the_source_is() {
         let by_cursor = mysql
             .query_batch(&format!(
                 "SELECT COUNT(*) FROM mysql.general_log WHERE command_type = 'Execute' \
-                   AND argument LIKE '%FROM `app`.`{name}`%ORDER BY `updated_at`%LIMIT 2 %';"
+                   AND argument LIKE '%FROM `app`.`{name}` ORDER BY `updated_at`%';"
             ))
             .expect("the source's log");
         assert_eq!(
             by_cursor.trim() != "0",
             matches!(name, "words" | "marked" | "flags"),
-            "{name} read {by_cursor} pages by its cursor"
+            "{name} was read whole by its cursor {by_cursor} times"
         );
     }
     before.disconnect().await.expect("disconnect");

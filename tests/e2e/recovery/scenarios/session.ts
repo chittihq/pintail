@@ -288,9 +288,6 @@ async function advised(ctx: Context) {
  * compared in full once. The comparison is held at its third page while rows
  * are inserted, changed and deleted on both sides of it. A database that reads
  * as caught up holds what the source holds, and the source is quiet by then.
- * Known to fail until 0.1.9: the cycle that compared everything reads as
- * caught up although rows changed behind the page it had read; the next one
- * does not (docs/limitations.md).
  */
 async function comparedWhileWriting(ctx: Context) {
   const source = new Source(false, elsewhere)

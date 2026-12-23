@@ -10,8 +10,8 @@ use mysql_async::Pool;
 use pintail_cdc::{CdcOptions, CdcTarget, RetiredTables, Watermark, run_cdc};
 use pintail_meta::{DatabaseRecord, MetaStore, TableRecord};
 use pintail_poll::{
-    CascadePlan, CascadeTable, PollOptions, PollStrategy, PollTarget, TablePollOutcome,
-    apply_cascade_plan, plan_cascade_pass, read_cascade_queues, run_poll_cycle,
+    CascadePlan, CascadeTable, PollOptions, PollTarget, TablePollOutcome, apply_cascade_plan,
+    plan_cascade_pass, read_cascade_queues, run_poll_cycle,
 };
 use pintail_probe::ProbeReport;
 use pintail_store::StoreOptions;
@@ -1127,7 +1127,7 @@ async fn run_cycle(
                 };
                 drop(pool.get_conn().await.map_err(unavailable)?);
                 pool.disconnect().await.map_err(unavailable)?;
-                return Ok(polled(&[], reconcile, unread));
+                return Ok(polled(&[], unread));
             }
             let cursor_overrides = records
                 .iter()
@@ -1186,7 +1186,7 @@ async fn run_cycle(
                         format!("the source no longer has {names}; the rows are kept as they were"),
                     ));
                 }
-                polled(&result.tables, reconcile, unread)
+                polled(&result.tables, unread)
             })
             .map_err(|error| CycleError::source(display(&error), error.source_unavailable()))
         }
@@ -1241,20 +1241,12 @@ fn set_aside_beyond_poll_versions(
     Ok((targets, beyond.len()))
 }
 
-/// What a polling pass over `tables` proved. One table's failure fails the
-/// pass, so each was read; but a table followed by its cursor was read only
-/// from where the last pass stopped. A row deleted below that, or changed
-/// without moving its cursor, stays as it was until a reconciliation, so
-/// between two of them such a table is not known to be current. Nor is any
-/// of the `unread` tables the pass left out.
-fn polled(tables: &[TablePollOutcome], reconciled: bool, unread: usize) -> CycleOutcome {
-    let unverified_tables = unread
-        + tables
-            .iter()
-            .filter(|table| {
-                !(reconciled || table.compared_in_full) && table.strategy == PollStrategy::Cursor
-            })
-            .count();
+/// What a polling cycle over `tables` proved. One table's failure fails the
+/// cycle, so each was read; which of them are known to be current it says
+/// itself ([`TablePollOutcome::verified`]). None of the `unread` tables is,
+/// which the cycle left out.
+fn polled(tables: &[TablePollOutcome], unread: usize) -> CycleOutcome {
+    let unverified_tables = unread + tables.iter().filter(|table| !table.verified).count();
     CycleOutcome {
         rows: tables
             .iter()
@@ -3051,11 +3043,11 @@ mod tests {
         );
     }
 
-    /// A cursor table counts as known to be current when every row of it was
-    /// compared, whether or not the pass was asked to reconcile.
+    /// A table counts as known to be current when the cycle says so, and not
+    /// for having been compared: rows may have changed behind that.
     #[test]
-    fn a_table_compared_in_full_is_verified_without_a_reconciliation() {
-        let polled = |compared_in_full| {
+    fn a_table_is_current_when_its_cycle_verified_it() {
+        let polled = |verified, unread| {
             super::polled(
                 &[pintail_poll::TablePollOutcome {
                     table: "notes".to_owned(),
@@ -3065,18 +3057,21 @@ mod tests {
                     tombstones: 0,
                     source_count: 1,
                     version: 1,
-                    reconciled: compared_in_full,
-                    compared_in_full,
+                    reconciled: true,
+                    compared_in_full: true,
+                    verified,
                     chunks_scanned: 0,
                     chunks_redumped: 0,
                     unique_repairs: 0,
                 }],
-                false,
-                0,
+                unread,
             )
             .unverified_tables
         };
-        assert_eq!((polled(false), polled(true)), (1, 0));
+        assert_eq!(
+            (polled(false, 0), polled(true, 0), polled(true, 2)),
+            (1, 0, 2)
+        );
     }
 
     /// A polled table of one row at `version`, stored under `directory`.
