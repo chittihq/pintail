@@ -5,7 +5,330 @@ memoization disabled. This is a warm-cache result for the deterministic
 TPC-H-derived fixture, not a one-second promise for arbitrary joins or larger
 scale factors. The separate eight-query fixture contains 20,000,000 rows.
 
-## 0.1.7 release requalification
+## 0.1.8 release requalification
+
+This evidence was re-run for the 0.1.8 stable release. The baseline is the
+previous stable release, tag `v0.1.7` (tag object
+`b3a7784dc74ef21ce247f01a657e3cf48439db0b`, commit
+`8ba6ac0808cc48e6377876ad12332ae6f12044fb`). The candidate is the 0.1.8
+release tree (`2c8539d939ead1fa6fea29b85a0f225125243bc8`); the commits after
+it bank evidence, docs and the version only. Both releases contain the Q05
+join change this file first qualified, so this pair measures what every
+engine change between the two releases did to it. It does not isolate any
+single commit.
+
+Both TPC-H executables are plain release builds (not profile-guided) from
+clean detached checkouts, each with its own target directory and the same
+prebuilt dashboard. Each was built with the compiler its own tree pins: rustc
+1.97.0 for the baseline, 1.99.0 for the candidate. Their SHA-256 digests are
+`0348d95a…` for the baseline and `08f19230…` for the candidate. The raw
+reports record them in full.
+
+### Configuration and host
+
+**These numbers are not comparable with the 0.1.7 tables below.** The 0.1.7
+study ran on an AMD Ryzen 9 9950X. This one ran on a 16-vCPU cloud host with
+an AMD EPYC processor (31 GiB of RAM, `/dev/kvm` present), because no Ryzen
+host was free, and it is clearly slower: the 0.1.7 release answers Q05 in
+about 330 ms here and answered it in 125 ms there. Compare the two arms only
+within each table. The Pintail server ran as a native process and the harness
+MySQL 8.4 source in a container beside it, one workload after another.
+
+Both arms used a 4 GiB query-memory ceiling. `innodb_buffer_pool_size` on the
+harness MySQL was raised to 4 GiB before seeding, and every replay report
+records it at that value. The matched comparison allows 16 GiB of spill per
+query and 32 GiB in total. The one-second target uses the default spill
+limits of 1 GiB and 8 GiB.
+
+One SF1 replica (8,660,779 rows, 6,000,749 of them line items) was created
+with the baseline executable, and a copy of it was put aside before any
+candidate opened it. Each executable was then started on that replica in
+turn, one at a time, the baseline first, and replayed with
+`benchmark/replay-tpch.ts`. Each replay runs the query against MySQL again and
+compares the ordered answers exactly. Loading and snapshot time are excluded.
+The four-query comparison uses one warmup and three measured runs. The target
+uses two warmups and fifteen measured runs.
+
+Before every replay the harness waited for the server's background work to
+end. The 0.1.7 study's rule, at most 0.05 s of CPU in each of three
+consecutive 10-second windows, never holds for a 0.1.7 server on this host:
+idle, with not one file changing, it uses 0.13 s or more in every window. The
+rule used here, for both arms, is at most 0.5 s of CPU in each of three
+consecutive windows and not one segment or manifest file added, changed or
+removed during them. The baseline met it after 30 s and the candidate after
+**130 s**, the time it took to rewrite the replica in its own segment format.
+The candidate then used 0.02 to 0.04 s a window, so before its four-query
+replay it met the older rule as well.
+
+The host ran nothing else of this study's while measuring. In the whole-host
+[load samples](q05-join-qualification/rel-0.1.8-host-load.json), taken every
+15 seconds, the host's own management agents used 13% of one logical CPU on
+average while the TPC-H part ran and never more than 44%.
+
+### Measured TPC-H results (retained replica)
+
+| Query | v0.1.7 median ms | 0.1.8 median ms | Speedup |
+|---|---:|---:|---:|
+| q01-pricing-summary | 5,589.35 | 114.40 | 48.86× |
+| q03-shipping-priority | 157.96 | 105.30 | 1.50× |
+| q05-local-supplier-volume | 329.92 | 316.05 | 1.04× |
+| q10-returned-item-reporting | 422.27 | 363.52 | 1.16× |
+
+Every sample in both arms matched MySQL exactly. The two arms also produced
+identical answer and SQL hashes. No query is slower in the candidate.
+
+Three runs do not settle the smaller differences on this host. The three
+samples of Q05 lie between 310 and 368 ms in the baseline and between 258 and
+319 ms in the candidate, and those of Q10 between 343 and 470 and between 345
+and 410 ms: the ranges overlap, so this table shows neither query as changed.
+Those of Q01 and Q03 do not overlap.
+
+With the default spill limits, the candidate's fifteen Q05 samples have a
+**291.91 ms median and a 455.31 ms p95**, and the slowest sample is 455.31
+ms. Every sample is under one second, and every answer is exact (answer
+SHA-256 `917d70a3…`, the same as the original study's). The same
+fifteen-sample target was repeated once on the same replica:
+**303.66 ms median, 321.24 ms p95**, also all exact. Both runs are banked;
+the first is the target of record.
+
+Because three samples left Q05 open, the baseline ran the same fifteen-sample
+target once, on the copy of the replica that no candidate had opened:
+335.61 ms median, 445.74 ms p95, all exact. The candidate's two medians are
+13% and 10% below it. The single slow samples are of the same size in both
+arms.
+
+The `EXPLAIN ANALYZE` profiles keep the join shape of 0.1.7:
+
+| Q05 profile observation | v0.1.7 | 0.1.8 |
+|---|---:|---:|
+| Fact segments read | 31 | 31 |
+| Fact rows emitted to the intermediate join | 857,148 | 170,678 |
+| Fact storage blocks decoded | 1,564 of 3,124 | 1,564 of 3,124 |
+| Fact scan time in the profile | 19.8 ms | 24.1 ms |
+| Final joined rows | 6,869 | 6,869 |
+| Output rows | 5 | 5 |
+| Spill files | 0 | 0 |
+| Total spill bytes written | 0 | 0 |
+
+The candidate's fact scan drops the rows that match no supplier itself, so it
+emits exactly the 170,678 rows the intermediate join keeps in both arms. Most
+of the statement's time is in the outer join in both profiles (226 of 285 ms
+and 203 of 260 ms), which receives the same rows either way; that is why Q05
+gains little.
+
+In Q01 the time went from the aggregate: 5,695 ms of its own in the
+baseline's profile and 13 ms in the candidate's, over the same blocks and the
+same 5,576,143 rows, with the candidate's scan taking 78 ms instead of 15.
+
+The raw reports are the
+[baseline](q05-join-qualification/rel-0.1.8-tpch-baseline.json),
+[candidate](q05-join-qualification/rel-0.1.8-tpch-candidate.json),
+[default-spill target](q05-join-qualification/rel-0.1.8-q05-target.json),
+[repeated target](q05-join-qualification/rel-0.1.8-q05-target-repeat.json) and
+[baseline target](q05-join-qualification/rel-0.1.8-q05-target-baseline.json)
+replays, each with every sample; the four-query reports also hold the
+profiles.
+
+### Layout
+
+The two arms read the same storage layout. After its start the candidate
+rewrote every segment of the replica from format 7 to format 8, table by
+table, but kept their number (31 for the fact table) and their size (the
+segments of each of the six largest tables have the same total size to the
+byte before and after). No supplement with merges
+turned off was needed, unlike in 0.1.7. The baseline was not started on the
+rewritten replica: a 0.1.7 server cannot read it, as the upgrade notes say.
+
+### 20M comparison
+
+All 20M figures come from a second 16-vCPU AMD EPYC host of the same kind as
+the TPC-H host (host fingerprint `be066b00…`), and the [storage scan
+qualification](storage-scan-qualification.md) uses the same runs. Each engine
+container was limited to eight CPUs and 8 GiB, and Pintail's query-memory
+ceiling was 4 GiB. The two images are what each tree's own Dockerfile builds
+by default, as each release ships: a plain release build for the baseline, a
+profile-guided one for the candidate, both compiled with rustc 1.97.1. The
+differences below therefore include the build mode; the TPC-H part above
+compares plain builds.
+
+Two pairs of harness runs came first and **contradict each other**. The
+comparison therefore rests on a third measurement, which alternates the two
+releases on merged tables. All three are shown as measured.
+
+#### The two harness pairs
+
+`bun run benchmark/run.ts` ran four times: candidate, baseline, then in the
+opposite order baseline, candidate. Medians of the memo-disabled engine track
+in ms, fifteen samples after two warmups:
+
+| Query | First pair v0.1.7 | First pair 0.1.8 | Change | Reversed pair v0.1.7 | Reversed pair 0.1.8 | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.74 | 0.86 | **+16.2%** | 1.02 | 0.47 | −53.9% |
+| Q2: Filtered count | 4.28 | 3.36 | −21.5% | 4.09 | 2.01 | −50.9% |
+| Q3: Group by status | 11.44 | 13.20 | **+15.4%** | 11.22 | 8.96 | −20.1% |
+| Q4: Region × status breakdown | 15.41 | 35.48 | **+130.2%** | 15.10 | 13.04 | −13.6% |
+| Q5: Monthly revenue (2023) | 12.24 | 16.48 | **+34.6%** | 12.26 | 9.45 | −22.9% |
+| Q6: Top 10 spenders | 20.97 | 37.70 | **+79.8%** | 26.04 | 18.17 | −30.2% |
+| Q7: Regional analytics | 37.06 | 58.97 | **+59.1%** | 37.98 | 29.88 | −21.3% |
+| Q8: Join users + orders | 20.14 | 19.28 | −4.3% | 19.83 | 16.78 | −15.4% |
+
+In the first pair the candidate is slower on six of the eight queries; in the
+reversed pair it is faster on all eight. **The cause of the slow first
+candidate run is not known.** What was observed:
+
+- ClickHouse, the same image in every run, was 15% to 73% slower in the first
+  candidate run than in the baseline run after it. That speaks for a slower
+  host during that run. It does not account for all of Pintail's difference:
+  on Q4 and Q6 Pintail lost more than ClickHouse did.
+- That host's
+  [load samples](q05-join-qualification/rel-0.1.8-host-load-20m.json) show no
+  foreign process above 0.6 of a logical CPU while those queries ran. Time taken by other guests of the physical machine
+  was not recorded.
+- The fact table's layout differed between all four runs. In both baseline
+  runs it was still being merged, at 184 to 190 segments. The first candidate
+  run had waited through MySQL's slow reference queries, and its table was
+  merged to 107; in the second it still had 196 or 197.
+
+In all four runs every canonical and novel query matched MySQL, the harness
+gate passed, and both engines reported zero concurrency errors at every client
+count. The harness PASS covers exact answers and its memo-dashboard speed
+threshold; it is not a cross-revision regression gate. MySQL's reference
+times and answers were measured by the first candidate run and reused by the
+other three, whose checkouts differed from their commits in that one file
+only, under the dirty-tree override. The first candidate run is also the
+release validation's own benchmark run and stays its evidence, so the
+release's banked benchmark shows the slower figures.
+
+The raw reports are the
+[first candidate](q05-join-qualification/rel-0.1.8-eight-query-candidate.json),
+[first baseline](q05-join-qualification/rel-0.1.8-eight-query-baseline.json),
+[second baseline](q05-join-qualification/rel-0.1.8-eight-query-baseline-repeat.json)
+and
+[second candidate](q05-join-qualification/rel-0.1.8-eight-query-candidate-repeat.json)
+runs.
+
+#### Alternating rounds on merged tables
+
+Both releases then ran side by side on the same host, each in its own
+container with a replica it had copied itself from the same MySQL source.
+Measuring began once no segment count had changed for a minute and less than
+0.6 of a logical CPU was busy: the baseline's fact table had come to rest at
+**74 segments** and the candidate's at **107**. The servers were then
+restarted with settled-result memoization disabled. In each of 16 rounds every query ran on one release and
+then on the other, two warmups and fifteen samples over HTTP and the same over
+the MySQL protocol, and the order of the releases swapped every round. The
+rule was fixed before any figure was read: a query counts as slower when the
+median of its per-round ratios is above 1.10 and the candidate is slower in at
+least three quarters of the rounds.
+
+| Query (HTTP) | v0.1.7 median ms | 0.1.8 median ms | v0.1.7 min ms | 0.1.8 min ms | Median of round ratios | Range of round ratios | Rounds slower |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.42 | 0.41 | 0.30 | 0.29 | 0.99 | 0.71–1.25 | 7 of 16 |
+| Q2: Filtered count | 3.57 | 2.06 | 3.09 | 1.69 | 0.58 | 0.53–0.61 | 0 of 16 |
+| Q3: Group by status | 10.10 | 8.16 | 9.20 | 7.24 | 0.80 | 0.76–1.09 | 1 of 16 |
+| Q4: Region × status breakdown | 14.06 | 11.55 | 12.85 | 10.37 | 0.82 | 0.76–0.91 | 0 of 16 |
+| Q5: Monthly revenue (2023) | 13.60 | 11.05 | 12.37 | 10.16 | 0.81 | 0.79–1.11 | 1 of 16 |
+| Q6: Top 10 spenders | 19.62 | 16.21 | 16.93 | 14.13 | 0.82 | 0.65–0.88 | 0 of 16 |
+| Q7: Regional analytics | 36.31 | 32.69 | 32.56 | 30.88 | 0.89 | 0.76–0.98 | 0 of 16 |
+| Q8: Join users + orders | 18.10 | 15.06 | 14.80 | 12.27 | 0.83 | 0.69–0.91 | 0 of 16 |
+
+**No query is slower in the candidate.** Q1 is unchanged and the other seven
+are 11% to 42% faster. The MySQL protocol gives the same picture, with median
+ratios from 0.51 to 0.99. At 16 concurrent clients on the mixed workload the
+baseline completed 293, 305 and 316 queries per second in three runs and the
+candidate 300, 341 and 336, without errors. All answers were equal between the
+releases before the rounds began; this run did not compare them with MySQL
+again. Time taken by other guests was at most 0.5% in any block of samples,
+and ClickHouse's Q4, run once a round as a control, stayed between 64 and 75
+ms.
+
+So 107 merged segments do not by themselves make 0.1.8 slower than 0.1.7, and
+the first pair's figures were not reproduced. That does not explain them.
+
+A third server in the same rounds ran the candidate with merging held off, on
+the 200 segments it had copied. It answered Q5 in 7.30 ms and Q7 in 26.27 ms,
+against 11.05 and 32.69 ms on the merged table; the other six queries differ
+by less than 0.9 ms. On its merged table 0.1.8 therefore needs about half as
+much time again for Q5 and a quarter more for Q7 than on the unmerged one; the
+repeated rounds below show the same (8.33 and 27.77 ms unmerged). The baseline
+was not measured unmerged.
+
+The 16 rounds were repeated on the same three servers 38 minutes after the
+first run had ended. No segment count had changed (74, 107 and 200). The host
+was slower and less even this time, with up to 1.7% of its time taken by other
+guests in a block of samples:
+
+| Query (HTTP) | v0.1.7 median ms | 0.1.8 median ms | Median of round ratios | Range of round ratios | Rounds slower | Ratio over the MySQL protocol |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.63 | 0.59 | 0.93 | 0.77–1.36 | 7 of 16 | 0.97 |
+| Q2: Filtered count | 3.92 | 2.37 | 0.60 | 0.53–0.70 | 0 of 16 | 0.56 |
+| Q3: Group by status | 11.77 | 9.57 | 0.83 | 0.75–0.88 | 0 of 16 | 0.82 |
+| Q4: Region × status breakdown | 15.40 | 13.00 | 0.85 | 0.77–1.13 | 1 of 16 | 0.84 |
+| Q5: Monthly revenue (2023) | 15.31 | 12.56 | 0.82 | 0.74–0.99 | 0 of 16 | 0.81 |
+| Q6: Top 10 spenders | 25.01 | 21.36 | 0.92 | 0.59–1.03 | 1 of 16 | 0.80 |
+| Q7: Regional analytics | 44.01 | 36.62 | 0.81 | 0.65–1.00 | 0 of 16 | 0.80 |
+| Q8: Join users + orders | 21.45 | 19.00 | 0.88 | 0.70–1.03 | 1 of 16 | 0.86 |
+
+Again no query is slower in the candidate. At 16 clients the baseline
+completed 266, 273 and 261 queries per second and the candidate 263, 291 and
+279. Between the two runs the servers were not restarted and received only the
+row counts that read the segment number, and one Q1 of a start that was broken
+off. The servers' disk reads were counted this time, and none were recorded in
+any block. These rounds therefore say nothing about merged tables that have to
+be read from the disk.
+
+The raw samples are in
+[the first alternating run](q05-join-qualification/rel-0.1.8-alternating-a.jsonl)
+and
+[the one after the idle time](q05-join-qualification/rel-0.1.8-alternating-b.jsonl).
+
+A harness pair was also started on the TPC-H host and abandoned unfinished,
+because MySQL's cold Q6 alone took 2,779 s (46 minutes) on that host's disk.
+Nothing of it is used here.
+
+### Release gate
+
+The release's validation run is separate; it was not repeated here. On the
+candidate commit its oracle stage matched all 4,500 fixed-corpus queries
+against MySQL 8.4.13, and its E2E stages record 8,479 checks passed with 0
+failed, 4 documented-gap warnings and 49 skipped against both MySQL 8.4 and
+8.0.
+
+### Deviations from the original procedure
+
+- The pair is release against release, not one change's parent against that
+  change.
+- Everything ran on 16-vCPU, 31 GiB cloud hosts with a local docker daemon,
+  AMD EPYC instead of the Ryzen 9 9950X of 0.1.7. The 20M benchmark still
+  limits each engine container to eight CPUs and 8 GiB.
+- The retained replica was built by a copy of the setup half of
+  `benchmark/run-tpch.ts`, kept outside the repository, that raised the MySQL
+  buffer pool before seeding. It uses the same schema, seed-42 generator and
+  snapshot path, with the candidate tree's `seed.ts`, which loads the same
+  rows over several connections. The benchmark images were being built while
+  the replica was created, and nothing was measured then. The session files
+  were kept outside the repository.
+- The wait for background work uses the rule described under *Configuration
+  and host*, not the one of 0.1.7.
+- The baseline also ran the fifteen-sample target, on a copy of the replica;
+  0.1.7 ran it on the candidate only.
+- `benchmark/replay-tpch.ts` is the same in both trees; the TPC-H replays ran
+  the candidate tree's copy. `benchmark/run.ts` differs: the candidate's
+  rounds its summary figures to 0.1 ms instead of whole milliseconds and
+  carries an optional cache study, which was off. Each arm of the 20M pairs ran
+  its own tree's copy; the tables here are computed from the raw samples, which
+  both record in the same way.
+- The 20M part ran on a second host of the same kind. Its comparison rests on
+  alternating rounds driven by a script outside the repository, with the
+  harness's queries and container limits, because the two harness pairs
+  disagreed. Three of the four harness runs used the dirty-tree override for
+  the shared MySQL reference file.
+
+## Historical: 0.1.7 release requalification (superseded)
+
+This section records the requalification for the 0.1.7 release, before the
+0.1.8 requalification above. Its numbers describe those revisions and hosts
+only.
 
 This evidence was re-run for the 0.1.7 stable release. The baseline is the
 previous stable release, tag `v0.1.6` (tag object

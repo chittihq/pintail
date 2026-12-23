@@ -1,0 +1,5903 @@
+{
+  "interval_seconds": 15,
+  "host_type": "16-vCPU cloud host (AMD EPYC), 31 GiB RAM, /dev/kvm present, local docker daemon; one host for every workload of this study, run one after another",
+  "scope": "Whole-host samples, including this study's own builds, seeding, snapshots, harness containers and measured work. load1 is the one-minute load average; cpu_pct is percent of one logical CPU, averaged over the 15 seconds before the sample from the processes' own CPU counters, for the four busiest command names. Processes that began and ended between two samples are not counted.",
+  "other_processes": "Processes that are not part of this study (the host's own management and monitoring agents, kernel threads) are recorded as 'other'.",
+  "hosts": [
+    {
+      "role": "setup",
+      "work": "image pulls, checkouts, the two native release builds (side by side), seeding the SF1 source, creating the retained replica with the baseline, building both benchmark images",
+      "logical_cpus": 16,
+      "ram_gib": 31,
+      "start": "2026-12-23T04:19:47Z",
+      "end": "2026-12-23T05:10:50Z",
+      "samples": 205,
+      "load1_mean": 8.74,
+      "load1_max": 38.78,
+      "containers_min_max": [
+        0,
+        1
+      ],
+      "unrelated_containers": 0,
+      "other_process_cpu_pct": {
+        "mean": 26.9,
+        "max": 284.2
+      },
+      "other_process_bursts_over_50pct": [
+        {
+          "at": "2026-12-23T04:19:47Z",
+          "cpu_pct": 171.9
+        },
+        {
+          "at": "2026-12-23T04:21:02Z",
+          "cpu_pct": 158.5
+        },
+        {
+          "at": "2026-12-23T04:21:17Z",
+          "cpu_pct": 193.7
+        },
+        {
+          "at": "2026-12-23T04:21:32Z",
+          "cpu_pct": 58.2
+        },
+        {
+          "at": "2026-12-23T04:22:32Z",
+          "cpu_pct": 165.5
+        },
+        {
+          "at": "2026-12-23T04:23:32Z",
+          "cpu_pct": 284.2
+        },
+        {
+          "at": "2026-12-23T04:25:32Z",
+          "cpu_pct": 59.9
+        },
+        {
+          "at": "2026-12-23T04:36:33Z",
+          "cpu_pct": 65.9
+        },
+        {
+          "at": "2026-12-23T04:55:34Z",
+          "cpu_pct": 109.5
+        },
+        {
+          "at": "2026-12-23T04:56:34Z",
+          "cpu_pct": 98.3
+        },
+        {
+          "at": "2026-12-23T04:59:34Z",
+          "cpu_pct": 129.1
+        },
+        {
+          "at": "2026-12-23T04:59:49Z",
+          "cpu_pct": 118.9
+        },
+        {
+          "at": "2026-12-23T05:00:04Z",
+          "cpu_pct": 64.0
+        },
+        {
+          "at": "2026-12-23T05:00:34Z",
+          "cpu_pct": 166.7
+        },
+        {
+          "at": "2026-12-23T05:00:49Z",
+          "cpu_pct": 68.0
+        },
+        {
+          "at": "2026-12-23T05:01:19Z",
+          "cpu_pct": 63.6
+        },
+        {
+          "at": "2026-12-23T05:02:19Z",
+          "cpu_pct": 68.8
+        },
+        {
+          "at": "2026-12-23T05:02:34Z",
+          "cpu_pct": 58.2
+        },
+        {
+          "at": "2026-12-23T05:04:20Z",
+          "cpu_pct": 53.9
+        },
+        {
+          "at": "2026-12-23T05:08:20Z",
+          "cpu_pct": 65.2
+        },
+        {
+          "at": "2026-12-23T05:09:20Z",
+          "cpu_pct": 53.0
+        },
+        {
+          "at": "2026-12-23T05:10:35Z",
+          "cpu_pct": 58.2
+        }
+      ],
+      "samples_detail": [
+        {
+          "at": "2026-12-23T04:19:47Z",
+          "load1": 13.89,
+          "containers": 0,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 269.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 171.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 72.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 10.7
+            }
+          ],
+          "other_pct": 171.9
+        },
+        {
+          "at": "2026-12-23T04:20:02Z",
+          "load1": 18.29,
+          "containers": 0,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 537.9
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 51.5
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 40.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 30.4
+            }
+          ],
+          "other_pct": 30.4
+        },
+        {
+          "at": "2026-12-23T04:20:17Z",
+          "load1": 22.32,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 392.5
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 104.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 31.8
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 12.7
+            }
+          ],
+          "other_pct": 31.8
+        },
+        {
+          "at": "2026-12-23T04:20:32Z",
+          "load1": 26.69,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 433.0
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 107.5
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 51.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 48.6
+            }
+          ],
+          "other_pct": 22.3
+        },
+        {
+          "at": "2026-12-23T04:20:47Z",
+          "load1": 32.11,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 361.9
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 182.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 74.3
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 55.6
+            }
+          ],
+          "other_pct": 32.6
+        },
+        {
+          "at": "2026-12-23T04:21:02Z",
+          "load1": 33.59,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 381.7
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 257.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 158.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 148.3
+            }
+          ],
+          "other_pct": 158.5
+        },
+        {
+          "at": "2026-12-23T04:21:17Z",
+          "load1": 37.26,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "cc1",
+              "cpu_pct": 385.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 193.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 160.3
+            },
+            {
+              "cmd": "rustc",
+              "cpu_pct": 109.6
+            }
+          ],
+          "other_pct": 193.7
+        },
+        {
+          "at": "2026-12-23T04:21:32Z",
+          "load1": 37.36,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "cc1",
+              "cpu_pct": 216.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 205.0
+            },
+            {
+              "cmd": "rustc",
+              "cpu_pct": 133.4
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 89.8
+            }
+          ],
+          "other_pct": 58.2
+        },
+        {
+          "at": "2026-12-23T04:21:47Z",
+          "load1": 38.78,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 261.8
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 215.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 211.2
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 89.3
+            }
+          ],
+          "other_pct": 30.4
+        },
+        {
+          "at": "2026-12-23T04:22:02Z",
+          "load1": 36.1,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 548.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 205.9
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 151.7
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 92.9
+            }
+          ],
+          "other_pct": 19.0
+        },
+        {
+          "at": "2026-12-23T04:22:17Z",
+          "load1": 32.78,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 913.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 292.3
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 172.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 26.6
+            }
+          ],
+          "other_pct": 26.6
+        },
+        {
+          "at": "2026-12-23T04:22:32Z",
+          "load1": 31.14,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 954.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 165.5
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 140.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 121.0
+            }
+          ],
+          "other_pct": 165.5
+        },
+        {
+          "at": "2026-12-23T04:22:47Z",
+          "load1": 27.95,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 754.3
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 95.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 25.0
+            },
+            {
+              "cmd": "as",
+              "cpu_pct": 15.2
+            }
+          ],
+          "other_pct": 25.0
+        },
+        {
+          "at": "2026-12-23T04:23:02Z",
+          "load1": 23.93,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 613.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 5.6
+        },
+        {
+          "at": "2026-12-23T04:23:17Z",
+          "load1": 21.01,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 828.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 23.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.0
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 3.9
+            }
+          ],
+          "other_pct": 23.2
+        },
+        {
+          "at": "2026-12-23T04:23:32Z",
+          "load1": 19.12,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 840.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 284.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 284.2
+        },
+        {
+          "at": "2026-12-23T04:23:47Z",
+          "load1": 16.66,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 800.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 17.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 17.2
+        },
+        {
+          "at": "2026-12-23T04:24:02Z",
+          "load1": 14.51,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 501.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 3.9
+        },
+        {
+          "at": "2026-12-23T04:24:17Z",
+          "load1": 12.26,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 300.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 24.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.1
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.0
+            }
+          ],
+          "other_pct": 24.2
+        },
+        {
+          "at": "2026-12-23T04:24:32Z",
+          "load1": 10.34,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 201.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 13.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 13.2
+        },
+        {
+          "at": "2026-12-23T04:24:47Z",
+          "load1": 8.72,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 288.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 4.4
+        },
+        {
+          "at": "2026-12-23T04:25:02Z",
+          "load1": 10.55,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1593.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 2.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.8
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.1
+            }
+          ],
+          "other_pct": 2.9
+        },
+        {
+          "at": "2026-12-23T04:25:17Z",
+          "load1": 11.5,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1067.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 21.0
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.5
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 5.1
+            }
+          ],
+          "other_pct": 21.0
+        },
+        {
+          "at": "2026-12-23T04:25:32Z",
+          "load1": 10.56,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 703.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 59.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "python3",
+              "cpu_pct": 0.1
+            }
+          ],
+          "other_pct": 59.9
+        },
+        {
+          "at": "2026-12-23T04:25:47Z",
+          "load1": 12.49,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1587.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 6.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 6.4
+        },
+        {
+          "at": "2026-12-23T04:26:02Z",
+          "load1": 13.71,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1567.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 10.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 10.0
+        },
+        {
+          "at": "2026-12-23T04:26:17Z",
+          "load1": 12.61,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 712.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 34.4
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 6.8
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 6.5
+            }
+          ],
+          "other_pct": 34.4
+        },
+        {
+          "at": "2026-12-23T04:26:32Z",
+          "load1": 11.06,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 526.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 20.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "python3",
+              "cpu_pct": 0.1
+            }
+          ],
+          "other_pct": 20.7
+        },
+        {
+          "at": "2026-12-23T04:26:48Z",
+          "load1": 9.78,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 359.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 10.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 10.1
+        },
+        {
+          "at": "2026-12-23T04:27:03Z",
+          "load1": 8.05,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 102.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 12.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 12.5
+        },
+        {
+          "at": "2026-12-23T04:27:18Z",
+          "load1": 6.81,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 29.5
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.2
+            }
+          ],
+          "other_pct": 29.5
+        },
+        {
+          "at": "2026-12-23T04:27:33Z",
+          "load1": 5.59,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 26.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 0.1
+            }
+          ],
+          "other_pct": 26.1
+        },
+        {
+          "at": "2026-12-23T04:27:48Z",
+          "load1": 4.57,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 8.7
+        },
+        {
+          "at": "2026-12-23T04:28:03Z",
+          "load1": 3.78,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 11.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 11.7
+        },
+        {
+          "at": "2026-12-23T04:28:18Z",
+          "load1": 3.24,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 30.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 3.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 3.8
+            }
+          ],
+          "other_pct": 30.7
+        },
+        {
+          "at": "2026-12-23T04:28:33Z",
+          "load1": 3.52,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "bun",
+              "cpu_pct": 127.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 35.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 10.3
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 9.2
+            }
+          ],
+          "other_pct": 35.3
+        },
+        {
+          "at": "2026-12-23T04:28:48Z",
+          "load1": 6.3,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 90.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 46.6
+            },
+            {
+              "cmd": "node",
+              "cpu_pct": 39.9
+            },
+            {
+              "cmd": "rustc",
+              "cpu_pct": 18.5
+            }
+          ],
+          "other_pct": 46.6
+        },
+        {
+          "at": "2026-12-23T04:29:03Z",
+          "load1": 6.07,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "node",
+              "cpu_pct": 210.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 93.3
+            },
+            {
+              "cmd": "rustc",
+              "cpu_pct": 38.9
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 37.9
+            }
+          ],
+          "other_pct": 24.5
+        },
+        {
+          "at": "2026-12-23T04:29:18Z",
+          "load1": 8.85,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 227.8
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 85.6
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 53.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 40.0
+            }
+          ],
+          "other_pct": 40.0
+        },
+        {
+          "at": "2026-12-23T04:29:33Z",
+          "load1": 10.88,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 203.0
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 101.9
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 85.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 44.7
+            }
+          ],
+          "other_pct": 44.7
+        },
+        {
+          "at": "2026-12-23T04:29:48Z",
+          "load1": 11.91,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "cc1",
+              "cpu_pct": 223.4
+            },
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 89.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 19.6
+            }
+          ],
+          "other_pct": 19.6
+        },
+        {
+          "at": "2026-12-23T04:30:03Z",
+          "load1": 11.85,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 172.5
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 98.8
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 57.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 16.5
+            }
+          ],
+          "other_pct": 16.5
+        },
+        {
+          "at": "2026-12-23T04:30:18Z",
+          "load1": 10.43,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 369.9
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 55.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 44.8
+            }
+          ],
+          "other_pct": 44.8
+        },
+        {
+          "at": "2026-12-23T04:30:33Z",
+          "load1": 8.91,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.3
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 58.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 13.0
+            }
+          ],
+          "other_pct": 13.0
+        },
+        {
+          "at": "2026-12-23T04:30:48Z",
+          "load1": 7.37,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 91.1
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 56.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 15.5
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.7
+            }
+          ],
+          "other_pct": 15.5
+        },
+        {
+          "at": "2026-12-23T04:31:03Z",
+          "load1": 6.78,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 302.9
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 21.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 9.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 9.4
+        },
+        {
+          "at": "2026-12-23T04:31:18Z",
+          "load1": 6.41,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 340.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 44.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.3
+            }
+          ],
+          "other_pct": 44.3
+        },
+        {
+          "at": "2026-12-23T04:31:33Z",
+          "load1": 6.52,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 401.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 9.7
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 9.7
+        },
+        {
+          "at": "2026-12-23T04:31:48Z",
+          "load1": 6.03,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 399.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 6.1
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 6.1
+        },
+        {
+          "at": "2026-12-23T04:32:03Z",
+          "load1": 5.43,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 300.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 7.7
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 7.7
+        },
+        {
+          "at": "2026-12-23T04:32:18Z",
+          "load1": 5.12,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 300.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 32.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.5
+            }
+          ],
+          "other_pct": 32.7
+        },
+        {
+          "at": "2026-12-23T04:32:33Z",
+          "load1": 4.68,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 59.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 15.1
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 15.1
+        },
+        {
+          "at": "2026-12-23T04:32:48Z",
+          "load1": 6.25,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1401.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 8.0
+        },
+        {
+          "at": "2026-12-23T04:33:03Z",
+          "load1": 7.61,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1126.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.6
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 8.6
+        },
+        {
+          "at": "2026-12-23T04:33:18Z",
+          "load1": 7.33,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 552.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 42.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 6.1
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 5.9
+            }
+          ],
+          "other_pct": 42.9
+        },
+        {
+          "at": "2026-12-23T04:33:33Z",
+          "load1": 6.37,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 249.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 10.4
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 10.4
+        },
+        {
+          "at": "2026-12-23T04:33:48Z",
+          "load1": 5.25,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 132.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.4
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 4.4
+        },
+        {
+          "at": "2026-12-23T04:34:03Z",
+          "load1": 4.38,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.3
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.6
+            }
+          ],
+          "other_pct": 5.3
+        },
+        {
+          "at": "2026-12-23T04:34:18Z",
+          "load1": 4.02,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 45.6
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 12.1
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 10.0
+            }
+          ],
+          "other_pct": 45.6
+        },
+        {
+          "at": "2026-12-23T04:34:33Z",
+          "load1": 3.35,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 9.4
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 2.3
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.4
+            }
+          ],
+          "other_pct": 9.4
+        },
+        {
+          "at": "2026-12-23T04:34:48Z",
+          "load1": 3.26,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 93.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 11.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 6.9
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.7
+            }
+          ],
+          "other_pct": 11.2
+        },
+        {
+          "at": "2026-12-23T04:35:03Z",
+          "load1": 4.21,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "bun",
+              "cpu_pct": 301.4
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 49.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 49.0
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 25.2
+            }
+          ],
+          "other_pct": 49.0
+        },
+        {
+          "at": "2026-12-23T04:35:18Z",
+          "load1": 3.99,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "node",
+              "cpu_pct": 163.7
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 25.8
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 23.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 18.5
+            }
+          ],
+          "other_pct": 18.5
+        },
+        {
+          "at": "2026-12-23T04:35:33Z",
+          "load1": 3.54,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 49.6
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 12.3
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 49.6
+        },
+        {
+          "at": "2026-12-23T04:35:48Z",
+          "load1": 3.12,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 38.3
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 25.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 14.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            }
+          ],
+          "other_pct": 14.5
+        },
+        {
+          "at": "2026-12-23T04:36:03Z",
+          "load1": 5.81,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 272.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 16.7
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 12.5
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 12.1
+            }
+          ],
+          "other_pct": 16.7
+        },
+        {
+          "at": "2026-12-23T04:36:18Z",
+          "load1": 8.53,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 217.1
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 119.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 34.6
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 13.5
+            }
+          ],
+          "other_pct": 34.6
+        },
+        {
+          "at": "2026-12-23T04:36:33Z",
+          "load1": 10.45,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "cc1",
+              "cpu_pct": 181.9
+            },
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 65.9
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 2.7
+            }
+          ],
+          "other_pct": 65.9
+        },
+        {
+          "at": "2026-12-23T04:36:48Z",
+          "load1": 11.53,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 375.4
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 196.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 16.9
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            }
+          ],
+          "other_pct": 16.9
+        },
+        {
+          "at": "2026-12-23T04:37:03Z",
+          "load1": 10.24,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 417.0
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 13.8
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.9
+            }
+          ],
+          "other_pct": 13.8
+        },
+        {
+          "at": "2026-12-23T04:37:18Z",
+          "load1": 10.5,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 506.3
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 44.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 3.5
+            }
+          ],
+          "other_pct": 44.9
+        },
+        {
+          "at": "2026-12-23T04:37:33Z",
+          "load1": 9.55,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 309.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 19.9
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 19.9
+        },
+        {
+          "at": "2026-12-23T04:37:48Z",
+          "load1": 8.46,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 389.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.8
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 5.8
+        },
+        {
+          "at": "2026-12-23T04:38:03Z",
+          "load1": 7.77,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 438.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 9.4
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 2.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.4
+            }
+          ],
+          "other_pct": 9.4
+        },
+        {
+          "at": "2026-12-23T04:38:18Z",
+          "load1": 7.16,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 399.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 42.3
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.8
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.6
+            }
+          ],
+          "other_pct": 42.3
+        },
+        {
+          "at": "2026-12-23T04:38:33Z",
+          "load1": 6.52,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 299.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 10.7
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 10.7
+        },
+        {
+          "at": "2026-12-23T04:38:48Z",
+          "load1": 5.59,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 200.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.7
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 5.7
+        },
+        {
+          "at": "2026-12-23T04:39:03Z",
+          "load1": 4.79,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 200.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 3.5
+        },
+        {
+          "at": "2026-12-23T04:39:18Z",
+          "load1": 4.26,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 31.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.9
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.9
+            }
+          ],
+          "other_pct": 31.3
+        },
+        {
+          "at": "2026-12-23T04:39:33Z",
+          "load1": 3.61,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 26.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 11.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 11.5
+        },
+        {
+          "at": "2026-12-23T04:39:48Z",
+          "load1": 4.23,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 674.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 8.0
+        },
+        {
+          "at": "2026-12-23T04:40:03Z",
+          "load1": 6.84,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1583.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.7
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 5.7
+        },
+        {
+          "at": "2026-12-23T04:40:18Z",
+          "load1": 9.02,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1530.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 18.6
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.9
+            }
+          ],
+          "other_pct": 18.6
+        },
+        {
+          "at": "2026-12-23T04:40:33Z",
+          "load1": 9.16,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 635.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 28.8
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 28.8
+        },
+        {
+          "at": "2026-12-23T04:40:48Z",
+          "load1": 8.01,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 375.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.8
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 3.8
+        },
+        {
+          "at": "2026-12-23T04:41:03Z",
+          "load1": 6.9,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 277.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 9.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 2.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 9.0
+        },
+        {
+          "at": "2026-12-23T04:41:18Z",
+          "load1": 5.96,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 145.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 43.4
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.3
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.7
+            }
+          ],
+          "other_pct": 43.4
+        },
+        {
+          "at": "2026-12-23T04:41:33Z",
+          "load1": 4.93,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 4.3
+        },
+        {
+          "at": "2026-12-23T04:41:48Z",
+          "load1": 4.19,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.1
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.4
+            }
+          ],
+          "other_pct": 3.1
+        },
+        {
+          "at": "2026-12-23T04:42:03Z",
+          "load1": 3.48,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.4
+            }
+          ],
+          "other_pct": 4.5
+        },
+        {
+          "at": "2026-12-23T04:42:18Z",
+          "load1": 3.42,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 33.8
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.5
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.1
+            }
+          ],
+          "other_pct": 33.8
+        },
+        {
+          "at": "2026-12-23T04:42:33Z",
+          "load1": 3.01,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.8
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 4.8
+        },
+        {
+          "at": "2026-12-23T04:42:48Z",
+          "load1": 2.57,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 165.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.3
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 5.3
+        },
+        {
+          "at": "2026-12-23T04:43:03Z",
+          "load1": 5.61,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 896.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.7
+            }
+          ],
+          "other_pct": 4.7
+        },
+        {
+          "at": "2026-12-23T04:43:18Z",
+          "load1": 5.83,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 894.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 35.6
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 7.4
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 3.6
+            }
+          ],
+          "other_pct": 35.6
+        },
+        {
+          "at": "2026-12-23T04:43:33Z",
+          "load1": 6.27,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 632.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 7.9
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 7.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.8
+            }
+          ],
+          "other_pct": 7.9
+        },
+        {
+          "at": "2026-12-23T04:43:48Z",
+          "load1": 5.17,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 570.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 4.6
+        },
+        {
+          "at": "2026-12-23T04:44:03Z",
+          "load1": 6.53,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 784.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 7.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            }
+          ],
+          "other_pct": 5.9
+        },
+        {
+          "at": "2026-12-23T04:44:18Z",
+          "load1": 6.55,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 595.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 38.2
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.5
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 6.4
+            }
+          ],
+          "other_pct": 38.2
+        },
+        {
+          "at": "2026-12-23T04:44:33Z",
+          "load1": 6.65,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 675.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 11.7
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 8.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            }
+          ],
+          "other_pct": 11.7
+        },
+        {
+          "at": "2026-12-23T04:44:48Z",
+          "load1": 6.58,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 661.3
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 4.8
+        },
+        {
+          "at": "2026-12-23T04:45:03Z",
+          "load1": 8.04,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 685.3
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 4.9
+        },
+        {
+          "at": "2026-12-23T04:45:18Z",
+          "load1": 7.65,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 690.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 26.6
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.5
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 3.9
+            }
+          ],
+          "other_pct": 26.6
+        },
+        {
+          "at": "2026-12-23T04:45:33Z",
+          "load1": 8.48,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 667.6
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 5.7
+        },
+        {
+          "at": "2026-12-23T04:45:48Z",
+          "load1": 9.02,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 733.8
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 6.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 6.0
+        },
+        {
+          "at": "2026-12-23T04:46:03Z",
+          "load1": 7.24,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 649.3
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 4.9
+        },
+        {
+          "at": "2026-12-23T04:46:18Z",
+          "load1": 8.14,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 764.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 32.7
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 7.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.7
+            }
+          ],
+          "other_pct": 32.7
+        },
+        {
+          "at": "2026-12-23T04:46:33Z",
+          "load1": 8.71,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 647.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.4
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            }
+          ],
+          "other_pct": 5.4
+        },
+        {
+          "at": "2026-12-23T04:46:49Z",
+          "load1": 8.02,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 861.9
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 4.7
+        },
+        {
+          "at": "2026-12-23T04:47:04Z",
+          "load1": 6.73,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 762.0
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 5.4
+        },
+        {
+          "at": "2026-12-23T04:47:19Z",
+          "load1": 5.54,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 715.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 28.0
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.3
+            }
+          ],
+          "other_pct": 28.0
+        },
+        {
+          "at": "2026-12-23T04:47:34Z",
+          "load1": 8.0,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 864.4
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 4.5
+        },
+        {
+          "at": "2026-12-23T04:47:49Z",
+          "load1": 7.76,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 682.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 6.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 6.5
+        },
+        {
+          "at": "2026-12-23T04:48:04Z",
+          "load1": 7.34,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 877.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 6.6
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            }
+          ],
+          "other_pct": 6.6
+        },
+        {
+          "at": "2026-12-23T04:48:19Z",
+          "load1": 7.28,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 750.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 34.2
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.0
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.1
+            }
+          ],
+          "other_pct": 34.2
+        },
+        {
+          "at": "2026-12-23T04:48:34Z",
+          "load1": 7.12,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 729.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.3
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            }
+          ],
+          "other_pct": 5.3
+        },
+        {
+          "at": "2026-12-23T04:48:49Z",
+          "load1": 9.23,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 994.1
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 4.7
+        },
+        {
+          "at": "2026-12-23T04:49:04Z",
+          "load1": 9.78,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 782.6
+            },
+            {
+              "cmd": "cp",
+              "cpu_pct": 6.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 6.0
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.3
+            }
+          ],
+          "other_pct": 6.0
+        },
+        {
+          "at": "2026-12-23T04:49:19Z",
+          "load1": 9.06,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 762.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 27.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.6
+            }
+          ],
+          "other_pct": 27.7
+        },
+        {
+          "at": "2026-12-23T04:49:34Z",
+          "load1": 9.86,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 832.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 25.7
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 25.7
+        },
+        {
+          "at": "2026-12-23T04:49:49Z",
+          "load1": 8.91,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 762.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 5.1
+        },
+        {
+          "at": "2026-12-23T04:50:04Z",
+          "load1": 9.46,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 833.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 5.1
+        },
+        {
+          "at": "2026-12-23T04:50:19Z",
+          "load1": 9.19,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 822.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 50.0
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.8
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 5.2
+            }
+          ],
+          "other_pct": 50.0
+        },
+        {
+          "at": "2026-12-23T04:50:34Z",
+          "load1": 7.37,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 743.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 7.3
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 7.3
+        },
+        {
+          "at": "2026-12-23T04:50:49Z",
+          "load1": 8.15,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 779.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            }
+          ],
+          "other_pct": 5.5
+        },
+        {
+          "at": "2026-12-23T04:51:04Z",
+          "load1": 7.58,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 898.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.8
+            }
+          ],
+          "other_pct": 5.1
+        },
+        {
+          "at": "2026-12-23T04:51:19Z",
+          "load1": 8.87,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 778.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 28.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 6.1
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.9
+            }
+          ],
+          "other_pct": 28.2
+        },
+        {
+          "at": "2026-12-23T04:51:34Z",
+          "load1": 8.55,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 689.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 17.4
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 17.4
+        },
+        {
+          "at": "2026-12-23T04:51:49Z",
+          "load1": 7.96,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 992.8
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 5.1
+        },
+        {
+          "at": "2026-12-23T04:52:04Z",
+          "load1": 8.87,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 860.8
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            }
+          ],
+          "other_pct": 4.3
+        },
+        {
+          "at": "2026-12-23T04:52:19Z",
+          "load1": 8.78,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 733.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 30.1
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 7.7
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 6.8
+            }
+          ],
+          "other_pct": 30.1
+        },
+        {
+          "at": "2026-12-23T04:52:34Z",
+          "load1": 7.12,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 707.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 22.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 22.5
+        },
+        {
+          "at": "2026-12-23T04:52:49Z",
+          "load1": 5.77,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 913.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 5.1
+        },
+        {
+          "at": "2026-12-23T04:53:04Z",
+          "load1": 7.12,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 797.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 6.7
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 6.7
+        },
+        {
+          "at": "2026-12-23T04:53:19Z",
+          "load1": 8.02,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 677.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 30.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 7.5
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 7.2
+            }
+          ],
+          "other_pct": 30.9
+        },
+        {
+          "at": "2026-12-23T04:53:34Z",
+          "load1": 7.23,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 680.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 40.4
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.7
+            }
+          ],
+          "other_pct": 40.4
+        },
+        {
+          "at": "2026-12-23T04:53:49Z",
+          "load1": 8.15,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 885.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.2
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 5.2
+        },
+        {
+          "at": "2026-12-23T04:54:04Z",
+          "load1": 6.5,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 916.4
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 4.0
+        },
+        {
+          "at": "2026-12-23T04:54:19Z",
+          "load1": 7.88,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 737.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 30.0
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 7.4
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 6.6
+            }
+          ],
+          "other_pct": 30.0
+        },
+        {
+          "at": "2026-12-23T04:54:34Z",
+          "load1": 9.34,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 824.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 17.0
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 17.0
+        },
+        {
+          "at": "2026-12-23T04:54:49Z",
+          "load1": 8.6,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1001.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.6
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 5.6
+        },
+        {
+          "at": "2026-12-23T04:55:04Z",
+          "load1": 8.76,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 887.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.9
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.6
+            }
+          ],
+          "other_pct": 3.9
+        },
+        {
+          "at": "2026-12-23T04:55:19Z",
+          "load1": 10.53,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 971.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 30.8
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 8.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 8.1
+            }
+          ],
+          "other_pct": 30.8
+        },
+        {
+          "at": "2026-12-23T04:55:34Z",
+          "load1": 10.65,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 891.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 109.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.7
+            }
+          ],
+          "other_pct": 109.5
+        },
+        {
+          "at": "2026-12-23T04:55:49Z",
+          "load1": 11.67,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1013.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.4
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.8
+            }
+          ],
+          "other_pct": 5.4
+        },
+        {
+          "at": "2026-12-23T04:56:04Z",
+          "load1": 11.75,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1072.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.9
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 4.9
+        },
+        {
+          "at": "2026-12-23T04:56:19Z",
+          "load1": 11.82,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 937.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 29.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 8.8
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 7.0
+            }
+          ],
+          "other_pct": 29.2
+        },
+        {
+          "at": "2026-12-23T04:56:34Z",
+          "load1": 10.56,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 566.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 98.3
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 21.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 98.3
+        },
+        {
+          "at": "2026-12-23T04:56:49Z",
+          "load1": 8.52,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 74.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 50.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 4.0
+        },
+        {
+          "at": "2026-12-23T04:57:04Z",
+          "load1": 6.98,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 73.4
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 52.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 3.3
+        },
+        {
+          "at": "2026-12-23T04:57:19Z",
+          "load1": 5.99,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 68.6
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 53.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 44.8
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 9.3
+            }
+          ],
+          "other_pct": 44.8
+        },
+        {
+          "at": "2026-12-23T04:57:34Z",
+          "load1": 5.71,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 546.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 23.1
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 21.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.5
+            }
+          ],
+          "other_pct": 23.1
+        },
+        {
+          "at": "2026-12-23T04:57:49Z",
+          "load1": 6.65,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1019.6
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 3.5
+        },
+        {
+          "at": "2026-12-23T04:58:04Z",
+          "load1": 8.05,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1069.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 4.5
+        },
+        {
+          "at": "2026-12-23T04:58:19Z",
+          "load1": 9.37,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1000.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 35.0
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 6.6
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.9
+            }
+          ],
+          "other_pct": 35.0
+        },
+        {
+          "at": "2026-12-23T04:58:34Z",
+          "load1": 10.22,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 613.7
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 25.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            }
+          ],
+          "other_pct": 8.6
+        },
+        {
+          "at": "2026-12-23T04:58:49Z",
+          "load1": 9.58,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 213.6
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 57.4
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 34.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 14.2
+            }
+          ],
+          "other_pct": 14.2
+        },
+        {
+          "at": "2026-12-23T04:59:04Z",
+          "load1": 10.41,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 306.3
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 94.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 16.4
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 12.5
+            }
+          ],
+          "other_pct": 16.4
+        },
+        {
+          "at": "2026-12-23T04:59:19Z",
+          "load1": 12.13,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 181.1
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 141.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 46.5
+            },
+            {
+              "cmd": "cargo",
+              "cpu_pct": 8.3
+            }
+          ],
+          "other_pct": 46.5
+        },
+        {
+          "at": "2026-12-23T04:59:34Z",
+          "load1": 12.54,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "cc1",
+              "cpu_pct": 301.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 129.1
+            },
+            {
+              "cmd": "rustc",
+              "cpu_pct": 101.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 129.1
+        },
+        {
+          "at": "2026-12-23T04:59:49Z",
+          "load1": 12.58,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 273.3
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 230.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 118.9
+            },
+            {
+              "cmd": "make",
+              "cpu_pct": 1.9
+            }
+          ],
+          "other_pct": 118.9
+        },
+        {
+          "at": "2026-12-23T05:00:04Z",
+          "load1": 12.75,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 412.4
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 98.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 64.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 64.0
+        },
+        {
+          "at": "2026-12-23T05:00:19Z",
+          "load1": 11.73,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 716.2
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 32.5
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 12.6
+            }
+          ],
+          "other_pct": 32.5
+        },
+        {
+          "at": "2026-12-23T05:00:34Z",
+          "load1": 11.66,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 749.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 166.7
+            },
+            {
+              "cmd": "cc1",
+              "cpu_pct": 94.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.7
+            }
+          ],
+          "other_pct": 166.7
+        },
+        {
+          "at": "2026-12-23T05:00:49Z",
+          "load1": 11.01,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 399.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 68.0
+            },
+            {
+              "cmd": "as",
+              "cpu_pct": 25.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.4
+            }
+          ],
+          "other_pct": 68.0
+        },
+        {
+          "at": "2026-12-23T05:01:04Z",
+          "load1": 10.3,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 401.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 10.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 1.2
+            }
+          ],
+          "other_pct": 10.2
+        },
+        {
+          "at": "2026-12-23T05:01:19Z",
+          "load1": 9.07,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 421.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 63.6
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 8.7
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 8.3
+            }
+          ],
+          "other_pct": 63.6
+        },
+        {
+          "at": "2026-12-23T05:01:34Z",
+          "load1": 8.07,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 517.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 17.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "docker",
+              "cpu_pct": 0.6
+            }
+          ],
+          "other_pct": 17.7
+        },
+        {
+          "at": "2026-12-23T05:01:49Z",
+          "load1": 7.38,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 394.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 33.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.4
+            }
+          ],
+          "other_pct": 33.5
+        },
+        {
+          "at": "2026-12-23T05:02:04Z",
+          "load1": 6.86,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 400.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 9.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 9.5
+        },
+        {
+          "at": "2026-12-23T05:02:19Z",
+          "load1": 6.72,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 399.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 68.8
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 10.0
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 8.1
+            }
+          ],
+          "other_pct": 68.8
+        },
+        {
+          "at": "2026-12-23T05:02:34Z",
+          "load1": 6.15,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 189.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 58.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.7
+            }
+          ],
+          "other_pct": 58.2
+        },
+        {
+          "at": "2026-12-23T05:02:49Z",
+          "load1": 5.23,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 199.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 8.3
+        },
+        {
+          "at": "2026-12-23T05:03:04Z",
+          "load1": 4.51,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 200.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.4
+            }
+          ],
+          "other_pct": 8.1
+        },
+        {
+          "at": "2026-12-23T05:03:19Z",
+          "load1": 4.25,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 33.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.7
+            }
+          ],
+          "other_pct": 33.3
+        },
+        {
+          "at": "2026-12-23T05:03:34Z",
+          "load1": 3.53,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 7.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 7.7
+        },
+        {
+          "at": "2026-12-23T05:03:49Z",
+          "load1": 2.97,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 7.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 7.6
+        },
+        {
+          "at": "2026-12-23T05:04:04Z",
+          "load1": 2.69,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 8.5
+        },
+        {
+          "at": "2026-12-23T05:04:20Z",
+          "load1": 2.4,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 53.9
+            },
+            {
+              "cmd": "rustc",
+              "cpu_pct": 36.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.6
+            }
+          ],
+          "other_pct": 53.9
+        },
+        {
+          "at": "2026-12-23T05:04:35Z",
+          "load1": 4.61,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 933.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 5.5
+        },
+        {
+          "at": "2026-12-23T05:04:50Z",
+          "load1": 7.3,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1583.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 10.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 10.0
+        },
+        {
+          "at": "2026-12-23T05:05:05Z",
+          "load1": 7.77,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 1015.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.0
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 8.7
+        },
+        {
+          "at": "2026-12-23T05:05:20Z",
+          "load1": 7.85,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 536.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 34.5
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.7
+            }
+          ],
+          "other_pct": 34.5
+        },
+        {
+          "at": "2026-12-23T05:05:35Z",
+          "load1": 6.92,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 364.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 8.6
+        },
+        {
+          "at": "2026-12-23T05:05:50Z",
+          "load1": 5.97,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 261.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 21.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 21.0
+        },
+        {
+          "at": "2026-12-23T05:06:05Z",
+          "load1": 5.02,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 8.7
+        },
+        {
+          "at": "2026-12-23T05:06:20Z",
+          "load1": 4.29,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 35.7
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.4
+            }
+          ],
+          "other_pct": 35.7
+        },
+        {
+          "at": "2026-12-23T05:06:35Z",
+          "load1": 3.63,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 13.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 13.5
+        },
+        {
+          "at": "2026-12-23T05:06:50Z",
+          "load1": 3.04,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 7.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 7.7
+        },
+        {
+          "at": "2026-12-23T05:07:05Z",
+          "load1": 2.66,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 35.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.5
+            }
+          ],
+          "other_pct": 35.2
+        },
+        {
+          "at": "2026-12-23T05:07:20Z",
+          "load1": 2.37,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 47.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 5.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.9
+            }
+          ],
+          "other_pct": 47.7
+        },
+        {
+          "at": "2026-12-23T05:07:35Z",
+          "load1": 2.06,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 8.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 8.8
+        },
+        {
+          "at": "2026-12-23T05:07:50Z",
+          "load1": 1.83,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 5.6
+        },
+        {
+          "at": "2026-12-23T05:08:05Z",
+          "load1": 1.64,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 7.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 7.3
+        },
+        {
+          "at": "2026-12-23T05:08:20Z",
+          "load1": 1.73,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 65.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 7.4
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.6
+            }
+          ],
+          "other_pct": 65.2
+        },
+        {
+          "at": "2026-12-23T05:08:35Z",
+          "load1": 1.57,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 19.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 19.4
+        },
+        {
+          "at": "2026-12-23T05:08:50Z",
+          "load1": 1.44,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 100.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 7.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 7.7
+        },
+        {
+          "at": "2026-12-23T05:09:05Z",
+          "load1": 1.41,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "rustc",
+              "cpu_pct": 99.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "docker-buildx",
+              "cpu_pct": 0.4
+            }
+          ],
+          "other_pct": 5.6
+        },
+        {
+          "at": "2026-12-23T05:09:20Z",
+          "load1": 1.62,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 53.0
+            },
+            {
+              "cmd": "cp",
+              "cpu_pct": 7.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.5
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.4
+            }
+          ],
+          "other_pct": 53.0
+        },
+        {
+          "at": "2026-12-23T05:09:35Z",
+          "load1": 1.64,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 77.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 39.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 3.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 39.2
+        },
+        {
+          "at": "2026-12-23T05:09:50Z",
+          "load1": 1.57,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 98.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 8.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.6
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 5.6
+        },
+        {
+          "at": "2026-12-23T05:10:05Z",
+          "load1": 1.29,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "containerd",
+              "cpu_pct": 50.5
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 8.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 6.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 6.8
+        },
+        {
+          "at": "2026-12-23T05:10:20Z",
+          "load1": 1.38,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "containerd",
+              "cpu_pct": 32.8
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 27.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 14.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 14.9
+        },
+        {
+          "at": "2026-12-23T05:10:35Z",
+          "load1": 1.44,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 58.2
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 0.1
+            }
+          ],
+          "other_pct": 58.2
+        },
+        {
+          "at": "2026-12-23T05:10:50Z",
+          "load1": 1.12,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 4.3
+        }
+      ]
+    },
+    {
+      "role": "Q05 TPC-H SF1 retained-replica measurements",
+      "work": "four-query replays of both arms, default-spill target and repeat, and the waits for background work before each",
+      "logical_cpus": 16,
+      "ram_gib": 31,
+      "start": "2026-12-23T05:11:05Z",
+      "end": "2026-12-23T05:20:51Z",
+      "samples": 35,
+      "load1_mean": 1.12,
+      "load1_max": 2.2,
+      "containers_min_max": [
+        1,
+        1
+      ],
+      "unrelated_containers": 0,
+      "other_process_cpu_pct": {
+        "mean": 12.8,
+        "max": 43.9
+      },
+      "other_process_bursts_over_50pct": [],
+      "samples_detail": [
+        {
+          "at": "2026-12-23T05:11:05Z",
+          "load1": 0.94,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 6.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.0
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 2.8
+            },
+            {
+              "cmd": "docker-proxy",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 5.0
+        },
+        {
+          "at": "2026-12-23T05:11:20Z",
+          "load1": 0.73,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 42.3
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 5.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.7
+            }
+          ],
+          "other_pct": 42.3
+        },
+        {
+          "at": "2026-12-23T05:11:35Z",
+          "load1": 0.72,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "bun",
+              "cpu_pct": 32.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 3.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.6
+            }
+          ],
+          "other_pct": 4.4
+        },
+        {
+          "at": "2026-12-23T05:11:50Z",
+          "load1": 0.78,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 71.9
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 30.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.5
+            }
+          ],
+          "other_pct": 4.0
+        },
+        {
+          "at": "2026-12-23T05:12:05Z",
+          "load1": 0.83,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 101.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.9
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 1.7
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 3.9
+        },
+        {
+          "at": "2026-12-23T05:12:20Z",
+          "load1": 1.1,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 75.7
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 55.8
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 40.0
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 6.3
+            }
+          ],
+          "other_pct": 40.0
+        },
+        {
+          "at": "2026-12-23T05:12:35Z",
+          "load1": 2.2,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 62.9
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 61.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 4.3
+        },
+        {
+          "at": "2026-12-23T05:12:50Z",
+          "load1": 1.93,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 64.1
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 64.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.0
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 1.1
+            }
+          ],
+          "other_pct": 3.0
+        },
+        {
+          "at": "2026-12-23T05:13:05Z",
+          "load1": 1.8,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 82.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 52.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 3.5
+        },
+        {
+          "at": "2026-12-23T05:13:20Z",
+          "load1": 1.7,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 70.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 56.5
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 27.5
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.2
+            }
+          ],
+          "other_pct": 27.5
+        },
+        {
+          "at": "2026-12-23T05:13:35Z",
+          "load1": 1.54,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 75.8
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 74.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.5
+            }
+          ],
+          "other_pct": 3.5
+        },
+        {
+          "at": "2026-12-23T05:13:50Z",
+          "load1": 1.35,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 23.4
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 10.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.3
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.1
+            }
+          ],
+          "other_pct": 4.3
+        },
+        {
+          "at": "2026-12-23T05:14:05Z",
+          "load1": 1.27,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 98.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.1
+            },
+            {
+              "cmd": "python3",
+              "cpu_pct": 0.1
+            }
+          ],
+          "other_pct": 5.1
+        },
+        {
+          "at": "2026-12-23T05:14:20Z",
+          "load1": 1.22,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 33.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 31.8
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.0
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.8
+            }
+          ],
+          "other_pct": 33.0
+        },
+        {
+          "at": "2026-12-23T05:14:35Z",
+          "load1": 1.11,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 31.7
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.4
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 5.4
+        },
+        {
+          "at": "2026-12-23T05:14:50Z",
+          "load1": 0.94,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 7.3
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 6.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 7.3
+        },
+        {
+          "at": "2026-12-23T05:15:05Z",
+          "load1": 0.96,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 89.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 5.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 5.5
+        },
+        {
+          "at": "2026-12-23T05:15:20Z",
+          "load1": 0.96,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "pintail",
+              "cpu_pct": 40.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 39.4
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.9
+            }
+          ],
+          "other_pct": 39.4
+        },
+        {
+          "at": "2026-12-23T05:15:35Z",
+          "load1": 0.75,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 2.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.4
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 0.4
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.1
+            }
+          ],
+          "other_pct": 2.5
+        },
+        {
+          "at": "2026-12-23T05:15:50Z",
+          "load1": 0.66,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 5.6
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 5.1
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 5.6
+        },
+        {
+          "at": "2026-12-23T05:16:05Z",
+          "load1": 0.82,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "bun",
+              "cpu_pct": 54.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 47.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 14.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 0.3
+            }
+          ],
+          "other_pct": 14.0
+        },
+        {
+          "at": "2026-12-23T05:16:20Z",
+          "load1": 1.07,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 99.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 30.0
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 21.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 5.1
+            }
+          ],
+          "other_pct": 30.0
+        },
+        {
+          "at": "2026-12-23T05:16:35Z",
+          "load1": 1.06,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 100.6
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 8.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.2
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 0.9
+            }
+          ],
+          "other_pct": 3.2
+        },
+        {
+          "at": "2026-12-23T05:16:50Z",
+          "load1": 1.04,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 83.4
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 70.4
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.7
+            }
+          ],
+          "other_pct": 4.5
+        },
+        {
+          "at": "2026-12-23T05:17:05Z",
+          "load1": 0.89,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 18.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 4.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.2
+            },
+            {
+              "cmd": "docker-proxy",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 4.2
+        },
+        {
+          "at": "2026-12-23T05:17:20Z",
+          "load1": 0.76,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 28.8
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.7
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 3.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            }
+          ],
+          "other_pct": 28.8
+        },
+        {
+          "at": "2026-12-23T05:17:35Z",
+          "load1": 0.99,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 54.4
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 25.5
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 7.0
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.6
+            }
+          ],
+          "other_pct": 3.6
+        },
+        {
+          "at": "2026-12-23T05:17:50Z",
+          "load1": 0.99,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 82.3
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 44.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.1
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.7
+            }
+          ],
+          "other_pct": 4.1
+        },
+        {
+          "at": "2026-12-23T05:18:05Z",
+          "load1": 0.99,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 81.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 38.2
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 6.9
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.2
+            }
+          ],
+          "other_pct": 4.2
+        },
+        {
+          "at": "2026-12-23T05:18:20Z",
+          "load1": 1.81,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 82.9
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 44.2
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 43.1
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.7
+            }
+          ],
+          "other_pct": 43.1
+        },
+        {
+          "at": "2026-12-23T05:19:50Z",
+          "load1": 0.73,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "cp",
+              "cpu_pct": 13.3
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 4.8
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.2
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 4.8
+        },
+        {
+          "at": "2026-12-23T05:20:05Z",
+          "load1": 0.57,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 4.1
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 2.5
+            },
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 1.3
+            },
+            {
+              "cmd": "python3",
+              "cpu_pct": 0.2
+            }
+          ],
+          "other_pct": 4.1
+        },
+        {
+          "at": "2026-12-23T05:20:21Z",
+          "load1": 1.4,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "other",
+              "cpu_pct": 43.9
+            },
+            {
+              "cmd": "containerd",
+              "cpu_pct": 4.9
+            },
+            {
+              "cmd": "dockerd",
+              "cpu_pct": 4.6
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 3.2
+            }
+          ],
+          "other_pct": 43.9
+        },
+        {
+          "at": "2026-12-23T05:20:36Z",
+          "load1": 1.31,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 63.5
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 30.4
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 7.1
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 2.8
+            }
+          ],
+          "other_pct": 2.8
+        },
+        {
+          "at": "2026-12-23T05:20:51Z",
+          "load1": 1.31,
+          "containers": 1,
+          "top": [
+            {
+              "cmd": "mysqld",
+              "cpu_pct": 82.3
+            },
+            {
+              "cmd": "pintail",
+              "cpu_pct": 41.9
+            },
+            {
+              "cmd": "bun",
+              "cpu_pct": 3.6
+            },
+            {
+              "cmd": "other",
+              "cpu_pct": 3.5
+            }
+          ],
+          "other_pct": 3.5
+        }
+      ]
+    }
+  ]
+}
