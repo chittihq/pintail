@@ -1078,19 +1078,14 @@ stays readable as a list of things to fix.
   statements it can refuse queries, or be copied an extra time; with the same
   key columns in another order it opens, and changes from before that can add
   a second version of a row. The copy those statements lead to ends either.
-- A probe that began earlier can be stored last, for instance one that counts
-  large tables for minutes, or the one of a copy that was running. What
-  changed meanwhile is then known as it was before. A table added over the
-  API, or taken in under polling, is not mirrored. A table made again, or
-  given another key, has its old key, foreign keys and engine: it can refuse
-  queries until it is copied once more, and with the same key columns in
-  another order nothing copies it and changes can add a second version of a
-  row. A table that was being renamed at that moment is not listed, and its
-  changes can be lost until it is. A probe once the copy or the rename is over
-  puts the list right; a table that was renamed or got another key then needs
-  a resync as well. Under polling, a dropped table that a probe had missed
-  also stays listed until the next probe when the poll that finds it gone
-  fails at another table.
+- Two probes that read the source at the same time cannot be put in order.
+  When a table was given another key, foreign key or engine between the two
+  readings, the one that began later counts, though it may have read the table
+  first. The table can then refuse queries until the stream has read that
+  statement, which takes a probe of its own; under polling, until the next
+  probe.
+- Under polling, a dropped table that a probe had missed stays listed until
+  the next probe when the poll that finds it gone fails at another table.
 - A table without a primary key whose `UNIQUE` key gets the same columns in
   another order does not get such a copy when a probe was taken before the
   stream read the `ALTER`. An update then adds a second version of a row and a

@@ -28,6 +28,11 @@ mod gtid;
 mod head;
 mod lineage;
 pub use lineage::{SourceWait, source_is_behind};
+mod inventory;
+use inventory::edit_stored_probe;
+pub use inventory::{
+    Own, ProbeStart, TakenProbe, forget_missed_table, live_probe_json, store_live_probe,
+};
 mod narrowing;
 mod rowimage;
 mod shape;
@@ -2352,7 +2357,9 @@ async fn apply_ddl_actions(
     let statement_position = &format!("{}:{}", place.file, place.pos);
     // Only the tables' shapes are wanted: an exact count would scan every
     // table on the source for each DDL statement, holding the stream with it.
-    let mut refreshed = probe_with(pool, &report.database, RowCounts::Estimated).await?;
+    let begun = ProbeStart::now(metadata, database_id)?;
+    let mut probed = begun.found(probe_with(pool, &report.database, RowCounts::Estimated).await?);
+    let mut refreshed = probed.report.clone();
     // How often the copy of a new table was refused by this statement, as the
     // source had changed the table since the probe.
     let mut refused = BTreeMap::<String, usize>::new();
@@ -2608,7 +2615,7 @@ async fn apply_ddl_actions(
                             &new_name,
                             statement,
                             &format!("{statement_name}#{renames}"),
-                            &refreshed,
+                            &probed,
                             (statement_position, stream_server),
                             name_followed,
                         )?;
@@ -2965,7 +2972,8 @@ async fn apply_ddl_actions(
                                 deferred_settings,
                             )?;
                         }
-                        store_live_probe(metadata, database_id, &refreshed)?;
+                        let own = Own::Table(&targets[index].source);
+                        store_live_probe(metadata, database_id, &probed, own)?;
                     }
                     Err(reason) => {
                         quarantine_schema_change(
@@ -3195,8 +3203,10 @@ async fn apply_ddl_actions(
                         // table can have gained a foreign key to this one, and
                         // the rows a cascade took there before the new copy
                         // are looked for by the keys known from here.
-                        refreshed =
-                            probe_with(pool, &report.database, RowCounts::Estimated).await?;
+                        let begun = ProbeStart::now(metadata, database_id)?;
+                        probed = begun
+                            .found(probe_with(pool, &report.database, RowCounts::Estimated).await?);
+                        refreshed = probed.report.clone();
                         queue.push_front(DdlAction::Create { table });
                         continue;
                     }
@@ -3218,7 +3228,7 @@ async fn apply_ddl_actions(
                             Some(&key_json),
                         )?;
                         metadata.fail_table_copy(database_id, &source.name, &reason, true)?;
-                        store_live_probe(metadata, database_id, &refreshed)?;
+                        store_live_probe(metadata, database_id, &probed, Own::Table(&source))?;
                         pintail_log::report!(
                             pintail_log::ERROR,
                             "schema.quarantine",
@@ -3278,7 +3288,8 @@ async fn apply_ddl_actions(
                 // supervisor's next cycle and the query engine's catalog;
                 // without this refresh the auto-included table vanishes from
                 // both once this runner invocation ends.
-                store_live_probe(metadata, database_id, &refreshed)?;
+                let own = Own::Table(&targets[index].source);
+                store_live_probe(metadata, database_id, &probed, own)?;
                 // Parents the source deleted before the copy are not in it,
                 // and their deletes lie behind its fence.
                 let children = children_of(targets, &table);
@@ -3287,157 +3298,6 @@ async fn apply_ddl_actions(
         }
     }
     Ok(())
-}
-
-/// A probe taken while a database is live, as it is to be stored.
-///
-/// Every cycle opens its tables from the stored probe. A probe reads the
-/// source as it is now, which can be long after the place the stream has come
-/// to. So a whole table is not given up because a probe does not show it: only
-/// the stream's own statement about that table, or a copy of that table, does
-/// that. What a probe does show is taken from it.
-///
-/// - The probe lacks it: dropped or renamed ahead of the stream, or away for
-///   a moment. It stays until its DROP or RENAME is read; a polled table,
-///   until it answers for itself that it is gone. One that was no longer
-///   opened kept its rows for good, read as caught up.
-/// - The probe shows it and an earlier one did not: it stays marked as missed,
-///   so that it goes with its DROP. Two probes at once can be stored in the
-///   other order.
-/// - The probe shows it with another key: taken as shown, though the rows are
-///   stored by the old one until the stream has read the DROP and the CREATE.
-///   Nothing here tells that table from one the stream has just copied by the
-///   new key, and the key of a dropped table over the rows of a new one can
-///   go unnoticed: its columns in another order open without a word. A table
-///   that does not open is loud, and copied again.
-/// - The probe shows other foreign keys, or another engine: taken as shown.
-///   No statement the stream applies brings either, so the entry reached
-///   would never learn of one that was added.
-/// - The probe shows a name nobody tracks: it enters, and may be copied ahead
-///   of the stream. The CREATE or RENAME that brings the name later finds
-///   that copy, which is of a place past it.
-///
-/// Columns are not in question: they are opened from the recorded history.
-///
-/// # Errors
-///
-/// Returns an error when the control plane cannot be read.
-pub fn live_probe_json(
-    metadata: &MetaStore,
-    database_id: &str,
-    fresh: &ProbeReport,
-) -> Result<String, CdcError> {
-    let mut report = fresh.clone();
-    let stored = metadata
-        .database(database_id)?
-        .and_then(|database| database.probe_json)
-        .and_then(|json| serde_json::from_str::<ProbeReport>(&json).ok());
-    if let Some(stored) = stored {
-        let whole = metadata
-            .tables(database_id)?
-            .into_iter()
-            .filter(|table| table.copy_complete && table.state != "excluded")
-            .map(|table| table.name.to_ascii_lowercase())
-            .collect::<BTreeSet<_>>();
-        for mut reached in stored.tables {
-            if !whole.contains(&reached.name.to_ascii_lowercase()) {
-                continue;
-            }
-            let missed = |warning: &String| warning == NOT_IN_LATEST_PROBE;
-            let found = report
-                .tables
-                .iter_mut()
-                .find(|table| table.name.eq_ignore_ascii_case(&reached.name));
-            if let Some(table) = found {
-                // Missed before and found now: the probe is the older one, or
-                // the name was given again. Its `DROP` is ahead either way.
-                if reached.warnings.iter().any(missed) && !table.warnings.iter().any(missed) {
-                    table.warnings.push(NOT_IN_LATEST_PROBE.to_owned());
-                }
-            } else {
-                reached.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
-                report.tables.push(reached);
-            }
-        }
-    }
-    serde_json::to_string(&report).map_err(|error| CdcError::Ddl(error.to_string()))
-}
-
-/// The warning on the entry of a table that a probe did not find and whose
-/// `DROP` has not been read.
-const NOT_IN_LATEST_PROBE: &str = "the latest probe did not find this table at the source";
-
-/// Stores [`live_probe_json`] of `fresh`, made and stored in one transaction:
-/// an operator's probe runs beside the stream and beside every copy, and one
-/// stored in between would lose what it had marked as missed.
-///
-/// # Errors
-///
-/// Returns an error when the control plane cannot be read or written.
-pub fn store_live_probe(
-    metadata: &MetaStore,
-    database_id: &str,
-    fresh: &ProbeReport,
-) -> Result<(), CdcError> {
-    metadata.rebuild_database_probe_json(database_id, &Utc::now().to_rfc3339(), || {
-        Ok(live_probe_json(metadata, database_id, fresh)?)
-    })?;
-    Ok(())
-}
-
-/// Changes the stored probe where `edit` says that it did, in one transaction
-/// with what it read. Nothing is written otherwise: each write has every
-/// reader look at its tables again.
-fn edit_stored_probe(
-    metadata: &MetaStore,
-    database_id: &str,
-    edit: impl Fn(&mut ProbeReport) -> bool,
-) -> Result<(), CdcError> {
-    let edited = || -> anyhow::Result<(String, bool)> {
-        let stored = metadata
-            .database(database_id)?
-            .and_then(|database| database.probe_json)
-            .unwrap_or_default();
-        let Ok(mut report) = serde_json::from_str::<ProbeReport>(&stored) else {
-            return Ok((stored, false));
-        };
-        Ok(if edit(&mut report) {
-            (serde_json::to_string(&report)?, true)
-        } else {
-            (stored, false)
-        })
-    };
-    if edited()?.1 {
-        metadata.rebuild_database_probe_json(database_id, &Utc::now().to_rfc3339(), || {
-            Ok(edited()?.0)
-        })?;
-    }
-    Ok(())
-}
-
-/// Takes `table`, which was just retired, out of the stored probe if a probe
-/// had already missed it. A dropped table is served until a probe is taken
-/// that lacks it; one that was taken before the drop had been read counts too.
-///
-/// # Errors
-///
-/// Returns an error when the control plane cannot be read or written.
-pub fn forget_missed_table(
-    metadata: &MetaStore,
-    database_id: &str,
-    table: &str,
-) -> Result<(), CdcError> {
-    edit_stored_probe(metadata, database_id, |report| {
-        let before = report.tables.len();
-        report.tables.retain(|entry| {
-            !(entry.name.eq_ignore_ascii_case(table)
-                && entry
-                    .warnings
-                    .iter()
-                    .any(|warning| warning == NOT_IN_LATEST_PROBE))
-        });
-        report.tables.len() < before
-    })
 }
 
 const fn renames_a_table(action: &DdlAction) -> bool {
@@ -3463,7 +3323,7 @@ fn follow_rename(
     new_name: &str,
     statement: &str,
     step: &str,
-    refreshed: &ProbeReport,
+    probed: &TakenProbe,
     (statement_position, stream_server): (&str, Option<&str>),
     old_name_followed: bool,
 ) -> Result<(), CdcError> {
@@ -3497,22 +3357,15 @@ fn follow_rename(
     let old_name = std::mem::replace(&mut targets[index].source.name, new_name.to_owned());
     target_indexes.remove(&old_name.to_ascii_lowercase());
     target_indexes.insert(new_name.to_ascii_lowercase(), index);
-    // As stored for a live database: the stream's own statement moves this
-    // table's entry, and a source that renamed or dropped it again since
-    // still has it listed under the new name until that is read.
-    let mut known = refreshed.clone();
-    if find_source_table(&known, new_name).is_none() {
-        let mut renamed = targets[index].source.clone();
-        renamed.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
-        known.tables.push(renamed);
-    }
+    let renamed = &targets[index].source;
     let inventory = || {
-        let mut stored: ProbeReport =
-            serde_json::from_str(&live_probe_json(metadata, database_id, &known)?)?;
-        stored.tables.retain(|table| {
-            !table.name.eq_ignore_ascii_case(&old_name) || table.warnings.is_empty()
-        });
-        Ok(serde_json::to_string(&stored)?)
+        Ok(inventory::probe_json_after_rename(
+            metadata,
+            database_id,
+            probed,
+            &old_name,
+            renamed,
+        )?)
     };
     // The rows first, then the directory. Until it has moved the table is
     // set aside: a crash between the two leaves files under a name nobody
@@ -7709,8 +7562,13 @@ mod tests {
             table("rekeyed", 2, "uid"),
             table("unknown", 2, "id"),
         ]);
+        let taken = |metadata: &MetaStore| {
+            let begun = super::ProbeStart::now(metadata, "db").expect("begun");
+            let probe = begun.found(fresh.clone());
+            super::live_probe_json(metadata, "db", &probe, super::Own::None).expect("stored")
+        };
         let entries = |metadata: &MetaStore| {
-            let stored = super::live_probe_json(metadata, "db", &fresh).expect("stored");
+            let stored = taken(metadata);
             let stored = serde_json::from_str::<ProbeReport>(&stored).expect("report");
             let entry = |table: SourceTable| {
                 format!(
@@ -7727,7 +7585,7 @@ mod tests {
             ["stays id 2", "rekeyed uid 2", "unknown id 2", "Away id 1",]
         );
         // A retired table leaves the stored probe at once if one had missed it.
-        let stored = super::live_probe_json(&metadata, "db", &fresh).expect("stored");
+        let stored = taken(&metadata);
         metadata
             .refresh_database_probe_json("db", &stored, now)
             .expect("stored");

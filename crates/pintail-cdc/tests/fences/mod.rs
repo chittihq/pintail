@@ -6,6 +6,7 @@
 
 use std::{collections::BTreeSet, fmt::Write as _, path::PathBuf};
 
+use pintail_cdc::{Own, ProbeStart, store_live_probe};
 use pintail_snapshot::{
     SnapshotError, SnapshotProgress, SnapshotResult, run_snapshot_with_progress,
 };
@@ -1836,6 +1837,44 @@ async fn a_followed_table_is_followed_through_every_rename_read_late() {
                 }
             }
         }
+    }
+}
+
+/// An operator's probe reads the source, and is stored only once the stream
+/// has read what the source did meanwhile. Every table stays as the stream
+/// left it: renamed, made again with its key columns the other way round, or
+/// new.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_probe_stored_late_undoes_nothing_the_stream_did_since() {
+    let mirror = Mirror::of(
+        "CREATE TABLE live (id INT PRIMARY KEY, v INT); INSERT INTO live VALUES (1,1);\
+         CREATE TABLE turned (a INT, b INT, v INT, PRIMARY KEY (a, b));\
+         INSERT INTO turned VALUES (1,2,0);",
+    )
+    .await;
+    let begun = ProbeStart::now(&mirror.metadata(), DATABASE_ID).expect("begun");
+    let late = begun.found(mirror.probe().await);
+    mirror.source(
+        "RENAME TABLE live TO moved; CREATE TABLE made (id INT PRIMARY KEY);\
+         DROP TABLE turned; CREATE TABLE turned (a INT, b INT, v INT, PRIMARY KEY (b, a));\
+         INSERT INTO turned VALUES (1,2,0),(2,1,0);",
+    );
+    mirror.cycle().await;
+    store_live_probe(&mirror.metadata(), DATABASE_ID, &late, Own::None).expect("store");
+    let listed = mirror.open().0.tables;
+    let listed = listed.iter().map(|table| table.name.as_str());
+    assert_eq!(
+        listed.collect::<BTreeSet<_>>(),
+        ["made", "moved", "turned"].into()
+    );
+    mirror.source(
+        "UPDATE turned SET v = v + a; DELETE FROM turned WHERE a = 1;\
+         INSERT INTO moved VALUES (2,2); INSERT INTO made VALUES (1);",
+    );
+    mirror.cycle().await;
+    for table in ["made", "moved", "turned"] {
+        mirror.assert_exact(table);
     }
 }
 

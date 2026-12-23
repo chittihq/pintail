@@ -724,16 +724,18 @@ fn retire_tables_the_source_dropped(
 pub(crate) fn store_copys_probe(
     metadata: &pintail_meta::MetaStore,
     database_id: &str,
-    report: &ProbeReport,
+    probe: &pintail_cdc::TakenProbe,
     live: bool,
 ) -> anyhow::Result<()> {
+    let own = pintail_cdc::Own::All;
     metadata.rebuild_database_probe_json(database_id, &Utc::now().to_rfc3339(), || {
-        retire_tables_the_source_dropped(metadata, database_id, report, live)?;
-        Ok(if live {
-            pintail_cdc::live_probe_json(metadata, database_id, report)?
-        } else {
-            serde_json::to_string(report)?
-        })
+        retire_tables_the_source_dropped(metadata, database_id, &probe.report, live)?;
+        Ok(pintail_cdc::live_probe_json(
+            metadata,
+            database_id,
+            probe,
+            own,
+        )?)
     })
 }
 
@@ -775,16 +777,19 @@ async fn run_snapshot_job(
     // its default once a row brought it.
     // Shapes only: an attempt that keeps failing must not count every table
     // of the source each time.
+    let begun = pintail_cdc::ProbeStart::now(&metadata, database_id).map_err(display)?;
     let report = probe_with(&pool, &database.name, RowCounts::Estimated)
         .await
         .map_err(|error| CopyFailure {
             message: display(&error),
             source_unavailable: error.source_unavailable(),
         })?;
+    let probe = begun.found(report);
     if !handed_off {
-        crate::databases::refuse_keyless(&database, &report)?;
+        crate::databases::refuse_keyless(&database, &probe.report)?;
     }
-    store_copys_probe(&metadata, database_id, &report, handed_off).map_err(display)?;
+    store_copys_probe(&metadata, database_id, &probe, handed_off).map_err(display)?;
+    let report = probe.report;
     let sources = selected_sources(&database, &report)?;
     let tracked = metadata
         .tables(database_id)
@@ -1607,6 +1612,84 @@ mod tests {
             default_generated: false,
             ordinal: 2,
             absent_fill: None,
+        }
+    }
+
+    /// A full copy and an operator's probe both miss a dropped table. The
+    /// copy's position is past the `DROP`, so the stream never reads it.
+    #[test]
+    fn a_probe_beside_a_full_copy_keeps_no_table_the_copy_retires() {
+        const NOW: &str = "2026-12-22T00:00:00Z";
+        let found = |tables: &[&str]| -> pintail_probe::ProbeReport {
+            let table = |name: &&str| {
+                serde_json::json!({
+                    "name": name, "engine": "InnoDB", "estimated_rows": 1, "columns": [],
+                    "key": {"mode": "primary", "index_name": "PRIMARY", "columns": ["id"]},
+                    "unique_keys": [], "requires_reconciliation": false, "foreign_keys": [],
+                    "warnings": [],
+                })
+            };
+            serde_json::from_value(serde_json::json!({
+                "database": "shop",
+                "server": {"version": "8.4.0", "version_comment": "test", "flavor": "mysql"},
+                "variables": {}, "grants": [],
+                "capabilities": {
+                    "log_bin": true, "row_binlog": true, "full_row_image": true,
+                    "full_row_metadata": true, "replication_grants": true,
+                    "global_read_lock": true, "gtid_available": true,
+                    "recommended_mode": "cdc", "reasons": [],
+                },
+                "tables": tables.iter().map(table).collect::<Vec<_>>(), "warnings": [],
+            }))
+            .expect("report")
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("meta.db");
+        let metadata = MetaStore::open(&path).expect("open");
+        metadata
+            .upsert_database("db", "shop", b"unused", NOW)
+            .expect("database");
+        for round in 0..300 {
+            for name in ["stays", "dropped"] {
+                metadata.remove_table("db", name).expect("start over");
+                metadata
+                    .upsert_snapshot_table("db", name, Some("[\"id\"]"), None)
+                    .expect("table");
+                metadata.complete_snapshot_table("db", name).expect("whole");
+            }
+            let before = serde_json::to_string(&found(&["stays", "dropped"])).expect("json");
+            metadata
+                .update_database_probe("db", &before, "cdc", NOW)
+                .expect("stored");
+            // Either can have begun first, and either can be stored first.
+            let begun = || pintail_cdc::ProbeStart::now(&metadata, "db").expect("begun");
+            let (first, second) = (begun(), begun());
+            let (first, second) = (
+                first.found(found(&["stays"])),
+                second.found(found(&["stays"])),
+            );
+            let (copy, probe) = if round % 2 == 0 {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let metadata = MetaStore::open(&path).expect("open");
+                    together.wait();
+                    super::store_copys_probe(&metadata, "db", &copy, false).expect("the copy's");
+                });
+                threads.spawn(|| {
+                    let metadata = MetaStore::open(&path).expect("open");
+                    together.wait();
+                    let none = pintail_cdc::Own::None;
+                    pintail_cdc::store_live_probe(&metadata, "db", &probe, none).expect("store");
+                });
+            });
+            let database = metadata.database("db").expect("read").expect("database");
+            let stored = database.probe_json.expect("stored");
+            assert!(!stored.contains("dropped"), "round {round}");
         }
     }
 

@@ -299,8 +299,10 @@ pub(crate) async fn add(
             "resume the database before adding tables",
         ));
     }
-    let begun = Utc::now();
-    let report = probe_source(&state, &record).await?;
+    let begun =
+        pintail_cdc::ProbeStart::now(&state.metadata()?, &id).map_err(ApiError::internal)?;
+    let probe = begun.found(probe_source(&state, &record).await?);
+    let report = &probe.report;
     let mut unknown = Vec::new();
     let mut names = Vec::new();
     for requested in requested {
@@ -392,7 +394,7 @@ pub(crate) async fn add(
         // A snapshot on a live database copies from the STORED probe, which
         // predates any table created since it was taken. Probe JSON only:
         // the lifecycle state is not this request's to change.
-        crate::databases::store_live_probe(&metadata, &id, report.clone(), begun, None)
+        pintail_cdc::store_live_probe(&metadata, &id, &probe, pintail_cdc::Own::None)
             .map_err(ApiError::internal)?;
     }
     let handed_off = state

@@ -450,7 +450,7 @@ async fn run_table_resnapshot_job(
         .map_err(display)?;
     let pool = crate::dsn::source_pool(&dsn).await?;
     refuse_older_source(state, database_id, &pool).await?;
-    let report = refreshed_probe(state, database_id, &pool, &database.name).await?;
+    let report = refreshed_probe(state, database_id, &pool, &database.name, table_name).await?;
     let mut source = report
         .tables
         .iter()
@@ -881,7 +881,7 @@ pub(crate) async fn run_reconcile_job(
     let pool = crate::dsn::source_pool(&dsn).await?;
     refuse_older_source(state, database_id, &pool).await?;
     let defaults = crate::dsn::source_defaults(&dsn).await?;
-    let report = refreshed_probe(state, database_id, &pool, &database.name).await?;
+    let report = refreshed_probe(state, database_id, &pool, &database.name, table_name).await?;
     let source = report
         .tables
         .iter()
@@ -1140,7 +1140,7 @@ async fn remove_absent_table(
     let pool = crate::dsn::source_pool(&dsn)
         .await
         .map_err(ApiError::bad_request)?;
-    let report = refreshed_probe(state, database_id, &pool, &database.name).await;
+    let report = refreshed_probe(state, database_id, &pool, &database.name, table).await;
     let _ = pool.disconnect().await;
     let report = report.map_err(|error| {
         ApiError::unavailable(format!(
@@ -1178,8 +1178,8 @@ async fn remove_absent_table(
     metadata
         .remove_table(database_id, table)
         .map_err(ApiError::internal)?;
-    // While it was tracked the stored probe kept it.
-    pintail_cdc::store_live_probe(&metadata, database_id, &report).map_err(ApiError::internal)
+    // While it was tracked the stored probe kept it, marked as missed.
+    pintail_cdc::forget_missed_table(&metadata, database_id, table).map_err(ApiError::internal)
 }
 
 /// The tracked table a pause or resume names, spelled as metadata has it.
@@ -1228,7 +1228,7 @@ fn require_table(
 }
 
 /// Re-probes the source and persists the fresh report before a repair job
-/// uses a table definition.
+/// uses the definition of `table_name`.
 ///
 /// The stored probe describes the source as it was at the last full
 /// snapshot. A resync or reconcile exists to repair drift - and schema
@@ -1242,19 +1242,31 @@ async fn refreshed_probe(
     database_id: &str,
     pool: &Pool,
     database_name: &str,
+    table_name: &str,
 ) -> Result<ProbeReport, CopyFailure> {
     // Shapes only: a copy that keeps failing must not count every table of
     // the source each time.
     let counts = pintail_probe::RowCounts::Estimated;
-    let refreshed = pintail_probe::probe_with(pool, database_name, counts)
+    let begun = {
+        let metadata = state.metadata().map_err(display)?;
+        pintail_cdc::ProbeStart::now(&metadata, database_id).map_err(display)?
+    };
+    let report = pintail_probe::probe_with(pool, database_name, counts)
         .await
         .map_err(|error| CopyFailure {
             message: display(&error),
             source_unavailable: error.source_unavailable(),
         })?;
+    let probe = begun.found(report);
+    let own = probe
+        .report
+        .tables
+        .iter()
+        .find(|source| source.name.eq_ignore_ascii_case(table_name))
+        .map_or(pintail_cdc::Own::None, pintail_cdc::Own::Table);
     let metadata = state.metadata().map_err(display)?;
-    pintail_cdc::store_live_probe(&metadata, database_id, &refreshed).map_err(display)?;
-    Ok(refreshed)
+    pintail_cdc::store_live_probe(&metadata, database_id, &probe, own).map_err(display)?;
+    Ok(probe.report)
 }
 
 fn duration_ms(started: Instant) -> u64 {

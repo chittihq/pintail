@@ -1,0 +1,796 @@
+//! The stored probe of a live database: the inventory every cycle opens its
+//! tables from, and the catalog queries are answered by.
+//!
+//! The stream, a copy, a repair and an operator each take probes, and an
+//! operator's runs beside all others. So whatever is stored is made from what
+//! is stored in the same transaction, and only here.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use chrono::Utc;
+use pintail_meta::{MetaStore, TableRecord};
+use pintail_probe::{ProbeReport, SourceTable};
+use serde::{Deserialize, Serialize};
+
+use crate::CdcError;
+
+/// The warning on the entry of a table that a probe did not find and whose
+/// `DROP` has not been read.
+const NOT_IN_LATEST_PROBE: &str = "the latest probe did not find this table at the source";
+
+/// The report as it is stored, with when it was read.
+#[derive(Deserialize, Serialize)]
+struct Stored {
+    #[serde(flatten)]
+    report: ProbeReport,
+    /// Of the latest probe in it. Other releases neither write nor mind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<Span>,
+}
+
+/// When a probe read the source: counted, as the clock can be set back, by
+/// the process it ran in, which no probe outlives.
+#[derive(Clone, Deserialize, Serialize)]
+struct Span {
+    process: String,
+    begun: u64,
+    ended: u64,
+}
+
+static PROCESS: LazyLock<String> = LazyLock::new(|| {
+    let started = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    format!("{}-{started}", std::process::id())
+});
+
+fn count() -> u64 {
+    static COUNT: AtomicU64 = AtomicU64::new(1);
+    COUNT.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Taken before a probe reads the source.
+pub struct ProbeStart {
+    begun: u64,
+    /// When each tracked table had been retired by then, if it had.
+    tracked: BTreeMap<String, Option<String>>,
+}
+
+impl ProbeStart {
+    /// # Errors
+    ///
+    /// Returns an error when the control plane cannot be read.
+    pub fn now(metadata: &MetaStore, database_id: &str) -> Result<Self, CdcError> {
+        let tables = metadata.tables(database_id)?.into_iter();
+        Ok(Self {
+            begun: count(),
+            tracked: tables
+                .map(|table| (table.name.to_ascii_lowercase(), table.orphaned_at))
+                .collect(),
+        })
+    }
+
+    /// What the probe found, as soon as it has read the source.
+    #[must_use]
+    pub fn found(self, report: ProbeReport) -> TakenProbe {
+        TakenProbe {
+            start: self,
+            ended: count(),
+            report,
+        }
+    }
+}
+
+/// A probe, and when it read the source.
+pub struct TakenProbe {
+    start: ProbeStart,
+    ended: u64,
+    pub report: ProbeReport,
+}
+
+/// The tables a probe is stored for: listed whatever another probe found, as
+/// a cycle has to open them and their own `DROP` is still to be read.
+#[derive(Clone, Copy)]
+pub enum Own<'a> {
+    None,
+    Table(&'a SourceTable),
+    /// Everything it found: all of it is to be copied.
+    All,
+}
+
+fn stored(metadata: &MetaStore, database_id: &str) -> Result<Option<Stored>, CdcError> {
+    let json = metadata
+        .database(database_id)?
+        .and_then(|database| database.probe_json);
+    Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+fn encode(stored: &Stored) -> Result<String, CdcError> {
+    serde_json::to_string(stored).map_err(|error| CdcError::Ddl(error.to_string()))
+}
+
+fn listed<'a>(tables: &'a mut [SourceTable], name: &str) -> Option<&'a mut SourceTable> {
+    tables
+        .iter_mut()
+        .find(|table| table.name.eq_ignore_ascii_case(name))
+}
+
+fn missed(table: &SourceTable) -> bool {
+    table
+        .warnings
+        .iter()
+        .any(|note| note == NOT_IN_LATEST_PROBE)
+}
+
+fn mark_missed(table: &mut SourceTable) {
+    if !missed(table) {
+        table.warnings.push(NOT_IN_LATEST_PROBE.to_owned());
+    }
+}
+
+/// A probe taken while a database is live, as it is to be stored.
+///
+/// Every cycle opens its tables from the stored probe. A probe reads the
+/// source as it is now, which can be long after the place the stream has come
+/// to. So a whole table is not given up because a probe does not show it: only
+/// the stream's own statement about that table, or a copy of that table, does
+/// that. What a probe does show is taken from it.
+///
+/// - The probe lacks it: dropped or renamed ahead of the stream, or away for
+///   a moment. It stays until its DROP or RENAME is read; a polled table,
+///   until it answers for itself that it is gone. One that was no longer
+///   opened kept its rows for good, read as caught up.
+/// - The probe shows it and an earlier one did not: it stays marked as missed,
+///   so that it goes with its DROP.
+/// - The probe shows it with another key: taken as shown, though the rows are
+///   stored by the old one until the stream has read the DROP and the CREATE.
+///   Nothing here tells that table from one the stream has just copied by the
+///   new key, and the key of a dropped table over the rows of a new one can
+///   go unnoticed: its columns in another order open without a word. A table
+///   that does not open is loud, and copied again.
+/// - The probe shows other foreign keys, or another engine: taken as shown.
+///   No statement the stream applies brings either, so the entry reached
+///   would never learn of one that was added.
+/// - The probe shows a name nobody tracks: it enters, and may be copied ahead
+///   of the stream. The CREATE or RENAME that brings the name later finds
+///   that copy, which is of a place past it.
+/// - The table was retired since the probe began: left out. What the probe saw
+///   is the table that is gone, and its DROP is not read again.
+///
+/// Probes are not stored in the order they read the source in. One that ended
+/// before the stored one began replaces nothing. Of two that read at the same
+/// time, nothing says which saw a table last: a table that only one of them
+/// shows stays listed, and one that both show is as the one that began later
+/// has it. A change of it in between is a statement still to be read, which
+/// takes a probe of its own.
+///
+/// Columns are not in question: they are opened from the recorded history.
+///
+/// # Errors
+///
+/// Returns an error when the control plane cannot be read.
+pub fn live_probe_json(
+    metadata: &MetaStore,
+    database_id: &str,
+    fresh: &TakenProbe,
+    own: Own<'_>,
+) -> Result<String, CdcError> {
+    encode(&merged(metadata, database_id, fresh, own)?)
+}
+
+fn merged(
+    metadata: &MetaStore,
+    database_id: &str,
+    fresh: &TakenProbe,
+    own: Own<'_>,
+) -> Result<Stored, CdcError> {
+    let rows = metadata
+        .tables(database_id)?
+        .into_iter()
+        .map(|row| (row.name.to_ascii_lowercase(), row))
+        .collect::<BTreeMap<_, _>>();
+    let row = |table: &SourceTable| rows.get(&table.name.to_ascii_lowercase());
+    let retired = |table: &SourceTable| row(table).is_some_and(|row| row.orphaned_at.is_some());
+    let then = |table: &SourceTable| fresh.start.tracked.get(&table.name.to_ascii_lowercase());
+
+    let mut report = fresh.report.clone();
+    report
+        .tables
+        .retain(|table| !retired(table) || then(table) == row(table).map(|row| &row.orphaned_at));
+    let owned = match own {
+        Own::None => Vec::new(),
+        Own::Table(table) => vec![table.clone()],
+        Own::All => report.tables.clone(),
+    };
+    let span = Span {
+        process: PROCESS.clone(),
+        begun: fresh.start.begun,
+        ended: fresh.ended,
+    };
+    let mut result = match stored(metadata, database_id)? {
+        None => Stored {
+            report,
+            read: Some(span),
+        },
+        Some(known) => {
+            let same = known.read.as_ref().filter(|read| read.process == *PROCESS);
+            let earlier = same.is_some_and(|read| span.begun < read.begun);
+            let together =
+                same.is_some_and(|read| span.begun < read.ended && read.begun < span.ended);
+            // Shown by one of two probes that ran together: listed, unless the
+            // table has been renamed or removed here since.
+            let stays = |table: &SourceTable| {
+                together
+                    && match row(table) {
+                        Some(row) => row.orphaned_at.is_none(),
+                        None => then(table).is_none(),
+                    }
+            };
+            if earlier {
+                let mut later = stay_with_the_later(known, report, &rows, stays, retired);
+                if let Some(read) = later.read.as_mut().filter(|_| together) {
+                    read.ended = read.ended.max(span.ended);
+                }
+                later
+            } else {
+                Stored {
+                    report: take_the_later(report, known.report, &rows, stays),
+                    read: Some(Span {
+                        ended: same.map_or(span.ended, |read| read.ended.max(span.ended)),
+                        ..span
+                    }),
+                }
+            }
+        }
+    };
+    for mut table in owned {
+        if listed(&mut result.report.tables, &table.name).is_none() {
+            table.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
+            result.report.tables.push(table);
+        }
+    }
+    Ok(result)
+}
+
+type Rows = BTreeMap<String, TableRecord>;
+
+/// `later` over what was `known`, whose whole tables stay.
+fn take_the_later(
+    mut later: ProbeReport,
+    known: ProbeReport,
+    rows: &Rows,
+    stays: impl Fn(&SourceTable) -> bool,
+) -> ProbeReport {
+    let whole = rows
+        .iter()
+        .filter(|(_, row)| row.copy_complete && row.state != "excluded")
+        .map(|(name, _)| name.as_str())
+        .collect::<BTreeSet<_>>();
+    for mut reached in known.tables {
+        if let Some(table) = listed(&mut later.tables, &reached.name) {
+            if missed(&reached) && (stays(&reached) || is_whole(&whole, &reached)) {
+                mark_missed(table);
+            }
+        } else if stays(&reached) || is_whole(&whole, &reached) {
+            reached.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
+            later.tables.push(reached);
+        }
+    }
+    later
+}
+
+fn is_whole(whole: &BTreeSet<&str>, table: &SourceTable) -> bool {
+    whole.contains(table.name.to_ascii_lowercase().as_str())
+}
+
+/// What is `known` from a later probe, once an `earlier` one is stored too.
+/// Whole tables that one missed count as missed, and go if they are retired.
+fn stay_with_the_later(
+    mut known: Stored,
+    earlier: ProbeReport,
+    rows: &Rows,
+    stays: impl Fn(&SourceTable) -> bool,
+    retired: impl Fn(&SourceTable) -> bool,
+) -> Stored {
+    let mut earlier = earlier.tables;
+    for table in &mut known.report.tables {
+        let followed = rows
+            .get(&table.name.to_ascii_lowercase())
+            .is_some_and(|row| row.copy_complete || row.orphaned_at.is_some());
+        if followed && listed(&mut earlier, &table.name).is_none() {
+            mark_missed(table);
+        }
+    }
+    known
+        .report
+        .tables
+        .retain(|table| !(missed(table) && retired(table)));
+    for mut table in earlier {
+        if listed(&mut known.report.tables, &table.name).is_none() && stays(&table) {
+            table.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
+            known.report.tables.push(table);
+        }
+    }
+    known
+}
+
+/// Stores [`live_probe_json`], in one transaction with what it is made from.
+///
+/// # Errors
+///
+/// Returns an error when the control plane cannot be read or written.
+pub fn store_live_probe(
+    metadata: &MetaStore,
+    database_id: &str,
+    fresh: &TakenProbe,
+    own: Own<'_>,
+) -> Result<(), CdcError> {
+    metadata.rebuild_database_probe_json(database_id, &Utc::now().to_rfc3339(), || {
+        Ok(live_probe_json(metadata, database_id, fresh, own)?)
+    })?;
+    Ok(())
+}
+
+/// [`live_probe_json`] once a statement has renamed `old_name` to what
+/// `renamed` is called. A source that renamed or dropped it again since does
+/// not show it, and has it listed until that is read; the old name goes,
+/// unless the probe found another table by it.
+pub(crate) fn probe_json_after_rename(
+    metadata: &MetaStore,
+    database_id: &str,
+    fresh: &TakenProbe,
+    old_name: &str,
+    renamed: &SourceTable,
+) -> Result<String, CdcError> {
+    let mut stored = merged(metadata, database_id, fresh, Own::Table(renamed))?;
+    stored
+        .report
+        .tables
+        .retain(|table| !table.name.eq_ignore_ascii_case(old_name) || table.warnings.is_empty());
+    encode(&stored)
+}
+
+/// Changes the stored probe where `edit` says that it did, in one transaction
+/// with what it read. Nothing is written otherwise: each write has every
+/// reader look at its tables again.
+pub(crate) fn edit_stored_probe(
+    metadata: &MetaStore,
+    database_id: &str,
+    edit: impl Fn(&mut ProbeReport) -> bool,
+) -> Result<(), CdcError> {
+    let edited = || -> Result<Option<(String, bool)>, CdcError> {
+        let Some(mut stored) = stored(metadata, database_id)? else {
+            return Ok(None);
+        };
+        let changed = edit(&mut stored.report);
+        Ok(Some((encode(&stored)?, changed)))
+    };
+    if edited()?.is_some_and(|(_, changed)| changed) {
+        metadata.rebuild_database_probe_json(database_id, &Utc::now().to_rfc3339(), || {
+            let Some((json, _)) = edited()? else {
+                anyhow::bail!("the stored probe went while it was edited");
+            };
+            Ok(json)
+        })?;
+    }
+    Ok(())
+}
+
+/// Takes `table`, which was just retired, out of the stored probe if a probe
+/// had already missed it. A dropped table is served until a probe is taken
+/// that lacks it; one that was taken before the drop had been read counts too.
+///
+/// # Errors
+///
+/// Returns an error when the control plane cannot be read or written.
+pub fn forget_missed_table(
+    metadata: &MetaStore,
+    database_id: &str,
+    table: &str,
+) -> Result<(), CdcError> {
+    edit_stored_probe(metadata, database_id, |report| {
+        let before = report.tables.len();
+        report
+            .tables
+            .retain(|entry| !(entry.name.eq_ignore_ascii_case(table) && missed(entry)));
+        report.tables.len() < before
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: &str = "2026-12-22T00:00:00Z";
+
+    /// What a probe of `tables` found.
+    fn report(tables: &[&str]) -> ProbeReport {
+        let table = |name: &&str| {
+            serde_json::json!({
+                "name": name, "engine": "InnoDB", "estimated_rows": 1, "columns": [],
+                "key": {"mode": "primary", "index_name": "PRIMARY", "columns": ["id"]},
+                "unique_keys": [], "requires_reconciliation": false, "foreign_keys": [],
+                "warnings": [],
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "database": "shop",
+            "server": {"version": "8.4.0", "version_comment": "test", "flavor": "mysql"},
+            "variables": {}, "grants": [],
+            "capabilities": {
+                "log_bin": true, "row_binlog": true, "full_row_image": true,
+                "full_row_metadata": true, "replication_grants": true,
+                "global_read_lock": true, "gtid_available": true,
+                "recommended_mode": "cdc", "reasons": [],
+            },
+            "tables": tables.iter().map(table).collect::<Vec<_>>(), "warnings": [],
+        }))
+        .expect("report")
+    }
+
+    struct Node {
+        path: std::path::PathBuf,
+        metadata: MetaStore,
+        _directory: tempfile::TempDir,
+    }
+
+    /// A live database whose whole tables are `stays`, `dropped` and `gone`.
+    fn live() -> Node {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("meta.db");
+        let metadata = MetaStore::open(&path).expect("open");
+        metadata
+            .upsert_database("db", "shop", b"unused", NOW)
+            .expect("database");
+        let node = Node {
+            path,
+            metadata,
+            _directory: directory,
+        };
+        node.start_over();
+        node
+    }
+
+    const ALL: &[&str] = &["stays", "dropped", "gone"];
+
+    impl Node {
+        fn start_over(&self) {
+            for name in ALL {
+                self.metadata.remove_table("db", name).expect("remove");
+                self.track(name);
+                self.metadata
+                    .complete_snapshot_table("db", name)
+                    .expect("whole");
+            }
+            let before = serde_json::to_string(&report(ALL)).expect("json");
+            self.metadata
+                .update_database_probe("db", &before, "cdc", NOW)
+                .expect("stored");
+        }
+
+        fn track(&self, name: &str) {
+            self.metadata
+                .upsert_snapshot_table("db", name, Some("[\"id\"]"), None)
+                .expect("table");
+        }
+
+        fn lists(&self, name: &str) -> bool {
+            self.entry(name).is_some()
+        }
+
+        fn entry(&self, name: &str) -> Option<SourceTable> {
+            let mut stored = stored(&self.metadata, "db").expect("read").expect("stored");
+            listed(&mut stored.report.tables, name).cloned()
+        }
+
+        fn names(&self) -> Vec<String> {
+            let stored = stored(&self.metadata, "db").expect("read").expect("stored");
+            let mut names = stored
+                .report
+                .tables
+                .into_iter()
+                .map(|table| table.name)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        }
+
+        fn store(&self, probe: &TakenProbe) {
+            store_live_probe(&self.metadata, "db", probe, Own::None).expect("store");
+        }
+
+        fn begun(&self) -> ProbeStart {
+            ProbeStart::now(&self.metadata, "db").expect("begun")
+        }
+
+        /// One that begins and ends now.
+        fn probe(&self, tables: &[&str]) -> TakenProbe {
+            self.begun().found(report(tables))
+        }
+    }
+
+    /// As the stream retires a table whose `DROP` it reads. At a time that
+    /// tells nothing: the clock can have been set back.
+    fn read_the_drop(metadata: &MetaStore, name: &str) {
+        metadata
+            .mark_table_orphaned("db", name, "DROP TABLE", NOW)
+            .expect("retire");
+        forget_missed_table(metadata, "db", name).expect("forget");
+    }
+
+    /// How often of 300 times `dropped` stayed listed when a probe that
+    /// missed it was stored beside `other`, and its `DROP` was read `after`.
+    fn kept_beside(other: impl Fn(&MetaStore) + Sync, after: impl Fn(&MetaStore)) -> usize {
+        let node = live();
+        let path = &node.path;
+        (0..300)
+            .filter(|_| {
+                node.start_over();
+                let together = std::sync::Barrier::new(2);
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        let metadata = MetaStore::open(path).expect("open");
+                        together.wait();
+                        other(&metadata);
+                    });
+                    threads.spawn(|| {
+                        let metadata = MetaStore::open(path).expect("open");
+                        let begun = ProbeStart::now(&metadata, "db").expect("begun");
+                        together.wait();
+                        let probe = begun.found(report(&["stays"]));
+                        store_live_probe(&metadata, "db", &probe, Own::None).expect("store");
+                    });
+                });
+                after(&node.metadata);
+                node.lists("dropped")
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_probe_beside_the_stream_keeps_no_table_whose_drop_is_read() {
+        let read = |metadata: &MetaStore| read_the_drop(metadata, "dropped");
+        assert_eq!(kept_beside(read, |_| {}), 0);
+    }
+
+    /// A statement's own probe, or a repair's, still saw the table; an
+    /// operator's missed it. In whichever order they are stored, it is marked.
+    #[test]
+    fn a_probe_beside_another_writer_loses_no_mark() {
+        let other = |metadata: &MetaStore| {
+            let begun = ProbeStart::now(metadata, "db").expect("begun");
+            let probe = begun.found(report(ALL));
+            store_live_probe(metadata, "db", &probe, Own::None).expect("store");
+        };
+        let after = |metadata: &MetaStore| read_the_drop(metadata, "dropped");
+        assert_eq!(kept_beside(other, after), 0);
+    }
+
+    /// Another table leaves the stored probe while the probe is stored.
+    #[test]
+    fn a_probe_beside_another_tables_drop_loses_no_mark() {
+        let leaves = |metadata: &MetaStore| {
+            let begun = ProbeStart::now(metadata, "db").expect("begun");
+            let probe = begun.found(report(&["stays", "dropped"]));
+            store_live_probe(metadata, "db", &probe, Own::None).expect("store");
+            read_the_drop(metadata, "gone");
+        };
+        let after = |metadata: &MetaStore| read_the_drop(metadata, "dropped");
+        assert_eq!(kept_beside(leaves, after), 0);
+    }
+
+    /// A probe that counts large tables can end long after the table it saw
+    /// at its start was dropped, and retired here.
+    #[test]
+    fn a_probe_from_before_a_drop_does_not_bring_the_table_back() {
+        for beside_another in [false, true] {
+            let node = live();
+            let begun = node.begun();
+            if beside_another {
+                node.store(&node.probe(&["stays", "gone"]));
+            }
+            read_the_drop(&node.metadata, "dropped");
+            node.store(&begun.found(report(ALL)));
+            assert!(!node.lists("dropped"), "{beside_another}");
+            // One begun since then found a new table of that name.
+            node.store(&node.probe(ALL));
+            assert!(node.lists("dropped"), "{beside_another}");
+        }
+    }
+
+    /// Of two probes one missed the table. Whichever began first, whichever
+    /// is stored first, and whether they ran together or not: it is listed
+    /// until its `DROP` is read, and no longer.
+    #[test]
+    fn a_table_missed_by_one_of_two_probes_goes_with_its_drop() {
+        for order in 0..8 {
+            let (missed_first, together, stored_first) =
+                (order & 1 == 0, order & 2 == 0, order & 4 == 0);
+            let tables: [&[&str]; 2] = if missed_first {
+                [&["stays", "gone"], ALL]
+            } else {
+                [ALL, &["stays", "gone"]]
+            };
+            let node = live();
+            let (first, second) = if together {
+                let (first, second) = (node.begun(), node.begun());
+                (
+                    first.found(report(tables[0])),
+                    second.found(report(tables[1])),
+                )
+            } else {
+                (node.probe(tables[0]), node.probe(tables[1]))
+            };
+            let mut probes = [first, second];
+            if !stored_first {
+                probes.reverse();
+            }
+            for probe in &probes {
+                node.store(probe);
+                assert!(node.lists("dropped"), "{order}: until its DROP is read");
+            }
+            read_the_drop(&node.metadata, "dropped");
+            assert!(!node.lists("dropped"), "{order}");
+        }
+    }
+
+    /// An operator adds a table while a statement, a repair or a copy that
+    /// read the source before the table existed is at work, and stores last.
+    #[test]
+    fn a_probe_from_before_a_table_existed_does_not_take_it_away() {
+        let node = live();
+        let earlier = node.probe(ALL);
+        node.store(&node.probe(&["stays", "dropped", "gone", "added"]));
+        node.store(&earlier);
+        assert!(node.lists("added"));
+        assert!(!missed(&node.entry("added").expect("added")));
+        // Dropped before a later probe, which nothing here tracked.
+        node.store(&node.probe(ALL));
+        assert!(!node.lists("added"));
+        // What an earlier process stored is older than any probe of this one.
+        let other_release = serde_json::to_string(&report(&["stays", "added"])).expect("json");
+        node.metadata
+            .refresh_database_probe_json("db", &other_release, NOW)
+            .expect("stored");
+        node.store(&earlier);
+        assert!(!node.lists("added"));
+    }
+
+    /// Two probes ran together, and which began first does not say which read
+    /// the source first. A new table that one of them saw is listed.
+    #[test]
+    fn a_new_table_one_of_two_probes_at_once_saw_is_listed() {
+        for order in 0..4 {
+            let (seen_by_first, stored_first) = (order & 1 == 0, order & 2 == 0);
+            let with: &[&str] = &["stays", "dropped", "gone", "added"];
+            let tables = if seen_by_first {
+                [with, ALL]
+            } else {
+                [ALL, with]
+            };
+            let node = live();
+            let (first, second) = (node.begun(), node.begun());
+            let mut probes = [
+                first.found(report(tables[0])),
+                second.found(report(tables[1])),
+            ];
+            if !stored_first {
+                probes.reverse();
+            }
+            for probe in &probes {
+                node.store(probe);
+            }
+            assert!(node.lists("added"), "{order}");
+            node.store(&node.probe(ALL));
+            assert!(!node.lists("added"), "{order}: a later one missed it");
+        }
+    }
+
+    /// Dropped, made again with another key and copied while a probe that saw
+    /// the first one was still to be stored.
+    #[test]
+    fn a_probe_from_before_a_table_was_made_again_does_not_describe_it() {
+        let node = live();
+        let earlier = node.probe(ALL);
+        let mut again = report(ALL);
+        for table in &mut again.tables {
+            table.key.columns = vec!["other".to_owned()];
+        }
+        node.store(&node.begun().found(again));
+        node.store(&earlier);
+        let entry = node.entry("dropped").expect("listed");
+        assert_eq!(entry.key.columns, ["other"]);
+    }
+
+    /// The stream has renamed a table, whose files are still to move, when an
+    /// older probe is stored: before or beside the statement's own. The new
+    /// name stays listed, and the old one does not come back.
+    #[test]
+    fn a_probe_from_before_a_rename_does_not_undo_it() {
+        for together in [false, true] {
+            let node = live();
+            let (older, own) = if together {
+                let (older, own) = (node.begun(), node.begun());
+                (
+                    older.found(report(ALL)),
+                    own.found(report(&["stays", "gone", "moved"])),
+                )
+            } else {
+                (node.probe(ALL), node.probe(&["stays", "gone", "moved"]))
+            };
+            let renamed = own.report.tables.last().expect("moved").clone();
+            let rename = pintail_meta::TableRename {
+                step: "server:7#1",
+                probe_json: &|| {
+                    Ok(probe_json_after_rename(
+                        &node.metadata,
+                        "db",
+                        &own,
+                        "dropped",
+                        &renamed,
+                    )?)
+                },
+                old_name_followed: false,
+                now: NOW,
+            };
+            let standing = node
+                .metadata
+                .rename_table("db", "dropped", "moved", &rename)
+                .expect("rename");
+            node.store(&older);
+            node.metadata
+                .finish_table_rename("db", "moved", &standing)
+                .expect("moved");
+            assert_eq!(node.names(), ["gone", "moved", "stays"], "{together}");
+        }
+    }
+
+    /// The stream copied a new table that the source has dropped again since,
+    /// as a later probe knew. It is listed until that `DROP` is read. So is
+    /// every table a copy of many is made from.
+    #[test]
+    fn a_probes_own_tables_are_listed_whatever_a_later_one_found() {
+        for of_all in [false, true] {
+            let node = live();
+            let statement = node.probe(&["stays", "dropped", "gone", "made"]);
+            node.store(&node.probe(ALL));
+            let own = if of_all {
+                Own::All
+            } else {
+                Own::Table(statement.report.tables.last().expect("made"))
+            };
+            store_live_probe(&node.metadata, "db", &statement, own).expect("store");
+            assert!(missed(&node.entry("made").expect("listed")));
+            node.track("made");
+            read_the_drop(&node.metadata, "made");
+            assert!(!node.lists("made"));
+        }
+    }
+
+    /// An earlier release reads what is stored here, and what it stores is
+    /// read.
+    #[test]
+    fn the_stored_probe_is_a_report_with_one_field_more() {
+        let node = live();
+        node.store(&node.probe(ALL));
+        let database = node.metadata.database("db").expect("read");
+        let json = database.expect("database").probe_json.expect("stored");
+        let plain = serde_json::from_str::<ProbeReport>(&json).expect("a report");
+        assert_eq!(plain, report(ALL));
+        let fields = |json: &str| {
+            let value = serde_json::from_str::<serde_json::Value>(json).expect("json");
+            let object = value.as_object().expect("object").keys().cloned();
+            object.collect::<BTreeSet<_>>()
+        };
+        let fewer = fields(&serde_json::to_string(&plain).expect("json"));
+        let more = fields(&json)
+            .difference(&fewer)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(more, ["read"]);
+    }
+}
