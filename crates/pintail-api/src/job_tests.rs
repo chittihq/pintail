@@ -967,3 +967,43 @@ async fn no_copy_goes_before_the_cycle_that_finds_the_source_again() {
         assert_eq!(copies(), 1, "{mode}: once in sixty cycles");
     }
 }
+
+/// A stream stores a batch on another thread while it reads on. An operator
+/// who cancels the cycle, for a reset, drops the stream where it stands, but
+/// not that thread: the slot stays taken until it has written its rows and
+/// its position, so nothing is written behind the reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_job_keeps_its_slot_while_a_thread_of_it_still_writes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let written = std::sync::Arc::new(AtomicBool::new(false));
+    let writing = std::sync::Arc::clone(&written);
+    let claim = node.state.acquire_job(&id).expect("the slot");
+    let (began, writes) = std::sync::mpsc::channel();
+    let job = crate::state::spawn_job("cancelled", claim, move |claim| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let stream = async {
+            let _ = tokio::task::spawn_blocking(move || {
+                began.send(()).expect("told");
+                std::thread::sleep(Duration::from_secs(8));
+                writing.store(true, Ordering::Release);
+            })
+            .await;
+        };
+        let ended = crate::state::run_job(runtime, claim.signal().until_cancelled(stream));
+        assert!(ended.expect("no panic").is_none(), "it was cancelled");
+        drop(claim);
+    });
+    assert!(job.is_ok());
+    writes.recv().expect("the thread writes");
+    let cancel = crate::state::Preempt::Cancel;
+    let slot = node
+        .state
+        .acquire_operator_job(&id, "a factory reset", cancel);
+    let claim = slot.await.expect("the reset gets the slot");
+    assert!(written.load(Ordering::Acquire), "before the thread is done");
+    drop(claim);
+}
