@@ -3933,7 +3933,9 @@ fn unify_union_types(left: Option<DataType>, right: Option<DataType>) -> Option<
         return Some(Some(if l >= r { left } else { right }));
     }
     if let (Some(l), Some(r)) = (signed_rank(left), signed_rank(right)) {
-        return Some(Some(if l >= r { left } else { right }));
+        // A truth value ranks with TINYINT and is narrower: it holds 0 and 1.
+        let left_holds = l > r || (l == r && left != DataType::Boolean);
+        return Some(Some(if left_holds { left } else { right }));
     }
     // Mixed sign: safe as Int64 while the unsigned side fits an i64.
     let mixed_sign = (signed_rank(left).is_some() && unsigned_rank(right).is_some_and(|r| r < 3))

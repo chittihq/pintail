@@ -61,6 +61,12 @@ fn unions() -> Vec<String> {
     }
     for sql in [
         "SELECT LENGTH(i64) AS x FROM nums UNION ALL SELECT 0",
+        // A truth value beside a TINYINT is a TINYINT, not the other way.
+        "SELECT b AS x FROM nums UNION ALL SELECT i8 FROM nums",
+        "SELECT i8 AS x FROM nums UNION ALL SELECT b FROM nums",
+        "SELECT 1 = 1 AS x UNION ALL SELECT i8 FROM nums",
+        "SELECT b AS x FROM nums INTERSECT SELECT i8 FROM nums",
+        "SELECT i8 AS x FROM nums EXCEPT SELECT b FROM nums",
         "SELECT BIT_COUNT(u8) AS x FROM nums UNION ALL SELECT -1",
         "SELECT CAST(5 AS UNSIGNED) AS x UNION ALL SELECT -1",
         "SELECT u8 AS x FROM nums UNION ALL SELECT i8 FROM nums UNION ALL SELECT y FROM nums",
