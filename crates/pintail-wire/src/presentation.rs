@@ -41,6 +41,13 @@ pub(crate) fn columns(
             if query.recursive.is_some() {
                 recursive_column(&mut column);
             }
+            if let BoundExprKind::Column(reference) = &projection.expr.kind
+                && !united(query)
+                && let Some(width) = column_fact(reference, catalog, facts).and_then(display_width)
+                && integer(&column)
+            {
+                column.column_length = width;
+            }
             if query.distinct && !column.colflags.contains(ColumnFlags::NOT_NULL_FLAG) {
                 column.colflags |= ColumnFlags::from_bits(32768);
             }
@@ -1425,13 +1432,23 @@ fn literal_i64(expr: &BoundExpr) -> Option<i64> {
     }
 }
 
+/// The width in a column type such as `int(8)`, which a server before
+/// 8.0.19 reports.
+fn display_width(fact: &pintail_sql::ColumnFacts) -> Option<u32> {
+    fact.mysql_column_type
+        .as_deref()?
+        .split_once('(')
+        .and_then(|(_, tail)| tail.split(')').next())
+        .and_then(|width| width.parse::<u32>().ok())
+}
+
+/// What the source says `column` is. The width of an INT or a BIGINT is
+/// left out: it shows a number, and holds back none that is longer, where
+/// the lengths here say how many digits a value may have.
 fn source_declaration(column: &mut Column, fact: &pintail_sql::ColumnFacts) {
     let declaration = fact.mysql_column_type.as_deref().unwrap_or_default();
     let kind = fact.mysql_data_type.as_deref().unwrap_or_default();
-    let width = declaration
-        .split_once('(')
-        .and_then(|(_, tail)| tail.split(')').next())
-        .and_then(|width| width.parse::<u32>().ok());
+    let width = display_width(fact);
     let unsigned = declaration.contains("unsigned");
     let mut flags = u16::from(fact.nullable == Some(false)) | if unsigned { 32 } else { 0 };
     if fact.auto_increment {
@@ -1455,8 +1472,8 @@ fn source_declaration(column: &mut Column, fact: &pintail_sql::ColumnFacts) {
         "tinyint" => column.column_length = width.unwrap_or(if unsigned { 3 } else { 4 }),
         "smallint" => column.column_length = width.unwrap_or(if unsigned { 5 } else { 6 }),
         "mediumint" => column.column_length = width.unwrap_or(if unsigned { 8 } else { 9 }),
-        "int" | "integer" => column.column_length = width.unwrap_or(if unsigned { 10 } else { 11 }),
-        "bigint" => column.column_length = width.unwrap_or(20),
+        "int" | "integer" => column.column_length = if unsigned { 10 } else { 11 },
+        "bigint" => column.column_length = 20,
         "float" | "double" | "real" => {
             if let Some((width, decimals)) = declaration
                 .split_once('(')
@@ -1915,7 +1932,7 @@ mod tests {
             ("u16", DataType::UInt16, "smallint unsigned"),
             ("u24", DataType::UInt32, "mediumint unsigned"),
             ("old_u32", DataType::UInt32, "int(8) unsigned"),
-            ("old_s64", DataType::Int64, "bigint(10)"),
+            ("old_s64", DataType::Int64, "bigint(5)"),
             (
                 "n",
                 DataType::Decimal {
@@ -2039,7 +2056,7 @@ mod tests {
     /// A prepared statement sends as many bytes as the declaration says, so
     /// it has to hold every value the expression can give. Types as `MySQL`
     /// 8.4 declares them; a server before 8.0.19 reports display widths, and
-    /// an INT(8) or BIGINT(10) is no narrower for its own.
+    /// an INT(8) or BIGINT(5) is no narrower for its own.
     #[test]
     fn a_declaration_holds_every_value_of_its_column() {
         use ColumnType::{
@@ -2081,10 +2098,23 @@ mod tests {
                 (Int, false),
             ),
             ("SELECT u32 + u32 AS k FROM widths GROUP BY k", (Big, true)),
+            (
+                "SELECT old_s64 + 0 AS k FROM widths GROUP BY k",
+                (Big, false),
+            ),
+            (
+                "SELECT IFNULL(old_s64, 0) AS k FROM widths GROUP BY k",
+                (Big, false),
+            ),
+            (
+                "SELECT LAG(old_s64, 1, 0) OVER (ORDER BY id) FROM widths",
+                (Big, false),
+            ),
         ] {
             let (coltype, unsigned, _) = declared(sql)[0];
             assert_eq!((coltype, unsigned), expected, "{sql}");
         }
+        assert_eq!(declared("SELECT old_s64 FROM widths"), [(Big, false, 5)]);
     }
 
     /// A MEDIUMINT UNSIGNED fits an INT beside any signed type up to INT.
