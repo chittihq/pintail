@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+The metadata schema stays at version 26 and the segment format at version
+8, so this release, 0.1.8-rc5 and 0.1.8-rc4 open each other's directories;
+an older one started again has its own faults again. A directory from 0.1.7
+is upgraded when it is opened. 0.1.7 cannot read it afterwards, does not
+refuse it, and can serve old rows from it: going back to 0.1.7 needs a copy
+of the data directory taken before the upgrade.
+
+Some tables an older release stored wrong are repaired only by a resync,
+made after the upgrade and not before: see the entries under Fixed on
+sources outside UTC and utf8mb4, on tables without a key, on column changes
+read late, and on converted character sets.
+
 ### Added
 
 - The shipped `docker-compose.yml` rotates the container's log and keeps the
@@ -48,34 +60,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reported, and a client's TLS mismatch is info. The environment comes from
   `PINTAIL_ENVIRONMENT` or `[telemetry] environment` and defaults to
   `production` instead of `unknown`.
-- One release definition, `scripts/release-manifest.ts`, now names each
-  gate profile's stages, how the parallel gate splits them into shards, and
-  the evidence each stage must bank. The validation script, the release
-  chain and the shard driver all read it, and it refuses to load if a
-  profile stage has no shard or is missing from a larger profile. Its
-  `collect` command fails a gate run whose shards did not all pass or whose
-  evidence is incomplete, or whose shards cannot prove they judged one
-  clean commit under one release definition: each seals its commit,
-  verdicts and evidence checksums. It also merges the sharded replicated-suite
-  ledgers into one; these had never been banked since the stage was
-  sharded. The stable profile gains the schema migrations stage it had
-  dropped, and the release chain now banks the migrations and replicated-suite
-  evidence too.
+- Filters answer `AND`/`OR`/`NOT` predicates over comparisons as packed
+  three-valued bitmasks, evaluating a connective's second side only for rows
+  its first side left undecided, and compare text with a constant once per
+  distinct text under its collation, with no limit on distinct values.
+- An inner or semi hash join whose build side is empty no longer reads its
+  probe side.
+- An OR whose branches constrain several joined tables gives each table the
+  condition it implies, pushed below the join, with the OR still applied
+  above.
 - An inner join on one integer key hands its build's exact keys to the scan
   on its probe side, even one beneath other inner joins, so rows no build
   row can match are dropped before their other columns are decoded or
-  joined. TPC-H SF1 Q8 runs in 54 ms instead of 198 ms on an 8-vCPU box,
-  and Q7 in 28 ms instead of 35.
-- An OR whose branches constrain several joined tables gives each table the
-  condition it implies, pushed below the join, with the OR still applied
-  above (TPC-H SF1 Q7: 314 to 43 ms on an 8-vCPU box, on top of the packed
-  filters below).
+  joined.
+- The four entries above, in the order they were made, each measured on TPC-H
+  SF1 on an 8-vCPU box against the build just before it, not against a
+  release: packed filters took Q7 from 853 to 278 ms, the empty build side a
+  Q9 shape matching no part from 811 to 444 ms, the implied conditions Q7
+  from 314 to 43 ms, and the exact keys Q8 from 198 to 54 ms and Q7 from 35
+  to 28 ms.
+- A comparison with an uncorrelated scalar subquery (`col = (SELECT ...)`)
+  is applied by the scan once the subquery has run, so it skips segments and
+  blocks as the same comparison with a literal does. On a 3M-row table such
+  a lookup fell from about 190 ms in the build before to about 2 ms, on an
+  8-vCPU box.
 - An OR of equality or IN tests on several indexed columns, such as
   `a = 'x' OR b = 'x'` on two text columns, reads only the rows the side
-  indexes name. On 20 million rows it takes 6.5 ms instead of 3.1 s. The
-  first such statement after a start builds the lookup in about a second. A
-  join's text keys and such an OR use the indexes only while the cache has
-  room for them, so they no longer push out other statements' lookups.
+  indexes name. On 20 million rows, one client, it takes 6.5 ms instead of
+  3.1 s in 0.1.8-rc4. The first such statement after a start builds the
+  lookup in about a second. Where the index cache has no room for it beside
+  the lookups in use, the statement reads as before; the same now holds for
+  a join's text keys.
+- A `GROUP BY` over a join on a text key, grouped by a small side, reads only
+  the matching rows of the large table when the index cache has room.
 - A grouped `COUNT` over an equality join, such as the number of orders of each
   of two customers, reads only the right rows that belong to those left rows,
   when the left side is one table and few of its rows are certain to be read.
@@ -85,22 +102,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   left rows with 130,000 right rows take 59 ms instead of 199. A derived table
   on the right is no longer worked out in vain for such a count (5.5 seconds
   to 0.15). Measured on an 8-vCPU box against 0.1.8-rc4.
-- An inner or semi hash join whose build side is empty no longer reads its
-  probe side (a TPC-H SF1 Q9 shape matching no part: 811 to 444 ms).
-- Filters answer `AND`/`OR`/`NOT` predicates over comparisons as packed
-  three-valued bitmasks, evaluating a connective's second side only for rows
-  its first side left undecided, and compare text with a constant once per
-  distinct text under its collation, with no limit on distinct values.
-  TPC-H SF1 Q7 runs 3.1x faster (853 ms to 278 ms on an 8-vCPU box).
-- The TPC-H benchmark seeder spreads its inserts over eight connections and
-  builds secondary indexes after the load instead of row by row; scale 1
-  now seeds in under a minute on an 8-vCPU box instead of more than half an
-  hour, and the seeded data is byte-identical.
 - A one-key aggregate with few groups over computed arguments, such as
   `GROUP BY YEAR(d)` with `SUM(price * (1 - rate))`, decodes, filters and
   projects its input on the worker pool instead of the query thread.
-- A `UNION` of plain text columns copies each column once per branch, about
-  10 ms per 100,000 rows, since 0.1.8-rc3.
+- Reconcile refuses a table whose schema change the stream has not read yet,
+  and names a resync as the way on. It took the source's present columns
+  early, and the changes still waiting could then be read under the wrong
+  declarations, without an error.
 
 ### Fixed
 
@@ -110,8 +118,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   several on slow disks; it takes 16 to 35 milliseconds now. The checks a file
   gets at its first use stay, and files are looked at again in turns.
 - A backup reads and checks every data file it stores, also those it takes
-  over from an earlier backup, and fails by name on a damaged one. It could
-  store a truncated file and report success.
+  over from an earlier backup, and fails by name on a damaged one. The blocks
+  of a file were not checked before, so one with a damaged block could be
+  stored and reported as good.
 - A table whose directory is replaced while a statement or a replication cycle
   opens it is read from one directory, never from the old file list and the
   new log.
@@ -121,8 +130,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   table never touches a finished one, also where file names ignore case.
 - After an outage, merging a table's backlog no longer holds a block of every
   segment in memory at once; only segments whose keys overlap are open
-  together. With 32 clients and a large backlog, that had the server killed
-  at 4 GB.
+  together. That lowers what such a merge needs; it is no promise that 4 GB
+  is enough for many heavy statements at once (`docs/limitations.md`).
 - A table that is only appended to, or whose rows change at random, no longer
   collects small segment files by the ten thousand beside many busy tables. A
   pile of them has a merge of its own, every table's turn comes round, and
@@ -165,22 +174,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   resumed. Down time, lag from the source's own event
   times, backlog, checkpoint age and catch-up time are reported separately,
   each only when measured. The API and dashboard show the same, and a cycle
-  that quarantines a table is recorded as failed instead of successful. An
+  that quarantines a table is recorded as failed instead of successful. Two
+  cases in which `caught_up` can still be wrong, a failover without GTIDs and
+  one polling cycle after a full comparison, are in `docs/limitations.md`. An
   outage longer than five minutes (`PINTAIL_SOURCE_OUTAGE_ERROR_SECONDS`) is
   still reported once as an error. A table copy cut short by a source
-  restart releases the database's other tables at once and is copied again
-  from the start on a later cycle, reported as one notice, and a drift
-  re-probe cut short by one is retried instead of quarantining the table for
-  a full recopy. A binlog event that is cut short is a decode error, not an
-  outage. The recovery suite covers source restart, stop, crash and
-  restarts during a copy and a re-probe.
-- A comparison with an uncorrelated scalar subquery (`col = (SELECT ...)`)
-  is applied by the scan once the subquery has run, so it skips segments and
-  blocks as the same comparison with a literal does. On a 3M-row table such
-  a lookup fell from about 190 ms to about 2 ms on an 8-vCPU box.
+  restart is copied again from the start on a later cycle, reported as one
+  notice. A binlog event that is cut short is a decode error, not an outage.
+- A row that does not fit the columns known of its table, with no schema
+  statement to explain it, has the table copied again, with one warning. The
+  source's present columns are no longer taken as an explanation, since the
+  row can have been written under others.
 - A prepared statement whose LIMIT or OFFSET parameter is bound as text
   pages as in MySQL instead of failing with "invalid LIMIT value". `EXECUTE
-  ... USING` with a string variable there is refused, as MySQL refuses it.
+  ... USING` with a string variable there is refused, as MySQL refuses it, and
+  so is a DECIMAL or floating-point value, bound or in a variable.
 - A column change read after the source has moved on, because the mirror was
   stopped or behind, could store a row's values in the wrong columns without
   an error: a `MODIFY`, `CHANGE` or `RENAME COLUMN` followed by a reorder,
@@ -188,12 +196,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   still shows exactly the table the statement left, with every declaration,
   and copied again otherwise. A migration that runs several statements back to
   back on one table can therefore copy it once more than before. On MariaDB a
-  DECIMAL narrowed and widened back is noticed too.
+  DECIMAL narrowed and widened back is noticed too. Resync a table that got
+  several `ALTER` statements while an older release was stopped or behind.
+- `ALTER TABLE ... CONVERT TO CHARACTER SET` is kept with the table's schema
+  history. A later replication cycle could go back to the old character set
+  and store new text garbled. Resync a table converted under an older release.
+- A column added with a default that the source changed or dropped before the
+  mirror read the `ALTER` could have the stored rows filled with the later
+  default. The table is copied again when the source no longer shows the
+  default the statement declared.
+- A table altered between Pintail's look at its columns and the start of its
+  copy could store later rows in the wrong columns. The columns are read again
+  once the copy's position is fixed, and a table that changed is copied from a
+  fresh look. A copy of single tables also looks at the source first: after a
+  purged binary log it could miss a column added meanwhile, and fill the
+  copied rows with that column's default.
 - A table copied while the mirror is behind keeps the position it was copied
   at, and the statements and rows the copy already holds are passed over. A
   `TRUNCATE`, a rename or a swap still ahead in the log could empty a good
   copy, or leave one table with another's rows. Everything kept about a table
   now moves with its rename and goes with its drop.
+- Changes to a rarely written table that had been copied while its database
+  was live could be passed over after a failover, a restore of the source, or
+  when the binary log's file number got one digit longer. A crash right after
+  a `RENAME` that exchanges two tables could exchange them back.
 - Schema statements are read word by word, however they are written: `TRUNCATE`
   without `TABLE` before a line break, `RENAME TABLES`, quoted names with dots
   or quotes in them, MariaDB's `CREATE OR REPLACE TABLE`, `/*M! ... */`,
@@ -205,10 +231,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   moment, such as a table that was just added.
 - A new table that the source alters, renames or drops before its first copy is
   looked at and copied again at once, up to three times.
-- `DROP DATABASE` on the mirrored database retires its tables, and a rename
-  from another database into it brings the table in. Both were missed.
-- Managing partitions, a `mysqldump` restore's `DISABLE KEYS`, and unread
-  statements of other databases no longer copy a table.
+- When the mirrored database is dropped and made again, the tables it held are
+  retired; while it is gone, replication reports an error and the last rows
+  stay. A rename from another database into it brings the table in. Both
+  statements were missed.
+- Partition statements that move no rows (add, reorganize, coalesce, rebuild,
+  analyze, check, optimize, repair), a `mysqldump` restore's `DISABLE KEYS`,
+  and unread statements of other databases no longer copy a table. Dropping,
+  truncating, exchanging, discarding or importing a partition still does.
 - A source that requires TLS (`require_ssl=true`) can be mirrored. The first
   encrypted connection panicked, in every release so far.
 - Rows a cascade deleted or moved at the source are put right after their
@@ -218,7 +248,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stops a database for good or leaves a half-copied table to be read as
   whole. An unfinished copy is started again and never gone on with, a panic
   gives the database's job back, and one table whose copy keeps failing does
-  not hold up the others.
+  not hold up the others. A database none of whose tables could be copied
+  stays in `error` after a cycle instead of turning `streaming`.
+- A table without a primary or unique key whose first or forced copy was cut
+  short, by a restart or a lost connection, could keep the rows written
+  meanwhile twice, for good; this was reproduced on 0.1.8-rc4. The upgrade
+  does not repair such a table: compare its `COUNT(*)` with the source, and
+  resync it if they differ.
+- The keyless policy `reject` compares table names without regard to case, as
+  the copy does.
 - With change capture, a table dropped at the source stops being served once
   its `DROP` is read, also if a copy of another table had looked at the source
   in between. It could stay live, and one made again under the name could mix
@@ -228,6 +266,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   more changes. If it is made again it is copied at the next look at the
   source. That look has a clock of its own now, so an added column arrives
   also where every table changes all the time.
+- Under polling, a row changed and changed back while a cycle was reading its
+  table could keep the value in between until the next reconciliation.
+- A table replicated by file position from a binary log numbered 32768 or
+  higher, in a database then switched to polling, failed every cycle and held
+  up the tables after it. It is copied again now, and a repair of such a table
+  no longer repeats on every pass.
+- In polling mode a column renamed only in letter case, or a changed default,
+  `AUTO_INCREMENT` or generated expression, could have its table copied again
+  at every reconciliation. A copy now takes all of these over.
+- A paused table no longer makes every cycle of a polled database compare its
+  other tables in full.
 - A recovery from a purged binary log goes on without tables that are gone at
   the source, and empties no table before the copy that refills it has begun.
 - After an outage of the source, the changes that waited are applied before
@@ -252,11 +301,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   its reads, and swapping two names in one `RENAME COLUMN` no longer stops
   the database's stream.
 - A column renamed with `CHANGE old new <definition>`, alone or beside
-  other column changes, is adopted in place instead of recopying the table;
-  an ENUM redeclared as VARCHAR or TEXT that holds every member is adopted
-  in place too. A schema change that still needs a recopy states its reason
-  in the quarantine. The migrations gate covers fourteen more column-change
-  shapes and can run under either row-metadata setting.
+  other column changes, is adopted in place instead of recopying the table,
+  unless it is part of a key or an index; an ENUM redeclared as VARCHAR or
+  TEXT that holds every member is adopted in place too. Both only where the
+  source still shows the table as the statement left it, as above. A schema
+  change that still needs a recopy states its reason in the quarantine.
 - A JSON constant compared with a BIGINT, BIGINT UNSIGNED or YEAR column is
   converted to the column's type first, as in MySQL: `id = CAST('"5"' AS JSON)`
   is true for 5, and a lookup by key stays one. This holds for `=`, `<`, `IN`,
@@ -265,12 +314,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   2^53, and `GREATEST` and `LEAST` over JSON compare as in MySQL. The shapes
   that still differ or are refused are in `docs/limitations.md`.
 - A DECIMAL user variable keeps its type through `SET`, `SELECT ... INTO` and
-  copies, and a NULL bound as a `LIMIT` count reads as 0.
+  copies, and a NULL bound as a `LIMIT` count reads as 0. `GET DIAGNOSTICS
+  CONDITION @n` rounds a DECIMAL or double number, and an integer setting
+  refuses a DECIMAL or double variable, both as MySQL does.
 - A JSON value compared with `TRUE`, `FALSE` or a predicate (`=`, `<>`,
   `<=>`, ordering, `IN`) is compared as a JSON boolean, as in MySQL, instead
-  of being refused, where the predicate is written beside it. One that
-  reaches it through an alias, a derived table or a function compares as the
-  integer MySQL compares. A BOOLEAN column stays a JSON number. `BETWEEN` and a
+  of being refused, where the predicate is written beside it. One reached
+  through a select alias in `HAVING` or `ORDER BY` compares as the integer it
+  holds. In these comparisons a predicate that comes from a derived table, a
+  CTE, a subquery that reads a table, `IF`, `CASE`, `COALESCE` or an aggregate
+  is still refused, and one from a set operation beside a JSON column or in an
+  `IN` list. A BOOLEAN column stays a JSON number. `BETWEEN` and a
   simple `CASE` with a JSON value on either side follow MySQL's own
   conversion (a double beside numbers, the JSON text beside text) rather
   than the JSON type order. `JSON IN (NULL, ...)` and `JSON IN (?, ...)` are no longer refused.
@@ -294,6 +348,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `EXPLAIN ANALYZE` is bound and planned there but never run.
 - A parallel aggregate wave that runs out of memory frees its scratch
   before spilling, so the spill has the room.
+
+### Development
+
+For those who build and test Pintail; nothing here changes the server.
+
+- One release definition, `scripts/release-manifest.ts`, now names each
+  gate profile's stages, how the parallel gate splits them into shards, and
+  the evidence each stage must bank. The validation script, the release
+  chain and the shard driver all read it, and it refuses to load if a
+  profile stage has no shard or is missing from a larger profile. Its
+  `collect` command fails a gate run whose shards did not all pass or whose
+  evidence is incomplete, or whose shards cannot prove they judged one
+  clean commit under one release definition: each seals its commit,
+  verdicts and evidence checksums. It also merges the sharded replicated-suite
+  ledgers into one; these had never been banked since the stage was
+  sharded. The stable profile gains the schema migrations stage it had
+  dropped, and the release chain now banks the migrations and replicated-suite
+  evidence too.
+- The TPC-H benchmark seeder spreads its inserts over eight connections and
+  builds secondary indexes after the load instead of row by row; scale 1
+  now seeds in under a minute on an 8-vCPU box instead of more than half an
+  hour, and the seeded data is byte-identical.
+- The migrations gate covers many more column-change shapes and can run under
+  either row-metadata setting, and the recovery suite covers a source that
+  restarts, stops or crashes, also during a copy.
 
 ## [0.1.8-rc5] - 2026-11-27
 
