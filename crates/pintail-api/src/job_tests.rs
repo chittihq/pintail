@@ -811,6 +811,8 @@ async fn a_copy_cut_short_by_a_restart_stays_owed_while_the_source_is_away() {
     }
     shutdown.send(()).expect("stop");
     supervisor.await.expect("supervisor");
+    // The failure is on the record before the wait that follows it begins.
+    wait_until_free(&node, &id).await;
     assert!(metadata.full_copy_owed(&id).expect("read"));
     let tables = metadata.tables(&id).expect("tables");
     let whole =
