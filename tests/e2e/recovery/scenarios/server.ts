@@ -249,6 +249,74 @@ const lost = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
 })
 
 /**
+ * A copy of everything does not find some of the tables, which are retired,
+ * and later the source has them again without a word of it in the log: the DSN
+ * led to another server for a while, or the statements are in parts that were
+ * purged, all of them or all but the DROP. They are copied and followed again, through a stop between the two,
+ * and until then the mirror does not claim to be caught up. One that is
+ * dropped for good keeps its rows and stays out.
+ */
+const backAgain = (ctx: Context, how: 'server' | 'purges' | 'drop') => pair(ctx, async (subject, primary, replica) => {
+  const row = (table: string) => subject.meta(db => db.query('SELECT state,orphaned_at IS NOT NULL AS retired,copy_complete AS whole FROM tables WHERE name=?').get(table)) as { state: string; retired: number; whole: number }
+  const tables = ['b_doomed', 'k_notes', 'z_tail']
+  // And the copy that did not find them is over: one that is cut short is made again in full, and finds them.
+  // After a start, or under a new DSN, nothing is caught up before the cycle that made the copy has ended.
+  const retired = async (names: string[]) => until('they are retired', async () => names.every(name => row(name).retired === 1) && (await subject.status()).replication.caught_up, 60_000)
+  const site = 'supervisor.after_table_back'
+  const other = new Source(false, ['--server-id=955'])
+  try {
+    if (how === 'server') {
+      await other.start()
+      const connection = await other.connect()
+      try { await connection.query(`CREATE DATABASE ${subject.schema}; USE ${subject.schema}; ${Subject.small('a_side', 3, 'other')} ${subject.createSubject('other')}`) } finally { connection.destroy() }
+      await subject.configure({ dsn: subject.directDsn(other) })
+      await retired(tables)
+      await ctx.stop()
+      await subject.sql('DROP TABLE z_tail')
+      await ctx.start(site)
+      await subject.configure({ dsn: subject.directDsn(primary) }).catch(() => {})
+    } else {
+      const purge = async () => {
+        await statement(primary, 'FLUSH BINARY LOGS')
+        const [logs] = await primary.root.query({ sql: 'SHOW BINARY LOGS', rowsAsArray: true })
+        await statement(primary, `PURGE BINARY LOGS TO '${(logs as unknown[][]).at(-1)![0]}'`)
+      }
+      // A replica that reads a log keeps it from being purged.
+      await promote(replica)
+      await ctx.stop()
+      await subject.sql('DROP TABLE b_doomed, k_notes, z_tail')
+      if (how === 'purges') await purge()
+      await ctx.start()
+      await retired(tables)
+      const copied = ctx.logLines(/cdc\.resnapshot db=/).length > 0
+      ctx.check('server:retired-as-meant', copied === (how === 'purges'), copied ? 'by a copy' : 'by its DROP')
+      await ctx.stop()
+      await subject.sql(`${Subject.small('b_doomed', 30, 'again')} ${keyless('again')} ${round(4)}`)
+      await purge(); await ctx.start(site)
+    }
+    // Every claim to be caught up is held against the rows, from here on.
+    const false_claims = new Set<string>()
+    const watch = async () => {
+      const { replication } = await subject.status()
+      if (!replication.caught_up) return
+      for (const table of ['b_doomed', 'k_notes']) if (row(table).retired) false_claims.add(`caught up while ${table} is retired and the source has it`)
+    }
+    const deadline = Date.now() + 60_000
+    while (ctx.alive && Date.now() < deadline) { await watch().catch(() => {}); await Bun.sleep(100) }
+    await ctx.fired(site)
+    const between = ['b_doomed', 'k_notes'].map(table => `${table} ${JSON.stringify(row(table))}`).join(', ')
+    await ctx.start()
+    await until('they are copied', async () => { await watch(); return ['b_doomed', 'k_notes'].every(table => row(table).whole === 1 && row(table).retired === 0) }, 90_000)
+    await subject.sql(`${round(5)}; UPDATE b_doomed SET body='later' WHERE id=3; DELETE FROM b_doomed WHERE id=4`)
+    const wrong = await subject.settle('written after they are back', 60_000, ['z_tail'])
+    ctx.check('server:a-table-that-is-back-is-followed', !wrong.length, `${between}; ${JSON.stringify(wrong)}`)
+    ctx.check('server:not-caught-up-without-it', !false_claims.size, [...false_claims].join(', '))
+    ctx.check('server:a-dropped-table-stays-out', row('z_tail').retired === 1 && row('z_tail').state === 'excluded', JSON.stringify(row('z_tail')))
+    await subject.prove(undefined, ['z_tail'])
+  } finally { await other.close() }
+})
+
+/**
  * Another server with other rows. Nothing names a transaction, and its log has
  * a file of the same name in which a transaction ends at the very offset the
  * mirror has reached in the first one's: the stream could go on there, with
@@ -361,6 +429,9 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-wait-ended', area: 'operator', promise, run: ended },
   { slug: 'server-commit-held-back', area: 'operator', long: true, promise, run: held },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
+  { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
+  { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },
+  { slug: 'server-tables-back-after-a-drop', area: 'operator', promise, run: ctx => backAgain(ctx, 'drop') },
   { slug: 'server-other-by-file', area: 'operator', promise, run: ctx => byPosition(ctx) },
   { slug: 'server-other-mariadb', area: 'operator', long: true, promise, run: ctx => byPosition(ctx, 'mariadb:11.4') },
 ]

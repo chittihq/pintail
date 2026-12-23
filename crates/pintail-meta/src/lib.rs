@@ -3256,10 +3256,9 @@ impl MetaStore {
         Ok(())
     }
 
-    /// Follows a table again that was retired because the source did not have
-    /// it ([`SOURCE_LACKS_TABLE`]) and has it now: it is owed a copy. No other
-    /// retired, excluded or paused table is touched. Returns whether it was
-    /// such a one.
+    /// Follows a retired table again that the source has now: it is owed a
+    /// copy. No excluded or paused table is touched. Returns whether it was a
+    /// retired one.
     ///
     /// # Errors
     ///
@@ -3272,8 +3271,8 @@ impl MetaStore {
                    copy_complete = 0, copy_pending = 1, \
                    last_error = 'the source has this table again; it is recopied' \
                  WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
-                   AND orphaned_at IS NOT NULL AND last_error = ?3 AND paused = 0",
-                (database_id, table_name, SOURCE_LACKS_TABLE),
+                   AND orphaned_at IS NOT NULL AND paused = 0",
+                (database_id, table_name),
             )
             .with_context(|| format!("failed to take {database_id}.{table_name} back"))?;
         Ok(taken > 0)

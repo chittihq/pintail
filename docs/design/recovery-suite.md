@@ -103,6 +103,7 @@ pub fn hit(site: &'static str) -> Result<(), std::io::Error>;
 | `snapshot.chunk.after_ingest` | `pintail-snapshot/src/lib.rs` `snapshot_table` | between `bulk_ingest_snapshot` and `complete_snapshot_chunk` |
 | `snapshot.table.before_complete` | `snapshot_worker` | before `complete_snapshot_table` |
 | `meta.before_commit` | `pintail-meta/src/lib.rs` | before `transaction.commit()` in `commit_cdc_checkpoint`, `commit_poll_state`, `commit_poll_state_with_chunks`, `complete_snapshot_chunk` (error action only makes sense here) |
+| `supervisor.after_table_back` | `pintail-api/src/supervisor.rs` `take_tables_back` | a retired table is owed a copy, which has not begun |
 | `supervisor.handoff.after_begin` | `pintail-api/src/supervisor.rs` | after `begin_snapshot_job` returns `Ok` in the polling→cdc handoff |
 
 Verify per slice: `clippy --all-targets --all-features -- -D warnings`,

@@ -107,7 +107,8 @@ pub(crate) struct IncompleteTables {
     pub awaiting_copy_tables: usize,
     /// Being copied now.
     pub copying_tables: usize,
-    /// Included, in the source, and absent from the catalog.
+    /// Included, in the source, and absent from the catalog; or retired there
+    /// from a time when the source did not have them.
     pub missing_tables: usize,
     /// Held still by an operator. Not incomplete by itself: this is a
     /// choice, and the table holds what the source does until a write is
@@ -125,8 +126,12 @@ pub(crate) struct IncompleteTables {
 
 impl IncompleteTables {
     pub(crate) fn of(metadata: &MetaStore, database: &DatabaseRecord) -> anyhow::Result<Self> {
+        // A retired table that is there again counts like one never followed.
+        let retired =
+            crate::supervisor::retired_tables(metadata, database).map_err(anyhow::Error::msg)?;
         let mut counts = Self {
-            missing_tables: crate::upstream::stored_drift(metadata, database)?.len(),
+            missing_tables: crate::upstream::stored_drift(metadata, database)?.len()
+                + retired.here_again.len(),
             ..Self::default()
         };
         let queued = repairs_queued(metadata, database)?;

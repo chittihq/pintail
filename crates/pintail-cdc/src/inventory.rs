@@ -32,6 +32,9 @@ struct Stored {
     /// Of the latest probe in it. Other releases neither write nor mind it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<Span>,
+    /// The retired tables it found: see [`here_again`]. As above.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    here_again: HereAgain,
 }
 
 /// When a probe read the source: counted, as the clock can be set back, by
@@ -189,11 +192,8 @@ fn merged(
     fresh: &TakenProbe,
     own: Own<'_>,
 ) -> Result<Stored, CdcError> {
-    let rows = metadata
-        .tables(database_id)?
-        .into_iter()
-        .map(|row| (row.name.to_ascii_lowercase(), row))
-        .collect::<BTreeMap<_, _>>();
+    let rows = rows_of(metadata, database_id)?;
+    let here_again = here_again(&rows, fresh);
     let row = |table: &SourceTable| rows.get(&table.name.to_ascii_lowercase());
     let retired = |table: &SourceTable| row(table).is_some_and(|row| row.orphaned_at.is_some());
     let then = |table: &SourceTable| fresh.start.tracked.get(&table.name.to_ascii_lowercase());
@@ -216,6 +216,7 @@ fn merged(
         None => Stored {
             report,
             read: Some(span),
+            here_again,
         },
         Some(known) => {
             let same = known.read.as_ref().filter(|read| read.process == *PROCESS);
@@ -253,6 +254,7 @@ fn merged(
                         ended: same.map_or(span.ended, |read| read.ended.max(span.ended)),
                         ..span
                     }),
+                    here_again,
                 }
             }
         }
@@ -267,6 +269,101 @@ fn merged(
 }
 
 type Rows = BTreeMap<String, TableRecord>;
+
+/// When each table was retired that is at the source again, by its name in
+/// lower case.
+type HereAgain = BTreeMap<String, String>;
+
+/// The tables `fresh` shows that had been retired before it read the source,
+/// for whatever reason, and still are: the source has them again, and they
+/// are owed a copy.
+///
+/// Every probe that is stored is asked, whoever took it, and what it says is
+/// kept with it, until a later one, or the table's next life. A `CREATE` or a
+/// `RENAME` still to be read may be what brought the table back, and says
+/// more of it than a probe does: so a stream has to read past the probe
+/// first. If the table is retired then, nothing in the log brings it back:
+/// that part was purged, or another server wrote it.
+///
+/// One that is paused is held still, retired or not.
+fn here_again(rows: &Rows, fresh: &TakenProbe) -> HereAgain {
+    let tables = fresh.report.tables.iter();
+    tables
+        .filter_map(|table| {
+            let name = table.name.to_ascii_lowercase();
+            let row = rows.get(&name).filter(|row| waits_to_be_back(row))?;
+            let then = fresh.start.tracked.get(&name)?;
+            (*then == row.orphaned_at).then(|| Some((name, row.orphaned_at.clone()?)))?
+        })
+        .collect()
+}
+
+fn waits_to_be_back(row: &TableRecord) -> bool {
+    row.orphaned_at.is_some() && row.paused.is_none()
+}
+
+fn rows_of(metadata: &MetaStore, database_id: &str) -> Result<Rows, CdcError> {
+    Ok(metadata
+        .tables(database_id)?
+        .into_iter()
+        .map(|row| (row.name.to_ascii_lowercase(), row))
+        .collect())
+}
+
+/// The retired tables of a database that a probe found at the source again.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct RetiredTables {
+    /// Found there, and not followed again yet.
+    pub here_again: Vec<String>,
+    /// Not found there so far, though it may have them by now.
+    pub away: Vec<String>,
+}
+
+impl RetiredTables {
+    /// As the probe `stored` with the database says, see [`here_again`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the control plane cannot be read.
+    pub fn of(
+        metadata: &MetaStore,
+        database_id: &str,
+        stored: Option<&str>,
+    ) -> Result<Self, CdcError> {
+        let known = stored
+            .and_then(|json| serde_json::from_str::<Stored>(json).ok())
+            .map(|stored| stored.here_again)
+            .unwrap_or_default();
+        Ok(Self::among(&rows_of(metadata, database_id)?, &known))
+    }
+
+    /// As `fresh` says, which is not stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the control plane cannot be read.
+    pub fn found_by(
+        metadata: &MetaStore,
+        database_id: &str,
+        fresh: &TakenProbe,
+    ) -> Result<Self, CdcError> {
+        let rows = rows_of(metadata, database_id)?;
+        let known = here_again(&rows, fresh);
+        Ok(Self::among(&rows, &known))
+    }
+
+    fn among(rows: &Rows, known: &HereAgain) -> Self {
+        let mut tables = Self::default();
+        for (name, row) in rows.iter().filter(|(_, row)| waits_to_be_back(row)) {
+            if known.get(name) == row.orphaned_at.as_ref() {
+                tables.here_again.push(row.name.clone());
+            } else {
+                tables.away.push(row.name.clone());
+            }
+        }
+        tables
+    }
+}
 
 /// `later` over what was `known`, whose whole tables stay.
 fn take_the_later(
@@ -665,6 +762,53 @@ mod tests {
         node.store(&earlier);
         let entry = node.entry("dropped").expect("listed");
         assert!(!missed(&entry));
+    }
+
+    /// A table is retired because a copy did not find it. The first probe that
+    /// began afterwards and shows it says that the source has it again.
+    #[test]
+    fn a_retired_table_is_here_again_for_a_probe_that_began_after_it_went() {
+        let node = live();
+        let retire = |name: &str, reason: &str, at: &str| {
+            node.metadata
+                .mark_table_orphaned("db", name, reason, at)
+                .expect("retire");
+        };
+        let tables = || {
+            let stored = node.metadata.database("db").expect("read").expect("there");
+            let tables = RetiredTables::of(&node.metadata, "db", stored.probe_json.as_deref());
+            tables.expect("retired tables")
+        };
+        let of = |here: &[&str], away: &[&str]| RetiredTables {
+            here_again: here.iter().map(|name| (*name).to_owned()).collect(),
+            away: away.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        // Its own copy's probe began while it was followed, and says nothing.
+        let before = node.probe(ALL);
+        retire("gone", pintail_meta::SOURCE_LACKS_TABLE, NOW);
+        retire("dropped", "DROP TABLE dropped", NOW);
+        node.store(&before);
+        assert_eq!(tables(), of(&[], &["dropped", "gone"]));
+        node.store(&node.probe(&["stays"]));
+        assert_eq!(tables(), of(&[], &["dropped", "gone"]), "really away");
+        let shows = node.probe(ALL);
+        let found = RetiredTables::found_by(&node.metadata, "db", &shows);
+        assert_eq!(found.expect("found"), of(&["dropped", "gone"], &[]));
+        node.store(&shows);
+        assert_eq!(tables(), of(&["dropped", "gone"], &[]));
+        // Retired once more: what was seen is the table before.
+        retire("gone", "DROP TABLE gone", "2026-12-22T01:00:00Z");
+        assert_eq!(tables(), of(&["dropped"], &["gone"]));
+        // Not one that is held still, and none once it is followed again.
+        node.store(&node.probe(ALL));
+        node.metadata.pause_table("db", "gone").expect("pause");
+        assert_eq!(tables(), of(&["dropped"], &[]));
+        node.metadata.resume_table("db", "gone").expect("resume");
+        assert_eq!(tables(), of(&["dropped", "gone"], &[]));
+        for name in ["dropped", "gone"] {
+            assert!(node.metadata.take_table_back("db", name).expect("back"));
+        }
+        assert_eq!(tables(), RetiredTables::default());
     }
 
     /// The copy's probe is the earlier one, and it retires what it missed.

@@ -1096,8 +1096,10 @@ stays readable as a list of things to fix.
 - With change capture, a table that a copy of the whole database did not find
   at the source, because it was dropped or because a grant was missing, is
   retired: it keeps its last rows, and the database can read as caught up. If
-  it is back without a `CREATE TABLE` or `RENAME TABLE` in the log, nothing
-  follows it again by itself. A resync of it, or a forced snapshot, does.
+  it is back without a `CREATE TABLE` or `RENAME TABLE` in the log, as when a
+  missing grant is given, that is noticed by the next probe of the source,
+  after a reconcile interval at the latest. The table is then copied again,
+  and the database does not read as caught up until it is.
 - A per-table pause applies from the next supervisor cycle, not the
   instant the request is answered; a row event already in the cycle's
   batch still lands. Changes skipped while a table is paused are not

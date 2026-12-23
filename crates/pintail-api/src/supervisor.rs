@@ -7,7 +7,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use mysql_async::Pool;
-use pintail_cdc::{CdcOptions, CdcTarget, Watermark, run_cdc};
+use pintail_cdc::{CdcOptions, CdcTarget, RetiredTables, Watermark, run_cdc};
 use pintail_meta::{DatabaseRecord, MetaStore, TableRecord};
 use pintail_poll::{
     CascadePlan, CascadeTable, PollOptions, PollStrategy, PollTarget, TablePollOutcome,
@@ -980,6 +980,17 @@ async fn run_cycle(
                 )
                 .await;
             }
+            // The next cycle tries again; the stream itself did its work.
+            if result
+                .as_ref()
+                .is_ok_and(|outcome| outcome.watermark == Watermark::Reached)
+                && let Err(error) = look_after_retired_tables(state, &pool, database).await
+            {
+                pintail_log::log_warn!(
+                    "supervisor cycle db={} could not look after its retired tables: {error}",
+                    database.id
+                );
+            }
             result
         }
         "polling" => {
@@ -1017,6 +1028,9 @@ async fn run_cycle(
                 // the same repair policy used for other quarantined tables.
                 // Shapes only: counting every table exactly on this cadence
                 // would scan the source's indexes end to end each time.
+                let begun =
+                    pintail_cdc::ProbeStart::now(&state.metadata().map_err(display)?, &database.id)
+                        .map_err(display)?;
                 let refreshed = pintail_probe::probe_with(
                     &pool,
                     &database.name,
@@ -1024,10 +1038,9 @@ async fn run_cycle(
                 )
                 .await
                 .map_err(|error| CycleError::source(display(&error), error.source_unavailable()))?;
-                LAST_LOOKS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(database.id.clone(), std::time::Instant::now());
+                looked(database);
+                let probe = begun.found(refreshed);
+                let refreshed = &probe.report;
                 let changed = targets
                     .iter()
                     .filter(|target| {
@@ -1058,15 +1071,12 @@ async fn run_cycle(
                     ));
                     targets.retain(|target| !changed.contains(&target.source().name));
                 }
+                // No log says more of a table than this probe: at once.
                 let metadata = state.metadata().map_err(display)?;
-                let back = take_tables_back(&metadata, database, &refreshed)?.join(", ");
-                if !back.is_empty() {
-                    state.publish(ApiEvent::database(
-                        "replication.table-back",
-                        &database.id,
-                        format!("the source has these again; they are copied anew: {back}"),
-                    ));
-                }
+                let found = RetiredTables::found_by(&metadata, &database.id, &probe);
+                let mut found = found.map_err(display)?.here_again;
+                only_included(database, &mut found)?;
+                take_tables_back(state, &metadata, &database.id, &found)?;
             }
             // A tracked table can vanish from the source between probes (DROP
             // or RENAME that CDC has no handler for). Polling validates every
@@ -1849,31 +1859,89 @@ async fn finish_cascade_pass(
     }
 }
 
-/// Follows the tables again that were retired because the source did not have
-/// them, and that `refreshed` lists: a job that drops a table and makes it
-/// again lets a poll in between find it gone. Only what the configuration
-/// includes. The copy they are owed starts after this cycle. Returns them.
-fn take_tables_back(
-    metadata: &MetaStore,
-    database: &DatabaseRecord,
-    refreshed: &ProbeReport,
-) -> Result<Vec<String>, String> {
+/// Leaves of `tables` what the configuration of `database` includes.
+fn only_included(database: &DatabaseRecord, tables: &mut Vec<String>) -> Result<(), String> {
     let includes = decode_names(database.include_tables.as_deref())?;
     let excludes = decode_names(database.exclude_tables.as_deref())?;
+    tables.retain(|table| {
+        let name = table.to_ascii_lowercase();
+        (includes.is_empty() || includes.contains(&name)) && !excludes.contains(&name)
+    });
+    Ok(())
+}
+
+/// The retired tables of `database` the configuration includes, as the probe
+/// stored in this record of it says.
+pub(crate) fn retired_tables(
+    metadata: &MetaStore,
+    database: &DatabaseRecord,
+) -> Result<RetiredTables, String> {
+    let mut tables = RetiredTables::of(metadata, &database.id, database.probe_json.as_deref())
+        .map_err(display)?;
+    only_included(database, &mut tables.here_again)?;
+    only_included(database, &mut tables.away)?;
+    Ok(tables)
+}
+
+/// Follows the retired tables again that a probe `found` at the source since.
+/// The copy they are owed starts after this cycle. Returns them.
+fn take_tables_back(
+    state: &ApiState,
+    metadata: &MetaStore,
+    database_id: &str,
+    found: &[String],
+) -> Result<Vec<String>, String> {
     let mut back = Vec::new();
-    for table in &refreshed.tables {
-        let name = table.name.to_ascii_lowercase();
-        let selected =
-            (includes.is_empty() || includes.contains(&name)) && !excludes.contains(&name);
-        if selected
-            && metadata
-                .take_table_back(&database.id, &table.name)
-                .map_err(display)?
+    for table in found {
+        if metadata
+            .take_table_back(database_id, table)
+            .map_err(display)?
         {
-            back.push(table.name.clone());
+            back.push(table.clone());
         }
     }
+    if !back.is_empty() {
+        state.publish(ApiEvent::database(
+            "replication.table-back",
+            database_id,
+            format!(
+                "the source has these again; they are copied anew: {}",
+                back.join(", ")
+            ),
+        ));
+        pintail_failpoint::hit("supervisor.after_table_back").map_err(display)?;
+    }
     Ok(back)
+}
+
+/// Looks after the retired tables of a database once its stream has read to
+/// the end of the source's log. One that the probe stored before that found
+/// at the source is followed again: whatever the log says of it has been
+/// read by now. For the others the source is asked now and then: a release
+/// before this one kept nothing of what its probes had found.
+async fn look_after_retired_tables(
+    state: &ApiState,
+    pool: &mysql_async::Pool,
+    database: &DatabaseRecord,
+) -> Result<(), String> {
+    let begun = {
+        let metadata = state.metadata().map_err(display)?;
+        let retired = retired_tables(&metadata, database)?;
+        take_tables_back(state, &metadata, &database.id, &retired.here_again)?;
+        if retired.away.is_empty() || !look_due(database) {
+            return Ok(());
+        }
+        pintail_cdc::ProbeStart::now(&metadata, &database.id).map_err(display)?
+    };
+    let shapes = pintail_probe::RowCounts::Estimated;
+    let report = pintail_probe::probe_with(pool, &database.name, shapes)
+        .await
+        .map_err(display)?;
+    looked(database);
+    let probe = begun.found(report);
+    let metadata = state.metadata().map_err(display)?;
+    pintail_cdc::store_live_probe(&metadata, &database.id, &probe, pintail_cdc::Own::None)
+        .map_err(display)
 }
 
 fn reconciliation_due<'a>(
@@ -1900,6 +1968,13 @@ fn reconciliation_due<'a>(
 /// ever due, and an added column or a table made again would not be seen.
 static LAST_LOOKS: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
     LazyLock::new(Mutex::default);
+
+fn looked(database: &DatabaseRecord) {
+    LAST_LOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(database.id.clone(), std::time::Instant::now());
+}
 
 /// Whether to look now, once in a reconciliation interval.
 fn look_due(database: &DatabaseRecord) -> bool {
@@ -2267,10 +2342,10 @@ mod tests {
         assert!(pending.full, "{pending:?}");
     }
 
-    /// Followed again is what was retired because the source did not have it,
-    /// and nothing an operator, the configuration or a DROP took out.
+    /// Followed again is what was retired and is at the source again, whatever
+    /// retired it, and nothing an operator or the configuration took out.
     #[test]
-    fn only_a_table_the_source_lacked_is_taken_back() {
+    fn only_a_retired_table_the_source_has_again_is_taken_back() {
         let directory = tempfile::tempdir().expect("data directory");
         let mut metadata =
             MetaStore::open(&directory.path().join("pintail-meta.db")).expect("open");
@@ -2320,25 +2395,43 @@ mod tests {
         metadata.pause_table("db-back", "paused").expect("pause");
         let mut database = metadata.database("db-back").unwrap().unwrap();
         database.exclude_tables = Some("[\"Left_Out\"]".to_owned());
-        let back = super::take_tables_back(&metadata, &database, &report).expect("back");
-        assert_eq!(back, ["back"]);
+        // A probe that is stored, and then what the record of it says.
+        let take_back = |settings: &DatabaseRecord| {
+            let begun = pintail_cdc::ProbeStart::now(&metadata, "db-back").expect("begun");
+            let own = pintail_cdc::Own::None;
+            pintail_cdc::store_live_probe(&metadata, "db-back", &begun.found(report.clone()), own)
+                .expect("store");
+            let mut database = metadata.database("db-back").unwrap().unwrap();
+            database.exclude_tables.clone_from(&settings.exclude_tables);
+            database.include_tables.clone_from(&settings.include_tables);
+            let found = super::retired_tables(&metadata, &database).expect("retired");
+            let tables = crate::outage::IncompleteTables::of(&metadata, &database);
+            // Not caught up while there is one, and it is said once.
+            assert!(tables.expect("tables").missing_tables >= found.here_again.len());
+            for name in &found.here_again {
+                assert!(metadata.take_table_back("db-back", name).expect("back"));
+            }
+            found.here_again
+        };
+        let back = take_back(&database);
+        assert_eq!(back, ["back", "dropped"]);
         let owed = metadata.tables_needing_auto_resync_under("db-back", false);
-        assert!(owed.expect("owed").into_iter().eq(["back"]));
+        assert!(owed.expect("owed").into_iter().eq(["back", "dropped"]));
         metadata
             .begin_table_resnapshot("db-back", "back")
             .expect("its copy");
         let state = metadata.poll_state("db-back", "back").expect("state");
         let state = state.expect("polled before");
         assert_eq!((state.cursor_json, state.version), (None, 7));
-        let again = super::take_tables_back(&metadata, &database, &report).expect("back");
+        let again = take_back(&database);
         assert!(again.is_empty(), "once");
         // The configuration leaves out whatever it does not name.
         database.exclude_tables = None;
         database.include_tables = Some("[\"followed\"]".to_owned());
-        let back = super::take_tables_back(&metadata, &database, &report).expect("back");
+        let back = take_back(&database);
         assert!(back.is_empty(), "{back:?}");
         database.include_tables = None;
-        let back = super::take_tables_back(&metadata, &database, &report).expect("back");
+        let back = take_back(&database);
         assert_eq!(back, ["left_out"], "once it is included again");
     }
 

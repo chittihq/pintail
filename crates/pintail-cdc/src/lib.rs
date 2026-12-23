@@ -31,7 +31,8 @@ pub use lineage::{SourceWait, source_is_behind};
 mod inventory;
 use inventory::edit_stored_probe;
 pub use inventory::{
-    Own, ProbeStart, TakenProbe, forget_missed_table, live_probe_json, store_live_probe,
+    Own, ProbeStart, RetiredTables, TakenProbe, forget_missed_table, live_probe_json,
+    store_live_probe,
 };
 mod narrowing;
 mod rowimage;
@@ -2233,6 +2234,26 @@ impl AutoResnapshotContext<'_> {
     }
 }
 
+/// Retires the tables a copy of everything did not find, and stores what its
+/// probe did find: the log before the copy is not read any more, and may have
+/// made a table again that was retired earlier. See [`RetiredTables`].
+fn store_recopys_probe(
+    metadata: &MetaStore,
+    database_id: &str,
+    retired: &[CdcTarget],
+    probed: &TakenProbe,
+) -> Result<(), CdcError> {
+    for target in retired {
+        let (name, now) = (&target.source.name, Utc::now().to_rfc3339());
+        metadata.mark_table_orphaned(database_id, name, SOURCE_LACKS_TABLE, &now)?;
+        forget_missed_table(metadata, database_id, name)?;
+        pintail_log::log_info!(
+            "cdc.resnapshot db={database_id} table={name} is retired: {SOURCE_LACKS_TABLE}"
+        );
+    }
+    store_live_probe(metadata, database_id, probed, Own::All)
+}
+
 /// Copies every target anew. Returns them in the order they came in, which
 /// is what the stream finds them by, and which of them the source no longer
 /// has: those are retired and keep their rows.
@@ -2255,28 +2276,23 @@ async fn resnapshot_targets(
     // never saw - copying with the remembered column list dies on the
     // source's own "Unknown column" error, and the recovery that exists to
     // unstick the stream becomes the thing that keeps it stuck.
-    let refreshed = probe_source(pool, &report.database).await?;
+    let begun = ProbeStart::now(&MetaStore::open(metadata_path)?, database_id)?;
+    let probed = begun.found(probe_source(pool, &report.database).await?);
+    let refreshed = &probed.report;
     let any_case = Database::new(&refreshed.database, false);
     let mut metadata = MetaStore::open(metadata_path)?;
     // A table whose DROP was purged too. There is nothing to copy, and the
     // others must not fail for it.
     let (targets, retired): (Vec<_>, Vec<_>) = targets
         .into_iter()
-        .partition(|target| find_source_table(&refreshed, any_case, &target.source.name).is_some());
-    for target in &retired {
-        let (name, now) = (&target.source.name, Utc::now().to_rfc3339());
-        metadata.mark_table_orphaned(database_id, name, SOURCE_LACKS_TABLE, &now)?;
-        forget_missed_table(&metadata, database_id, name)?;
-        pintail_log::log_info!(
-            "cdc.resnapshot db={database_id} table={name} is retired: {SOURCE_LACKS_TABLE}"
-        );
-    }
+        .partition(|target| find_source_table(refreshed, any_case, &target.source.name).is_some());
+    store_recopys_probe(&metadata, database_id, &retired, &probed)?;
     // Before a store is emptied: from here on no table reads as whole, and a
     // database that was paused meanwhile keeps all of its rows.
     metadata.begin_resnapshot(database_id, &Utc::now().to_rfc3339())?;
     let mut snapshot_targets = Vec::with_capacity(targets.len());
     for mut target in targets {
-        if let Some(fresh) = find_source_table(&refreshed, any_case, &target.source.name) {
+        if let Some(fresh) = find_source_table(refreshed, any_case, &target.source.name) {
             let fresh = pintail_probe::stabilize_source_table(&target.source, fresh.clone())
                 .map_err(CdcError::Ddl)?;
             if fresh.columns != target.source.columns {
@@ -2301,7 +2317,7 @@ async fn resnapshot_targets(
         pool,
         metadata_path,
         database_id,
-        &refreshed,
+        refreshed,
         snapshot_targets,
         snapshot_options,
     )
