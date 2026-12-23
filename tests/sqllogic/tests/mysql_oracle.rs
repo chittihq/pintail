@@ -15,6 +15,8 @@ mod oracle_boundaries;
 mod oracle_calendar;
 #[path = "support/oracle_candidates.rs"]
 mod oracle_candidates;
+#[path = "support/oracle_column_types.rs"]
+mod oracle_column_types;
 #[path = "support/oracle_json_review.rs"]
 mod oracle_json_review;
 #[path = "support/oracle_json_table.rs"]
@@ -9472,15 +9474,74 @@ fn fuzzes_against_configured_mysql() {
 #[test]
 #[ignore = "requires Docker and the mysql:8.4 image; run explicitly as documented"]
 fn json_beside_truth_values_answers_as_mysql_or_refuses() {
-    run_json_truth().unwrap_or_else(|error| panic!("{error}"));
+    with_nums_fixture(run_json_truth).unwrap_or_else(|error| panic!("{error}"));
 }
 
-/// The generated sweep of [`oracle_json_truth`]: every statement `MySQL`
-/// answers is answered the same by Pintail, or refused with the documented
-/// error - never answered differently. The function sweep admits no
-/// refusal: it measures which functions are truth values.
-#[allow(clippy::too_many_lines)]
-fn run_json_truth() -> Result<(), String> {
+#[test]
+#[ignore = "requires Docker and the mysql:8.4 image; run explicitly as documented"]
+fn columns_have_the_type_mysql_answers_them_with() {
+    with_nums_fixture(run_column_types).unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// Every statement of [`oracle_column_types`] answers `MySQL`'s rows under
+/// `MySQL`'s kind of column, with no exception.
+fn run_column_types(
+    mysql: &MysqlContainer,
+    catalog: &CatalogSnapshot,
+    provider: &SnapshotScanProvider<'_>,
+) -> Result<(), String> {
+    let cases = oracle_column_types::cases()
+        .into_iter()
+        .map(|sql| OracleCase {
+            sql_mode: "",
+            family: "column types",
+            sql,
+            ordered: false,
+        })
+        .collect::<Vec<_>>();
+    let expected = oracle_transport::execute_all_shaped(mysql, &cases)?;
+    let mut failures = Vec::new();
+    for (case, expected) in cases.iter().zip(expected) {
+        let (rows, shape) = expected?;
+        let types = shape.iter().map(|(_, class)| *class).collect::<Vec<_>>();
+        match execute_pintail(&case.sql, catalog, provider) {
+            Ok(actual) if oracle_rows_equal(&actual, &rows, false) => {
+                let ours = pintail_shape(&case.sql, catalog)?;
+                let ours = ours.iter().map(|(_, class)| *class).collect::<Vec<_>>();
+                if ours != types {
+                    failures.push(format!("{}\n  MySQL {types:?}\n  ours  {ours:?}", case.sql));
+                }
+            }
+            actual => failures.push(format!(
+                "{}\n  MySQL {rows:?}\n  ours  {actual:?}",
+                case.sql
+            )),
+        }
+    }
+    println!(
+        "column types: {} of {} statements answer as MySQL",
+        cases.len() - failures.len(),
+        cases.len()
+    );
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} statements differ, the first ten:\n{}",
+        failures.len(),
+        failures[..failures.len().min(10)].join("\n")
+    ))
+}
+
+/// Runs `check` against a `MySQL` and a Pintail holding the same rows, the
+/// `nums` table of [`oracle_json_truth`] among them.
+fn with_nums_fixture(
+    check: impl FnOnce(
+        &MysqlContainer,
+        &CatalogSnapshot,
+        &SnapshotScanProvider<'_>,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
     let _ = pintail_exec::init_parallel_pool();
     let mysql = MysqlContainer::start()?;
     mysql.query_batch(FIXTURE_SQL)?;
@@ -9525,7 +9586,18 @@ fn run_json_truth() -> Result<(), String> {
         (DATABASE_ID, NUMS_ID, &nums_snapshot),
     ])
     .map_err(|error| format!("create snapshot provider: {error}"))?;
+    check(&mysql, &catalog, &provider)
+}
 
+/// The generated sweep of [`oracle_json_truth`]: every statement `MySQL`
+/// answers is answered the same by Pintail, or refused with the documented
+/// error - never answered differently. The function sweep admits no
+/// refusal: it measures which functions are truth values.
+fn run_json_truth(
+    mysql: &MysqlContainer,
+    catalog: &CatalogSnapshot,
+    provider: &SnapshotScanProvider<'_>,
+) -> Result<(), String> {
     let generated = oracle_json_truth::cases()
         .into_iter()
         .chain(oracle_json_truth::function_cases())
@@ -9540,9 +9612,9 @@ fn run_json_truth() -> Result<(), String> {
         .collect::<Vec<_>>();
     let mut expected = Vec::with_capacity(generated.len());
     for cases in generated.chunks(FUZZ_MYSQL_BATCH_CASES) {
-        expected.extend(oracle_transport::execute_all_shaped(&mysql, cases)?);
+        expected.extend(oracle_transport::execute_all_shaped(mysql, cases)?);
     }
-    json_truth_verdict(&generated, &expected, &catalog, &provider)
+    json_truth_verdict(&generated, &expected, catalog, provider)
 }
 
 /// What the sweep holds Pintail to, statement by statement: `MySQL`'s

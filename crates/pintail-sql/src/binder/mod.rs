@@ -3430,6 +3430,8 @@ fn unify_union_layout(left: &mut BoundQuery, right: &mut BoundQuery) -> Result<(
         ));
     }
     for index in 0..left.projection.len() {
+        sign_counting_function(&mut left.projection[index].expr);
+        sign_counting_function(&mut right.projection[index].expr);
         let left_expr = &left.projection[index].expr;
         let right_expr = &right.projection[index].expr;
         let Some(unified) = unify_union_types(left_expr.data_type, right_expr.data_type) else {
@@ -3472,11 +3474,22 @@ fn coerce_union_projection(
         if target == DataType::Binary && expression.data_type == Some(DataType::Utf8) {
             *expression = crate::text_charset::encoded(expression.clone());
         }
-        // Integers already execute as 64-bit values, so widening one only
-        // changes the declared type; a CAST would make the result present
-        // as the narrower branch it wraps.
-        if !(integral(target) && expression.data_type.is_some_and(integral)) {
-            wrap_in_cast(expression, target);
+        release_clamped_year(expression, target);
+        if expression.data_type == Some(DataType::Year) {
+            clamp_year_beside_tinyint(expression, target);
+        }
+        // Integers execute as 64-bit values of their sign, so widening one
+        // within its sign only changes the declared type. An unsigned one
+        // in a signed column is converted: the column holds signed values.
+        let source = expression.data_type.filter(|source| integral(*source));
+        match source {
+            Some(source) if integral(target) => {
+                let carrier = target.storage_type();
+                if source.storage_type() != carrier {
+                    wrap_in_cast(expression, carrier);
+                }
+            }
+            _ => wrap_in_cast(expression, target),
         }
     }
     expression.data_type = target;
@@ -3489,6 +3502,99 @@ fn coerce_union_projection(
     }
     for (_, branch) in &mut query.set_ops {
         coerce_union_projection(branch, index, target, nullable);
+    }
+}
+
+/// Holds a YEAR that a set operation unites with a TINYINT to the TINYINT's
+/// range. `MySQL` types that column TINYINT, which no year but 0 fits, and
+/// stores 127, or 255 where it is unsigned.
+fn clamp_year_beside_tinyint(expression: &mut BoundExpr, target: DataType) {
+    let (carrier, top) = match target {
+        DataType::Int8 => (DataType::Int64, Value::Int64(i64::from(i8::MAX))),
+        DataType::UInt8 => (DataType::UInt64, Value::UInt64(u64::from(u8::MAX))),
+        _ => return,
+    };
+    wrap_in_cast(expression, carrier);
+    let nullable = expression.nullable;
+    let year = std::mem::replace(
+        expression,
+        BoundExpr {
+            kind: BoundExprKind::Literal(Value::Null),
+            data_type: None,
+            nullable: true,
+        },
+    );
+    *expression = BoundExpr {
+        kind: BoundExprKind::Scalar {
+            function: ScalarFunction::Least { decimal: false },
+            args: vec![
+                year,
+                BoundExpr {
+                    kind: BoundExprKind::Literal(top),
+                    data_type: Some(carrier),
+                    nullable: false,
+                },
+            ],
+        },
+        data_type: Some(carrier),
+        nullable,
+    };
+}
+
+/// Takes [`clamp_year_beside_tinyint`] back when a later branch widens the
+/// column: `MySQL` types it from all of them, and the years then fit.
+fn release_clamped_year(expression: &mut BoundExpr, target: DataType) {
+    let clamped = matches!(expression.data_type, Some(DataType::Int8 | DataType::UInt8))
+        && !matches!(target, DataType::Int8 | DataType::UInt8);
+    if clamped
+        && let BoundExprKind::Scalar {
+            function: ScalarFunction::Least { decimal: false },
+            args,
+        } = &mut expression.kind
+        && let [
+            BoundExpr {
+                kind:
+                    BoundExprKind::Scalar {
+                        function: ScalarFunction::Cast(_),
+                        args: years,
+                    },
+                ..
+            },
+            _,
+        ] = args.as_mut_slice()
+        && years.len() == 1
+        && years[0].data_type == Some(DataType::Year)
+        && let Some(year) = years.pop()
+    {
+        *expression = year;
+    }
+}
+
+/// Reads a function `MySQL` types BIGINT, and Pintail BIGINT UNSIGNED since
+/// it is never negative, as the signed number it is there: beside a signed
+/// branch the column is then an integer and not a DECIMAL.
+fn sign_counting_function(expression: &mut BoundExpr) {
+    if expression.data_type == Some(DataType::UInt64)
+        && matches!(
+            expression.kind,
+            BoundExprKind::Scalar {
+                function: ScalarFunction::Length
+                    | ScalarFunction::CharLength
+                    | ScalarFunction::Locate
+                    | ScalarFunction::Instr
+                    | ScalarFunction::FindInSet
+                    | ScalarFunction::Ascii
+                    | ScalarFunction::Ord
+                    | ScalarFunction::EncodedOrd(_)
+                    | ScalarFunction::Field
+                    | ScalarFunction::YearWeek
+                    | ScalarFunction::BitCount
+                    | ScalarFunction::RegexpInstr,
+                ..
+            }
+        )
+    {
+        wrap_in_cast(expression, DataType::Int64);
     }
 }
 
@@ -3812,6 +3918,16 @@ fn unify_union_types(left: Option<DataType>, right: Option<DataType>) -> Option<
         || (right == DataType::Utf8 && is_numeric(left))
     {
         return Some(Some(DataType::Utf8));
+    }
+    // A YEAR takes the type of the integer beside it, a TINYINT included.
+    if let (DataType::Year, other) | (other, DataType::Year) = (left, right)
+        && integral(other)
+    {
+        return Some(Some(if other == DataType::Boolean {
+            DataType::Int8
+        } else {
+            other
+        }));
     }
     if let (Some(l), Some(r)) = (unsigned_rank(left), unsigned_rank(right)) {
         return Some(Some(if l >= r { left } else { right }));

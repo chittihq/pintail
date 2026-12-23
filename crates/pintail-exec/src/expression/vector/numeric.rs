@@ -338,6 +338,36 @@ pub(super) fn same_scale_units(
     }
 }
 
+/// An unsigned column read as signed 64-bit integers: the cast a set
+/// operation puts on the branch it unites with a signed one. A value past
+/// the signed range declines the batch to row evaluation.
+pub(super) fn signed_cast_column(
+    batch: &RecordBatch,
+    args: &[CompiledExpr],
+    effects: &mut Effects,
+) -> Option<ColumnVector> {
+    let [argument] = args else {
+        return None;
+    };
+    let Operand::Column(column) = operand(batch, argument, effects)? else {
+        return None;
+    };
+    if column.data_type().storage_type() != DataType::UInt64 {
+        return None;
+    }
+    let (TypedValues::UInt64(values), validity) = column.typed()? else {
+        return None;
+    };
+    if values.iter().fold(0, |all, value| all | value) > i64::MAX.cast_unsigned() {
+        return None;
+    }
+    Some(ColumnVector::from_typed(
+        DataType::Int64,
+        TypedValues::Int64(values.iter().map(|value| value.cast_signed()).collect()),
+        validity.clone(),
+    ))
+}
+
 /// Whether this operand is an exact number a rescale can compare: a
 /// decimal or integer column, or an integer literal. Text and floating
 /// point are left out - `MySQL` compares a decimal against either by
@@ -1031,6 +1061,50 @@ mod tests {
                 "a TIME cast at scale {fsp} has a kernel and agrees"
             );
         }
+    }
+
+    /// The cast a set operation puts on an unsigned branch beside a signed
+    /// one is a packed copy, and a batch with a value past the signed range
+    /// is left to row evaluation.
+    #[test]
+    fn an_unsigned_column_reads_as_signed_without_leaving_its_lane() {
+        let cast = CompiledExpr::Scalar {
+            function: ScalarFunction::Cast(DataType::Int64),
+            argument_types: vec![Some(DataType::UInt32)],
+            args: vec![CompiledExpr::Column(0)],
+            literal_regex: None,
+            session_zone: None,
+            variables: None,
+            data_type: Some(DataType::Int64),
+            collation: crate::collation::Collation::default(),
+            overflow: None,
+        };
+        let batch = |values: Vec<Value>| {
+            batch_of(vec![
+                ColumnVector::new(DataType::UInt32, values).expect("unsigned column"),
+            ])
+        };
+        let small = batch(vec![
+            Value::UInt64(0),
+            Value::Null,
+            Value::UInt64(u64::from(u32::MAX)),
+            Value::UInt64(7),
+        ]);
+        let column = cast
+            .evaluate_vector_column_quietly(&small, Some(DataType::Int64))
+            .expect("a kernel");
+        assert!(matches!(column.typed(), Some((TypedValues::Int64(_), _))));
+        assert!(agrees_with_rows(&cast, &small, DataType::Int64));
+        let wide = batch(vec![
+            Value::UInt64(u64::MAX),
+            Value::Null,
+            Value::UInt64(1),
+            Value::UInt64(7),
+        ]);
+        assert!(
+            cast.evaluate_vector_column_quietly(&wide, Some(DataType::Int64))
+                .is_none()
+        );
     }
 
     fn decimal(precision: u8, scale: u8, units: &[Option<i64>]) -> ColumnVector {

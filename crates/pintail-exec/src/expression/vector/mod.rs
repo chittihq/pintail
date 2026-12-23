@@ -463,6 +463,9 @@ fn specific_scalar(
             target: target @ DataType::Decimal { .. },
             characters: None,
         } => numeric::decimal_cast_column(batch, args, target, data_type, effects),
+        ScalarFunction::Cast(DataType::Int64) if data_type == Some(DataType::Int64) => {
+            numeric::signed_cast_column(batch, args, effects)
+        }
         ScalarFunction::Cast(target @ (DataType::Date32 | DataType::DateTime64 { .. }))
             if matches!(
                 args,
