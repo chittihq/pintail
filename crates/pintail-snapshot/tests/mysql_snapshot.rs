@@ -659,6 +659,84 @@ async fn other_numbers_in_a_boolean_key_are_copied() {
     }
 }
 
+/// A copy that is taken up again after the source lost the rows with other
+/// numbers: what it copied before stands where they were, and it goes on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn other_numbers_gone_before_a_copy_goes_on_take_no_row_with_them() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let rows = |name: &str, parts: &[(i8, u32)]| {
+        let values = parts
+            .iter()
+            .flat_map(|(k, count)| (1..=*count).map(move |l| format!("({k},{l})")))
+            .collect::<Vec<_>>();
+        format!(
+            "CREATE TABLE {name} (k TINYINT(1), l INT, PRIMARY KEY (k, l));\
+             INSERT INTO {name} VALUES {};",
+            values.join(",")
+        )
+    };
+    mysql
+        .query_batch(&format!(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT ALL ON *.* TO 'pintail'@'%';{}{}",
+            rows("later", &[(0, 10), (1, 20), (2, 10)]),
+            rows("earlier", &[(-1, 10), (0, 10), (1, 10)])
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("snapshot DSN"));
+    let report = probe(&pool, "app").await.expect("probe source");
+    let workspace = tempfile::tempdir().expect("snapshot workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    MetaStore::open(&metadata_path)
+        .expect("metadata")
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-30T00:00:00Z")
+        .expect("register database");
+    let mut wrong = Vec::new();
+    for (name, chunk_rows, chunks) in [("later", 5, 7), ("earlier", 10, 1)] {
+        let source = report.tables.iter().find(|table| table.name == name);
+        let source = source.expect("probed");
+        let directory = workspace.path().join(name);
+        let copy = |max_new_chunks| {
+            run_snapshot(
+                &pool,
+                &metadata_path,
+                DATABASE_ID,
+                &report,
+                vec![target(source, &directory)],
+                SnapshotOptions {
+                    workers: 1,
+                    chunk_rows,
+                    max_new_chunks,
+                    ..SnapshotOptions::default()
+                },
+            )
+        };
+        assert!(
+            copy(Some(chunks)).await.is_err(),
+            "{name}: the copy was cut short"
+        );
+        mysql
+            .query_batch(&format!("DELETE FROM {name} WHERE k NOT IN (0, 1);"))
+            .expect("delete");
+        match copy(None).await {
+            Ok(copied) if copied.failed.is_empty() => {
+                let rows = copied.targets[0].store().snapshot().scan().expect("scan");
+                let kept = rows
+                    .iter()
+                    .filter(|row| row.values()[0] == Value::Boolean(true))
+                    .count();
+                let wanted = if name == "later" { 20 } else { 10 };
+                if kept != wanted {
+                    wrong.push(format!("{name}: {kept} of {wanted} rows"));
+                }
+            }
+            Ok(copied) => wrong.push(format!("{name}: {:?}", copied.failed)),
+            Err(error) => wrong.push(format!("{name}: {error}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// Tables whose key the source sorts by a number and gives as something else,
 /// and how each is shown. An invalid ENUM value is the number 0 and reads as
 /// nothing, as a declared empty label does; a SET has both without a mode.

@@ -1110,7 +1110,10 @@ async fn snapshot_table(
             .map(|index| &source.columns[*index])
             .collect(),
     );
-    let ordered = !holds_other_numbers(transaction, &target.source, &qualified_table).await?;
+    // A copy taken up again goes by what is there now, and the chunks it has
+    // may hold rows with numbers that have gone since.
+    let ordered = !(holds_other_numbers(transaction, &target.source, &qualified_table).await?
+        || !completed.is_empty() && flags_in_key(&target.source).next().is_some());
     let started = Instant::now();
     let mut page = 0_usize;
     let mut cursor: Option<Vec<MysqlValue>> = None;
@@ -1343,6 +1346,14 @@ fn order_safe(key: &PrimaryKey) -> bool {
         .all(|part| matches!(part, KeyPart::Int64(_) | KeyPart::UInt64(_)))
 }
 
+/// The key's `TINYINT(1)` columns.
+fn flags_in_key(table: &SourceTable) -> impl Iterator<Item = &SourceColumn> {
+    table.columns.iter().filter(|column| {
+        let named = |key: &String| key.eq_ignore_ascii_case(&column.name);
+        column.pintail_type == DataType::Boolean && table.key.columns.iter().any(named)
+    })
+}
+
 /// Whether a `TINYINT(1)` key column holds another number than 0 and 1. The
 /// store has it as a truth value, so the source's order of such rows is not
 /// the store's, and the rows of one chunk lie among those of others.
@@ -1351,17 +1362,7 @@ async fn holds_other_numbers(
     table: &SourceTable,
     qualified_table: &str,
 ) -> Result<bool, SnapshotError> {
-    let ranges = table
-        .columns
-        .iter()
-        .filter(|column| {
-            column.pintail_type == DataType::Boolean
-                && table
-                    .key
-                    .columns
-                    .iter()
-                    .any(|key| key.eq_ignore_ascii_case(&column.name))
-        })
+    let ranges = flags_in_key(table)
         .map(|column| {
             let column = quote_identifier(&column.name);
             format!("{column} < 0 OR {column} > 1")
