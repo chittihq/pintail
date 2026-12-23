@@ -5575,14 +5575,27 @@ fn substitute_parameters(sql: &str, parameters: &[String]) -> Result<String, Str
 /// `MySQL` executes the body of a version comment (`/*! ... */`), so it is
 /// read as the SQL it is: a `?` in there is a parameter, one inside a string
 /// literal in there is not.
+///
+/// The first `*/` ends the comment, so an executable comment opened inside
+/// that body ends where the body does. One pass therefore reads any nesting,
+/// with no call and no buffer for each level.
 fn sql_code_only(sql: &str) -> Vec<u8> {
-    code_only(sql.as_bytes())
-}
-
-fn code_only(bytes: &[u8]) -> Vec<u8> {
-    let mut code = vec![b' '; bytes.len()];
+    let whole = sql.as_bytes();
+    let mut code = vec![b' '; whole.len()];
     let mut index = 0;
-    while index < bytes.len() {
+    // What is being read, and inside an executable comment where the
+    // statement goes on after it.
+    let mut bytes = whole;
+    let mut after = None;
+    loop {
+        if index >= bytes.len() {
+            let Some(next) = after.take() else {
+                break;
+            };
+            index = next;
+            bytes = whole;
+            continue;
+        }
         match bytes[index] {
             delimiter @ (b'\'' | b'"' | b'`') => {
                 index += 1;
@@ -5622,18 +5635,22 @@ fn code_only(bytes: &[u8]) -> Vec<u8> {
                 }
             }
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                let start = index;
-                while index < bytes.len() {
-                    if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
-                        break;
-                    }
-                    index += 1;
+                let start = index + 2;
+                let end = if after.is_some() {
+                    bytes.len()
+                } else {
+                    bytes[start..]
+                        .windows(2)
+                        .position(|pair| pair == b"*/")
+                        .map_or(bytes.len(), |length| start + length)
+                };
+                if let Some(body) = pintail_sql::executable_comment_body(&bytes[start..end]) {
+                    index = end - body.len();
+                    after.get_or_insert(end + 2);
+                    bytes = &whole[..end];
+                } else {
+                    index = end + 2;
                 }
-                if let Some(body) = pintail_sql::executable_comment_body(&bytes[start..index]) {
-                    code[index - body.len()..index].copy_from_slice(&code_only(body));
-                }
-                index = (index + 2).min(bytes.len());
             }
             byte => {
                 code[index] = byte;
@@ -6903,6 +6920,17 @@ ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
         ] {
             assert_eq!(placeholder_offsets(sql).len(), 1, "{sql}");
         }
+
+        // Nested comments are read without a call for each: a statement of
+        // nothing but openings neither runs out of stack nor takes long.
+        for (opening, seen) in [("/*!", 1), ("/*!80000 ", 1), ("/*! /* ", 0)] {
+            let sql = format!("SELECT {}?", opening.repeat((1 << 20) / opening.len()));
+            assert_eq!(placeholder_offsets(&sql).len(), seen, "{opening}");
+        }
+        assert_eq!(
+            placeholder_offsets("SELECT /*! /*! ? '?' */ ? */ FROM t").len(),
+            2
+        );
 
         // "limit" inside a comment previously flipped the clause context and
         // produced an integer preview for an ordinary expression parameter.
