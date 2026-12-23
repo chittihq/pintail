@@ -99,3 +99,65 @@ fn a_table_copied_anew_is_looked_at_again() {
     assert!(refused(&store, &[TENANT, ID]));
     assert!(!refused(&store, &[ID, TENANT]));
 }
+
+/// A row whose key columns hold the same number in two spellings, and one
+/// with it in two types: each part is matched with the value it was made of.
+#[test]
+fn equal_numbers_of_other_types_still_tell_the_order() {
+    let (amount, rate) = (1, 2);
+    let decimal = DataType::Decimal {
+        precision: 6,
+        scale: 2,
+    };
+    let text = |value: &str| KeyPart::Utf8(value.to_owned());
+    let double = |value| Value::Float64(pintail_types::Float64::new(value));
+    for (types, key, values) in [
+        (
+            [decimal, DataType::Float64],
+            [text("1.50"), text("1.5")],
+            [Value::Utf8("1.50".to_owned()), double(1.5)],
+        ),
+        (
+            [DataType::Int32, DataType::UInt32],
+            [KeyPart::Int64(5), KeyPart::UInt64(5)],
+            [Value::Int64(5), Value::UInt64(5)],
+        ),
+    ] {
+        let directory = tempfile::tempdir().expect("directory");
+        let columns = vec![
+            Column::new(amount, "amount", types[0], false),
+            Column::new(rate, "rate", types[1], false),
+        ];
+        let schema = TableSchema::with_key_mode(1, columns, KeyMode::Primary).expect("schema");
+        let mut store =
+            TableStore::open(directory.path(), schema, StoreOptions::default()).expect("open");
+        let key = PrimaryKey::new(key.to_vec()).expect("key");
+        store
+            .ingest(vec![StoredRow::new(key, values.to_vec(), 1, false)])
+            .expect("row");
+        store.flush().expect("flush");
+        assert!(!refused(&store, &[amount, rate]), "{types:?}");
+        assert!(refused(&store, &[rate, amount]), "{types:?}");
+    }
+}
+
+/// The first and the last row of a table are gone: they still say by which
+/// order they were stored.
+#[test]
+fn deleted_rows_at_both_ends_still_tell_the_order() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut store = open(directory.path());
+    let rows = [(1, 10), (2, 20), (3, 30), (5, 999)];
+    store
+        .ingest(rows.map(|at| row(at, [at.0, at.1], 1)).to_vec())
+        .expect("rows");
+    store.flush().expect("flush");
+    let gone = [(1, 10), (5, 999)].map(|at: (i64, i64)| {
+        let row = row(at, [at.0, at.1], 2);
+        StoredRow::new(row.key().clone(), row.values().to_vec(), 2, true)
+    });
+    store.ingest(gone.to_vec()).expect("deletes");
+    store.flush().expect("flush");
+    assert!(refused(&store, &[ID, TENANT]));
+    assert!(!refused(&store, &[TENANT, ID]));
+}

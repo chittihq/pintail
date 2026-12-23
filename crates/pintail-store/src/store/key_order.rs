@@ -10,13 +10,13 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{LazyLock, Mutex, PoisonError, atomic::AtomicUsize},
 };
 
 use pintail_types::{KeyMode, KeyPart, Value};
 
 use super::TableStore;
-use crate::{StoreError, file_identity::FileIdentity};
+use crate::{StoreError, file_identity::FileIdentity, segment};
 
 /// The key order each table was last found to be stored by, and the oldest
 /// segment it held then: a copy made anew has another file there.
@@ -71,26 +71,47 @@ impl TableStore {
         if held().get(&self.directory) == Some(&found) {
             return Ok(());
         }
-        let mut keys = vec![
-            &oldest.min_key,
-            &oldest.max_key,
-            &newest.min_key,
-            &newest.max_key,
-        ];
-        keys.extend(segments.iter().map(|segment| &segment.min_key).min());
-        keys.extend(segments.iter().map(|segment| &segment.max_key).max());
-        keys.sort();
-        keys.dedup();
-        let snapshot = self.snapshot();
-        for key in keys {
-            // A row deleted since has nothing to say.
-            for row in snapshot
-                .scan_projected_range(key, key, column_ids)?
-                .into_rows()
-            {
-                let values = row.into_values();
-                refuse_other_order(key.parts(), &values.iter().collect::<Vec<_>>())?;
-            }
+        // As the segments hold them: a row that was deleted since still says
+        // by which order it was stored.
+        let mut ends = vec![(oldest, &oldest.min_key), (oldest, &oldest.max_key)];
+        ends.extend([(newest, &newest.min_key), (newest, &newest.max_key)]);
+        ends.extend(
+            segments
+                .iter()
+                .map(|segment| (segment, &segment.min_key))
+                .min_by_key(|(_, key)| *key),
+        );
+        ends.extend(
+            segments
+                .iter()
+                .map(|segment| (segment, &segment.max_key))
+                .max_by_key(|(_, key)| *key),
+        );
+        ends.dedup_by_key(|(segment, key)| (&segment.file_name, *key));
+        for (segment, key) in ends {
+            let memory = AtomicUsize::new(0);
+            let budget = segment::ScanMemoryBudget::new(&memory, usize::MAX);
+            let headers = segment::read_row_headers_range(
+                &self.directory,
+                segment,
+                &self.schema,
+                key,
+                key,
+                &budget,
+            )?;
+            let Some(header) = headers.rows.first() else {
+                continue;
+            };
+            let row = segment::read_projected_rows(
+                &self.directory,
+                segment,
+                &self.schema,
+                &columns,
+                &[header.physical_index],
+                &budget,
+            )?;
+            let values = row.columns.iter().filter_map(|column| column.first());
+            refuse_other_order(key.parts(), &values.collect::<Vec<_>>())?;
         }
         held().insert(self.directory.clone(), found);
         Ok(())
@@ -125,9 +146,10 @@ fn is(part: &KeyPart, value: &Value) -> bool {
         (KeyPart::Utf8(part), Value::Utf8(value) | Value::Enum { label: value, .. }) => {
             part == value
         }
+        // As the key was spelled: another number type can hold an equal one.
         (KeyPart::Utf8(part), Value::Float64(value)) => {
-            let part = part.parse::<f64>().ok();
-            part.and_then(|part| part.partial_cmp(&value.get())) == Some(std::cmp::Ordering::Equal)
+            let value = value.get();
+            *part == (value + 0.0).to_string()
         }
         (KeyPart::Binary(part), Value::Binary(value)) => part == value,
         _ => false,
