@@ -1595,6 +1595,7 @@ async fn a_statement_behind_a_comment_is_read_beside_a_large_batch() {
 enum Takes {
     Any,
     Only(&'static str),
+    Except(&'static [&'static str]),
     None,
 }
 
@@ -1638,15 +1639,21 @@ impl Mirror {
     /// A cycle under the rules for new tables that `takes` says.
     async fn cycle_taking(&self, takes: Takes) {
         let (report, targets) = self.open();
-        let only = match takes {
-            Takes::Only(name) => BTreeSet::from([name.to_owned()]),
-            Takes::Any | Takes::None => BTreeSet::new(),
+        let named = |name: &str| BTreeSet::from([name.to_owned()]);
+        let (only, except) = match takes {
+            Takes::Only(name) => (named(name), BTreeSet::new()),
+            Takes::Except(tables) => {
+                let except = tables.iter().map(|name| (*name).to_owned()).collect();
+                (BTreeSet::new(), except)
+            }
+            Takes::Any | Takes::None => (BTreeSet::new(), BTreeSet::new()),
         };
         let options = CdcOptions {
             blocking: false,
             new_table_root: Some(self.root.clone()),
             auto_include_new_tables: !matches!(takes, Takes::None),
             new_table_includes: only,
+            new_table_excludes: except,
             ..CdcOptions::default()
         };
         let run = run_cdc(
@@ -2131,16 +2138,30 @@ async fn a_statement_about_a_table_that_is_not_open_counts() {
     }
 }
 
-/// A run dies inside the rename of a followed table that was never copied: its
-/// old name is given up, and the copy under the new one has not begun. Alone,
-/// and as the second of two renames in one statement.
+/// A run dies inside the rename of a followed table that was never copied:
+/// before the copy under the new name, before the old name goes, and before
+/// the checkpoint. Alone, as the second of two renames in one statement, and
+/// where another statement has renamed it on.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_followed_table_survives_a_death_inside_its_own_rename() {
-    for (rename, last) in [
+    let cases = [
         ("RENAME TABLE report TO v2", "v2"),
         ("RENAME TABLE report TO v2, v2 TO v3", "v3"),
-    ] {
+        (
+            "RENAME TABLE report TO v2, v2 TO v3; RENAME TABLE v3 TO v4",
+            "v4",
+        ),
+    ];
+    let deaths = [
+        "INSERT ON tables WHEN NEW.state = 'snapshotting' AND NEW.name = 'LAST'",
+        "DELETE ON tables WHEN OLD.name = 'report' AND OLD.orphaned_at IS NOT NULL",
+        "UPDATE ON checkpoints WHEN NOT EXISTS (SELECT 1 FROM tables WHERE name = 'report')",
+    ];
+    for ((rename, last), death) in cases
+        .into_iter()
+        .flat_map(|case| deaths.map(|death| (case, death)))
+    {
         let mirror = Mirror::of(
             "CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (1,1);\
              CREATE DATABASE staging; CREATE TABLE staging.report (id INT PRIMARY KEY, v INT);\
@@ -2154,27 +2175,91 @@ async fn a_followed_table_survives_a_death_inside_its_own_rename() {
         let control = Connection::open(&mirror.metadata_path).expect("control plane");
         control
             .execute_batch(&format!(
-                "CREATE TRIGGER no_copy BEFORE INSERT ON tables \
-                   WHEN NEW.state = 'snapshotting' AND NEW.name = '{last}' \
-                   BEGIN SELECT RAISE(ABORT, 'the process died here'); END;"
+                "CREATE TRIGGER death BEFORE {} \
+                   BEGIN SELECT RAISE(ABORT, 'the process died here'); END;",
+                death.replace("LAST", last)
             ))
             .expect("arm");
         let died = mirror.try_cycle_with(false).await.err();
         let died = format!("{:?}", died.expect("the cycle ended"));
-        assert!(died.contains("the process died here"), "{rename}: {died}");
-        let states = mirror.states_of_all();
-        assert!(!states.contains_key("report"), "given up: {states:?}");
+        assert!(
+            died.contains("the process died here"),
+            "{rename}, {death}: {died}"
+        );
         control
-            .execute_batch("DROP TRIGGER no_copy;")
+            .execute_batch("DROP TRIGGER death;")
             .expect("disarm");
         mirror.try_cycle_with(false).await.expect("catch-up");
         mirror.source(&format!("INSERT INTO {last} VALUES (9,90);"));
         mirror.try_cycle_with(false).await.expect("catch-up");
         for table in [last, "report_old"] {
-            assert!(mirror.states().contains_key(table), "{table}: {rename}");
+            let states = mirror.states();
+            assert!(
+                states.contains_key(table),
+                "{table}: {rename}, {death}: {states:?}"
+            );
             mirror.assert_exact(table);
         }
-        assert_eq!(mirror.states_of_all().len(), 2, "{rename}");
+        let states = mirror.states_of_all();
+        assert_eq!(states.len(), 2, "{rename}, {death}: {states:?}");
+    }
+}
+
+/// A table was dropped, a copy found it missing, and no stream read its
+/// `DROP`. Its row says what one whose rename is ahead says; but a `CREATE`
+/// of the name proves that it is gone. The new table is mirrored if the
+/// settings take it in, and what is kept of the old one goes only then.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_new_table_of_a_name_that_waits_is_mirrored_by_the_settings() {
+    for made in [
+        "CREATE TABLE report (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE staging.report LIKE beside; RENAME TABLE staging.report TO app.report",
+        "CREATE TABLE unknown (id INT PRIMARY KEY); RENAME TABLE unknown TO report",
+        "CREATE TABLE report (id INT PRIMARY KEY, v INT(6) UNSIGNED ZEROFILL) CHARSET utf8mb4",
+    ] {
+        for takes in [
+            Takes::Except(&["report", "unknown", "moved"]),
+            Takes::Only("beside"),
+            Takes::None,
+            Takes::Any,
+        ] {
+            let mirror = Mirror::of(
+                "CREATE TABLE report (id INT PRIMARY KEY, v INT);\
+                 INSERT INTO report VALUES (1,1),(2,2);\
+                 CREATE TABLE beside (id INT PRIMARY KEY); CREATE DATABASE staging;",
+            )
+            .await;
+            // The stream is past the DROP, and the row as a copy of the whole
+            // database leaves it.
+            mirror.source("DROP TABLE report;");
+            mirror.cycle_taking(takes).await;
+            mirror
+                .metadata()
+                .mark_table_orphaned(DATABASE_ID, "report", pintail_meta::SOURCE_LACKS_TABLE, NOW)
+                .expect("found missing");
+            let kept = pintail_store::table_directory(&mirror.root, "report");
+
+            mirror.source(&format!("{made};"));
+            mirror.cycle_taking(takes).await;
+            let live = mirror.states();
+            if matches!(takes, Takes::Any) {
+                assert!(live.contains_key("report"), "{takes:?}, {made}: {live:?}");
+                continue;
+            }
+            assert!(!live.contains_key("report"), "{takes:?}, {made}: {live:?}");
+            assert!(kept.exists(), "{takes:?}, {made}: its rows are kept");
+            let whole = mirror.metadata().tables(DATABASE_ID).expect("tables");
+            let whole = whole.iter().find(|table| table.name == "report");
+            assert!(whole.is_some_and(|table| table.copy_complete), "{made}");
+
+            // Nor is it followed under another name.
+            mirror.source("RENAME TABLE report TO moved;");
+            mirror.cycle_taking(takes).await;
+            let live = mirror.states();
+            assert!(!live.contains_key("moved"), "{takes:?}, {made}: {live:?}");
+            assert!(kept.exists(), "{takes:?}, {made}: its rows are kept");
+        }
     }
 }
 

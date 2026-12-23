@@ -2483,6 +2483,16 @@ impl MetaStore {
         self.setting(&table_rename_key(database_id))
     }
 
+    /// Notes the renames of a statement up to `step` as applied, as
+    /// [`Self::rename_table`] does for one that moves an open table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be written.
+    pub fn note_table_rename(&self, database_id: &str, step: &str) -> Result<()> {
+        self.set_setting(&table_rename_key(database_id), step)
+    }
+
     /// Forgets the renames of a statement the checkpoint has passed.
     ///
     /// # Errors

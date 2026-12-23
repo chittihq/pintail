@@ -1826,6 +1826,15 @@ async fn run_cdc_inner(
                             if !named_any
                                 && let Some((table, if_not_exists)) =
                                     created_table(&statement, mirrored, &query.schema())
+                                && !given_to_a_table_not_followed(
+                                    &metadata,
+                                    database_id,
+                                    mirrored,
+                                    &targets,
+                                    (&table, if_not_exists),
+                                    &options,
+                                    &statement,
+                                )?
                             {
                                 if !if_not_exists {
                                     handed_over.given.insert(table.to_ascii_lowercase());
@@ -2396,6 +2405,10 @@ async fn apply_ddl_actions(
     // run - each is a row as well before what it came from goes, so that the
     // statement read again, or one after it, finds it: see [`followed_row`].
     let mut owed = BTreeSet::new();
+    // The rows of the names this statement took from tables that are not
+    // open. They go last: until then the statement read again finds that the
+    // tables were followed, wherever the run before it died.
+    let mut left = Vec::new();
     // The renames of this statement a run that died before its checkpoint
     // had applied.
     let statement_name = place.name();
@@ -2521,6 +2534,15 @@ async fn apply_ddl_actions(
                     // tables are opened from the stored probe, which names
                     // only what the whole statement left, so one that died
                     // half-way through a chain is copied under its last name.
+                    // An old name whose turn to go had not come goes now.
+                    if !name_followed
+                        && open_index(target_indexes, targets, mirrored, &table).is_none()
+                        && let Some(row) = named_row(metadata, database_id, mirrored, &table)?
+                        && (is_followed(&row) || row.last_error.as_deref() == Some(RENAMED_AWAY))
+                        && !copied_since(metadata, database_id, &row, place)?
+                    {
+                        left.push(row.name);
+                    }
                     continue;
                 }
                 let holds = |index: usize| {
@@ -2677,15 +2699,36 @@ async fn apply_ddl_actions(
                             if let (None, Some(row)) = (old, row)
                                 && !copied_since(metadata, database_id, &row, place)?
                             {
-                                drop_table(
-                                    metadata,
-                                    database_id,
-                                    mirrored,
-                                    targets,
-                                    &row.name,
-                                    options.new_table_root.as_deref(),
-                                    name_followed,
-                                )?;
+                                if name_followed {
+                                    drop_table(
+                                        metadata,
+                                        database_id,
+                                        mirrored,
+                                        targets,
+                                        &row.name,
+                                        options.new_table_root.as_deref(),
+                                        true,
+                                    )?;
+                                } else if row.name.eq_ignore_ascii_case(&new_name) {
+                                    // The row is the renamed table's, in its
+                                    // new letters, and owed the copy below.
+                                    if let Some(root) = &options.new_table_root {
+                                        let name = &row.name;
+                                        remove_generation_files(
+                                            root,
+                                            targets,
+                                            &BTreeSet::new(),
+                                            name,
+                                        )?;
+                                    }
+                                    metadata.supersede_table_generation(
+                                        database_id,
+                                        &new_name,
+                                        false,
+                                    )?;
+                                } else {
+                                    left.push(row.name);
+                                }
                             }
                             owed.insert(new_name.to_ascii_lowercase());
                         }
@@ -3124,12 +3167,6 @@ async fn apply_ddl_actions(
                 table,
                 if_not_exists,
             } => {
-                // Or noted by a run that died, or failed, before it had copied
-                // the table: the name the table came from is gone by now.
-                let wanted = owed.contains(&table.to_ascii_lowercase())
-                    || named_row(metadata, database_id, mirrored, &table)?
-                        .is_some_and(|row| waits_for_its_table(&row))
-                    || options.auto_include_new_tables && new_table_matches(&table, options);
                 if let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) {
                     // Or of a table in other letters: only one of the two can
                     // be mirrored, and it is the one that is.
@@ -3153,7 +3190,17 @@ async fn apply_ddl_actions(
                 {
                     continue;
                 }
-                if !wanted {
+                if !owed.contains(&table.to_ascii_lowercase())
+                    && given_to_a_table_not_followed(
+                        metadata,
+                        database_id,
+                        mirrored,
+                        targets,
+                        (&table, if_not_exists),
+                        options,
+                        statement,
+                    )?
+                {
                     continue;
                 }
                 // The probe reads the source as it is now, not as it was at
@@ -3383,6 +3430,16 @@ async fn apply_ddl_actions(
             }
         }
     }
+    if !left.is_empty() {
+        // Every new name has its row, and its copy or the note that it owes
+        // one. Read again from here on, the renames are done.
+        metadata.note_table_rename(database_id, &format!("{statement_name}#{renames}"))?;
+        recovery_point("cdc.rename.before_the_old_names_go")?;
+    }
+    for name in left {
+        let root = options.new_table_root.as_deref();
+        drop_table(metadata, database_id, mirrored, targets, &name, root, false)?;
+    }
     Ok(())
 }
 
@@ -3554,8 +3611,9 @@ fn named_row(
 /// It is a live one - of a table that is mirrored, or owed a copy - or one
 /// that waits for its table. Nothing else remembers it. So a statement that
 /// moves a followed table notes the new name before it gives up the old one,
-/// one that puts another table under a followed name leaves a row that waits,
-/// and only the `DROP` of the table ends it.
+/// one that puts another table under a followed name leaves a row that waits.
+/// It ends with the `DROP` of the table, or where the log gives the name to a
+/// table that is not followed: whatever waited under it was gone before.
 fn followed_row(
     metadata: &MetaStore,
     database_id: &str,
@@ -3611,6 +3669,46 @@ fn retire_row(
     Ok(())
 }
 
+/// Whether a statement gives the name to a new table that is not mirrored: the
+/// settings do not take it in, and no row that is live says it is followed.
+///
+/// The name was free then. A table that waited under it is gone, by a statement
+/// this stream did not read: a copy of the whole database, or a log that was
+/// purged, passed it. What is kept of it stays, and its name says nothing of
+/// the new table. Not so an `IF NOT EXISTS`, which can have found it there.
+fn given_to_a_table_not_followed(
+    metadata: &MetaStore,
+    database_id: &str,
+    mirrored: Database<'_>,
+    targets: &[CdcTarget],
+    (table, if_not_exists): (&str, bool),
+    options: &CdcOptions,
+    statement: &str,
+) -> Result<bool, CdcError> {
+    if options.auto_include_new_tables && new_table_matches(table, options) {
+        return Ok(false);
+    }
+    let row = named_row(metadata, database_id, mirrored, table)?;
+    if row.as_ref().is_some_and(|row| row.orphaned_at.is_none()) {
+        return Ok(false);
+    }
+    if let Some(row) = row.filter(waits_for_its_table)
+        && !if_not_exists
+    {
+        let root = options.new_table_root.as_deref();
+        forget_followed_name(
+            metadata,
+            database_id,
+            mirrored,
+            targets,
+            &row,
+            root,
+            statement,
+        )?;
+    }
+    Ok(true)
+}
+
 /// Ends the following of a name whose table was dropped. The row goes if the
 /// table was gone before it could be copied. One that has files keeps both,
 /// as a dropped table does: its rows are there to be read.
@@ -3637,6 +3735,10 @@ fn forget_followed_name(
     Ok(())
 }
 
+/// Why a row is retired that is removed next, its name having gone to a table
+/// that is mirrored under another.
+const RENAMED_AWAY: &str = "the source renamed this table";
+
 /// Removes a table's files, then everything the control plane holds of it.
 /// Marked as dropped before that, so a crash in between leaves a dropped
 /// table, never a live one without its files. With `name_followed` the name
@@ -3661,7 +3763,7 @@ fn drop_table(
     let reason = if name_followed {
         SOURCE_LACKS_TABLE
     } else {
-        "the source renamed this table"
+        RENAMED_AWAY
     };
     retire_row(metadata, database_id, mirrored, name, reason)?;
     if let Some(root) = root {
