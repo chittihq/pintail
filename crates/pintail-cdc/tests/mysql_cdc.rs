@@ -2092,6 +2092,9 @@ async fn cdc_crash_worker() {
             CdcTarget::new(source.clone(), store).expect("crash worker target")
         })
         .collect();
+    // A byte for each transaction, not for each checkpoint: a worker that is
+    // slow to start finds several written, and one checkpoint covers them.
+    let acknowledged = std::sync::atomic::AtomicUsize::new(0);
     let _result = pintail_cdc::run_cdc_with_progress(
         &pool,
         Path::new(&metadata_path),
@@ -2099,11 +2102,12 @@ async fn cdc_crash_worker() {
         &report,
         targets,
         CdcOptions::default(),
-        move |_| {
+        move |progress| {
+            let before = acknowledged.swap(progress.commits, std::sync::atomic::Ordering::Relaxed);
             acknowledgement
                 .lock()
                 .expect("crash acknowledgement lock")
-                .write_all(&[1])
+                .write_all(&vec![1; progress.commits - before])
                 .expect("write crash acknowledgement");
             thread::sleep(Duration::from_millis(20));
         },
@@ -5337,7 +5341,7 @@ fn kill_cdc_worker(dsn: &str, metadata_path: &Path, workspace: &Path, database_i
         .expect("CDC acknowledgement timeout");
     acknowledgement
         .read_exact(&mut [0_u8; 10])
-        .expect("ten durable CDC checkpoints");
+        .expect("ten durable transactions");
     child.kill().expect("SIGKILL CDC worker");
     let status = child.wait().expect("reap CDC crash worker");
     assert!(!status.success(), "SIGKILLed CDC worker must fail");
