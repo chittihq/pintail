@@ -698,9 +698,14 @@ fn expression(
             if integer(&column)
                 && matches!(op, BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply)
             {
+                // The sum's own type is UNSIGNED beside one BIGINT UNSIGNED,
+                // and a difference is signed under NO_UNSIGNED_SUBTRACTION.
+                let signed = *op == BinaryOp::Subtract
+                    && pintail_sql::session_parse_mode().no_unsigned_subtraction;
                 column.colflags.set(
                     ColumnFlags::UNSIGNED_FLAG,
-                    unsigned(&left) && unsigned(&right),
+                    expr.data_type == Some(DataType::UInt64)
+                        || !signed && unsigned(&left) && unsigned(&right),
                 );
                 let digits = if *op == BinaryOp::Multiply {
                     left_precision.saturating_add(right_precision)
@@ -2015,6 +2020,28 @@ mod tests {
             let (coltype, unsigned, _) = declared(sql)[0];
             assert_eq!((coltype, unsigned), expected, "{sql}");
         }
+    }
+
+    /// A value past the signed range has nowhere to go in a signed BIGINT.
+    #[test]
+    fn an_unsigned_value_is_declared_unsigned() {
+        for (sql, expected) in [
+            ("SELECT u64 + 1 FROM widths", true),
+            ("SELECT 0 + u64 FROM widths", true),
+            ("SELECT u64 * 1 FROM widths", true),
+            ("SELECT u64 - 0 FROM widths", true),
+            ("SELECT u8 - u8 FROM widths", true),
+            ("SELECT u8 - 5 FROM widths", false),
+        ] {
+            assert_eq!(declared(sql)[0].1, expected, "{sql}");
+        }
+        let mode = pintail_sql::ParseMode {
+            no_unsigned_subtraction: true,
+            ..pintail_sql::ParseMode::default()
+        };
+        pintail_sql::with_parse_mode(mode, || {
+            assert!(!declared("SELECT u8 - u8 FROM widths")[0].1);
+        });
     }
 
     /// `COUNT` is BIGINT in `MySQL` 8.4, never unsigned, and stays so where

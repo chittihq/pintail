@@ -234,11 +234,12 @@ stays readable as a list of things to fix.
   JSON constant not written as a literal (`CAST(CAST(x AS DECIMAL) AS
   JSON)`, `JSON_EXTRACT` of a document) beside a BIGINT is typed JSON where
   `MySQL` types the stored integer.
-- `+`, `-` and `*` of a signed and an unsigned integer (`u + 1`,
-  `COUNT(*) + u`) are typed BIGINT where `MySQL` types them BIGINT
-  UNSIGNED. A negative result is answered (`u - 5` where `u` is 3) where
-  `MySQL` refuses it with error 1690, and in a prepared statement a result
-  past 9223372036854775807 reads as a negative number.
+- `+`, `-`, `*`, `DIV` and `%` of a signed integer and an unsigned one
+  narrower than BIGINT UNSIGNED (`u + 1` over an INT UNSIGNED column) are
+  typed BIGINT where `MySQL` types them BIGINT UNSIGNED. A negative result
+  is answered (`u - 5` where `u` is 3) where `MySQL` refuses it with error
+  1690, and a product of two INT UNSIGNED columns past 9223372036854775807
+  is refused where `MySQL` answers it.
 - A MEDIUMINT column is declared INT in result-set metadata.
 - The column of a recursive CTE takes its anchor's type, and a member's value
   past that type is answered where MySQL refuses it with error 1264 (`SELECT
