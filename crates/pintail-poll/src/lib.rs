@@ -13,7 +13,7 @@ mod cursor;
 mod decoder;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
 };
 
@@ -732,6 +732,12 @@ fn column_ids_named(
                 })
         })
         .collect()
+}
+
+/// Every column of the replica, by its store id.
+fn column_ids_of(snapshot: &pintail_store::TableSnapshot) -> Vec<u32> {
+    let columns = snapshot.schema().columns().iter();
+    columns.map(pintail_types::Column::id).collect()
 }
 
 /// A key from the values at `positions`, or `None` when any is NULL.
@@ -2202,6 +2208,31 @@ async fn sync_append_table(
     target: &mut PollTarget,
     version: u64,
 ) -> Result<(usize, usize), PollError> {
+    let stored = store_append_changes(connection, database, target, version).await;
+    if stored.is_err() {
+        target.store.discard_staged();
+    }
+    stored
+}
+
+async fn store_append_changes(
+    connection: &mut Conn,
+    database: &str,
+    target: &mut PollTarget,
+    version: u64,
+) -> Result<(usize, usize), PollError> {
+    // Rows with the same values are the same: each one of the source's keeps
+    // one that is here, and only what is left on either side is written.
+    let snapshot = target.store.snapshot();
+    let mut held = HeldRows::read(&snapshot)?;
+    let mut next_id = match snapshot.key_bounds() {
+        Some((_, last)) => match last.parts() {
+            [pintail_types::KeyPart::UInt64(id)] => id.checked_add(1),
+            _ => None,
+        },
+        None => Some(1),
+    };
+    let mut changes = AppendChanges::default();
     // One statement: nothing says where a second would have to go on, and a
     // row deleted between two of them had another passed over.
     let sql = format!(
@@ -2209,67 +2240,176 @@ async fn sync_append_table(
         source_projection(&target.source),
         qualified(database, &target.source)
     );
-    let rows: Vec<Row> = connection.exec(sql, ()).await?;
-    let mut source_rows = Vec::with_capacity(rows.len());
-    for (index, row) in rows.into_iter().enumerate() {
-        source_rows.push(decode_row(
-            &target.source,
-            row,
-            u64::try_from(index + 1).map_err(|error| PollError::Decode(error.to_string()))?,
-            version,
-            false,
-        )?);
-    }
-    // Rows with the same values are the same: each one of the source's keeps
-    // one that is here, and only what is left on either side is written. All
-    // of it at once, so that a reader has the table as it was or as it is.
-    let snapshot = target.store.snapshot();
-    let mut held = HashMap::<String, Vec<StoredRow>>::new();
-    for row in snapshot.scan()? {
-        held.entry(format!("{:?}", row.values()))
-            .or_default()
-            .push(row);
-    }
-    let mut next_id = match snapshot.key_bounds() {
-        Some((_, last)) => match last.parts() {
-            [pintail_types::KeyPart::UInt64(id)] => id.checked_add(1),
-            _ => None,
-        },
-        None => Some(1),
-    }
-    .ok_or_else(|| PollError::Decode("the table has no row identity left".to_owned()))?;
-    let mut changes = Vec::new();
-    for row in source_rows {
-        if held
-            .get_mut(&format!("{:?}", row.values()))
-            .and_then(Vec::pop)
-            .is_some()
-        {
+    let mut rows = connection.exec_iter(sql, ()).await?;
+    while let Some(row) = rows.next().await? {
+        // The number only makes a key, and the row is given another.
+        let row = decode_row(&target.source, row, 1, version, false)?;
+        if held.keep(row.values()) {
             continue;
         }
-        changes.push(StoredRow::new(
-            PrimaryKey::new(vec![pintail_types::KeyPart::UInt64(next_id)])?,
+        let id = next_id
+            .ok_or_else(|| PollError::Decode("the table has no row identity left".into()))?;
+        next_id = id.checked_add(1);
+        let row = StoredRow::new(
+            PrimaryKey::new(vec![pintail_types::KeyPart::UInt64(id)])?,
             row.values().to_vec(),
             version,
             false,
-        ));
-        next_id = next_id
-            .checked_add(1)
-            .ok_or_else(|| PollError::Decode("the table has no row identity left".to_owned()))?;
+        );
+        changes.add(&mut target.store, row)?;
     }
-    let ingested = changes.len();
-    changes.extend(
-        held.into_values()
-            .flatten()
-            .map(|row| StoredRow::new(row.key().clone(), row.values().to_vec(), version, true)),
-    );
-    let tombstones = changes.len() - ingested;
+    drop(rows);
+    let ingested = changes.count;
+    for id in held.left() {
+        let key = PrimaryKey::new(vec![pintail_types::KeyPart::UInt64(id)])?;
+        let values = tombstone_values(snapshot.schema(), &target.source, &key);
+        changes.add(
+            &mut target.store,
+            StoredRow::new(key, values, version, true),
+        )?;
+    }
+    let tombstones = changes.count - ingested;
     pintail_failpoint::hit("poll.append.after_reset").map_err(|source| StoreError::Io {
         action: "recovery failpoint".to_owned(),
         source,
     })?;
-    target.store.ingest_cdc(changes)?;
+    changes.publish(&mut target.store)?;
     Ok((ingested, tombstones))
+}
+
+/// What a table without a key has to be given to be as its source is. A
+/// reader has the table as it was or as it is: many rows are written as they
+/// come, where no reader sees them, and published at once.
+#[derive(Default)]
+struct AppendChanges {
+    rows: Vec<StoredRow>,
+    bytes: usize,
+    count: usize,
+}
+
+impl AppendChanges {
+    /// The rows held in memory before they are written.
+    const HELD_BYTES: usize = 64 * 1024 * 1024;
+
+    fn add(&mut self, store: &mut TableStore, row: StoredRow) -> Result<(), PollError> {
+        self.bytes = self.bytes.saturating_add(row.estimated_bytes());
+        self.rows.push(row);
+        self.count += 1;
+        if self.bytes >= Self::HELD_BYTES {
+            store.stage_cdc(std::mem::take(&mut self.rows))?;
+            self.bytes = 0;
+        }
+        Ok(())
+    }
+
+    fn publish(self, store: &mut TableStore) -> Result<(), PollError> {
+        if store.has_staged() {
+            store.stage_cdc(self.rows)?;
+            store.publish_staged()?;
+        } else {
+            store.ingest_cdc(self.rows)?;
+        }
+        Ok(())
+    }
+}
+
+/// The rows a table without a key holds: for each what its values hash to and
+/// its number, 24 bytes, and not the values.
+struct HeldRows {
+    /// In order.
+    rows: Vec<((u64, u64), u64)>,
+    /// How many of those that are alike were kept, at the first of them.
+    kept: Vec<u32>,
+    text: String,
+}
+
+impl HeldRows {
+    /// The rows decoded at a time.
+    const READ_AT_ONCE: u64 = 50_000;
+
+    fn read(snapshot: &pintail_store::TableSnapshot) -> Result<Self, PollError> {
+        let mut held = Self {
+            rows: Vec::new(),
+            kept: Vec::new(),
+            text: String::new(),
+        };
+        let column_ids = column_ids_of(snapshot);
+        let mut next = snapshot.key_bounds();
+        while let Some((first, last)) = next.take() {
+            let [pintail_types::KeyPart::UInt64(from)] = first.parts() else {
+                return Err(PollError::Decode(
+                    "a row of a table without a key has no number".to_owned(),
+                ));
+            };
+            let to = from.saturating_add(Self::READ_AT_ONCE - 1);
+            let through = PrimaryKey::new(vec![pintail_types::KeyPart::UInt64(to)])?;
+            let through = through.min(last.clone());
+            for row in snapshot
+                .scan_projected_range(&first, &through, &column_ids)?
+                .into_rows()
+            {
+                if let [pintail_types::KeyPart::UInt64(id)] = row.key().parts() {
+                    let hash = Self::hash(&mut held.text, row.values());
+                    held.rows.push((hash, *id));
+                }
+            }
+            if through < last {
+                let after = vec![pintail_types::KeyPart::UInt64(to + 1)];
+                next = Some((PrimaryKey::new(after)?, last));
+            }
+        }
+        held.rows.sort_unstable();
+        held.kept = vec![0; held.rows.len()];
+        Ok(held)
+    }
+
+    /// Two hashes: among many millions of rows one alone can meet another's.
+    fn hash(text: &mut String, values: &[Value]) -> (u64, u64) {
+        use std::{
+            fmt::Write as _,
+            hash::{DefaultHasher, Hash as _, Hasher as _},
+        };
+        text.clear();
+        write!(text, "{values:?}").expect("write to a string");
+        let hash = |seed: u8| {
+            let mut hasher = DefaultHasher::new();
+            (seed, &*text).hash(&mut hasher);
+            hasher.finish()
+        };
+        (hash(0), hash(1))
+    }
+
+    /// Whether a row with these values is held that none was kept for yet.
+    fn keep(&mut self, values: &[Value]) -> bool {
+        let hash = Self::hash(&mut self.text, values);
+        let first = self.rows.partition_point(|(other, _)| *other < hash);
+        let Some(kept) = self.kept.get_mut(first) else {
+            return false;
+        };
+        let next = usize::try_from(*kept)
+            .ok()
+            .and_then(|kept| first.checked_add(kept));
+        let found = next
+            .and_then(|next| self.rows.get(next))
+            .is_some_and(|(other, _)| *other == hash);
+        *kept += u32::from(found);
+        found
+    }
+
+    /// The numbers of the rows that none was kept for.
+    fn left(self) -> impl Iterator<Item = u64> {
+        let mut first = 0;
+        let mut previous = None;
+        let (rows, kept) = (self.rows, self.kept);
+        rows.into_iter()
+            .enumerate()
+            .filter_map(move |(at, (hash, id))| {
+                if previous != Some(hash) {
+                    (first, previous) = (at, Some(hash));
+                }
+                (at - first >= kept[first] as usize).then_some(id)
+            })
+    }
 }
 
 async fn reconcile_missing_keys(
@@ -2443,12 +2583,7 @@ fn tombstones_absent_from(
     let Some((first, last)) = snapshot.key_bounds() else {
         return Ok(tombstones);
     };
-    let column_ids = snapshot
-        .schema()
-        .columns()
-        .iter()
-        .map(pintail_types::Column::id)
-        .collect::<Vec<_>>();
+    let column_ids = column_ids_of(snapshot);
     let mut chunks = ProjectedChunks::open(snapshot, &first, &last, &column_ids)?;
     while let Some(rows) = chunks.next()? {
         for values in rows {
@@ -2754,11 +2889,41 @@ fn contains_case_insensitive(values: &BTreeSet<String>, expected: &str) -> bool 
 #[cfg(test)]
 mod tests {
     use super::{
-        PollOptions, PollStrategy, PollTarget, contains_case_insensitive, soft_delete_value,
+        HeldRows, PollOptions, PollStrategy, PollTarget, contains_case_insensitive,
+        soft_delete_value,
     };
     use pintail_probe::{SourceColumn, SourceKey, SourceTable};
     use pintail_store::{StoreOptions, TableStore};
     use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, StoredRow, Value};
+
+    /// Of rows that are alike as many are kept as the source has, and the
+    /// others are the ones left.
+    #[test]
+    fn each_row_of_the_source_keeps_one_that_is_held() {
+        let directory = tempfile::tempdir().expect("directory");
+        let table = note_table();
+        let mut store = TableStore::open(
+            directory.path(),
+            table.table_schema().expect("schema"),
+            StoreOptions::default(),
+        )
+        .expect("store");
+        let note = |text: &str| vec![Value::Utf8(text.to_owned())];
+        // Far apart: a table that was filled anew many times.
+        let rows = [(1, "a"), (2, "b"), (3, "a"), (90_000, "a"), (200_000, "c")];
+        let rows = rows.map(|(id, text)| {
+            let key = PrimaryKey::new(vec![KeyPart::UInt64(id)]).expect("key");
+            StoredRow::new(key, note(text), 1, false)
+        });
+        store.ingest_cdc(rows.to_vec()).expect("rows");
+        store.flush().expect("flush");
+        let mut held = HeldRows::read(&store.snapshot()).expect("read");
+        let kept = ["a", "a", "c", "c", "d"].map(|text| held.keep(&note(text)));
+        assert_eq!(kept, [true, true, true, false, false]);
+        let mut left = held.left().collect::<Vec<_>>();
+        left.sort_unstable();
+        assert_eq!(left, [2, 90_000]);
+    }
 
     fn note_table() -> SourceTable {
         SourceTable {
