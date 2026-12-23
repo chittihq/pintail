@@ -197,7 +197,44 @@ async function byPosition(ctx: Context, image?: string) {
   } finally { await first.close(); await other.close() }
 }
 
+/**
+ * Transactions with tags, as MySQL has them since 8.3: each tag counts from
+ * one, and the server lists all of them in the entry of its one UUID.
+ */
+async function tagged(ctx: Context) {
+  const source = new Source()
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.sql(keyless('seed'))
+      await subject.land()
+      const copied = await copies(subject)
+      await subject.sql(round(1))
+      const wrong = await exact(subject, 'without-a-tag')
+      const under = (tag: string, n: number) => subject.sql(`SET gtid_next='AUTOMATIC:${tag}'; ${round(n)}; SET gtid_next='AUTOMATIC'`)
+      await under('blue', 2)
+      wrong.push(...await exact(subject, 'after-one-tag', 45_000))
+      await under('red', 3); await subject.sql(round(4)); await under('blue', 5)
+      wrong.push(...await exact(subject, 'after-two-tags', 45_000))
+      const [[executed]] = await subject.rows('SELECT @@GLOBAL.gtid_executed')
+      ctx.check('server:tags-stand-in-one-entry', !executed.includes(',') && /:blue:.*:red:/.test(executed), executed)
+      const early = await copied()
+      const errors = [...new Set((await subject.activity()).filter(r => r.status === 'error').map(r => `${r.kind}: ${r.error?.slice(0, 200)}`))]
+      ctx.check('server:tagged-transactions-are-followed', !wrong.length && !errors.length, [...errors, ...wrong].join(' || '))
+      ctx.check('server:tags-copy-nothing', !early.length, early.join(', '))
+      // A first copy taken from there names them in its position.
+      await subject.ask('/snapshot', { force: true })
+      await until('it is copied', async () => (await subject.activity()).filter(r => r.kind === 'snapshot' && r.status === 'completed').length >= 2, 60_000)
+      await subject.sql(round(6)); await under('red', 7)
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
+  { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
   { slug: 'server-replica-late', area: 'operator', long: true, promise, run: late },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },

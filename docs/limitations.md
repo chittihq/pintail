@@ -924,12 +924,6 @@ stays readable as a list of things to fix.
   Another table of that transaction can then miss its next few changes while
   `caught_up` reads true, until a restart notices and copies everything.
   Split such transactions at the source.
-- A tagged GTID of MySQL 8.3 and later (`SET gtid_next = 'AUTOMATIC:tag'`)
-  stops change capture. One such transaction on the source, in any database,
-  can have everything copied again, and after that every cycle ends with
-  `invalid GTID interval`: the last rows stay served, changes are missing,
-  and `caught_up` stays false. A resync does not help. Do not use tags on a
-  mirrored server.
 - A table whose key holds an `ENUM`, `SET` or `BIT` column can miss rows, and
   nothing reports it: when it is copied with more than 100,000 rows, and under
   polling when it is compared with more than 10,000. The next page is asked

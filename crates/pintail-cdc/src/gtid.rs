@@ -21,24 +21,28 @@ impl MysqlGtidSet {
             let uuid = parts
                 .next()
                 .ok_or_else(|| CdcError::InvalidCheckpoint("GTID SID is empty".to_owned()))?;
-            let first = parts.next().ok_or_else(|| {
-                CdcError::InvalidCheckpoint(format!("GTID SID has no intervals: {raw_sid}"))
-            })?;
-            let (key, first_interval) = if first.as_bytes().first().is_some_and(u8::is_ascii_digit)
-            {
-                (uuid.to_owned(), Some(first))
-            } else {
-                let interval = parts.next().ok_or_else(|| {
-                    CdcError::InvalidCheckpoint(format!(
-                        "tagged GTID SID has no intervals: {raw_sid}"
-                    ))
-                })?;
-                (format!("{uuid}:{first}"), Some(interval))
-            };
-            let intervals = first_interval.into_iter().chain(parts).map(parse_interval);
-            for interval in intervals {
-                let (start, end) = interval?;
-                set.insert_interval(&key, start, end);
+            // The server lists all of one UUID in one entry, a tag before the
+            // intervals it counts: `uuid:1-9:blue:1-3:red:1`. No tag begins
+            // with a digit.
+            let mut key = uuid.to_owned();
+            let mut without_intervals = true;
+            for part in parts.map(str::trim) {
+                if part.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    let (start, end) = parse_interval(part)?;
+                    set.insert_interval(&key, start, end);
+                    without_intervals = false;
+                } else if part.is_empty() || (without_intervals && key.len() > uuid.len()) {
+                    without_intervals = true;
+                    break;
+                } else {
+                    key = format!("{uuid}:{part}");
+                    without_intervals = true;
+                }
+            }
+            if without_intervals {
+                return Err(CdcError::InvalidCheckpoint(format!(
+                    "GTID SID has no intervals: {raw_sid}"
+                )));
             }
         }
         Ok(set)
@@ -207,6 +211,34 @@ mod tests {
              bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb:blue:7"
         );
         assert_eq!(set.to_sids().expect("wire SIDs").len(), 2);
+    }
+
+    #[test]
+    fn reads_every_tag_of_one_server_from_its_one_entry() {
+        let uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let mut set = MysqlGtidSet::parse(&format!("{uuid}:1-8:11:blue:1:red:1-3:5")).expect("set");
+        assert_eq!(
+            set.to_string(),
+            format!("{uuid}:1-8:11,{uuid}:blue:1,{uuid}:red:1-3:5")
+        );
+        assert_eq!(set.len(), 9 + 1 + 4);
+        assert!(set.contains([0xaa; 16], Some("red"), 5));
+        assert!(!set.contains([0xaa; 16], Some("blue"), 2));
+        set.add_event([0xaa; 16], Some("blue"), 2).expect("event");
+        assert_eq!(
+            MysqlGtidSet::parse(&set.to_string()).expect("what is stored"),
+            set
+        );
+        assert_eq!(set.to_sids().expect("wire SIDs").len(), 3);
+        for broken in [
+            uuid.to_owned(),
+            format!("{uuid}:blue"),
+            format!("{uuid}:1-3:blue"),
+            format!("{uuid}:blue:red:1"),
+            format!("{uuid}:1-3:"),
+        ] {
+            MysqlGtidSet::parse(&broken).expect_err(&broken);
+        }
     }
 
     #[test]
