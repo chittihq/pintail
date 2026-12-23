@@ -6078,6 +6078,8 @@ fn engine_error_cases() -> Vec<OracleCase> {
             "format decimals past 32 bits and quotients",
             "SELECT id, FORMAT(total, 2147483648), FORMAT(total, 4294967298), \
                     FORMAT(total, -2147483649), FORMAT(total, 18446744073709551615), FORMAT(total, 9223372036854775809), \
+                    FORMAT(total, '9007199254740993'), FORMAT(total, '2.7'), \
+                    FORMAT(total, '18446744073709551617'), FORMAT(total, 9007199254740993 + 0.0), \
                     FORMAT(total / 3, 30), FORMAT(total / 7, 6), FORMAT(id / 3, 3) \
              FROM orders ORDER BY id",
         ),

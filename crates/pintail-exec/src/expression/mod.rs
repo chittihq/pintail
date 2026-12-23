@@ -4591,6 +4591,11 @@ fn evaluate_eager_scalar_inner(
             // dropped: 4294967298 is 2.
             let decimals = match &values[1] {
                 Value::UInt64(decimals) => decimals.cast_signed(),
+                // Its digits, where a double would drop those past 2^53.
+                Value::Utf8(text) if let Some(whole) = exact_integer_prefix(text) => {
+                    let bounds = i128::from(i64::MIN)..=i128::from(i64::MAX);
+                    i64::try_from(whole.clamp(*bounds.start(), *bounds.end())).expect("clamped")
+                }
                 decimals => saturating_argument(decimals)?,
             };
             let decimals = (decimals << 32) >> 32;
