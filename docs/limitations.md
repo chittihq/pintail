@@ -925,6 +925,19 @@ stays readable as a list of things to fix.
   million under a `SET` with 4,096 values in use.
 - An `ENUM`, `SET` or `BIT` column named as a table's cursor is not used as
   one: the table is compared by its checksums in every cycle.
+- Outside strict mode MySQL takes an `ENUM` or `SET` whose labels are equal
+  under its collation, like `'a'` and `'A'`, with a warning. A row under the
+  second of them can be passed over by a copy or a full comparison in pages
+  when it is in a key.
+- A polled table without a key is read whole in every cycle, by one statement
+  that keeps the source from changing the table's definition until it ends.
+  For each of its rows 24 bytes are held in memory meanwhile: a cycle over
+  three million small rows took 0.6 GB at its peak and 11 s, and 22 s when
+  every one of them had changed.
+- Rows can move to the end of a table faster than its cursor walk reads them.
+  A full comparison that stops there goes on in the next cycles, and the
+  table does not count as current until one of them reaches the end. Rows
+  deleted meanwhile go when it does.
 - Under polling `caught_up` says what the last cycle read. A row that changed
   while that cycle was still reading, in a table it had read before or in a
   part it had read of one compared by its checksums, comes with the next
