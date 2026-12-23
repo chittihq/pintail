@@ -66,6 +66,9 @@ pub(crate) enum DdlAction {
     },
     Create {
         table: String,
+        /// The servers log a `CREATE TABLE IF NOT EXISTS` also where the
+        /// table exists: it does not say that the name was free.
+        if_not_exists: bool,
     },
     /// The mirrored database dropped: each of its tables.
     DropDatabase,
@@ -1227,7 +1230,10 @@ pub(crate) fn parse_ddl_in<'a>(
                             && let Some(table) =
                                 table_in_schema(new_name, database, session, &mut parsed)?
                         {
-                            parsed.actions.push(DdlAction::Create { table });
+                            parsed.actions.push(DdlAction::Create {
+                                table,
+                                if_not_exists: false,
+                            });
                         }
                     }
                     continue;
@@ -1415,7 +1421,10 @@ pub(crate) fn parse_ddl_in<'a>(
                         table: table.clone(),
                     });
                 }
-                parsed.actions.push(DdlAction::Create { table });
+                parsed.actions.push(DdlAction::Create {
+                    table,
+                    if_not_exists: create.if_not_exists,
+                });
             }
             Statement::RenameTable(renames) => {
                 for rename in renames {
@@ -1426,7 +1435,10 @@ pub(crate) fn parse_ddl_in<'a>(
                         if let Some(table) =
                             table_in_schema(&rename.new_name, database, session, &mut parsed)?
                         {
-                            parsed.actions.push(DdlAction::Create { table });
+                            parsed.actions.push(DdlAction::Create {
+                                table,
+                                if_not_exists: false,
+                            });
                         }
                         continue;
                     };
@@ -1552,6 +1564,7 @@ fn renamed_by_tokens(
             // In from another database: a new table here.
             (false, true) => DdlAction::Create {
                 table: new.table.clone(),
+                if_not_exists: false,
             },
             (false, false) => continue,
         });
@@ -1673,6 +1686,7 @@ fn renamed_and_not_read(
         // In from another database: a new table here.
         (false, true) => vec![DdlAction::Create {
             table: new.table.clone(),
+            if_not_exists: false,
         }],
         (false, false) => Vec::new(),
     };
@@ -2350,6 +2364,7 @@ mod tests {
                 .actions,
             vec![DdlAction::Create {
                 table: "created".to_owned(),
+                if_not_exists: false,
             }]
         );
         assert!(
@@ -2487,7 +2502,8 @@ mod tests {
             .unwrap()
             .actions,
             vec![DdlAction::Create {
-                table: "notes".to_owned()
+                table: "notes".to_owned(),
+                if_not_exists: false,
             }]
         );
         // Another database's statement, read or not, touches nothing here.
@@ -2512,7 +2528,8 @@ mod tests {
             let actions = parse_ddl_in(ddl, "app", "app").unwrap().actions;
             assert!(
                 actions.contains(&DdlAction::Create {
-                    table: "archived".to_owned()
+                    table: "archived".to_owned(),
+                    if_not_exists: false,
                 }),
                 "{ddl}: {actions:?}"
             );
@@ -2531,7 +2548,8 @@ mod tests {
                     table: "events".to_owned()
                 },
                 DdlAction::Create {
-                    table: "events".to_owned()
+                    table: "events".to_owned(),
+                    if_not_exists: false,
                 },
             ]
         );
@@ -2767,7 +2785,10 @@ mod tests {
         let table = |name: &str| name.to_owned();
         let truncate = |name: &str| DdlAction::Truncate { table: table(name) };
         let drop = |name: &str| DdlAction::Drop { table: table(name) };
-        let create = |name: &str| DdlAction::Create { table: table(name) };
+        let create = |name: &str| DdlAction::Create {
+            table: table(name),
+            if_not_exists: false,
+        };
         let index_only = |name: &str| DdlAction::Alter {
             table: table(name),
             kind: AlterKind::IndexOnly,

@@ -2338,10 +2338,17 @@ async fn a_cycle_says_whether_a_name_changed_hands() {
         ("CREATE TABLE spare (id INT PRIMARY KEY);", true),
         ("RENAME TABLE spare TO last_one;", true),
         ("INSERT INTO last_one VALUES (1);", false),
+        // Logged though the table is there: it goes on being the same one,
+        // and its copy goes on waiting.
+        (
+            "CREATE TABLE IF NOT EXISTS last_one (id INT PRIMARY KEY);",
+            false,
+        ),
     ] {
         mirror.source(sql);
         let result = mirror.try_cycle_with(true).await.expect("catch-up");
         assert_eq!(result.names_changed, changed, "{sql}");
+        assert_eq!(!result.names_given.is_empty(), changed, "{sql}");
     }
 }
 

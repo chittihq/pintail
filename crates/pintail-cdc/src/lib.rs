@@ -1824,9 +1824,12 @@ async fn run_cdc_inner(
                             // and the repair copies it from a fresh probe - which
                             // reads the source's own catalogue, not this text.
                             if !named_any
-                                && let Some(table) =
-                                    created_table_name(&statement, mirrored, &query.schema())
+                                && let Some((table, if_not_exists)) =
+                                    created_table(&statement, mirrored, &query.schema())
                             {
+                                if !if_not_exists {
+                                    handed_over.given.insert(table.to_ascii_lowercase());
+                                }
                                 // A dropped table of the same name gives it up, as
                                 // it does to a readable CREATE: left in place, the
                                 // copy became readable but was never followed.
@@ -2686,7 +2689,10 @@ async fn apply_ddl_actions(
                             }
                             owed.insert(new_name.to_ascii_lowercase());
                         }
-                        queue.push_front(DdlAction::Create { table: new_name });
+                        queue.push_front(DdlAction::Create {
+                            table: new_name,
+                            if_not_exists: false,
+                        });
                     }
                 }
             }
@@ -3114,7 +3120,10 @@ async fn apply_ddl_actions(
                     owed.insert(table.to_ascii_lowercase());
                 }
             }
-            DdlAction::Create { table } => {
+            DdlAction::Create {
+                table,
+                if_not_exists,
+            } => {
                 // Or noted by a run that died, or failed, before it had copied
                 // the table: the name the table came from is gone by now.
                 let wanted = owed.contains(&table.to_ascii_lowercase())
@@ -3281,7 +3290,10 @@ async fn apply_ddl_actions(
                         probed = begun
                             .found(probe_with(pool, &report.database, RowCounts::Estimated).await?);
                         refreshed = probed.report.clone();
-                        queue.push_front(DdlAction::Create { table });
+                        queue.push_front(DdlAction::Create {
+                            table,
+                            if_not_exists,
+                        });
                         continue;
                     }
                     // A lock the copy could not take, or a source busy enough
@@ -3511,7 +3523,7 @@ fn retire_table(
 /// renames onto the name, as an online schema change's swap does.
 fn made_later(queue: &VecDeque<DdlAction>, mirrored: Database<'_>, name: &str) -> bool {
     queue.iter().any(|next| match next {
-        DdlAction::Create { table } => mirrored.same(table, name),
+        DdlAction::Create { table, .. } => mirrored.same(table, name),
         DdlAction::Alter {
             kind: AlterKind::RenameTable { new_name },
             ..
@@ -3825,11 +3837,12 @@ fn find_source_table<'a>(
 /// The table a `CREATE TABLE` statement creates in `database`, read from the
 /// statement's head without parsing the rest - for a CREATE the parser
 /// rejects. `None` for any other statement, a temporary table (which row
-/// events never carry), or a table in another schema.
-fn created_table_name(statement: &str, database: Database<'_>, session: &str) -> Option<String> {
+/// events never carry), or a table in another schema. And whether it is an
+/// `IF NOT EXISTS`.
+fn created_table(statement: &str, database: Database<'_>, session: &str) -> Option<(String, bool)> {
     let tokens = head::Tokens::of(statement);
     if let Some(statement) = tokens.after_set_statement(statement) {
-        return created_table_name(statement, database, session);
+        return created_table(statement, database, session);
     }
     let head = tokens.head();
     if head.verb != "CREATE" || head.object != "TABLE" || head.temporary {
@@ -3838,7 +3851,7 @@ fn created_table_name(statement: &str, database: Database<'_>, session: &str) ->
     head.names
         .first()
         .filter(|name| name.in_database(database, session) && !name.table.is_empty())
-        .map(|name| name.table.clone())
+        .map(|name| (name.table.clone(), head.if_not_exists))
 }
 
 fn statement_names_table(statement: &str, table: &str) -> bool {
@@ -7117,6 +7130,8 @@ struct ChangedNames {
 }
 
 /// Adds to `given` the names that `action` gives to a table or takes from one.
+/// Not a CREATE that may have found the table there: where it did make one,
+/// the statement before it that freed the name is noted.
 fn note_new_lives(
     action: &DdlAction,
     metadata: &MetaStore,
@@ -7124,7 +7139,11 @@ fn note_new_lives(
     given: &mut BTreeSet<String>,
 ) -> Result<(), CdcError> {
     match action {
-        DdlAction::Create { table } | DdlAction::Drop { table } => {
+        DdlAction::Create {
+            table,
+            if_not_exists: false,
+        }
+        | DdlAction::Drop { table } => {
             given.insert(table.to_ascii_lowercase());
         }
         DdlAction::Alter {
@@ -7876,7 +7895,15 @@ mod tests {
 
     #[test]
     fn an_unreadable_create_still_names_its_table() {
-        let name = |sql: &str| super::created_table_name(sql, "app".into(), "");
+        let created = |sql: &str| super::created_table(sql, "app".into(), "");
+        let name = |sql: &str| created(sql).map(|(name, _)| name);
+        for (sql, if_not_exists) in [
+            ("CREATE TABLE IF NOT EXISTS t(a int)", true),
+            ("CREATE TABLE t(a int)", false),
+            ("CREATE TABLE `if` (`not` int)", false),
+        ] {
+            assert_eq!(created(sql).map(|(_, says)| says), Some(if_not_exists));
+        }
         assert_eq!(
             name("CREATE TABLE t2 (\n  fld1 int(6) unsigned zerofill) charset utf8mb4"),
             Some("t2".to_owned())
@@ -7909,7 +7936,7 @@ mod tests {
         );
         assert_eq!(name("CREATE TABLE`t7`(a int)"), Some("t7".to_owned()));
         assert_eq!(
-            super::created_table_name("CREATE TABLE t8 (a int)", "app".into(), "other"),
+            super::created_table("CREATE TABLE t8 (a int)", "app".into(), "other"),
             None,
             "made in another database's session"
         );

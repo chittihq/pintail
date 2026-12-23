@@ -197,6 +197,8 @@ impl Tokens {
             object,
             temporary,
             names: Vec::new(),
+            if_not_exists: self.token(index).is_some_and(|token| token.is("IF"))
+                && self.token(index + 1).is_some_and(|token| token.is("NOT")),
             renamed_to: None,
         };
         if head.on_tables() {
@@ -498,6 +500,8 @@ pub(crate) struct Head {
     /// `TABLES`, `INDEX`, `DATABASE`, ... A TRUNCATE's is always `TABLE`.
     pub(crate) object: String,
     pub(crate) temporary: bool,
+    /// Whether it says so of the name it makes.
+    pub(crate) if_not_exists: bool,
     /// For a table statement the tables it names; for a database statement
     /// the database; for `DROP INDEX` the table it is on.
     pub(crate) names: Vec<Name>,
