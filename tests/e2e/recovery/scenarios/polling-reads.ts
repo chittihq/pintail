@@ -5,9 +5,8 @@ const promise = 'crates/pintail-poll/src/lib.rs: what a polled table answers whi
 const live = (state?: string) => state === 'polling'
 
 /**
- * A keyless table that changed is replaced as a whole: does a reader ever see
- * it without its rows? Known to fail until 0.1.9: it is emptied and filled
- * again under the reader (docs/limitations.md).
+ * A keyless table that changed is read as a whole: does a reader ever see it
+ * without its rows?
  */
 async function replaced(ctx: Context) {
   const subject = new Subject(ctx, 'nokey', 'polling')

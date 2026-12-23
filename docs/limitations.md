@@ -891,9 +891,6 @@ stays readable as a list of things to fix.
 
 ## DDL and polling
 
-- In polling mode a keyless table is emptied and filled again whenever it
-  changed, and a statement in between sees too few rows or none: about half a
-  second for 150,000 rows. Change capture does not do this.
 - Polling cannot reproduce intermediate states that exist entirely between
   cycles. Hard deletes and updates below the saved cursor can remain stale
   until scheduled reconciliation; a secondary-UNIQUE collision can trigger

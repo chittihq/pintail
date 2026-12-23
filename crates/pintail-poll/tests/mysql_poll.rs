@@ -275,7 +275,8 @@ async fn polling_crud_delete_repair_unique_reuse_cascade_and_noop_storage() {
         ),
         (2, 1)
     );
-    assert_eq!(outcome(&changed, "append_rows").ingested, 2);
+    // The row that was there stays as it is.
+    assert_eq!(outcome(&changed, "append_rows").ingested, 1);
     targets = changed.targets;
     assert_ids(&targets, "cursor_rows", &[1, 3]);
     assert_ids(&targets, "keyed_rows", &[1, 3]);

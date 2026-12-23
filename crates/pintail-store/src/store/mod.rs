@@ -1309,7 +1309,8 @@ impl TableStore {
                     "CDC append key must contain one UInt64 component".to_owned(),
                 ));
             };
-            if *row_id == 0 {
+            // A copy numbers its rows from zero, and one of them can go.
+            if *row_id == 0 && !row.is_deleted() {
                 return Err(StoreError::FormatLimit(
                     "CDC append key must be non-zero".to_owned(),
                 ));

@@ -13,7 +13,7 @@ mod cursor;
 mod decoder;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::Path,
 };
 
@@ -140,7 +140,7 @@ pub enum PollStrategy {
     Cursor,
     /// Complete keyed diff for a table without a safe cursor.
     KeyedChecksum,
-    /// Complete generation replacement for a table without source identity.
+    /// Complete comparison by value for a table without source identity.
     AppendRebuild,
 }
 
@@ -1596,7 +1596,7 @@ async fn poll_table(
             .await?
         }
         PollStrategy::AppendRebuild => {
-            let ingested = sync_append_table(
+            let (ingested, tombstones) = sync_append_table(
                 connection,
                 source_database,
                 target,
@@ -1606,7 +1606,7 @@ async fn poll_table(
             .await?;
             TableSync {
                 ingested,
-                tombstones: 0,
+                tombstones,
                 reconciled: true,
                 chunks: Vec::new(),
                 chunks_scanned: 0,
@@ -2083,7 +2083,7 @@ async fn sync_append_table(
     target: &mut PollTarget,
     version: u64,
     chunk_rows: usize,
-) -> Result<usize, PollError> {
+) -> Result<(usize, usize), PollError> {
     let rows = fetch_rows(
         connection,
         database,
@@ -2104,30 +2104,56 @@ async fn sync_append_table(
             false,
         )?);
     }
-    let mut current_values = target
-        .store
-        .snapshot()
-        .scan()?
-        .into_iter()
-        .map(|row| format!("{:?}", row.values()))
-        .collect::<Vec<_>>();
-    let mut source_values = source_rows
-        .iter()
-        .map(|row| format!("{:?}", row.values()))
-        .collect::<Vec<_>>();
-    current_values.sort_unstable();
-    source_values.sort_unstable();
-    if current_values == source_values {
-        return Ok(0);
+    // Rows with the same values are the same: each one of the source's keeps
+    // one that is here, and only what is left on either side is written. All
+    // of it at once, so that a reader has the table as it was or as it is.
+    let snapshot = target.store.snapshot();
+    let mut held = HashMap::<String, Vec<StoredRow>>::new();
+    for row in snapshot.scan()? {
+        held.entry(format!("{:?}", row.values()))
+            .or_default()
+            .push(row);
     }
-    target.store.reset_for_resnapshot()?;
+    let mut next_id = match snapshot.key_bounds() {
+        Some((_, last)) => match last.parts() {
+            [pintail_types::KeyPart::UInt64(id)] => id.checked_add(1),
+            _ => None,
+        },
+        None => Some(1),
+    }
+    .ok_or_else(|| PollError::Decode("the table has no row identity left".to_owned()))?;
+    let mut changes = Vec::new();
+    for row in source_rows {
+        if held
+            .get_mut(&format!("{:?}", row.values()))
+            .and_then(Vec::pop)
+            .is_some()
+        {
+            continue;
+        }
+        changes.push(StoredRow::new(
+            PrimaryKey::new(vec![pintail_types::KeyPart::UInt64(next_id)])?,
+            row.values().to_vec(),
+            version,
+            false,
+        ));
+        next_id = next_id
+            .checked_add(1)
+            .ok_or_else(|| PollError::Decode("the table has no row identity left".to_owned()))?;
+    }
+    let ingested = changes.len();
+    changes.extend(
+        held.into_values()
+            .flatten()
+            .map(|row| StoredRow::new(row.key().clone(), row.values().to_vec(), version, true)),
+    );
+    let tombstones = changes.len() - ingested;
     pintail_failpoint::hit("poll.append.after_reset").map_err(|source| StoreError::Io {
         action: "recovery failpoint".to_owned(),
         source,
     })?;
-    let count = source_rows.len();
-    target.store.ingest_scan(source_rows)?;
-    Ok(count)
+    target.store.ingest_cdc(changes)?;
+    Ok((ingested, tombstones))
 }
 
 async fn reconcile_missing_keys(
