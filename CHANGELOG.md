@@ -72,7 +72,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   filters below).
 - An OR of equality or IN tests on several indexed columns, such as
   `a = 'x' OR b = 'x'` on two text columns, reads only the rows the side
-  indexes name. On 20 million rows it takes 6.5 ms instead of 760 ms. The
+  indexes name. On 20 million rows it takes 6.5 ms instead of 3.1 s. The
   first such statement after a start builds the lookup in about a second. A
   join's text keys and such an OR use the indexes only while the cache has
   room for them, so they no longer push out other statements' lookups.
@@ -123,6 +123,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   segment in memory at once; only segments whose keys overlap are open
   together. With 32 clients and a large backlog, that had the server killed
   at 4 GB.
+- A table that is only appended to, or whose rows change at random, no longer
+  collects small segment files by the ten thousand beside many busy tables. A
+  pile of them has a merge of its own, every table's turn comes round, and
+  what merges hold in memory and in open files is bounded: 74,000 files became
+  23 in under a minute in a test. After an upgrade with such a pile, changes
+  can take that long to appear, as replication waits for the merge.
+- A large table with random changes is folded a key range at a time without
+  being rewritten whole again and again; in a simulation of 100 million rows
+  merges wrote a third fewer bytes. Rows of 2 KB and more are written in
+  smaller blocks, and a merge of them holds less memory. 0.1.8-rc4 reads such
+  files.
+- Planning a merge over some hundreds of overlapping small files took seconds
+  to a minute and held up replication: 52 seconds for 800 files, now less than
+  a tenth of a second.
+- The log of a table that writes the same few rows over and over is flushed
+  when it outgrows them; it grew without bound.
 - A background merge no longer brings back an older or deleted row when two
   writes of a row carry the same version, which polled tables and repairs
   could produce. A polled cycle after a failed one no longer reuses its
