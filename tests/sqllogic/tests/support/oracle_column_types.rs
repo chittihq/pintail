@@ -67,6 +67,11 @@ fn unions() -> Vec<String> {
         "SELECT 1 = 1 AS x UNION ALL SELECT i8 FROM nums",
         "SELECT b AS x FROM nums INTERSECT SELECT i8 FROM nums",
         "SELECT i8 AS x FROM nums EXCEPT SELECT b FROM nums",
+        // MySQL types a chain of set operations from all its branches.
+        "SELECT y AS x FROM nums UNION SELECT i8 FROM nums UNION ALL SELECT i64 FROM nums",
+        "SELECT y AS x FROM nums UNION SELECT u8 FROM nums UNION ALL SELECT i8 FROM nums",
+        "SELECT y AS x FROM nums EXCEPT SELECT i8 FROM nums UNION ALL SELECT i32 FROM nums",
+        "(SELECT y AS x FROM nums UNION SELECT i8 FROM nums) UNION ALL SELECT i64 FROM nums",
         "SELECT BIT_COUNT(u8) AS x FROM nums UNION ALL SELECT -1",
         "SELECT CAST(5 AS UNSIGNED) AS x UNION ALL SELECT -1",
         "SELECT u8 AS x FROM nums UNION ALL SELECT i8 FROM nums UNION ALL SELECT y FROM nums",

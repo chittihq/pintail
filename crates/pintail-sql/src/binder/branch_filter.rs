@@ -20,9 +20,6 @@ use super::{
 use crate::bound::ScalarFunction;
 use crate::bound::{BoundExpr, BoundExprKind, BoundFrom, BoundJoinKind, BoundQuery, BoundTable};
 
-/// The name the binder gives the derived table it wraps a set operand in.
-const SET_OPERAND: &str = "<set-operand>";
-
 /// Whether a table of this query is a derived set operation a condition
 /// could be moved into. Decided once per query, before any conjunct is
 /// looked at.
@@ -345,7 +342,7 @@ fn written_branches<'a>(body: &'a SetExpr, out: &mut Vec<&'a Select>) -> bool {
 /// Whether `query` only wraps a set operand the binder had to keep whole.
 fn wraps_operand(query: &BoundQuery) -> bool {
     matches!(query.from.as_slice(), [source]
-        if source.joins.is_empty() && source.base.table_name == SET_OPERAND)
+        if source.joins.is_empty() && source.base.table_name == super::SET_OPERAND)
 }
 
 /// The bound branches of a set operation, in the order they were written.

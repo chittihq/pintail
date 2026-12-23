@@ -696,12 +696,8 @@ impl<'catalog> Binder<'catalog> {
     }
 
     fn wrap_set_operand(&self, input: BoundQuery) -> BoundQuery {
-        let relation = self.bind_derived_table(
-            "<set-operand>".to_owned(),
-            "<set-operand>".to_owned(),
-            &[],
-            input,
-        );
+        let relation =
+            self.bind_derived_table(SET_OPERAND.to_owned(), SET_OPERAND.to_owned(), &[], input);
         let projection = relation
             .columns
             .iter()
@@ -3423,6 +3419,10 @@ fn refuse_cast_timestamp_zero(mut cast: BoundExpr) -> BoundExpr {
     cast
 }
 
+/// The name of the derived table a set operation is read through as an
+/// operand of the next.
+pub(super) const SET_OPERAND: &str = "<set-operand>";
+
 fn unify_union_layout(left: &mut BoundQuery, right: &mut BoundQuery) -> Result<(), BindError> {
     if left.projection.len() != right.projection.len() {
         return Err(BindError::IncompatibleSetOperation(
@@ -3469,6 +3469,9 @@ fn coerce_union_projection(
     target: Option<DataType>,
     nullable: bool,
 ) {
+    if let Some(target) = target {
+        release_wrapped_year(query, index, target);
+    }
     let expression = &mut query.projection[index].expr;
     if let Some(target) = target {
         if target == DataType::Binary && expression.data_type == Some(DataType::Utf8) {
@@ -3568,6 +3571,70 @@ fn release_clamped_year(expression: &mut BoundExpr, target: DataType) {
     {
         *expression = year;
     }
+}
+
+/// [`release_clamped_year`] for a set operation read as one operand of the
+/// next: its years are clamped inside it, and it is typed again as the wider
+/// column it is part of.
+fn release_wrapped_year(query: &mut BoundQuery, index: usize, target: DataType) {
+    let expression = &query.projection[index].expr;
+    if !matches!(expression.data_type, Some(DataType::Int8 | DataType::UInt8))
+        || matches!(target, DataType::Int8 | DataType::UInt8)
+    {
+        return;
+    }
+    let [from] = query.from.as_mut_slice() else {
+        return;
+    };
+    let Some(input) = from.base.input.as_mut() else {
+        return;
+    };
+    if from.base.relation_name != SET_OPERAND || !holds_clamped_year(input, index) {
+        return;
+    }
+    let nullable = input.projection[index].expr.nullable;
+    let inner = if integral(target) {
+        target
+    } else {
+        DataType::Int64
+    };
+    coerce_union_projection(input, index, Some(inner), nullable);
+    from.base.columns[index].data_type = inner;
+    query.tables.clone_from(&vec![from.base.clone()]);
+    let expression = &mut query.projection[index].expr;
+    expression.data_type = Some(inner);
+    if let BoundExprKind::Column(column) = &mut expression.kind {
+        column.data_type = inner;
+    }
+}
+
+/// Whether a branch of `query` holds a year [`clamp_year_beside_tinyint`]
+/// clamped in column `index`.
+fn holds_clamped_year(query: &BoundQuery, index: usize) -> bool {
+    let wrapped = |query: &BoundQuery| {
+        query.from.first().is_some_and(|from| {
+            from.base.relation_name == SET_OPERAND
+                && from
+                    .base
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| holds_clamped_year(input, index))
+        })
+    };
+    matches!(
+        &query.projection[index].expr.kind,
+        BoundExprKind::Scalar { function: ScalarFunction::Least { decimal: false }, args }
+            if matches!(
+                args.first().map(|year| &year.kind),
+                Some(BoundExprKind::Scalar { function: ScalarFunction::Cast(_), args })
+                    if args.first().and_then(|year| year.data_type) == Some(DataType::Year)
+            )
+    ) || wrapped(query)
+        || query
+            .union_all
+            .iter()
+            .chain(query.set_ops.iter().map(|(_, branch)| branch))
+            .any(|branch| holds_clamped_year(branch, index))
 }
 
 /// Reads a function `MySQL` types BIGINT, and Pintail BIGINT UNSIGNED since
