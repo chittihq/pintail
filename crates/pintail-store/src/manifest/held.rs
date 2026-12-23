@@ -34,10 +34,9 @@ use crate::{StoreError, file_identity::FileIdentity};
 const CLOCK_TICK: Duration = Duration::from_millis(20);
 
 /// The manifests held for tables nothing has open, together, by the length
-/// of their files; decoded they take less than twice that (209 MB for one of
-/// 114 MB, 74,000 segments of 13 columns).
-/// Past it the ones used longest ago go, all but the last one used: a table
-/// too large to share the bound is the one that costs most to decode.
+/// of their files; decoded they take less than twice that. Past it the ones
+/// used longest ago go, all but the last one used: a table too large to share
+/// the bound is the one that costs most to decode.
 const MOST_HELD_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Directories held before the ones that are gone are looked for; the look

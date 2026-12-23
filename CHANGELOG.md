@@ -105,7 +105,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Opening a table costs what changed since the last open, not how many files
-  it has. Every open checked each data file again, so on a table of 74,000
+  it has. Every open checked each data file again, so on a table of very many
   small files the first statement after a pause took one to two seconds, and
   several on slow disks; it takes 16 to 35 milliseconds now. The checks a file
   gets at its first use stay, and files are looked at again in turns.
@@ -126,9 +126,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A table that is only appended to, or whose rows change at random, no longer
   collects small segment files by the ten thousand beside many busy tables. A
   pile of them has a merge of its own, every table's turn comes round, and
-  what merges hold in memory and in open files is bounded: 74,000 files became
-  23 in under a minute in a test. After an upgrade with such a pile, changes
-  can take that long to appear, as replication waits for the merge.
+  what merges hold in memory and in open files is bounded. In a test tens of
+  thousands of files became 23 in under a minute. After an upgrade with such a
+  pile, changes can take that long to appear, as replication waits for the
+  merge.
 - A large table with random changes is folded a key range at a time without
   being rewritten whole again and again; in a simulation of 100 million rows
   merges wrote a third fewer bytes. Rows of 2 KB and more are written in

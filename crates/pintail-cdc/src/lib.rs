@@ -8536,7 +8536,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut waiting = super::WaitingPiles::default();
         let mut files = vec![70; 52];
-        files[51] = 74_000;
+        files[51] = 50_000;
         let mut largest = Vec::new();
         for cycle in 0..4_000 {
             let mut piles = files
