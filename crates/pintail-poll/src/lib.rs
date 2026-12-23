@@ -813,6 +813,9 @@ async fn repair_candidates(
 ) -> Result<(usize, usize), PollError> {
     let mut refreshed = 0;
     let mut tombstoned = 0;
+    let source = target.source.clone();
+    let columns = key_columns(&source)?;
+    let mut holds_alike = None;
     for batch in candidates.chunks(MEMBERSHIP_BATCH) {
         let (condition, parameters) = key_membership_condition(&target.source, batch);
         let rows = fetch_rows_page(
@@ -841,10 +844,29 @@ async fn repair_candidates(
                 source_database,
                 &target.source,
                 &absent,
+                false,
                 version,
             )
             .await?,
         );
+        // One found by its key can have another after it in the source's
+        // order that is the same row here.
+        let shared = batch
+            .iter()
+            .filter(|key| present.contains_key(key) && may_be_shared(&columns, key))
+            .collect::<Vec<_>>();
+        if !shared.is_empty() {
+            if holds_alike.is_none() {
+                holds_alike =
+                    Some(holds_rows_read_alike(connection, source_database, &source).await?);
+            }
+            if holds_alike == Some(true) {
+                present.extend(
+                    rows_read_alike(connection, source_database, &source, &shared, true, version)
+                        .await?,
+                );
+            }
+        }
         let mut repairs = Vec::with_capacity(batch.len());
         for key in batch {
             if let Some(written) = written.as_deref_mut() {
@@ -1086,6 +1108,50 @@ fn read_alike_condition(column: &SourceColumn, part: &pintail_types::KeyPart) ->
     }
 }
 
+/// Whether the source can hold rows of its own for `key` under another value.
+fn may_be_shared(columns: &[&SourceColumn], key: &PrimaryKey) -> bool {
+    columns
+        .iter()
+        .zip(key.parts())
+        .any(|(column, part)| read_alike_condition(column, part).is_some())
+}
+
+/// Whether two rows of the source can be one here: it has a value now that
+/// reads as another does which it can have too.
+async fn holds_rows_read_alike(
+    connection: &mut Conn,
+    database: &str,
+    table: &SourceTable,
+) -> Result<bool, PollError> {
+    use pintail_types::KeyPart;
+    let mut conditions = Vec::new();
+    for column in key_columns(table)? {
+        let part = if column.pintail_type == pintail_types::DataType::Boolean {
+            KeyPart::UInt64(1)
+        } else {
+            KeyPart::Utf8(String::new())
+        };
+        // Nothing but the number 0 reads as nothing without an empty label.
+        let alone = column.mysql_data_type.eq_ignore_ascii_case("enum")
+            && !pintail_types::declaration_labels(&column.mysql_column_type, "enum")
+                .is_some_and(|labels| labels.iter().any(String::is_empty));
+        if !alone {
+            conditions.extend(read_alike_condition(column, &part));
+        }
+    }
+    if conditions.is_empty() {
+        return Ok(false);
+    }
+    let found: Option<u8> = connection
+        .query_first(format!(
+            "SELECT 1 FROM {} WHERE {} LIMIT 1",
+            qualified(database, &table.name),
+            conditions.join(" OR ")
+        ))
+        .await?;
+    Ok(found.is_some())
+}
+
 /// Keys looked up at once by [`rows_read_alike`]: many source rows can answer
 /// to each.
 const READ_ALIKE_BATCH: usize = 500;
@@ -1093,12 +1159,14 @@ const READ_ALIKE_BATCH: usize = 500;
 /// The source's rows for those of `keys` that it holds under another value
 /// that reads the same (see [`read_alike_condition`]). Asked by the key's own
 /// parts such a row is not found, and it is there. The last in the source's
-/// order stands where several have one key.
+/// order stands where several have one key, those found by the key's own parts
+/// among them when `or_as_named`.
 async fn rows_read_alike(
     connection: &mut Conn,
     database: &str,
     table: &SourceTable,
     keys: &[&PrimaryKey],
+    or_as_named: bool,
     version: u64,
 ) -> Result<BTreeMap<PrimaryKey, StoredRow>, PollError> {
     let mut found = BTreeMap::new();
@@ -1137,6 +1205,12 @@ async fn rows_read_alike(
                 let (membership, values) = column_membership_condition(&rest, &parts);
                 condition = format!("{membership} AND {alike}");
                 parameters = values;
+            }
+            if or_as_named {
+                let batch = batch.iter().copied().cloned().collect::<Vec<_>>();
+                let (named, values) = key_membership_condition(table, &batch);
+                condition = format!("{named} OR ({})", &condition[" WHERE ".len()..]);
+                parameters = values.into_iter().chain(parameters).collect();
             }
             let rows = fetch_rows_page(
                 connection,
@@ -1430,6 +1504,15 @@ async fn reconcile_by_lookup(
     let places = places_of(&source, &key_columns(&source)?);
     let walk =
         SourceWalk::open(connection, source_database, &source, key_columns(&source)?).await?;
+    let columns = key_columns(&source)?;
+    // The last of the rows that share a key stands, as in a copy, and they can
+    // be pages apart.
+    let alike = holds_rows_read_alike(connection, source_database, &source).await?;
+    let mut shared = BTreeMap::new();
+    let differs = |row: &StoredRow| -> Result<bool, PollError> {
+        let stored = snapshot.get(row.key())?;
+        Ok(stored.is_none_or(|stored| stored.values() != row.values()))
+    };
     let mut ingested = 0;
     let mut source_count = 0_u64;
     let mut last_key: Option<Vec<MysqlValue>> = None;
@@ -1451,14 +1534,20 @@ async fn reconcile_by_lookup(
                 .ok_or_else(|| PollError::Decode("source row count exceeds UInt64".to_owned()))?;
             last_key = Some(walk.place(&row, &places, source.columns.len()));
             let decoded = decode_row(&target.source, row, source_count, version, false)?;
-            if snapshot
-                .get(decoded.key())?
-                .is_none_or(|stored| stored.values() != decoded.values())
-            {
-                ingested += 1;
+            if alike && may_be_shared(&columns, decoded.key()) {
+                shared.insert(decoded.key().clone(), decoded);
+            } else if differs(&decoded)? {
                 mutations.push(decoded);
             }
         }
+        if fetched < chunk_rows {
+            for row in std::mem::take(&mut shared).into_values() {
+                if differs(&row)? {
+                    mutations.push(row);
+                }
+            }
+        }
+        ingested += mutations.len();
         if !mutations.is_empty() {
             before_repair()?;
             target.store.ingest(mutations)?;
@@ -2812,7 +2901,15 @@ async fn repair_unique_collisions(
             absent.push(key);
         }
     }
-    let present = rows_read_alike(connection, database, &target.source, &absent, version).await?;
+    let present = rows_read_alike(
+        connection,
+        database,
+        &target.source,
+        &absent,
+        false,
+        version,
+    )
+    .await?;
     let mut tombstones = Vec::new();
     for key in absent {
         if !present.contains_key(key)

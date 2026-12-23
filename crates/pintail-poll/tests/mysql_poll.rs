@@ -2209,6 +2209,77 @@ async fn a_key_declared_anew_under_a_comparison_costs_no_row() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// Rows that differ only in what a key reads alike are one row here, and the
+/// last in the source's order stands for them, whichever comparison looks: a
+/// source that did not change has nothing repaired.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn of_rows_that_share_a_key_a_comparison_keeps_the_one_the_copy_kept() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "SET sql_mode = '';\
+             CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE holed (k SET('y','','x'), l INT, body VARCHAR(20), PRIMARY KEY (k, l));\
+             INSERT INTO holed VALUES (0,1,'none'),(2,1,'empty'),(4,1,'x'),(6,1,'empty and x'),(1,1,'y'),(4,2,'x alone');\
+             CREATE TABLE blank (k ENUM('z','','a'), l INT, body VARCHAR(20), PRIMARY KEY (k, l));\
+             INSERT INTO blank VALUES (0,1,'invalid'),(2,1,'empty'),(0,2,'invalid alone'),(3,1,'a');\
+             CREATE TABLE flagged (k TINYINT(1), name VARCHAR(20), body VARCHAR(20), PRIMARY KEY (k, name));\
+             INSERT INTO flagged VALUES (1,'a','one'),(2,'a','two'),(-1,'b','minus'),(1,'b','one'),(0,'a','zero');",
+        )
+        .expect("schema");
+    let wanted = [
+        ("blank", vec!["a|1|a", "|1|empty", "|2|invalid alone"]),
+        ("flagged", vec!["0|a|zero", "1|a|two", "1|b|one"]),
+        (
+            "holed",
+            vec!["x|1|empty and x", "x|2|x alone", "y|1|y", "|1|empty"],
+        ),
+    ];
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let mut targets = empty_targets(
+        &report,
+        &metadata,
+        workspace.path(),
+        &["blank", "flagged", "holed"],
+    );
+    let mut wrong = Vec::new();
+    for round in ["first", "second"] {
+        let compared = run_cdc_reconciliation(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            CdcReconcileScope::Full,
+            2,
+        )
+        .await
+        .expect("comparison");
+        for table in &compared.tables {
+            if round == "second" && table.ingested + table.tombstones > 0 {
+                wrong.push(format!("{}: {} rows repaired", table.table, table.ingested));
+            }
+        }
+        targets = compared.targets;
+        for (name, rows) in &wanted {
+            let held = shown(&targets, name);
+            if held != *rows {
+                wrong.push(format!("{round} {name}: {held:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn options(reconcile: bool) -> PollOptions {
     PollOptions {
         chunk_rows: 2,
