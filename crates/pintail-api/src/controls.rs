@@ -152,7 +152,6 @@ fn auto_resync_candidate(
         .tables_needing_auto_resync_under(database_id, database.keyless_policy == "auto_resync")
         .ok()?
         .into_iter()
-        .filter(|name| !snapshot::copy_has_to_wait(database_id, name))
         .collect::<Vec<_>>();
     // One is copied at a time: never tried first, then tried longest ago, so
     // that no table takes every turn, whatever it waits for. Among equals
@@ -172,6 +171,15 @@ fn auto_resync_candidate(
             .table_copy_pending(database_id, name)
             .unwrap_or(false)
     };
+    // A failed copy makes the next one wait only while it is still owed. The
+    // stream copies a new table itself, and one made again under the name of
+    // a table whose copy had failed does not inherit that wait.
+    quarantined.retain(|name| {
+        if matches!(metadata.table_copy_pending(database_id, name), Ok(false)) {
+            snapshot::table_copy_landed(database_id, name);
+        }
+        !snapshot::copy_has_to_wait(database_id, name)
+    });
     let mut tried = auto_resync_cooldown()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -868,6 +868,43 @@ async fn a_table_at_rest_does_not_hold_up_the_next() {
     assert_eq!(tried, ["baskets", "basket_lines", "basket_lines"]);
 }
 
+/// The stream copies a table made again under the name of one whose copy had
+/// failed. When a later change sets that table aside, it is copied at once: the
+/// wait belonged to the copy that is no longer owed.
+#[tokio::test]
+async fn a_table_made_again_does_not_inherit_the_wait_of_a_failed_copy() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let metadata = node.metadata();
+    let hour = Duration::from_secs(3600);
+    let tried = || {
+        let runs = metadata.sync_runs(Some(&id), 50).expect("runs");
+        let of_baskets =
+            |run: &&pintail_meta::SyncRunRecord| run.table_name.as_deref() == Some("baskets");
+        runs.iter().filter(of_baskets).count()
+    };
+    metadata
+        .upsert_snapshot_table(&id, "baskets", Some("[\"id\"]"), Some("[\"id\"]"))
+        .expect("register");
+    metadata
+        .fail_table_copy(&id, "baskets", "a value it cannot map", true)
+        .expect("fail");
+    crate::snapshot::table_copy_failed(&id, "baskets", hour, false);
+    crate::controls::auto_resync_quarantined(&node.state, &id);
+    wait_until_free(&node, &id).await;
+    assert_eq!(tried(), 0, "the copy that failed is still owed, and waits");
+
+    metadata
+        .complete_snapshot_table(&id, "baskets")
+        .expect("the stream's own copy");
+    metadata
+        .mark_table_needs_resync(&id, "baskets", "UPDATE without a key")
+        .expect("flag");
+    crate::controls::auto_resync_quarantined(&node.state, &id);
+    wait_until_free(&node, &id).await;
+    assert_eq!(tried(), 1);
+}
+
 /// The source can come back between a cycle that did not find it and the copy
 /// that would follow. That copy would then hold the slot, and every other
 /// table would wait for it; so it does not start before a cycle has gone on.
