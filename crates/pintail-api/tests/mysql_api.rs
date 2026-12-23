@@ -1200,6 +1200,114 @@ async fn a_parent_copied_right_after_a_resume_to_auto_leaves_its_children_owed()
     assert_eq!(baskets, moved, "the row under its new key");
 }
 
+/// A table a full copy did not find at the source is retired. It is back with
+/// nothing in the log that says so: a resync of it, and a full copy, follow it
+/// again, and do not only show it as streaming.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_retired_table_that_is_copied_again_is_followed_again() {
+    let mysql = MysqlContainer::start_with_binlog(true).unwrap_or_else(|error| panic!("{error}"));
+    let source = |sql: &str| {
+        mysql
+            .query_batch(sql)
+            .unwrap_or_else(|error| panic!("{error}"));
+    };
+    source(
+        "CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail';\
+         GRANT SELECT, RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%';\
+         CREATE TABLE baskets (id INT PRIMARY KEY) ENGINE=InnoDB;\
+         CREATE TABLE coupons (id INT PRIMARY KEY) ENGINE=InnoDB;\
+         CREATE TABLE stays (id INT PRIMARY KEY) ENGINE=InnoDB;\
+         INSERT INTO baskets VALUES (1); INSERT INTO coupons VALUES (1);",
+    );
+    let data = tempfile::tempdir().expect("API data directory");
+    let metadata_path = data.path().join("pintail-meta.db");
+    let state = pintail_api::ApiState::new(
+        data.path(),
+        &metadata_path,
+        b"test-jwt-secret-with-enough-entropy",
+        &"42".repeat(32),
+    )
+    .expect("configured API state");
+    let app = pintail_api::router_with_state(state.clone());
+    let setup = json!({"email": "admin@example.com", "password": "correct horse battery"});
+    let setup = request(&app, Method::POST, "/api/auth/setup", None, Some(setup)).await;
+    let setup = json_response(setup).await;
+    let authorization = format!("Bearer {}", setup["token"].as_str().expect("setup token"));
+    let send = |method: Method, path: String, body: Option<Value>| {
+        let (app, authorization) = (&app, &authorization);
+        async move {
+            let answer = request(app, method, &path, Some(authorization), body).await;
+            assert!(answer.status().is_success(), "{path}: {}", answer.status());
+            json_response(answer).await
+        }
+    };
+    let body = json!({"name": "analytics", "dsn": mysql.dsn(), "mode": "cdc"});
+    let created = send(Method::POST, "/api/databases".to_owned(), Some(body)).await;
+    let database_id = created["id"].as_str().expect("database ID").to_owned();
+    let path = format!("/api/databases/{database_id}");
+    send(Method::GET, format!("{path}/probe"), None).await;
+    let copy = |what: &'static str, body: Option<Value>| {
+        let (send, path, database_id) = (&send, &path, &database_id);
+        let (app, authorization) = (&app, &authorization);
+        async move {
+            let run = send(Method::POST, format!("{path}{what}"), body).await;
+            let run = run["run_id"].as_str().expect("run");
+            wait_for_run(app, authorization, database_id, run, "completed").await;
+        }
+    };
+    copy("/snapshot", Some(json!({"force": false}))).await;
+    wait_for_database_state(data.path(), &database_id, "streaming").await;
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let retired = || {
+        let tables = metadata.tables(&database_id).expect("tables").into_iter();
+        tables
+            .filter(|table| table.orphaned_at.is_some())
+            .map(|table| table.name)
+            .collect::<Vec<_>>()
+    };
+
+    source(
+        "SET sql_log_bin = 0; CREATE DATABASE elsewhere;\
+         RENAME TABLE baskets TO elsewhere.baskets, coupons TO elsewhere.coupons;",
+    );
+    copy("/snapshot", Some(json!({"force": true}))).await;
+    assert_eq!(retired(), ["baskets", "coupons"]);
+    source("SET sql_log_bin = 0; RENAME TABLE elsewhere.baskets TO analytics.baskets;");
+    copy("/tables/baskets/resync", None).await;
+    assert_eq!(retired(), ["coupons"], "a resync");
+
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let supervisor = pintail_api::spawn_supervisor(state, shutdown.subscribe());
+    let reaches = |table: &'static str, expected: Value| {
+        let (send, database_id) = (&send, &database_id);
+        async move {
+            let mut rows = json!(null);
+            for _ in 0..400 {
+                let sql = format!("SELECT id FROM {table} ORDER BY id");
+                let body = json!({"db": database_id, "sql": sql});
+                rows =
+                    send(Method::POST, "/api/query".to_owned(), Some(body)).await["rows"].clone();
+                if rows == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{table} holds {rows}, not {expected}");
+        }
+    };
+    source("INSERT INTO baskets VALUES (2);");
+    reaches("baskets", json!([[1], [2]])).await;
+
+    source("SET sql_log_bin = 0; RENAME TABLE elsewhere.coupons TO analytics.coupons;");
+    copy("/snapshot", Some(json!({"force": true}))).await;
+    assert!(retired().is_empty(), "a full copy");
+    source("INSERT INTO coupons VALUES (2);");
+    reaches("coupons", json!([[1], [2]])).await;
+    shutdown.send(()).expect("stop");
+    let _ = supervisor.await;
+}
+
 /// The upstream-tables view names a table the catalog lost as missing and
 /// one outside the include list as not included; adding the latter copies
 /// both, the supervisor repairs a lost row on its own, and a table the

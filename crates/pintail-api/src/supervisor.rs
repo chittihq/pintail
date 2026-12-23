@@ -164,6 +164,7 @@ pub fn spawn(
                     ));
                 }
             }
+            follow_live_tables_marked_retired(&state, &metadata);
             // A database row still in 'snapshotting' was a FORCED copy, which
             // recopies everything; resuming it non-forced would leave the
             // tables the sweep did not touch believing they are current.
@@ -1929,6 +1930,31 @@ fn display(error: impl std::fmt::Display) -> String {
     // Alternate form: an `anyhow` chain prints every cause, so "failed to
     // create private metadata database" arrives with the OS error behind it.
     format!("{error:#}")
+}
+
+/// Owes a copy to the tables an earlier release copied again and left marked
+/// as retired: they read as live, and the stream passed them over. The next
+/// cycle's automatic repair copies them.
+fn follow_live_tables_marked_retired(state: &ApiState, metadata: &MetaStore) {
+    let reason = "it was copied again after it had been retired, and its changes since were not \
+                  applied";
+    match metadata.follow_live_tables_marked_retired(reason) {
+        Ok(missed) => {
+            for (database_id, table) in missed {
+                pintail_log::report!(
+                    pintail_log::ERROR,
+                    "schema.quarantine",
+                    database = &database_id, table = &table;
+                    "table quarantined db={database_id} table={table}: {reason}"
+                );
+            }
+        }
+        Err(error) => state.publish(ApiEvent::database(
+            "supervisor.error",
+            "control-plane",
+            format!("sweep of retired tables failed: {error}"),
+        )),
+    }
 }
 
 /// Hands every fully copied table a restart left mid-walk back to its live

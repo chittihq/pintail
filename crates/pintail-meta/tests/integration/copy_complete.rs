@@ -74,6 +74,86 @@ fn the_marker_follows_the_copy_not_the_state() {
 }
 
 #[test]
+fn a_retired_table_that_is_copied_again_is_no_longer_retired() {
+    let (_directory, store) = store_with_database();
+    let row = |name: &str| {
+        let mut tables = store.tables("db-1").expect("tables").into_iter();
+        tables.find(|table| table.name == name).expect("tracked")
+    };
+    for name in ["resynced", "in_full"] {
+        store
+            .upsert_snapshot_table("db-1", name, Some("[\"id\"]"), Some("[\"id\"]"))
+            .expect("register");
+        store
+            .complete_snapshot_table("db-1", name)
+            .expect("its first copy");
+        store
+            .mark_table_orphaned("db-1", name, pintail_meta::SOURCE_LACKS_TABLE, "now")
+            .expect("retire");
+        assert!(row(name).orphaned_at.is_some());
+    }
+
+    store
+        .begin_table_resnapshot("db-1", "resynced")
+        .expect("an operator's resync");
+    assert_eq!(row("resynced").orphaned_at, None);
+
+    store
+        .begin_resnapshot("db-1", "2026-09-05T01:00:00Z")
+        .expect("a full copy");
+    assert!(
+        row("in_full").orphaned_at.is_some(),
+        "not one the copy did not reach"
+    );
+    store
+        .upsert_snapshot_table("db-1", "in_full", Some("[\"id\"]"), Some("[\"id\"]"))
+        .expect("which has it");
+    let copied = row("in_full");
+    assert_eq!((copied.orphaned_at, copied.last_error), (None, None));
+}
+
+/// What a release that left the mark in place stored: followed again at the
+/// next start, while a table that is retired and nothing else stays so.
+#[test]
+fn a_table_that_reads_as_live_and_is_marked_retired_is_owed_a_copy() {
+    let (directory, store) = store_with_database();
+    for name in ["live", "gone", "fine"] {
+        store
+            .upsert_snapshot_table("db-1", name, Some("[\"id\"]"), Some("[\"id\"]"))
+            .expect("register");
+        store
+            .finish_table_resnapshot("db-1", name, "streaming")
+            .expect("copied");
+    }
+    store
+        .mark_table_orphaned("db-1", "gone", "DROP TABLE gone", "now")
+        .expect("retire");
+    rusqlite::Connection::open(directory.path().join("pintail-meta.db"))
+        .expect("open")
+        .execute(
+            "UPDATE tables SET orphaned_at = 'then' WHERE name = 'live'",
+            [],
+        )
+        .expect("as it was left");
+
+    let missed = store.follow_live_tables_marked_retired("missed changes");
+    assert_eq!(
+        missed.expect("sweep"),
+        [("db-1".to_owned(), "live".to_owned())]
+    );
+    assert_eq!(
+        table_state(&store, "live"),
+        ("needs_resync".to_owned(), false)
+    );
+    let owed = store.tables_needing_auto_resync("db-1").expect("owed");
+    assert!(owed.into_iter().eq(["live"]));
+    assert_eq!(table_state(&store, "gone").0, "excluded");
+    assert_eq!(table_state(&store, "fine").0, "streaming");
+    let again = store.follow_live_tables_marked_retired("missed changes");
+    assert!(again.expect("sweep").is_empty(), "once");
+}
+
+#[test]
 fn a_restart_hands_complete_tables_back_and_copies_only_the_rest() {
     let (_directory, mut store) = store_with_database();
     for name in ["activity_log", "orders", "payment", "users"] {

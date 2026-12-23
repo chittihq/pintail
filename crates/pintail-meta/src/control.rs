@@ -1415,6 +1415,34 @@ impl MetaStore {
         Ok(interrupted)
     }
 
+    /// Owes a copy to every table that is marked as retired and yet reads as
+    /// live. An earlier release left a retired table so when it copied it
+    /// again: the stream passed over its changes from then on, and nothing
+    /// said so. Its rows are whole but old, and stay readable until the copy.
+    /// Returns the tables, for the boot log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sweep cannot be persisted.
+    pub fn follow_live_tables_marked_retired(&self, reason: &str) -> Result<Vec<(String, String)>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "UPDATE tables SET orphaned_at = NULL, \
+                   last_error = CASE WHEN state = 'needs_resync' \
+                     THEN COALESCE(last_error, ?1) ELSE ?1 END, \
+                   copy_complete = 0, state = 'needs_resync' \
+                 WHERE orphaned_at IS NOT NULL AND state != 'excluded' \
+                 RETURNING db_id, name",
+            )
+            .context("failed to prepare the sweep of retired tables")?;
+        statement
+            .query_map([reason], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("failed to follow retired tables again")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to decode retired tables")
+    }
+
     /// Databases a dead process left mid-snapshot. No job survives a
     /// restart, so a database still in 'snapshotting' at boot has no copy
     /// running - and the supervisor will not schedule it either, because

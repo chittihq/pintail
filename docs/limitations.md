@@ -1103,10 +1103,7 @@ stays readable as a list of things to fix.
   at the source, because it was dropped or because a grant was missing, is
   retired: it keeps its last rows, and the database can read as caught up. If
   it is back without a `CREATE TABLE` or `RENAME TABLE` in the log, nothing
-  follows it again. A resync of it, or a forced snapshot, copies its rows and
-  shows it as `streaming`, but later changes are still not applied. To have it
-  followed again, rename it away and back at the source, or remove the
-  database from Pintail and add it again.
+  follows it again by itself. A resync of it, or a forced snapshot, does.
 - A per-table pause applies from the next supervisor cycle, not the
   instant the request is answered; a row event already in the cycle's
   batch still lands. Changes skipped while a table is paused are not

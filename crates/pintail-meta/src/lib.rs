@@ -1191,7 +1191,8 @@ impl MetaStore {
         Ok(())
     }
 
-    /// Registers a table before its snapshot chunks are journaled.
+    /// Registers a table before its snapshot chunks are journaled. One that
+    /// was retired is followed again: the source has it, and it is copied.
     ///
     /// # Errors
     ///
@@ -1216,6 +1217,9 @@ impl MetaStore {
                    END, \
                    copy_pending = CASE WHEN tables.state IN ('streaming', 'polling') \
                      THEN tables.copy_pending ELSE 1 END, \
+                   last_error = CASE WHEN tables.orphaned_at IS NULL \
+                     THEN tables.last_error END, \
+                   orphaned_at = NULL, \
                    pk_json = excluded.pk_json, \
                    sort_key_json = excluded.sort_key_json",
                 (database_id, table_name, pk_json, sort_key_json),
@@ -2405,10 +2409,12 @@ impl MetaStore {
         // name case-insensitively, so a name that differs only in case
         // reached here, updated zero rows, and left the table flagged
         // needs_resync while the snapshot itself ran and reported success.
+        // A retired table that is copied is followed again: left retired, it
+        // read as streaming once copied, and the stream passed it over.
         let changed = transaction
             .execute(
                 "UPDATE tables SET state = 'snapshotting', rows_synced = 0, \
-                   last_error = NULL, copy_complete = 0, copy_pending = 1 \
+                   last_error = NULL, orphaned_at = NULL, copy_complete = 0, copy_pending = 1 \
                  WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
                 (database_id, table_name),
             )
