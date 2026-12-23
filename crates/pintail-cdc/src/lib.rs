@@ -146,6 +146,7 @@ impl CdcTarget {
                 source.name
             )));
         }
+        store.check_key_order(&key_column_ids(&source))?;
         if history.is_empty() {
             freeze_first_generation(&mut metadata, database_id, &source)?;
         }
@@ -169,6 +170,23 @@ impl CdcTarget {
     pub fn into_store(self) -> TableStore {
         self.store
     }
+}
+
+/// The IDs of a table's key columns, in the key's order.
+#[must_use]
+pub fn key_column_ids(source: &SourceTable) -> Vec<u32> {
+    source
+        .key
+        .columns
+        .iter()
+        .filter_map(|name| {
+            source
+                .columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(name))
+                .map(|column| column.id)
+        })
+        .collect()
 }
 
 /// Flushes the tables holding the most unflushed rows until all of them

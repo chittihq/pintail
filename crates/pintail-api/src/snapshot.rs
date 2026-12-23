@@ -1456,6 +1456,19 @@ pub(crate) fn open_tracked_store(
         }
         other => other,
     };
+    // A copy empties the store first, so only a reconcile meets its rows.
+    if copy.is_none()
+        && let Ok(store) = &opened
+    {
+        store
+            .check_key_order(&pintail_cdc::key_column_ids(source))
+            .map_err(|error| {
+                format!(
+                    "{}: {error}. Resync the table instead of reconciling it.",
+                    source.name
+                )
+            })?;
+    }
     // The copy about to run fills this shape; recording it as the first
     // generation keeps a later re-probe from redefining it (see
     // `freeze_first_generation`).

@@ -1096,9 +1096,8 @@ stays readable as a list of things to fix.
 - A table that is dropped and made again with another key, or is given
   another key, further on in the log than the stream has read, is taken by
   its new key from the next probe on. Until the stream has read the
-  statements it can refuse queries, or be copied an extra time; with the same
-  key columns in another order it opens, and changes from before that can add
-  a second version of a row. The copy those statements lead to ends either.
+  statements it can refuse queries, or be copied an extra time. The copy those
+  statements lead to ends either.
 - Two probes that read the source at the same time cannot be put in order.
   When a table was given another key, foreign key or engine between the two
   readings, the one that began later counts, though it may have read the table
@@ -1107,11 +1106,12 @@ stays readable as a list of things to fix.
   probe.
 - Under polling, a dropped table that a probe had missed stays listed until
   the next probe when the poll that finds it gone fails at another table.
-- A table without a primary key whose `UNIQUE` key gets the same columns in
-  another order does not get such a copy when a probe was taken before the
-  stream read the `ALTER`. An update then adds a second version of a row and a
-  delete misses its row, while the table reads `streaming` and the database as
-  caught up. A resync of the table puts it right.
+- A table whose key got the same columns in another order is told from its
+  rows and copied again when it is opened next. Eight rows at most are looked
+  at, the first and last of the table and of its oldest and newest files: a
+  table where each of those holds the same value in the key's columns opens
+  under the new order, and a change to another row can add a second version of
+  it. A resync of the table puts it right.
 - When the purged part of a log made a table again with another key, or gave
   it one, the automatic recovery fails; a full copy of the database follows by
   itself.

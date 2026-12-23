@@ -17,6 +17,7 @@ mod suite {
     mod flush;
     mod ingest;
     mod key_modes;
+    mod key_order;
     mod native_units;
     mod partitioned_scan;
     mod polling_noop;

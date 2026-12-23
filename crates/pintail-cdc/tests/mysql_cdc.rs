@@ -1726,6 +1726,57 @@ async fn a_table_made_again_with_its_key_reordered_is_followed_by_the_new_key() 
     pool.disconnect().await.expect("disconnect");
 }
 
+/// A probe stored ahead of the stream lists the key as it is at the source by
+/// now, over rows stored by the order it had: a table whose key was only
+/// reordered does not open by the new one, and opens by its own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_does_not_open_by_a_key_order_its_rows_are_not_stored_in() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (pool, report, targets) = streamed(
+        &mysql,
+        workspace.path(),
+        "CREATE TABLE parts (tenant INT, id INT, v INT, PRIMARY KEY (tenant, id));\
+         INSERT INTO parts VALUES (1, 7, 1), (2, 2, 1);\
+         CREATE TABLE codes (kind VARCHAR(8) NOT NULL, code DECIMAL(6,2) NOT NULL, v INT,\
+           UNIQUE KEY (kind, code));\
+         INSERT INTO codes VALUES ('a', 1.50, 1);",
+    )
+    .await;
+    drop(targets);
+    mysql
+        .query_batch(
+            "ALTER TABLE parts DROP PRIMARY KEY, ADD PRIMARY KEY (id, tenant);\
+             ALTER TABLE codes DROP INDEX kind, ADD UNIQUE KEY (code, kind);",
+        )
+        .expect("reorder the keys");
+    let ahead = probe(&pool, "app").await.expect("probe");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    for (report, opens) in [(&report, true), (&ahead, false), (&report, true)] {
+        for table in ["parts", "codes"] {
+            let source = find(report, table).clone();
+            let directory =
+                pintail_store::table_directory(&workspace.path().join("auto-created"), table);
+            let options = StoreOptions::default();
+            let opened =
+                CdcTarget::open_tracked(&metadata_path, DATABASE_ID, source, directory, options);
+            match opened {
+                Ok(_) => assert!(
+                    opens,
+                    "{table} opened by {:?}",
+                    find(report, table).key.columns
+                ),
+                Err(error) => {
+                    assert!(!opens, "{table}: {error}");
+                    assert!(error.to_string().contains("in another order"), "{error}");
+                }
+            }
+        }
+    }
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn find<'a>(report: &'a ProbeReport, name: &str) -> &'a pintail_probe::SourceTable {
     let mut tables = report.tables.iter();
     tables.find(|table| table.name == name).expect(name)

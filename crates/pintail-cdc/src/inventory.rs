@@ -184,9 +184,8 @@ fn mark_missed(table: &mut SourceTable) {
 /// - The probe shows it with another key: taken as shown, though the rows are
 ///   stored by the old one until the stream has read the DROP and the CREATE.
 ///   Nothing here tells that table from one the stream has just copied by the
-///   new key, and the key of a dropped table over the rows of a new one can
-///   go unnoticed: its columns in another order open without a word. A table
-///   that does not open is loud, and copied again.
+///   new key. By another key a table does not open, one with the same columns
+///   in another order included, which is loud, and it is copied again.
 /// - The probe shows other foreign keys, or another engine: taken as shown.
 ///   No statement the stream applies brings either, so the entry reached
 ///   would never learn of one that was added.

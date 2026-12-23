@@ -1,3 +1,4 @@
+mod key_order;
 #[cfg(test)]
 mod key_shape_tests;
 mod layer;
