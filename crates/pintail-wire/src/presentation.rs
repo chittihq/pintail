@@ -652,8 +652,16 @@ fn expression(
                     WindowFunction::Aggregate(value) => {
                         column = aggregate(value, query, catalog, facts);
                         column.colflags.set(ColumnFlags::BINARY_FLAG, false);
+                        if let (
+                            AggregateFunction::Minimum | AggregateFunction::Maximum,
+                            Some(expr),
+                        ) = (value.function, &value.expr)
+                        {
+                            stored_integer(&mut column, expr);
+                        }
                     }
                     WindowFunction::Offset { expr, .. } | WindowFunction::Extreme { expr, .. } => {
+                        let mut given = &**expr;
                         column = expression(expr, query, catalog, facts);
                         let flags = column.colflags.bits() & (32 | 128);
                         set_flags(&mut column, flags);
@@ -665,24 +673,26 @@ fn expression(
                             column
                                 .colflags
                                 .set(ColumnFlags::NOT_NULL_FLAG, !default.nullable);
-                            // The default is a value of the column too, and
-                            // the rows are stored to answer the window.
+                            // The default is a value of the column too.
                             let other = expression(default, query, catalog, facts);
-                            if !is_null_literal(default)
-                                && integer(&column)
-                                && integer(&other)
-                                && !matches!(default.kind, BoundExprKind::Column(_))
-                            {
-                                let ints = (
-                                    int_rank(expr, query, catalog, facts),
-                                    int_rank(default, query, catalog, facts),
-                                );
+                            let ints = (
+                                int_rank(expr, query, catalog, facts),
+                                int_rank(default, query, catalog, facts),
+                            );
+                            let written = !is_null_literal(default);
+                            if written && integer(&column) && integer(&other) {
                                 hold_both(&mut column, &other, ints);
-                                if stored_as_int(&column, default) {
-                                    column.coltype = ColumnType::MysqlTypeLong;
-                                }
+                                given = default;
+                            } else if written
+                                && matches!(expr.data_type, Some(DataType::Decimal { .. }))
+                            {
+                                let nullable = default.nullable;
+                                unite(&mut column, &other, ints, expr.data_type);
+                                column.colflags.set(ColumnFlags::NOT_NULL_FLAG, !nullable);
                             }
                         }
+                        // The rows are stored to answer the window.
+                        stored_integer(&mut column, given);
                         if column.coltype == ColumnType::MysqlTypeString {
                             column.coltype = ColumnType::MysqlTypeVarString;
                         }
@@ -1317,6 +1327,17 @@ fn stored_as_int(column: &Column, expr: &BoundExpr) -> bool {
     integer(column) && column.column_length.saturating_add(sign) <= STORED_INT_DIGITS
 }
 
+/// Declares the integer `column` as `MySQL` declares a value it stores in
+/// the rows of a window: an INT where its digits fit one, whatever `expr`
+/// was, and a BIGINT otherwise.
+fn stored_integer(column: &mut Column, expr: &BoundExpr) {
+    if stored_as_int(column, expr) || column.coltype == ColumnType::MysqlTypeYear {
+        column.coltype = ColumnType::MysqlTypeLong;
+    } else if integer(column) {
+        column.coltype = ColumnType::MysqlTypeLonglong;
+    }
+}
+
 /// The grouping key `expr` reads, as a slot of either spelling.
 fn key_of<'a>(expr: &BoundExpr, query: &'a BoundQuery) -> Option<&'a BoundExpr> {
     match &expr.kind {
@@ -1895,6 +1916,14 @@ mod tests {
             ("u24", DataType::UInt32, "mediumint unsigned"),
             ("old_u32", DataType::UInt32, "int(8) unsigned"),
             ("old_s64", DataType::Int64, "bigint(10)"),
+            (
+                "n",
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                "decimal(10,2)",
+            ),
             ("u32", DataType::UInt32, "int unsigned"),
             ("u64", DataType::UInt64, "bigint unsigned"),
             ("y", DataType::Year, "year"),
@@ -2073,6 +2102,34 @@ mod tests {
                 (ColumnType::MysqlTypeLong, false),
                 "{sql}"
             );
+        }
+    }
+
+    /// `MySQL` stores the rows a window answers over, a short integer as an
+    /// INT and any other as a BIGINT, and the default is one of the values.
+    #[test]
+    fn a_window_declares_its_default_too() {
+        use ColumnType::{
+            MysqlTypeLong as Int, MysqlTypeLonglong as Big, MysqlTypeNewdecimal as Dec,
+        };
+        for (call, expected) in [
+            ("LAG(s8)", (Int, false)),
+            ("LAG(y)", (Int, true)),
+            ("LAG(s32)", (Big, false)),
+            ("FIRST_VALUE(u32)", (Big, true)),
+            ("MAX(s8)", (Int, false)),
+            ("MIN(s32)", (Big, false)),
+            ("LAG(s8, 1, s8)", (Int, false)),
+            ("LAG(s8, 1, s64)", (Big, false)),
+            ("LEAD(u8, 1, u64)", (Big, true)),
+            ("LAG(s8, 1, u64)", (Dec, false)),
+            ("LAG(s32, 1, 1.5)", (Dec, false)),
+            ("LAG(u8, 1, n)", (Dec, false)),
+            ("LAG(n, 1, s64)", (Dec, false)),
+        ] {
+            let sql = format!("SELECT {call} OVER (ORDER BY id) FROM widths");
+            let (coltype, unsigned, _) = declared(&sql)[0];
+            assert_eq!((coltype, unsigned), expected, "{sql}");
         }
     }
 
