@@ -44,7 +44,7 @@ export const boundaryScenarios = [
     await ctx.converge('before-neutral-mutation')
     const before = await ctx.rows('SELECT COUNT(*),MAX(updated_at) FROM accounts')
     const replacement = Array.from({ length: 500 }, (_, i) => `(${50000+i},'new',2.00,'2030-01-01')`)
-    ctx.proxy!.holdOnQuery(/FROM .*`accounts` WHERE \(\(`updated_at` > \?\) OR .*LIMIT 10000/i)
+    ctx.proxy!.holdOnQuery(/FROM .*`accounts` WHERE \(\(`updated_at` = \? AND .*LIMIT \?/i)
     await until('second polling page held at the source',async()=>!!ctx.proxy!.heldQuery)
     ctx.check('neutral:mutation-during-pagination',true,ctx.proxy!.heldQuery)
     try {

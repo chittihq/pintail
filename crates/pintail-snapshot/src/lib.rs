@@ -29,7 +29,7 @@ use std::{
 
 use chrono::Utc;
 use mysql_async::{
-    IsolationLevel, Params, Pool, Row, Transaction, TxOpts, Value as MysqlValue, prelude::Queryable,
+    IsolationLevel, Pool, Row, Transaction, TxOpts, Value as MysqlValue, prelude::Queryable,
 };
 use pintail_meta::{CopyMark, MetaStore, SnapshotChunkStatus, SnapshotFence, SourceMark};
 use pintail_probe::{ProbeReport, SourceColumn, SourceFlavor, SourceTable};
@@ -39,7 +39,7 @@ use serde::Serialize;
 use serde_json::json;
 use thiserror::Error;
 
-pub use crate::seek::seek_condition;
+pub use crate::seek::{Seek, Walk};
 
 /// Runtime controls for one database snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1077,7 +1077,8 @@ async fn snapshot_table(
         .columns
         .iter()
         .map(|column| quote_identifier(&column.name))
-        .collect::<Vec<_>>();
+        .collect::<Vec<_>>()
+        .join(", ");
     let qualified_table = format!(
         "{}.{}",
         quote_identifier(source_database),
@@ -1102,14 +1103,13 @@ async fn snapshot_table(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let order_by = target
-        .source
-        .key
-        .columns
-        .iter()
-        .map(|column| quote_identifier(column))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let source = target.source.clone();
+    let walk = Walk::new(
+        key_indices
+            .iter()
+            .map(|index| &source.columns[*index])
+            .collect(),
+    );
     let ordered = !holds_other_numbers(transaction, &target.source, &qualified_table).await?;
     let started = Instant::now();
     let mut page = 0_usize;
@@ -1132,38 +1132,27 @@ async fn snapshot_table(
             }
             continue;
         }
-        let mut parameters = Vec::new();
-        let sql = if key_indices.is_empty() {
-            let offset = page.saturating_mul(options.chunk_rows);
-            parameters.push(MysqlValue::UInt(options.chunk_rows as u64));
-            parameters.push(MysqlValue::UInt(offset as u64));
-            format!(
-                "SELECT {} FROM {qualified_table} LIMIT ? OFFSET ?",
-                columns.join(", ")
-            )
-        } else if let Some(cursor) = &cursor {
-            let key = key_indices
-                .iter()
-                .map(|index| &target.source.columns[*index])
-                .collect::<Vec<_>>();
-            let (after, values) = seek_condition(&key, cursor);
-            parameters = values;
-            parameters.push(MysqlValue::UInt(options.chunk_rows as u64));
-            format!(
-                "SELECT {} FROM {qualified_table} WHERE {after} ORDER BY {order_by} LIMIT ?",
-                columns.join(", ")
-            )
-        } else {
-            parameters.push(MysqlValue::UInt(options.chunk_rows as u64));
-            format!(
-                "SELECT {} FROM {qualified_table} ORDER BY {order_by} LIMIT ?",
-                columns.join(", ")
-            )
-        };
         let fetch_started = Instant::now();
-        let rows: Vec<Row> = transaction
-            .exec(sql, Params::Positional(parameters))
-            .await?;
+        let rows: Vec<Row> = if key_indices.is_empty() {
+            let offset = page.saturating_mul(options.chunk_rows);
+            transaction
+                .exec(
+                    format!("SELECT {columns} FROM {qualified_table} LIMIT ? OFFSET ?"),
+                    (options.chunk_rows as u64, offset as u64),
+                )
+                .await?
+        } else {
+            let last = cursor.as_deref();
+            walk.page(
+                transaction,
+                &columns,
+                &qualified_table,
+                last,
+                None,
+                options.chunk_rows,
+            )
+            .await?
+        };
         let fetch_ms = fetch_started.elapsed().as_millis();
         let row_offset = page.saturating_mul(options.chunk_rows);
         // `None` when the bound cannot be trusted to order the store's keys
@@ -1199,20 +1188,7 @@ async fn snapshot_table(
             None
         } else {
             let last = rows.last().expect("non-empty source chunk");
-            Some(
-                key_indices
-                    .iter()
-                    .map(|index| {
-                        last.as_ref(*index)
-                            .cloned()
-                            .ok_or_else(|| SnapshotError::TypeMapping {
-                                table: target.source.name.clone(),
-                                column: target.source.columns[*index].name.clone(),
-                                reason: "source row is missing a key value".to_owned(),
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
+            Some(walk.place(last, &key_indices, source.columns.len()))
         };
         if !completed.contains_key(&chunk_id) {
             let chunk_reserved = reserve_snapshot_chunk(newly_completed, options.max_new_chunks)?;
@@ -1560,7 +1536,8 @@ fn convert_row(
     row: Row,
     append_row_id: u64,
 ) -> Result<StoredRow, SnapshotError> {
-    if row.len() != table.columns.len() {
+    // A walk's numbers come after the columns.
+    if row.len() < table.columns.len() {
         return Err(SnapshotError::TypeMapping {
             table: table.name.clone(),
             column: "<row>".to_owned(),

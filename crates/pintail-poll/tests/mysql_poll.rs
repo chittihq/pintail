@@ -1361,16 +1361,29 @@ async fn other_numbers_in_a_boolean_key_are_compared_and_kept() {
     pool.disconnect().await.expect("disconnect");
 }
 
-/// Tables whose key the source sorts by a number and gives as something else.
-const SORTED_BY_NUMBER: &str = "\
+/// Tables whose key the source sorts by a number and gives as something else,
+/// and how each is shown. An invalid ENUM value is the number 0 and reads as
+/// nothing, as a declared empty label does; a SET has both without a mode.
+const SORTED_BY_NUMBER: &str = "SET sql_mode = '';\
     CREATE TABLE ranked (k ENUM('z','b','a','m','c'), l INT, PRIMARY KEY (k, l));\
     INSERT INTO ranked SELECT ELT(1 + n DIV 3, 'a', 'b', 'c', 'm', 'z'), n FROM \
       (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 15) AS d;\
-    CREATE TABLE picked (k SET('y','x','w') PRIMARY KEY, l INT);\
-    INSERT INTO picked SELECT n, n FROM \
-      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 8) AS d;\
-    CREATE TABLE switched (k BIT(12) PRIMARY KEY, l INT);\
-    INSERT INTO switched VALUES (1,1),(2,2),(5,5),(48,48),(49,49),(50,50),(258,258),(4000,4000);";
+    CREATE TABLE blank (k ENUM('z','','a'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO blank SELECT n DIV 5, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 20) AS d;\
+    CREATE TABLE unnamed (k ENUM('z','a'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO unnamed SELECT n DIV 5, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 15) AS d;\
+    CREATE TABLE picked (k SET('y','x','w'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO picked SELECT n DIV 3, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 24) AS d;\
+    CREATE TABLE holed (k SET('y','','x'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO holed SELECT n DIV 3, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 24) AS d;\
+    CREATE TABLE switched (k BIT(64) PRIMARY KEY, l INT);\
+    INSERT INTO switched VALUES (0,0),(1,1),(2,2),(5,5),(48,48),(49,49),(50,50),(258,258),\
+      (9223372036854775808,8),(9223372036854775809,9),(18446744073709551615,15);";
+const SORTED_NAMES: [&str; 6] = ["blank", "holed", "picked", "ranked", "switched", "unnamed"];
 
 /// Every page of a comparison begins where the source's own order goes on: a
 /// table under an ENUM, a SET or a BIT is read whole, and none of its rows is
@@ -1393,7 +1406,7 @@ async fn keys_the_source_sorts_by_number_are_compared_whole() {
     metadata
         .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
         .expect("register the source");
-    let names = ["picked", "ranked", "switched"];
+    let names = SORTED_NAMES;
     let mut wrong = Vec::new();
     for streamed in [true, false] {
         let directory = workspace.path().join(streamed.to_string());
@@ -1431,12 +1444,36 @@ async fn keys_the_source_sorts_by_number_are_compared_whole() {
             .await
             .unwrap_or_else(|_| panic!("streamed={streamed}: did not end"));
         for name in names {
+            let k = if name == "switched" { "k + 0" } else { "k" };
             let source = mysql
-                .query_batch(&format!("SELECT COUNT(*) FROM {name};"))
+                .query_batch(&format!("SELECT CONCAT_WS('|', {k}, l) FROM {name};"))
                 .expect("source rows");
-            let held = row_count(&targets, name).to_string();
-            if held != source.trim() {
-                wrong.push(format!("streamed={streamed} {name}: {held} of {source}"));
+            let mut source = source.lines().map(str::to_owned).collect::<Vec<_>>();
+            source.sort();
+            let held = shown(&targets, name);
+            if held != source {
+                wrong.push(format!(
+                    "streamed={streamed} {name}: {held:?} of {source:?}"
+                ));
+            }
+        }
+        // And once more, over rows that are there already.
+        if !streamed {
+            let again = run_poll_cycle(
+                &pool,
+                &metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                options(true),
+            )
+            .await
+            .expect("poll");
+            for name in names {
+                let outcome = outcome(&again, name);
+                if (outcome.ingested, outcome.tombstones) != (0, 0) {
+                    wrong.push(format!("{name}: {outcome:?} over an unchanged source"));
+                }
             }
         }
     }
@@ -1538,6 +1575,128 @@ async fn rows_updated_between_two_cursor_pages_hide_no_other() {
         (ROWS, 0),
         "after {rounds} changes while the pages were read"
     );
+    pool.disconnect().await.expect("disconnect");
+}
+
+/// The rows the source's handlers have read so far.
+fn rows_read(mysql: &MysqlContainer) -> u64 {
+    mysql
+        .query_batch(
+            "SELECT SUM(VARIABLE_VALUE) FROM performance_schema.global_status \
+             WHERE VARIABLE_NAME IN ('Handler_read_next', 'Handler_read_rnd_next', 'Handler_read_first');",
+        )
+        .expect("status")
+        .trim()
+        .parse()
+        .expect("a number")
+}
+
+/// A walk by an ENUM, a SET or a BIT finds the next page by a range: its cost
+/// grows with the table and the values in it, not with the pages before.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_walk_by_a_number_does_not_read_the_pages_before_again() {
+    const ROWS: u64 = 60_000;
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(&format!(
+            "SET SESSION cte_max_recursion_depth = 100000;\
+             CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE ranked (k ENUM('z','b','a','m') NOT NULL, id INT, PRIMARY KEY (k, id));\
+             INSERT INTO ranked WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < {ROWS})\
+               SELECT 1 + n % 4, n FROM d;\
+             CREATE TABLE picked (k SET('y','x') NOT NULL, id INT, PRIMARY KEY (k, id));\
+             INSERT INTO picked SELECT id % 4, id FROM ranked;\
+             CREATE TABLE switched (k BIT(12) NOT NULL, id INT, PRIMARY KEY (k, id));\
+             INSERT INTO switched SELECT id % 4096, id FROM ranked;"
+        ))
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let mut read = Vec::new();
+    for name in ["ranked", "picked", "switched"] {
+        // A copy: the walk and nothing beside it.
+        let source = report.tables.iter().find(|table| table.name == name);
+        let target = snapshot_target(source.expect("probed"), &workspace.path().join(name));
+        let before = rows_read(&mysql);
+        let copied = run_snapshot(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            vec![target],
+            SnapshotOptions {
+                workers: 1,
+                chunk_rows: 500,
+                ..SnapshotOptions::default()
+            },
+        )
+        .await
+        .expect("copy");
+        let per_row = (rows_read(&mysql) - before) / ROWS;
+        let rows = copied.targets[0].store().snapshot().scan().expect("scan");
+        assert_eq!(rows.len() as u64, ROWS, "{name}");
+        read.push((name, per_row));
+    }
+    // 120 pages; with every page read from the start, 60 rows for each one.
+    assert!(read.iter().all(|(_, per_row)| *per_row <= 6), "{read:?}");
+    pool.disconnect().await.expect("disconnect");
+}
+
+/// The labels of a key change places at the source after the probe: a
+/// reconciliation goes by the order the source has now, and ends.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn labels_reordered_since_the_probe_cost_no_row() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE ranked (k ENUM('a','b','c'), l INT, PRIMARY KEY (k, l));\
+             INSERT INTO ranked SELECT 1 + n DIV 5, n FROM \
+               (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 15) AS d;",
+        )
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let mut targets = empty_targets(&report, &metadata, workspace.path(), &["ranked"]);
+    for sql in [
+        "SELECT 1;",
+        "ALTER TABLE ranked MODIFY k ENUM('c','b','a') NOT NULL; DELETE FROM ranked WHERE l = 7;",
+    ] {
+        mysql.query_batch(sql).expect(sql);
+        let cycle = run_poll_cycle(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            options(true),
+        );
+        targets = tokio::time::timeout(std::time::Duration::from_secs(20), cycle)
+            .await
+            .expect("the cycle ends")
+            .expect("poll")
+            .targets;
+        let source = mysql
+            .query_batch("SELECT CONCAT_WS('|', k, l) FROM ranked;")
+            .expect("source rows");
+        let mut source = source.lines().map(str::to_owned).collect::<Vec<_>>();
+        source.sort();
+        assert_eq!(shown(&targets, "ranked"), source, "after {sql}");
+    }
     pool.disconnect().await.expect("disconnect");
 }
 

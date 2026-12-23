@@ -12,7 +12,8 @@ pub(crate) fn decode_row(
     version: u64,
     deleted: bool,
 ) -> Result<StoredRow, PollError> {
-    if row.len() != table.columns.len() {
+    // A walk's numbers come after the columns.
+    if row.len() < table.columns.len() {
         return Err(PollError::Decode(format!(
             "{} source row contains {} values; expected {}",
             table.name,
@@ -85,7 +86,7 @@ pub(crate) fn key_projection(table: &SourceTable) -> String {
 }
 
 pub(crate) fn decode_key(table: &SourceTable, row: Row) -> Result<PrimaryKey, PollError> {
-    if row.len() != table.key.columns.len() {
+    if row.len() < table.key.columns.len() {
         return Err(PollError::Decode(format!(
             "{} source key contains {} values; expected {}",
             table.name,

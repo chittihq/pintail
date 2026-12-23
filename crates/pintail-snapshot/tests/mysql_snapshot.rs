@@ -659,16 +659,28 @@ async fn other_numbers_in_a_boolean_key_are_copied() {
     }
 }
 
-/// Tables whose key the source sorts by a number and gives as something else.
-const SORTED_BY_NUMBER: &str = "\
+/// Tables whose key the source sorts by a number and gives as something else,
+/// and how each is shown. An invalid ENUM value is the number 0 and reads as
+/// nothing, as a declared empty label does; a SET has both without a mode.
+const SORTED_BY_NUMBER: &str = "SET sql_mode = '';\
     CREATE TABLE ranked (k ENUM('z','b','a','m','c'), l INT, PRIMARY KEY (k, l));\
     INSERT INTO ranked SELECT ELT(1 + n DIV 3, 'a', 'b', 'c', 'm', 'z'), n FROM \
       (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 15) AS d;\
-    CREATE TABLE picked (k SET('y','x','w') PRIMARY KEY, l INT);\
-    INSERT INTO picked SELECT n, n FROM \
-      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 8) AS d;\
-    CREATE TABLE switched (k BIT(12) PRIMARY KEY, l INT);\
-    INSERT INTO switched VALUES (1,1),(2,2),(5,5),(48,48),(49,49),(50,50),(258,258),(4000,4000);";
+    CREATE TABLE blank (k ENUM('z','','a'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO blank SELECT n DIV 5, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 20) AS d;\
+    CREATE TABLE unnamed (k ENUM('z','a'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO unnamed SELECT n DIV 5, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 15) AS d;\
+    CREATE TABLE picked (k SET('y','x','w'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO picked SELECT n DIV 3, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 24) AS d;\
+    CREATE TABLE holed (k SET('y','','x'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO holed SELECT n DIV 3, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 24) AS d;\
+    CREATE TABLE switched (k BIT(64) PRIMARY KEY, l INT);\
+    INSERT INTO switched VALUES (0,0),(1,1),(2,2),(5,5),(48,48),(49,49),(50,50),(258,258),\
+      (9223372036854775808,8),(9223372036854775809,9),(18446744073709551615,15);";
 
 /// Every page of a copy begins where the source's own order goes on: a table
 /// under an ENUM, a SET or a BIT is copied whole.
@@ -704,15 +716,39 @@ async fn keys_the_source_sorts_by_number_are_copied_whole() {
                 ..SnapshotOptions::default()
             },
         );
+        let k = if source.name == "switched" {
+            "k + 0"
+        } else {
+            "k"
+        };
         let expected = mysql
-            .query_batch(&format!("SELECT COUNT(*) FROM {};", source.name))
+            .query_batch(&format!(
+                "SELECT CONCAT_WS('|', {k}, l) FROM {};",
+                source.name
+            ))
             .expect("source rows");
+        let mut expected = expected.lines().map(str::to_owned).collect::<Vec<_>>();
+        expected.sort();
         match tokio::time::timeout(Duration::from_secs(20), copy).await {
             Ok(copied) => {
                 let copied = copied.expect("copy");
                 let rows = copied.targets[0].store().snapshot().scan().expect("scan");
-                if rows.len().to_string() != expected.trim() {
-                    wrong.push(format!("{}: {} of {expected}", source.name, rows.len()));
+                let mut rows = rows
+                    .iter()
+                    .map(|row| {
+                        let [k, Value::Int64(l)] = row.values() else {
+                            panic!("{row:?}");
+                        };
+                        match k {
+                            Value::Utf8(k) => format!("{k}|{l}"),
+                            Value::UInt64(k) => format!("{k}|{l}"),
+                            other => panic!("{other:?}"),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                rows.sort();
+                if rows != expected {
+                    wrong.push(format!("{}: {rows:?} of {expected:?}", source.name));
                 }
             }
             Err(_) => wrong.push(format!("{}: the copy did not end", source.name)),

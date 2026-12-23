@@ -24,7 +24,7 @@ use pintail_meta::{
     PollStateUpdate, SOURCE_LACKS_TABLE,
 };
 use pintail_probe::{ProbeReport, SourceColumn, SourceTable};
-use pintail_snapshot::{SnapshotError, seek_condition};
+use pintail_snapshot::{SnapshotError, Walk};
 use pintail_store::{StoreError, TableStore};
 use pintail_types::{
     KeyMode, PrimaryKey, SchemaError, StoredRow, Value, in_any_case, same_in_any_case,
@@ -809,7 +809,7 @@ async fn repair_candidates(
             .filter(|key| !present.contains_key(key))
             .collect::<Vec<_>>();
         present.extend(
-            rows_with_other_numbers(
+            rows_read_alike(
                 connection,
                 source_database,
                 &target.source,
@@ -1034,15 +1034,40 @@ async fn holds_other_numbers(
     Ok(found.is_some())
 }
 
-/// Keys looked up at once by [`rows_with_other_numbers`]: up to 254 source
-/// rows can answer to each.
-const OTHER_NUMBER_BATCH: usize = 500;
+/// The part `column` has in a key that the source holds under more than one
+/// value: `None` where there is no such, or the condition under which a row
+/// has one that a lookup by the replica's does not find.
+///
+/// A `TINYINT(1)` holds other numbers than 1 that are true, an ENUM the
+/// number 0 beside an empty label, and a SET with an empty member values that
+/// read as one without it.
+fn read_alike_condition(column: &SourceColumn, part: &pintail_types::KeyPart) -> Option<String> {
+    use pintail_types::KeyPart;
+    let name = quote_identifier(&column.name);
+    if column.pintail_type == pintail_types::DataType::Boolean {
+        return (*part != KeyPart::UInt64(0)).then(|| format!("({name} < 0 OR {name} > 1)"));
+    }
+    let number = format!("CAST({name} AS UNSIGNED)");
+    match column.mysql_data_type.to_ascii_lowercase().as_str() {
+        "enum" => matches!(part, KeyPart::Utf8(label) if label.is_empty())
+            .then(|| format!("{number} = 0")),
+        "set" => pintail_types::declaration_labels(&column.mysql_column_type, "set")?
+            .iter()
+            .position(String::is_empty)
+            .map(|place| format!("({number} & {}) <> 0", 1_u64 << place)),
+        _ => None,
+    }
+}
 
-/// The source's rows for those of `keys` that hold a true `TINYINT(1)`,
-/// where the source has another number than 1. Asked by the key's own values
-/// such a row is not found, and it is there. The last in the source's order
-/// stands where several have one key.
-async fn rows_with_other_numbers(
+/// Keys looked up at once by [`rows_read_alike`]: many source rows can answer
+/// to each.
+const READ_ALIKE_BATCH: usize = 500;
+
+/// The source's rows for those of `keys` that it holds under another value
+/// that reads the same (see [`read_alike_condition`]). Asked by the key's own
+/// parts such a row is not found, and it is there. The last in the source's
+/// order stands where several have one key.
+async fn rows_read_alike(
     connection: &mut Conn,
     database: &str,
     table: &SourceTable,
@@ -1050,60 +1075,59 @@ async fn rows_with_other_numbers(
     version: u64,
 ) -> Result<BTreeMap<PrimaryKey, StoredRow>, PollError> {
     let mut found = BTreeMap::new();
-    let Some(other_number) = other_number_condition(table) else {
-        return Ok(found);
-    };
-    let flags = flags_in_key(table);
-    let keys = keys
-        .iter()
-        .copied()
-        .filter(|key| {
-            key.parts()
-                .iter()
-                .zip(&flags)
-                .any(|(part, flag)| *flag && *part != pintail_types::KeyPart::UInt64(0))
-        })
-        .collect::<Vec<_>>();
-    let (columns, positions): (Vec<_>, Vec<_>) = flags
-        .iter()
-        .enumerate()
-        .filter(|(_, flag)| !**flag)
-        .map(|(position, _)| (table.key.columns[position].clone(), position))
-        .unzip();
-    for batch in keys.chunks(OTHER_NUMBER_BATCH) {
-        let (mut condition, mut parameters) = (format!(" WHERE {other_number}"), Vec::new());
-        if !columns.is_empty() {
-            let rest = batch
-                .iter()
-                .map(|key| {
-                    PrimaryKey::new(
-                        positions
-                            .iter()
-                            .map(|&at| key.parts()[at].clone())
-                            .collect(),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let (membership, values) = column_membership_condition(&columns, &rest);
-            condition = format!("{membership} AND {other_number}");
-            parameters = values;
+    let columns = key_columns(table)?;
+    // By which of its columns a key can be another here: the rest find it.
+    let mut kinds = BTreeMap::<Vec<Option<String>>, Vec<&PrimaryKey>>::new();
+    for key in keys {
+        let kind = columns
+            .iter()
+            .zip(key.parts())
+            .map(|(column, part)| read_alike_condition(column, part))
+            .collect::<Vec<_>>();
+        if kind.iter().any(Option::is_some) {
+            kinds.entry(kind).or_default().push(key);
         }
-        let rows = fetch_rows_page(
-            connection,
-            database,
-            table,
-            &condition,
-            parameters,
-            &poll_order(table, None),
-            usize::MAX,
-            0,
-        )
-        .await?;
-        let asked = batch.iter().copied().collect::<BTreeSet<_>>();
-        for row in rows {
-            let decoded = decode_row(table, row, 0, version, false)?;
-            if asked.contains(decoded.key()) {
-                found.insert(decoded.key().clone(), decoded);
+    }
+    for (kind, keys) in kinds {
+        let alike = kind.iter().flatten().cloned().collect::<Vec<_>>();
+        let alike = format!("({})", alike.join(" OR "));
+        let (rest, positions): (Vec<_>, Vec<_>) = columns
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| kind[*position].is_none())
+            .map(|(position, column)| (column.name.clone(), position))
+            .unzip();
+        for batch in keys.chunks(READ_ALIKE_BATCH) {
+            let (mut condition, mut parameters) = (format!(" WHERE {alike}"), Vec::new());
+            if !rest.is_empty() {
+                let parts = batch
+                    .iter()
+                    .map(|key| {
+                        let parts = positions.iter().map(|&at| key.parts()[at].clone());
+                        PrimaryKey::new(parts.collect())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (membership, values) = column_membership_condition(&rest, &parts);
+                condition = format!("{membership} AND {alike}");
+                parameters = values;
+            }
+            let rows = fetch_rows_page(
+                connection,
+                database,
+                table,
+                &condition,
+                parameters,
+                &poll_order(table),
+                usize::MAX,
+                0,
+            )
+            .await?;
+            let asked = batch.iter().copied().collect::<BTreeSet<_>>();
+            for row in rows {
+                let decoded = decode_row(table, row, 0, version, false)?;
+                if asked.contains(decoded.key()) {
+                    found.insert(decoded.key().clone(), decoded);
+                }
             }
         }
     }
@@ -1335,31 +1359,31 @@ async fn reconcile_by_lookup(
     chunk_rows: usize,
     before_repair: BeforeRepair<'_>,
 ) -> Result<(usize, usize, u64), PollError> {
-    let order = poll_order(&target.source, None);
+    let source = target.source.clone();
+    let walk = Walk::new(key_columns(&source)?);
+    let places = places_of(&source, &key_columns(&source)?);
+    let table = qualified(source_database, &source);
     let mut ingested = 0;
     let mut source_count = 0_u64;
     let mut last_key: Option<Vec<MysqlValue>> = None;
     loop {
-        let (condition, parameters) =
-            page_after(&key_columns(&target.source)?, last_key.as_deref());
-        let rows = fetch_rows_page(
-            connection,
-            source_database,
-            &target.source,
-            &condition,
-            parameters,
-            &order,
-            chunk_rows,
-            0,
-        )
-        .await?;
+        let rows = walk
+            .page(
+                connection,
+                &source_projection(&source),
+                &table,
+                last_key.as_deref(),
+                None,
+                chunk_rows,
+            )
+            .await?;
         let fetched = rows.len();
         let mut mutations = Vec::new();
         for row in rows {
             source_count = source_count
                 .checked_add(1)
                 .ok_or_else(|| PollError::Decode("source row count exceeds UInt64".to_owned()))?;
-            last_key = Some(key_as_read(&target.source, &row));
+            last_key = Some(walk.place(&row, &places, source.columns.len()));
             let decoded = decode_row(&target.source, row, source_count, version, false)?;
             if snapshot
                 .get(decoded.key())?
@@ -2017,7 +2041,7 @@ async fn sync_checksum_table(
             &target.source,
             "",
             Vec::new(),
-            &poll_order(&target.source, None),
+            &poll_order(&target.source),
             chunk_rows,
             chunk.offset,
         )
@@ -2195,14 +2219,20 @@ fn key_columns(table: &SourceTable) -> Result<Vec<&SourceColumn>, PollError> {
         .collect()
 }
 
-/// The `WHERE` clause and parameters under which a walk of a source table in
-/// the order of `columns` goes on after a row that read `last` in them, or
-/// nothing for the first page.
-fn page_after(columns: &[&SourceColumn], last: Option<&[MysqlValue]>) -> (String, Vec<MysqlValue>) {
-    last.map_or_else(Default::default, |last| {
-        let (after, parameters) = seek_condition(columns, last);
-        (format!(" WHERE {after}"), parameters)
-    })
+/// Where `columns` are in a row of `table`.
+fn places_of(table: &SourceTable, columns: &[&SourceColumn]) -> Vec<usize> {
+    columns
+        .iter()
+        .filter_map(|column| table.columns.iter().position(|other| other.id == column.id))
+        .collect()
+}
+
+fn qualified(database: &str, table: &SourceTable) -> String {
+    format!(
+        "{}.{}",
+        quote_identifier(database),
+        quote_identifier(&table.name)
+    )
 }
 
 /// The `WHERE` clause and parameters that continue a key-ordered walk of a
@@ -2339,37 +2369,70 @@ fn tombstones_absent_from(
     Ok(tombstones)
 }
 
+/// Every key the source has.
 async fn fetch_source_keys(
     connection: &mut Conn,
     database: &str,
     table: &SourceTable,
     chunk_rows: usize,
 ) -> Result<BTreeSet<PrimaryKey>, PollError> {
-    let order = poll_order(table, None);
+    let columns = key_columns(table)?;
+    let places = (0..columns.len()).collect::<Vec<_>>();
+    let walk = Walk::new(columns);
+    let from = qualified(database, table);
+    let declared = declared_order(connection, database, table, &walk).await?;
     let mut output = BTreeSet::new();
     let mut last_key: Option<Vec<MysqlValue>> = None;
     loop {
-        let (condition, parameters) = page_after(&key_columns(table)?, last_key.as_deref());
-        let sql = format!(
-            "SELECT {} FROM {}.{}{}{} LIMIT {}",
-            key_projection(table),
-            quote_identifier(database),
-            quote_identifier(&table.name),
-            condition,
-            order,
-            chunk_rows
-        );
-        let rows: Vec<Row> = connection.exec(sql, Params::Positional(parameters)).await?;
+        let select = key_projection(table);
+        let rows = walk
+            .page(
+                connection,
+                &select,
+                &from,
+                last_key.as_deref(),
+                None,
+                chunk_rows,
+            )
+            .await?;
         let fetched = rows.len();
         for row in rows {
-            last_key = Some(row.clone().unwrap());
+            last_key = Some(walk.place(&row, &places, places.len()));
             output.insert(decode_key(table, row)?);
         }
         if fetched < chunk_rows {
             break;
         }
     }
+    // A key this walk passed over is taken for one that is gone.
+    if declared != declared_order(connection, database, table, &walk).await? {
+        return Err(PollError::Decode(format!(
+            "the source changed the key of {} while it was read",
+            table.name
+        )));
+    }
     Ok(output)
+}
+
+/// How the source declares the table's columns now, where one that `walk`
+/// goes by sorts by its place in the declaration.
+async fn declared_order(
+    connection: &mut Conn,
+    database: &str,
+    table: &SourceTable,
+    walk: &Walk<'_>,
+) -> Result<Vec<String>, PollError> {
+    if walk.numbers().is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(connection
+        .exec(
+            "SELECT CONCAT(COLUMN_NAME, ' ', COLUMN_TYPE) FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE IN ('enum', 'set') \
+             ORDER BY ORDINAL_POSITION",
+            (database, &table.name),
+        )
+        .await?)
 }
 
 fn unique_collision_keys(target: &PollTarget) -> Result<BTreeSet<PrimaryKey>, PollError> {
@@ -2454,8 +2517,7 @@ async fn repair_unique_collisions(
             absent.push(key);
         }
     }
-    let present =
-        rows_with_other_numbers(connection, database, &target.source, &absent, version).await?;
+    let present = rows_read_alike(connection, database, &target.source, &absent, version).await?;
     let mut tombstones = Vec::new();
     for key in absent {
         if !present.contains_key(key)
@@ -2506,46 +2568,41 @@ async fn fetch_from_cursor(
             columns.push(key);
         }
     }
-    let places = columns
-        .iter()
-        .filter_map(|column| table.columns.iter().position(|other| other.id == column.id))
-        .collect::<Vec<_>>();
-    let order = poll_order(table, Some(cursor));
-    let mut condition = from
-        .as_ref()
-        .map(|_| format!(" WHERE {} >= ?", quote_identifier(&cursor.name)))
-        .unwrap_or_default();
-    let mut parameters = from.into_iter().collect::<Vec<_>>();
+    let places = places_of(table, &columns);
+    let walk = Walk::new(columns);
+    let select = source_projection(table);
+    let source = qualified(database, table);
+    let mut first = from.map(|from| {
+        let condition = format!("{} >= ?", quote_identifier(&cursor.name));
+        (condition, vec![from])
+    });
+    let mut last: Option<Vec<MysqlValue>> = None;
     let enough = usize::try_from(count)
         .unwrap_or(usize::MAX)
         .saturating_add(chunk_rows);
     let mut output = Vec::new();
     loop {
-        let rows = fetch_rows_page(
-            connection,
-            database,
-            table,
-            &condition,
-            std::mem::take(&mut parameters),
-            &order,
-            chunk_rows,
-            0,
-        )
-        .await?;
+        let rows = walk
+            .page(
+                connection,
+                &select,
+                &source,
+                last.as_deref(),
+                first.take(),
+                chunk_rows,
+            )
+            .await?;
         let fetched = rows.len();
         output.extend(rows);
-        let Some(last) = output.last().filter(|_| fetched == chunk_rows) else {
+        let Some(row) = output.last().filter(|_| fetched == chunk_rows) else {
             return Ok((output, None));
         };
-        let last = places
-            .iter()
-            .map(|place| last.as_ref(*place).cloned().unwrap_or(MysqlValue::NULL))
-            .collect::<Vec<_>>();
+        let place = walk.place(row, &places, table.columns.len());
         if output.len() > enough {
-            let reached = last.into_iter().next().unwrap_or(MysqlValue::NULL);
+            let reached = place.into_iter().next().unwrap_or(MysqlValue::NULL);
             return Ok((output, Some(reached.into())));
         }
-        (condition, parameters) = page_after(&columns, Some(&last));
+        last = Some(place);
     }
 }
 
@@ -2611,30 +2668,11 @@ async fn fetch_rows_page(
         .map_err(PollError::Mysql)
 }
 
-fn poll_order(table: &SourceTable, cursor: Option<&SourceColumn>) -> String {
-    let mut columns = Vec::new();
-    if let Some(cursor) = cursor {
-        columns.push(cursor.name.clone());
-    }
-    for key in &table.key.columns {
-        if !columns
-            .iter()
-            .any(|column| column.eq_ignore_ascii_case(key))
-        {
-            columns.push(key.clone());
-        }
-    }
-    if columns.is_empty() {
+fn poll_order(table: &SourceTable) -> String {
+    if table.key.columns.is_empty() {
         String::new()
     } else {
-        format!(
-            " ORDER BY {}",
-            columns
-                .iter()
-                .map(|column| quote_identifier(column))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
+        format!(" ORDER BY {}", quoted_key(table).join(","))
     }
 }
 
