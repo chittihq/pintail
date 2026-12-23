@@ -4589,7 +4589,11 @@ fn evaluate_eager_scalar_inner(
             // DOUBLE is first rendered at fifteen decimals, as MySQL does.
             // The decimals are read as 32 bits, whatever is above them
             // dropped: 4294967298 is 2.
-            let decimals = (saturating_argument(&values[1])? << 32) >> 32;
+            let decimals = match &values[1] {
+                Value::UInt64(decimals) => decimals.cast_signed(),
+                decimals => saturating_argument(decimals)?,
+            };
+            let decimals = (decimals << 32) >> 32;
             let scale = u8::try_from(decimals.clamp(0, 30)).expect("clamped to u8 range");
             let text = match &values[0] {
                 Value::Utf8(text) | Value::Enum { label: text, .. } => text.trim().to_owned(),
