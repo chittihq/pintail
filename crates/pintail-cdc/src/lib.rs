@@ -6653,9 +6653,10 @@ fn settle_paused_skips(
     Ok(())
 }
 
-/// Tables whose compaction one finished stream may start. Each merge is
-/// bounded by the store's per-pass row budget and runs on a thread of its
-/// own, so this is also how many such threads a stream leaves behind it.
+/// Tables whose compaction one finished stream may start, taken in turn.
+/// Each merge is bounded by the store's per-pass row budget and runs on a
+/// thread of its own, so this is also how many such threads a stream leaves
+/// behind it.
 const MERGES_STARTED_PER_STREAM: usize = 2;
 
 /// Segment upgrades one finished stream may start, when it started no
@@ -6663,15 +6664,152 @@ const MERGES_STARTED_PER_STREAM: usize = 2;
 /// stream's tables wait for it when they close.
 const UPGRADES_STARTED_PER_STREAM: usize = 1;
 
+/// Which tables wait for the start kept for a pile, and since when, counted
+/// in the times one was given out.
+#[derive(Default)]
+struct WaitingPiles {
+    now: u64,
+    since: HashMap<PathBuf, u64>,
+}
+
+impl WaitingPiles {
+    /// Puts the tables with a pile in the order they are asked in: by its
+    /// files, times how long the table has waited. The larger pile gets more of
+    /// the starts, and every one comes round. What one merge would take away
+    /// says nothing: a very wide table loses few files at a time, and would
+    /// wait behind narrow ones for good.
+    fn rank<'a>(
+        &mut self,
+        piles: &mut Vec<(usize, usize)>,
+        directory: impl Fn(usize) -> &'a std::path::Path,
+    ) {
+        self.now += 1;
+        piles.retain_mut(|(claim, index)| {
+            let directory = directory(*index);
+            if *claim == 0 {
+                self.since.remove(directory);
+                return false;
+            }
+            let since = *self
+                .since
+                .entry(directory.to_path_buf())
+                .or_insert(self.now - 1);
+            let waited = usize::try_from(self.now - since).unwrap_or(usize::MAX);
+            *claim = claim.saturating_mul(waited);
+            true
+        });
+        piles.sort_unstable_by(|left, right| right.cmp(left));
+    }
+
+    fn served(&mut self, directory: &std::path::Path) {
+        self.since.insert(directory.to_path_buf(), self.now);
+    }
+}
+
+fn waiting_piles() -> &'static std::sync::Mutex<WaitingPiles> {
+    static WAITING: std::sync::OnceLock<std::sync::Mutex<WaitingPiles>> =
+        std::sync::OnceLock::new();
+    WAITING.get_or_init(std::sync::Mutex::default)
+}
+
+/// When each table last had a merge started here, by its directory: a count
+/// of the merges started so far.
+fn merge_turns() -> &'static std::sync::Mutex<HashMap<PathBuf, u64>> {
+    static TURNS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, u64>>> =
+        std::sync::OnceLock::new();
+    TURNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// What a merge that `act` may start left running, and `false` where it
+/// failed: unmerged segments still answer correctly, and the next stream tries
+/// again.
+fn start_merge(
+    target: &mut CdcTarget,
+    act: impl FnOnce(&mut TableStore) -> Result<bool, StoreError>,
+) -> bool {
+    act(&mut target.store).unwrap_or_else(|error| {
+        pintail_log::log_debug!(
+            "cdc maintenance of {} deferred: {error}",
+            target.source.name
+        );
+        false
+    })
+}
+
+/// Starts the merges a finished stream may start, and answers how many run.
+///
+/// First [`MERGES_STARTED_PER_STREAM`] tables in turn, the one whose last merge
+/// here is longest ago first, get the merge their segments call for: with
+/// enough tables whose rows change after every flush, any other order leaves
+/// some waiting for good. Beside those, one start is kept for a pile of small
+/// files, of the table where that merge removes the most. It only makes fewer
+/// files, so it is not the table's turn, and no table waits for it.
+fn start_merges(targets: &mut [CdcTarget], stop: Option<&CycleStop>) -> usize {
+    let stopped = || stop.is_some_and(CycleStop::requested);
+    let mut in_turn = {
+        let turns = merge_turns()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let turn = turns.get(target.store.directory());
+                (turn.copied().unwrap_or(0), index)
+            })
+            .collect::<Vec<_>>()
+    };
+    in_turn.sort_unstable();
+    let mut running = 0;
+    for (_, index) in in_turn {
+        if running >= MERGES_STARTED_PER_STREAM || stopped() {
+            break;
+        }
+        if start_merge(&mut targets[index], TableStore::maintain) {
+            running += 1;
+            let mut turns = merge_turns()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let turn = turns.values().max().map_or(1, |latest| latest + 1);
+            turns.insert(targets[index].store.directory().to_path_buf(), turn);
+        }
+    }
+    let mut piles = targets
+        .iter_mut()
+        .enumerate()
+        .take_while(|_| !stopped())
+        .map(|(index, target)| (target.store.pile_files().unwrap_or(0), index))
+        .collect::<Vec<_>>();
+    let waiting = || {
+        waiting_piles()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    waiting().rank(&mut piles, |index| targets[index].store.directory());
+    for (_, index) in piles {
+        // One that cannot start, for want of disk space say, must not keep
+        // the place from the next.
+        if stopped() {
+            break;
+        }
+        if start_merge(&mut targets[index], TableStore::merge_pile) {
+            waiting().served(targets[index].store.directory());
+            running += 1;
+            break;
+        }
+    }
+    running
+}
+
 /// Moves the tables' compaction forward at the end of a stream: a table
-/// whose writes stopped has no flush left to do it. Starts at a different
-/// table each time so the same few are not always first.
+/// whose writes stopped has no flush left to do it.
 ///
 /// A stream that reached the end of its source's log and started no merge
 /// then rewrites segments an older build wrote into the current format
 /// (`PINTAIL_SEGMENT_UPGRADE`), unless a table copy is running. A table
 /// waiting for a resync, or paused, is left as it is: its copy is to be
-/// replaced. Returns why no upgrade was looked for, or `None`.
+/// replaced. Upgrades start at a different table each time so the same few
+/// are not always first. Returns why no upgrade was looked for, or `None`.
 fn maintain_targets(
     targets: &mut [CdcTarget],
     stop: Option<&CycleStop>,
@@ -6684,23 +6822,7 @@ fn maintain_targets(
         return Some("no tables");
     }
     let first = ROTATION.fetch_add(1, Ordering::Relaxed) % count;
-    let mut running = 0;
-    for offset in 0..count {
-        if running >= MERGES_STARTED_PER_STREAM || stop.is_some_and(CycleStop::requested) {
-            break;
-        }
-        let target = &mut targets[(first + offset) % count];
-        match target.store.maintain() {
-            Ok(true) => running += 1,
-            Ok(false) => {}
-            // Unmerged segments still answer correctly; the next stream
-            // tries again.
-            Err(error) => pintail_log::log_debug!(
-                "cdc maintenance of {} deferred: {error}",
-                target.source.name
-            ),
-        }
-    }
+    let running = start_merges(targets, stop);
     if stop.is_some_and(CycleStop::requested) {
         return Some("an operator action is waiting");
     }
@@ -8206,6 +8328,14 @@ mod tests {
 
     /// `count` tables of one key column, each in a directory of its own.
     fn small_targets(directory: &std::path::Path, count: usize) -> Vec<CdcTarget> {
+        small_targets_with(directory, count, StoreOptions::default())
+    }
+
+    fn small_targets_with(
+        directory: &std::path::Path,
+        count: usize,
+        options: StoreOptions,
+    ) -> Vec<CdcTarget> {
         (0..count)
             .map(|index| {
                 let mut source = source_table(KeyMode::Primary);
@@ -8213,7 +8343,7 @@ mod tests {
                 let store = TableStore::open(
                     directory.join(&source.name),
                     source.table_schema().expect("schema"),
-                    StoreOptions::default(),
+                    options,
                 )
                 .expect("store");
                 CdcTarget::new(source, store).expect("target")
@@ -8231,6 +8361,284 @@ mod tests {
             )
         })
         .collect()
+    }
+
+    /// A table only appended to, beside many whose rows change: each of
+    /// those has overlapping segments, and so a merge to run, after every
+    /// cycle. The files of the first must stay few all the same.
+    #[test]
+    fn a_table_only_appended_to_is_not_starved_of_merges_by_tables_that_change() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut most = 0;
+        let mut counts = Vec::new();
+        for cycle in 0..160_i64 {
+            // A cycle opens every table and closes it, which publishes the
+            // merges the cycle started.
+            let mut targets = small_targets(directory.path(), 25);
+            let version = u64::try_from(cycle).expect("version") + 1;
+            for (index, target) in targets.iter_mut().enumerate() {
+                let ids = if index == 24 {
+                    cycle * 10..cycle * 10 + 10
+                } else {
+                    0..10
+                };
+                target
+                    .store
+                    .ingest_cdc(numbered(ids, version))
+                    .expect("ingest");
+            }
+            super::maintain_targets(&mut targets, None, true, &std::collections::BTreeSet::new());
+            super::settle_memtables(&mut targets, 0).expect("flush");
+            most = most.max(targets[24].store.segment_count());
+            if cycle % 20 == 19 {
+                counts.push(targets[24].store.segment_count());
+            }
+            if cycle == 159 {
+                assert_eq!(
+                    targets[24].store.snapshot().scan().expect("scan").len(),
+                    1_600
+                );
+            }
+        }
+        assert!(
+            most <= 40,
+            "{most} files at most; every 20 cycles {counts:?}"
+        );
+    }
+
+    /// However many tables wait for their turn, the one with the most files
+    /// has a merge started at the end of every stream.
+    #[test]
+    fn the_table_with_the_most_files_does_not_wait_for_its_turn() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut targets = small_targets(directory.path(), 20);
+        for (index, target) in targets.iter_mut().enumerate() {
+            let flushes = if index == 19 { 80 } else { 2 };
+            for flush in 0..flushes {
+                let first = if index == 19 { flush * 10 } else { 0 };
+                let version = u64::try_from(flush).expect("version") + 1;
+                target
+                    .store
+                    .ingest_cdc(numbered(first..first + 10, version))
+                    .expect("ingest");
+                target.store.flush().expect("flush");
+            }
+        }
+        super::maintain_targets(&mut targets, None, true, &std::collections::BTreeSet::new());
+        drop(targets);
+        let targets = small_targets(directory.path(), 20);
+        let counts = targets
+            .iter()
+            .map(|target| target.store.segment_count())
+            .collect::<Vec<_>>();
+        assert_eq!(counts[19], 1, "{counts:?}");
+        assert_eq!(
+            counts.iter().filter(|count| **count == 2).count(),
+            17,
+            "two others had theirs: {counts:?}"
+        );
+    }
+
+    /// A large table keeps many full segments and has a merge to run after
+    /// every change. It must not take the start kept for a backlog of small
+    /// files from a table with fewer segments.
+    #[test]
+    fn a_large_table_of_full_segments_does_not_take_the_place_of_a_backlog() {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = StoreOptions {
+            // A merge fills an output segment with 100 rows.
+            max_compaction_rows: 100,
+            ..StoreOptions::default()
+        };
+        let mut targets = small_targets_with(directory.path(), 12, options);
+        for (index, target) in targets.iter_mut().enumerate() {
+            let (flushes, rows) = match index {
+                10 => (150, 100),
+                11 => (80, 1),
+                _ => (2, 1),
+            };
+            for flush in 0..flushes {
+                let first = if index >= 10 { flush * rows } else { 0 };
+                let version = u64::try_from(flush).expect("version") + 1;
+                target
+                    .store
+                    .ingest_cdc(numbered(first..first + rows, version))
+                    .expect("ingest");
+                target.store.flush().expect("flush");
+            }
+        }
+        // Changes over the first rows of the large table.
+        targets[10]
+            .store
+            .ingest_cdc(numbered(0..50, 1_000))
+            .expect("ingest");
+        targets[10].store.flush().expect("flush");
+        assert_eq!(targets[10].store.pile_files().expect("backlog"), 0);
+        super::maintain_targets(&mut targets, None, true, &std::collections::BTreeSet::new());
+        drop(targets);
+        let targets = small_targets_with(directory.path(), 12, options);
+        assert_eq!(
+            targets[11].store.segment_count(),
+            1,
+            "the backlog is merged"
+        );
+        assert_eq!(targets[10].store.segment_count(), 151, "the other waits");
+    }
+
+    /// Every flush of a table with random keys overlaps its large segments.
+    /// Its small files are a backlog as well: with a turn only every so many
+    /// cycles, more of them arrive than one merge takes.
+    #[test]
+    fn small_files_over_large_segments_are_a_backlog_too() {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = StoreOptions {
+            max_compaction_rows: 1_000,
+            ..StoreOptions::default()
+        };
+        let mut targets = small_targets_with(directory.path(), 12, options);
+        for (index, target) in targets.iter_mut().enumerate() {
+            let mut write = |rows: Vec<StoredRow>| {
+                target.store.ingest_cdc(rows).expect("ingest");
+                target.store.flush().expect("flush");
+            };
+            if index == 11 {
+                for part in 0..4 {
+                    write(numbered(part * 1_000..part * 1_000 + 1_000, 1));
+                }
+                for change in 0..80 {
+                    write(
+                        [5, 1_500, 3_900]
+                            .map(|id| numbered(id..id + 1, change + 2))
+                            .concat(),
+                    );
+                }
+            } else {
+                write(numbered(0..10, 1));
+                write(numbered(0..10, 2));
+            }
+        }
+        assert!(targets[11].store.pile_files().expect("files") > 50);
+        super::maintain_targets(&mut targets, None, true, &std::collections::BTreeSet::new());
+        drop(targets);
+        let targets = small_targets_with(directory.path(), 12, options);
+        let left = targets[11].store.segment_count();
+        assert!(left <= 25, "{left} of 84 segments left");
+    }
+
+    /// A table whose merges take few files away, because it is very wide, gets
+    /// the start kept for a pile as often as its pile needs it, beside fifty
+    /// narrow ones that always have one too, and beside one of tens of
+    /// thousands, which is gone before long all the same.
+    #[test]
+    fn every_pile_comes_round() {
+        let tables = (0..52)
+            .map(|index| std::path::PathBuf::from(format!("table {index}")))
+            .collect::<Vec<_>>();
+        let mut waiting = super::WaitingPiles::default();
+        let mut files = vec![70; 52];
+        files[51] = 74_000;
+        let mut largest = Vec::new();
+        for cycle in 0..4_000 {
+            let mut piles = files
+                .iter()
+                .enumerate()
+                .map(|(index, files)| (if *files > 64 { *files } else { 0 }, index))
+                .collect::<Vec<_>>();
+            waiting.rank(&mut piles, |index| &tables[index]);
+            if let Some((_, first)) = piles.first().copied() {
+                let taken = if first == 50 {
+                    39
+                } else {
+                    files[first].min(2_048) - 1
+                };
+                files[first] -= taken;
+                waiting.served(&tables[first]);
+            }
+            // One flush a cycle for the wide table, one in two for ten others.
+            files[50] += usize::from(cycle % 2 == 0);
+            files[cycle % 100 % 50] += usize::from(cycle % 2 == 1);
+            if cycle % 1_000 == 999 {
+                largest.push((files[50], files[51]));
+            }
+        }
+        assert!(largest.iter().all(|(wide, _)| *wide <= 200), "{largest:?}");
+        assert!(largest[0].1 <= 64, "{largest:?}");
+        // Without a pile a table does not wait.
+        waiting.rank(&mut vec![(0, 50)], |index| &tables[index]);
+        assert!(!waiting.since.contains_key(&tables[50]));
+    }
+
+    /// The start kept for a pile is not the table's turn: the next stream
+    /// folds its changes, though two tables that had no merge yet wait too.
+    #[test]
+    fn a_merge_of_a_pile_does_not_use_up_the_turn() {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = StoreOptions {
+            // Ten rows fill a segment, so that only the changes are small.
+            max_compaction_rows: 10,
+            ..StoreOptions::default()
+        };
+        let mut targets = small_targets_with(directory.path(), 5, options);
+        for (index, target) in targets.iter_mut().enumerate() {
+            let changes = if index == 2 { 80 } else { 1 };
+            for version in 1..=changes + 1 {
+                let rows = if version == 1 { 10 } else { 1 };
+                target
+                    .store
+                    .ingest_cdc(numbered(0..rows, version))
+                    .expect("ingest");
+                target.store.flush().expect("flush");
+            }
+        }
+        // Tables 0 and 1 are first in turn, and 2 has the pile.
+        let none = std::collections::BTreeSet::new();
+        super::maintain_targets(&mut targets, None, true, &none);
+        let turns = |targets: &[CdcTarget]| {
+            let turns = super::merge_turns().lock().expect("turns");
+            targets
+                .iter()
+                .map(|target| turns.contains_key(target.store.directory()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(turns(&targets), [true, true, false, false, false]);
+        assert_eq!(targets[2].store.pile_files().expect("files"), 0, "it runs");
+        drop(targets);
+        let mut targets = small_targets_with(directory.path(), 5, options);
+        let counts = targets.iter().map(|target| target.store.segment_count());
+        assert_eq!(counts.collect::<Vec<_>>(), [1, 1, 2, 2, 2]);
+        super::maintain_targets(&mut targets, None, true, &none);
+        assert_eq!(turns(&targets), [true, true, true, true, false]);
+    }
+
+    /// A backlog whose merge cannot start leaves the place to the next one.
+    #[test]
+    fn a_backlog_that_cannot_start_does_not_keep_the_place() {
+        let directory = tempfile::tempdir().expect("directory");
+        let full = tempfile::tempdir().expect("directory");
+        let no_room = StoreOptions {
+            compaction_disk_reserve_bytes: u64::MAX,
+            ..StoreOptions::default()
+        };
+        let mut targets = small_targets(directory.path(), 10);
+        targets.extend(small_targets_with(full.path(), 1, no_room));
+        for (index, target) in targets.iter_mut().enumerate() {
+            let flushes = [2, 80, 120][index.saturating_sub(8)];
+            for flush in 0..flushes {
+                let first = if flushes > 2 { flush } else { 0 };
+                let version = u64::try_from(flush).expect("version") + 1;
+                target
+                    .store
+                    .ingest_cdc(numbered(first..first + 1, version))
+                    .expect("ingest");
+                target.store.flush().expect("flush");
+            }
+        }
+        let mut backlog = |index: usize| targets[index].store.pile_files().expect("files");
+        assert!(backlog(10) > backlog(9));
+        super::maintain_targets(&mut targets, None, true, &std::collections::BTreeSet::new());
+        drop(targets);
+        let targets = small_targets(directory.path(), 10);
+        assert_eq!(targets[9].store.segment_count(), 1);
     }
 
     /// A table that writes one row over and over holds next to nothing in
