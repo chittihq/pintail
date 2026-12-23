@@ -1565,6 +1565,12 @@ fn split_join_condition(
     and_conjuncts(&condition, &mut conjuncts);
     let (mut spanning, mut left_only, mut right_only) = (Vec::new(), Vec::new(), Vec::new());
     for conjunct in conjuncts {
+        // `RAND()` is drawn for each pair, not once for a row of the side it
+        // is written beside.
+        if crate::optimizer::draws_per_row(&conjunct) {
+            spanning.push(conjunct);
+            continue;
+        }
         // A constant conjunct - `1 = 0`, or an ON clause folded to FALSE - reads
         // neither input. Filtering the right one by it is what it means for
         // every join kind: it decides whether any right row can match.
@@ -1602,7 +1608,9 @@ fn split_join_residual(
     let mut equalities = Vec::new();
     let mut residuals = Vec::new();
     for conjunct in conjuncts {
-        if equi_join_key_pairs(&conjunct, left, right, collation).is_some() {
+        if !crate::optimizer::draws_per_row(&conjunct)
+            && equi_join_key_pairs(&conjunct, left, right, collation).is_some()
+        {
             equalities.push(conjunct);
         } else {
             residuals.push(conjunct);

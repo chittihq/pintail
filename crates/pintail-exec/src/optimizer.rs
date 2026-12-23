@@ -3145,6 +3145,11 @@ fn push_conjunct(plan: &mut LogicalPlan, predicate: &BoundExpr) -> bool {
     if expression_contains_subquery(predicate) {
         return false;
     }
+    // `a.x + RAND() < 1` over a join is a draw for each joined row. On `a`
+    // alone it would be one draw for every row `a`'s row is joined to.
+    if !matches!(plan, LogicalPlan::Scan(_)) && draws_per_row(predicate) {
+        return false;
+    }
     let referenced_tables = referenced_tables(predicate);
     if referenced_tables.len() != 1 {
         return false;
@@ -3849,6 +3854,30 @@ pub(crate) fn is_volatile(expr: &BoundExpr) -> bool {
         // key.
         BoundExprKind::Column(_) | BoundExprKind::Literal(_) => false,
         _ => true,
+    }
+}
+
+/// Whether `expr` calls a function that answers anew for each row it is
+/// evaluated on, a seeded `RAND(n)` included. Unlike [`is_volatile`] it
+/// leaves out a read of a user variable, which a predicate may filter one
+/// relation by.
+pub(crate) fn draws_per_row(expr: &BoundExpr) -> bool {
+    match &expr.kind {
+        BoundExprKind::Scalar { function, args } => {
+            matches!(
+                function,
+                ScalarFunction::Rand
+                    | ScalarFunction::RandSeeded
+                    | ScalarFunction::Uuid
+                    | ScalarFunction::UuidShort
+                    | ScalarFunction::UserVariableAssign
+            ) || args.iter().any(draws_per_row)
+        }
+        BoundExprKind::PreparedIn { expr, .. }
+        | BoundExprKind::Unary { expr, .. }
+        | BoundExprKind::IsNull { expr, .. } => draws_per_row(expr),
+        BoundExprKind::Binary { left, right, .. } => draws_per_row(left) || draws_per_row(right),
+        _ => false,
     }
 }
 
@@ -5647,6 +5676,30 @@ mod tests {
             matches!(inner, LogicalPlan::CrossJoin { .. }),
             "a volatile operand keeps the predicate in the filter"
         );
+    }
+
+    /// `RAND()` beside one relation's column is a draw for each joined row
+    /// (measured against `MySQL` 8.4), so it stays above the join, whichever
+    /// side it reads; a predicate that draws nothing still sinks.
+    #[test]
+    fn a_draw_beside_a_column_stays_above_the_join() {
+        for draw in ["RAND()", "RAND(7)", "(events.id = 1) + RAND()"] {
+            for side in ["events", "users"] {
+                let plan = project_input(optimized(&format!(
+                    "SELECT events.name FROM events JOIN users ON events.id = users.id \
+                     WHERE {side}.id * 0 + {draw} < 0.5"
+                )));
+                assert!(
+                    matches!(plan, LogicalPlan::Filter { .. }),
+                    "{side}, {draw}: {plan:?}"
+                );
+            }
+        }
+        let plan = project_input(optimized(
+            "SELECT events.name FROM events JOIN users ON events.id = users.id \
+             WHERE users.id * 2 < 5",
+        ));
+        assert!(!matches!(plan, LogicalPlan::Filter { .. }), "{plan:?}");
     }
 
     /// The smaller relation must be the one hashed.
