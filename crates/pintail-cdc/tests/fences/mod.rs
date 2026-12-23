@@ -1863,6 +1863,8 @@ async fn a_probe_stored_late_undoes_nothing_the_stream_did_since() {
     mirror.cycle().await;
     store_live_probe(&mirror.metadata(), DATABASE_ID, &late, Own::None).expect("store");
     let listed = mirror.open().0.tables;
+    let noted = listed.iter().map(|table| table.warnings.len());
+    assert_eq!(noted.sum::<usize>(), 0, "none is missed: {listed:?}");
     let listed = listed.iter().map(|table| table.name.as_str());
     assert_eq!(
         listed.collect::<BTreeSet<_>>(),

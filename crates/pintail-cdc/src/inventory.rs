@@ -162,7 +162,8 @@ fn mark_missed(table: &mut SourceTable) {
 ///   is the table that is gone, and its DROP is not read again.
 ///
 /// Probes are not stored in the order they read the source in. One that ended
-/// before the stored one began replaces nothing. Of two that read at the same
+/// before the stored one began says nothing that counts: not of a table it
+/// shows, and not of one it missed, which can have been made since. Of two that read at the same
 /// time, nothing says which saw a table last: a table that only one of them
 /// shows stays listed, and one that both show is as the one that began later
 /// has it. A change of it in between is a statement still to be read, which
@@ -231,10 +232,19 @@ fn merged(
                     }
             };
             if earlier {
-                let mut later = stay_with_the_later(known, report, &rows, stays, retired);
-                if let Some(read) = later.read.as_mut().filter(|_| together) {
-                    read.ended = read.ended.max(span.ended);
+                let mut later = known;
+                if together {
+                    stay_with_the_later(&mut later.report, report, &rows, stays);
+                    if let Some(read) = later.read.as_mut() {
+                        read.ended = read.ended.max(span.ended);
+                    }
                 }
+                // Retired with this probe, as a full copy does, and missed by
+                // the one that is stored.
+                later
+                    .report
+                    .tables
+                    .retain(|table| !(missed(table) && retired(table)));
                 later
             } else {
                 Stored {
@@ -287,17 +297,16 @@ fn is_whole(whole: &BTreeSet<&str>, table: &SourceTable) -> bool {
     whole.contains(table.name.to_ascii_lowercase().as_str())
 }
 
-/// What is `known` from a later probe, once an `earlier` one is stored too.
-/// Whole tables that one missed count as missed, and go if they are retired.
+/// What is `known` from a probe that began later, with one that began `earlier`
+/// and ran beside it. Whole tables that one missed count as missed.
 fn stay_with_the_later(
-    mut known: Stored,
+    known: &mut ProbeReport,
     earlier: ProbeReport,
     rows: &Rows,
     stays: impl Fn(&SourceTable) -> bool,
-    retired: impl Fn(&SourceTable) -> bool,
-) -> Stored {
+) {
     let mut earlier = earlier.tables;
-    for table in &mut known.report.tables {
+    for table in &mut known.tables {
         let followed = rows
             .get(&table.name.to_ascii_lowercase())
             .is_some_and(|row| row.copy_complete || row.orphaned_at.is_some());
@@ -305,17 +314,12 @@ fn stay_with_the_later(
             mark_missed(table);
         }
     }
-    known
-        .report
-        .tables
-        .retain(|table| !(missed(table) && retired(table)));
     for mut table in earlier {
-        if listed(&mut known.report.tables, &table.name).is_none() && stays(&table) {
+        if listed(&mut known.tables, &table.name).is_none() && stays(&table) {
             table.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
-            known.report.tables.push(table);
+            known.tables.push(table);
         }
     }
-    known
 }
 
 /// Stores [`live_probe_json`], in one transaction with what it is made from.
@@ -524,22 +528,31 @@ mod tests {
 
     /// How often of 300 times `dropped` stayed listed when a probe that
     /// missed it was stored beside `other`, and its `DROP` was read `after`.
-    fn kept_beside(other: impl Fn(&MetaStore) + Sync, after: impl Fn(&MetaStore)) -> usize {
+    /// `other` gets the start of a probe that runs together with that one.
+    fn kept_beside(
+        other: impl Fn(&MetaStore, ProbeStart) + Sync,
+        after: impl Fn(&MetaStore),
+    ) -> usize {
         let node = live();
         let path = &node.path;
         (0..300)
-            .filter(|_| {
+            .filter(|round| {
                 node.start_over();
+                let (first, second) = (node.begun(), node.begun());
+                let (beside, begun) = if round % 2 == 0 {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
                 let together = std::sync::Barrier::new(2);
                 std::thread::scope(|threads| {
                     threads.spawn(|| {
                         let metadata = MetaStore::open(path).expect("open");
                         together.wait();
-                        other(&metadata);
+                        other(&metadata, beside);
                     });
                     threads.spawn(|| {
                         let metadata = MetaStore::open(path).expect("open");
-                        let begun = ProbeStart::now(&metadata, "db").expect("begun");
                         together.wait();
                         let probe = begun.found(report(&["stays"]));
                         store_live_probe(&metadata, "db", &probe, Own::None).expect("store");
@@ -553,7 +566,7 @@ mod tests {
 
     #[test]
     fn a_probe_beside_the_stream_keeps_no_table_whose_drop_is_read() {
-        let read = |metadata: &MetaStore| read_the_drop(metadata, "dropped");
+        let read = |metadata: &MetaStore, _| read_the_drop(metadata, "dropped");
         assert_eq!(kept_beside(read, |_| {}), 0);
     }
 
@@ -561,8 +574,7 @@ mod tests {
     /// operator's missed it. In whichever order they are stored, it is marked.
     #[test]
     fn a_probe_beside_another_writer_loses_no_mark() {
-        let other = |metadata: &MetaStore| {
-            let begun = ProbeStart::now(metadata, "db").expect("begun");
+        let other = |metadata: &MetaStore, begun: ProbeStart| {
             let probe = begun.found(report(ALL));
             store_live_probe(metadata, "db", &probe, Own::None).expect("store");
         };
@@ -573,8 +585,7 @@ mod tests {
     /// Another table leaves the stored probe while the probe is stored.
     #[test]
     fn a_probe_beside_another_tables_drop_loses_no_mark() {
-        let leaves = |metadata: &MetaStore| {
-            let begun = ProbeStart::now(metadata, "db").expect("begun");
+        let leaves = |metadata: &MetaStore, begun: ProbeStart| {
             let probe = begun.found(report(&["stays", "dropped"]));
             store_live_probe(metadata, "db", &probe, Own::None).expect("store");
             read_the_drop(metadata, "gone");
@@ -604,7 +615,9 @@ mod tests {
 
     /// Of two probes one missed the table. Whichever began first, whichever
     /// is stored first, and whether they ran together or not: it is listed
-    /// until its `DROP` is read, and no longer.
+    /// until its `DROP` is read, and no longer. Only where the later one saw it
+    /// and is stored already does the other not count: it is a table no probe
+    /// has missed.
     #[test]
     fn a_table_missed_by_one_of_two_probes_goes_with_its_drop() {
         for order in 0..8 {
@@ -633,9 +646,39 @@ mod tests {
                 node.store(probe);
                 assert!(node.lists("dropped"), "{order}: until its DROP is read");
             }
+            let outdated = missed_first && !together && !stored_first;
+            let entry = node.entry("dropped").expect("listed");
+            assert_eq!(missed(&entry), !outdated, "{order}");
             read_the_drop(&node.metadata, "dropped");
-            assert!(!node.lists("dropped"), "{order}");
+            assert_eq!(node.lists("dropped"), outdated, "{order}");
         }
+    }
+
+    /// A retired table is back at the source, as a stored probe saw. One that
+    /// ended before that probe began, and missed it, does not take it away.
+    #[test]
+    fn a_probe_from_before_a_retired_table_was_back_does_not_take_it_away() {
+        let node = live();
+        read_the_drop(&node.metadata, "dropped");
+        let earlier = node.probe(&["stays", "gone"]);
+        node.store(&node.probe(ALL));
+        node.store(&earlier);
+        let entry = node.entry("dropped").expect("listed");
+        assert!(!missed(&entry));
+    }
+
+    /// The copy's probe is the earlier one, and it retires what it missed.
+    #[test]
+    fn a_table_retired_with_an_earlier_probe_goes_if_the_later_missed_it() {
+        let node = live();
+        let earlier = node.probe(&["stays", "gone"]);
+        node.store(&node.probe(&["stays", "gone"]));
+        assert!(node.lists("dropped"), "still whole");
+        node.metadata
+            .mark_table_orphaned("db", "dropped", pintail_meta::SOURCE_LACKS_TABLE, NOW)
+            .expect("retire");
+        node.store(&earlier);
+        assert!(!node.lists("dropped"));
     }
 
     /// An operator adds a table while a statement, a repair or a copy that
