@@ -2,7 +2,7 @@
 
 | query | class | status | mysql | pintail | rows |
 |---|---|---|---|---|---|
-| q01-pricing-summary | scan-aggregate | ok | 6ms | 6ms | 6 |
-| q03-shipping-priority | join-topn | ok | 2ms | 2ms | 2 |
-| q05-local-supplier-volume | join-wide | ok | 2ms | 2ms | 2 |
-| q10-returned-item-reporting | join-high-cardinality | ok | 1ms | 2ms | 13 |
+| q01-pricing-summary | scan-aggregate | ok | 38ms | 10ms | 6 |
+| q03-shipping-priority | join-topn | ok | 5ms | 3ms | 2 |
+| q05-local-supplier-volume | join-wide | ok | 3ms | 3ms | 2 |
+| q10-returned-item-reporting | join-high-cardinality | ok | 3ms | 3ms | 13 |
