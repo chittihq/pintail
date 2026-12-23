@@ -284,6 +284,13 @@ rather than a tuned competitor.
 
 <!-- benchmark:end -->
 
+The 0.1.8 figures come from a 16-vCPU AMD EPYC host with a slow disk, and
+those of 0.1.7 from a faster one, so the two releases' tables cannot be
+compared line by line. MySQL suffers most: its data does not fit its buffer
+pool, and the two queries that read the whole table through an index waited
+for the disk for over twenty minutes each. Take its column as the cost of
+that disk and not as a measure of MySQL.
+
 A 30-minute CDC soak that streams 5,500 changes per second while
 continuously checking the copy stays identical is recorded in
 [tests/loadgen/results.md](tests/loadgen/results.md), and a concurrency
