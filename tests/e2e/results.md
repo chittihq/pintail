@@ -1,12 +1,12 @@
 # Pintail end-to-end differential gate
 
-Measured 2026-12-21T19:25:29.601Z.
+Measured 2026-12-23T03:44:32.350Z.
 
 Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh container.
 
-**7830 passed, 0 failed, 4 documented-gap warnings, 49 skipped.**
+**8479 passed, 0 failed, 4 documented-gap warnings, 49 skipped.**
 
-239 unique corpus queries produced 6931 corpus checks across phases; the remaining checks are convergence, battery, and control-plane assertions.
+259 unique corpus queries produced 7511 corpus checks across phases; the remaining checks are convergence, battery, and control-plane assertions.
 
 | Phase | Check | Status | Detail |
 |---|---|---|---|
@@ -28,6 +28,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | snapshot | converge:marketplaces | PASS |  |
 | snapshot | converge:order_items | PASS |  |
 | snapshot | converge:orders | PASS |  |
+| snapshot | converge:phone_calls | PASS |  |
+| snapshot | converge:phone_contacts | PASS |  |
 | snapshot | converge:product_reviews | PASS |  |
 | snapshot | converge:sellers | PASS |  |
 | snapshot | converge:staff | PASS |  |
@@ -273,6 +275,28 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | snapshot | query:row compared with an aggregating subquery over no rows | PASS |  |
 | snapshot | query:row compared with a correlated aggregating subquery | PASS |  |
 | snapshot | query:the session database beside a table | PASS |  |
+| snapshot | query:calls by either side: one contact | PASS |  |
+| snapshot | query:calls by either side: two contacts | PASS |  |
+| snapshot | query:calls by either side: a name in every spelling | PASS |  |
+| snapshot | query:calls by either side: a name with trailing spaces | PASS |  |
+| snapshot | query:calls by either side: a contact without a number | PASS |  |
+| snapshot | query:calls by either side: no such contact | PASS |  |
+| snapshot | query:calls by either side: neither contact | PASS |  |
+| snapshot | query:calls by either side: a number nobody called | PASS |  |
+| snapshot | query:calls by either side: text parameters | PASS |  |
+| snapshot | query:calls by either side: a NULL parameter | PASS |  |
+| snapshot | query:calls by either side: a number against text | PASS |  |
+| snapshot | query:calls by either side: lists on both sides | PASS |  |
+| snapshot | query:calls by either side: a third column of another collation | PASS |  |
+| snapshot | query:calls by either side: a third column of integers | PASS |  |
+| snapshot | query:calls by either side: or neither side known | PASS |  |
+| snapshot | query:calls by either side: a filter beside | PASS |  |
+| snapshot | query:calls by either side: the last few | PASS |  |
+| snapshot | query:calls by either side: the last by key | PASS |  |
+| snapshot | query:calls by either side: everyone else | PASS |  |
+| snapshot | query:calls by either side: as plain text | PASS |  |
+| snapshot | index:calls by either side: two contacts is read by both columns' indexes | PASS |  |
+| snapshot | index:calls by either side: lists on both sides is read by both columns' indexes | PASS |  |
 | snapshot | service:snapshot:no table left service unexpectedly | PASS |  |
 | orm-compat | sequelize:metadata:result | PASS |  |
 | orm-compat | sequelize:metadata:generated-sql | PASS |  |
@@ -316,6 +340,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | orm-compat | converge:marketplaces | PASS |  |
 | orm-compat | converge:order_items | PASS |  |
 | orm-compat | converge:orders | PASS |  |
+| orm-compat | converge:phone_calls | PASS |  |
+| orm-compat | converge:phone_contacts | PASS |  |
 | orm-compat | converge:product_reviews | PASS |  |
 | orm-compat | converge:sellers | PASS |  |
 | orm-compat | converge:staff | PASS |  |
@@ -561,6 +587,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | orm-compat | query:row compared with an aggregating subquery over no rows | PASS |  |
 | orm-compat | query:row compared with a correlated aggregating subquery | PASS |  |
 | orm-compat | query:the session database beside a table | PASS |  |
+| orm-compat | query:calls by either side: one contact | PASS |  |
+| orm-compat | query:calls by either side: two contacts | PASS |  |
+| orm-compat | query:calls by either side: a name in every spelling | PASS |  |
+| orm-compat | query:calls by either side: a name with trailing spaces | PASS |  |
+| orm-compat | query:calls by either side: a contact without a number | PASS |  |
+| orm-compat | query:calls by either side: no such contact | PASS |  |
+| orm-compat | query:calls by either side: neither contact | PASS |  |
+| orm-compat | query:calls by either side: a number nobody called | PASS |  |
+| orm-compat | query:calls by either side: text parameters | PASS |  |
+| orm-compat | query:calls by either side: a NULL parameter | PASS |  |
+| orm-compat | query:calls by either side: a number against text | PASS |  |
+| orm-compat | query:calls by either side: lists on both sides | PASS |  |
+| orm-compat | query:calls by either side: a third column of another collation | PASS |  |
+| orm-compat | query:calls by either side: a third column of integers | PASS |  |
+| orm-compat | query:calls by either side: or neither side known | PASS |  |
+| orm-compat | query:calls by either side: a filter beside | PASS |  |
+| orm-compat | query:calls by either side: the last few | PASS |  |
+| orm-compat | query:calls by either side: the last by key | PASS |  |
+| orm-compat | query:calls by either side: everyone else | PASS |  |
+| orm-compat | query:calls by either side: as plain text | PASS |  |
 | orm-compat | service:orm-compat:no table left service unexpectedly | PASS |  |
 | crud | converge:Dim | PASS |  |
 | crud | converge:Event | PASS |  |
@@ -580,6 +626,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | crud | converge:marketplaces | PASS |  |
 | crud | converge:order_items | PASS |  |
 | crud | converge:orders | PASS |  |
+| crud | converge:phone_calls | PASS |  |
+| crud | converge:phone_contacts | PASS |  |
 | crud | converge:product_reviews | PASS |  |
 | crud | converge:sellers | PASS |  |
 | crud | converge:staff | PASS |  |
@@ -825,6 +873,28 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | crud | query:row compared with an aggregating subquery over no rows | PASS |  |
 | crud | query:row compared with a correlated aggregating subquery | PASS |  |
 | crud | query:the session database beside a table | PASS |  |
+| crud | query:calls by either side: one contact | PASS |  |
+| crud | query:calls by either side: two contacts | PASS |  |
+| crud | query:calls by either side: a name in every spelling | PASS |  |
+| crud | query:calls by either side: a name with trailing spaces | PASS |  |
+| crud | query:calls by either side: a contact without a number | PASS |  |
+| crud | query:calls by either side: no such contact | PASS |  |
+| crud | query:calls by either side: neither contact | PASS |  |
+| crud | query:calls by either side: a number nobody called | PASS |  |
+| crud | query:calls by either side: text parameters | PASS |  |
+| crud | query:calls by either side: a NULL parameter | PASS |  |
+| crud | query:calls by either side: a number against text | PASS |  |
+| crud | query:calls by either side: lists on both sides | PASS |  |
+| crud | query:calls by either side: a third column of another collation | PASS |  |
+| crud | query:calls by either side: a third column of integers | PASS |  |
+| crud | query:calls by either side: or neither side known | PASS |  |
+| crud | query:calls by either side: a filter beside | PASS |  |
+| crud | query:calls by either side: the last few | PASS |  |
+| crud | query:calls by either side: the last by key | PASS |  |
+| crud | query:calls by either side: everyone else | PASS |  |
+| crud | query:calls by either side: as plain text | PASS |  |
+| crud | index:calls by either side: two contacts is read by both columns' indexes | PASS |  |
+| crud | index:calls by either side: lists on both sides is read by both columns' indexes | PASS |  |
 | crud | service:crud:no table left service unexpectedly | PASS |  |
 | composite-keys | converge:Dim | PASS |  |
 | composite-keys | converge:Event | PASS |  |
@@ -844,6 +914,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | composite-keys | converge:marketplaces | PASS |  |
 | composite-keys | converge:order_items | PASS |  |
 | composite-keys | converge:orders | PASS |  |
+| composite-keys | converge:phone_calls | PASS |  |
+| composite-keys | converge:phone_contacts | PASS |  |
 | composite-keys | converge:product_reviews | PASS |  |
 | composite-keys | converge:sellers | PASS |  |
 | composite-keys | converge:staff | PASS |  |
@@ -1089,6 +1161,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | composite-keys | query:row compared with an aggregating subquery over no rows | PASS |  |
 | composite-keys | query:row compared with a correlated aggregating subquery | PASS |  |
 | composite-keys | query:the session database beside a table | PASS |  |
+| composite-keys | query:calls by either side: one contact | PASS |  |
+| composite-keys | query:calls by either side: two contacts | PASS |  |
+| composite-keys | query:calls by either side: a name in every spelling | PASS |  |
+| composite-keys | query:calls by either side: a name with trailing spaces | PASS |  |
+| composite-keys | query:calls by either side: a contact without a number | PASS |  |
+| composite-keys | query:calls by either side: no such contact | PASS |  |
+| composite-keys | query:calls by either side: neither contact | PASS |  |
+| composite-keys | query:calls by either side: a number nobody called | PASS |  |
+| composite-keys | query:calls by either side: text parameters | PASS |  |
+| composite-keys | query:calls by either side: a NULL parameter | PASS |  |
+| composite-keys | query:calls by either side: a number against text | PASS |  |
+| composite-keys | query:calls by either side: lists on both sides | PASS |  |
+| composite-keys | query:calls by either side: a third column of another collation | PASS |  |
+| composite-keys | query:calls by either side: a third column of integers | PASS |  |
+| composite-keys | query:calls by either side: or neither side known | PASS |  |
+| composite-keys | query:calls by either side: a filter beside | PASS |  |
+| composite-keys | query:calls by either side: the last few | PASS |  |
+| composite-keys | query:calls by either side: the last by key | PASS |  |
+| composite-keys | query:calls by either side: everyone else | PASS |  |
+| composite-keys | query:calls by either side: as plain text | PASS |  |
 | composite-keys | service:composite-keys:no table left service unexpectedly | PASS |  |
 | type-edges | converge:Dim | PASS |  |
 | type-edges | converge:Event | PASS |  |
@@ -1108,6 +1200,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | type-edges | converge:marketplaces | PASS |  |
 | type-edges | converge:order_items | PASS |  |
 | type-edges | converge:orders | PASS |  |
+| type-edges | converge:phone_calls | PASS |  |
+| type-edges | converge:phone_contacts | PASS |  |
 | type-edges | converge:product_reviews | PASS |  |
 | type-edges | converge:sellers | PASS |  |
 | type-edges | converge:staff | PASS |  |
@@ -1353,6 +1447,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | type-edges | query:row compared with an aggregating subquery over no rows | PASS |  |
 | type-edges | query:row compared with a correlated aggregating subquery | PASS |  |
 | type-edges | query:the session database beside a table | PASS |  |
+| type-edges | query:calls by either side: one contact | PASS |  |
+| type-edges | query:calls by either side: two contacts | PASS |  |
+| type-edges | query:calls by either side: a name in every spelling | PASS |  |
+| type-edges | query:calls by either side: a name with trailing spaces | PASS |  |
+| type-edges | query:calls by either side: a contact without a number | PASS |  |
+| type-edges | query:calls by either side: no such contact | PASS |  |
+| type-edges | query:calls by either side: neither contact | PASS |  |
+| type-edges | query:calls by either side: a number nobody called | PASS |  |
+| type-edges | query:calls by either side: text parameters | PASS |  |
+| type-edges | query:calls by either side: a NULL parameter | PASS |  |
+| type-edges | query:calls by either side: a number against text | PASS |  |
+| type-edges | query:calls by either side: lists on both sides | PASS |  |
+| type-edges | query:calls by either side: a third column of another collation | PASS |  |
+| type-edges | query:calls by either side: a third column of integers | PASS |  |
+| type-edges | query:calls by either side: or neither side known | PASS |  |
+| type-edges | query:calls by either side: a filter beside | PASS |  |
+| type-edges | query:calls by either side: the last few | PASS |  |
+| type-edges | query:calls by either side: the last by key | PASS |  |
+| type-edges | query:calls by either side: everyone else | PASS |  |
+| type-edges | query:calls by either side: as plain text | PASS |  |
 | type-edges | service:type-edges:no table left service unexpectedly | PASS |  |
 | ddl | a virtual column added mid-stream is recopied with its values | PASS |  |
 | ddl | a table created mid-stream is streaming before its rename | PASS |  |
@@ -1375,6 +1489,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | ddl | converge:marketplaces | PASS |  |
 | ddl | converge:order_items | PASS |  |
 | ddl | converge:orders | PASS |  |
+| ddl | converge:phone_calls | PASS |  |
+| ddl | converge:phone_contacts | PASS |  |
 | ddl | converge:product_reviews | PASS |  |
 | ddl | converge:renamed_target | PASS |  |
 | ddl | converge:sellers | PASS |  |
@@ -1622,6 +1738,28 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | ddl | query:row compared with an aggregating subquery over no rows | PASS |  |
 | ddl | query:row compared with a correlated aggregating subquery | PASS |  |
 | ddl | query:the session database beside a table | PASS |  |
+| ddl | query:calls by either side: one contact | PASS |  |
+| ddl | query:calls by either side: two contacts | PASS |  |
+| ddl | query:calls by either side: a name in every spelling | PASS |  |
+| ddl | query:calls by either side: a name with trailing spaces | PASS |  |
+| ddl | query:calls by either side: a contact without a number | PASS |  |
+| ddl | query:calls by either side: no such contact | PASS |  |
+| ddl | query:calls by either side: neither contact | PASS |  |
+| ddl | query:calls by either side: a number nobody called | PASS |  |
+| ddl | query:calls by either side: text parameters | PASS |  |
+| ddl | query:calls by either side: a NULL parameter | PASS |  |
+| ddl | query:calls by either side: a number against text | PASS |  |
+| ddl | query:calls by either side: lists on both sides | PASS |  |
+| ddl | query:calls by either side: a third column of another collation | PASS |  |
+| ddl | query:calls by either side: a third column of integers | PASS |  |
+| ddl | query:calls by either side: or neither side known | PASS |  |
+| ddl | query:calls by either side: a filter beside | PASS |  |
+| ddl | query:calls by either side: the last few | PASS |  |
+| ddl | query:calls by either side: the last by key | PASS |  |
+| ddl | query:calls by either side: everyone else | PASS |  |
+| ddl | query:calls by either side: as plain text | PASS |  |
+| ddl | index:calls by either side: two contacts is read by both columns' indexes | PASS |  |
+| ddl | index:calls by either side: lists on both sides is read by both columns' indexes | PASS |  |
 | ddl | service:ddl:no table left service unexpectedly | PASS |  |
 | schema-drift-minimal | converge:Dim | PASS |  |
 | schema-drift-minimal | converge:Event | PASS |  |
@@ -1641,6 +1779,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | schema-drift-minimal | converge:marketplaces | PASS |  |
 | schema-drift-minimal | converge:order_items | PASS |  |
 | schema-drift-minimal | converge:orders | PASS |  |
+| schema-drift-minimal | converge:phone_calls | PASS |  |
+| schema-drift-minimal | converge:phone_contacts | PASS |  |
 | schema-drift-minimal | converge:product_reviews | PASS |  |
 | schema-drift-minimal | converge:renamed_target | PASS |  |
 | schema-drift-minimal | converge:sellers | PASS |  |
@@ -1888,6 +2028,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | schema-drift-minimal | query:row compared with an aggregating subquery over no rows | PASS |  |
 | schema-drift-minimal | query:row compared with a correlated aggregating subquery | PASS |  |
 | schema-drift-minimal | query:the session database beside a table | PASS |  |
+| schema-drift-minimal | query:calls by either side: one contact | PASS |  |
+| schema-drift-minimal | query:calls by either side: two contacts | PASS |  |
+| schema-drift-minimal | query:calls by either side: a name in every spelling | PASS |  |
+| schema-drift-minimal | query:calls by either side: a name with trailing spaces | PASS |  |
+| schema-drift-minimal | query:calls by either side: a contact without a number | PASS |  |
+| schema-drift-minimal | query:calls by either side: no such contact | PASS |  |
+| schema-drift-minimal | query:calls by either side: neither contact | PASS |  |
+| schema-drift-minimal | query:calls by either side: a number nobody called | PASS |  |
+| schema-drift-minimal | query:calls by either side: text parameters | PASS |  |
+| schema-drift-minimal | query:calls by either side: a NULL parameter | PASS |  |
+| schema-drift-minimal | query:calls by either side: a number against text | PASS |  |
+| schema-drift-minimal | query:calls by either side: lists on both sides | PASS |  |
+| schema-drift-minimal | query:calls by either side: a third column of another collation | PASS |  |
+| schema-drift-minimal | query:calls by either side: a third column of integers | PASS |  |
+| schema-drift-minimal | query:calls by either side: or neither side known | PASS |  |
+| schema-drift-minimal | query:calls by either side: a filter beside | PASS |  |
+| schema-drift-minimal | query:calls by either side: the last few | PASS |  |
+| schema-drift-minimal | query:calls by either side: the last by key | PASS |  |
+| schema-drift-minimal | query:calls by either side: everyone else | PASS |  |
+| schema-drift-minimal | query:calls by either side: as plain text | PASS |  |
 | schema-drift-minimal | service:schema-drift-minimal:no table left service unexpectedly | PASS |  |
 | schema-drift-unseen | converge:Dim | PASS |  |
 | schema-drift-unseen | converge:Event | PASS |  |
@@ -1907,6 +2067,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | schema-drift-unseen | converge:marketplaces | PASS |  |
 | schema-drift-unseen | converge:order_items | PASS |  |
 | schema-drift-unseen | converge:orders | PASS |  |
+| schema-drift-unseen | converge:phone_calls | PASS |  |
+| schema-drift-unseen | converge:phone_contacts | PASS |  |
 | schema-drift-unseen | converge:product_reviews | PASS |  |
 | schema-drift-unseen | converge:renamed_target | PASS |  |
 | schema-drift-unseen | converge:sellers | PASS |  |
@@ -2154,6 +2316,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | schema-drift-unseen | query:row compared with an aggregating subquery over no rows | PASS |  |
 | schema-drift-unseen | query:row compared with a correlated aggregating subquery | PASS |  |
 | schema-drift-unseen | query:the session database beside a table | PASS |  |
+| schema-drift-unseen | query:calls by either side: one contact | PASS |  |
+| schema-drift-unseen | query:calls by either side: two contacts | PASS |  |
+| schema-drift-unseen | query:calls by either side: a name in every spelling | PASS |  |
+| schema-drift-unseen | query:calls by either side: a name with trailing spaces | PASS |  |
+| schema-drift-unseen | query:calls by either side: a contact without a number | PASS |  |
+| schema-drift-unseen | query:calls by either side: no such contact | PASS |  |
+| schema-drift-unseen | query:calls by either side: neither contact | PASS |  |
+| schema-drift-unseen | query:calls by either side: a number nobody called | PASS |  |
+| schema-drift-unseen | query:calls by either side: text parameters | PASS |  |
+| schema-drift-unseen | query:calls by either side: a NULL parameter | PASS |  |
+| schema-drift-unseen | query:calls by either side: a number against text | PASS |  |
+| schema-drift-unseen | query:calls by either side: lists on both sides | PASS |  |
+| schema-drift-unseen | query:calls by either side: a third column of another collation | PASS |  |
+| schema-drift-unseen | query:calls by either side: a third column of integers | PASS |  |
+| schema-drift-unseen | query:calls by either side: or neither side known | PASS |  |
+| schema-drift-unseen | query:calls by either side: a filter beside | PASS |  |
+| schema-drift-unseen | query:calls by either side: the last few | PASS |  |
+| schema-drift-unseen | query:calls by either side: the last by key | PASS |  |
+| schema-drift-unseen | query:calls by either side: everyone else | PASS |  |
+| schema-drift-unseen | query:calls by either side: as plain text | PASS |  |
 | schema-drift-unseen | service:schema-drift-unseen:no table left service unexpectedly | PASS |  |
 | churn-live | live:composite: one first part, ordered by the second | PASS |  |
 | churn-live | live:composite: grouped by the first part | PASS |  |
@@ -2179,6 +2361,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | churn | converge:marketplaces | PASS |  |
 | churn | converge:order_items | PASS |  |
 | churn | converge:orders | PASS |  |
+| churn | converge:phone_calls | PASS |  |
+| churn | converge:phone_contacts | PASS |  |
 | churn | converge:product_reviews | PASS |  |
 | churn | converge:renamed_target | PASS |  |
 | churn | converge:sellers | PASS |  |
@@ -2426,6 +2610,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | churn | query:row compared with an aggregating subquery over no rows | PASS |  |
 | churn | query:row compared with a correlated aggregating subquery | PASS |  |
 | churn | query:the session database beside a table | PASS |  |
+| churn | query:calls by either side: one contact | PASS |  |
+| churn | query:calls by either side: two contacts | PASS |  |
+| churn | query:calls by either side: a name in every spelling | PASS |  |
+| churn | query:calls by either side: a name with trailing spaces | PASS |  |
+| churn | query:calls by either side: a contact without a number | PASS |  |
+| churn | query:calls by either side: no such contact | PASS |  |
+| churn | query:calls by either side: neither contact | PASS |  |
+| churn | query:calls by either side: a number nobody called | PASS |  |
+| churn | query:calls by either side: text parameters | PASS |  |
+| churn | query:calls by either side: a NULL parameter | PASS |  |
+| churn | query:calls by either side: a number against text | PASS |  |
+| churn | query:calls by either side: lists on both sides | PASS |  |
+| churn | query:calls by either side: a third column of another collation | PASS |  |
+| churn | query:calls by either side: a third column of integers | PASS |  |
+| churn | query:calls by either side: or neither side known | PASS |  |
+| churn | query:calls by either side: a filter beside | PASS |  |
+| churn | query:calls by either side: the last few | PASS |  |
+| churn | query:calls by either side: the last by key | PASS |  |
+| churn | query:calls by either side: everyone else | PASS |  |
+| churn | query:calls by either side: as plain text | PASS |  |
 | churn | service:churn:no table left service unexpectedly | PASS |  |
 | contention | converge:Dim | PASS |  |
 | contention | converge:Event | PASS |  |
@@ -2445,6 +2649,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | contention | converge:marketplaces | PASS |  |
 | contention | converge:order_items | PASS |  |
 | contention | converge:orders | PASS |  |
+| contention | converge:phone_calls | PASS |  |
+| contention | converge:phone_contacts | PASS |  |
 | contention | converge:product_reviews | PASS |  |
 | contention | converge:renamed_target | PASS |  |
 | contention | converge:sellers | PASS |  |
@@ -2692,6 +2898,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | contention | query:row compared with an aggregating subquery over no rows | PASS |  |
 | contention | query:row compared with a correlated aggregating subquery | PASS |  |
 | contention | query:the session database beside a table | PASS |  |
+| contention | query:calls by either side: one contact | PASS |  |
+| contention | query:calls by either side: two contacts | PASS |  |
+| contention | query:calls by either side: a name in every spelling | PASS |  |
+| contention | query:calls by either side: a name with trailing spaces | PASS |  |
+| contention | query:calls by either side: a contact without a number | PASS |  |
+| contention | query:calls by either side: no such contact | PASS |  |
+| contention | query:calls by either side: neither contact | PASS |  |
+| contention | query:calls by either side: a number nobody called | PASS |  |
+| contention | query:calls by either side: text parameters | PASS |  |
+| contention | query:calls by either side: a NULL parameter | PASS |  |
+| contention | query:calls by either side: a number against text | PASS |  |
+| contention | query:calls by either side: lists on both sides | PASS |  |
+| contention | query:calls by either side: a third column of another collation | PASS |  |
+| contention | query:calls by either side: a third column of integers | PASS |  |
+| contention | query:calls by either side: or neither side known | PASS |  |
+| contention | query:calls by either side: a filter beside | PASS |  |
+| contention | query:calls by either side: the last few | PASS |  |
+| contention | query:calls by either side: the last by key | PASS |  |
+| contention | query:calls by either side: everyone else | PASS |  |
+| contention | query:calls by either side: as plain text | PASS |  |
 | contention | service:contention:no table left service unexpectedly | PASS |  |
 | execution-budget | hint:interrupts a runaway join | PASS |  |
 | execution-budget | hint:interrupts promptly | PASS |  |
@@ -2716,6 +2942,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | execution-budget | converge:marketplaces | PASS |  |
 | execution-budget | converge:order_items | PASS |  |
 | execution-budget | converge:orders | PASS |  |
+| execution-budget | converge:phone_calls | PASS |  |
+| execution-budget | converge:phone_contacts | PASS |  |
 | execution-budget | converge:product_reviews | PASS |  |
 | execution-budget | converge:renamed_target | PASS |  |
 | execution-budget | converge:sellers | PASS |  |
@@ -2963,6 +3191,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | execution-budget | query:row compared with an aggregating subquery over no rows | PASS |  |
 | execution-budget | query:row compared with a correlated aggregating subquery | PASS |  |
 | execution-budget | query:the session database beside a table | PASS |  |
+| execution-budget | query:calls by either side: one contact | PASS |  |
+| execution-budget | query:calls by either side: two contacts | PASS |  |
+| execution-budget | query:calls by either side: a name in every spelling | PASS |  |
+| execution-budget | query:calls by either side: a name with trailing spaces | PASS |  |
+| execution-budget | query:calls by either side: a contact without a number | PASS |  |
+| execution-budget | query:calls by either side: no such contact | PASS |  |
+| execution-budget | query:calls by either side: neither contact | PASS |  |
+| execution-budget | query:calls by either side: a number nobody called | PASS |  |
+| execution-budget | query:calls by either side: text parameters | PASS |  |
+| execution-budget | query:calls by either side: a NULL parameter | PASS |  |
+| execution-budget | query:calls by either side: a number against text | PASS |  |
+| execution-budget | query:calls by either side: lists on both sides | PASS |  |
+| execution-budget | query:calls by either side: a third column of another collation | PASS |  |
+| execution-budget | query:calls by either side: a third column of integers | PASS |  |
+| execution-budget | query:calls by either side: or neither side known | PASS |  |
+| execution-budget | query:calls by either side: a filter beside | PASS |  |
+| execution-budget | query:calls by either side: the last few | PASS |  |
+| execution-budget | query:calls by either side: the last by key | PASS |  |
+| execution-budget | query:calls by either side: everyone else | PASS |  |
+| execution-budget | query:calls by either side: as plain text | PASS |  |
 | execution-budget | service:execution-budget:no table left service unexpectedly | PASS |  |
 | connection-collation | collation:default #1 | PASS |  |
 | connection-collation | collation:default #2 | PASS |  |
@@ -3007,6 +3255,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | connection-collation | converge:marketplaces | PASS |  |
 | connection-collation | converge:order_items | PASS |  |
 | connection-collation | converge:orders | PASS |  |
+| connection-collation | converge:phone_calls | PASS |  |
+| connection-collation | converge:phone_contacts | PASS |  |
 | connection-collation | converge:product_reviews | PASS |  |
 | connection-collation | converge:renamed_target | PASS |  |
 | connection-collation | converge:sellers | PASS |  |
@@ -3254,6 +3504,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | connection-collation | query:row compared with an aggregating subquery over no rows | PASS |  |
 | connection-collation | query:row compared with a correlated aggregating subquery | PASS |  |
 | connection-collation | query:the session database beside a table | PASS |  |
+| connection-collation | query:calls by either side: one contact | PASS |  |
+| connection-collation | query:calls by either side: two contacts | PASS |  |
+| connection-collation | query:calls by either side: a name in every spelling | PASS |  |
+| connection-collation | query:calls by either side: a name with trailing spaces | PASS |  |
+| connection-collation | query:calls by either side: a contact without a number | PASS |  |
+| connection-collation | query:calls by either side: no such contact | PASS |  |
+| connection-collation | query:calls by either side: neither contact | PASS |  |
+| connection-collation | query:calls by either side: a number nobody called | PASS |  |
+| connection-collation | query:calls by either side: text parameters | PASS |  |
+| connection-collation | query:calls by either side: a NULL parameter | PASS |  |
+| connection-collation | query:calls by either side: a number against text | PASS |  |
+| connection-collation | query:calls by either side: lists on both sides | PASS |  |
+| connection-collation | query:calls by either side: a third column of another collation | PASS |  |
+| connection-collation | query:calls by either side: a third column of integers | PASS |  |
+| connection-collation | query:calls by either side: or neither side known | PASS |  |
+| connection-collation | query:calls by either side: a filter beside | PASS |  |
+| connection-collation | query:calls by either side: the last few | PASS |  |
+| connection-collation | query:calls by either side: the last by key | PASS |  |
+| connection-collation | query:calls by either side: everyone else | PASS |  |
+| connection-collation | query:calls by either side: as plain text | PASS |  |
 | connection-collation | service:connection-collation:no table left service unexpectedly | PASS |  |
 | spill | forced-spill:sort | PASS |  |
 | spill | forced-spill:aggregate | PASS |  |
@@ -3277,6 +3547,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | spill | converge:marketplaces | PASS |  |
 | spill | converge:order_items | PASS |  |
 | spill | converge:orders | PASS |  |
+| spill | converge:phone_calls | PASS |  |
+| spill | converge:phone_contacts | PASS |  |
 | spill | converge:product_reviews | PASS |  |
 | spill | converge:renamed_target | PASS |  |
 | spill | converge:sellers | PASS |  |
@@ -3524,6 +3796,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | spill | query:row compared with an aggregating subquery over no rows | PASS |  |
 | spill | query:row compared with a correlated aggregating subquery | PASS |  |
 | spill | query:the session database beside a table | PASS |  |
+| spill | query:calls by either side: one contact | PASS |  |
+| spill | query:calls by either side: two contacts | PASS |  |
+| spill | query:calls by either side: a name in every spelling | PASS |  |
+| spill | query:calls by either side: a name with trailing spaces | PASS |  |
+| spill | query:calls by either side: a contact without a number | PASS |  |
+| spill | query:calls by either side: no such contact | PASS |  |
+| spill | query:calls by either side: neither contact | PASS |  |
+| spill | query:calls by either side: a number nobody called | PASS |  |
+| spill | query:calls by either side: text parameters | PASS |  |
+| spill | query:calls by either side: a NULL parameter | PASS |  |
+| spill | query:calls by either side: a number against text | PASS |  |
+| spill | query:calls by either side: lists on both sides | PASS |  |
+| spill | query:calls by either side: a third column of another collation | PASS |  |
+| spill | query:calls by either side: a third column of integers | PASS |  |
+| spill | query:calls by either side: or neither side known | PASS |  |
+| spill | query:calls by either side: a filter beside | PASS |  |
+| spill | query:calls by either side: the last few | PASS |  |
+| spill | query:calls by either side: the last by key | PASS |  |
+| spill | query:calls by either side: everyone else | PASS |  |
+| spill | query:calls by either side: as plain text | PASS |  |
 | spill | service:spill:no table left service unexpectedly | PASS |  |
 | pooling | wire:multi-statement-setup-and-results | PASS |  |
 | pooling | pool:concurrent-borrows(40 over 4) | PASS |  |
@@ -3547,6 +3839,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | pooling | converge:marketplaces | PASS |  |
 | pooling | converge:order_items | PASS |  |
 | pooling | converge:orders | PASS |  |
+| pooling | converge:phone_calls | PASS |  |
+| pooling | converge:phone_contacts | PASS |  |
 | pooling | converge:product_reviews | PASS |  |
 | pooling | converge:renamed_target | PASS |  |
 | pooling | converge:sellers | PASS |  |
@@ -3794,6 +4088,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | pooling | query:row compared with an aggregating subquery over no rows | PASS |  |
 | pooling | query:row compared with a correlated aggregating subquery | PASS |  |
 | pooling | query:the session database beside a table | PASS |  |
+| pooling | query:calls by either side: one contact | PASS |  |
+| pooling | query:calls by either side: two contacts | PASS |  |
+| pooling | query:calls by either side: a name in every spelling | PASS |  |
+| pooling | query:calls by either side: a name with trailing spaces | PASS |  |
+| pooling | query:calls by either side: a contact without a number | PASS |  |
+| pooling | query:calls by either side: no such contact | PASS |  |
+| pooling | query:calls by either side: neither contact | PASS |  |
+| pooling | query:calls by either side: a number nobody called | PASS |  |
+| pooling | query:calls by either side: text parameters | PASS |  |
+| pooling | query:calls by either side: a NULL parameter | PASS |  |
+| pooling | query:calls by either side: a number against text | PASS |  |
+| pooling | query:calls by either side: lists on both sides | PASS |  |
+| pooling | query:calls by either side: a third column of another collation | PASS |  |
+| pooling | query:calls by either side: a third column of integers | PASS |  |
+| pooling | query:calls by either side: or neither side known | PASS |  |
+| pooling | query:calls by either side: a filter beside | PASS |  |
+| pooling | query:calls by either side: the last few | PASS |  |
+| pooling | query:calls by either side: the last by key | PASS |  |
+| pooling | query:calls by either side: everyone else | PASS |  |
+| pooling | query:calls by either side: as plain text | PASS |  |
 | pooling | service:pooling:no table left service unexpectedly | PASS |  |
 | local-database | create table returns an OK packet | PASS |  |
 | local-database | insert reports its affected rows | PASS |  |
@@ -3832,6 +4146,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | local-database | converge:marketplaces | PASS |  |
 | local-database | converge:order_items | PASS |  |
 | local-database | converge:orders | PASS |  |
+| local-database | converge:phone_calls | PASS |  |
+| local-database | converge:phone_contacts | PASS |  |
 | local-database | converge:product_reviews | PASS |  |
 | local-database | converge:renamed_target | PASS |  |
 | local-database | converge:sellers | PASS |  |
@@ -4079,6 +4395,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | local-database | query:row compared with an aggregating subquery over no rows | PASS |  |
 | local-database | query:row compared with a correlated aggregating subquery | PASS |  |
 | local-database | query:the session database beside a table | PASS |  |
+| local-database | query:calls by either side: one contact | PASS |  |
+| local-database | query:calls by either side: two contacts | PASS |  |
+| local-database | query:calls by either side: a name in every spelling | PASS |  |
+| local-database | query:calls by either side: a name with trailing spaces | PASS |  |
+| local-database | query:calls by either side: a contact without a number | PASS |  |
+| local-database | query:calls by either side: no such contact | PASS |  |
+| local-database | query:calls by either side: neither contact | PASS |  |
+| local-database | query:calls by either side: a number nobody called | PASS |  |
+| local-database | query:calls by either side: text parameters | PASS |  |
+| local-database | query:calls by either side: a NULL parameter | PASS |  |
+| local-database | query:calls by either side: a number against text | PASS |  |
+| local-database | query:calls by either side: lists on both sides | PASS |  |
+| local-database | query:calls by either side: a third column of another collation | PASS |  |
+| local-database | query:calls by either side: a third column of integers | PASS |  |
+| local-database | query:calls by either side: or neither side known | PASS |  |
+| local-database | query:calls by either side: a filter beside | PASS |  |
+| local-database | query:calls by either side: the last few | PASS |  |
+| local-database | query:calls by either side: the last by key | PASS |  |
+| local-database | query:calls by either side: everyone else | PASS |  |
+| local-database | query:calls by either side: as plain text | PASS |  |
 | local-database | service:local-database:no table left service unexpectedly | PASS |  |
 | restart | local:rows survive a SIGKILL | PASS |  |
 | restart | converge:Dim | PASS |  |
@@ -4099,6 +4435,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | restart | converge:marketplaces | PASS |  |
 | restart | converge:order_items | PASS |  |
 | restart | converge:orders | PASS |  |
+| restart | converge:phone_calls | PASS |  |
+| restart | converge:phone_contacts | PASS |  |
 | restart | converge:product_reviews | PASS |  |
 | restart | converge:renamed_target | PASS |  |
 | restart | converge:sellers | PASS |  |
@@ -4346,13 +4684,35 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | restart | query:row compared with an aggregating subquery over no rows | PASS |  |
 | restart | query:row compared with a correlated aggregating subquery | PASS |  |
 | restart | query:the session database beside a table | PASS |  |
+| restart | query:calls by either side: one contact | PASS |  |
+| restart | query:calls by either side: two contacts | PASS |  |
+| restart | query:calls by either side: a name in every spelling | PASS |  |
+| restart | query:calls by either side: a name with trailing spaces | PASS |  |
+| restart | query:calls by either side: a contact without a number | PASS |  |
+| restart | query:calls by either side: no such contact | PASS |  |
+| restart | query:calls by either side: neither contact | PASS |  |
+| restart | query:calls by either side: a number nobody called | PASS |  |
+| restart | query:calls by either side: text parameters | PASS |  |
+| restart | query:calls by either side: a NULL parameter | PASS |  |
+| restart | query:calls by either side: a number against text | PASS |  |
+| restart | query:calls by either side: lists on both sides | PASS |  |
+| restart | query:calls by either side: a third column of another collation | PASS |  |
+| restart | query:calls by either side: a third column of integers | PASS |  |
+| restart | query:calls by either side: or neither side known | PASS |  |
+| restart | query:calls by either side: a filter beside | PASS |  |
+| restart | query:calls by either side: the last few | PASS |  |
+| restart | query:calls by either side: the last by key | PASS |  |
+| restart | query:calls by either side: everyone else | PASS |  |
+| restart | query:calls by either side: as plain text | PASS |  |
+| restart | index:calls by either side: two contacts is read by both columns' indexes | PASS |  |
+| restart | index:calls by either side: lists on both sides is read by both columns' indexes | PASS |  |
 | restart | service:restart:no table left service unexpectedly | PASS |  |
-| activity-history | activity-history:the history is in the control plane pintail reads | PASS | 150022 sync_runs rows for db_4b06a85413bbd2bdf9e6f4fb4301e002 |
+| activity-history | activity-history:the history is in the control plane pintail reads | PASS | 150023 sync_runs rows for db_3d98cefd55e63aea30cab028eab16322 |
 | activity-history | activity-history:the feed pages the full history | PASS | limit=200 returned 200 |
-| activity-history | activity-history:scoped feed stays fast over a large history | PASS | p50 2ms p95 25ms over 150000 rows |
-| activity-history | activity-history:workspace feed stays fast over a large history | PASS | p50 1ms p95 4ms |
-| activity-history | activity-history:25 concurrent feed reads do not pile up | PASS | p50 11ms p99 19ms |
-| activity-history | activity-history:health answers while the feed is hammered | PASS | health p95 11ms |
+| activity-history | activity-history:scoped feed stays fast over a large history | PASS | p50 2ms p95 3ms over 150000 rows |
+| activity-history | activity-history:workspace feed stays fast over a large history | PASS | p50 2ms p95 13ms |
+| activity-history | activity-history:25 concurrent feed reads do not pile up | PASS | p50 14ms p99 19ms |
+| activity-history | activity-history:health answers while the feed is hammered | PASS | health p95 14ms |
 | activity-history | converge:Dim | PASS |  |
 | activity-history | converge:Event | PASS |  |
 | activity-history | converge:Fact | PASS |  |
@@ -4371,6 +4731,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | activity-history | converge:marketplaces | PASS |  |
 | activity-history | converge:order_items | PASS |  |
 | activity-history | converge:orders | PASS |  |
+| activity-history | converge:phone_calls | PASS |  |
+| activity-history | converge:phone_contacts | PASS |  |
 | activity-history | converge:product_reviews | PASS |  |
 | activity-history | converge:renamed_target | PASS |  |
 | activity-history | converge:sellers | PASS |  |
@@ -4618,11 +4980,31 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | activity-history | query:row compared with an aggregating subquery over no rows | PASS |  |
 | activity-history | query:row compared with a correlated aggregating subquery | PASS |  |
 | activity-history | query:the session database beside a table | PASS |  |
+| activity-history | query:calls by either side: one contact | PASS |  |
+| activity-history | query:calls by either side: two contacts | PASS |  |
+| activity-history | query:calls by either side: a name in every spelling | PASS |  |
+| activity-history | query:calls by either side: a name with trailing spaces | PASS |  |
+| activity-history | query:calls by either side: a contact without a number | PASS |  |
+| activity-history | query:calls by either side: no such contact | PASS |  |
+| activity-history | query:calls by either side: neither contact | PASS |  |
+| activity-history | query:calls by either side: a number nobody called | PASS |  |
+| activity-history | query:calls by either side: text parameters | PASS |  |
+| activity-history | query:calls by either side: a NULL parameter | PASS |  |
+| activity-history | query:calls by either side: a number against text | PASS |  |
+| activity-history | query:calls by either side: lists on both sides | PASS |  |
+| activity-history | query:calls by either side: a third column of another collation | PASS |  |
+| activity-history | query:calls by either side: a third column of integers | PASS |  |
+| activity-history | query:calls by either side: or neither side known | PASS |  |
+| activity-history | query:calls by either side: a filter beside | PASS |  |
+| activity-history | query:calls by either side: the last few | PASS |  |
+| activity-history | query:calls by either side: the last by key | PASS |  |
+| activity-history | query:calls by either side: everyone else | PASS |  |
+| activity-history | query:calls by either side: as plain text | PASS |  |
 | activity-history | service:activity-history:no table left service unexpectedly | PASS |  |
-| poll-storm | poll-storm:no request fails under 25 open dashboards | PASS | 0 failed of 4808 |
-| poll-storm | poll-storm:latency stays bounded | PASS | 4808 requests: p50 3ms p99 16ms |
-| poll-storm | poll-storm:health never stalls | PASS | health p99 7ms |
-| poll-storm | poll-storm:replication keeps pace under the storm | PASS | orders replica 7158 vs source 7158 |
+| poll-storm | poll-storm:no request fails under 25 open dashboards | PASS | 0 failed of 4844 |
+| poll-storm | poll-storm:latency stays bounded | PASS | 4844 requests: p50 3ms p99 11ms |
+| poll-storm | poll-storm:health never stalls | PASS | health p99 13ms |
+| poll-storm | poll-storm:replication keeps pace under the storm | PASS | orders replica 7242 vs source 7242 |
 | poll-storm | converge:Dim | PASS |  |
 | poll-storm | converge:Event | PASS |  |
 | poll-storm | converge:Fact | PASS |  |
@@ -4641,6 +5023,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | poll-storm | converge:marketplaces | PASS |  |
 | poll-storm | converge:order_items | PASS |  |
 | poll-storm | converge:orders | PASS |  |
+| poll-storm | converge:phone_calls | PASS |  |
+| poll-storm | converge:phone_contacts | PASS |  |
 | poll-storm | converge:product_reviews | PASS |  |
 | poll-storm | converge:renamed_target | PASS |  |
 | poll-storm | converge:sellers | PASS |  |
@@ -4888,6 +5272,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | poll-storm | query:row compared with an aggregating subquery over no rows | PASS |  |
 | poll-storm | query:row compared with a correlated aggregating subquery | PASS |  |
 | poll-storm | query:the session database beside a table | PASS |  |
+| poll-storm | query:calls by either side: one contact | PASS |  |
+| poll-storm | query:calls by either side: two contacts | PASS |  |
+| poll-storm | query:calls by either side: a name in every spelling | PASS |  |
+| poll-storm | query:calls by either side: a name with trailing spaces | PASS |  |
+| poll-storm | query:calls by either side: a contact without a number | PASS |  |
+| poll-storm | query:calls by either side: no such contact | PASS |  |
+| poll-storm | query:calls by either side: neither contact | PASS |  |
+| poll-storm | query:calls by either side: a number nobody called | PASS |  |
+| poll-storm | query:calls by either side: text parameters | PASS |  |
+| poll-storm | query:calls by either side: a NULL parameter | PASS |  |
+| poll-storm | query:calls by either side: a number against text | PASS |  |
+| poll-storm | query:calls by either side: lists on both sides | PASS |  |
+| poll-storm | query:calls by either side: a third column of another collation | PASS |  |
+| poll-storm | query:calls by either side: a third column of integers | PASS |  |
+| poll-storm | query:calls by either side: or neither side known | PASS |  |
+| poll-storm | query:calls by either side: a filter beside | PASS |  |
+| poll-storm | query:calls by either side: the last few | PASS |  |
+| poll-storm | query:calls by either side: the last by key | PASS |  |
+| poll-storm | query:calls by either side: everyone else | PASS |  |
+| poll-storm | query:calls by either side: as plain text | PASS |  |
 | poll-storm | service:poll-storm:no table left service unexpectedly | PASS |  |
 | control-plane | api:auth login issues a fresh token | PASS |  |
 | control-plane | api:auth setup status responds | PASS |  |
@@ -4929,6 +5333,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | control-plane | converge:marketplaces | PASS |  |
 | control-plane | converge:order_items | PASS |  |
 | control-plane | converge:orders | PASS |  |
+| control-plane | converge:phone_calls | PASS |  |
+| control-plane | converge:phone_contacts | PASS |  |
 | control-plane | converge:product_reviews | PASS |  |
 | control-plane | converge:renamed_target | PASS |  |
 | control-plane | converge:sellers | PASS |  |
@@ -5176,6 +5582,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | control-plane | query:row compared with an aggregating subquery over no rows | PASS |  |
 | control-plane | query:row compared with a correlated aggregating subquery | PASS |  |
 | control-plane | query:the session database beside a table | PASS |  |
+| control-plane | query:calls by either side: one contact | PASS |  |
+| control-plane | query:calls by either side: two contacts | PASS |  |
+| control-plane | query:calls by either side: a name in every spelling | PASS |  |
+| control-plane | query:calls by either side: a name with trailing spaces | PASS |  |
+| control-plane | query:calls by either side: a contact without a number | PASS |  |
+| control-plane | query:calls by either side: no such contact | PASS |  |
+| control-plane | query:calls by either side: neither contact | PASS |  |
+| control-plane | query:calls by either side: a number nobody called | PASS |  |
+| control-plane | query:calls by either side: text parameters | PASS |  |
+| control-plane | query:calls by either side: a NULL parameter | PASS |  |
+| control-plane | query:calls by either side: a number against text | PASS |  |
+| control-plane | query:calls by either side: lists on both sides | PASS |  |
+| control-plane | query:calls by either side: a third column of another collation | PASS |  |
+| control-plane | query:calls by either side: a third column of integers | PASS |  |
+| control-plane | query:calls by either side: or neither side known | PASS |  |
+| control-plane | query:calls by either side: a filter beside | PASS |  |
+| control-plane | query:calls by either side: the last few | PASS |  |
+| control-plane | query:calls by either side: the last by key | PASS |  |
+| control-plane | query:calls by either side: everyone else | PASS |  |
+| control-plane | query:calls by either side: as plain text | PASS |  |
 | control-plane | service:control-plane:no table left service unexpectedly | PASS |  |
 | snapshot-ddl-window | a table created just before a forced snapshot is still adopted | PASS |  |
 | snapshot-ddl-window | converge:Dim | PASS |  |
@@ -5197,6 +5623,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | snapshot-ddl-window | converge:marketplaces | PASS |  |
 | snapshot-ddl-window | converge:order_items | PASS |  |
 | snapshot-ddl-window | converge:orders | PASS |  |
+| snapshot-ddl-window | converge:phone_calls | PASS |  |
+| snapshot-ddl-window | converge:phone_contacts | PASS |  |
 | snapshot-ddl-window | converge:product_reviews | PASS |  |
 | snapshot-ddl-window | converge:renamed_target | PASS |  |
 | snapshot-ddl-window | converge:sellers | PASS |  |
@@ -5444,6 +5872,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | snapshot-ddl-window | query:row compared with an aggregating subquery over no rows | PASS |  |
 | snapshot-ddl-window | query:row compared with a correlated aggregating subquery | PASS |  |
 | snapshot-ddl-window | query:the session database beside a table | PASS |  |
+| snapshot-ddl-window | query:calls by either side: one contact | PASS |  |
+| snapshot-ddl-window | query:calls by either side: two contacts | PASS |  |
+| snapshot-ddl-window | query:calls by either side: a name in every spelling | PASS |  |
+| snapshot-ddl-window | query:calls by either side: a name with trailing spaces | PASS |  |
+| snapshot-ddl-window | query:calls by either side: a contact without a number | PASS |  |
+| snapshot-ddl-window | query:calls by either side: no such contact | PASS |  |
+| snapshot-ddl-window | query:calls by either side: neither contact | PASS |  |
+| snapshot-ddl-window | query:calls by either side: a number nobody called | PASS |  |
+| snapshot-ddl-window | query:calls by either side: text parameters | PASS |  |
+| snapshot-ddl-window | query:calls by either side: a NULL parameter | PASS |  |
+| snapshot-ddl-window | query:calls by either side: a number against text | PASS |  |
+| snapshot-ddl-window | query:calls by either side: lists on both sides | PASS |  |
+| snapshot-ddl-window | query:calls by either side: a third column of another collation | PASS |  |
+| snapshot-ddl-window | query:calls by either side: a third column of integers | PASS |  |
+| snapshot-ddl-window | query:calls by either side: or neither side known | PASS |  |
+| snapshot-ddl-window | query:calls by either side: a filter beside | PASS |  |
+| snapshot-ddl-window | query:calls by either side: the last few | PASS |  |
+| snapshot-ddl-window | query:calls by either side: the last by key | PASS |  |
+| snapshot-ddl-window | query:calls by either side: everyone else | PASS |  |
+| snapshot-ddl-window | query:calls by either side: as plain text | PASS |  |
 | snapshot-ddl-window | service:snapshot-ddl-window:no table left service unexpectedly | PASS |  |
 | drop-table-cdc | drop-table:replicates before the drop | PASS |  |
 | drop-table-cdc | drop-table:source drop marks the table orphaned | PASS |  |
@@ -5469,6 +5917,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | drop-table-cdc | converge:marketplaces | PASS |  |
 | drop-table-cdc | converge:order_items | PASS |  |
 | drop-table-cdc | converge:orders | PASS |  |
+| drop-table-cdc | converge:phone_calls | PASS |  |
+| drop-table-cdc | converge:phone_contacts | PASS |  |
 | drop-table-cdc | converge:product_reviews | PASS |  |
 | drop-table-cdc | converge:renamed_target | PASS |  |
 | drop-table-cdc | converge:sellers | PASS |  |
@@ -5716,6 +6166,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | drop-table-cdc | query:row compared with an aggregating subquery over no rows | PASS |  |
 | drop-table-cdc | query:row compared with a correlated aggregating subquery | PASS |  |
 | drop-table-cdc | query:the session database beside a table | PASS |  |
+| drop-table-cdc | query:calls by either side: one contact | PASS |  |
+| drop-table-cdc | query:calls by either side: two contacts | PASS |  |
+| drop-table-cdc | query:calls by either side: a name in every spelling | PASS |  |
+| drop-table-cdc | query:calls by either side: a name with trailing spaces | PASS |  |
+| drop-table-cdc | query:calls by either side: a contact without a number | PASS |  |
+| drop-table-cdc | query:calls by either side: no such contact | PASS |  |
+| drop-table-cdc | query:calls by either side: neither contact | PASS |  |
+| drop-table-cdc | query:calls by either side: a number nobody called | PASS |  |
+| drop-table-cdc | query:calls by either side: text parameters | PASS |  |
+| drop-table-cdc | query:calls by either side: a NULL parameter | PASS |  |
+| drop-table-cdc | query:calls by either side: a number against text | PASS |  |
+| drop-table-cdc | query:calls by either side: lists on both sides | PASS |  |
+| drop-table-cdc | query:calls by either side: a third column of another collation | PASS |  |
+| drop-table-cdc | query:calls by either side: a third column of integers | PASS |  |
+| drop-table-cdc | query:calls by either side: or neither side known | PASS |  |
+| drop-table-cdc | query:calls by either side: a filter beside | PASS |  |
+| drop-table-cdc | query:calls by either side: the last few | PASS |  |
+| drop-table-cdc | query:calls by either side: the last by key | PASS |  |
+| drop-table-cdc | query:calls by either side: everyone else | PASS |  |
+| drop-table-cdc | query:calls by either side: as plain text | PASS |  |
 | drop-table-cdc | service:drop-table-cdc:no table left service unexpectedly | PASS |  |
 | drop-table-recreate | recreate:first generation replicates | PASS |  |
 | drop-table-recreate | recreate:a table recreated under the same name replicates as a new table | PASS |  |
@@ -5739,6 +6209,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | drop-table-recreate | converge:marketplaces | PASS |  |
 | drop-table-recreate | converge:order_items | PASS |  |
 | drop-table-recreate | converge:orders | PASS |  |
+| drop-table-recreate | converge:phone_calls | PASS |  |
+| drop-table-recreate | converge:phone_contacts | PASS |  |
 | drop-table-recreate | converge:product_reviews | PASS |  |
 | drop-table-recreate | converge:renamed_target | PASS |  |
 | drop-table-recreate | converge:sellers | PASS |  |
@@ -5986,12 +6458,35 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | drop-table-recreate | query:row compared with an aggregating subquery over no rows | PASS |  |
 | drop-table-recreate | query:row compared with a correlated aggregating subquery | PASS |  |
 | drop-table-recreate | query:the session database beside a table | PASS |  |
+| drop-table-recreate | query:calls by either side: one contact | PASS |  |
+| drop-table-recreate | query:calls by either side: two contacts | PASS |  |
+| drop-table-recreate | query:calls by either side: a name in every spelling | PASS |  |
+| drop-table-recreate | query:calls by either side: a name with trailing spaces | PASS |  |
+| drop-table-recreate | query:calls by either side: a contact without a number | PASS |  |
+| drop-table-recreate | query:calls by either side: no such contact | PASS |  |
+| drop-table-recreate | query:calls by either side: neither contact | PASS |  |
+| drop-table-recreate | query:calls by either side: a number nobody called | PASS |  |
+| drop-table-recreate | query:calls by either side: text parameters | PASS |  |
+| drop-table-recreate | query:calls by either side: a NULL parameter | PASS |  |
+| drop-table-recreate | query:calls by either side: a number against text | PASS |  |
+| drop-table-recreate | query:calls by either side: lists on both sides | PASS |  |
+| drop-table-recreate | query:calls by either side: a third column of another collation | PASS |  |
+| drop-table-recreate | query:calls by either side: a third column of integers | PASS |  |
+| drop-table-recreate | query:calls by either side: or neither side known | PASS |  |
+| drop-table-recreate | query:calls by either side: a filter beside | PASS |  |
+| drop-table-recreate | query:calls by either side: the last few | PASS |  |
+| drop-table-recreate | query:calls by either side: the last by key | PASS |  |
+| drop-table-recreate | query:calls by either side: everyone else | PASS |  |
+| drop-table-recreate | query:calls by either side: as plain text | PASS |  |
 | drop-table-recreate | service:drop-table-recreate:no table left service unexpectedly | PASS |  |
 | drop-table-polling | polling:fixtures replicate before the mode switch | PASS |  |
+| drop-table-polling | polling:a poll cycle ended before anything is dropped | PASS |  |
 | drop-table-polling | polling:database is healthy before the drop | PASS |  |
 | drop-table-polling | polling:TRUNCATE empties the replica | PASS |  |
 | drop-table-polling | polling:one dropped table does not stop the other tables | PASS |  |
 | drop-table-polling | polling:re-probe restores replication for the surviving tables | PASS |  |
+| drop-table-polling | drop-table:one dropped under polling leaves the catalog | PASS |  |
+| drop-table-polling | drop-table:one dropped beside a probe leaves the catalog | PASS |  |
 | drop-table-polling | converge:Dim | PASS |  |
 | drop-table-polling | converge:Event | PASS |  |
 | drop-table-polling | converge:Fact | PASS |  |
@@ -6011,6 +6506,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | drop-table-polling | converge:marketplaces | PASS |  |
 | drop-table-polling | converge:order_items | PASS |  |
 | drop-table-polling | converge:orders | PASS |  |
+| drop-table-polling | converge:phone_calls | PASS |  |
+| drop-table-polling | converge:phone_contacts | PASS |  |
 | drop-table-polling | converge:product_reviews | PASS |  |
 | drop-table-polling | converge:renamed_target | PASS |  |
 | drop-table-polling | converge:sellers | PASS |  |
@@ -6258,6 +6755,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | drop-table-polling | query:row compared with an aggregating subquery over no rows | PASS |  |
 | drop-table-polling | query:row compared with a correlated aggregating subquery | PASS |  |
 | drop-table-polling | query:the session database beside a table | PASS |  |
+| drop-table-polling | query:calls by either side: one contact | PASS |  |
+| drop-table-polling | query:calls by either side: two contacts | PASS |  |
+| drop-table-polling | query:calls by either side: a name in every spelling | PASS |  |
+| drop-table-polling | query:calls by either side: a name with trailing spaces | PASS |  |
+| drop-table-polling | query:calls by either side: a contact without a number | PASS |  |
+| drop-table-polling | query:calls by either side: no such contact | PASS |  |
+| drop-table-polling | query:calls by either side: neither contact | PASS |  |
+| drop-table-polling | query:calls by either side: a number nobody called | PASS |  |
+| drop-table-polling | query:calls by either side: text parameters | PASS |  |
+| drop-table-polling | query:calls by either side: a NULL parameter | PASS |  |
+| drop-table-polling | query:calls by either side: a number against text | PASS |  |
+| drop-table-polling | query:calls by either side: lists on both sides | PASS |  |
+| drop-table-polling | query:calls by either side: a third column of another collation | PASS |  |
+| drop-table-polling | query:calls by either side: a third column of integers | PASS |  |
+| drop-table-polling | query:calls by either side: or neither side known | PASS |  |
+| drop-table-polling | query:calls by either side: a filter beside | PASS |  |
+| drop-table-polling | query:calls by either side: the last few | PASS |  |
+| drop-table-polling | query:calls by either side: the last by key | PASS |  |
+| drop-table-polling | query:calls by either side: everyone else | PASS |  |
+| drop-table-polling | query:calls by either side: as plain text | PASS |  |
 | drop-table-polling | service:drop-table-polling:no table left service unexpectedly | PASS |  |
 | restart-during-snapshot | restart-during-snapshot:interrupts a copy in flight | PASS |  |
 | restart-during-snapshot | restart-during-snapshot:the database resumes replicating on its own | PASS |  |
@@ -6282,6 +6799,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | restart-during-snapshot | converge:marketplaces | PASS |  |
 | restart-during-snapshot | converge:order_items | PASS |  |
 | restart-during-snapshot | converge:orders | PASS |  |
+| restart-during-snapshot | converge:phone_calls | PASS |  |
+| restart-during-snapshot | converge:phone_contacts | PASS |  |
 | restart-during-snapshot | converge:product_reviews | PASS |  |
 | restart-during-snapshot | converge:renamed_target | PASS |  |
 | restart-during-snapshot | converge:sellers | PASS |  |
@@ -6529,6 +7048,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | restart-during-snapshot | query:row compared with an aggregating subquery over no rows | PASS |  |
 | restart-during-snapshot | query:row compared with a correlated aggregating subquery | PASS |  |
 | restart-during-snapshot | query:the session database beside a table | PASS |  |
+| restart-during-snapshot | query:calls by either side: one contact | PASS |  |
+| restart-during-snapshot | query:calls by either side: two contacts | PASS |  |
+| restart-during-snapshot | query:calls by either side: a name in every spelling | PASS |  |
+| restart-during-snapshot | query:calls by either side: a name with trailing spaces | PASS |  |
+| restart-during-snapshot | query:calls by either side: a contact without a number | PASS |  |
+| restart-during-snapshot | query:calls by either side: no such contact | PASS |  |
+| restart-during-snapshot | query:calls by either side: neither contact | PASS |  |
+| restart-during-snapshot | query:calls by either side: a number nobody called | PASS |  |
+| restart-during-snapshot | query:calls by either side: text parameters | PASS |  |
+| restart-during-snapshot | query:calls by either side: a NULL parameter | PASS |  |
+| restart-during-snapshot | query:calls by either side: a number against text | PASS |  |
+| restart-during-snapshot | query:calls by either side: lists on both sides | PASS |  |
+| restart-during-snapshot | query:calls by either side: a third column of another collation | PASS |  |
+| restart-during-snapshot | query:calls by either side: a third column of integers | PASS |  |
+| restart-during-snapshot | query:calls by either side: or neither side known | PASS |  |
+| restart-during-snapshot | query:calls by either side: a filter beside | PASS |  |
+| restart-during-snapshot | query:calls by either side: the last few | PASS |  |
+| restart-during-snapshot | query:calls by either side: the last by key | PASS |  |
+| restart-during-snapshot | query:calls by either side: everyone else | PASS |  |
+| restart-during-snapshot | query:calls by either side: as plain text | PASS |  |
 | restart-during-snapshot | service:restart-during-snapshot:no table left service unexpectedly | PASS |  |
 | restart-during-resync | restart-during-resync:interrupts a resync in flight | PASS |  |
 | restart-during-resync | restart-during-resync:the interrupted table comes back on its own | PASS |  |
@@ -6555,6 +7094,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | restart-during-resync | converge:marketplaces | PASS |  |
 | restart-during-resync | converge:order_items | PASS |  |
 | restart-during-resync | converge:orders | PASS |  |
+| restart-during-resync | converge:phone_calls | PASS |  |
+| restart-during-resync | converge:phone_contacts | PASS |  |
 | restart-during-resync | converge:product_reviews | PASS |  |
 | restart-during-resync | converge:renamed_target | PASS |  |
 | restart-during-resync | converge:sellers | PASS |  |
@@ -6802,14 +7343,34 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | restart-during-resync | query:row compared with an aggregating subquery over no rows | PASS |  |
 | restart-during-resync | query:row compared with a correlated aggregating subquery | PASS |  |
 | restart-during-resync | query:the session database beside a table | PASS |  |
+| restart-during-resync | query:calls by either side: one contact | PASS |  |
+| restart-during-resync | query:calls by either side: two contacts | PASS |  |
+| restart-during-resync | query:calls by either side: a name in every spelling | PASS |  |
+| restart-during-resync | query:calls by either side: a name with trailing spaces | PASS |  |
+| restart-during-resync | query:calls by either side: a contact without a number | PASS |  |
+| restart-during-resync | query:calls by either side: no such contact | PASS |  |
+| restart-during-resync | query:calls by either side: neither contact | PASS |  |
+| restart-during-resync | query:calls by either side: a number nobody called | PASS |  |
+| restart-during-resync | query:calls by either side: text parameters | PASS |  |
+| restart-during-resync | query:calls by either side: a NULL parameter | PASS |  |
+| restart-during-resync | query:calls by either side: a number against text | PASS |  |
+| restart-during-resync | query:calls by either side: lists on both sides | PASS |  |
+| restart-during-resync | query:calls by either side: a third column of another collation | PASS |  |
+| restart-during-resync | query:calls by either side: a third column of integers | PASS |  |
+| restart-during-resync | query:calls by either side: or neither side known | PASS |  |
+| restart-during-resync | query:calls by either side: a filter beside | PASS |  |
+| restart-during-resync | query:calls by either side: the last few | PASS |  |
+| restart-during-resync | query:calls by either side: the last by key | PASS |  |
+| restart-during-resync | query:calls by either side: everyone else | PASS |  |
+| restart-during-resync | query:calls by either side: as plain text | PASS |  |
 | restart-during-resync | service:restart-during-resync:no table left service unexpectedly | PASS |  |
 | memory-pressure | memory-pressure:a CDC table with a secondary UNIQUE key streams under the ceiling | PASS | pintail 40, source 40 |
-| memory-pressure | memory-pressure:the process survives the storm | PASS | wire 240 ok, http 109 ok, dashboards 108 ok; no errors |
+| memory-pressure | memory-pressure:the process survives the storm | PASS | wire 240 ok, http 85 ok, dashboards 108 ok; no errors |
 | memory-pressure | memory-pressure:every failure is a designed refusal | PASS | only refusals; 0 dashboard requests failed |
-| memory-pressure | memory-pressure:work still gets done | PASS | wire 240 of 240, http 109 |
-| memory-pressure | memory-pressure:wire queries are not starved by the HTTP surface | PASS | wire p50 204ms p99 1052ms over 240 queries |
-| memory-pressure | memory-pressure:health never stalls | PASS | health p99 10ms over 8 samples |
-| memory-pressure | memory-pressure:the process stays inside its ceiling | PASS | peak RSS 153MB with a 256MB budget |
+| memory-pressure | memory-pressure:work still gets done | PASS | wire 240 of 240, http 85 |
+| memory-pressure | memory-pressure:wire queries are not starved by the HTTP surface | PASS | wire p50 226ms p99 1141ms over 240 queries |
+| memory-pressure | memory-pressure:health never stalls | PASS | health p99 9ms over 8 samples |
+| memory-pressure | memory-pressure:the process stays inside its ceiling | PASS | peak RSS 167MB with a 256MB budget |
 | memory-pressure | memory-pressure:the replica catches up after the storm | PASS | big 200800 vs source 200800 |
 | memory-pressure | memory-pressure:queries recover once the storm passes | PASS | 3 of 3 sequential queries succeeded |
 | memory-pressure | converge:Dim | PASS |  |
@@ -6831,6 +7392,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | memory-pressure | converge:marketplaces | PASS |  |
 | memory-pressure | converge:order_items | PASS |  |
 | memory-pressure | converge:orders | PASS |  |
+| memory-pressure | converge:phone_calls | PASS |  |
+| memory-pressure | converge:phone_contacts | PASS |  |
 | memory-pressure | converge:product_reviews | PASS |  |
 | memory-pressure | converge:renamed_target | PASS |  |
 | memory-pressure | converge:sellers | PASS |  |
@@ -7078,12 +7641,32 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | memory-pressure | query:row compared with an aggregating subquery over no rows | PASS |  |
 | memory-pressure | query:row compared with a correlated aggregating subquery | PASS |  |
 | memory-pressure | query:the session database beside a table | PASS |  |
+| memory-pressure | query:calls by either side: one contact | PASS |  |
+| memory-pressure | query:calls by either side: two contacts | PASS |  |
+| memory-pressure | query:calls by either side: a name in every spelling | PASS |  |
+| memory-pressure | query:calls by either side: a name with trailing spaces | PASS |  |
+| memory-pressure | query:calls by either side: a contact without a number | PASS |  |
+| memory-pressure | query:calls by either side: no such contact | PASS |  |
+| memory-pressure | query:calls by either side: neither contact | PASS |  |
+| memory-pressure | query:calls by either side: a number nobody called | PASS |  |
+| memory-pressure | query:calls by either side: text parameters | PASS |  |
+| memory-pressure | query:calls by either side: a NULL parameter | PASS |  |
+| memory-pressure | query:calls by either side: a number against text | PASS |  |
+| memory-pressure | query:calls by either side: lists on both sides | PASS |  |
+| memory-pressure | query:calls by either side: a third column of another collation | PASS |  |
+| memory-pressure | query:calls by either side: a third column of integers | PASS |  |
+| memory-pressure | query:calls by either side: or neither side known | PASS |  |
+| memory-pressure | query:calls by either side: a filter beside | PASS |  |
+| memory-pressure | query:calls by either side: the last few | PASS |  |
+| memory-pressure | query:calls by either side: the last by key | PASS |  |
+| memory-pressure | query:calls by either side: everyone else | PASS |  |
+| memory-pressure | query:calls by either side: as plain text | PASS |  |
 | memory-pressure | service:memory-pressure:no table left service unexpectedly | PASS |  |
 | reconcile-memory | reconcile-memory:the source holds the large child table | PASS | 2000000 rows |
 | reconcile-memory | reconcile-memory:every child row arrives | PASS | 2000000 of 2000000 |
 | reconcile-memory | reconcile-memory:the cascade removed the deleted parents' children | PASS | 1800000 remain |
 | reconcile-memory | reconcile-memory:reconciliation converges the replica on the source | PASS | child 1800000 vs source 1800000 after 4.4s |
-| reconcile-memory | reconcile-memory:reconciliation is bounded in memory | PASS | RSS 83MB before, peak 312MB during (margin 768MB) |
+| reconcile-memory | reconcile-memory:reconciliation is bounded in memory | PASS | RSS 73MB before, peak 405MB during (margin 768MB) |
 | reconcile-memory | converge:Dim | PASS |  |
 | reconcile-memory | converge:Event | PASS |  |
 | reconcile-memory | converge:Fact | PASS |  |
@@ -7103,6 +7686,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | reconcile-memory | converge:marketplaces | PASS |  |
 | reconcile-memory | converge:order_items | PASS |  |
 | reconcile-memory | converge:orders | PASS |  |
+| reconcile-memory | converge:phone_calls | PASS |  |
+| reconcile-memory | converge:phone_contacts | PASS |  |
 | reconcile-memory | converge:product_reviews | PASS |  |
 | reconcile-memory | converge:renamed_target | PASS |  |
 | reconcile-memory | converge:sellers | PASS |  |
@@ -7350,6 +7935,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | reconcile-memory | query:row compared with an aggregating subquery over no rows | PASS |  |
 | reconcile-memory | query:row compared with a correlated aggregating subquery | PASS |  |
 | reconcile-memory | query:the session database beside a table | PASS |  |
+| reconcile-memory | query:calls by either side: one contact | PASS |  |
+| reconcile-memory | query:calls by either side: two contacts | PASS |  |
+| reconcile-memory | query:calls by either side: a name in every spelling | PASS |  |
+| reconcile-memory | query:calls by either side: a name with trailing spaces | PASS |  |
+| reconcile-memory | query:calls by either side: a contact without a number | PASS |  |
+| reconcile-memory | query:calls by either side: no such contact | PASS |  |
+| reconcile-memory | query:calls by either side: neither contact | PASS |  |
+| reconcile-memory | query:calls by either side: a number nobody called | PASS |  |
+| reconcile-memory | query:calls by either side: text parameters | PASS |  |
+| reconcile-memory | query:calls by either side: a NULL parameter | PASS |  |
+| reconcile-memory | query:calls by either side: a number against text | PASS |  |
+| reconcile-memory | query:calls by either side: lists on both sides | PASS |  |
+| reconcile-memory | query:calls by either side: a third column of another collation | PASS |  |
+| reconcile-memory | query:calls by either side: a third column of integers | PASS |  |
+| reconcile-memory | query:calls by either side: or neither side known | PASS |  |
+| reconcile-memory | query:calls by either side: a filter beside | PASS |  |
+| reconcile-memory | query:calls by either side: the last few | PASS |  |
+| reconcile-memory | query:calls by either side: the last by key | PASS |  |
+| reconcile-memory | query:calls by either side: everyone else | PASS |  |
+| reconcile-memory | query:calls by either side: as plain text | PASS |  |
 | reconcile-memory | service:reconcile-memory:no table left service unexpectedly | PASS |  |
 | drop-database | cross-schema:same-named table replicates first | PASS |  |
 | drop-database | cross-schema:dropping another schema's table leaves this one replicating | PASS |  |
@@ -7378,6 +7983,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | drop-database | converge:marketplaces | PASS |  |
 | drop-database | converge:order_items | PASS |  |
 | drop-database | converge:orders | PASS |  |
+| drop-database | converge:phone_calls | PASS |  |
+| drop-database | converge:phone_contacts | PASS |  |
 | drop-database | converge:product_reviews | PASS |  |
 | drop-database | converge:renamed_target | PASS |  |
 | drop-database | converge:sellers | PASS |  |
@@ -7625,6 +8232,26 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | drop-database | query:row compared with an aggregating subquery over no rows | PASS |  |
 | drop-database | query:row compared with a correlated aggregating subquery | PASS |  |
 | drop-database | query:the session database beside a table | PASS |  |
+| drop-database | query:calls by either side: one contact | PASS |  |
+| drop-database | query:calls by either side: two contacts | PASS |  |
+| drop-database | query:calls by either side: a name in every spelling | PASS |  |
+| drop-database | query:calls by either side: a name with trailing spaces | PASS |  |
+| drop-database | query:calls by either side: a contact without a number | PASS |  |
+| drop-database | query:calls by either side: no such contact | PASS |  |
+| drop-database | query:calls by either side: neither contact | PASS |  |
+| drop-database | query:calls by either side: a number nobody called | PASS |  |
+| drop-database | query:calls by either side: text parameters | PASS |  |
+| drop-database | query:calls by either side: a NULL parameter | PASS |  |
+| drop-database | query:calls by either side: a number against text | PASS |  |
+| drop-database | query:calls by either side: lists on both sides | PASS |  |
+| drop-database | query:calls by either side: a third column of another collation | PASS |  |
+| drop-database | query:calls by either side: a third column of integers | PASS |  |
+| drop-database | query:calls by either side: or neither side known | PASS |  |
+| drop-database | query:calls by either side: a filter beside | PASS |  |
+| drop-database | query:calls by either side: the last few | PASS |  |
+| drop-database | query:calls by either side: the last by key | PASS |  |
+| drop-database | query:calls by either side: everyone else | PASS |  |
+| drop-database | query:calls by either side: as plain text | PASS |  |
 | drop-database | service:drop-database:no table left service unexpectedly | PASS |  |
 | ddl-documented-gaps | converge:Dim | PASS |  |
 | ddl-documented-gaps | converge:Event | PASS |  |
@@ -7645,6 +8272,8 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | ddl-documented-gaps | converge:marketplaces | PASS |  |
 | ddl-documented-gaps | converge:order_items | WARN | row 0: |
 | ddl-documented-gaps | converge:orders | PASS |  |
+| ddl-documented-gaps | converge:phone_calls | PASS |  |
+| ddl-documented-gaps | converge:phone_contacts | PASS |  |
 | ddl-documented-gaps | converge:product_reviews | PASS |  |
 | ddl-documented-gaps | converge:renamed_target | PASS |  |
 | ddl-documented-gaps | converge:sellers | PASS |  |
@@ -7892,39 +8521,59 @@ Source: `mysql:8.4` (server 8.4.11), `binlog_row_metadata=MINIMAL`, fresh contai
 | ddl-documented-gaps | query:row compared with an aggregating subquery over no rows | PASS |  |
 | ddl-documented-gaps | query:row compared with a correlated aggregating subquery | PASS |  |
 | ddl-documented-gaps | query:the session database beside a table | PASS |  |
+| ddl-documented-gaps | query:calls by either side: one contact | PASS |  |
+| ddl-documented-gaps | query:calls by either side: two contacts | PASS |  |
+| ddl-documented-gaps | query:calls by either side: a name in every spelling | PASS |  |
+| ddl-documented-gaps | query:calls by either side: a name with trailing spaces | PASS |  |
+| ddl-documented-gaps | query:calls by either side: a contact without a number | PASS |  |
+| ddl-documented-gaps | query:calls by either side: no such contact | PASS |  |
+| ddl-documented-gaps | query:calls by either side: neither contact | PASS |  |
+| ddl-documented-gaps | query:calls by either side: a number nobody called | PASS |  |
+| ddl-documented-gaps | query:calls by either side: text parameters | PASS |  |
+| ddl-documented-gaps | query:calls by either side: a NULL parameter | PASS |  |
+| ddl-documented-gaps | query:calls by either side: a number against text | PASS |  |
+| ddl-documented-gaps | query:calls by either side: lists on both sides | PASS |  |
+| ddl-documented-gaps | query:calls by either side: a third column of another collation | PASS |  |
+| ddl-documented-gaps | query:calls by either side: a third column of integers | PASS |  |
+| ddl-documented-gaps | query:calls by either side: or neither side known | PASS |  |
+| ddl-documented-gaps | query:calls by either side: a filter beside | PASS |  |
+| ddl-documented-gaps | query:calls by either side: the last few | PASS |  |
+| ddl-documented-gaps | query:calls by either side: the last by key | PASS |  |
+| ddl-documented-gaps | query:calls by either side: everyone else | PASS |  |
+| ddl-documented-gaps | query:calls by either side: as plain text | PASS |  |
 | ddl-documented-gaps | service:ddl-documented-gaps:no table left service unexpectedly | PASS |  |
 
 ## Timing
 
 | Phase | run s | converge s | corpus s |
 |---|---|---|---|
-| snapshot | 0.0 | 0.2 | 1.0 |
-| orm-compat | 2.4 | 0.1 | 0.8 |
-| crud | 0.0 | 0.0 | 0.7 |
-| composite-keys | 0.0 | 0.0 | 0.7 |
-| type-edges | 0.0 | 0.0 | 0.8 |
-| ddl | 6.4 | 0.4 | 0.6 |
-| schema-drift-minimal | 0.0 | 0.1 | 0.6 |
-| schema-drift-unseen | 0.0 | 0.4 | 0.6 |
-| churn | 0.2 | 1.9 | 0.6 |
-| contention | 14.5 | 0.1 | 1.0 |
-| execution-budget | 0.0 | 0.1 | 1.1 |
+| snapshot | 0.0 | 0.2 | 1.2 |
+| orm-compat | 2.5 | 0.1 | 0.8 |
+| crud | 0.0 | 0.1 | 1.1 |
+| composite-keys | 0.0 | 0.1 | 0.9 |
+| type-edges | 0.0 | 0.1 | 0.7 |
+| ddl | 3.1 | 0.7 | 0.7 |
+| schema-drift-minimal | 0.0 | 1.0 | 0.7 |
+| schema-drift-unseen | 0.0 | 4.3 | 0.6 |
+| churn | 0.2 | 1.7 | 0.7 |
+| contention | 12.1 | 0.1 | 1.0 |
+| execution-budget | 0.0 | 0.2 | 1.1 |
 | connection-collation | 0.2 | 0.1 | 0.9 |
-| spill | 6.3 | 0.6 | 1.0 |
-| pooling | 0.0 | 0.1 | 1.0 |
-| local-database | 0.0 | 0.1 | 1.0 |
-| restart | 0.5 | 1.1 | 1.0 |
-| activity-history | 1.4 | 0.6 | 1.0 |
-| poll-storm | 21.2 | 0.1 | 1.0 |
-| control-plane | 21.3 | 0.1 | 0.8 |
-| snapshot-ddl-window | 5.1 | 0.1 | 0.8 |
-| drop-table-cdc | 5.4 | 0.2 | 0.9 |
-| drop-table-recreate | 5.9 | 0.2 | 0.8 |
-| drop-table-polling | 35.7 | 0.1 | 0.9 |
-| restart-during-snapshot | 1.8 | 0.2 | 0.9 |
-| restart-during-resync | 4.0 | 0.1 | 0.8 |
-| memory-pressure | 6.7 | 0.2 | 0.9 |
-| reconcile-memory | 20.5 | 0.2 | 0.7 |
-| drop-database | 9.7 | 0.1 | 0.8 |
-| ddl-documented-gaps | 0.0 | 0.1 | 0.8 |
-| total | 169.3 | 7.5 | 24.4 |
+| spill | 4.2 | 0.1 | 1.0 |
+| pooling | 0.1 | 0.2 | 1.1 |
+| local-database | 0.0 | 0.2 | 1.1 |
+| restart | 0.5 | 0.2 | 1.1 |
+| activity-history | 1.4 | 0.2 | 1.1 |
+| poll-storm | 20.7 | 0.2 | 1.0 |
+| control-plane | 19.4 | 0.2 | 0.9 |
+| snapshot-ddl-window | 5.1 | 0.2 | 1.0 |
+| drop-table-cdc | 5.8 | 0.3 | 1.0 |
+| drop-table-recreate | 5.6 | 0.2 | 0.9 |
+| drop-table-polling | 20.9 | 0.1 | 0.8 |
+| restart-during-snapshot | 2.2 | 0.3 | 1.1 |
+| restart-during-resync | 4.0 | 0.3 | 1.1 |
+| memory-pressure | 7.3 | 0.2 | 1.0 |
+| reconcile-memory | 22.3 | 0.2 | 0.8 |
+| drop-database | 10.3 | 0.2 | 0.9 |
+| ddl-documented-gaps | 0.0 | 0.2 | 0.8 |
+| total | 148.1 | 12.0 | 27.1 |
