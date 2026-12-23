@@ -1648,9 +1648,12 @@ impl<'catalog> Binder<'catalog> {
         {
             return Err(unsupported());
         }
-        let operand_nullable = bind_expr(operand, tables, None)
-            .map_err(|_| unsupported())?
-            .nullable;
+        let bound = bind_expr(operand, tables, None).map_err(|_| unsupported())?;
+        // The clauses below would each draw again, for every candidate row.
+        if bound.draws_per_row() {
+            return Err(unsupported());
+        }
+        let operand_nullable = bound.nullable;
         let nested = |expr: &Expr| Expr::Nested(Box::new(expr.clone()));
         let mut clauses = vec![
             Expr::BinaryOp {

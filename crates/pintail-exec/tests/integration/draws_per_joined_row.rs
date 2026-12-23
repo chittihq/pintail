@@ -167,7 +167,8 @@ fn a_draw_is_no_key_of_a_range_join() {
 
 #[test]
 fn a_draw_tested_against_a_subquery_is_drawn_for_the_joined_row() {
-    let counts = fixture().counts(
+    let fixture = fixture();
+    let counts = fixture.counts(
         "SELECT a.id, COUNT(*) FROM tags a JOIN tags b ON a.g = b.g \
          WHERE a.g * 0 + FLOOR(RAND() * 2) IN \
                (SELECT c.g FROM tags c WHERE c.g = 1 AND c.id <> a.id) GROUP BY a.id",
@@ -176,4 +177,11 @@ fn a_draw_tested_against_a_subquery_is_drawn_for_the_joined_row() {
         counts.iter().any(|count| (1..SHARED).contains(count)),
         "{counts:?}"
     );
+    // One draw keeps about half of the rows; a draw for each of the hundred
+    // rows of the subquery keeps none.
+    let kept = fixture.counts(
+        "SELECT COUNT(*) FROM tags a WHERE a.g * 0 + FLOOR(RAND() * 2) NOT IN \
+           (SELECT c.g * 0 FROM tags c WHERE c.id <> a.id)",
+    )[0];
+    assert!((20..=80).contains(&kept), "{kept}");
 }
