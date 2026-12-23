@@ -10,7 +10,7 @@
     "gate": "bun test && bun run auth && bun run smoke && bun run dashboard"
   },
   "dependencies": {
-    "mysql2": "^3.15.3",
+    "mysql2": "3.25.0",
     "playwright": "^1.58.2"
   }
 }

@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "mysql2": "^3.14.3"
+    "mysql2": "3.25.0"
   }
 }
