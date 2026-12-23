@@ -251,9 +251,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   copies, and a NULL bound as a `LIMIT` count reads as 0.
 - A JSON value compared with `TRUE`, `FALSE` or a predicate (`=`, `<>`,
   `<=>`, ordering, `IN`) is compared as a JSON boolean, as in MySQL, instead
-  of being refused, where the predicate is written beside it; one that
-  reaches it through a subquery, an alias or `IF` is still refused. A
-  BOOLEAN column stays a JSON number. `BETWEEN` and a
+  of being refused, where the predicate is written beside it. One that
+  reaches it through an alias, a derived table or a function compares as the
+  integer MySQL compares. A BOOLEAN column stays a JSON number. `BETWEEN` and a
   simple `CASE` with a JSON value on either side follow MySQL's own
   conversion (a double beside numbers, the JSON text beside text) rather
   than the JSON type order. `JSON IN (NULL, ...)` and `JSON IN (?, ...)` are no longer refused.
