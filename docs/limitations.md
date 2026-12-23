@@ -240,7 +240,12 @@ stays readable as a list of things to fix.
   is answered (`u - 5` where `u` is 3) where `MySQL` refuses it with error
   1690, and a product of two INT UNSIGNED columns past 9223372036854775807
   is refused where `MySQL` answers it.
-- A MEDIUMINT column is declared INT in result-set metadata.
+- A MEDIUMINT column is declared INT in result-set metadata. Some other
+  integer columns are declared wider than `MySQL` declares them, with the
+  same values: `IF` and `CASE` over integer columns of different types,
+  `GREATEST` and `LEAST` of a MEDIUMINT UNSIGNED and a signed column, a
+  YEAR beside a column of another integer type, and `LAG` or `LEAD` with a
+  negative or a MEDIUMINT's written default.
 - The column of a recursive CTE takes its anchor's type, and a member's value
   past that type is answered where MySQL refuses it with error 1264 (`SELECT
   tinyint_col ... UNION ALL SELECT n + 100 ...`). A prepared statement then

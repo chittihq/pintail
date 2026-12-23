@@ -101,8 +101,13 @@ fn projected(
         _ => expression(&projection.expr, query, catalog, facts),
     };
     let mut known = !is_null_literal(&projection.expr);
-    let rank = |medium: bool| if medium { 2 } else { 3 };
-    let mut int = rank(medium(query, index, catalog, facts));
+    let rank = |query: &BoundQuery| {
+        query
+            .projection
+            .get(index)
+            .map_or(3, |item| int_rank(&item.expr, query, catalog, facts))
+    };
+    let mut int = rank(query);
     for branch in query
         .union_all
         .iter()
@@ -120,7 +125,7 @@ fn projected(
             continue;
         };
         // A branch that is a set operation itself is an INT where it says so.
-        let other = rank(!united(branch) && medium(branch, index, catalog, facts));
+        let other = if united(branch) { 3 } else { rank(branch) };
         if known {
             unite(&mut column, &right, (int, other), projection.expr.data_type);
             int = int.max(other);
@@ -147,7 +152,8 @@ fn recursive_column(column: &mut Column) {
 }
 
 /// Gives the integer `column` the type that holds the integer `right` too.
-fn hold_both(column: &mut Column, right: &Column) {
+/// `ints` is the rank of an INT on either side, as [`unite`] takes it.
+fn hold_both(column: &mut Column, right: &Column, ints: (u8, u8)) {
     let widest =
         |column: &Column| unsigned(column) && column.coltype == ColumnType::MysqlTypeLonglong;
     let unified = match (unsigned(column), unsigned(right)) {
@@ -159,8 +165,7 @@ fn hold_both(column: &mut Column, right: &Column) {
         _ => DataType::Int64,
     };
     let nullable = !column.colflags.contains(ColumnFlags::NOT_NULL_FLAG);
-    // No column says here that its INT is a MEDIUMINT.
-    unite(column, right, (3, 3), Some(unified));
+    unite(column, right, ints, Some(unified));
     column.colflags.set(ColumnFlags::NOT_NULL_FLAG, !nullable);
 }
 
@@ -231,30 +236,45 @@ fn unite(column: &mut Column, right: &Column, ints: (u8, u8), unified: Option<Da
     }
 }
 
-/// Whether output column `index` of `query` hands on a MEDIUMINT column. The
-/// display width does not tell: an INT(8) holds every INT.
-fn medium(
+/// The rank of an INT that `expr` is declared as, 2 where it hands on a
+/// MEDIUMINT column. The display width does not tell: an INT(8) holds every
+/// INT.
+fn int_rank(
+    expr: &BoundExpr,
     query: &BoundQuery,
-    index: usize,
     catalog: &CatalogSnapshot,
     facts: &SourceFacts,
-) -> bool {
-    let Some(item) = query.projection.get(index) else {
-        return false;
-    };
-    // Beside a branch of the other sign the column is converted.
-    let read = match &item.expr.kind {
+) -> u8 {
+    match &expr.kind {
+        // Beside a value of the other sign the column is converted.
         BoundExprKind::Scalar {
-            function: ScalarFunction::Cast(DataType::Int64),
+            function: ScalarFunction::Cast(DataType::Int64 | DataType::UInt64),
             args,
-        } if args.len() == 1 => &args[0],
-        _ => &item.expr,
-    };
-    let BoundExprKind::Column(reference) = &read.kind else {
-        return false;
-    };
-    column_fact(reference, catalog, facts)
-        .is_some_and(|fact| fact.mysql_data_type.as_deref() == Some("mediumint"))
+        } if args.len() == 1 => int_rank(&args[0], query, catalog, facts),
+        BoundExprKind::Aggregate(index) => index
+            .checked_sub(query.group_by.len())
+            .and_then(|index| query.aggregates.get(index))
+            .filter(|value| {
+                matches!(
+                    value.function,
+                    AggregateFunction::Minimum
+                        | AggregateFunction::Maximum
+                        | AggregateFunction::AnyValue
+                )
+            })
+            .and_then(|value| value.expr.as_ref())
+            .map_or(3, |expr| int_rank(expr, query, catalog, facts)),
+        BoundExprKind::Column(_) => {
+            let read = resolved_expr(expr, query);
+            let BoundExprKind::Column(reference) = &read.kind else {
+                return 3;
+            };
+            let medium = column_fact(reference, catalog, facts)
+                .is_some_and(|fact| fact.mysql_data_type.as_deref() == Some("mediumint"));
+            if medium { 2 } else { 3 }
+        }
+        _ => 3,
+    }
 }
 
 /// What the source says of the stored column `reference`.
@@ -653,7 +673,11 @@ fn expression(
                                 && integer(&other)
                                 && !matches!(default.kind, BoundExprKind::Column(_))
                             {
-                                hold_both(&mut column, &other);
+                                let ints = (
+                                    int_rank(expr, query, catalog, facts),
+                                    int_rank(default, query, catalog, facts),
+                                );
+                                hold_both(&mut column, &other, ints);
                                 if stored_as_int(&column, default) {
                                     column.coltype = ColumnType::MysqlTypeLong;
                                 }
@@ -901,16 +925,20 @@ fn expression(
                     let mut known = args
                         .iter()
                         .zip(&inputs)
-                        .filter(|(arg, _)| !is_null_literal(arg))
-                        .map(|(_, input)| input);
-                    let numbers = column.character_set == 63 && known.clone().all(integer);
-                    if let Some(widest) = known.clone().map(|input| input.column_length).max() {
+                        .filter(|(arg, _)| !is_null_literal(arg));
+                    let numbers = column.character_set == 63
+                        && known.clone().all(|(_, input)| integer(input));
+                    if let Some(widest) = known.clone().map(|(_, input)| input.column_length).max()
+                    {
                         column.column_length = widest;
                     }
-                    if numbers && let Some(first) = known.next() {
+                    if numbers && let Some((arg, first)) = known.next() {
                         let mut holds = first.clone();
-                        for input in known {
-                            hold_both(&mut holds, input);
+                        let mut int = int_rank(arg, query, catalog, facts);
+                        for (arg, input) in known {
+                            let other = int_rank(arg, query, catalog, facts);
+                            hold_both(&mut holds, input, (int, other));
+                            int = int.max(other);
                         }
                         column.coltype = holds.coltype;
                         column.decimals = holds.decimals;
@@ -2027,6 +2055,24 @@ mod tests {
         ] {
             let (coltype, unsigned, _) = declared(sql)[0];
             assert_eq!((coltype, unsigned), expected, "{sql}");
+        }
+    }
+
+    /// A MEDIUMINT UNSIGNED fits an INT beside any signed type up to INT.
+    #[test]
+    fn a_mediumint_beside_a_signed_integer_is_an_int() {
+        for sql in [
+            "SELECT IFNULL(u24, s8) FROM widths",
+            "SELECT COALESCE(u24, NULL, s16) FROM widths",
+            "SELECT x FROM (SELECT u24 AS x FROM widths) d UNION ALL SELECT s8 FROM widths",
+            "SELECT MIN(u24) FROM widths UNION ALL SELECT s8 FROM widths",
+        ] {
+            let (coltype, unsigned, _) = declared(sql)[0];
+            assert_eq!(
+                (coltype, unsigned),
+                (ColumnType::MysqlTypeLong, false),
+                "{sql}"
+            );
         }
     }
 
