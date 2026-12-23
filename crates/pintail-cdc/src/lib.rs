@@ -9299,6 +9299,26 @@ mod tests {
         assert!(!waiting.since.contains_key(&tables[50]));
     }
 
+    /// Where more piles grow than starts are kept, the larger ones get more of
+    /// them, and a small one beside them is still not left out.
+    #[test]
+    fn a_small_pile_beside_large_ones_comes_round_and_not_first() {
+        let tables = (0..5)
+            .map(|index| std::path::PathBuf::from(format!("table {index}")))
+            .collect::<Vec<_>>();
+        let mut waiting = super::WaitingPiles::default();
+        let mut served = [0; 5];
+        for _ in 0..100 {
+            // Every pile is back by the next cycle.
+            let mut piles = vec![(500, 0), (500, 1), (500, 2), (500, 3), (70, 4)];
+            waiting.rank(&mut piles, |index| &tables[index]);
+            served[piles[0].1] += 1;
+            waiting.served(&tables[piles[0].1]);
+        }
+        assert!((1..=10).contains(&served[4]), "{served:?}");
+        assert!(served[..4].iter().all(|starts| *starts > 20), "{served:?}");
+    }
+
     /// The start kept for a pile is not the table's turn: the next stream
     /// folds its changes, though two tables that had no merge yet wait too.
     #[test]

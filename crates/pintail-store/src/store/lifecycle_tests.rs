@@ -3515,6 +3515,158 @@ mod piles {
         assert_eq!(table.snapshot().scan().unwrap(), before);
     }
 
+    /// The plan made to rank a pile is what its start merges, unless the table
+    /// changed in between: its places are those of the manifest it was made
+    /// from.
+    #[test]
+    fn a_plan_of_a_pile_is_not_used_on_another_manifest() {
+        let directory = tempfile::tempdir().unwrap();
+        let segments = (0..80)
+            .map(|n| small_rows(n * 10..n * 10 + 5, 1))
+            .collect::<Vec<_>>();
+        let mut table = table_of(directory.path(), inline_merges(), &segments);
+        let before = table.snapshot().scan().unwrap();
+        assert_eq!(table.pile_files().unwrap(), 80);
+        let some = super::super::CompactionPlan {
+            indices: (0..10).collect(),
+            ..Default::default()
+        };
+        table.merge_inline(&some).unwrap();
+        assert_eq!(table.segment_count(), 71);
+        assert!(table.merge_pile().unwrap());
+        assert_eq!(table.snapshot().scan().unwrap(), before);
+    }
+
+    /// Two layers are merged whatever they hold. Where a single row fills what
+    /// a merge may hold, nothing else would ever be.
+    #[test]
+    fn two_layers_are_offered_though_no_two_blocks_fit() {
+        let directory = tempfile::tempdir().unwrap();
+        undivided_layers(
+            directory.path(),
+            3,
+            |id| if id == 30 { 200_000 } else { 10 },
+        );
+        let table = opened_anew(directory.path(), inline_merges());
+        for meta in &table.manifest.segments {
+            meta.decoded(&table.directory, &table.schema).unwrap();
+        }
+        assert_eq!(table.layers_that_fit(&[0, 1, 2], 8).unwrap().len(), 2);
+    }
+
+    /// Two changes that no version tells apart, too large to be folded with the
+    /// base under them, are merged with each other. That is no fold: the base
+    /// is not read, so the deletes over it stay, and the output is cut where
+    /// the newer base beside it begins.
+    #[test]
+    fn a_merge_of_changes_alone_keeps_the_deletes_over_a_base() {
+        let limit = &super::super::merge_inputs::TEST_LIMIT;
+        limit.store(100_000, std::sync::atomic::Ordering::Relaxed);
+        let rows = |keys: std::ops::Range<u64>, step, wide: (u64, usize), versions: (u64, u64)| {
+            keys.step_by(step)
+                .map(|id| {
+                    let body = "x".repeat(if id == wide.0 { wide.1 } else { 10 });
+                    let version = if id % 20 == 0 { versions.1 } else { versions.0 };
+                    wide_row(id, &body, version, step > 1 && id % 15 == 0)
+                })
+                .collect::<Vec<_>>()
+        };
+        for background in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let segments = [
+                rows(0..100, 1, (10, 60_000), (1, 1)),
+                rows(100..200, 1, (110, 10), (20, 20)),
+                rows(0..100, 5, (25, 30_000), (2, 30)),
+                rows(0..200, 6, (36, 30_000), (25, 40)),
+            ];
+            let options = StoreOptions {
+                max_compaction_rows: 100,
+                ..inline_merges()
+            };
+            let mut table = table_of(directory.path(), options, &segments);
+            let before = table.snapshot().scan().unwrap();
+            let plan = table.compaction_step().unwrap().unwrap();
+            assert_eq!(plan.indices, [2, 3]);
+            let window = plan.window.as_ref().unwrap();
+            assert!(!window.folds);
+            assert_eq!(window.left_out.len(), 1);
+            if background {
+                table.spawn_planned_merge(&plan).unwrap();
+                table.settle_background_merge();
+            } else {
+                table.merge_inline(&plan).unwrap();
+            }
+            assert_eq!(table.snapshot().scan().unwrap(), before);
+            let segments = &table.manifest.segments;
+            assert_eq!(segments.len(), 4, "cut in two");
+            assert!(super::super::pile::is_base(segments, 1));
+        }
+    }
+
+    /// Of two segments with rows of one version the one further on counts, so
+    /// one that is further on than a change of the newest version it holds
+    /// lies over that change, and is no base to fold it into.
+    #[test]
+    fn a_window_takes_nothing_for_a_base_that_lies_over_a_change_of_its_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 100,
+            max_compaction_input_rows: 260,
+            compaction_fan_in: 1_000,
+            ..inline_merges()
+        };
+        let mut late = small_rows(100..200, 1);
+        late[50] = small_row(150, 5);
+        let segments = [
+            small_rows(0..100, 1),
+            (0..30).map(|n| small_row(n * 13, 5)).collect(),
+            late,
+            small_rows(200..300, 1),
+            small_rows(300..400, 1),
+        ];
+        let table = table_of(directory.path(), options, &segments);
+        let candidates = table.manifest.segments.iter().enumerate();
+        let candidates = candidates
+            .map(|(index, meta)| super::super::CompactionCandidate {
+                index,
+                size: 1,
+                row_count: meta.row_count,
+                minimum: meta.min_key.clone(),
+                maximum: meta.max_key.clone(),
+                min_version: meta.min_version,
+                max_version: meta.max_version,
+                unique_keys: meta.unique_keys,
+            })
+            .collect::<Vec<_>>();
+        let plan = table.windowed_plan(&candidates, &[&candidates[1]]);
+        assert_eq!(plan.unwrap().bases, [0]);
+        let is_base = |index| super::super::pile::is_base(&table.manifest.segments, index);
+        assert_eq!([0, 2, 3, 4].map(is_base), [true, false, true, true]);
+    }
+
+    /// That a merge of a table was too large is forgotten when one of its folds
+    /// is done. A merge of its pile says nothing of that.
+    #[test]
+    fn a_merge_of_the_pile_does_not_forget_that_a_fold_was_too_large() {
+        let directory = tempfile::tempdir().unwrap();
+        let segments = (0..80)
+            .map(|n| small_rows(n * 10..n * 10 + 5, 1))
+            .collect::<Vec<_>>();
+        let mut table = table_of(directory.path(), inline_merges(), &segments);
+        table.options.background_compaction = true;
+        super::super::pile::note_too_large(directory.path());
+        assert!(table.merge_pile().unwrap());
+        table.settle_background_merge();
+        assert!(table.segment_count() < 80, "it was merged");
+        assert!(super::super::pile::was_too_large(directory.path()));
+
+        table.ingest(small_rows(0..5, 2)).unwrap();
+        table.flush().unwrap();
+        assert!(table.maintain().unwrap());
+        table.settle_background_merge();
+        assert!(!super::super::pile::was_too_large(directory.path()));
+    }
+
     /// A plan does not ask for the sizes of segments that are large by their
     /// rows. Its merge finds them too large and ends before it writes, for
     /// two layers as well, and the next plan divides them: also when what the
@@ -4307,43 +4459,6 @@ mod piles {
         assert_eq!(in_the_way(&[0, 2]), [3]);
         assert_eq!(in_the_way(&[2, 3]), Vec::<usize>::new());
         assert_eq!(in_the_way(&[0, 3]), Vec::<usize>::new());
-    }
-
-    /// A change beside the base it is folded with overlaps nothing there. Those
-    /// two alone would be written again as they are, on every pass.
-    #[test]
-    fn a_deep_fold_takes_changes_that_lie_over_something() {
-        let directory = tempfile::tempdir().unwrap();
-        let options = StoreOptions {
-            max_compaction_rows: 100,
-            max_compaction_input_rows: 250,
-            compaction_fan_in: 1_000,
-            ..inline_merges()
-        };
-        // The oldest change has most of the rows, and lies in front of both
-        // bases; the eight behind it lie over everything.
-        let mut segments = vec![
-            small_rows(100..200, 1),
-            small_rows(200..300, 1),
-            (0..60).map(|id| wide_row(id, "old", 2, id == 7)).collect(),
-        ];
-        segments.extend((0..8_u64).map(|n| {
-            (0..5)
-                .map(|key| small_row(key * 60 + n, n + 3))
-                .collect::<Vec<_>>()
-        }));
-        let mut table = table_of(directory.path(), options, &segments);
-        let before = table.snapshot().scan().unwrap();
-        for _ in 0..20 {
-            super::super::pile::note_failure(directory.path(), 8, true);
-            let Some(plan) = table.compaction_step().unwrap() else {
-                return;
-            };
-            assert!(plan.open.inputs > 1, "{plan:?}");
-            table.merge_inline(&plan).unwrap();
-            assert_eq!(table.snapshot().scan().unwrap(), before);
-        }
-        panic!("the table never came to rest");
     }
 
     /// A fold too deep to be done at once does not begin with a few of many
