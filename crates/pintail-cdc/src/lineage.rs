@@ -409,8 +409,11 @@ pub(crate) fn log_opened(
     let encoded =
         serde_json::to_string(&stored).map_err(|error| CdcError::Decode(error.to_string()))?;
     metadata.set_source_mark(SourceMark::LogHeads, database_id, Some(&encoded))?;
-    // From here on the log speaks for itself.
-    metadata.set_source_mark(SourceMark::CopiedFrom, database_id, None)?;
+    if stored.proven {
+        // From here on the log speaks for itself. Until then the server the
+        // copy was read from is all there is to know it by.
+        metadata.set_source_mark(SourceMark::CopiedFrom, database_id, None)?;
+    }
     Ok(None)
 }
 
@@ -499,6 +502,35 @@ mod tests {
         assert_eq!(open("bin.000001", 1, 1), None, "forgotten");
     }
 
+    /// The server a copy was read from counts until its log is known: the
+    /// first file opened proves nothing yet.
+    #[test]
+    fn the_server_copied_from_counts_until_the_log_is_known() {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        metadata
+            .set_source_mark(SourceMark::CopiedFrom, "db-1", Some("uuid-1"))
+            .expect("write");
+        let open = || {
+            let head = super::LogHead {
+                file: "bin.000007".to_owned(),
+                begun: 100,
+                server: 1,
+                sent_by: Some("uuid-1".to_owned()),
+            };
+            assert_eq!(
+                super::log_opened(&metadata, "db-1", head).expect("read and written"),
+                None
+            );
+            metadata
+                .source_mark(SourceMark::CopiedFrom, "db-1")
+                .expect("read")
+        };
+        assert_eq!(open().as_deref(), Some("uuid-1"));
+        assert_eq!(open(), None);
+    }
+
+    #[test]
     fn a_wait_counts_what_was_seen_of_the_server() {
         let start = DateTime::<Utc>::from_timestamp(1_000_000, 0).expect("a time");
         let minute = Duration::from_mins(1);
