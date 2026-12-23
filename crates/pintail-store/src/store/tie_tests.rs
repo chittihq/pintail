@@ -470,12 +470,12 @@ fn random_merges_never_change_what_a_table_answers() {
 /// Changes merged with each other leave no more files than they were. Once
 /// nothing is written the merges come to an end, and nothing lies over
 /// anything else then. Now and then the table is opened by a process that
-/// knows nothing of it. `PINTAIL_FUZZ_SEEDS=<from>-<to>` tries other seeds.
+/// knows nothing of it. `PINTAIL_MERGE_SEEDS=<from>-<to>` tries other seeds.
 #[test]
 #[allow(clippy::too_many_lines)] // one table's life after another
 fn planned_merges_never_change_what_a_table_answers() {
     let (mut windows, mut cut_windows, mut cut, mut for_piles) = (0, 0, 0, 0);
-    let seeds = std::env::var("PINTAIL_FUZZ_SEEDS").unwrap_or_else(|_| "0-120".to_owned());
+    let seeds = std::env::var("PINTAIL_MERGE_SEEDS").unwrap_or_else(|_| "0-120".to_owned());
     let (first, last) = seeds.split_once('-').unwrap();
     for seed in first.parse::<u64>().unwrap()..last.parse().unwrap() {
         let mut dice = Dice(seed ^ 0x51AB);
@@ -696,7 +696,7 @@ fn some_keys(dice: &mut Dice, bases: u64, reach: u64, most: u64) -> Vec<u64> {
 /// and whichever of its bases were folded before.
 #[test]
 fn a_table_written_between_any_two_merges_is_folded() {
-    let seeds = std::env::var("PINTAIL_FUZZ_SEEDS").unwrap_or_else(|_| "0-25".to_owned());
+    let seeds = std::env::var("PINTAIL_MERGE_SEEDS").unwrap_or_else(|_| "0-25".to_owned());
     let (first, last) = seeds.split_once('-').unwrap();
     for seed in first.parse::<u64>().unwrap()..last.parse().unwrap() {
         let mut dice = Dice(seed ^ 0xF01D);
