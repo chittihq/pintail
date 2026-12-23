@@ -206,6 +206,27 @@ const ended = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await subject.prove()
 })
 
+/** The mirror waits for a server and is set to poll it instead. Polling reads tables, not a log: nothing is waited for any more, and tables are copied again. */
+const polled = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  await statement(replica, 'STOP REPLICA')
+  await subject.sql(round(2))
+  await exact(subject, 'ahead-of-the-replica')
+  await pointAt(subject, replica)
+  const { faults } = await standsStill(subject, 5)
+  ctx.check('server:stands-still-until-it-is-polled', !faults.length, faults.join(', '))
+  await subject.ask('/mode', { mode: 'polling' })
+  const { waiting_for_source } = (await subject.status()).replication
+  ctx.check('server:a-polled-server-is-not-waited-for', !waiting_for_source, waiting_for_source?.message)
+  const asked = await until('a table is copied when asked', async () => subject.api(`${subject.path}/tables/a_side/resync`, 'POST').then(() => true, error => { if (String(error).includes('has to wait')) throw error; return false }), 60_000).then(() => 'copied', error => String(error))
+  ctx.check('server:a-polled-server-is-copied-from', asked === 'copied', asked)
+  await until('caught up', async () => { const { replication } = await subject.status(); return replication.caught_up && !replication.waiting_for_source }, 90_000)
+  await promote(replica)
+  const rows = async () => JSON.stringify((await replica.root.query({ sql: `SELECT COUNT(*),SUM(seq),MAX(id) FROM ${subject.schema}.a_side`, rowsAsArray: true }))[0]).replace(/"/g, '')
+  await until('it serves what the server has', async () => (await served(subject)).replace(/"/g, '') === await rows(), 60_000)
+  ctx.check('server:a-polled-server-is-followed', true)
+})
+
 /**
  * The source sends a transaction and holds its commit back until a
  * semi-synchronous replica acknowledges it, which none does for longer than a
@@ -428,6 +449,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-replica-late', area: 'operator', long: true, promise, run: late },
   { slug: 'server-replica-own-writes', area: 'operator', promise, run: own },
   { slug: 'server-wait-ended', area: 'operator', promise, run: ended },
+  { slug: 'server-wait-polled', area: 'operator', promise, run: polled },
   { slug: 'server-commit-held-back', area: 'operator', long: true, promise, run: held },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },

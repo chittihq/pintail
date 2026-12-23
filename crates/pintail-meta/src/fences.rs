@@ -50,7 +50,8 @@ impl CopyMark {
 }
 
 /// What is kept about the server a database's position belongs to. All of it
-/// goes with the position, when every table is copied anew.
+/// goes with the position, when every table is copied anew, and counts only at
+/// the position it was written for or followed to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceMark {
     /// Since when a server has lacked transactions the mirror holds, and what
@@ -94,6 +95,80 @@ impl SourceMark {
         };
         format!("{kind}.{database_id}")
     }
+}
+
+/// Where the database's stream stood when its [`SourceMark`]s were last
+/// written or followed. A key of its own: releases before 0.1.9 move the
+/// position without it, and then the marks say nothing any more.
+fn marks_at_key(database_id: &str) -> String {
+    format!("cdc.source_marks_at.{database_id}")
+}
+
+/// The database's position as text; empty before its first copy has one.
+fn position(connection: &Connection, database_id: &str) -> Result<String> {
+    connection
+        .query_row(
+            "SELECT kind, gtid_set, binlog_file, binlog_pos FROM checkpoints WHERE db_id = ?1",
+            [database_id],
+            |row| {
+                Ok(format!(
+                    "{} {}:{} {}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    row.get::<_, Option<i64>>(3)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ))
+            },
+        )
+        .optional()
+        .context("failed to read the position the source's marks are of")
+        .map(Option::unwrap_or_default)
+}
+
+/// Whether the source's marks are of the position as it stands.
+fn marks_count(connection: &Connection, database_id: &str) -> Result<bool> {
+    let at = read(connection, &marks_at_key(database_id))?;
+    let Some(at) = at else {
+        return Ok(false);
+    };
+    Ok(at == position(connection, database_id)?)
+}
+
+/// Before the position moves, or a mark is written: drops the marks an
+/// earlier release left behind the position it moved.
+pub(crate) fn settle_source_marks(connection: &Connection, database_id: &str) -> Result<()> {
+    if marks_count(connection, database_id)? {
+        return Ok(());
+    }
+    remove_source_marks(connection, database_id)
+}
+
+/// After it: the marks that are there are of the position as it stands now.
+pub(crate) fn follow_source_marks(connection: &Connection, database_id: &str) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (
+                marks_at_key(database_id),
+                position(connection, database_id)?,
+            ),
+        )
+        .context("failed to follow the source's marks")?;
+    Ok(())
+}
+
+fn remove_source_marks(connection: &Connection, database_id: &str) -> Result<()> {
+    for key in SourceMark::ALL
+        .map(|mark| mark.key(database_id))
+        .into_iter()
+        .chain([marks_at_key(database_id)])
+    {
+        connection
+            .execute("DELETE FROM settings WHERE key = ?1", [&key])
+            .with_context(|| format!("failed to clear {key}"))?;
+    }
+    Ok(())
 }
 
 /// `file:offset`. Of the fence, the only key releases before 0.1.8 know.
@@ -235,15 +310,11 @@ pub(crate) fn remove_all(connection: &Connection, database_id: &str) -> Result<(
             )
             .with_context(|| format!("failed to clear the fences of {database_id}"))?;
     }
-    for key in SourceMark::ALL
-        .map(|mark| mark.key(database_id))
-        .into_iter()
-        .chain([crate::cdc_version_carry_key(database_id)])
-    {
-        connection
-            .execute("DELETE FROM settings WHERE key = ?1", [&key])
-            .with_context(|| format!("failed to clear {key}"))?;
-    }
+    remove_source_marks(connection, database_id)?;
+    let key = crate::cdc_version_carry_key(database_id);
+    connection
+        .execute("DELETE FROM settings WHERE key = ?1", [&key])
+        .with_context(|| format!("failed to clear {key}"))?;
     Ok(())
 }
 
@@ -298,16 +369,31 @@ pub(crate) fn rename_table_settings(
 }
 
 impl MetaStore {
-    /// What is kept about the server the database's position belongs to.
+    /// What is kept about the server the database's position belongs to, for
+    /// a stream that goes on there. Nothing once an earlier release has moved
+    /// the position, or while the database is polled, which reads no log.
     ///
     /// # Errors
     ///
     /// Returns an error when the settings cannot be read.
     pub fn source_mark(&self, mark: SourceMark, database_id: &str) -> Result<Option<String>> {
-        self.setting(&mark.key(database_id))
+        let Some(value) = self.setting(&mark.key(database_id))? else {
+            return Ok(None);
+        };
+        let polled: bool = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM databases \
+                 WHERE id = ?1 AND effective_mode = 'polling'",
+                [database_id],
+                |row| row.get(0),
+            )
+            .context("failed to read the mode the source's marks are read in")?;
+        Ok((!polled && marks_count(&self.connection, database_id)?).then_some(value))
     }
 
-    /// Writes a [`Self::source_mark`], or removes it.
+    /// Writes a [`Self::source_mark`] of the position as it stands, or
+    /// removes it.
     ///
     /// # Errors
     ///
@@ -319,10 +405,19 @@ impl MetaStore {
         value: Option<&str>,
     ) -> Result<()> {
         let key = mark.key(database_id);
-        match value {
-            Some(value) => self.set_setting(&key, value),
-            None => self.delete_setting(&key),
-        }
+        let Some(value) = value else {
+            return self.delete_setting(&key);
+        };
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .context("failed to begin writing a mark of the source")?;
+        settle_source_marks(&transaction, database_id)?;
+        self.set_setting(&key, value)?;
+        follow_source_marks(&transaction, database_id)?;
+        transaction
+            .commit()
+            .context("failed to commit a mark of the source")
     }
 
     /// A position of a table's copy, while the stream has not passed it.

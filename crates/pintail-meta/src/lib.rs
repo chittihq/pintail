@@ -1388,7 +1388,12 @@ impl MetaStore {
             .map(i64::try_from)
             .transpose()
             .context("binlog position exceeds i64")?;
-        self.connection
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .context("failed to begin the first snapshot checkpoint")?;
+        fences::settle_source_marks(&transaction, database_id)?;
+        transaction
             .execute(
                 "INSERT INTO checkpoints (\
                    db_id, kind, gtid_set, binlog_file, binlog_pos, updated_at\
@@ -1399,7 +1404,10 @@ impl MetaStore {
             .with_context(|| {
                 format!("failed to initialize snapshot checkpoint for {database_id}")
             })?;
-        Ok(())
+        fences::follow_source_marks(&transaction, database_id)?;
+        transaction
+            .commit()
+            .context("failed to commit the first snapshot checkpoint")
     }
 
     /// When the database's replication checkpoint was last written, as an
@@ -1880,6 +1888,7 @@ impl MetaStore {
             .connection
             .transaction()
             .context("failed to begin CDC checkpoint")?;
+        fences::settle_source_marks(&transaction, database_id)?;
         transaction
             .execute(
                 "INSERT INTO checkpoints (\
@@ -1900,6 +1909,7 @@ impl MetaStore {
                 ),
             )
             .context("failed to persist CDC checkpoint")?;
+        fences::follow_source_marks(&transaction, database_id)?;
         // Facts the statements behind this checkpoint established, written
         // with it: a crash before the commit leaves both as they were.
         for (key, value) in settings {
