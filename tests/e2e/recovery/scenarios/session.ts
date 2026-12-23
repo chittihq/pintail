@@ -372,6 +372,48 @@ async function comparedWhileWriting(ctx: Context) {
   } finally { await source.close() }
 }
 
+/**
+ * A server whose own settings change what a read answers: CHAR values padded to
+ * their full length, and statements that end after a few milliseconds. A
+ * virtual column is computed at each read; MariaDB refuses one of a CHAR, as
+ * its value would depend on the mode.
+ */
+async function hostile(ctx: Context, mode: Mode, limited: boolean, image?: string) {
+  const source = new Source(false, [], image)
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', mode, source)
+    await withSubject(ctx, subject, async () => {
+      // Its own sessions, which compare, are open by then and keep what they have.
+      await subject.seed()
+      await subject.sql(`CREATE TABLE c_padded(code CHAR(12) PRIMARY KEY, fixed CHAR(20) NOT NULL DEFAULT 'x', kind ENUM('a','b'), n INT,
+          glued VARCHAR(40) ${image ? "DEFAULT 'x'" : "AS (CONCAT(fixed,'|')) VIRTUAL"});
+        INSERT INTO c_padded(code,fixed,kind,n) VALUES('a','one','a',1),('b','','b',2),('c  d','two words',NULL,3)`)
+      const limit = image ? 'max_statement_time=0.002' : 'max_execution_time=2'
+      await subject.sql(`SET GLOBAL sql_mode='PAD_CHAR_TO_FULL_LENGTH,ANSI_QUOTES,NO_BACKSLASH_ESCAPES'${limited ? `; SET GLOBAL ${limit}` : ''}`)
+      await subject.land()
+      const changes = async (n: number) => {
+        await subject.sql(`INSERT INTO c_padded(code,fixed,kind,n) VALUES('n${n}','new ${n}','a',${n}); UPDATE c_padded SET fixed='set ${n}' WHERE code='b'; DELETE FROM c_padded WHERE code='${n === 1 ? 'a' : 'n1'}';
+          UPDATE m_subject SET body='set ${n}' WHERE id IN (7,120007); DELETE FROM m_subject WHERE id=${n}`)
+        const wrong = await subject.settle(`changes-${n}`)
+        ctx.check(`session:right-after-changes-${n}`, !wrong.length, JSON.stringify(wrong))
+      }
+      await changes(1)
+      const known = new Set((await subject.activity()).map(r => r.id))
+      await subject.ask('/tables/m_subject/resync')
+      await until('the table is copied', async () => (await subject.activity()).some(r => !known.has(r.id) && r.kind === 'resnapshot' && r.status === 'completed'), 60_000)
+      await changes(2)
+      // What a client reads, to the byte: a comparison of padded values with trimmed ones can be equal.
+      const query = 'SELECT code,CHAR_LENGTH(code),CHAR_LENGTH(fixed),CHAR_LENGTH(glued) FROM c_padded ORDER BY code'
+      const [left, right] = [await subject.rows(query), await subject.replicaRows(query)]
+      ctx.check('session:no-value-is-padded', exactDiff(left, right) === undefined, `${JSON.stringify(left)} read as ${JSON.stringify(right)}`)
+      const errors = [...new Set((await subject.activity()).filter(r => r.status === 'error').map(r => `${r.kind}: ${r.error?.slice(0, 200)}`))]
+      ctx.check('session:nothing-was-cut-off', !errors.length, errors.join(' | '))
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+
 /** Only with an earlier release to start from. */
 const upgrades: Scenario[] = !process.env.PINTAIL_RECOVERY_EARLIER ? [] : (['cdc', 'polling'] as const).flatMap(mode => (['id', 'at'] as const).map(key => ({
   slug: `session-upgrade-in-first-copy-${key}-${mode === 'cdc' ? 'cdc' : 'poll'}`, area: 'operator' as const, promise, earlier: true, long: true,
@@ -381,6 +423,11 @@ const upgrades: Scenario[] = !process.env.PINTAIL_RECOVERY_EARLIER ? [] : (['cdc
   { slug: 'session-upgrade-compared-while-writing', area: 'operator', promise, earlier: true, long: true, run: comparedWhileWriting }])
 
 export const sessionScenarios: Scenario[] = [...upgrades,
+  { slug: 'session-limited-cdc', area: 'operator', promise, run: ctx => hostile(ctx, 'cdc', true) },
+  { slug: 'session-limited-poll', area: 'operator', long: true, promise, run: ctx => hostile(ctx, 'polling', true) },
+  { slug: 'session-limited-mariadb', area: 'operator', long: true, promise, run: ctx => hostile(ctx, 'cdc', true, 'mariadb:11.4') },
+  { slug: 'session-padded-cdc', area: 'operator', long: true, promise, run: ctx => hostile(ctx, 'cdc', false) },
+  { slug: 'session-padded-poll', area: 'operator', promise, run: ctx => hostile(ctx, 'polling', false) },
   { slug: 'session-wide-cdc-57', area: 'operator', long: true, promise, run: ctx => values(ctx, 'cdc', wide, 'mysql:5.7') }, ...([['text', text], ['wide', wide], ['time', time]] as const).flatMap(([name, fixture]) =>
   (['cdc', 'polling'] as const).map(mode => ({ slug: `session-${name}-${mode === 'cdc' ? 'cdc' : 'poll'}`, area: 'operator' as const, promise,
     run: (ctx: Context) => values(ctx, mode, fixture) })))]

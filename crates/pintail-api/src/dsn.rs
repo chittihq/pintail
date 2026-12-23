@@ -44,9 +44,20 @@ const CLIENT_ONLY_PARAMETERS: &[&str] = &[
 /// `TIMESTAMP` in its own time zone, where the binary log has UTC. The driver
 /// does ask for utf8mb4 when it connects, but the pool resets a connection
 /// before it hands it out again, and that restores the server's defaults.
-/// Set up here, it is set again after each reset. Two statements: a proxy
-/// that follows a session's settings can fail to read them in one.
-const SESSION: [&str; 2] = ["SET NAMES utf8mb4", "SET time_zone = '+00:00'"];
+/// Set up here, it is set again after each reset. Statements of their own: a
+/// proxy that follows a session's settings can fail to read them in one.
+///
+/// The last undoes what a server's settings do to reads. Under some of the
+/// modes `sql_mode` can hold, a `CHAR` comes back padded to its full length
+/// or a statement of ours means something else, and a limit on how long a
+/// statement runs cuts a long copy off each time it is tried. The limit has
+/// another name on either server, and neither knows the other's: `MySQL` runs
+/// the text of the first comment and `MariaDB` that of the second.
+const SESSION: [&str; 3] = [
+    "SET NAMES utf8mb4",
+    "SET time_zone = '+00:00'",
+    "SET /*!50708 max_execution_time = 0, */ /*M!100101 max_statement_time = 0, */ sql_mode = ''",
+];
 
 /// What a source's own defaults would have made of the values read from it:
 /// releases before 0.1.8 read in them.
@@ -103,14 +114,21 @@ impl SourceDefaults {
     }
 }
 
-fn as_set_up(zone: &str, charset: &str) -> Result<(), String> {
+fn as_set_up(zone: &str, charset: &str, mode: &str) -> Result<(), String> {
+    if mode.contains("PAD_CHAR_TO_FULL_LENGTH") {
+        return Err(format!(
+            "the source, or a proxy before it, accepted \"{}\" and still answers in sql_mode \
+             {mode}: a CHAR read there is padded with spaces it does not hold",
+            SESSION[2]
+        ));
+    }
     if zone == "+00:00" && charset.eq_ignore_ascii_case("utf8mb4") {
         return Ok(());
     }
     Err(format!(
         "the source, or a proxy before it, accepted \"{}\" and still answers in time zone \
          {zone} and character set {charset}: values read there would be stored wrong",
-        SESSION.join("; ")
+        SESSION[..2].join("; ")
     ))
 }
 
@@ -121,15 +139,16 @@ async fn check_session(pool: &Pool) -> Result<(), String> {
     let asked = async {
         pool.get_conn()
             .await?
-            .query_first::<(Option<String>, Option<String>), _>(
-                "SELECT @@session.time_zone, @@session.character_set_results",
+            .query_first::<(Option<String>, Option<String>, Option<String>), _>(
+                "SELECT @@session.time_zone, @@session.character_set_results, @@session.sql_mode",
             )
             .await
     };
     match asked.await {
-        Ok(Some((zone, charset))) => as_set_up(
+        Ok(Some((zone, charset, mode))) => as_set_up(
             zone.as_deref().unwrap_or("NULL"),
             charset.as_deref().unwrap_or("NULL"),
+            mode.as_deref().unwrap_or_default(),
         ),
         Err(error) if pintail_probe::source_unavailable(&error) => Ok(()),
         Ok(None) => Err("the source did not say what a session of ours reads in".to_owned()),
@@ -304,14 +323,17 @@ mod tests {
 
     #[test]
     fn a_session_that_did_not_take_its_settings_is_refused() {
-        assert!(super::as_set_up("+00:00", "utf8mb4").is_ok());
+        assert!(super::as_set_up("+00:00", "utf8mb4", "").is_ok());
         for (zone, charset) in [("SYSTEM", "utf8mb4"), ("+00:00", "latin1")] {
-            let refused = super::as_set_up(zone, charset).expect_err("must refuse");
+            let refused = super::as_set_up(zone, charset, "").expect_err("must refuse");
             assert!(
                 refused.contains(zone) && refused.contains(charset),
                 "{refused}"
             );
         }
+        let mode = "STRICT_TRANS_TABLES,PAD_CHAR_TO_FULL_LENGTH";
+        let refused = super::as_set_up("+00:00", "utf8mb4", mode).expect_err("must refuse");
+        assert!(refused.contains(mode), "{refused}");
     }
 
     #[test]
