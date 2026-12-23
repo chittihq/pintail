@@ -920,19 +920,11 @@ stays readable as a list of things to fix.
   set, is held in memory for it, and the tables after it wait. A database with
   300,000 rows under a text key and as many in a second table took 11 s, and
   942 MB of memory at its peak where the earlier release had taken 427 MB.
-- A `TINYINT(1)` column is read as a boolean, and a key with one is wrong for a
-  table that holds other numbers than 0 and 1 in it. Under change capture a
-  full comparison of such a table with more than 10,000 rows removes live rows
-  (of 40,000 rows with -1 and 0 in the key, 10,000 were left) or, with 2 in
-  the key, never ends: it holds the database's replication, and its memory
-  grows until the server no longer answers, by more than 5 GB in the first
-  minute. The operator's reconcile of the table starts one, and so does the
-  repair of a table below a cascading foreign key when it compares in full.
-  Copying the table again puts removed rows back. With negative numbers in the
-  key and more than 100,000 rows the table cannot be copied at all: it is
-  flagged for a resync that fails each time, and answers that it is still
-  being copied, never with wrong rows. Rows that differ only in such numbers
-  are one row here.
+- A `TINYINT(1)` column is read as a boolean, in a key too: rows of a table
+  that differ only in numbers other than 0 there are one row here, and a
+  delete of one of them removes it. The source has no index in that order, so
+  a full comparison of a table with other numbers than 0 and 1 in its key has
+  it read and sort the table once for every 10,000 rows.
 - Under polling `caught_up` can read true for one cycle after a full
   comparison although rows changed behind the page it was reading; the next
   cycle brings them.

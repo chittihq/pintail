@@ -556,6 +556,109 @@ async fn a_composite_key_table_pages_and_resumes_exactly() {
     assert_eq!(actual, expected);
 }
 
+/// A `TINYINT(1)` key column with other numbers than 0 and 1 in it: the
+/// source orders its rows by those numbers and the store by a truth value,
+/// and a copy in many pages has every row, one after the other or resumed. Two
+/// rows that differ in the number alone are one row here.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn other_numbers_in_a_boolean_key_are_copied() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let rows =
+        "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < 100) SELECT";
+    mysql
+        .query_batch(&format!(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT ALL ON *.* TO 'pintail'@'%';\
+             CREATE TABLE flag_first (k TINYINT(1), l INT, PRIMARY KEY (k, l));\
+             INSERT INTO flag_first {rows} ELT(n % 4 + 1, -1, 0, 1, 2), n FROM d;\
+             CREATE TABLE flag_last (k TINYINT(1), l INT, PRIMARY KEY (l, k));\
+             INSERT INTO flag_last {rows} ELT(n % 4 + 1, -1, 0, 1, 2), n DIV 2 FROM d;\
+             CREATE TABLE flag_between (g INT, k TINYINT(1), l INT, PRIMARY KEY (g, k, l));\
+             INSERT INTO flag_between {rows} n DIV 40, ELT(n % 4 + 1, -1, 0, 1, 2), n FROM d;"
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("snapshot DSN"));
+    let report = probe(&pool, "app").await.expect("probe source");
+    for resumed in [false, true] {
+        let workspace = tempfile::tempdir().expect("snapshot workspace");
+        let metadata_path = workspace.path().join("pintail-meta.db");
+        MetaStore::open(&metadata_path)
+            .expect("metadata")
+            .upsert_database(
+                DATABASE_ID,
+                "app",
+                mysql.dsn().as_bytes(),
+                "2026-07-30T00:00:00Z",
+            )
+            .expect("register database");
+        for name in ["flag_first", "flag_last", "flag_between"] {
+            let source = report
+                .tables
+                .iter()
+                .find(|table| table.name == name)
+                .expect("probed table");
+            let directory = workspace.path().join(name);
+            let copy = |max_new_chunks| {
+                run_snapshot(
+                    &pool,
+                    &metadata_path,
+                    DATABASE_ID,
+                    &report,
+                    vec![target(source, &directory)],
+                    SnapshotOptions {
+                        workers: 1,
+                        chunk_rows: 9,
+                        max_new_chunks,
+                        ..SnapshotOptions::default()
+                    },
+                )
+            };
+            if resumed {
+                // Stops after four pages, as an interrupted copy does.
+                let _stopped = copy(Some(4)).await;
+            }
+            let copied = copy(None).await.expect("copy");
+            assert!(
+                copied.failed.is_empty(),
+                "{name} resumed={resumed}: {:?}",
+                copied.failed
+            );
+            let columns = if name == "flag_between" {
+                "g, k <> 0, l"
+            } else {
+                "k <> 0, l"
+            };
+            let source_rows = mysql
+                .query_batch(&format!(
+                    "SELECT DISTINCT CONCAT_WS('|', {columns}) FROM {name};"
+                ))
+                .expect("source rows");
+            let mut expected = source_rows.lines().map(str::to_owned).collect::<Vec<_>>();
+            expected.sort();
+            let mut actual = copied.targets[0]
+                .store()
+                .snapshot()
+                .scan()
+                .expect("scan")
+                .iter()
+                .map(|row| {
+                    row.values()
+                        .iter()
+                        .map(|value| match value {
+                            Value::Boolean(value) => u8::from(*value).to_string(),
+                            Value::Int64(value) => value.to_string(),
+                            other => panic!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect::<Vec<_>>();
+            actual.sort();
+            assert_eq!(actual, expected, "{name} resumed={resumed}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_paused_run_flags_no_table() {

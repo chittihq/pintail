@@ -1106,6 +1106,7 @@ async fn snapshot_table(
         .map(|column| quote_identifier(column))
         .collect::<Vec<_>>()
         .join(", ");
+    let ordered = !holds_other_numbers(transaction, &target.source, &qualified_table).await?;
     let started = Instant::now();
     let mut page = 0_usize;
     let mut cursor: Option<Vec<MysqlValue>> = None;
@@ -1177,8 +1178,11 @@ async fn snapshot_table(
         let fetch_ms = fetch_started.elapsed().as_millis();
         let row_offset = page.saturating_mul(options.chunk_rows);
         // `None` when the bound cannot be trusted to order the store's keys
-        // the way the source's ORDER BY ordered the rows (see `order_safe`).
-        let lower = if key_indices.is_empty() {
+        // the way the source's ORDER BY ordered the rows (see `order_safe` and
+        // `holds_other_numbers`). Without it the chunk declares no range.
+        let lower = if !ordered {
+            None
+        } else if key_indices.is_empty() {
             Some(Bound::Included(append_key(row_offset)?))
         } else {
             match &cursor {
@@ -1372,6 +1376,42 @@ fn order_safe(key: &PrimaryKey) -> bool {
     key.parts()
         .iter()
         .all(|part| matches!(part, KeyPart::Int64(_) | KeyPart::UInt64(_)))
+}
+
+/// Whether a `TINYINT(1)` key column holds another number than 0 and 1. The
+/// store has it as a truth value, so the source's order of such rows is not
+/// the store's, and the rows of one chunk lie among those of others.
+async fn holds_other_numbers(
+    transaction: &mut Transaction<'static>,
+    table: &SourceTable,
+    qualified_table: &str,
+) -> Result<bool, SnapshotError> {
+    let ranges = table
+        .columns
+        .iter()
+        .filter(|column| {
+            column.pintail_type == DataType::Boolean
+                && table
+                    .key
+                    .columns
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(&column.name))
+        })
+        .map(|column| {
+            let column = quote_identifier(&column.name);
+            format!("{column} < 0 OR {column} > 1")
+        })
+        .collect::<Vec<_>>();
+    if ranges.is_empty() {
+        return Ok(false);
+    }
+    let found: Option<u8> = transaction
+        .query_first(format!(
+            "SELECT 1 FROM {qualified_table} WHERE {} LIMIT 1",
+            ranges.join(" OR ")
+        ))
+        .await?;
+    Ok(found.is_some())
 }
 
 /// The store key a source key cursor names, converted exactly as the

@@ -1162,6 +1162,199 @@ async fn a_cursor_left_in_the_servers_time_zone_passes_over_nothing() {
     now.disconnect().await.expect("disconnect");
 }
 
+/// Stores of the named tables, empty and registered, in the order given.
+fn empty_targets(
+    report: &pintail_probe::ProbeReport,
+    metadata: &MetaStore,
+    directory: &Path,
+    names: &[&str],
+) -> Vec<PollTarget> {
+    names
+        .iter()
+        .map(|name| {
+            let source = report
+                .tables
+                .iter()
+                .find(|table| table.name == *name)
+                .expect("probed table");
+            metadata
+                .upsert_snapshot_table(DATABASE_ID, name, None, None)
+                .expect("register the table");
+            let store = TableStore::open(
+                directory.join(name),
+                source.table_schema().expect("schema"),
+                StoreOptions::default(),
+            )
+            .expect("store");
+            PollTarget::new(source.clone(), store).expect("target")
+        })
+        .collect()
+}
+
+/// A `TINYINT(1)` key column with other numbers than 0 and 1 in it, which the
+/// replica's key holds as one truth value: a full comparison ends, and it, a
+/// cascade pass and the repair of a `UNIQUE` clash keep the rows the source
+/// has and remove the others.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn other_numbers_in_a_boolean_key_are_compared_and_kept() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE flag_first (k TINYINT(1), l INT, body VARCHAR(20), PRIMARY KEY (k, l));\
+             INSERT INTO flag_first VALUES (-1,1,'a'),(-1,2,'a'),(-1,3,'a'),(0,1,'a'),(0,2,'a'),\
+               (1,20,'a'),(2,5,'a'),(2,6,'a'),(3,7,'a'),(3,8,'a'),(3,9,'a');\
+             CREATE TABLE flag_last (k TINYINT(1), l INT, body VARCHAR(20), PRIMARY KEY (l, k));\
+             INSERT INTO flag_last VALUES (-1,1,'a'),(0,1,'a'),(2,2,'a'),(0,3,'a'),(3,3,'a'),\
+               (1,4,'a'),(0,5,'a'),(2,5,'a'),(2,6,'a');\
+             CREATE TABLE worded (w VARCHAR(8), k TINYINT(1), body VARCHAR(20), PRIMARY KEY (k, w));\
+             INSERT INTO worded VALUES ('b',-1,'a'),('C',-1,'a'),('a',0,'a'),('d',1,'a'),('E',2,'a'),\
+               ('f',2,'a'),('g',3,'a');\
+             CREATE TABLE alone (k TINYINT(1) PRIMARY KEY, body VARCHAR(20));\
+             INSERT INTO alone VALUES (0,'a'),(2,'a');\
+             CREATE TABLE owner (id INT PRIMARY KEY); INSERT INTO owner VALUES (1),(2);\
+             CREATE TABLE owned (id INT, k TINYINT(1), PRIMARY KEY (id, k),\
+               FOREIGN KEY (id) REFERENCES owner (id) ON DELETE CASCADE);\
+             INSERT INTO owned VALUES (1,0),(1,2),(2,-1);\
+             SET foreign_key_checks = 0; DELETE FROM owner WHERE id = 1;\
+             CREATE TABLE coded (k TINYINT(1), l INT, code VARCHAR(8) NOT NULL UNIQUE,\
+               updated_at TIMESTAMP NOT NULL, PRIMARY KEY (k, l));\
+             INSERT INTO coded VALUES (2,1,'x','2026-07-01 10:00:00'),(2,2,'y','2026-07-01 10:00:00');",
+        )
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let compared = [
+        ("flag_first", "IF(k, 1, 0), l, body"),
+        ("flag_last", "IF(k, 1, 0), l, body"),
+        ("worded", "w, IF(k, 1, 0), body"),
+        ("alone", "IF(k, 1, 0), body"),
+        ("owned", "id, IF(k, 1, 0)"),
+        ("owner", "id"),
+    ];
+    let same = |targets: &[PollTarget], tables: &[(&str, &str)], when: &str| {
+        for (name, columns) in tables {
+            let source = mysql
+                .query_batch(&format!("SELECT CONCAT_WS('|', {columns}) FROM {name};"))
+                .expect("source rows");
+            let mut source = source.lines().map(str::to_owned).collect::<Vec<_>>();
+            source.sort();
+            assert_eq!(shown(targets, name), source, "{name} {when}");
+        }
+    };
+    let mut targets = empty_targets(
+        &report,
+        &metadata,
+        workspace.path(),
+        &compared.map(|table| table.0),
+    );
+    for (when, sql) in [
+        ("from nothing", "SELECT 1;"),
+        (
+            "after changes",
+            "DELETE FROM flag_first WHERE (k, l) IN ((-1,1),(0,2),(3,8));\
+             UPDATE flag_first SET body = 'b' WHERE l IN (2,7); INSERT INTO flag_first VALUES (-1,30,'c'),(2,4,'c');\
+             DELETE FROM flag_last WHERE (l, k) IN ((1,-1),(6,2));\
+             UPDATE flag_last SET body = 'b' WHERE l IN (2,5); INSERT INTO flag_last VALUES (-1,9,'c');\
+             DELETE FROM worded WHERE w IN ('C','a'); UPDATE worded SET body = 'b' WHERE w = 'f';\
+             UPDATE alone SET body = 'b';",
+        ),
+        ("once more", "SELECT 1;"),
+        (
+            "with 0 and 1 only",
+            "UPDATE flag_first SET k = IF(k, 1, 0); UPDATE flag_last SET k = IF(k, 1, 0);\
+             DELETE FROM flag_first WHERE l = 7; UPDATE alone SET k = 1 WHERE k = 2;",
+        ),
+    ] {
+        mysql.query_batch(sql).expect(sql);
+        // A comparison that does not end holds more memory with every page.
+        let compared_in = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            run_cdc_reconciliation(
+                &pool,
+                &metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                CdcReconcileScope::Full,
+                2,
+            ),
+        )
+        .await;
+        let result = compared_in
+            .unwrap_or_else(|_| panic!("the comparison {when} did not end"))
+            .expect("comparison");
+        let removed = result
+            .tables
+            .iter()
+            .map(|table| table.tombstones)
+            .sum::<usize>();
+        assert_eq!(
+            removed,
+            match when {
+                "after changes" => 7,
+                "with 0 and 1 only" => 1,
+                _ => 0,
+            },
+            "{when}"
+        );
+        targets = result.targets;
+        same(&targets, &compared, when);
+    }
+
+    // The replica lacks the parent of (1,2), which the source still holds.
+    let passed = run_cdc_reconciliation(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        CdcReconcileScope::Cascade(&["owned".to_owned()]),
+        2,
+    )
+    .await
+    .expect("cascade pass");
+    same(&passed.targets, &compared, "after a cascade pass");
+
+    let targets = empty_targets(&report, &metadata, workspace.path(), &["coded"]);
+    let cycle = |targets| {
+        run_poll_cycle(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            PollOptions {
+                chunk_rows: 2,
+                source_defaults_agree: true,
+                ..PollOptions::default()
+            },
+        )
+    };
+    let polled = cycle(targets).await.expect("first poll");
+    mysql
+        .query_batch(
+            "DELETE FROM coded WHERE l = 1; INSERT INTO coded VALUES (3,9,'x','2026-07-01 11:00:00');",
+        )
+        .expect("reuse the value");
+    let polled = cycle(polled.targets).await.expect("second poll");
+    assert_eq!(outcome(&polled, "coded").unique_repairs, 1);
+    same(
+        &polled.targets,
+        &[("coded", "IF(k, 1, 0), l, code, updated_at")],
+        "after a clash",
+    );
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn options(reconcile: bool) -> PollOptions {
     PollOptions {
         chunk_rows: 2,

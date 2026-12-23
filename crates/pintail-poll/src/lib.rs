@@ -640,6 +640,11 @@ fn tombstone_values(
                 .and_then(|position| key.parts().get(position));
             match key_part {
                 Some(pintail_types::KeyPart::Int64(value)) => Value::Int64(*value),
+                Some(pintail_types::KeyPart::UInt64(value))
+                    if column.data_type() == pintail_types::DataType::Boolean =>
+                {
+                    Value::Boolean(*value != 0)
+                }
                 Some(pintail_types::KeyPart::UInt64(value)) => Value::UInt64(*value),
                 Some(pintail_types::KeyPart::Utf8(value)) => Value::Utf8(value.clone()),
                 Some(pintail_types::KeyPart::Binary(value)) => Value::Binary(value.clone()),
@@ -695,6 +700,20 @@ async fn repair_candidates(
             let decoded = decode_row(&target.source, row, 0, version, false)?;
             present.insert(decoded.key().clone(), decoded);
         }
+        let absent = batch
+            .iter()
+            .filter(|key| !present.contains_key(key))
+            .collect::<Vec<_>>();
+        present.extend(
+            rows_with_other_numbers(
+                connection,
+                source_database,
+                &target.source,
+                &absent,
+                version,
+            )
+            .await?,
+        );
         let mut repairs = Vec::with_capacity(batch.len());
         for key in batch {
             if let Some(written) = written.as_deref_mut() {
@@ -754,7 +773,7 @@ async fn reconcile_cdc_target(
     let durable_version = metadata
         .poll_state(database_id, &target.source.name)?
         .map_or(0, |state| state.version);
-    let version = repair_version(&snapshot, &target.store, durable_version)?;
+    let mut version = repair_version(&snapshot, &target.store, durable_version)?;
     let mut told = below.is_empty();
     let mut before_repair = || -> Result<(), PollError> {
         if !std::mem::replace(&mut told, true) {
@@ -763,16 +782,39 @@ async fn reconcile_cdc_target(
         Ok(())
     };
     let (ingested, tombstone_count, source_count) = if keys_order_like_mysql(&target.source) {
-        reconcile_by_merge(
-            connection,
-            source_database,
-            target,
-            &snapshot,
-            version,
-            chunk_rows,
-            &mut before_repair,
-        )
-        .await?
+        let by_truth = holds_other_numbers(connection, source_database, &target.source).await?;
+        let mut merged = None;
+        if !by_truth {
+            merged = reconcile_by_merge(
+                connection,
+                source_database,
+                target,
+                &snapshot,
+                version,
+                chunk_rows,
+                false,
+                &mut before_repair,
+            )
+            .await?;
+        }
+        if merged.is_none() {
+            // Again from the start, above whatever a merge wrote before it
+            // came to another number.
+            let snapshot = target.store.snapshot();
+            version = repair_version(&snapshot, &target.store, durable_version)?;
+            merged = reconcile_by_merge(
+                connection,
+                source_database,
+                target,
+                &snapshot,
+                version,
+                chunk_rows,
+                true,
+                &mut before_repair,
+            )
+            .await?;
+        }
+        merged.ok_or_else(|| PollError::Decode("a comparison by key was given up".to_owned()))?
     } else {
         reconcile_by_lookup(
             connection,
@@ -850,6 +892,154 @@ fn flags_in_key(table: &SourceTable) -> Vec<bool> {
         })
     };
     table.key.columns.iter().map(flag).collect()
+}
+
+/// The condition under which a source row has another number than 0 and 1 in
+/// a `TINYINT(1)` key column, or `None` for a key without such a column.
+fn other_number_condition(table: &SourceTable) -> Option<String> {
+    let ranges = table
+        .key
+        .columns
+        .iter()
+        .zip(flags_in_key(table))
+        .filter(|(_, flag)| *flag)
+        .map(|(column, _)| {
+            let column = quote_identifier(column);
+            format!("{column} < 0 OR {column} > 1")
+        })
+        .collect::<Vec<_>>();
+    (!ranges.is_empty()).then(|| format!("({})", ranges.join(" OR ")))
+}
+
+/// Whether the source has such a row now.
+async fn holds_other_numbers(
+    connection: &mut Conn,
+    database: &str,
+    table: &SourceTable,
+) -> Result<bool, PollError> {
+    let Some(condition) = other_number_condition(table) else {
+        return Ok(false);
+    };
+    let found: Option<u8> = connection
+        .query_first(format!(
+            "SELECT 1 FROM {}.{} WHERE {condition} LIMIT 1",
+            quote_identifier(database),
+            quote_identifier(&table.name)
+        ))
+        .await?;
+    Ok(found.is_some())
+}
+
+/// Keys looked up at once by [`rows_with_other_numbers`]: up to 254 source
+/// rows can answer to each.
+const OTHER_NUMBER_BATCH: usize = 500;
+
+/// The source's rows for those of `keys` that hold a true `TINYINT(1)`,
+/// where the source has another number than 1. Asked by the key's own values
+/// such a row is not found, and it is there. The last in the source's order
+/// stands where several have one key.
+async fn rows_with_other_numbers(
+    connection: &mut Conn,
+    database: &str,
+    table: &SourceTable,
+    keys: &[&PrimaryKey],
+    version: u64,
+) -> Result<BTreeMap<PrimaryKey, StoredRow>, PollError> {
+    let mut found = BTreeMap::new();
+    let Some(other_number) = other_number_condition(table) else {
+        return Ok(found);
+    };
+    let flags = flags_in_key(table);
+    let keys = keys
+        .iter()
+        .copied()
+        .filter(|key| {
+            key.parts()
+                .iter()
+                .zip(&flags)
+                .any(|(part, flag)| *flag && *part != pintail_types::KeyPart::UInt64(0))
+        })
+        .collect::<Vec<_>>();
+    let (columns, positions): (Vec<_>, Vec<_>) = flags
+        .iter()
+        .enumerate()
+        .filter(|(_, flag)| !**flag)
+        .map(|(position, _)| (table.key.columns[position].clone(), position))
+        .unzip();
+    for batch in keys.chunks(OTHER_NUMBER_BATCH) {
+        let (mut condition, mut parameters) = (format!(" WHERE {other_number}"), Vec::new());
+        if !columns.is_empty() {
+            let rest = batch
+                .iter()
+                .map(|key| {
+                    PrimaryKey::new(
+                        positions
+                            .iter()
+                            .map(|&at| key.parts()[at].clone())
+                            .collect(),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (membership, values) = column_membership_condition(&columns, &rest);
+            condition = format!("{membership} AND {other_number}");
+            parameters = values;
+        }
+        let rows = fetch_rows_page(
+            connection,
+            database,
+            table,
+            &condition,
+            parameters,
+            &poll_order(table, None),
+            usize::MAX,
+            0,
+        )
+        .await?;
+        let asked = batch.iter().copied().collect::<BTreeSet<_>>();
+        for row in rows {
+            let decoded = decode_row(table, row, 0, version, false)?;
+            if asked.contains(decoded.key()) {
+                found.insert(decoded.key().clone(), decoded);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Where a page of source rows ended: the last row's key as the replica has
+/// it, and each `TINYINT(1)` in it as the source does. The next page begins
+/// after the number the source has there, not after its truth value.
+fn page_end(table: &SourceTable, key: &PrimaryKey, read: &[MysqlValue]) -> Vec<MysqlValue> {
+    key.parts()
+        .iter()
+        .zip(flags_in_key(table))
+        .zip(read)
+        .map(|((part, flag), read)| {
+            if flag {
+                read.clone()
+            } else {
+                key_part_mysql_value(part)
+            }
+        })
+        .collect()
+}
+
+/// The key columns of a whole source row, as they were read.
+fn key_as_read(table: &SourceTable, row: &Row) -> Vec<MysqlValue> {
+    table
+        .key
+        .columns
+        .iter()
+        .map(|name| {
+            table
+                .columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(name))
+                .and_then(|index| row.as_ref(index))
+                .cloned()
+                .unwrap_or(MysqlValue::NULL)
+        })
+        .collect()
 }
 
 /// A replica row with its key already built.
@@ -939,6 +1129,13 @@ impl<'a> ReplicaCursor<'a> {
 /// content are stale; what remains in the page is new; and the replica's
 /// tail past the last source key is gone. Returns (refreshed or inserted,
 /// tombstoned, source rows).
+///
+/// A source with other numbers than 0 and 1 in a `TINYINT(1)` key column does
+/// not order its rows as the replica does. `by_truth` has it sort them by the
+/// truth values instead, which no index gives it. Without that the answer is
+/// `None` at the first such number, and what was stored until then may have
+/// to be corrected.
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_by_merge(
     connection: &mut Conn,
     source_database: &str,
@@ -946,17 +1143,28 @@ async fn reconcile_by_merge(
     snapshot: &pintail_store::TableSnapshot,
     version: u64,
     chunk_rows: usize,
+    by_truth: bool,
     before_repair: BeforeRepair<'_>,
-) -> Result<(usize, usize, u64), PollError> {
-    let order = poll_order(&target.source, None);
+) -> Result<Option<(usize, usize, u64)>, PollError> {
     let source = target.source.clone();
+    let flags = flags_in_key(&source);
+    let mut columns = quoted_key(&source);
+    let mut order = columns.clone();
+    if by_truth {
+        for (column, _) in columns.iter_mut().zip(&flags).filter(|(_, flag)| **flag) {
+            *column = format!("({column} <> 0)");
+        }
+        // Of rows with one key here the last stands, the same each time.
+        order.splice(0..0, columns.iter().cloned());
+    }
+    let order = format!(" ORDER BY {}", order.join(","));
     let mut replica = ReplicaCursor::open(snapshot, &source)?;
     let mut ingested = 0;
     let mut tombstones = 0;
     let mut source_count = 0_u64;
-    let mut last_key: Option<PrimaryKey> = None;
+    let mut last_key: Option<Vec<MysqlValue>> = None;
     loop {
-        let (condition, parameters) = keyset_condition(&target.source, last_key.as_ref());
+        let (condition, parameters) = keyset_condition(&columns, last_key.as_deref());
         let rows = fetch_rows_page(
             connection,
             source_database,
@@ -969,6 +1177,19 @@ async fn reconcile_by_merge(
         )
         .await?;
         let fetched = rows.len();
+        if !by_truth
+            && flags.contains(&true)
+            && rows.iter().any(|row| {
+                key_as_read(&source, row)
+                    .iter()
+                    .zip(&flags)
+                    .any(|(read, flag)| {
+                        *flag && !matches!(read, MysqlValue::Int(0 | 1) | MysqlValue::UInt(0 | 1))
+                    })
+            })
+        {
+            return Ok(None);
+        }
         let mut page = BTreeMap::new();
         for row in rows {
             source_count = source_count
@@ -998,7 +1219,7 @@ async fn reconcile_by_merge(
             before_repair()?;
             target.store.ingest(repairs)?;
         }
-        last_key = Some(page_last);
+        last_key = Some(page_last.parts().iter().map(key_part_mysql_value).collect());
         if fetched < chunk_rows {
             break;
         }
@@ -1012,7 +1233,7 @@ async fn reconcile_by_merge(
         before_repair()?;
         target.store.ingest(repairs)?;
     }
-    Ok((ingested, tombstones, source_count))
+    Ok(Some((ingested, tombstones, source_count)))
 }
 
 /// Full-row compare for keys the two sides order differently: a point
@@ -1031,9 +1252,10 @@ async fn reconcile_by_lookup(
     let order = poll_order(&target.source, None);
     let mut ingested = 0;
     let mut source_count = 0_u64;
-    let mut last_key: Option<PrimaryKey> = None;
+    let mut last_key: Option<Vec<MysqlValue>> = None;
     loop {
-        let (condition, parameters) = keyset_condition(&target.source, last_key.as_ref());
+        let (condition, parameters) =
+            keyset_condition(&quoted_key(&target.source), last_key.as_deref());
         let rows = fetch_rows_page(
             connection,
             source_database,
@@ -1051,8 +1273,9 @@ async fn reconcile_by_lookup(
             source_count = source_count
                 .checked_add(1)
                 .ok_or_else(|| PollError::Decode("source row count exceeds UInt64".to_owned()))?;
+            let read = key_as_read(&target.source, &row);
             let decoded = decode_row(&target.source, row, source_count, version, false)?;
-            last_key = Some(decoded.key().clone());
+            last_key = Some(page_end(&target.source, decoded.key(), &read));
             if snapshot
                 .get(decoded.key())?
                 .is_none_or(|stored| stored.values() != decoded.values())
@@ -1185,18 +1408,19 @@ async fn poll_table(
         && !flags_in_key(&target.source).contains(&true)
     {
         let snapshot = target.store.snapshot();
-        let (ingested, gone, _) = reconcile_by_merge(
+        reconcile_by_merge(
             connection,
             source_database,
             target,
             &snapshot,
             version,
             options.chunk_rows,
+            false,
             // Polling owes no cascade: it reads each table below by itself.
             &mut || Ok(()),
         )
-        .await?;
-        Some((ingested, gone))
+        .await?
+        .map(|(ingested, gone, _)| (ingested, gone))
     } else {
         None
     };
@@ -1833,31 +2057,33 @@ async fn reconcile_missing_keys(
     Ok(count)
 }
 
-/// The `WHERE` clause and parameters that continue a key-ordered walk of a
-/// source table after `last_key`, or nothing for the first page.
-fn keyset_condition(
-    table: &SourceTable,
-    last_key: Option<&PrimaryKey>,
-) -> (String, Vec<MysqlValue>) {
-    let Some(key) = last_key else {
-        return (String::new(), Vec::new());
-    };
-    let columns = table
+/// The key's columns, as a statement names them.
+fn quoted_key(table: &SourceTable) -> Vec<String> {
+    table
         .key
         .columns
         .iter()
         .map(|column| quote_identifier(column))
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// The `WHERE` clause and parameters that continue a key-ordered walk of a
+/// source table after `last_key`, each in the order of `columns`, or nothing
+/// for the first page.
+fn keyset_condition(
+    columns: &[String],
+    last_key: Option<&[MysqlValue]>,
+) -> (String, Vec<MysqlValue>) {
+    let Some(key) = last_key else {
+        return (String::new(), Vec::new());
+    };
     let placeholders = vec!["?"; columns.len()];
     let comparison = if columns.len() == 1 {
         format!("{} > ?", columns[0])
     } else {
         format!("({}) > ({})", columns.join(","), placeholders.join(","))
     };
-    (
-        format!(" WHERE {comparison}"),
-        key.parts().iter().map(key_part_mysql_value).collect(),
-    )
+    (format!(" WHERE {comparison}"), key.to_vec())
 }
 
 /// Key-ordered projected rows of a replica range, a bounded chunk at a
@@ -1983,17 +2209,9 @@ async fn fetch_source_keys(
 ) -> Result<BTreeSet<PrimaryKey>, PollError> {
     let order = poll_order(table, None);
     let mut output = BTreeSet::new();
-    let mut last_key: Option<(PrimaryKey, Vec<MysqlValue>)> = None;
-    let flags = flags_in_key(table);
+    let mut last_key: Option<Vec<MysqlValue>> = None;
     loop {
-        let (condition, mut parameters) =
-            keyset_condition(table, last_key.as_ref().map(|(key, _)| key));
-        // The next page begins after the number the source has there.
-        for (index, flag) in flags.iter().enumerate() {
-            if let Some((_, read)) = last_key.as_ref().filter(|_| *flag) {
-                parameters[index].clone_from(&read[index]);
-            }
-        }
+        let (condition, parameters) = keyset_condition(&quoted_key(table), last_key.as_deref());
         let sql = format!(
             "SELECT {} FROM {}.{}{}{} LIMIT {}",
             key_projection(table),
@@ -2008,7 +2226,7 @@ async fn fetch_source_keys(
         for row in rows {
             let read = row.clone().unwrap();
             let key = decode_key(table, row)?;
-            last_key = Some((key.clone(), read));
+            last_key = Some(page_end(table, &key, &read));
             output.insert(key);
         }
         if fetched < chunk_rows {
@@ -2086,7 +2304,7 @@ async fn repair_unique_collisions(
         quote_identifier(database),
         quote_identifier(&target.source.name)
     );
-    let mut tombstones = Vec::new();
+    let mut absent = Vec::new();
     for key in collisions {
         let parameters = key
             .parts()
@@ -2096,7 +2314,15 @@ async fn repair_unique_collisions(
         let exists: Option<u8> = connection
             .exec_first(&sql, Params::Positional(parameters))
             .await?;
-        if exists.is_none()
+        if exists.is_none() {
+            absent.push(key);
+        }
+    }
+    let present =
+        rows_with_other_numbers(connection, database, &target.source, &absent, version).await?;
+    let mut tombstones = Vec::new();
+    for key in absent {
+        if !present.contains_key(key)
             && let Some(row) = current.get(key)
         {
             tombstones.push(StoredRow::new(
