@@ -361,7 +361,9 @@ fn run_claimed_resnapshot(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
-    let copy = run_table_resnapshot_job(state, database_id, table_name);
+    let copy = copied_as_it_is_by_now(database_id, async || {
+        run_table_resnapshot_job(state, database_id, table_name).await
+    });
     let result = match run_job(runtime, claim.signal().until_cancelled(copy)) {
         Ok(Some(result)) => result,
         Ok(None) => Err("cancelled: a reset took this database's job slot"
@@ -379,11 +381,46 @@ fn run_claimed_resnapshot(
     );
 }
 
+/// How often a copy is made for one request while the source goes on changing
+/// the table between the probe and the copy. After that it waits as a copy
+/// that failed otherwise does.
+const COPIES_OF_A_CHANGING_TABLE: usize = 3;
+
+/// Runs `copy`, and again at once while the source had changed what it copies
+/// since its probe: each run takes a probe of its own, and until one lands
+/// the table answers no query. A refused copy has read no row.
+pub(crate) async fn copied_as_it_is_by_now<T>(
+    database_id: &str,
+    copy: impl AsyncFn() -> Result<T, CopyFailure>,
+) -> Result<T, CopyFailure> {
+    for _ in 1..COPIES_OF_A_CHANGING_TABLE {
+        match copy().await {
+            Err(refused) if refused.changed => {
+                pintail_log::log_info!("copy starts again db={database_id}: {}", refused.message);
+            }
+            ended => return ended,
+        }
+    }
+    copy().await
+}
+
 /// A table copy's failure, and whether the source being unreachable was all
 /// that went wrong.
 pub(crate) struct CopyFailure {
     pub(crate) message: String,
     pub(crate) source_unavailable: bool,
+    /// The source had changed every table of the copy since its probe.
+    pub(crate) changed: bool,
+}
+
+impl From<pintail_snapshot::SnapshotError> for CopyFailure {
+    fn from(error: pintail_snapshot::SnapshotError) -> Self {
+        Self {
+            message: display(&error),
+            source_unavailable: error.source_unavailable(),
+            changed: error.changed_since_the_probe(),
+        }
+    }
 }
 
 impl From<String> for CopyFailure {
@@ -391,6 +428,7 @@ impl From<String> for CopyFailure {
         Self {
             message,
             source_unavailable: false,
+            changed: false,
         }
     }
 }
@@ -421,6 +459,7 @@ pub(crate) async fn refuse_older_source(
         Err(error) => Err(CopyFailure {
             message: display(&error),
             source_unavailable: error.source_unavailable(),
+            changed: false,
         }),
     }
 }
@@ -484,7 +523,11 @@ async fn run_table_resnapshot_job(
         Some(snapshot::TableCopy),
     )?;
     // Drop what is there before recopying, so the snapshot is the table rather
-    // than the table merged onto its own stale rows.
+    // than the table merged onto its own stale rows. An attempt before this
+    // one, which was refused, left it flagged.
+    metadata
+        .begin_table_resnapshot(database_id, &source.name)
+        .map_err(display)?;
     store.reset_for_resnapshot().map_err(display)?;
     let copied_name = source.name.clone();
     let target = SnapshotTarget::new(source, store).map_err(display)?;
@@ -514,10 +557,7 @@ async fn run_table_resnapshot_job(
         },
     )
     .await
-    .map_err(|error| CopyFailure {
-        message: display(&error),
-        source_unavailable: error.source_unavailable(),
-    });
+    .map_err(CopyFailure::from);
     if snapshot.is_ok() {
         let metadata = state.metadata().map_err(display)?;
         snapshot::record_copied_defaults(
@@ -532,6 +572,7 @@ async fn run_table_resnapshot_job(
     pool.disconnect().await.map_err(|error| CopyFailure {
         message: display(&error),
         source_unavailable: pintail_probe::source_unavailable(&error),
+        changed: false,
     })?;
     let snapshot = snapshot?;
 
@@ -659,6 +700,7 @@ fn finish_table_resnapshot(
         Err(CopyFailure {
             message: error,
             source_unavailable,
+            ..
         }) => {
             if let Ok(metadata) = state.metadata() {
                 let _ = metadata.finish_sync_run(run_id, "error", 0, 0, elapsed_ms, Some(&error));
@@ -1256,6 +1298,7 @@ async fn refreshed_probe(
         .map_err(|error| CopyFailure {
             message: display(&error),
             source_unavailable: error.source_unavailable(),
+            changed: false,
         })?;
     let probe = begun.found(report);
     let own = probe

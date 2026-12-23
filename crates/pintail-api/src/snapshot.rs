@@ -462,7 +462,9 @@ fn start_snapshot_holding(
     let started_on = Arc::clone(&database);
     if let Err((error, _claim)) = spawn_job("snapshot", claim, move |claim| {
         let started = Instant::now();
-        let copy = run_snapshot_job(&job_state, &job_database_id, &job_run_id, force);
+        let copy = crate::controls::copied_as_it_is_by_now(&job_database_id, async || {
+            run_snapshot_job(&job_state, &job_database_id, &job_run_id, force).await
+        });
         let outcome = run_job(snapshot_runtime(), claim.signal().until_cancelled(copy))
             .unwrap_or_else(|error| Some(Err(error.into())));
         finish_snapshot_job(
@@ -564,6 +566,7 @@ pub(crate) fn finish_snapshot_job(
         Some(Err(CopyFailure {
             message: error,
             source_unavailable,
+            ..
         })) => {
             if let Ok(metadata) = state.metadata() {
                 let _ = metadata.finish_sync_run(run_id, "error", 0, 0, elapsed_ms, Some(&error));
@@ -783,6 +786,7 @@ async fn run_snapshot_job(
         .map_err(|error| CopyFailure {
             message: display(&error),
             source_unavailable: error.source_unavailable(),
+            changed: false,
         })?;
     let probe = begun.found(report);
     if !handed_off {
@@ -900,10 +904,7 @@ async fn run_snapshot_job(
         },
     )
     .await
-    .map_err(|error| CopyFailure {
-        message: display(&error),
-        source_unavailable: error.source_unavailable(),
-    })?;
+    .map_err(CopyFailure::from)?;
     let rows = result.tables.iter().map(|table| table.rows).sum();
     let failed = result.failed.clone();
     if handed_off {

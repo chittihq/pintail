@@ -380,6 +380,13 @@ impl SnapshotError {
     pub fn source_unavailable(&self) -> bool {
         matches!(self, Self::Mysql(error) if pintail_probe::source_unavailable(error))
     }
+
+    /// Whether every table was refused because the source had changed it since
+    /// it was probed: a copy from another probe can be made at once.
+    #[must_use]
+    pub fn changed_since_the_probe(&self) -> bool {
+        matches!(self, Self::EveryTableFailed { changed: true, .. })
+    }
 }
 
 type ProgressListener = Arc<dyn Fn(SnapshotProgress) + Send + Sync>;

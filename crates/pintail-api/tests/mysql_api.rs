@@ -1200,6 +1200,96 @@ async fn a_parent_copied_right_after_a_resume_to_auto_leaves_its_children_owed()
     assert_eq!(baskets, moved, "the row under its new key");
 }
 
+/// The source alters a table between a copy's probe and the copy. The copy is
+/// refused, and made again at once from what the table is by then: neither a
+/// resync nor a full copy ends with the table refusing queries.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_changed_since_a_copys_probe_is_copied_again_at_once() {
+    let mysql = MysqlContainer::start_with_binlog(true).unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail';\
+             GRANT ALL ON *.* TO 'pintail'@'%';\
+             CREATE TABLE baskets (id INT PRIMARY KEY) ENGINE=InnoDB;\
+             INSERT INTO baskets VALUES (1);\
+             CREATE DATABASE elsewhere; CREATE TABLE elsewhere.held (id INT PRIMARY KEY);",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let data = tempfile::tempdir().expect("API data directory");
+    let metadata_path = data.path().join("pintail-meta.db");
+    let state = pintail_api::ApiState::new(
+        data.path(),
+        &metadata_path,
+        b"test-jwt-secret-with-enough-entropy",
+        &"42".repeat(32),
+    )
+    .expect("configured API state");
+    let app = pintail_api::router_with_state(state);
+    let setup = json!({"email": "admin@example.com", "password": "correct horse battery"});
+    let setup = request(&app, Method::POST, "/api/auth/setup", None, Some(setup)).await;
+    let setup = json_response(setup).await;
+    let authorization = format!("Bearer {}", setup["token"].as_str().expect("setup token"));
+    let send = |method: Method, path: String, body: Option<Value>| {
+        let (app, authorization) = (&app, &authorization);
+        async move {
+            let answer = request(app, method, &path, Some(authorization), body).await;
+            assert!(answer.status().is_success(), "{path}: {}", answer.status());
+            json_response(answer).await
+        }
+    };
+    let body = json!({"name": "analytics", "dsn": mysql.dsn(), "mode": "cdc"});
+    let created = send(Method::POST, "/api/databases".to_owned(), Some(body)).await;
+    let database_id = created["id"].as_str().expect("database ID").to_owned();
+    let path = format!("/api/databases/{database_id}");
+    send(Method::GET, format!("{path}/probe"), None).await;
+    let body = json!({"force": false});
+    let run = send(Method::POST, format!("{path}/snapshot"), Some(body)).await;
+    let run = run["run_id"].as_str().expect("run");
+    wait_for_run(&app, &authorization, &database_id, run, "completed").await;
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    let stored = || {
+        let database = metadata.database(&database_id).expect("read");
+        database.and_then(|database| database.probe_json)
+    };
+
+    for (index, (what, body)) in [
+        ("/tables/baskets/resync", None),
+        ("/snapshot", Some(json!({"force": true}))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // A table in use makes a copy wait before it takes its position.
+        let mut holder = pool.get_conn().await.expect("holder");
+        holder
+            .query_drop("LOCK TABLES elsewhere.held READ")
+            .await
+            .expect("hold");
+        let before = stored();
+        let run = send(Method::POST, format!("{path}{what}"), body).await;
+        while stored() == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut writer = pool.get_conn().await.expect("writer");
+        writer
+            .query_drop(format!(
+                "ALTER TABLE baskets ADD COLUMN c{index} INT DEFAULT 7"
+            ))
+            .await
+            .expect("alter");
+        holder.query_drop("UNLOCK TABLES").await.expect("let go");
+        let run = run["run_id"].as_str().expect("run");
+        wait_for_run(&app, &authorization, &database_id, run, "completed").await;
+        let sql = format!("SELECT id, c{index} FROM baskets");
+        let body = json!({"db": database_id, "sql": sql});
+        let answer = send(Method::POST, "/api/query".to_owned(), Some(body)).await;
+        assert_eq!(answer["rows"], json!([[1, 7]]), "{what}: {answer}");
+    }
+    pool.disconnect().await.expect("disconnect");
+}
+
 /// A table a full copy did not find at the source is retired. It is back with
 /// nothing in the log that says so: a resync of it, and a full copy, follow it
 /// again, and do not only show it as streaming.
