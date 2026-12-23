@@ -29,7 +29,7 @@ use chrono::Utc;
 use mysql_async::{
     IsolationLevel, Params, Pool, Row, Transaction, TxOpts, Value as MysqlValue, prelude::Queryable,
 };
-use pintail_meta::{CopyMark, MetaStore, SnapshotChunkStatus, SnapshotFence};
+use pintail_meta::{CopyMark, MetaStore, SnapshotChunkStatus, SnapshotFence, SourceMark};
 use pintail_probe::{ProbeReport, SourceColumn, SourceFlavor, SourceTable};
 use pintail_store::{StoreError, TableStore};
 use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, SchemaError, StoredRow, Value};
@@ -533,7 +533,21 @@ async fn run_snapshot_inner(
             return Err(error);
         }
     };
-    let position = match preserve_handoff_position(&metadata, database_id, &captured_position) {
+    // A position by file and offset is this server's own; one by the names of
+    // transactions says so itself.
+    let copied_from = if report.server.flavor == SourceFlavor::MariaDb
+        || matches!(captured_position, SnapshotPosition::FilePosition { .. })
+    {
+        server_name(&mut coordinator).await
+    } else {
+        None
+    };
+    let position = match preserve_handoff_position(
+        &metadata,
+        database_id,
+        &captured_position,
+        copied_from.as_deref(),
+    ) {
         Ok(position) => position,
         Err(error) => {
             if globally_consistent {
@@ -2015,12 +2029,34 @@ async fn capture_position(
     })
 }
 
+/// What a server calls itself: its UUID, or where it has none (`MariaDB`) its
+/// host, port and number. `None` when it does not say.
+pub async fn server_name(connection: &mut mysql_async::Conn) -> Option<String> {
+    for query in [
+        "SELECT @@server_uuid",
+        "SELECT CONCAT(@@hostname, ':', @@port, '/', @@server_id)",
+    ] {
+        if let Ok(Some(Some(name))) = connection.query_first::<Option<String>, _>(query).await
+            && !name.is_empty()
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
 fn preserve_handoff_position(
     metadata: &MetaStore,
     database_id: &str,
     position: &SnapshotPosition,
+    copied_from: Option<&str>,
 ) -> Result<SnapshotPosition, SnapshotError> {
     let now = Utc::now().to_rfc3339();
+    // Of the position kept, not of a later copy's: before it, so that no
+    // position is ever there without it.
+    if copied_from.is_some() && metadata.snapshot_checkpoint(database_id)?.is_none() {
+        metadata.set_source_mark(SourceMark::CopiedFrom, database_id, copied_from)?;
+    }
     match position {
         SnapshotPosition::Gtid {
             set,

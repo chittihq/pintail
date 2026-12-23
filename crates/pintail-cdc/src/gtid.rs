@@ -109,6 +109,11 @@ impl MysqlGtidSet {
             .fold(0, u64::saturating_add)
     }
 
+    /// How many transactions the set names.
+    pub(crate) fn len(&self) -> u64 {
+        self.missing_from(&Self::default())
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

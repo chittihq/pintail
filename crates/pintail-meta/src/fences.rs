@@ -49,6 +49,32 @@ impl CopyMark {
     }
 }
 
+/// What is kept about the server a database's position belongs to. All of it
+/// goes with the position, when every table is copied anew.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceMark {
+    /// Since when a server has lacked transactions the mirror holds.
+    LacksSince,
+    /// When the log files a stream by file and offset opened were begun.
+    LogHeads,
+    /// The server a position by file and offset was read from, until a
+    /// stream has opened its log.
+    CopiedFrom,
+}
+
+impl SourceMark {
+    const ALL: [Self; 3] = [Self::LacksSince, Self::LogHeads, Self::CopiedFrom];
+
+    fn key(self, database_id: &str) -> String {
+        let kind = match self {
+            Self::LacksSince => "cdc.source_lacks_since",
+            Self::LogHeads => "cdc.log_heads",
+            Self::CopiedFrom => "cdc.copied_from",
+        };
+        format!("{kind}.{database_id}")
+    }
+}
+
 /// `file:offset`. Of the fence, the only key releases before 0.1.8 know.
 fn position_key(mark: CopyMark, database_id: &str, table: &str) -> String {
     format!(
@@ -169,7 +195,9 @@ fn remove_mark(
     Ok(())
 }
 
-/// Removes the fences of every table of a database whose copies all go.
+/// Removes the fences of every table of a database whose copies all go, and
+/// what was kept about the server its position belonged to. The version
+/// carry goes too: with every stored row gone, versions start over.
 pub(crate) fn remove_all(connection: &Connection, database_id: &str) -> Result<()> {
     for prefix in CopyMark::ALL.into_iter().flat_map(|mark| {
         [
@@ -183,6 +211,15 @@ pub(crate) fn remove_all(connection: &Connection, database_id: &str) -> Result<(
                 [&prefix],
             )
             .with_context(|| format!("failed to clear the fences of {database_id}"))?;
+    }
+    for key in SourceMark::ALL
+        .map(|mark| mark.key(database_id))
+        .into_iter()
+        .chain([crate::cdc_version_carry_key(database_id)])
+    {
+        connection
+            .execute("DELETE FROM settings WHERE key = ?1", [&key])
+            .with_context(|| format!("failed to clear {key}"))?;
     }
     Ok(())
 }
@@ -238,6 +275,33 @@ pub(crate) fn rename_table_settings(
 }
 
 impl MetaStore {
+    /// What is kept about the server the database's position belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn source_mark(&self, mark: SourceMark, database_id: &str) -> Result<Option<String>> {
+        self.setting(&mark.key(database_id))
+    }
+
+    /// Writes a [`Self::source_mark`], or removes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be written.
+    pub fn set_source_mark(
+        &self,
+        mark: SourceMark,
+        database_id: &str,
+        value: Option<&str>,
+    ) -> Result<()> {
+        let key = mark.key(database_id);
+        match value {
+            Some(value) => self.set_setting(&key, value),
+            None => self.delete_setting(&key),
+        }
+    }
+
     /// A position of a table's copy, while the stream has not passed it.
     ///
     /// # Errors

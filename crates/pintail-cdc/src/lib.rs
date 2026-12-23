@@ -26,6 +26,7 @@ const FORMAT_DESCRIPTION_EVENT: u8 = 0x0f;
 mod fence;
 mod gtid;
 mod head;
+mod lineage;
 mod narrowing;
 mod rowimage;
 mod shape;
@@ -726,6 +727,7 @@ async fn run_cdc_inner(
     let mut stream_server: Option<String>;
     let mut stream_server_id: Option<u32>;
     let mut case_sensitive;
+    let mut holds_history;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
     let mut names_changed = false;
@@ -888,6 +890,7 @@ async fn run_cdc_inner(
                 stream_server = server.name;
                 stream_server_id = server.id;
                 case_sensitive = server.case_sensitive;
+                holds_history = server.holds_history;
                 if observed.answered_at.is_none() || reconnecting_since.is_some() {
                     observed.answered_at = Some(Instant::now());
                 }
@@ -1472,9 +1475,27 @@ async fn run_cdc_inner(
                     pending.ordinal = 0;
                     if let Some(reason) = position.out_of_order(event_position)? {
                         flush!();
-                        metadata.mark_database_needs_resync(database_id, &reason)?;
-                        out_of_order = Some(CdcError::NeedsResync { reason });
-                        break;
+                        // Another server's numbers, behind everything the
+                        // mirror holds: they go on above it.
+                        holds_history = holds_history
+                            || lineage::holds_history_by_now(
+                                pool,
+                                stream_server.as_deref(),
+                                position.gtid_set.as_ref(),
+                                options.stream_stall,
+                            )
+                            .await;
+                        if holds_history && position.renumber() {
+                            pintail_log::log_info!(
+                                "cdc db={database_id} the source numbers its transactions \
+                                 anew and holds every one applied before: versions go on \
+                                 from {}",
+                                position.floor
+                            );
+                        } else {
+                            out_of_order = Some(lineage::anew(&metadata, database_id, reason)?);
+                            break;
+                        }
                     }
                 }
                 EventData::RotateEvent(rotate) => {
@@ -1909,6 +1930,22 @@ async fn run_cdc_inner(
                 EventData::FormatDescriptionEvent(_) => {
                     if stream_server_id != Some(event.header().server_id()) {
                         stream_server = None;
+                    }
+                    if matches!(position.kind, PositionKind::FilePosition)
+                        && let Some(reason) = lineage::log_opened(
+                            &metadata,
+                            database_id,
+                            lineage::LogHead {
+                                file: position.file.clone(),
+                                begun: event.header().timestamp(),
+                                server: event.header().server_id(),
+                                sent_by: stream_server.clone(),
+                            },
+                        )?
+                    {
+                        flush!();
+                        out_of_order = Some(lineage::anew(&metadata, database_id, reason)?);
+                        break;
                     }
                 }
                 _ => {
@@ -3868,6 +3905,9 @@ struct SourceServer {
     /// Whether it tells two names that differ only in case apart, as one
     /// with `lower_case_table_names=0` does.
     case_sensitive: bool,
+    /// Whether it executed every transaction the mirror had applied when the
+    /// stream opened. Only [`open_stream`] asks.
+    holds_history: bool,
 }
 
 /// What the server says of itself, asked in one query so that all of it is
@@ -3884,6 +3924,7 @@ async fn server_identity(connection: &mut mysql_async::Conn) -> SourceServer {
             name: Some(uuid.unwrap_or_else(|| format!("server_id={id}"))),
             id: Some(id),
             case_sensitive: case == 0,
+            holds_history: false,
         };
     }
     // A server without UUIDs (MariaDB) refuses the first query.
@@ -3895,6 +3936,7 @@ async fn server_identity(connection: &mut mysql_async::Conn) -> SourceServer {
             name: Some(format!("server_id={id}")),
             id: Some(id),
             case_sensitive: case == 0,
+            holds_history: false,
         },
         _ => SourceServer::default(),
     }
@@ -4893,13 +4935,19 @@ async fn open_stream(
             metadata.mark_database_needs_resync(database_id, &reason)?;
             return Err(CdcError::NeedsResync { reason });
         }
+        lineage::is_where_the_copy_was_read(&mut connection, metadata, database_id).await?;
     }
     let request = position.request(server_id, blocking)?;
     // The server this stream reads, asked on its own connection before the
     // dump starts: an end a mark carries counts only against it.
     // The server's number as well: the dump's first events carry the number
     // of the server that sends them, which may be another behind a proxy.
-    let server = server_identity(&mut connection).await;
+    let mut server = server_identity(&mut connection).await;
+    if let Some(applied) = &position.gtid_set {
+        let name = server.name.as_deref();
+        server.holds_history =
+            lineage::holds_history(&mut connection, metadata, database_id, name, applied).await?;
+    }
     let stream = connection
         .get_binlog_stream(request)
         .await
@@ -7182,6 +7230,31 @@ impl StreamPosition {
         }))
     }
 
+    /// Moves the open transaction, which is [`Self::out_of_order`], into the
+    /// slot above everything stored, and every later one along with it. For
+    /// a source that is known to go on from what is stored: a replica that
+    /// was promoted numbers its own transactions from one. `false`, and
+    /// nothing moved, where the slots would run out: a full copy starts them
+    /// over.
+    ///
+    /// The carry this adds to is stored with the checkpoint, and until then
+    /// a replay finds the same floor and moves to the same slot.
+    fn renumber(&mut self) -> bool {
+        let Some(gtid) = &self.pending_gtid else {
+            return false;
+        };
+        let slot = (self.floor >> self.slot_bits) + 1;
+        // Half of them stay for the transactions to come.
+        if slot >> (63 - self.slot_bits) > 0 {
+            return false;
+        }
+        let Some(carry) = slot.checked_sub(gtid.sequence) else {
+            return false;
+        };
+        self.carry = carry;
+        true
+    }
+
     /// Closes the open transaction, which staged `mutations` row mutations:
     /// its GTID joins the executed set, and the slots it ran on into join
     /// the carry.
@@ -8040,6 +8113,42 @@ mod tests {
         // A slot number past forty bits has no version.
         position.carry = (1 << 40) - 8;
         position.version(500, 0).expect_err("slot overflow");
+    }
+
+    #[test]
+    fn a_promoted_replicas_transactions_go_on_above_what_is_stored() {
+        let mut position = StreamPosition::from_checkpoint(
+            SnapshotCheckpointRecord {
+                kind: "gtid".to_owned(),
+                gtid_set: Some("3E11FA47-71CA-11E1-9E33-C80AA9429562:1-900".to_owned()),
+                binlog_file: Some("mysql-bin.000002".to_owned()),
+                binlog_pos: Some(4),
+            },
+            SourceFlavor::Mysql,
+        )
+        .expect("position");
+        let open = |position: &mut StreamPosition, sequence| {
+            position.pending_gtid = Some(super::GtidIdentity {
+                sid: [9; 16],
+                tag: None,
+                sequence,
+            });
+        };
+        position.floor = (900 << 24) + 40;
+        open(&mut position, 1);
+        assert!(position.out_of_order(200).expect("check").is_some());
+        assert!(position.renumber());
+        assert_eq!(position.version(200, 0).expect("first"), (901 << 24) + 1);
+        assert_eq!(position.out_of_order(200).expect("check"), None);
+        position.floor = position.version(200, 5).expect("sixth");
+        position.close_transaction(6).expect("close");
+        // The ones after it follow without being moved again.
+        open(&mut position, 2);
+        assert_eq!(position.out_of_order(300).expect("check"), None);
+        assert_eq!(position.version(300, 0).expect("next"), (902 << 24) + 1);
+        // Too few slots left to go on in: a full copy starts them over.
+        position.floor = 1 << 63;
+        assert!(!position.renumber());
     }
 
     #[test]

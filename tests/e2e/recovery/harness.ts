@@ -105,10 +105,12 @@ export class Source {
     const storage = this.persistent ? [] : ['--tmpfs', `/var/lib/mysql:rw,size=${disk}`]
     await docker('run', '--detach', '--name', this.name, '--publish', publish, ...storage,
       '--env', 'MYSQL_ROOT_PASSWORD=pintail-root', this.image, '--server-id=953', '--log-bin=mysql-bin',
-      '--binlog-format=ROW', '--binlog-row-image=FULL', '--gtid-mode=ON',
+      '--binlog-format=ROW', '--binlog-row-image=FULL',
+      // MariaDB names its transactions by itself, and has no such settings. Its default collation is not one Pintail compares in.
+      ...(this.image.includes('mariadb') ? ['--character-set-server=utf8mb4', '--collation-server=utf8mb4_general_ci'] : ['--gtid-mode=ON', '--enforce-gtid-consistency=ON']),
       // 5.7 has no such setting, and writes what MINIMAL means.
       ...(this.image.includes(':5.7') ? [] : ['--binlog-row-metadata=MINIMAL']),
-      '--enforce-gtid-consistency=ON', '--default-time-zone=+00:00', '--sql-mode=NO_ENGINE_SUBSTITUTION',
+      '--default-time-zone=+00:00', '--sql-mode=NO_ENGINE_SUBSTITUTION',
       // Last, so that they win over the ones above.
       ...this.serverArgs)
     this.created = true

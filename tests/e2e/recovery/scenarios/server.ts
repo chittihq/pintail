@@ -1,0 +1,206 @@
+import { docker } from '../../lib'
+import { Source, until, type Context, type Scenario } from '../harness'
+import { Subject, withSubject } from '../subject'
+
+const promise = 'crates/pintail-cdc/src/lineage.rs: another server behind the same database is followed if it holds the same data, and copied if it does not'
+
+/** Binary logs without the names of transactions: a position is one server's own. */
+const byFile = ['--gtid-mode=OFF', '--enforce-gtid-consistency=OFF']
+const keyless = (origin: string) => `CREATE TABLE k_notes(n INT, body VARCHAR(16)); INSERT INTO k_notes VALUES(1,'${origin}'),(2,'${origin}'),(2,'${origin}');`
+/**
+ * New rows, and changes of ones stored long before: those lose to the stored
+ * row if they are numbered below it. Nothing is deleted from the table without
+ * a key: it would be copied for that on any server.
+ */
+const round = (n: number) => `INSERT INTO a_side VALUES(${7000 + n},${n},'round ${n}'); UPDATE a_side SET body='round ${n}',seq=${n} WHERE id IN (3,4); DELETE FROM a_side WHERE id=${10 + n};
+  UPDATE m_subject SET body='round ${n}',seq=${n} WHERE id IN (17,120017); DELETE FROM m_subject WHERE id=${50 + n};
+  INSERT INTO k_notes VALUES(${n},'round ${n}')`
+
+async function statement(source: Source, sql: string) { await source.root.query({ sql, timeout: 60_000 }) }
+async function value(source: Source, sql: string) {
+  const [rows] = await source.root.query({ sql, rowsAsArray: true, timeout: 60_000 })
+  return String((rows as unknown[][])[0]?.[0])
+}
+/** Makes `replica` follow `primary` by the names of transactions; its own history goes. */
+async function replicate(primary: Source, replica: Source, fresh: boolean) {
+  const host = (await docker('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', primary.name)).stdout.trim()
+  if (fresh) await statement(replica, "SET sql_log_bin=0; DROP USER 'pintail'@'%'; SET sql_log_bin=1; RESET BINARY LOGS AND GTIDS")
+  await statement(replica, `CHANGE REPLICATION SOURCE TO SOURCE_HOST='${host}',SOURCE_PORT=3306,SOURCE_USER='root',SOURCE_PASSWORD='pintail-root',SOURCE_AUTO_POSITION=1,GET_SOURCE_PUBLIC_KEY=1; START REPLICA`)
+}
+async function level(primary: Source, replica: Source) {
+  const executed = (await value(primary, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')
+  const waited = await value(replica, `SELECT WAIT_FOR_EXECUTED_GTID_SET('${executed}',60)`)
+  if (waited !== '0') throw new Error(`the replica did not catch up: ${waited}`)
+}
+const promote = (replica: Source) => statement(replica, 'STOP REPLICA; RESET REPLICA ALL')
+
+async function exact(subject: Subject, label: string, timeout = 60_000) {
+  const wrong = await subject.settle(label, timeout)
+  return wrong.map(w => `${label}: ${w.table} expected ${w.expected}, found ${w.found} (${w.how}); ${w.reads}`)
+}
+/**
+ * Tells whether anything was copied since it was called. A cycle that copies
+ * everything says so in the log alone, which starts over with the process: ask
+ * before each restart.
+ */
+async function copies(subject: Subject) {
+  const known = new Set((await subject.activity()).map(r => r.id))
+  return async () => {
+    const runs = (await subject.activity()).filter(r => !known.has(r.id) && /snapshot/.test(r.kind)).map(r => `${r.kind} ${r.status}`)
+    return [...runs, ...subject.ctx.logLines(/cdc\.resnapshot db=/)]
+  }
+}
+
+/** A primary and its replica, both of the scenario's own, and a mirror that is level with the primary. */
+async function pair(ctx: Context, body: (subject: Subject, primary: Source, replica: Source) => Promise<void>) {
+  const primary = new Source(), replica = new Source(false, ['--server-id=954'])
+  try {
+    await Promise.all([primary.start(), replica.start()])
+    const subject = new Subject(ctx, 'int', 'cdc', primary)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.sql(keyless('seed'))
+      await replicate(primary, replica, true)
+      await subject.land()
+      // Many transactions, so that the numbers of the other server lie far below.
+      for (let n = 0; n < 200; n++) await subject.sql(`INSERT INTO a_side VALUES(${8000 + n},${n},'before')`)
+      await subject.sql(round(1))
+      const wrong = await exact(subject, 'level')
+      if (wrong.length) throw new Error(wrong.join())
+      await body(subject, primary, replica)
+    })
+  } finally { await primary.close(); await replica.close() }
+}
+const pointAt = async (subject: Subject, source: Source) => { await subject.configure({ dsn: subject.directDsn(source) }); await subject.follow(source) }
+
+/** To the replica and back again. Each server numbers its own transactions, and nothing is copied. */
+const promoted = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  const copied = await copies(subject)
+  await promote(replica)
+  await pointAt(subject, replica)
+  const wrong = await exact(subject, 'quiet-after-the-failover')
+  await subject.sql(round(2))
+  await subject.sql(`ALTER TABLE a_side ADD COLUMN extra INT DEFAULT 5; INSERT INTO a_side VALUES(7100,1,'extra',6); UPDATE a_side SET extra=7 WHERE id=5`)
+  wrong.push(...await exact(subject, 'after-writes-on-the-other-server'))
+  const early = await copied()
+  ctx.check('server:a-failover-copies-nothing', !early.length, early.join(', '))
+  await ctx.restart()
+  await subject.sql(`UPDATE a_side SET extra=8 WHERE id=6; UPDATE a_side SET body='again',seq=99 WHERE id=3`)
+  wrong.push(...await exact(subject, 'after-a-restart'))
+  await replicate(replica, primary, false)
+  await level(replica, primary)
+  await promote(primary)
+  await pointAt(subject, primary)
+  await subject.sql("INSERT INTO a_side VALUES(7200,1,'back',1); UPDATE a_side SET body='back',seq=100 WHERE id IN (3,7100); DELETE FROM m_subject WHERE id=17; INSERT INTO k_notes VALUES(9,'back')")
+  wrong.push(...await exact(subject, 'after-the-way-back'))
+  const again = await copied()
+  ctx.check('server:the-way-back-copies-nothing', !again.length, again.join(', '))
+  ctx.check('server:a-failover-loses-nothing', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
+/** The mirror is ahead of the replica it is pointed at, for a while: not caught up meanwhile, and not copied. */
+const late = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  await statement(replica, 'STOP REPLICA SQL_THREAD')
+  await subject.sql(round(2))
+  const wrong = await exact(subject, 'ahead-of-the-replica')
+  const copied = await copies(subject)
+  await pointAt(subject, replica)
+  await Bun.sleep(5_000)
+  const claims: string[] = []
+  for (let n = 0; n < 30; n++) { if ((await subject.status()).replication.caught_up) claims.push(`${n / 2} s`); await Bun.sleep(500) }
+  await statement(replica, 'START REPLICA SQL_THREAD')
+  await level(primary, replica)
+  await promote(replica)
+  await subject.sql(round(3))
+  wrong.push(...await exact(subject, 'the-replica-has-caught-up'))
+  const again = await copied()
+  ctx.check('server:not-caught-up-with-a-server-behind', !claims.length, claims.join(', '))
+  ctx.check('server:a-late-replica-copies-nothing', !again.length, again.join(', '))
+  ctx.check('server:a-late-replica-loses-nothing', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
+/** The replica never got the last writes the mirror holds: they are gone at the source, and have to go here. */
+const lost = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  await statement(replica, 'STOP REPLICA')
+  await subject.sql(round(2))
+  const wrong = await exact(subject, 'ahead-of-the-replica')
+  const copied = await copies(subject)
+  await promote(replica)
+  await pointAt(subject, replica)
+  wrong.push(...await exact(subject, 'quiet-after-the-loss', 180_000))
+  const again = await copied()
+  await subject.sql(round(3))
+  ctx.check('server:what-was-lost-is-copied', again.length > 0, wrong.join(' || '))
+  ctx.check('server:what-was-lost-is-gone', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
+/**
+ * Another server with other rows. Nothing names a transaction, and its log has
+ * a file of the same name in which a transaction ends at the very offset the
+ * mirror has reached in the first one's: the stream could go on there, with
+ * neither server noticing. At any other offset the server refuses.
+ */
+async function byPosition(ctx: Context, image?: string) {
+  const args = image ? [] : byFile
+  const first = new Source(false, args, image), other = new Source(false, args, image)
+  try {
+    // One after the other: MariaDB's logs are told apart by the second they were begun in.
+    await first.start()
+    await other.start()
+    const subject = new Subject(ctx, 'int', 'cdc', first)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      const filler = 'CREATE DATABASE padding; CREATE TABLE padding.filler(id BIGINT PRIMARY KEY, body LONGBLOB)'
+      const fill = (source: Source, id: number, bytes: number) => statement(source, `INSERT INTO padding.filler VALUES(${id},REPEAT('x',${bytes}))`)
+      await subject.sql(`${keyless('seed')} ${filler}`)
+      await fill(first, 1, 8_000_000)
+      await subject.land()
+      const second = await other.connect()
+      try {
+        await second.query(`${filler}; CREATE DATABASE ${subject.schema}; USE ${subject.schema}; ${Subject.small('a_side', 90, 'other')} ${Subject.small('b_doomed', 90, 'other')} ${subject.createSubject('other')} ${Subject.small('z_tail', 90, 'other')} ${keyless('other')}`)
+      } finally { second.destroy() }
+      await subject.sql(round(1))
+      const wrong = await exact(subject, 'level')
+      const place = async (source: Source) => {
+        const [rows] = await source.root.query({ sql: image ? 'SHOW MASTER STATUS' : 'SHOW BINARY LOG STATUS', rowsAsArray: true })
+        const [file, offset] = (rows as unknown[][])[0]
+        return { file: String(file), offset: Number(offset) }
+      }
+      // A restart opens the same log again, and that is no other server's.
+      const copied = await copies(subject)
+      await ctx.restart()
+      await subject.sql(round(2))
+      wrong.push(...await exact(subject, 'the-same-log-again'))
+      const early = await copied()
+      ctx.check('server:the-same-log-copies-nothing', !early.length, early.join(', '))
+      const from = await place(first)
+      const before = await place(other)
+      await fill(other, 1, 1_000_000)
+      const overhead = (await place(other)).offset - before.offset - 1_000_000
+      await fill(other, 2, from.offset - (await place(other)).offset - overhead)
+      const to = await place(other)
+      ctx.check('server:the-position-exists-there', from.file === to.file && from.offset === to.offset, `${JSON.stringify(from)} and ${JSON.stringify(to)}`)
+      await statement(other, `USE ${subject.schema}; ${round(4)}`)
+      await pointAt(subject, other)
+      wrong.push(...await exact(subject, 'on-the-other-server', 120_000))
+      await subject.sql(round(3))
+      wrong.push(...await exact(subject, 'after-writes-there'))
+      ctx.check('server:the-other-server-is-followed', !wrong.length, wrong.join(' || '))
+      await subject.prove()
+    })
+  } finally { await first.close(); await other.close() }
+}
+
+export const serverScenarios: Scenario[] = [
+  { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
+  { slug: 'server-replica-late', area: 'operator', long: true, promise, run: late },
+  { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
+  { slug: 'server-other-by-file', area: 'operator', promise, run: ctx => byPosition(ctx) },
+  { slug: 'server-other-mariadb', area: 'operator', long: true, promise, run: ctx => byPosition(ctx, 'mariadb:11.4') },
+]

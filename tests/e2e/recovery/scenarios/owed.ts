@@ -223,8 +223,7 @@ const all: Scenario[] = [
     await Bun.sleep(5_000)
     await subject.prove()
   })),
-  // Known to fail until 0.1.9 (docs/limitations.md): every table holds and follows the other server's rows, and the database does not
-  // read as caught up, as the position still names the former server's transactions. Says at the end what helps.
+  // Tables copied from one server before the change, and from the other after it; the position is the first one's.
   owed('owed-new-source', with_('int', 'cdc', async (ctx, subject) => {
     const other = new Source()
     try {
@@ -241,18 +240,9 @@ const all: Scenario[] = [
       await subject.configure({ dsn: subject.directDsn(other) })
       await subject.follow(other)
       subject.proxy.restore()
-      const told = (wrong: Awaited<ReturnType<Subject['settle']>>) => wrong.map(w => `${w.table}: expected ${w.expected}, found ${w.found} (${w.how}); ${w.reads}`).join(' || ') || 'exact and healthy'
-      const quiet = await subject.settle('on-the-other-server', 45_000)
-      if (quiet.length) {
-        await subject.sql("INSERT INTO a_side VALUES(7000,1,'first')")
-        const written = await subject.settle('after-the-first-write', 30_000)
-        const helps: string[] = []
-        const tried = async (what: string) => { helps.push(`${what}: ${(await subject.settle(what.replaceAll(' ', '-'), 30_000)).length ? 'no' : 'yes'}`) }
-        await ctx.restart(); await tried('a restart')
-        await subject.ask('/tables/a_side/resync'); await tried('a resync of a table')
-        await subject.ask('/snapshot', { force: true }); await tried('a forced snapshot')
-        ctx.check('owed:another-server-is-followed', false, `while it is quiet: ${told(quiet)}; after the first write there: ${told(written)}; is it caught up after ${helps.join(', ')}`)
-      }
+      const quiet = await subject.settle('on-the-other-server')
+      ctx.check('owed:another-server-is-followed', !quiet.length, quiet.map(w => `${w.table}: expected ${w.expected}, found ${w.found} (${w.how}); ${w.reads}`).join(' || '))
+      await subject.sql("INSERT INTO a_side VALUES(7000,1,'first'); DELETE FROM a_side WHERE id=1")
       await subject.prove()
     } finally { await other.close() }
   })),
@@ -466,7 +456,5 @@ const all: Scenario[] = [
 
 /** What the recovery stage leaves to `--long`: slow ones, and ones a neighbour covers. */
 const long = [/^owed-forever-/, /^owed-operator-resync$/, /^owed-created-table-resync$/,
-  /^owed-poll-to-cdc$/, /^fk-parent-(replaced|deleted)$/, /-slow$/,
-  // The stage takes it when it can pass.
-  /^owed-new-source$/]
+  /^owed-poll-to-cdc$/, /^fk-parent-(replaced|deleted)$/, /-slow$/]
 export const owedScenarios = all.map(scenario => ({ ...scenario, long: long.some(pattern => pattern.test(scenario.slug)) }))

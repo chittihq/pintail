@@ -917,17 +917,6 @@ stays readable as a list of things to fix.
   but the pass takes as long as reading the table, runs inside the
   database's replication cycle, and keeps the database's reconcile
   interval rather than the adaptive one.
-- Editing a database's connection does not check that the new server holds the
-  data the mirror was read from. Reset the database after pointing it at a
-  server with other data: the tables already copied keep the old server's rows.
-  Reset it too after pointing it at a server without GTIDs that took over from
-  the old one, because the stored file position means something else there.
-  Until then nothing in the status says that the tables are wrong. A new
-  address for the same server needs nothing. Neither does a server with GTIDs
-  that took over with everything the old one had executed, though Pintail may
-  then take a full copy by itself (see the entry on a new server UUID). One
-  that lacks some of those transactions needs a forced snapshot before the
-  database can read as caught up.
 - With GTIDs, a source transaction of more than 16.7 million row changes can
   cost a table later changes. It takes a stop, or a failed write, before the
   transaction's position is stored, and one of its tables that is paused,
@@ -1347,27 +1336,24 @@ but may be wrong.
   numbering has been reset, is the way out. A MariaDB source has only the
   second way out, because MariaDB always replicates in file-position mode.
 
-- A MySQL source that fails over to a primary with a new server UUID, in GTID
-  mode, makes the mirror take a full copy of the database when the new
-  primary's own transaction numbers do not lie above those already stored.
-  Row versions come from the GTID sequence, the new primary numbers its own
-  transactions from where it stands, and Pintail cannot tell a failover from a source rebuilt
-  with different data, so it copies rather than risk a change losing to the
-  stored row it replaces.
+- A source in GTID mode that has lost transactions the mirror holds, as after
+  a failover to a replica that had not received them, makes the mirror take a
+  full copy of the database: a minute after it is first seen, or an hour while
+  that server still replicates from another. Until then the tables answer with
+  the rows they have and the database does not read as caught up. A server
+  that has executed every transaction the mirror holds is taken to hold its
+  data; one whose data was changed without the binary log is not noticed.
 
 - A source's TLS certificate is checked only against public authorities. One
   signed by a private authority needs `verify_ca=false`, which also turns off
   the host name check.
 
-- A database that is pointed by its DSN at a server that lacks transactions of
-  the former one does not read as caught up afterwards, though its tables are
-  copied from the new server and follow it: its position still names
-  transactions that the new server never had. A restart and a resync of single tables do not change
-  that; a forced snapshot does. Measured with GTIDs, on a database whose first
-  copy was unfinished when its DSN was changed.
-- In file-position mode, which every MariaDB source uses, a failover to
-  another server is not detected: positions from the two servers are compared
-  as if they were one log, so `caught_up` can be claimed wrongly after one.
+- In file-position mode, which every MariaDB source uses, any other server
+  behind the DSN makes the mirror take a full copy, a replica of the same data
+  too: the position is an offset in the former server's log and names no place
+  in the new one's. The log is recognised by the server's UUID and by when its
+  files were begun. MariaDB has no UUID, so a log file begun there by a server
+  of the same number in the same second, under the same name, is taken for it.
 
 - Every connection to a source is set to UTC and utf8mb4 and asked once whether
   it is. A proxy that keeps those settings for a new connection and loses them

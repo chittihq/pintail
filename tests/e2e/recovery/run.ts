@@ -24,8 +24,9 @@ import { positionScenarios } from './scenarios/position'
 import { databaseScenarios } from './scenarios/database'
 import { sessionScenarios } from './scenarios/session'
 import { pollingReadScenarios } from './scenarios/polling-reads'
+import { serverScenarios } from './scenarios/server'
 
-const scenarios: Scenario[] = [baseline, ...modeScenarios, ...cdcScenarios, ...purgeScenarios, ...schemaScenarios, ...pollScenarios, ...boundaryScenarios, ...outageScenarios, ...operatorScenarios, ...restartScenarios, ...panicScenarios, ...copyScenarios, ...matrixScenarios, ...owedScenarios, ...positionScenarios, ...pollingReadScenarios, ...sessionScenarios, ...databaseScenarios]
+const scenarios: Scenario[] = [baseline, ...modeScenarios, ...cdcScenarios, ...purgeScenarios, ...schemaScenarios, ...pollScenarios, ...boundaryScenarios, ...outageScenarios, ...operatorScenarios, ...restartScenarios, ...panicScenarios, ...copyScenarios, ...matrixScenarios, ...owedScenarios, ...positionScenarios, ...pollingReadScenarios, ...sessionScenarios, ...databaseScenarios, ...serverScenarios]
 const arg = process.argv.find(arg => arg.startsWith('--only='))?.slice(7)
   ?? (process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : '')
 if ((process.argv.includes('--only') || process.argv.some(a=>a.startsWith('--only='))) && !arg?.trim()) throw new Error('--only requires a scenario pattern')
