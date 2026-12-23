@@ -62,6 +62,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: extended-core
+      - uses: taiki-e/install-action@nextest
       - name: SQL, spill, storage fault and reuse prototype checks
         run: python3 tests/extended/run.py --layer core
       - name: Summary

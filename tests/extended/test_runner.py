@@ -21,6 +21,17 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(passed_tests('test result: ok. 0 passed; 0 failed;'), 0)
         self.assertEqual(passed_tests('test result: FAILED. 3 passed; 1 failed;'), 0)
         self.assertEqual(passed_tests('test result: ok. 7 passed; 0 failed;'), 7)
+        summary = '     Summary [ 199.570s] %s, 4 skipped'
+        self.assertEqual(passed_tests(summary % '30 tests run: 30 passed (2 slow)'), 30)
+        self.assertEqual(passed_tests(summary % '30 tests run: 29 passed, 1 failed'), 0)
+        self.assertEqual(passed_tests(summary % '0 tests run: 0 passed'), 0)
+
+    def test_storage_tests_have_a_process_each_and_no_second_try(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = {name: command for name, command, _ in
+                       plan('core', 0, 1, 1, [3], Path(directory))}['storage-faults']
+        self.assertEqual(command[1:3], ['nextest', 'run'])
+        self.assertEqual(command[command.index('--retries') + 1], '0')
 
     def test_sql_plan_replays_explicit_cases_and_exact_tests(self):
         with tempfile.TemporaryDirectory() as directory:

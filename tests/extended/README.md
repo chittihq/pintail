@@ -46,6 +46,11 @@ synthetic. `generated.sql` is exported before execution, so a failure retains
 the input corpus. Logs preserve the harness's seed/case diagnostics. Automatic
 failure shrinking is not implemented.
 
+The storage and metadata tests run under `cargo nextest`, one process for each
+test, as the release gate and CI run them: the merges of a process share one
+budget of open files and memory, which some tests set or fill, so threads of
+one `cargo test` process fail each other. A failed test is not run again.
+
 The runner fails for nonzero exit codes, timeouts, and successful cargo commands
 that ran zero tests. It continues subsequent layers and records each outcome.
 Reports include the source commit, dirty status, seed derivation, commands,
@@ -56,7 +61,7 @@ incomplete report, which is never reported as a completed PASS.
 ## Reproduction
 
 Run builds on the authorized build machine. The SQL layer requires Docker;
-the core layer does not. From the repository root:
+the core layer needs `cargo-nextest`. From the repository root:
 
 ```sh
 python3 -m unittest discover -s tests/extended -p 'test_*.py'

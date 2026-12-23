@@ -33,8 +33,12 @@ def plan(layer, shard, cases, meta_cases, seeds, output):
     if layer == 'core':
         return [
             ('sql-regressions', [cargo, 'test', '--locked', '-p', 'pintail-sqllogic'], {}),
-            ('storage-faults', [cargo, 'test', '--locked', '-p', 'pintail-failpoint',
-                               '-p', 'pintail-store', '-p', 'pintail-meta', '--all-features'], {}),
+            # One process for each test, as the release gate and CI run them:
+            # merges share one budget of open files and memory in a process,
+            # and tests set, fill and measure it.
+            ('storage-faults', [cargo, 'nextest', 'run', '--locked', '--no-fail-fast', '--retries', '0',
+                               '-p', 'pintail-failpoint', '-p', 'pintail-store', '-p', 'pintail-meta',
+                               '--all-features'], {}),
             ('reuse-prototype', [cargo, 'test', '--locked', '--manifest-path',
                                  'experiments/query-reuse/Cargo.toml'], {}),
         ]
@@ -56,7 +60,10 @@ def plan(layer, shard, cases, meta_cases, seeds, output):
 
 
 def passed_tests(log):
-    return sum(map(int, re.findall(r'test result: ok\. (\d+) passed;', log)))
+    cargo = re.findall(r'test result: ok\. (\d+) passed;', log)
+    # nextest: every test it ran has to have passed.
+    nextest = re.findall(r'Summary \[[^]]*\] +(\d+) tests? run: \1 passed\b', log)
+    return sum(map(int, cargo + nextest))
 
 
 def main():
