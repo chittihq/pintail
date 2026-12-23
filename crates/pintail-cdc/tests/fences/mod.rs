@@ -819,6 +819,94 @@ async fn a_database_whose_name_differs_only_in_case_is_another_one() {
     );
 }
 
+/// `Report` and `report` are two tables on a server that tells case apart. A
+/// statement, or a row, of the one is not of the other: not where the other
+/// is open, not where it waits for a copy, and not where both have a row.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_whose_name_differs_only_in_case_is_another_one() {
+    for open in [true, false] {
+        let mirror = Mirror::of(
+            "CREATE TABLE Report (id INT PRIMARY KEY, v INT); INSERT INTO Report VALUES (1,1);\
+                 CREATE TABLE beside (id INT PRIMARY KEY); CREATE DATABASE staging;",
+        )
+        .await;
+        for statement in [
+            "INSERT INTO report VALUES (1,9),(7,7); DELETE FROM report",
+            "DROP TABLE report",
+            "RENAME TABLE report TO elsewhere",
+            "TRUNCATE TABLE report",
+            "ALTER TABLE report ADD COLUMN extra INT",
+            "RENAME TABLE app.report TO staging.gone",
+        ] {
+            mirror.source(&format!(
+                "DROP TABLE IF EXISTS report; CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (2,2);\
+                 {statement};"
+            ));
+            if !open {
+                mirror
+                    .metadata()
+                    .mark_table_needs_resync(DATABASE_ID, "Report", "for a copy")
+                    .expect("set aside");
+                let mut unlisted = mirror.open().0;
+                unlisted.tables.retain(|table| table.name != "Report");
+                mirror.store_probe(&unlisted);
+            }
+            mirror.cycle_taking(Takes::None).await;
+            let live = mirror.states();
+            assert_eq!(
+                live.keys().collect::<Vec<_>>(),
+                ["Report", "beside"],
+                "open: {open}, {statement}"
+            );
+            if open {
+                assert!(!mirror.flagged("Report"), "{statement}: {live:?}");
+                mirror.assert_exact("Report");
+            }
+        }
+    }
+
+    // Both have a row, as after a full copy, and neither is open.
+    let mirror = Mirror::of(
+        "CREATE TABLE Report (id INT PRIMARY KEY, v INT); INSERT INTO Report VALUES (1,1);\
+         CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (2,2);\
+         CREATE TABLE beside (id INT PRIMARY KEY);",
+    )
+    .await;
+    let mut unlisted = mirror.open().0;
+    unlisted.tables.retain(|table| table.name == "beside");
+    mirror.store_probe(&unlisted);
+    mirror.source("DROP TABLE report;");
+    mirror.cycle_taking(Takes::None).await;
+    let live = mirror.states().into_keys().collect::<Vec<_>>();
+    assert_eq!(live, ["Report", "beside"]);
+
+    // One of them retired with its rows, and the other renamed.
+    mirror.store_probe(&mirror.probe().await);
+    mirror.source("RENAME TABLE Report TO moved;");
+    mirror.cycle_taking(Takes::None).await;
+    let rows = mirror.states_of_all().into_keys().collect::<Vec<_>>();
+    assert_eq!(rows, ["beside", "moved", "report"]);
+    mirror.assert_exact("moved");
+
+    // Renamed to its own name in other letters, open and not.
+    mirror.source("RENAME TABLE moved TO Moved;");
+    mirror.cycle_taking(Takes::None).await;
+    mirror.assert_exact("Moved");
+    mirror
+        .metadata()
+        .mark_table_needs_resync(DATABASE_ID, "Moved", "for a copy")
+        .expect("set aside");
+    let mut unlisted = mirror.open().0;
+    unlisted.tables.retain(|table| table.name != "Moved");
+    mirror.store_probe(&unlisted);
+    mirror.source("RENAME TABLE Moved TO MOVED;");
+    mirror.cycle_taking(Takes::None).await;
+    let rows = mirror.states_of_all().into_keys().collect::<Vec<_>>();
+    assert_eq!(rows, ["MOVED", "beside", "report"]);
+    mirror.assert_exact("MOVED");
+}
+
 /// And one database on a server that does not, however the DSN spells it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]

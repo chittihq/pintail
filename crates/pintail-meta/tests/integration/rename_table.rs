@@ -7,6 +7,7 @@ const RENAME: TableRename<'static> = TableRename {
     step: "server:7#1",
     probe_json: &|| Ok(String::new() + "{}"),
     old_name_followed: false,
+    tells_case_apart: false,
     now: NOW,
 };
 
@@ -334,4 +335,38 @@ fn a_name_in_other_letters_has_one_row() {
     meta.rename_table("db", "report", "renamed", &RENAME)
         .unwrap();
     assert_eq!(names(), ["renamed"]);
+}
+
+/// On a source that tells case apart the row in other letters is another
+/// table's: a rename, or a `DROP`, of the one leaves it and all it has.
+#[test]
+fn a_row_in_other_letters_stays_where_the_source_tells_case_apart() {
+    let directory = tempfile::tempdir().unwrap();
+    let meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+    meta.create_local_database("db", "scratch", NOW).unwrap();
+    let retired = || {
+        let tables = meta.tables("db").unwrap().into_iter();
+        tables
+            .map(|table| (table.name, table.orphaned_at.is_some()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    for name in ["Report", "report"] {
+        meta.upsert_snapshot_table("db", name, None, None).unwrap();
+    }
+    meta.mark_table_orphaned_as_spelled("db", "Report", "DROP TABLE Report", NOW)
+        .unwrap();
+    assert_eq!(
+        retired(),
+        [("Report".to_owned(), true), ("report".to_owned(), false)].into()
+    );
+    let apart = TableRename {
+        tells_case_apart: true,
+        ..RENAME
+    };
+    meta.rename_table("db", "report", "renamed", &apart)
+        .unwrap();
+    assert_eq!(
+        retired(),
+        [("Report".to_owned(), true), ("renamed".to_owned(), false)].into()
+    );
 }

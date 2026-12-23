@@ -778,6 +778,7 @@ mod tests {
                     )?)
                 },
                 old_name_followed: false,
+                tells_case_apart: false,
                 now: NOW,
             };
             let standing = node

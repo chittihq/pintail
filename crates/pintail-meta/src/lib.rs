@@ -697,6 +697,9 @@ pub struct TableRename<'a> {
     /// The statement gives the old name to another table, which is followed
     /// too: [`MetaStore::follow_name`], in the same transaction.
     pub old_name_followed: bool,
+    /// Whether the source tells two names apart that differ only in case. A
+    /// row in other letters is then of another table, and stays.
+    pub tells_case_apart: bool,
     /// When.
     pub now: &'a str,
 }
@@ -2311,28 +2314,44 @@ impl MetaStore {
             .context("failed to give a followed name its table")?;
         let taken: i64 = transaction
             .query_row(
-                "SELECT COUNT(*) FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
-                (database_id, new_name),
+                "SELECT COUNT(*) FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
+                   AND (?3 = 0 OR name != ?4)",
+                (database_id, new_name, rename.tells_case_apart, old_name),
                 |row| row.get(0),
             )
             .context("failed to check the new table name")?;
         if taken > 0 {
             bail!("cannot rename {database_id}.{old_name}: {new_name} is already tracked");
         }
-        // A second row of the table, in other letters, that an earlier release
-        // registered beside the first. The stream opens no table whose name
-        // the source holds twice, so it is not another table's.
-        transaction
-            .execute(
-                "DELETE FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
-                   AND name != ?2 \
-                   AND EXISTS (SELECT 1 FROM tables WHERE db_id = ?1 AND name = ?2)",
-                (database_id, old_name),
-            )
-            .context("failed to remove a table's second row")?;
+        // A second row, in other letters. Where the source has one name for
+        // both it is this table's, registered beside the first by an earlier
+        // release. Elsewhere it is another table's, and everything it has
+        // stays with it.
+        let mut letters = "COLLATE NOCASE";
+        if rename.tells_case_apart {
+            let exact: bool = transaction
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM tables WHERE db_id = ?1 AND name = ?2)",
+                    (database_id, old_name),
+                    |row| row.get(0),
+                )
+                .context("failed to look up the table to rename")?;
+            if exact {
+                letters = "";
+            }
+        } else {
+            transaction
+                .execute(
+                    "DELETE FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
+                       AND name != ?2 \
+                       AND EXISTS (SELECT 1 FROM tables WHERE db_id = ?1 AND name = ?2)",
+                    (database_id, old_name),
+                )
+                .context("failed to remove a table's second row")?;
+        }
         let changed = transaction
             .execute(
-                "UPDATE tables SET name = ?3 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                &format!("UPDATE tables SET name = ?3 WHERE db_id = ?1 AND name = ?2 {letters}"),
                 (database_id, old_name, new_name),
             )
             .with_context(|| format!("failed to rename table {database_id}.{old_name}"))?;
@@ -2351,7 +2370,7 @@ impl MetaStore {
                 .execute(
                     &format!(
                         "UPDATE {table} SET table_name = ?3 \
-                         WHERE db_id = ?1 AND table_name = ?2 COLLATE NOCASE"
+                         WHERE db_id = ?1 AND table_name = ?2 {letters}"
                     ),
                     (database_id, old_name, new_name),
                 )
@@ -2367,7 +2386,7 @@ impl MetaStore {
                 .execute(
                     &format!(
                         "UPDATE cascade_pending SET {column} = ?3 \
-                         WHERE db_id = ?1 AND {column} = ?2 COLLATE NOCASE"
+                         WHERE db_id = ?1 AND {column} = ?2 {letters}"
                     ),
                     (database_id, old_name, new_name),
                 )
@@ -3165,6 +3184,35 @@ impl MetaStore {
                 })
             })
             .collect()
+    }
+
+    /// [`Self::mark_table_orphaned`] for a source that tells names in other
+    /// letters apart: a row in other letters is another table's and stays,
+    /// unless it is the only one there is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_table_orphaned`].
+    pub fn mark_table_orphaned_as_spelled(
+        &self,
+        database_id: &str,
+        table_name: &str,
+        ddl_text: &str,
+        now: &str,
+    ) -> Result<()> {
+        let name = Self::superseded_name(&self.connection, database_id, table_name, false)?;
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE tables SET state = 'excluded', orphaned_at = ?4, last_error = ?3 \
+                 WHERE db_id = ?1 AND name = ?2",
+                (database_id, &name, ddl_text, now),
+            )
+            .with_context(|| format!("failed to mark {database_id}.{table_name} orphaned"))?;
+        if changed == 0 {
+            bail!("{database_id}.{table_name} has no row to mark orphaned");
+        }
+        Ok(())
     }
 
     /// Marks a dropped source table as retained, read-only orphaned data.
@@ -4361,6 +4409,7 @@ mod tests {
             step: "server:7#1",
             probe_json: &|| Ok("{}".to_owned()),
             old_name_followed: false,
+            tells_case_apart: false,
             now: "2026-12-22T00:00:00Z",
         };
         store

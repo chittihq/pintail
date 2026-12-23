@@ -580,11 +580,18 @@ impl<'a> Database<'a> {
 
     /// Whether `name` is this database.
     pub(crate) fn is(self, name: &str) -> bool {
-        if self.case_sensitive {
-            name == self.name
-        } else {
-            name.eq_ignore_ascii_case(self.name)
-        }
+        self.same(name, self.name)
+    }
+
+    /// Whether two names of its tables are of one table: the setting is the
+    /// same for both.
+    pub(crate) fn same(self, one: &str, other: &str) -> bool {
+        one == other || !self.case_sensitive && one.eq_ignore_ascii_case(other)
+    }
+
+    /// Whether its server tells two names apart that differ only in case.
+    pub(crate) const fn tells_case_apart(self) -> bool {
+        self.case_sensitive
     }
 }
 
