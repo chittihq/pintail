@@ -955,18 +955,6 @@ stays readable as a list of things to fix.
   but the pass takes as long as reading the table, runs inside the
   database's replication cycle, and keeps the database's reconcile
   interval rather than the adaptive one.
-- With GTIDs, a source transaction of more than 16.7 million row changes can
-  cost a table later changes. It takes a stop, or a failed write, before the
-  transaction's position is stored, and one of its tables that is paused,
-  excluded, set aside or copied again before the log is read a second time.
-  Another table of that transaction can then miss its next few changes while
-  `caught_up` reads true, until a restart notices and copies everything.
-  Split such transactions at the source.
-- A table whose key holds an `ENUM`, `SET` or `BIT` column can miss rows, and
-  nothing reports it: when it is copied with more than 100,000 rows, and under
-  polling when it is compared with more than 10,000. The next page is asked
-  for by the label as text, while the source sorts by its number. Earlier
-  releases do the same. Compare `COUNT(*)` with the source.
 - After a table's copy failed, the next one waits 15 seconds, and twice as long
   after each further failure, up to five minutes. A resync by hand does not
   wait.
@@ -1180,20 +1168,6 @@ stays readable as a list of things to fix.
   boundary. Network exposure and TLS are deployment responsibilities.
 
 ## MySQL wire protocol
-
-- In a prepared statement a `UNION`, `INTERSECT` or `EXCEPT` column returns
-  wrong numbers in every row, or an error in the client, when it unites
-  `COUNT`, `LENGTH` or a `BIGINT UNSIGNED` column with a signed integer, in
-  either order (`SELECT COUNT(*) ... UNION ALL SELECT 0`), or when its first
-  branch is an integer and a later one a DECIMAL. A derived table that passes
-  the column on does the same. The text protocol sends the right digits but
-  declares the first branch's type, so a client that converts by it can
-  misread a fraction after an integer. `CAST(... AS SIGNED)` of the column in
-  an outer query avoids it, or for a DECIMAL its branch first. Earlier
-  releases do the same.
-- In a prepared statement `IFNULL` or `COALESCE` of an integer column and a
-  literal too large for its type returns the literal cut to that type:
-  `IFNULL(tinyint_col, 300)` is 44. The text protocol answers right.
 
 - `CAST(json AS CHAR)` and `CONCAT(json, '')` are described to the client
   as `VAR_STRING`, where MySQL describes them as `LONGTEXT` (type 251, and
