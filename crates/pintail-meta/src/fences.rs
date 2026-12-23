@@ -380,16 +380,27 @@ impl MetaStore {
         let Some(value) = self.setting(&mark.key(database_id))? else {
             return Ok(None);
         };
-        let polled: bool = self
-            .connection
+        Ok(
+            (!self.is_polled(database_id)? && marks_count(&self.connection, database_id)?)
+                .then_some(value),
+        )
+    }
+
+    /// Whether the database is polled at the moment. A position in a log that
+    /// it still has is of the time before, and says nothing of the source.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database cannot be read.
+    pub fn is_polled(&self, database_id: &str) -> Result<bool> {
+        self.connection
             .query_row(
                 "SELECT COUNT(*) > 0 FROM databases \
                  WHERE id = ?1 AND effective_mode = 'polling'",
                 [database_id],
                 |row| row.get(0),
             )
-            .context("failed to read the mode the source's marks are read in")?;
-        Ok((!polled && marks_count(&self.connection, database_id)?).then_some(value))
+            .context("failed to read the mode of a database")
     }
 
     /// Writes a [`Self::source_mark`] of the position as it stands, or

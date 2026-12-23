@@ -1,6 +1,6 @@
 import { docker } from '../../lib'
 import { Source, until, type Context, type Scenario } from '../harness'
-import { Subject, withSubject } from '../subject'
+import { Subject, withSubject, type Run } from '../subject'
 
 const promise = 'crates/pintail-cdc/src/lineage.rs: another server behind the same database is followed if it holds the same data, and copied if it does not'
 
@@ -218,8 +218,11 @@ const polled = (ctx: Context) => pair(ctx, async (subject, primary, replica) => 
   await subject.ask('/mode', { mode: 'polling' })
   const { waiting_for_source } = (await subject.status()).replication
   ctx.check('server:a-polled-server-is-not-waited-for', !waiting_for_source, waiting_for_source?.message)
-  const asked = await until('a table is copied when asked', async () => subject.api(`${subject.path}/tables/a_side/resync`, 'POST').then(() => true, error => { if (String(error).includes('has to wait')) throw error; return false }), 60_000).then(() => 'copied', error => String(error))
-  ctx.check('server:a-polled-server-is-copied-from', asked === 'copied', asked)
+  // At once, before a cycle has polled any table; and to its end, which the acceptance does not promise.
+  const asked = await subject.api<{ run_id: string }>(`${subject.path}/tables/a_side/resync`, 'POST').then(({ run_id }) => run_id, error => String(error))
+  let run: Run | undefined
+  await until('the copy that was asked for ends', async () => { run = (await subject.activity()).find(run => run.id === asked); return Boolean(run && run.status !== 'running') }, 60_000).catch(() => {})
+  ctx.check('server:a-polled-server-is-copied-from', run?.status === 'completed', `${asked}: ${JSON.stringify(run)}`)
   await until('caught up', async () => { const { replication } = await subject.status(); return replication.caught_up && !replication.waiting_for_source }, 90_000)
   await promote(replica)
   const rows = async () => JSON.stringify((await replica.root.query({ sql: `SELECT COUNT(*),SUM(seq),MAX(id) FROM ${subject.schema}.a_side`, rowsAsArray: true }))[0]).replace(/"/g, '')

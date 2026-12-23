@@ -254,6 +254,11 @@ pub async fn source_is_behind(
 ) -> Result<Option<String>, CdcError> {
     let (applied, idle) = {
         let metadata = MetaStore::open(metadata_path)?;
+        // It reads tables, not the log the position is in, and may lead to
+        // any server it is pointed at.
+        if metadata.is_polled(database_id)? {
+            return Ok(None);
+        }
         let checkpoint = metadata.snapshot_checkpoint(database_id)?;
         let Some(applied) = checkpoint
             .filter(|checkpoint| checkpoint.kind == "gtid")

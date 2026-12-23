@@ -2708,3 +2708,31 @@ async fn a_followed_name_stays_followed_when_a_table_is_renamed_in() {
         mirror.assert_exact("report");
     }
 }
+
+/// A database that is polled still has the position its stream had reached.
+/// What the source lacks of that keeps no table from being copied: nothing
+/// but a poll of some table would ever change the position, and where every
+/// table waits for its copy there is none to poll.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_polled_database_is_copied_from_whatever_its_source_has_executed() {
+    let mirror = Mirror::of("CREATE TABLE t (id INT PRIMARY KEY);").await;
+    let metadata = mirror.metadata();
+    let set = format!(
+        "{},e1d2c3b4-a5f6-4789-8abc-0000000009a1:1-9",
+        mirror.source("SELECT @@GLOBAL.gtid_executed").trim()
+    );
+    metadata
+        .upsert_snapshot_checkpoint(DATABASE_ID, "gtid", Some(&set), None, None, NOW)
+        .expect("ahead of the source");
+    let behind = || async {
+        pintail_cdc::source_is_behind(&mirror.pool, &mirror.metadata_path, DATABASE_ID)
+            .await
+            .expect("asked")
+    };
+    assert!(behind().await.is_some_and(|why| why.contains("lacks 9")));
+    metadata
+        .set_database_mode(DATABASE_ID, "polling", NOW)
+        .expect("polled");
+    assert_eq!(behind().await, None);
+}
