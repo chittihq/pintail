@@ -109,8 +109,6 @@ async function dropped(ctx: Context, resync: boolean) {
  * reconciliation finds what is gone from a table that is read by its cursor.
  * With `replacing`, a row there is also deleted and made again under its
  * unique value each time, which a poll repairs without comparing the rest.
- * Known to fail until 0.1.9: that repair counts as the reconciliation, so none
- * comes due and the deleted rows stay (docs/limitations.md).
  */
 async function deletedWhileBusy(ctx: Context, replacing: boolean) {
   const subject = new Subject(ctx, 'int', 'polling')

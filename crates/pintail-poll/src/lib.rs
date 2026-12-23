@@ -1568,7 +1568,8 @@ async fn poll_table(
             TableSync {
                 ingested,
                 tombstones: soft_tombstones + repaired + missing,
-                reconciled: reconcile_requested || repaired > 0,
+                // A repaired clash looked at the rows in it and no others.
+                reconciled: reconcile_requested,
                 chunks: Vec::new(),
                 chunks_scanned: 0,
                 chunks_redumped: 0,
