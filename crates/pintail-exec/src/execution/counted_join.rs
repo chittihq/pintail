@@ -745,6 +745,14 @@ fn read_through(
     )
 }
 
+/// Carried as the signed integer COUNT is, so that adding them up stays on
+/// packed columns.
+fn paired_count(count: u64) -> Result<Value, ExecError> {
+    i64::try_from(count)
+        .map(Value::Int64)
+        .map_err(|_| ExecError::NumericOverflow)
+}
+
 fn count_column(index: usize) -> BoundColumn {
     BoundColumn {
         database_id: DatabaseId::new(u64::MAX),
@@ -752,7 +760,7 @@ fn count_column(index: usize) -> BoundColumn {
         column_id: u32::try_from(index).unwrap_or(u32::MAX),
         relation_name: "<paired>".to_owned(),
         name: format!("<paired-{index}>"),
-        data_type: DataType::UInt64,
+        data_type: DataType::Int64,
         nullable: false,
         collation: None,
         enum_labels: None,
@@ -1400,7 +1408,9 @@ fn attempt(
             }
             if grouped {
                 let mut values = batch_row(&batch, row)?;
-                values.extend(counts.into_iter().map(Value::UInt64));
+                for count in counts {
+                    values.push(paired_count(count)?);
+                }
                 let bytes = estimated_row_payload_bytes(&values);
                 if let Err(error) = memory.reserve(bytes) {
                     // The join passes these rows on and holds none.
@@ -1430,7 +1440,12 @@ fn attempt(
     let mut columns = if grouped {
         left_columns
     } else {
-        rows.push(totals.into_iter().map(Value::UInt64).collect());
+        rows.push(
+            totals
+                .into_iter()
+                .map(paired_count)
+                .collect::<Result<_, _>>()?,
+        );
         Vec::new()
     };
     let first_count = columns.len();
@@ -1441,7 +1456,7 @@ fn attempt(
         .map(|(aggregate, slot)| BoundAggregate {
             function: AggregateFunction::Sum,
             expr: Some(BoundExpr {
-                data_type: Some(DataType::UInt64),
+                data_type: Some(DataType::Int64),
                 nullable: false,
                 kind: BoundExprKind::Column(columns[first_count + slot].clone()),
             }),
@@ -1821,7 +1836,7 @@ mod tests {
                     let last = batch.columns().len() - 1;
                     for row in batch.selection().selected_rows() {
                         let value = |at: usize| batch.columns()[at].value_owned(row);
-                        assert_eq!(value(last), Some(Stored::UInt64(ROWS / 5)));
+                        assert_eq!(value(last), Some(Stored::Int64((ROWS / 5).cast_signed())));
                         ids.push(match value(id.expect("grouped by it")) {
                             Some(Stored::UInt64(id)) => id,
                             other => panic!("no id: {other:?}"),
