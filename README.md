@@ -208,14 +208,14 @@ and joined shapes.
 
 | Query | MySQL | Pintail (no memo) | CH RMT+FINAL | vs CH |
 |---|---:|---:|---:|---:|
-| Full table count | 739 ms | 1 ms | 3 ms | 3.00× |
-| Filtered count | 298 ms | 3 ms | 9 ms | 3.00× |
-| Group by status | 14,977 ms | 10 ms | 30 ms | 3.00× |
-| Region × status breakdown | 6,444 ms | 14 ms | 56 ms | 4.00× |
-| Monthly revenue (2023) | 3,051 ms | 12 ms | 19 ms | 1.58× |
-| Top 10 spenders | 156,617 ms | 21 ms | 51 ms | 2.43× |
-| Regional analytics | 21,502 ms | 31 ms | 51 ms | 1.65× |
-| Join users + orders | 124,596 ms | 15 ms | 78 ms | 5.20× |
+| Full table count | 948 ms | 0.9 ms | 7.9 ms | 8.78× |
+| Filtered count | 442 ms | 3.4 ms | 22 ms | 6.35× |
+| Group by status | 43,020 ms | 13 ms | 51 ms | 3.85× |
+| Region × status breakdown | 12,558 ms | 36 ms | 100 ms | 2.82× |
+| Monthly revenue (2023) | 5,254 ms | 17 ms | 30 ms | 1.84× |
+| Top 10 spenders | 1,305,236 ms | 38 ms | 77 ms | 2.04× |
+| Regional analytics | 108,582 ms | 59 ms | 82 ms | 1.39× |
+| Join users + orders | 1,321,412 ms | 19 ms | 140 ms | 7.26× |
 
 **Repeated queries — memo hit vs execution.** Pintail keeps an exact-result
 memo for aggregates over a settled snapshot, invalidated by any ingest, so
@@ -228,14 +228,14 @@ after ingestion.
 
 | Query | MySQL | Pintail (memo) | CH RMT+FINAL |
 |---|---:|---:|---:|
-| Full table count | 739 ms | 1 ms | 3 ms |
-| Filtered count | 298 ms | 1 ms | 9 ms |
-| Group by status | 14,977 ms | 1 ms | 30 ms |
-| Region × status breakdown | 6,444 ms | 1 ms | 55 ms |
-| Monthly revenue (2023) | 3,051 ms | 1 ms | 19 ms |
-| Top 10 spenders | 156,617 ms | 7 ms | 50 ms |
-| Regional analytics | 21,502 ms | 1 ms | 54 ms |
-| Join users + orders | 124,596 ms | 1 ms | 79 ms |
+| Full table count | 948 ms | 0.5 ms | 4.3 ms |
+| Filtered count | 442 ms | 0.4 ms | 11 ms |
+| Group by status | 43,020 ms | 0.9 ms | 40 ms |
+| Region × status breakdown | 12,558 ms | 0.5 ms | 68 ms |
+| Monthly revenue (2023) | 5,254 ms | 0.6 ms | 27 ms |
+| Top 10 spenders | 1,305,236 ms | 1.3 ms | 66 ms |
+| Regional analytics | 108,582 ms | 1 ms | 79 ms |
+| Join users + orders | 1,321,412 ms | 0.8 ms | 133 ms |
 
 **Novel queries — memo-cold constants.** Distinct predicate variants the
 memo has never seen, run once per engine with no warmup, so neither the
@@ -244,10 +244,10 @@ engine-speed question above.
 
 | Query | MySQL | Pintail | CH RMT+FINAL | vs CH |
 |---|---:|---:|---:|---:|
-| Filtered count, novel constant | 520 ms | 1 ms | 23 ms | 23.00× |
-| Group by region (novel group column) | 5,677 ms | 17 ms | 44 ms | 2.59× |
-| Monthly revenue, novel year | 3,382 ms | 13 ms | 21 ms | 1.62× |
-| Regional analytics, novel range | 20,960 ms | 37 ms | 52 ms | 1.41× |
+| Filtered count, novel constant | 814 ms | 1.4 ms | 34 ms | 24.50× |
+| Group by region (novel group column) | 23,712 ms | 19 ms | 66 ms | 3.46× |
+| Monthly revenue, novel year | 14,427 ms | 16 ms | 40 ms | 2.44× |
+| Regional analytics, novel range | 93,302 ms | 64 ms | 98 ms | 1.53× |
 
 **Concurrency — mixed Q2–Q8.** Simultaneous clients, each call taking the
 next of Q2 through Q8 in turn, against both engines executing (memo off,
@@ -256,10 +256,10 @@ together show whether an engine holds its latency while it adds throughput.
 
 | Clients | Pintail /s | Pintail p95 | CH /s | CH p95 |
 |---:|---:|---:|---:|---:|
-| 1 | 61.4 | 33 ms | 23.7 | 78 ms |
-| 4 | 79.4 | 113 ms | 18.8 | 384 ms |
-| 8 | 132.5 | 140 ms | 17.1 | 821 ms |
-| 16 | 260.5 | 144 ms | 13 | 2701 ms |
+| 1 | 37.4 | 54 ms | 14.5 | 139 ms |
+| 4 | 83.4 | 110 ms | 14.6 | 499 ms |
+| 8 | 127.7 | 150 ms | 12.9 | 1200 ms |
+| 16 | 232.6 | 167 ms | 12 | 3094 ms |
 
 ClickHouse is measured in both configurations: plain `MergeTree` for its
 raw-speed ceiling, and `ReplacingMergeTree` read with `final = 1`, which is
@@ -274,12 +274,12 @@ them with:
 
 Caveats worth stating plainly: one synthetic dataset and eight query shapes,
 on a shared host, measured as
-`warm: 2 warmup + 15 measured; cold: 5 distinct memo-cold variants; MySQL baseline reused from 2026-10-03T06:06:15.028Z`. Enough to characterise these
+`warm: 2 warmup + 15 measured; cold: 5 distinct memo-cold variants; MySQL baseline reused from 2026-12-23T06:24:27.313Z`. Enough to characterise these
 queries and not enough to support a general claim about either engine. MySQL
 runs with a 1 GB buffer pool, so its column is a baseline being escaped
 rather than a tuned competitor.
 
-<sub>Generated from `benchmark/results.json` (2026-10-03T06:09:14.254Z) by
+<sub>Generated from `benchmark/results.json` (2026-12-23T06:27:53.212Z) by
 `benchmark/render-readme-table.ts` — do not edit by hand.</sub>
 
 <!-- benchmark:end -->
