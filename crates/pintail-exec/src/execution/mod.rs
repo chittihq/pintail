@@ -1261,6 +1261,9 @@ fn range_join_keys(
     let right_tables = logical_tables(right);
     let mut conjuncts = Vec::new();
     and_conjuncts(condition, &mut conjuncts);
+    // `a.x < b.x + RAND()` is drawn for each pair by the condition. As a key
+    // it would be drawn once for a row and again for the pairs it leaves.
+    conjuncts.retain(|conjunct| !conjunct.draws_per_row());
     // Text compares under the collation its own comparison resolved, which
     // for `BETWEEN` is the one its three operands share; one that names
     // none compares under the execution's, settled when the join starts.
@@ -1361,7 +1364,7 @@ fn dependent_join_keys(
     // with nothing.
     conjuncts
         .iter()
-        .filter(|conjunct| !expression_has_subquery(conjunct))
+        .filter(|conjunct| !expression_has_subquery(conjunct) && !conjunct.draws_per_row())
         .filter_map(|conjunct| equi_join_key_pairs(conjunct, left, right, collation))
         .flatten()
         .filter(|key| !key.null_safe)
@@ -1567,7 +1570,7 @@ fn split_join_condition(
     for conjunct in conjuncts {
         // `RAND()` is drawn for each pair, not once for a row of the side it
         // is written beside.
-        if crate::optimizer::draws_per_row(&conjunct) {
+        if conjunct.draws_per_row() {
             spanning.push(conjunct);
             continue;
         }
@@ -1608,7 +1611,7 @@ fn split_join_residual(
     let mut equalities = Vec::new();
     let mut residuals = Vec::new();
     for conjunct in conjuncts {
-        if !crate::optimizer::draws_per_row(&conjunct)
+        if !conjunct.draws_per_row()
             && equi_join_key_pairs(&conjunct, left, right, collation).is_some()
         {
             equalities.push(conjunct);

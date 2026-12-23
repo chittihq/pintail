@@ -1549,7 +1549,9 @@ impl<'catalog> Binder<'catalog> {
         // The outer operand must not reference the inner relation; the
         // projected expression must reference only the inner relation.
         let outer_value = bind_expr(outer, tables, None)?;
-        if expr_tables(&outer_value).contains(&inner_key) {
+        // `RAND() IN (...)` is one draw for the row, and as a join condition
+        // would be a draw for each candidate.
+        if outer_value.draws_per_row() || expr_tables(&outer_value).contains(&inner_key) {
             return Err(unsupported());
         }
         tables.push(inner_table.clone());
@@ -1727,6 +1729,11 @@ impl<'catalog> Binder<'catalog> {
         let SetExpr::Select(inner) = subquery.body.as_ref() else {
             return Err(unsupported());
         };
+        if let Some(operand) = operand
+            && bind_expr(operand, tables, None)?.draws_per_row()
+        {
+            return Err(unsupported());
+        }
         let grouped =
             !matches!(inner.group_by, GroupByExpr::Expressions(ref exprs, _) if exprs.is_empty());
         let aggregated = inner.projection.iter().any(select_item_has_aggregate);

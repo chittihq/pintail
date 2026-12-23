@@ -591,6 +591,26 @@ impl BoundExpr {
         }
     }
 
+    /// Whether this calls a function that answers anew for each row (see
+    /// [`ScalarFunction::draws_per_row`]). A rewrite that evaluates an
+    /// expression for fewer rows, or other ones, than the statement wrote it
+    /// for changes such an answer.
+    #[must_use]
+    pub fn draws_per_row(&self) -> bool {
+        match &self.kind {
+            BoundExprKind::Scalar { function, args } => {
+                function.draws_per_row() || args.iter().any(Self::draws_per_row)
+            }
+            BoundExprKind::PreparedIn { expr, .. }
+            | BoundExprKind::Unary { expr, .. }
+            | BoundExprKind::IsNull { expr, .. } => expr.draws_per_row(),
+            BoundExprKind::Binary { left, right, .. } => {
+                left.draws_per_row() || right.draws_per_row()
+            }
+            _ => false,
+        }
+    }
+
     /// Source BIT identity survives direct projections without changing numeric use.
     #[must_use]
     pub fn bit_width(&self) -> Option<u8> {
@@ -1891,6 +1911,19 @@ pub enum ScalarFunction {
     Spatial(crate::SpatialFunction),
 }
 
+impl ScalarFunction {
+    /// Whether each evaluation is a new answer, a seeded `RAND(n)` included. A
+    /// read of a user variable is left out: a predicate may filter one
+    /// relation by it.
+    #[must_use]
+    pub const fn draws_per_row(&self) -> bool {
+        matches!(
+            self,
+            Self::Rand | Self::RandSeeded | Self::Uuid | Self::UuidShort | Self::UserVariableAssign
+        )
+    }
+}
+
 /// Calendar component extracted from a `MySQL` date/time value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DatePart {
@@ -2568,6 +2601,29 @@ impl BoundQuery {
         }
     }
 
+    /// The BIT width of output column `index`: the widest branch's, where
+    /// every branch of a set operation is a BIT or NULL. Beside anything else
+    /// the column is that type's.
+    #[must_use]
+    pub fn output_bit_width(&self, index: usize) -> Option<u8> {
+        let mut widest = None;
+        let branches = self
+            .union_all
+            .iter()
+            .chain(self.set_ops.iter().map(|(_, branch)| branch));
+        let own = self.projection.get(index)?;
+        if !matches!(own.expr.kind, BoundExprKind::Literal(Value::Null)) {
+            widest = Some(self.result_bit_width(&own.expr)?);
+        }
+        for branch in branches {
+            let other = branch.projection.get(index)?;
+            if !matches!(other.expr.kind, BoundExprKind::Literal(Value::Null)) {
+                widest = widest.max(Some(branch.output_bit_width(index)?));
+            }
+        }
+        widest
+    }
+
     /// Resolve binary width across grouping, aggregate and derived layouts.
     #[must_use]
     pub fn result_binary_width(&self, expr: &BoundExpr) -> Option<u32> {
@@ -2601,29 +2657,6 @@ impl BoundQuery {
     /// away `SELECT name FROM legacy`, which has exactly one right answer.
     ///
     /// Projections therefore enter only when something orders them: `DISTINCT`
-    /// The BIT width of output column `index`: the widest branch's, where
-    /// every branch of a set operation is a BIT or NULL. Beside anything else
-    /// the column is that type's.
-    #[must_use]
-    pub fn output_bit_width(&self, index: usize) -> Option<u8> {
-        let mut widest = None;
-        let branches = self
-            .union_all
-            .iter()
-            .chain(self.set_ops.iter().map(|(_, branch)| branch));
-        let own = self.projection.get(index)?;
-        if !matches!(own.expr.kind, BoundExprKind::Literal(Value::Null)) {
-            widest = Some(self.result_bit_width(&own.expr)?);
-        }
-        for branch in branches {
-            let other = branch.projection.get(index)?;
-            if !matches!(other.expr.kind, BoundExprKind::Literal(Value::Null)) {
-                widest = widest.max(Some(branch.output_bit_width(index)?));
-            }
-        }
-        widest
-    }
-
     /// compares every projected row against every other, and an `ORDER BY` key
     /// is a projection index.
     #[must_use]

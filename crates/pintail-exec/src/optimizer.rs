@@ -204,7 +204,9 @@ fn sink_semi_join(plan: &mut LogicalPlan) {
     };
     let mut columns = BTreeSet::new();
     collect_expr_columns(condition, &mut columns);
+    // A draw decides each joined row, so it stays above the join.
     if expression_contains_subquery(condition)
+        || condition.draws_per_row()
         || columns.is_empty()
         || !columns.iter().all(|column| {
             let table = (column.0, column.1, column.2.clone());
@@ -3147,7 +3149,7 @@ fn push_conjunct(plan: &mut LogicalPlan, predicate: &BoundExpr) -> bool {
     }
     // `a.x + RAND() < 1` over a join is a draw for each joined row. On `a`
     // alone it would be one draw for every row `a`'s row is joined to.
-    if !matches!(plan, LogicalPlan::Scan(_)) && draws_per_row(predicate) {
+    if !matches!(plan, LogicalPlan::Scan(_)) && predicate.draws_per_row() {
         return false;
     }
     let referenced_tables = referenced_tables(predicate);
@@ -3854,30 +3856,6 @@ pub(crate) fn is_volatile(expr: &BoundExpr) -> bool {
         // key.
         BoundExprKind::Column(_) | BoundExprKind::Literal(_) => false,
         _ => true,
-    }
-}
-
-/// Whether `expr` calls a function that answers anew for each row it is
-/// evaluated on, a seeded `RAND(n)` included. Unlike [`is_volatile`] it
-/// leaves out a read of a user variable, which a predicate may filter one
-/// relation by.
-pub(crate) fn draws_per_row(expr: &BoundExpr) -> bool {
-    match &expr.kind {
-        BoundExprKind::Scalar { function, args } => {
-            matches!(
-                function,
-                ScalarFunction::Rand
-                    | ScalarFunction::RandSeeded
-                    | ScalarFunction::Uuid
-                    | ScalarFunction::UuidShort
-                    | ScalarFunction::UserVariableAssign
-            ) || args.iter().any(draws_per_row)
-        }
-        BoundExprKind::PreparedIn { expr, .. }
-        | BoundExprKind::Unary { expr, .. }
-        | BoundExprKind::IsNull { expr, .. } => draws_per_row(expr),
-        BoundExprKind::Binary { left, right, .. } => draws_per_row(left) || draws_per_row(right),
-        _ => false,
     }
 }
 

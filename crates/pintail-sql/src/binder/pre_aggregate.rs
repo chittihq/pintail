@@ -180,8 +180,10 @@ pub(super) fn same_relation(left: &BoundTable, right: &BoundTable) -> bool {
             .eq_ignore_ascii_case(&right.relation_name)
 }
 
-/// Collects the columns `expr` reads. False when it holds anything this
-/// rewrite does not look inside - a subquery or a prepared set.
+/// Collects the columns `expr` reads. False when it holds anything a rewrite
+/// that folds below a join may not move: what it does not look inside - a
+/// subquery or a prepared set - and a draw, `RAND()`, which is one for each
+/// joined row and would be one for a row or a group of the folded relation.
 pub(super) fn columns_of(expr: &BoundExpr, out: &mut Vec<BoundColumn>) -> bool {
     match &expr.kind {
         BoundExprKind::Column(column) => {
@@ -195,7 +197,9 @@ pub(super) fn columns_of(expr: &BoundExpr, out: &mut Vec<BoundColumn>) -> bool {
         BoundExprKind::Binary { left, right, .. } => {
             columns_of(left, out) && columns_of(right, out)
         }
-        BoundExprKind::Scalar { args, .. } => args.iter().all(|arg| columns_of(arg, out)),
+        BoundExprKind::Scalar { function, args } => {
+            !function.draws_per_row() && args.iter().all(|arg| columns_of(arg, out))
+        }
         _ => false,
     }
 }
