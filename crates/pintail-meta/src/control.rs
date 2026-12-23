@@ -1419,7 +1419,9 @@ impl MetaStore {
     /// live. An earlier release left a retired table so when it copied it
     /// again: the stream passed over its changes from then on, and nothing
     /// said so. Its rows are whole but old, and stay readable until the copy.
-    /// Returns the tables, for the boot log.
+    /// Not those of a table without a key: only a copy that is pending is
+    /// made for one under every policy, and one that is pending answers no
+    /// query. Returns the tables, for the boot log.
     ///
     /// # Errors
     ///
@@ -1431,7 +1433,9 @@ impl MetaStore {
                 "UPDATE tables SET orphaned_at = NULL, \
                    last_error = CASE WHEN state = 'needs_resync' \
                      THEN COALESCE(last_error, ?1) ELSE ?1 END, \
-                   copy_complete = 0, state = 'needs_resync' \
+                   copy_complete = 0, state = 'needs_resync', \
+                   copy_pending = CASE WHEN COALESCE(pk_json, '[]') = '[]' \
+                     THEN 1 ELSE copy_pending END \
                  WHERE orphaned_at IS NOT NULL AND state != 'excluded' \
                  RETURNING db_id, name",
             )

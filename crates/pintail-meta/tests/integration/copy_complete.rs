@@ -117,9 +117,10 @@ fn a_retired_table_that_is_copied_again_is_no_longer_retired() {
 #[test]
 fn a_table_that_reads_as_live_and_is_marked_retired_is_owed_a_copy() {
     let (directory, store) = store_with_database();
-    for name in ["live", "gone", "fine"] {
+    for name in ["live", "gone", "fine", "keyless"] {
+        let key = Some(if name == "keyless" { "[]" } else { "[\"id\"]" });
         store
-            .upsert_snapshot_table("db-1", name, Some("[\"id\"]"), Some("[\"id\"]"))
+            .upsert_snapshot_table("db-1", name, key, key)
             .expect("register");
         store
             .finish_table_resnapshot("db-1", name, "streaming")
@@ -131,22 +132,27 @@ fn a_table_that_reads_as_live_and_is_marked_retired_is_owed_a_copy() {
     rusqlite::Connection::open(directory.path().join("pintail-meta.db"))
         .expect("open")
         .execute(
-            "UPDATE tables SET orphaned_at = 'then' WHERE name = 'live'",
+            "UPDATE tables SET orphaned_at = 'then' WHERE name IN ('live', 'keyless')",
             [],
         )
         .expect("as it was left");
 
     let missed = store.follow_live_tables_marked_retired("missed changes");
+    let mut missed = missed.expect("sweep");
+    missed.sort();
     assert_eq!(
-        missed.expect("sweep"),
-        [("db-1".to_owned(), "live".to_owned())]
+        missed,
+        ["keyless", "live"].map(|name| ("db-1".to_owned(), name.to_owned()))
     );
-    assert_eq!(
-        table_state(&store, "live"),
-        ("needs_resync".to_owned(), false)
-    );
+    for name in ["live", "keyless"] {
+        assert_eq!(
+            table_state(&store, name),
+            ("needs_resync".to_owned(), false)
+        );
+    }
+    // Under every policy for tables without a key, the strictest too.
     let owed = store.tables_needing_auto_resync("db-1").expect("owed");
-    assert!(owed.into_iter().eq(["live"]));
+    assert!(owed.into_iter().eq(["keyless", "live"]));
     assert_eq!(table_state(&store, "gone").0, "excluded");
     assert_eq!(table_state(&store, "fine").0, "streaming");
     let again = store.follow_live_tables_marked_retired("missed changes");
