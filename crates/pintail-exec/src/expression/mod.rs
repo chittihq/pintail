@@ -2959,6 +2959,7 @@ fn evaluate_scalar(
         | ScalarFunction::Truncate { decimal: true }
         | ScalarFunction::Ceil { decimal: true }
         | ScalarFunction::Floor { decimal: true }
+        | ScalarFunction::Format
         | ScalarFunction::Cast(DataType::Decimal { .. } | DataType::Float32 | DataType::Float64)
         | ScalarFunction::DeclaredCast {
             target: DataType::Decimal { .. } | DataType::Float32 | DataType::Float64,
@@ -4586,8 +4587,10 @@ fn evaluate_eager_scalar_inner(
             // MySQL rounds the decimal text half away from zero: FORMAT(4.55, 1)
             // is 4.6, which rounding the nearest double would not give. A
             // DOUBLE is first rendered at fifteen decimals, as MySQL does.
-            let scale = u8::try_from(mysql_decimals(&values[1])?.clamp(0, 30))
-                .expect("clamped to u8 range");
+            // The decimals are read as 32 bits, whatever is above them
+            // dropped: 4294967298 is 2.
+            let decimals = (saturating_argument(&values[1])? << 32) >> 32;
+            let scale = u8::try_from(decimals.clamp(0, 30)).expect("clamped to u8 range");
             let text = match &values[0] {
                 Value::Utf8(text) | Value::Enum { label: text, .. } => text.trim().to_owned(),
                 Value::DecimalAverage(average) => {

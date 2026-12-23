@@ -57,7 +57,7 @@ const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 const FUZZ_MYSQL_BATCH_CASES: usize = 1_000;
 /// Generated parametric loops + hand-written edges + typed multi-table diversify cases.
 /// Prefer `bun run scripts/oracle-coverage.ts` over this count when judging diversity.
-const EXPECTED_CASES: usize = 4500;
+const EXPECTED_CASES: usize = 4502;
 /// orders.status declaration order - deliberately disagrees with the
 /// alphabetical order at every adjacent pair.
 const ENUM_LABELS: [&str; 5] = ["pending", "processing", "shipped", "delivered", "cancelled"];
@@ -6069,6 +6069,20 @@ fn engine_error_cases() -> Vec<OracleCase> {
             "format numbers with more digits than a unit count holds",
             "SELECT id, FORMAT(score * 1e40, 2), FORMAT(score * -1.5e250, 0, 'sv_SE') \
              FROM events ORDER BY id",
+        ),
+        // FORMAT reads its decimals as 32 bits and a quotient's hidden
+        // digits.
+        ordered(
+            "format decimals past 32 bits and quotients",
+            "SELECT id, FORMAT(total, 2147483648), FORMAT(total, 4294967298), \
+                    FORMAT(total, -2147483649), FORMAT(total, 18446744073709551615), \
+                    FORMAT(total / 3, 30), FORMAT(total / 7, 6), FORMAT(id / 3, 3) \
+             FROM orders ORDER BY id",
+        ),
+        ordered(
+            "format decimals past 32 bits and quotients",
+            "SELECT status, FORMAT(AVG(total), 8), FORMAT(SUM(total) / 7, 9) \
+             FROM orders GROUP BY status ORDER BY status",
         ),
         // Text written with an exponent casts to DECIMAL with the point
         // moved; an exponent too large to apply answers the top of the type.

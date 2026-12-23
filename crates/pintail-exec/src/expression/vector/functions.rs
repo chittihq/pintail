@@ -75,7 +75,10 @@ const fn parses_a_document(function: ScalarFunction) -> bool {
 
 /// Functions row evaluation feeds a computed decimal's internal digits,
 /// which no kernel's answer holds.
-const fn reads_internal_digits(function: ScalarFunction) -> bool {
+fn reads_internal_digits(function: ScalarFunction, argument_types: &[Option<DataType>]) -> bool {
+    if function == ScalarFunction::Format {
+        return matches!(argument_types.first(), Some(Some(DataType::Decimal { .. })));
+    }
     matches!(
         function,
         ScalarFunction::Round { decimal: true }
@@ -111,7 +114,7 @@ pub(super) fn scalar_column(
     // Where row evaluation reads the first argument's internal digits, only
     // an argument that has none beyond its value is read here: a constant,
     // or a column packed from its units.
-    if reads_internal_digits(call.function) {
+    if reads_internal_digits(call.function, call.argument_types) {
         match call.args.first()? {
             CompiledExpr::Literal(Value::DecimalAverage(_)) => return None,
             CompiledExpr::Literal(_) => {}
