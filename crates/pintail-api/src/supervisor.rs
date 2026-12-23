@@ -777,6 +777,8 @@ async fn run_cycle(
     signal: &JobSignal,
 ) -> Result<CycleOutcome, CycleError> {
     panic_point("cycle", &database.id);
+    #[cfg(test)]
+    crate::state::stored_off_the_stream(&database.id).await;
     let phase = std::time::Instant::now();
     let report: ProbeReport = serde_json::from_str(
         database

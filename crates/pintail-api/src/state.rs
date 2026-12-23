@@ -277,6 +277,29 @@ pub(crate) fn panic_point(job: &'static str, database_id: &str) {
     let _ = (job, database_id);
 }
 
+/// Stands for the thread a cycle stores a batch on, where a test asked for
+/// one: `job` is at work there until it returns, and the cycle awaits it as
+/// it does the real one.
+#[cfg(test)]
+pub(crate) async fn stored_off_the_stream(database_id: &str) {
+    let job = STORING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extract_if(.., |(id, _)| id == database_id)
+        .next();
+    if let Some((_, job)) = job {
+        let _ = tokio::task::spawn_blocking(job).await;
+    }
+}
+
+#[cfg(test)]
+type Stored = Box<dyn FnOnce() + Send>;
+
+/// What tests asked [`stored_off_the_stream`] for, by database.
+#[cfg(test)]
+pub(crate) static STORING: std::sync::Mutex<Vec<(String, Stored)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Whether a test asked for `fault` in this database's next job.
 #[cfg(test)]
 fn tests_asked(fault: &str, database_id: &str) -> bool {

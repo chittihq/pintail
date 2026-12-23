@@ -2805,3 +2805,139 @@ async fn a_full_copy_calls_a_table_what_the_source_calls_it_now() {
     mirror.assert_exact("zebra");
     assert!(!directory("Report").exists());
 }
+
+/// A transaction with a number no other here gets near. The versions of the
+/// ones after it follow from how many there were, not from their numbers.
+const FAR_ABOVE: &str = "SET gtid_next = 'e1d2c3b4-a5f6-4789-8abc-0000000009a2:1000000'; \
+     UPDATE kept SET v = 2; SET gtid_next = 'AUTOMATIC';";
+
+/// A replay reads the log as the killed run did, but for a table that has
+/// been paused or excluded since. The transactions of another server, whose
+/// low numbers do not order them, still get the versions they had: one of
+/// them lower, and the next change of a row the killed run stored would lose
+/// to it.
+async fn assert_a_replay_passes_a_table_over() {
+    const OTHER: &str = "e1d2c3b4-a5f6-4789-8abc-0000000009a1";
+    for paused in [true, false] {
+        let mirror = Mirror::of(
+            "CREATE TABLE held (id INT PRIMARY KEY, v INT); INSERT INTO held VALUES (1,0);\
+             CREATE TABLE beside (id INT PRIMARY KEY, v INT); INSERT INTO beside VALUES (1,0);\
+             CREATE TABLE kept (id INT PRIMARY KEY, v VARCHAR(8)); INSERT INTO kept VALUES (1,'none');",
+        )
+        .await;
+        mirror.source("INSERT INTO beside VALUES (2,0); INSERT INTO kept VALUES (2,'none');");
+        mirror.source(FAR_ABOVE);
+        mirror.cycle().await;
+        let mut number = 0;
+        let mut change = |sql: &str| {
+            number += 1;
+            // From a session in another database: the statement that opens the
+            // transaction does not tell that it is of the mirrored one.
+            format!("USE mysql; SET gtid_next = '{OTHER}:{number}'; {sql};")
+        };
+        let mut batch = String::new();
+        for round in 1..=20 {
+            batch += &change(&format!("UPDATE app.beside SET v = {round} WHERE id = 1"));
+            batch += &change(&format!("UPDATE app.held SET v = {round} WHERE id = 1"));
+        }
+        batch += &change("UPDATE app.kept SET v = 'old'");
+        mirror.source(&batch);
+        mirror.cycle_dying_before_its_checkpoint().await;
+        if paused {
+            let paused = mirror.metadata().pause_table(DATABASE_ID, "held");
+            paused.expect("held still");
+        } else {
+            let removed = mirror.metadata().remove_table(DATABASE_ID, "held");
+            removed.expect("excluded");
+        }
+        mirror.cycle().await;
+        mirror.source(&change("UPDATE app.kept SET v = 'new'"));
+        mirror.cycle().await;
+        mirror.assert_exact("kept");
+        mirror.assert_exact("beside");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_replay_that_passes_a_table_over_keeps_the_versions_of_the_others() {
+    assert_a_replay_passes_a_table_over().await;
+}
+
+/// A transaction has one version, whether or not the ones before it, read
+/// ahead of a large batch that is being stored, are of a table that is
+/// followed.
+async fn assert_reading_ahead_counts_what_it_passes_over() {
+    const OTHER: &str = "e1d2c3b4-a5f6-4789-8abc-0000000009a1";
+    let mut versions = Vec::new();
+    for followed in [true, false] {
+        let mirror = Mirror::of(
+            "CREATE TABLE held (id INT PRIMARY KEY, v INT); INSERT INTO held VALUES (1,0);\
+             CREATE TABLE wide (id INT PRIMARY KEY, v LONGTEXT);\
+             CREATE TABLE kept (id INT PRIMARY KEY, v INT); INSERT INTO kept VALUES (1,0);",
+        )
+        .await;
+        mirror.source(FAR_ABOVE);
+        mirror.cycle().await;
+        if !followed {
+            let removed = mirror.metadata().remove_table(DATABASE_ID, "held");
+            removed.expect("excluded");
+        }
+        let mut number = 0;
+        let mut change = |sql: &str| {
+            number += 1;
+            // From a session in another database: the statement that opens the
+            // transaction does not tell that it is of the mirrored one.
+            format!("USE mysql; SET gtid_next = '{OTHER}:{number}'; {sql};")
+        };
+        // More than a batch carries.
+        let rows = (0..40).map(|id| format!("({id},REPEAT('x',1000000))"));
+        let rows = rows.collect::<Vec<_>>().join(",");
+        let mut log = change(&format!("INSERT INTO app.wide VALUES {rows}"));
+        for round in 1..=50 {
+            log += &change(&format!("UPDATE app.held SET v = {round}"));
+        }
+        log += &change("UPDATE app.kept SET v = 1");
+        mirror.source(&log);
+        mirror.cycle().await;
+        let (_, targets) = mirror.open_matching(|name| name == "kept" || name == "wide");
+        let highest = |name: &str| {
+            let target = targets.iter().find(|target| target.source().name == name);
+            let rows = target.expect("open").store().snapshot().scan();
+            let rows = rows.expect("scan");
+            rows.iter()
+                .map(pintail_types::StoredRow::version)
+                .max()
+                .expect("a row")
+        };
+        versions.push(highest("kept") - highest("wide"));
+    }
+    assert_eq!(versions[0], versions[1]);
+}
+
+/// In a process of its own, which has the variable that stores a batch off
+/// the stream whatever its rows.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_passed_over_while_reading_ahead_moves_no_version() {
+    const ASKED: &str = "PINTAIL_CDC_READ_AHEAD_ROWS";
+    if std::env::var_os(ASKED).is_some() {
+        assert_reading_ahead_counts_what_it_passes_over().await;
+        assert!(pintail_cdc::batches_read_ahead() > 0);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("this test"))
+        .args([
+            "--exact",
+            "fences::a_table_passed_over_while_reading_ahead_moves_no_version",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(ASKED, "1")
+        .output()
+        .expect("run it again");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let ran = String::from_utf8_lossy(&output.stdout);
+    assert!(ran.contains("1 passed"), "{ran}");
+}

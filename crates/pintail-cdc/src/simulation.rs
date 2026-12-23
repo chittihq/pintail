@@ -653,16 +653,17 @@ impl Simulation {
                 transaction.sequence, self.position.floor
             )));
         }
-        // As the stream finds for every event of the database, whether or not
-        // it follows the table.
-        self.position.touched = true;
+        if !matches!(transaction.change, Change::Rows(_)) {
+            // As the stream finds for every statement in the database.
+            self.position.touched = true;
+        }
         let statement = format!("-- simulated transaction {}", transaction.sequence);
         match &transaction.change {
             Change::Rows(ops) => {
                 for (offset, op) in ops.iter().enumerate() {
                     if self.blocked.contains(&op.table) {
-                        self.pending.read +=
-                            crate::mutations_of(op.before.is_some(), op.after.is_some());
+                        let read = crate::mutations_of(op.before.is_some(), op.after.is_some());
+                        crate::pass_over(&mut self.position, &mut self.pending, read);
                         continue;
                     }
                     // A row image older than the table's current shape is

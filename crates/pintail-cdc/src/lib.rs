@@ -1249,7 +1249,11 @@ async fn run_cdc_inner(
                                             }
                                             position.pos = event_position;
                                         } else if of_the_mirror {
-                                            pending.read += mutations_read(&rows_event, table_map);
+                                            pass_over(
+                                                &mut position,
+                                                &mut pending,
+                                                mutations_read(&rows_event, table_map),
+                                            );
                                         }
                                     }
                                     EventData::XidEvent(_) => {
@@ -1618,7 +1622,11 @@ async fn run_cdc_inner(
                     let Some(target_index) =
                         open_index(&target_indexes, &targets, mirrored, &table_name)
                     else {
-                        pending.read += mutations_read(&rows_event, table_map);
+                        pass_over(
+                            &mut position,
+                            &mut pending,
+                            mutations_read(&rows_event, table_map),
+                        );
                         continue;
                     };
                     let non_transactional = targets[target_index]
@@ -1666,7 +1674,11 @@ async fn run_cdc_inner(
                     }
                     let read_before = pending.read;
                     if !matches!(alignment, Some(Ok(_))) {
-                        pending.read += mutations_read(&rows_event, table_map);
+                        pass_over(
+                            &mut position,
+                            &mut pending,
+                            mutations_read(&rows_event, table_map),
+                        );
                     }
                     match alignment {
                         Some(Ok(alignment)) => {
@@ -6306,6 +6318,15 @@ fn mutations_read(
 
 const fn mutations_of(before: bool, after: bool) -> u64 {
     if before && after { 2 } else { 1 }
+}
+
+/// Goes on past rows of the mirrored database that are not stored: those of
+/// a table that is not followed, or held still, or waiting for its copy. They
+/// can make `read` mutations, and their transaction takes the versions it
+/// would take with them stored: see [`StreamPosition::close_transaction`].
+fn pass_over(position: &mut StreamPosition, pending: &mut PendingTransaction, read: u64) {
+    position.touched = true;
+    pending.read += read;
 }
 
 /// Adds the one or two mutations of a row change to the open transaction.
