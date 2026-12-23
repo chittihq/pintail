@@ -28,6 +28,7 @@ fn dropping_store_keeps_writer_lock_until_background_output_finishes() {
         depth: 1,
         upgrade: None,
         for_fewer_files: false,
+        divides: false,
     });
     let (dropping, started) = mpsc::channel();
     let (dropped, done) = mpsc::channel();
@@ -112,6 +113,7 @@ fn reset_discards_completed_unpublished_compaction_outputs() {
         depth: 1,
         upgrade: None,
         for_fewer_files: false,
+        divides: false,
     });
     sent.recv_timeout(Duration::from_secs(2)).unwrap();
     table.reset_for_resnapshot().unwrap();
@@ -2265,6 +2267,32 @@ mod mixed_segment_versions {
         assert_eq!(visible(&table), before);
     }
 
+    /// A damaged segment of an older format cannot be upgraded, and is tried
+    /// again whenever a stream has nothing else to do. That must not keep the
+    /// merges of the sound ones waiting: tried again before the wait is over,
+    /// it would do so for good.
+    #[test]
+    fn an_upgrade_that_fails_keeps_no_merge_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut table = settled_table_from_an_earlier_build(directory.path());
+        let damaged = directory.path().join(&table.manifest.segments[0].file_name);
+        let mut bytes = std::fs::read(&damaged).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xFF;
+        std::fs::write(&damaged, bytes).unwrap();
+        for _ in 0..4 {
+            assert!(table.start_segment_upgrade().unwrap());
+            table.settle_background_merge();
+            assert!(table.last_background_error.take().is_some(), "it failed");
+        }
+        assert_eq!(old_segments(&table), 3);
+        // Changes over the sound segment are folded at once.
+        let changes = (3_001..=3_500).map(|id| row(id, 1, 2)).collect();
+        table.ingest(changes).unwrap();
+        table.flush().unwrap();
+        assert_eq!(table.compact().unwrap().input_segments(), 2);
+    }
+
     #[test]
     fn a_merge_the_planner_wants_comes_before_an_upgrade() {
         let directory = tempfile::tempdir().unwrap();
@@ -3415,10 +3443,14 @@ mod piles {
         assert_eq!(visible_ids(&table.snapshot()), before);
     }
 
-    /// A copy and two changes over it, all in the blocks of an older build,
+    /// A copy and one or two changes over it, all in the blocks of an older build,
     /// and the limit of a merge lowered so that no two of these fit. `body` is
     /// what a row holds.
-    fn undivided_layers(directory: &Path, body: impl Fn(u64) -> usize) -> Vec<StoredRow> {
+    fn undivided_layers(
+        directory: &Path,
+        layers: usize,
+        body: impl Fn(u64) -> usize,
+    ) -> Vec<StoredRow> {
         let rows = |of: std::ops::Range<u64>, step: usize, version| {
             of.step_by(step)
                 .map(|id| {
@@ -3431,11 +3463,12 @@ mod piles {
                 })
                 .collect::<Vec<_>>()
         };
-        let layers = [rows(0..100, 1, 1), rows(0..100, 2, 2), rows(0..100, 3, 3)];
-        let table = table_of(directory, inline_merges(), &layers);
+        let written = [rows(0..100, 1, 1), rows(0..100, 2, 2), rows(0..100, 3, 3)];
+        let limit = &super::super::merge_inputs::TEST_LIMIT;
+        limit.store(0, std::sync::atomic::Ordering::Relaxed);
+        let table = table_of(directory, inline_merges(), &written[..layers]);
         let largest = table.manifest.segments[0].known_decoded().unwrap().block;
-        super::super::merge_inputs::TEST_LIMIT
-            .store(largest + 1_000, std::sync::atomic::Ordering::Relaxed);
+        limit.store(largest + 1_000, std::sync::atomic::Ordering::Relaxed);
         table.snapshot().scan().unwrap()
     }
 
@@ -3455,7 +3488,7 @@ mod piles {
     #[test]
     fn blocks_an_older_build_wrote_are_divided_before_a_merge() {
         let directory = tempfile::tempdir().unwrap();
-        let before = undivided_layers(directory.path(), |_| 2_000);
+        let before = undivided_layers(directory.path(), 3, |_| 2_000);
         let ranges = |table: &TableStore| {
             let segments = table.manifest.segments.iter();
             segments
@@ -3482,12 +3515,46 @@ mod piles {
         assert_eq!(table.snapshot().scan().unwrap(), before);
     }
 
+    /// A plan does not ask for the sizes of segments that are large by their
+    /// rows. Its merge finds them too large and ends before it writes, for
+    /// two layers as well, and the next plan divides them: also when what the
+    /// merge learned was let go of with the manifest.
+    #[test]
+    fn undivided_blocks_nobody_asked_for_are_divided_after_one_refusal() {
+        for (layers, forgotten) in [(3, false), (3, true), (2, false), (2, true)] {
+            let directory = tempfile::tempdir().unwrap();
+            let before = undivided_layers(directory.path(), layers, |_| 2_000);
+            let options = StoreOptions {
+                max_compaction_rows: 50,
+                ..StoreOptions::default()
+            };
+            let mut table = opened_anew(directory.path(), options);
+            assert!(table.maintain().unwrap());
+            table.settle_background_merge();
+            let refused = table.last_background_error.take().unwrap();
+            assert!(refused.contains("larger than one merge"), "{refused}");
+            assert_eq!(table.segment_count(), layers);
+            if forgotten {
+                drop(table);
+                table = opened_anew(directory.path(), options);
+            }
+            assert!(table.maintain().unwrap());
+            table.settle_background_merge();
+            assert_eq!(undivided_in(&table), 0, "{layers} layers, {forgotten}");
+            assert_eq!(table.snapshot().scan().unwrap(), before);
+        }
+    }
+
     /// A block that one row fills stays as large as that row. It is not
     /// written again for that, turn after turn, and is folded all the same.
     #[test]
     fn a_block_filled_by_one_row_is_divided_once() {
         let directory = tempfile::tempdir().unwrap();
-        let before = undivided_layers(directory.path(), |id| if id == 30 { 200_000 } else { 10 });
+        let before = undivided_layers(
+            directory.path(),
+            3,
+            |id| if id == 30 { 200_000 } else { 10 },
+        );
         let mut table = opened_anew(directory.path(), inline_merges());
         let mut divided = 0;
         for turn in 0.. {
@@ -4696,6 +4763,7 @@ mod piles {
                 depth: 1,
                 upgrade: None,
                 for_fewer_files: false,
+                divides: false,
             });
             table.settle_background_merge();
             assert!(table.last_background_error.is_some());

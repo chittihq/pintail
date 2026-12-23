@@ -1232,11 +1232,26 @@ stays readable as a list of things to fix.
   retries until the next flush makes the plan eligible again.
 - Size-tier merges run on a background thread by default
   (`background_compaction`); the ingest path only spawns them and publishes
-  their results, so a large merge no longer stalls replication for its
-  duration. At most one merge is in flight per table, an explicit `compact()`
-  defers while one runs, and a failed background merge is recorded and
-  retried by the next eligible pass. A merge that has begun still cannot be
-  cancelled mid-flight; its orphan chunks are swept at the next open.
+  their results, but a replication cycle ends only when the merges it started
+  have ended. A large one therefore holds back the changes of every table of
+  that database until it is done: replication lag that comes and goes. In
+  measurements that was 45 seconds while tens of thousands of small files of
+  one table were merged, and two to three and a half minutes for a fold of 8
+  million rows with 20 columns. At most one merge is in flight per table, an
+  explicit `compact()` defers while one runs, and a failed background merge is
+  recorded and retried by the next eligible pass. A merge that has begun still
+  cannot be cancelled mid-flight; its orphan chunks are swept at the next open.
+- A very wide table with random keys, beside hundreds of tables that change as
+  often, is flushed more often than its changes can be folded. Its small files
+  stay limited only as far as merges are left for it, and reads of it get
+  slower. In a simulation with a flush a cycle this began at 400 columns beside
+  230 busy tables and at 100 columns beside 460.
+- Changes can stay unfolded over a part of a table while small flushes to the
+  same keys go on. It takes many earlier changes over that part whose blocks
+  together are more than the 256 MB one merge may hold, though none is large
+  enough to be divided first (rows of about 2 to 4 KB), or a single row of
+  about 250 MB. Answers are right, but that part is read row by row and its
+  deletes keep their space, until a merge comes with no new flush before it.
 - Segment consolidation of disjoint key ranges waits for the live segment count
   to reach `compaction_file_pressure` (16 by default), so below that threshold
   an append-only table accumulates one segment per memtable flush.

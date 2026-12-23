@@ -532,6 +532,8 @@ struct BackgroundMerge {
     upgrade: Option<u64>,
     /// It only makes fewer files.
     for_fewer_files: bool,
+    /// It is the upgrade of segments the planner asked to divide.
+    divides: bool,
 }
 
 /// The crash-consistency boundaries of one kind of background rewrite.
@@ -694,8 +696,9 @@ impl TableStore {
             depth,
             upgrade,
             for_fewer_files,
+            divides,
         } = merge;
-        let (inputs, is_upgrade) = (input_files.len(), upgrade.is_some());
+        let (inputs, is_upgrade) = (input_files.len(), upgrade.is_some() && !divides);
         let outcome = receiver.recv();
         let _ = worker.join();
         match outcome {
@@ -2013,7 +2016,7 @@ impl TableStore {
             Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let (inputs, depth) = (merge.input_files.len(), merge.depth);
-                let upgrade = merge.upgrade.is_some();
+                let upgrade = merge.upgrade.is_some() && !merge.divides;
                 self.background = None;
                 self.note_failed_rewrite(&thread_ended(), inputs, depth, upgrade);
                 return Ok(false);
@@ -2033,7 +2036,7 @@ impl TableStore {
                     &error,
                     merge.input_files.len(),
                     merge.depth,
-                    merge.upgrade.is_some(),
+                    merge.upgrade.is_some() && !merge.divides,
                 );
                 return Ok(false);
             }
@@ -2277,6 +2280,7 @@ impl TableStore {
         if available < bytes.saturating_add(self.options.compaction_disk_reserve_bytes) {
             return Ok(false);
         }
+        let divides = open.is_some();
         let open_inputs = open.map(|open| OpenInputs::take(open, self.schema.columns().len()));
         if open_inputs.as_ref().is_some_and(Option::is_none) {
             return Ok(false);
@@ -2356,6 +2360,7 @@ impl TableStore {
             depth: 1,
             upgrade: Some(bytes),
             for_fewer_files: false,
+            divides,
         });
         Ok(true)
     }
@@ -2576,6 +2581,7 @@ impl TableStore {
             depth: plan.open.inputs,
             upgrade: None,
             for_fewer_files: plan.for_fewer_files,
+            divides: false,
         });
         Ok(())
     }
@@ -3531,7 +3537,6 @@ impl TableStore {
                 "pintail store table {} could not upgrade {inputs} segments: {error}",
                 self.directory.display()
             );
-            pile::note_failure(&self.directory, depth, false);
             return;
         }
         // ENOMEM, ENFILE and EMFILE.

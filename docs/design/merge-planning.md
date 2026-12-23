@@ -94,9 +94,12 @@ against this page.
    stay what they were, so it does not matter which are bases and what lies
    over them. It happens once to a segment: a divided one is known by its
    number of rows a block, also where a single row fills it. It holds one
-   block, 256 MB with rows of 16 KB and 1.6 GB with rows of 100 KB, and one
-   table in the process does it at a time, while others go on with their
-   merges; two databases that ask at the same instant may both start.
+   decoded block, 256 MB with rows of 16 KB and 1.6 GB with rows of 100 KB, and
+   for a moment two to three times that while the block is read, because its
+   packed and unpacked bytes are there as well; any merge that reads such a
+   block does the same. One table in the process does it at a time, while
+   others go on with their merges; two databases that ask at the same instant
+   may both start.
 
 ## What it costs, measured
 
