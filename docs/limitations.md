@@ -221,11 +221,8 @@ stays readable as a list of things to fix.
   beside `CAST('"5000000001"' AS JSON)`). The oracle's sweep of JSON
   comparisons holds each such statement to the rows 0.1.8-rc4 gave: 334 of
   its 54,975 statements.
-- Of the JSON truth sweep's other statements, 918 answer `MySQL`'s rows
-  with another kind of column, measured over the wire: 884 select a
-  union's column that unites a BIGINT UNSIGNED column with a signed
-  integer (`SELECT id ... UNION ALL SELECT 0`), typed BIGINT UNSIGNED
-  where `MySQL` types it DECIMAL; 18 a `COUNT` (BIGINT UNSIGNED, `MySQL`
+- Of the JSON truth sweep's other statements, 34 answer `MySQL`'s rows
+  with another kind of column, measured over the wire: 18 a `COUNT` (BIGINT UNSIGNED, `MySQL`
   BIGINT); 16 a `NULLIF` beside JSON typed JSON where `MySQL` types the
   integer or text it answers.
 - A DECIMAL with a fraction past 2^53 cast to JSON orders by its nearest
