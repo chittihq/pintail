@@ -192,12 +192,16 @@ stays readable as a list of things to fix.
   as one (`TRUE`, a comparison, a logical operator, an `IS`, `LIKE` or
   `REGEXP` test, `IN (list)`, `EXISTS`, `+x` over one, or a function
   `MySQL` types as a truth value - the JSON, IP, UUID and spatial
-  predicates, `STRCMP`), or as a table's BOOLEAN column. Any other
-  BOOLEAN-typed operand is refused: a scalar subquery, `IN (SELECT ...)`,
-  `= ANY`/`ALL`, a derived table's, CTE's or set operation's column,
-  `IF`/`CASE`/`COALESCE` over truth values, and an aggregate of them. (A
-  select alias in `HAVING` or `ORDER BY` is the integer it holds, as in
-  `MySQL`.) Also refused: BETWEEN with a JSON bound beside text; NULLIF
+  predicates, `STRCMP`), or as a table's BOOLEAN column. In `=`, `<>`,
+  `<=>`, the orderings and `IN`, any other BOOLEAN-typed operand is refused:
+  a scalar subquery that reads a table, `IN (SELECT ...)`, `= ANY`/`ALL`, a
+  derived table's or CTE's column, a set operation's column beside a JSON
+  column or in an `IN` list, `IF`/`CASE`/`COALESCE` over truth values, and an
+  aggregate of them. (A select alias in `HAVING` or `ORDER BY` is the integer
+  it holds, as in `MySQL`. So is one of the functions above other than
+  `ISNULL` read through a derived table or CTE, except that `NULLIF(json, x)`
+  over it, and `x BETWEEN` with a JSON bound, can answer otherwise than
+  `MySQL`, as releases before did.) Also refused: BETWEEN with a JSON bound beside text; NULLIF
   over JSON whose first argument is volatile, or a DECIMAL with a fraction
   cast to JSON (its scale would be lost), or JSON negative zero beside a
   YEAR, or a JSON double from 2^53 up to 2^63 in size beside a BIGINT or
@@ -212,10 +216,11 @@ stays readable as a list of things to fix.
   table, a nested derived table, a union whose branches are narrower
   columns, ROLLUP, `ANY_VALUE`, a grouping column or `MIN`/`MAX` of a
   narrower column, a union of BIGINT with YEAR) `=`, `<`, `IN` and BETWEEN compare by the JSON order
-  and NULLIF compares as rc4's NULLIF does, which differs from `MySQL`
+  and NULLIF compares as it did in 0.1.8-rc4, which differs from `MySQL`
   where `MySQL` stores the constant (`(SELECT 5000000000 + 1 AS x) d`
-  beside `CAST('"5000000001"' AS JSON)`). The sweep pins each such
-  statement to rc4's own rows: 334 of its 54,975 statements.
+  beside `CAST('"5000000001"' AS JSON)`). The oracle's sweep of JSON
+  comparisons holds each such statement to the rows 0.1.8-rc4 gave: 334 of
+  its 54,975 statements.
 - Of the JSON truth sweep's other statements, 918 answer `MySQL`'s rows
   with another kind of column, measured over the wire: 884 select a
   union's column that unites a BIGINT UNSIGNED column with a signed
@@ -607,6 +612,9 @@ stays readable as a list of things to fix.
   text of one collation, among its keys. A left side that is itself a join, a
   derived table or a polled table with a second unique key does not count as
   such, and nor does a join by `<=>`.
+- A `UNION` or `UNION ALL` of plain text columns copies each column once per
+  branch, about 10 ms per 100,000 rows, since 0.1.8-rc3. The copy is what
+  makes an ENUM read as text above a set operation, as in MySQL.
 - Concurrent query execution is bounded (`--max-concurrent-queries`,
   default four times the core count with a floor of sixteen). Past the
   bound a query waits up to two seconds for a slot and is then refused
@@ -884,7 +892,7 @@ stays readable as a list of things to fix.
 - Cursor reconciliation materializes the full projected source rows and current
   replica rows in memory. Large cursor tables therefore need memory proportional
   to their row data during a full reconciliation.
-- After an upgrade from a release before 0.1.8 each polled table of a source
+- After an upgrade from 0.1.8-rc5 or older each polled table of a source
   whose own time zone is not UTC, or whose character set is not utf8mb4, is
   compared in full once. A table whose key has a text or other non-integer,
   non-binary column, or a `TINYINT(1)` one, or that has a soft-delete column
@@ -924,8 +932,11 @@ stays readable as a list of things to fix.
   Reset it too after pointing it at a server without GTIDs that took over from
   the old one, because the stored file position means something else there.
   Until then nothing in the status says that the tables are wrong. A new
-  address for the same server, or a server with GTIDs that took over with
-  everything the old one had executed, needs nothing.
+  address for the same server needs nothing. Neither does a server with GTIDs
+  that took over with everything the old one had executed, though Pintail may
+  then take a full copy by itself (see the entry on a new server UUID). One
+  that lacks some of those transactions needs a forced snapshot before the
+  database can read as caught up.
 - A restart in the middle of a first or forced copy of a whole database starts
   that copy over, the tables it had finished included. Any other end of it - an
   error at the source, a reset connection - keeps them.
@@ -1310,9 +1321,10 @@ but may be wrong.
   second way out, because MariaDB always replicates in file-position mode.
 
 - A MySQL source that fails over to a primary with a new server UUID, in GTID
-  mode, makes the mirror take a full copy of the database. Row versions come
-  from the GTID sequence, the new primary numbers its own transactions from
-  where it stands, and Pintail cannot tell a failover from a source rebuilt
+  mode, makes the mirror take a full copy of the database when the new
+  primary's own transaction numbers do not lie above those already stored.
+  Row versions come from the GTID sequence, the new primary numbers its own
+  transactions from where it stands, and Pintail cannot tell a failover from a source rebuilt
   with different data, so it copies rather than risk a change losing to the
   stored row it replaces.
 
@@ -1320,10 +1332,10 @@ but may be wrong.
   signed by a private authority needs `verify_ca=false`, which also turns off
   the host name check.
 
-- A database that is pointed at another server by its DSN does not read as
-  caught up afterwards, though its tables are copied from the new server and
-  follow it: its position still names transactions of the former server that
-  the new one never had. A restart and a resync of single tables do not change
+- A database that is pointed by its DSN at a server that lacks transactions of
+  the former one does not read as caught up afterwards, though its tables are
+  copied from the new server and follow it: its position still names
+  transactions that the new server never had. A restart and a resync of single tables do not change
   that; a forced snapshot does. Measured with GTIDs, on a database whose first
   copy was unfinished when its DSN was changed.
 - In file-position mode, which every MariaDB source uses, a failover to
