@@ -1953,6 +1953,120 @@ async fn what_changes_in_the_last_pass_is_not_taken_for_current() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// Rows of a table can move to its end faster than its cursor walk reads
+/// them. A comparison that ends there is no comparison yet: it is not recorded
+/// as one, the cycles after it go on from where it stopped rather than from
+/// the start, and the one that reaches the end completes it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_comparison_cut_short_goes_on_and_is_recorded_at_its_end() {
+    const STILL: usize = 300;
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(&format!(
+            "SET SESSION cte_max_recursion_depth = 10000;\
+             CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE moving (id INT PRIMARY KEY, updated_at DATETIME(6) NOT NULL);\
+             INSERT INTO moving WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < {STILL})\
+               SELECT n, '2026-01-01' + INTERVAL n SECOND FROM d;\
+             INSERT INTO moving VALUES (1001,NOW(6)),(1002,NOW(6)),(1003,NOW(6));"
+        ))
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let mut targets = empty_targets(&report, &metadata, workspace.path(), &["moving"]);
+    let recorded = || {
+        let state = metadata.poll_state(DATABASE_ID, "moving").expect("state");
+        state.expect("polled").last_reconcile_at.is_some()
+    };
+    let cycle = |targets, reconcile, chunk_rows| {
+        let options = PollOptions {
+            chunk_rows,
+            reconcile,
+            source_defaults_agree: true,
+            ..PollOptions::default()
+        };
+        run_poll_cycle(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            options,
+        )
+    };
+    let root = format!(
+        "mysql://root:pintail-root@{}:{}/app",
+        dsn_host(&mysql.host),
+        mysql.port
+    );
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let writer = async {
+        let mut connection = mysql_async::Conn::from_url(root).await.expect("root");
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            connection
+                .query_drop("UPDATE moving SET updated_at = NOW(6) WHERE id > 1000")
+                .await
+                .expect("a change");
+        }
+        connection.disconnect().await.expect("disconnect");
+    };
+    let reading = async {
+        for _ in 0..30 {
+            let polled = cycle(targets, true, 1).await.expect("poll");
+            let moving = outcome(&polled, "moving").clone();
+            targets = polled.targets;
+            if moving.stopped_early {
+                assert!(!moving.verified, "{moving:?}");
+                assert!(!moving.reconciled, "{moving:?}");
+                assert!(!recorded(), "recorded as compared when it was not");
+                break;
+            }
+            // It got to the end this time: begin with nothing recorded again.
+            let directory = tempfile::tempdir_in(workspace.path()).expect("directory");
+            metadata
+                .begin_table_resnapshot(DATABASE_ID, "moving")
+                .expect("forget the state");
+            targets = empty_targets(&report, &metadata, &directory.keep(), &["moving"]);
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        targets
+    };
+    let (targets, ()) = tokio::join!(reading, writer);
+    assert!(!recorded(), "no walk was cut short");
+
+    // The source is quiet. Nobody asks for a comparison: the one begun goes on
+    // where it stopped, which is past the rows that never moved.
+    let before = statements(&mysql);
+    let polled = cycle(targets, false, 1).await.expect("poll");
+    let read = statements(&mysql) - before;
+    let moving = outcome(&polled, "moving");
+    assert!(moving.reconciled && moving.verified, "{moving:?}");
+    assert!(recorded());
+    // Its keys are read once, a page each, and its rows not again.
+    assert!(read < STILL as u64 * 3 / 2, "{read} pages");
+    assert_eq!(row_count(&polled.targets, "moving"), STILL + 3);
+    pool.disconnect().await.expect("disconnect");
+}
+
+/// The prepared statements the source has run so far.
+fn statements(mysql: &MysqlContainer) -> u64 {
+    mysql
+        .query_batch("SHOW GLOBAL STATUS LIKE 'Com_stmt_execute';")
+        .expect("status")
+        .split_whitespace()
+        .last()
+        .expect("a value")
+        .parse()
+        .expect("a number")
+}
+
 fn options(reconcile: bool) -> PollOptions {
     PollOptions {
         chunk_rows: 2,

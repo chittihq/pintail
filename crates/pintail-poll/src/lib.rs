@@ -339,10 +339,18 @@ pub async fn run_poll_cycle(
     if !compared.tables.iter().any(|table| table.compared_in_full) {
         return Ok(compared);
     }
+    // Not those that are gone, nor one whose comparison is not at its end: it
+    // goes on in the next cycle, which is followed by one like this then.
     let (gone, targets) = compared
         .targets
         .into_iter()
-        .partition::<Vec<_>, _>(|target| compared.gone.contains(&target.source.name));
+        .partition::<Vec<_>, _>(|target| {
+            compared.gone.contains(&target.source.name)
+                || compared
+                    .tables
+                    .iter()
+                    .any(|table| table.table == target.source.name && table.stopped_early)
+        });
     let next = poll_every_table(
         pool,
         metadata_path,
@@ -1545,7 +1553,17 @@ async fn poll_table(
             target.source.name
         );
     }
-    let reconcile_requested = read_otherwise
+    // A comparison that its walk did not bring to the end goes on from there,
+    // asked for again or not. Started over each time it might never end.
+    let resumed = match (&cursor, &previous_token) {
+        (Some(cursor), Some(token)) if token.comparing => {
+            previous_cursor(previous.as_ref(), Some(token), cursor)?
+        }
+        _ => None,
+    };
+    let goes_on = resumed.is_some();
+    let reconcile_requested = goes_on
+        || read_otherwise
         || options.reconcile
         || contains_case_insensitive(&options.reconcile_tables, &target.source.name);
     let version = next_poll_version(
@@ -1598,7 +1616,7 @@ async fn poll_table(
                 (0, 0, None)
             } else {
                 let previous_cursor = if reconcile_requested {
-                    None
+                    resumed
                 } else {
                     previous_cursor(previous.as_ref(), previous_token.as_ref(), cursor)?
                 };
@@ -1618,6 +1636,7 @@ async fn poll_table(
             stopped_early = reached.is_some();
             if let Some(reached) = reached {
                 token.maximum = reached;
+                token.comparing = reconcile_requested;
                 token_json = token.encode()?;
             }
             // An earlier release, started again on this directory, would read
@@ -1632,23 +1651,25 @@ async fn poll_table(
             let repaired =
                 repair_unique_collisions(connection, source_database, target, &collisions, version)
                     .await?;
-            let missing = if reconcile_requested && streamed.is_none() {
-                reconcile_missing_keys(
-                    connection,
-                    source_database,
-                    target,
-                    version,
-                    options.chunk_rows,
-                )
-                .await?
-            } else {
-                0
-            };
+            // At its beginning and at its end, not in every cycle between.
+            let missing =
+                if reconcile_requested && streamed.is_none() && !(goes_on && stopped_early) {
+                    reconcile_missing_keys(
+                        connection,
+                        source_database,
+                        target,
+                        version,
+                        options.chunk_rows,
+                    )
+                    .await?
+                } else {
+                    0
+                };
             TableSync {
                 ingested,
                 tombstones: soft_tombstones + repaired + missing,
                 // A repaired clash looked at the rows in it and no others.
-                reconciled: reconcile_requested,
+                reconciled: reconcile_requested && !stopped_early,
                 chunks: Vec::new(),
                 chunks_scanned: 0,
                 chunks_redumped: 0,
@@ -1759,7 +1780,7 @@ async fn poll_table(
         source_count: token.count,
         version,
         reconciled: sync.reconciled,
-        compared_in_full: reconcile_requested,
+        compared_in_full: reconcile_requested && !stopped_early,
         verified: strategy != PollStrategy::Cursor,
         stopped_early,
         chunks_scanned: sync.chunks_scanned,
@@ -1849,7 +1870,25 @@ async fn cheap_probe(
         count,
         maximum: maximum.into(),
         session: Some(SESSION.to_owned()),
+        comparing: false,
     })
+}
+
+/// Whether a full comparison of the table was begun and is not at its end.
+/// Every cycle goes on with it, so that none has to be asked for.
+///
+/// # Errors
+///
+/// Returns an error when the polling state cannot be read.
+pub fn comparison_under_way(
+    metadata: &MetaStore,
+    database_id: &str,
+    table: &str,
+) -> Result<bool, PollError> {
+    Ok(metadata
+        .poll_state(database_id, table)?
+        .and_then(|state| ProbeToken::of_this_session(state.source_token_json.as_deref()?))
+        .is_some_and(|token| token.comparing))
 }
 
 /// Where the last read ended. The token has it too, and says which session

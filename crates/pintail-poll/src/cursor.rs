@@ -70,6 +70,9 @@ pub(crate) struct ProbeToken {
     /// 0.1.8 read it, in whatever the server's own defaults were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session: Option<String>,
+    /// A full comparison stopped at `maximum` before the table's end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) comparing: bool,
 }
 
 /// UTC and utf8mb4, as [`ProbeToken::session`] records it.

@@ -11,7 +11,7 @@ use pintail_cdc::{CdcOptions, CdcTarget, RetiredTables, Watermark, run_cdc};
 use pintail_meta::{DatabaseRecord, MetaStore, TableRecord};
 use pintail_poll::{
     CascadePlan, CascadeTable, PollOptions, PollTarget, TablePollOutcome, apply_cascade_plan,
-    plan_cascade_pass, read_cascade_queues, run_poll_cycle,
+    comparison_under_way, plan_cascade_pass, read_cascade_queues, run_poll_cycle,
 };
 use pintail_probe::ProbeReport;
 use pintail_store::StoreOptions;
@@ -1015,12 +1015,22 @@ async fn run_cycle(
                 .collect::<Vec<_>>();
             // Of what is polled only: a table that is paused, set aside or not
             // at the source is not reconciled, so its last time stays old and
-            // would make every cycle a reconciliation of all the others.
-            let polled_records = records.iter().filter(|record| {
-                targets
+            // would make every cycle a reconciliation of all the others. So
+            // would one whose comparison every cycle goes on with already.
+            let metadata = MetaStore::open(&metadata_path).map_err(display)?;
+            let mut polled_records = Vec::new();
+            for record in &records {
+                if targets
                     .iter()
                     .any(|target| names.same(&target.source().name, &record.name))
-            });
+                    && !comparison_under_way(&metadata, &database.id, &record.name)
+                        .map_err(display)?
+                {
+                    polled_records.push(record);
+                }
+            }
+            drop(metadata);
+            let polled_records = polled_records.into_iter();
             let reconcile = reconciliation_due(database, polled_records);
             if reconcile || look_due(database) {
                 // Polling has no DDL stream. A projection that still names
