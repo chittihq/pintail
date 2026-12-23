@@ -1460,7 +1460,7 @@ fn aggregate_metadata_field(
     match aggregate {
         MetadataAggregate::CountAll | MetadataAggregate::Count(_) => MetadataField {
             name: expression.to_string(),
-            data_type: DataType::UInt64,
+            data_type: DataType::Int64,
             nullable: false,
         },
         MetadataAggregate::Min(index)
@@ -1478,16 +1478,11 @@ fn evaluate_metadata_aggregate(
     rows: &[Vec<Value>],
 ) -> Result<Value, MetadataError> {
     match aggregate {
-        MetadataAggregate::CountAll => Ok(Value::UInt64(
-            u64::try_from(rows.len()).expect("metadata row count fits u64"),
-        )),
-        MetadataAggregate::Count(index) => Ok(Value::UInt64(
-            u64::try_from(
-                rows.iter()
-                    .filter(|row| !matches!(row[index], Value::Null))
-                    .count(),
-            )
-            .expect("metadata row count fits u64"),
+        MetadataAggregate::CountAll => Ok(metadata_count(rows.len())),
+        MetadataAggregate::Count(index) => Ok(metadata_count(
+            rows.iter()
+                .filter(|row| !matches!(row[index], Value::Null))
+                .count(),
         )),
         MetadataAggregate::Min(index) => Ok(rows
             .iter()
@@ -1505,6 +1500,11 @@ fn evaluate_metadata_aggregate(
             .unwrap_or(Value::Null)),
         MetadataAggregate::Sum(index) => metadata_sum(rows, index),
     }
+}
+
+/// A COUNT is a signed BIGINT, over metadata too.
+fn metadata_count(rows: usize) -> Value {
+    Value::Int64(i64::try_from(rows).expect("metadata row count fits i64"))
 }
 
 fn metadata_sum(rows: &[Vec<Value>], index: usize) -> Result<Value, MetadataError> {
@@ -1545,10 +1545,8 @@ fn project_metadata_result(
 ) -> Result<MetadataResult, MetadataError> {
     if projection.len() == 1 && projection[0].to_string().eq_ignore_ascii_case("COUNT(*)") {
         return Ok(MetadataResult {
-            fields: metadata_fields(&[("COUNT(*)", DataType::UInt64, false)]),
-            rows: vec![vec![Value::UInt64(
-                u64::try_from(source.rows.len()).expect("metadata row count fits u64"),
-            )]],
+            fields: metadata_fields(&[("COUNT(*)", DataType::Int64, false)]),
+            rows: vec![vec![metadata_count(source.rows.len())]],
         });
     }
 
@@ -3369,7 +3367,7 @@ mod tests {
             &SourceFacts::default(),
         )
         .expect("count");
-        assert_eq!(count.rows, [vec![Value::UInt64(2)]]);
+        assert_eq!(count.rows, [vec![Value::Int64(2)]]);
     }
 
     #[test]
@@ -3436,12 +3434,12 @@ mod tests {
             result.rows,
             [vec![
                 Value::Utf8("Analytics".to_owned()),
-                Value::UInt64(1),
+                Value::Int64(1),
                 Value::UInt64(3),
             ]]
         );
         assert_eq!(result.fields[1].name, "table_count");
-        assert_eq!(result.fields[1].data_type, DataType::UInt64);
+        assert_eq!(result.fields[1].data_type, DataType::Int64);
         assert!(!result.fields[1].nullable);
     }
 
@@ -3465,7 +3463,7 @@ mod tests {
             .expect("metadata query");
             assert_eq!(
                 result.rows,
-                [vec![Value::UInt64(0)]],
+                [vec![Value::Int64(0)]],
                 "predicate: {predicate}"
             );
         }
