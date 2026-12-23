@@ -6,7 +6,352 @@ no on-disk format. How much it helps depends on the scan shape. Wide
 arithmetic is not expected to get faster from avoiding a small amount of
 storage work.
 
-## 0.1.7 release requalification
+## 0.1.8 release requalification
+
+This evidence was re-run for the 0.1.8 stable release. The baseline is the
+previous stable release, tag `v0.1.7` (tag object
+`b3a7784dc74ef21ce247f01a657e3cf48439db0b`, commit
+`8ba6ac0808cc48e6377876ad12332ae6f12044fb`). The candidate is the 0.1.8
+release tree (`2c8539d939ead1fa6fea29b85a0f225125243bc8`). Both releases
+contain this change, so the pair measures what every other engine change
+between the two releases did to it. That includes segment format 8, which
+0.1.8 writes and `v0.1.7` cannot read.
+
+**These numbers are not comparable with the tables of the earlier studies
+below.** The probes and the TPC-H passes ran on one 16-vCPU cloud host (AMD
+EPYC, 31 GiB of RAM, `/dev/kvm` present) with a local docker daemon. The
+0.1.7 study's host was an AMD Ryzen 9 9950X, a faster processor; none was
+available for this one. The 20M measurements ran on this host too. Pintail
+and the probes ran natively; the harness MySQL, and in the 20M measurements
+every engine, ran in containers. Compare the two arms only within each
+table.
+
+The executables are release builds from clean detached checkouts, built on
+this host, each with its own target directory and its own tree's pinned
+compiler (Rust 1.97.0 for the baseline, 1.99.0 for the candidate), so a
+compiler change is part of what the probes and the TPC-H passes compare.
+Pintail digests are `2baa0d79…` (baseline) and `b26c8410…` (candidate); the
+probe digests are in the [JSON](storage-scan-qualification.json). They are
+not the builds of the
+[Q05 requalification](q05-join-qualification.md#018-release-requalification),
+which ran on its own host. The measurements ran strictly one after another,
+after every build and all seeding of the probe fixtures had ended. The
+host's own management agents ran beside them, at most about one third of one
+logical CPU during the probes and about one during the TPC-H passes
+([load samples](storage-scan-qualification/rel-0.1.8-host-load.json), one
+every 15 seconds).
+
+### Row preservation: 20 million adversarial rows
+
+The fixture was seeded once by the `v0.1.7` probe and then opened by both
+executables, baseline first. Both checked every returned value, and its
+order, against independently generated expected rows, including a check that
+no trailing rows were missing. The four answer files match byte for byte
+(`cmp`), and their SHA-256 digests are identical to those of the original
+study and of every requalification since.
+
+The fixture has the shape described in the 0.1.5 section: 39 segments of at
+most 524,288 rows, a partial final segment, and 1,501,693,860 bytes in its
+directory including the manifest and WAL. `v0.1.7` wrote it in segment
+format 7; it is exactly as large as the format-7 copy of the 0.1.7 study.
+Neither executable changed it: the SHA-256 digest of every file, the
+manifest's included, is the same before and after both probes
+([listing](storage-scan-qualification/rel-0.1.8-fixture-files.txt)). The
+probes open the table directly and start no background merge, so nothing was
+rewritten into format 8 and the candidate read the format-7 segments as they
+were. A server does merge, and what it writes the older release cannot read,
+so the TPC-H and 20M runs gave each arm a replica of its own.
+
+| Selection / projection | Returned rows | v0.1.7 decoded | 0.1.8 decoded | v0.1.7 pruned | 0.1.8 pruned |
+|---|---:|---:|---:|---:|---:|
+| Clustered text, predicate-only output | 632,501 | 1,221 | 1,221 | 3,648 | 3,648 |
+| Clustered text, reordered mixed output | 632,501 | 1,452 | 1,452 | 18,024 | 18,024 |
+| Null predicate, reordered mixed output | 822,359 | 4,884 | 4,884 | 14,592 | 14,592 |
+| No matches | 0 | 1,221 | 1,221 | 18,255 | 18,255 |
+
+Both arms report the same counters, and they are the ones the 0.1.7 study
+measured for 0.1.7. Raw output:
+[baseline](storage-scan-qualification/rel-0.1.8-adversarial-baseline.txt),
+[candidate](storage-scan-qualification/rel-0.1.8-adversarial-candidate.txt),
+[answer digests](storage-scan-qualification/rel-0.1.8-adversarial-answers.sha256).
+Both arms used the example sources in their own trees, which are identical
+between the two releases.
+
+### Uniform 20-million-row probes
+
+Both executables read the same fixture, which the `v0.1.7` probe seeded (20
+segments, format 7, 86,117,771 bytes, unchanged after both rounds). Each
+probe runs two warmups and seven measured iterations, with SQL
+settled-result memoization disabled, and checks every expected result. This
+is warm-cache evidence. Two rounds ran, and in each all baseline probes ran
+before any candidate probe. The table is the second round, as in the 0.1.7
+study:
+
+| Probe | Case | v0.1.7 median ms | 0.1.8 median ms | v0.1.7 min ms | 0.1.8 min ms | Speedup | First round's speedup | Decoded blocks, both arms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| scan | narrow-last | 14.893 | 14.940 | 14.457 | 14.646 | 1.00× | 1.04× | 1,221 |
+| scan | wide | 1,079.145 | 292.129 | 1,052.834 | 282.318 | 3.69× | 2.84× | 29,304 |
+| scan | text-all | 14.067 | 9.773 | 13.887 | 9.650 | 1.44× | 1.08× | 1,221 |
+| scan | text-selective | 14.074 | 10.588 | 13.832 | 9.696 | 1.33× | 1.25× | 1,221 |
+| scan | mixed-selective | 83.845 | 80.567 | 81.871 | 77.622 | 1.04× | **0.90×** | 2,442 |
+| query | numeric-filter | 3.241 | 2.856 | 3.189 | 2.675 | 1.13× | 1.02× | — |
+| query | text-filter | 2.592 | 1.870 | 2.401 | 1.732 | 1.39× | 1.33× | — |
+| query | text-all | 3.109 | 2.204 | 2.921 | 2.142 | 1.41× | 1.29× | — |
+| query | wide-expression | 11,123.254 | 11,454.327 | 10,965.588 | 11,108.294 | **0.97×** | **0.97×** | — |
+
+Every result value is identical in both arms, and so is every decoded-block
+count. The wide scan is 2.8–3.7× faster, the dense text scans 1.1–1.4×, and
+the two text counts 1.3–1.4×; narrow-last does not change. Two cases are
+not faster:
+
+- **wide-expression** is 3.0% slower on the median and 1.3% on the minimum,
+  and 2.8% and 1.2% in the first round. The two rounds of one unchanged
+  build differ by about 12% on this case, so this pair cannot tell a small
+  slowdown from noise.
+- **mixed-selective** was 11% slower on the median and 5% on the minimum in
+  the first round (90.673 against 81.500 ms), and 4% faster on the median
+  and 5% on the minimum in the second. The rounds disagree on the direction,
+  so no change is claimed.
+
+This study did not attribute any difference to a commit. Raw output:
+[scan baseline](storage-scan-qualification/rel-0.1.8-uniform-scan-baseline-repeat.txt),
+[scan candidate](storage-scan-qualification/rel-0.1.8-uniform-scan-candidate-repeat.txt),
+[query baseline](storage-scan-qualification/rel-0.1.8-uniform-query-baseline-repeat.txt),
+[query candidate](storage-scan-qualification/rel-0.1.8-uniform-query-candidate-repeat.txt);
+first round without the `-repeat` suffix.
+
+The probes did not read format 8. The candidate read format 8 only in the
+TPC-H and 20M runs below, from the replicas it wrote itself.
+
+### TPC-H SF1
+
+The two binaries alternated for three passes each, baseline first. Every
+pass loaded a fresh replica of 8,660,779 rows across eight tables (6,000,749
+line items). Each of the four supported queries ran once per replica, in a
+fixed order, with settled-result memoization disabled. All **24 comparisons
+were byte-exact against MySQL 8.4.11**. This is the repository's four-query
+workload, not the full 22-query suite. Both arms used a 16 GiB per-query and
+32 GiB process spill allowance and a 4 GiB query-memory ceiling.
+
+Both binaries ran under one harness, the candidate tree's. 0.1.8 changed the
+seeder: it now inserts over several connections and builds the secondary
+indexes after the load. The rows are the same; the per-table counts equal
+the 0.1.7 study's. A watcher outside the repository raised the harness
+MySQL's buffer pool to 4 GiB in every pass as soon as the final server
+answered over TCP, while it counted no line-item rows, and read it back at
+4 GiB about 25 seconds later, before the queries
+([watcher log](storage-scan-qualification/rel-0.1.8-tpch-buffer-pool.txt)).
+
+| Query | v0.1.7 median ms | 0.1.8 median ms | Speedup | v0.1.7 samples ms | 0.1.8 samples ms |
+|---|---:|---:|---:|---|---|
+| q01-pricing-summary | 3,934 | 309 | 12.73× | 4,064 / 3,934 / 3,716 | 316 / 309 / 117 |
+| q03-shipping-priority | 99 | 83 | 1.19× | 99 / 174 / 94 | 144 / 83 / 68 |
+| q05-local-supplier-volume | 202 | 184 | 1.10× | 199 / 213 / 202 | 291 / 157 / 184 |
+| q10-returned-item-reporting | 276 | 251 | 1.10× | 391 / 276 / 241 | 273 / 203 / 251 |
+
+q01 is faster by an order of magnitude in every pass. The three join queries
+have a lower median in the candidate, but their samples overlap: the
+slowest q05 sample, 291 ms, is the candidate's. With one sample per pass
+this study claims no change for them. Raw pass reports are
+`storage-scan-qualification/rel-0.1.8-tpch-{baseline,candidate}-{1,2,3}.json`.
+The command is the one in the 0.1.5 section below.
+
+### Canonical eight-query benchmark
+
+`bun run benchmark/run.ts` ran four times on this host, in two pairs: the
+candidate, then the baseline; and later the baseline, then the candidate.
+**The two pairs contradict each other**, so a third measurement, the
+alternating one below, compares the builds side by side. The
+[Q05 requalification](q05-join-qualification.md#20m-paired-comparison) uses
+the same runs. In all of them each engine container was limited to 8 CPUs
+and 8 GiB, Pintail's query ceiling was 4 GiB, and each query ran two warmups
+followed by 15 measured iterations.
+
+The first candidate run is the release gate's own bench run on the candidate
+commit, and it is the run whose figures the release banks as its benchmark.
+It measured MySQL's times and answers on this host. The other three runs
+reused them, over the same seeded data, through the harness's dirty-tree
+override; that reference file was the only difference to their commits. Each
+arm ran its own tree's harness and its own Dockerfile with its defaults: the
+candidate's image holds a profile-guided build, the baseline's a plain one.
+All four gates passed with exact answers, and both engines reported zero
+concurrency errors at every client count.
+
+Memo-disabled engine track, 15 samples per arm. ClickHouse's column is the
+same comparison for an engine whose image, data and settings did not change.
+The last column counts the fact table's segments in each arm.
+
+First pair, candidate first:
+
+| Query | v0.1.7 median ms | 0.1.8 median ms | Change | v0.1.7 min ms | 0.1.8 min ms | v0.1.7 wire median ms | 0.1.8 wire median ms | Wire change | ClickHouse's change | Segments |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.74 | 0.86 | **+16.2%** | 0.66 | 0.56 | 0.43 | 0.47 | +9.3% | +73.0% | 190 / 107 |
+| Q2: Filtered count | 4.28 | 3.36 | −21.5% | 3.54 | 2.71 | 3.52 | 2.72 | −22.7% | +30.2% | 190 / 107 |
+| Q3: Group by status | 11.44 | 13.20 | **+15.4%** | 10.15 | 11.76 | 10.24 | 14.47 | **+41.3%** | +22.1% | 190 / 107 |
+| Q4: Region × status breakdown | 15.41 | 35.48 | **+130.2%** | 13.60 | 19.57 | 15.69 | 15.96 | +1.7% | +50.7% | 188 / 107 |
+| Q5: Monthly revenue (2023) | 12.24 | 16.48 | **+34.6%** | 11.28 | 14.41 | 11.06 | 16.63 | **+50.4%** | +44.9% | 188 / 107 |
+| Q6: Top 10 spenders | 20.97 | 37.70 | **+79.8%** | 19.81 | 23.06 | 21.10 | 28.66 | **+35.8%** | +17.0% | 186 / 107 |
+| Q7: Regional analytics | 37.06 | 58.97 | **+59.1%** | 35.04 | 47.52 | 37.39 | 51.04 | **+36.5%** | +44.2% | 186 / 107 |
+| Q8: Join users + orders | 20.14 | 19.28 | −4.3% | 17.87 | 16.58 | 19.30 | 20.86 | +8.1% | +15.3% | 184 / 107 |
+
+Second pair, baseline first:
+
+| Query | v0.1.7 median ms | 0.1.8 median ms | Change | v0.1.7 min ms | 0.1.8 min ms | v0.1.7 wire median ms | 0.1.8 wire median ms | Wire change | ClickHouse's change | Segments |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 1.02 | 0.47 | −53.9% | 0.86 | 0.42 | 0.27 | 0.24 | −11.1% | +6.0% | 190 / 197 |
+| Q2: Filtered count | 4.09 | 2.01 | −50.9% | 3.91 | 1.92 | 3.55 | 1.72 | −51.5% | −17.1% | 190 / 197 |
+| Q3: Group by status | 11.22 | 8.96 | −20.1% | 10.45 | 8.39 | 10.09 | 8.39 | −16.9% | +2.8% | 190 / 197 |
+| Q4: Region × status breakdown | 15.10 | 13.04 | −13.6% | 13.27 | 10.99 | 15.02 | 12.57 | −16.3% | +7.9% | 188 / 197 |
+| Q5: Monthly revenue (2023) | 12.26 | 9.45 | −22.9% | 11.71 | 8.43 | 11.69 | 8.34 | −28.7% | −0.3% | 188 / 197 |
+| Q6: Top 10 spenders | 26.04 | 18.17 | −30.2% | 23.12 | 16.96 | 20.52 | 18.60 | −9.4% | +3.0% | 186 / 197 |
+| Q7: Regional analytics | 37.98 | 29.88 | −21.3% | 36.60 | 28.30 | 36.31 | 27.69 | −23.7% | +2.7% | 186 / 196 |
+| Q8: Join users + orders | 19.83 | 16.78 | −15.4% | 17.65 | 15.84 | 18.46 | 16.54 | −10.4% | −3.4% | 184 / 196 |
+
+**In the first pair 0.1.8 is slower on six of the eight queries over HTTP, by
+15% to 130%. In the second it is faster on all eight.** The baseline's two
+runs agree within 6% except on Q1 and on Q6 over HTTP; the candidate's do
+not agree with each other. Two things differed between the candidate's runs:
+
+- ClickHouse was 15% to 73% slower on every query in the first candidate
+  run, so the host was slower then. That does not explain all of it: Q6
+  slowed by far more than ClickHouse did, and the minima of Q3 to Q7 are
+  higher too.
+- The first candidate run waited 25 minutes for MySQL's cold Q6, and in that
+  time the server merged its fact table from 188 segments to 107. The second
+  reused MySQL's times, ended in six minutes and never got there.
+
+**The cause of the slow first candidate run was not found.** The alternating
+measurement shows that the merged layout alone does not bring it about.
+
+At 16 clients on the mixed Q2–Q8 workload Pintail completed 251.6 and 202.9
+queries per second in the baseline runs and 232.6 and 256.9 in the candidate
+runs. On the memo track, where a repeated query is answered from the settled
+memo, Q6 falls from 9.45 and 8.99 ms to 1.34 and 1.01 ms. The raw reports,
+in the order they ran, are
+[candidate](storage-scan-qualification/rel-0.1.8-eight-query-candidate.json),
+[baseline](storage-scan-qualification/rel-0.1.8-eight-query-baseline.json),
+[baseline repeat](storage-scan-qualification/rel-0.1.8-eight-query-baseline-repeat.json)
+and [candidate repeat](storage-scan-qualification/rel-0.1.8-eight-query-candidate-repeat.json).
+The harness PASS covers exact answers and its memo-dashboard speed
+threshold. It is not a cross-revision regression gate.
+
+### Both builds side by side, alternating
+
+A server left alone merges the segments a copy leaves behind, and it stays in
+the merged state. All four runs above caught the baseline in the middle of
+that. This measurement compares the builds after it.
+
+The same two images were loaded side by side on this host, each server with a
+replica it had copied itself from one MySQL, with the limits above and the
+memo disabled. Each query ran two warmups and 15 samples over HTTP, then the
+same over the MySQL wire protocol, on one build and then on the next. The
+order was reversed every round, for 16 rounds. ClickHouse ran one query per
+round as a control for the machine. A third server, the candidate's image set
+to keep its copied segments apart (`PINTAIL_COMPACTION_INPUT_ROWS=1`,
+`PINTAIL_COMPACTION_OUTPUT_ROWS=50000`), shows what the merged layout costs.
+Before the first round every query's answer was equal in all three servers;
+the comparison with MySQL is the one in the four runs above.
+
+The rule was fixed before any figure was seen: in each round the ratio of the
+two builds' medians is taken, and 0.1.8 counts as slower on a query when the
+median of the 16 ratios is above 1.10 and at least 12 rounds point that way.
+
+Phase A began once no segment count had changed for a minute. After the
+copies, `v0.1.7` had merged its fact table down to 74 segments within about
+six minutes and 0.1.8 to 107 within about nine; the third server kept 200.
+No count changed during the rounds, and CPU steal was at most 0.5%.
+
+| Query | v0.1.7 HTTP ms | 0.1.8 HTTP ms | Ratio | Rounds slower | v0.1.7 wire ms | 0.1.8 wire ms | Ratio | Rounds slower | 0.1.8 merged against unmerged, HTTP | Wire |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.42 | 0.41 | 0.99 | 7 | 0.15 | 0.16 | 0.99 | 8 | 0.83 | 0.71 |
+| Q2: Filtered count | 3.57 | 2.06 | 0.58 | 0 | 3.14 | 1.63 | 0.51 | 0 | 1.05 | 1.02 |
+| Q3: Group by status | 10.10 | 8.16 | 0.80 | 1 | 9.39 | 7.43 | 0.79 | 0 | 1.09 | 1.08 |
+| Q4: Region × status breakdown | 14.06 | 11.55 | 0.82 | 0 | 12.80 | 10.78 | 0.84 | 0 | 1.06 | 1.07 |
+| Q5: Monthly revenue (2023) | 13.60 | 11.05 | 0.81 | 1 | 12.94 | 10.37 | 0.79 | 0 | **1.52** | **1.54** |
+| Q6: Top 10 spenders | 19.62 | 16.21 | 0.82 | 0 | 19.28 | 15.86 | 0.82 | 0 | 1.05 | 1.05 |
+| Q7: Regional analytics | 36.30 | 32.69 | 0.89 | 0 | 35.57 | 32.19 | 0.91 | 1 | **1.25** | **1.26** |
+| Q8: Join users + orders | 18.10 | 15.06 | 0.83 | 0 | 17.21 | 14.38 | 0.84 | 0 | 1.08 | 1.06 |
+
+Phase B ran the same 16 rounds after all three servers had been left alone
+for 38 minutes. No segment count had changed in that time, and none changed
+during the rounds. The disk-read counter of each server's process did not
+move in any warmup or sample. CPU steal was at most 1.7% in one block. A
+first start of phase B took no figure: its wire connections had been opened
+before the idle time and were closed when the first wire query came. The
+rounds then ran over new connections on the untouched replicas.
+
+| Query | v0.1.7 HTTP ms | 0.1.8 HTTP ms | Ratio | Rounds slower | v0.1.7 wire ms | 0.1.8 wire ms | Ratio | Rounds slower | 0.1.8 merged against unmerged, HTTP | Wire |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.64 | 0.59 | 0.93 | 7 | 0.24 | 0.23 | 0.97 | 7 | 0.83 | 0.71 |
+| Q2: Filtered count | 3.92 | 2.37 | 0.60 | 0 | 3.41 | 1.88 | 0.56 | 0 | 1.06 | 1.06 |
+| Q3: Group by status | 11.78 | 9.57 | 0.83 | 0 | 10.76 | 8.70 | 0.82 | 0 | 1.07 | 1.07 |
+| Q4: Region × status breakdown | 15.40 | 13.00 | 0.85 | 1 | 14.52 | 12.14 | 0.84 | 0 | 1.08 | 1.06 |
+| Q5: Monthly revenue (2023) | 15.31 | 12.56 | 0.82 | 0 | 14.30 | 11.90 | 0.81 | 0 | **1.49** | **1.52** |
+| Q6: Top 10 spenders | 25.01 | 21.36 | 0.92 | 1 | 22.30 | 18.16 | 0.80 | 0 | 0.99 | 1.02 |
+| Q7: Regional analytics | 44.01 | 36.62 | 0.81 | 0 | 45.05 | 36.34 | 0.80 | 0 | **1.34** | **1.35** |
+| Q8: Join users + orders | 21.45 | 19.00 | 0.88 | 1 | 19.10 | 16.17 | 0.86 | 0 | 1.04 | 1.05 |
+
+**By the rule 0.1.8 is slower on no query, over HTTP or on the wire, in
+either phase.** Q1 does not change; Q2 to Q8 take 8% to 49% less time. At 16
+clients on the mixed Q2–Q8 workload, three runs of ten seconds per server,
+`v0.1.7` completed 293, 305 and 316 queries per second in phase A and 266,
+273 and 261 in phase B, and 0.1.8 300, 341 and 336, then 263, 291 and 279,
+with no errors. Raw samples in the order they were taken:
+[phase A](storage-scan-qualification/rel-0.1.8-alternating-a.jsonl),
+[phase B](storage-scan-qualification/rel-0.1.8-alternating-b.jsonl).
+
+**The merged layout has a cost of its own.** The same 0.1.8 build takes about
+1.5 times as long on Q5, and 1.25 to 1.35 times as long on Q7, from its
+merged segments as from the unmerged ones. Against `v0.1.7`, which merges
+too, 0.1.8 is still faster on both. The reason was not established here.
+
+### Release gate
+
+The release gate banked the correctness evidence separately; it was not
+re-run here. On the candidate commit itself its fixed MySQL oracle corpus
+passed (4,500 cases against MySQL 8.4.13), and its E2E ledgers record 8,479
+checks passed with 0 failed, 4 documented-gap warnings and 49 skipped on
+both MySQL 8.4 and 8.0.
+
+### Deviations from the original procedure
+
+- The pair compares the previous stable release with this release, not this
+  change with its parent.
+- The host is an AMD EPYC cloud host, not the Ryzen 9 9950X of the 0.1.7
+  study.
+- The two trees pin different compilers, and each arm used its own.
+- Both TPC-H arms ran the candidate tree's harness, where the 0.1.7 study
+  used each tree's own (identical then).
+- The four 20M runs, shared with the Q05 study, ran candidate, baseline,
+  baseline, candidate. An earlier baseline run was stopped during its memo
+  track and is not used.
+- Three of the four 20M runs reused the MySQL reference the first one had
+  measured on the same host.
+- An alternating side-by-side measurement was added, because the two 20M
+  pairs contradicted each other.
+- In every 20M measurement the candidate's image is profile-guided and the
+  baseline's is not, because each tree's Dockerfile builds it that way.
+- No format supplement: reading format 8 was not compared with reading
+  format 7.
+
+## Skip condition
+
+The directory records each block's half-open physical row interval. The
+interval comes from the on-disk block row counts and is checked against the
+segment row count. The reader validates that the requested ranges are
+ordered and do not overlap. It skips ranges that end before a block, and
+decodes the block exactly when the next range intersects it. If that range
+starts at or beyond the block's end, every later range starts even farther
+along and cannot intersect the block either. Predicate evaluation supplies
+the selected ranges before any projected block is considered. The
+adversarial comparisons in each requalification test that whole path, including ranges that
+cross scan boundaries and partial blocks.
+
+## Historical: 0.1.7 release requalification (superseded)
+
+This section records the requalification for the 0.1.7 release, before the
+0.1.8 requalification above. Its numbers describe those revisions and hosts
+only.
 
 This evidence was re-run for the 0.1.7 stable release. The baseline is the
 previous stable release, tag `v0.1.6` (tag object
@@ -33,7 +378,7 @@ The executables are release builds from clean detached checkouts, built on
 this host, each with its own target directory. Pintail digests are
 `32438504…` (baseline) and `4d977aae…` (candidate); the probe digests are in
 the [JSON](storage-scan-qualification.json). They are not the builds of the
-[Q05 requalification](q05-join-qualification.md#017-release-requalification),
+[Q05 requalification](q05-join-qualification.md#historical-017-release-requalification-superseded),
 which ran on its own host. No other work of this study ran during a
 measurement. The host did not start idle: it was still streaming its
 restored disk in while the first probes ran, and its own management agents
@@ -264,19 +609,6 @@ no benchmark harness source.
   confirmed on every pass. One attempt that failed before measuring, on a
   docker daemon error, was discarded.
 
-## Skip condition
-
-The directory records each block's half-open physical row interval. The
-interval comes from the on-disk block row counts and is checked against the
-segment row count. The reader validates that the requested ranges are
-ordered and do not overlap. It skips ranges that end before a block, and
-decodes the block exactly when the next range intersects it. If that range
-starts at or beyond the block's end, every later range starts even farther
-along and cannot intersect the block either. Predicate evaluation supplies
-the selected ranges before any projected block is considered. The
-adversarial comparisons in each requalification test that whole path, including ranges that
-cross scan boundaries and partial blocks.
-
 ## Historical: 0.1.6 release requalification (superseded)
 
 This section records the requalification for the 0.1.6 release, before the
@@ -403,7 +735,7 @@ The command is the one in the 0.1.5 section below.
 ### Canonical eight-query benchmark
 
 This is the same paired 20M run as in the
-[Q05 requalification](q05-join-qualification.md#20m-paired-comparison-1), with
+[Q05 requalification](q05-join-qualification.md#20m-paired-comparison-2), with
 the same caveats: one 8-vCPU host with a local docker daemon, and four runs
 in the order baseline, first candidate (sharing the baseline's MySQL
 reference through the dirty-tree override), clean candidate, baseline repeat.
@@ -606,7 +938,7 @@ before the measured queries.
 ### Canonical eight-query benchmark
 
 This is the same paired 20M run as in the
-[Q05 requalification](q05-join-qualification.md#20m-paired-comparison-2), with
+[Q05 requalification](q05-join-qualification.md#20m-paired-comparison-3), with
 the same caveats: a shared docker host and one discarded out-of-disk
 candidate attempt. Both runs used 20 million synthetic rows on the same
 docker host (fingerprint `2c89ea59…`). Each database container was limited to
@@ -712,20 +1044,23 @@ PINTAIL_DISABLE_SETTLED_MEMO=1 baseline-query UNIFORM 20000000
 ## Banked evidence and scope
 
 The [machine-readable comparison](storage-scan-qualification.json) keeps the
-0.1.6 and 0.1.5 requalifications under `previous_requalifications` and the
-original study under `historical`. The raw runs for this requalification
-carry the `rel-0.1.7-` prefix in [the raw directory](storage-scan-qualification/),
-including the 20M reports, and the earlier files remain. The freshness
-registry tracks this qualification against the engine crates and the
-benchmark harness inputs.
+0.1.7, 0.1.6 and 0.1.5 requalifications under `previous_requalifications`
+and the original study under `historical`. The raw runs for this
+requalification carry the `rel-0.1.8-` prefix in
+[the raw directory](storage-scan-qualification/), including the 20M reports,
+and the earlier files remain. The freshness registry tracks this
+qualification against the engine crates and the benchmark harness inputs.
 
 The supported claim is narrow. Dense text-predicate scans decode half as many
-blocks as before this change, and still do in 0.1.7. The sparse, nullable
-fixture returns identical answers while skipping most projected blocks,
-whether `v0.1.6` or 0.1.7 wrote it. 0.1.7 answers every TPC-H and 20M
-benchmark query exactly. Against `v0.1.6` it is faster on every uniform probe
-(1.9–13.5×), on every 20M engine-track query (4–12× pooled median), and on
-three of the four TPC-H queries, with q01 unchanged. The 0.1.6 regressions in
-the dense text scans and the 20M Q8 and Q1 queries are gone. One cost is
-reported as such: reading its own format 7, the candidate's wide scan is
-7–19% slower and wide arithmetic 6–9% slower than reading format 6.
+blocks as before this change, and still do in 0.1.8. The sparse, nullable
+fixture that `v0.1.7` wrote returns identical answers from both releases,
+with identical block counters, while most projected blocks are skipped.
+0.1.8 answers every TPC-H and 20M benchmark query exactly. Against `v0.1.7`
+its wide scan is 2.8–3.7× faster on the uniform fixture, its dense text scans
+1.1–1.4×, and TPC-H q01 12.7×. Narrow scans, wide arithmetic and the three
+TPC-H joins show no change this study can claim. With both builds side by
+side in the state their servers settle in, 0.1.8 is slower on none of the
+eight 20M queries and takes 8–49% less time on Q2 to Q8. One of its two
+separate 20M runs was much slower than that, for a reason that was not found.
+One cost is reported as such: on 0.1.8's own merged segments Q5 takes about
+1.5 times and Q7 1.25 to 1.35 times as long as on the unmerged ones.

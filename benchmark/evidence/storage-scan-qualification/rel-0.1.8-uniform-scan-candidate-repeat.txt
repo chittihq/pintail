@@ -1,0 +1,6 @@
+fixture_rows=20000000 segments=20
+narrow-last: median_ms=14.940 min_ms=14.646 blocks_decoded=1221
+wide: median_ms=292.129 min_ms=282.318 blocks_decoded=29304
+text-all: median_ms=9.773 min_ms=9.650 blocks_decoded=1221
+text-selective: median_ms=10.588 min_ms=9.696 blocks_decoded=1221
+mixed-selective: median_ms=80.567 min_ms=77.622 blocks_decoded=2442

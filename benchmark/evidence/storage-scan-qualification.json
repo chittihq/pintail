@@ -1,12 +1,12 @@
 {
-  "baseline": "596a934c5bfef63de4acad1e46806e152e79ecca",
-  "candidate": "938dd95a1d0f8f7ae56775e098fea8950c372f97",
+  "baseline": "8ba6ac0808cc48e6377876ad12332ae6f12044fb",
+  "candidate": "2c8539d939ead1fa6fea29b85a0f225125243bc8",
   "requalification": {
-    "kind": "release requalification: previous stable release (baseline) against the 0.1.7 release tree (candidate)",
-    "baseline_tag": "v0.1.6",
-    "baseline_tag_object": "2e0939feec665b49ad3bdf0714916a1b0e63adb1",
-    "candidate_release": "0.1.7",
-    "note": "Both releases contain the Q05 join change and the storage-scan change this evidence originally qualified; the pair measures every other engine change between the two releases, including segment format 7, positioned block reads behind one block cache, vector decoding kernels, and decoding a filter column that is also projected only once."
+    "kind": "release requalification: previous stable release (baseline) against the 0.1.8 release tree (candidate)",
+    "baseline_tag": "v0.1.7",
+    "baseline_tag_object": "b3a7784dc74ef21ce247f01a657e3cf48439db0b",
+    "candidate_release": "0.1.8",
+    "note": "Both releases contain the Q05 join change and the storage-scan change this evidence originally qualified; the pair measures every other engine change between the two releases, including segment format 8, which 0.1.8 writes and v0.1.7 cannot read. Each arm was built with its own tree's pinned compiler (Rust 1.97.0 and 1.99.0)."
   },
   "fixture": {
     "rows": 20000000,
@@ -16,18 +16,19 @@
     "opaque_payload_bytes_per_nonnull_row": 64,
     "generator": "Deterministic xorshift/multiply sequence, eight words per row.",
     "segments": 39,
-    "segment_bytes": 1511607179,
-    "note": "Same generator and parameters as the original study. segment_bytes is the whole fixture directory (39 segments, manifest, WAL); identical file list and sizes before and after the candidate opened it, so nothing was rewritten. 2,439,848 bytes more than the 0.1.6 study's copy, which v0.1.5 wrote in segment format 4.",
-    "seeded_by": "v0.1.6 (segment format 6)"
+    "segment_bytes": 1501693860,
+    "note": "Same generator and parameters as the original study. segment_bytes is the whole fixture directory (39 segments, manifest, WAL). The SHA-256 digest of every file is identical before and after both arms' probes, so nothing was rewritten.",
+    "seeded_by": "v0.1.7 (segment format 7)"
   },
   "probe_sources": {
-    "baseline": "storage_adversarial_probe, storage_scan_probe and storage_query_probe as they exist at v0.1.6.",
+    "baseline": "storage_adversarial_probe, storage_scan_probe and storage_query_probe as they exist at v0.1.7.",
     "candidate": "The same three examples as they exist in the candidate tree; the sources are identical between the two releases."
   },
   "comparison": {
     "all_answer_files_byte_identical": true,
     "both_arms_checked_against_independent_expected_rows": true,
     "digests_match_original_study": true,
+    "counters_identical_in_both_arms": true,
     "cases": [
       {
         "name": "clustered-text-only",
@@ -53,8 +54,8 @@
           "case": 1,
           "fixture_rows": 20000000,
           "selected": 632501,
-          "decoded": 1529,
-          "pruned": 22816
+          "decoded": 1452,
+          "pruned": 18024
         },
         "candidate": {
           "case": 1,
@@ -71,8 +72,8 @@
           "case": 2,
           "fixture_rows": 20000000,
           "selected": 822359,
-          "decoded": 6105,
-          "pruned": 18240
+          "decoded": 4884,
+          "pruned": 14592
         },
         "candidate": {
           "case": 2,
@@ -90,7 +91,7 @@
           "fixture_rows": 20000000,
           "selected": 0,
           "decoded": 1221,
-          "pruned": 23124
+          "pruned": 18255
         },
         "candidate": {
           "case": 3,
@@ -102,32 +103,32 @@
         "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       }
     ],
-    "counter_note": "The candidate decodes the predicate column once when it is also projected (cases 1 and 2: one output column fewer, 77 and 1,221 blocks), and its pruned counter no longer counts that column; answers are unchanged.",
+    "counter_note": "Both arms report the same decoded and pruned counts, equal to those the 0.1.7 study measured for 0.1.7.",
     "binary_sha256": {
-      "baseline": "b361edd0069746f9a207ba5adaf068d57729336ff633e93d6980be9f64b70129",
-      "candidate": "28ceaa6e59443e11d32a44f941037e730b906c24e45dc6a163c3e3ba78e642a3"
+      "baseline": "fb6d5528c6206b7f0af5641f675048af1efacfefbc2ffbbd55311baf4b5a0107",
+      "candidate": "1201ada771c35ed0f77a09666a6a98c29ac0d628681e142baebb7b24cb0609ba"
     }
   },
   "rc": {
     "status": "PASS",
-    "run": "release chain validation for 0.1.7",
-    "head": "d9c6210c6c3c46fe09ef5e1488e0941a371d1ad8",
+    "run": "release gate for 0.1.8",
+    "head": "2c8539d939ead1fa6fea29b85a0f225125243bc8",
     "engine_identical_to_candidate": true,
-    "oracle_queries": 2586,
-    "oracle_source": "MySQL 8.4.11",
+    "oracle_queries": 4500,
+    "oracle_source": "MySQL 8.4.13",
     "e2e_84": {
-      "passed": 7061,
+      "passed": 8479,
       "failed": 0,
       "skipped": 49,
-      "warned": 6
+      "warned": 4
     },
     "e2e_80": {
-      "passed": 7061,
+      "passed": 8479,
       "failed": 0,
       "skipped": 49,
-      "warned": 6
+      "warned": 4
     },
-    "note": "Banked by the release chain, not re-run here. Commits between that HEAD and the candidate change no engine crate and no benchmark harness source."
+    "note": "Banked by the release gate, not re-run here. It ran on the candidate commit."
   },
   "eight_query_benchmark": {
     "rows": {
@@ -135,402 +136,2903 @@
       "products": 10000,
       "orders": 20000000
     },
-    "baseline_checkout": "596a934c",
-    "candidate_checkout": "938dd95a",
-    "host_fingerprint": "4b800c7c08ffd65d246173f6ec8763885c7d32ee19942b1e8a4eaab39c66d299",
+    "baseline_checkout": "8ba6ac08",
+    "candidate_checkout": "2c8539d9",
     "logical_cpus": 16,
     "ram_gib": 31,
     "placement": "container on the docker host, --cpus=8 --memory=8g (same as MySQL/ClickHouse), 4 GiB per-query memory ceiling",
     "iterations": "warm: 2 warmup + 15 measured; cold: 5 distinct memo-cold variants",
     "mysql_reference": {
-      "note": "Neither tree's banked MySQL reference matched this host; every run measured its own from a clean checkout. Only Pintail samples are compared."
+      "note": "The first candidate run measured MySQL's times and answers on this host. The other three runs reused them, over the same seeded data, through the harness's dirty-tree override: that reference file was the only difference to their commits. Only Pintail samples are compared."
     },
-    "baseline_engine_fingerprint": "672a25fb926f4a80e8ca130b26c6b426f29d780f8489761bdefb148f7cc963be",
-    "candidate_engine_fingerprint": "4861e648b9bfe83f8aae56847f6f13a5cfc8ebb6e23951bcdd13aa98daa7d030",
-    "runs_in_order": [
+    "image_builds": "Each tree's own Dockerfile with its defaults: the baseline's image holds a plain release build, the candidate's a profile-guided one. Both images compile with Rust 1.97.1.",
+    "image_binary_sha256": {
+      "candidate": "14c7d97c4701de54aa8758146ffa7dfa03b0f47745e380b2469547846b12fb6a",
+      "baseline": "8450aa8fa7504d97255dfe34932ec57c20090a25c238afd6f44fc1acb6f93234"
+    },
+    "pairs": [
       {
-        "arm": "baseline",
-        "report": "storage-scan-qualification/rel-0.1.7-eight-query-baseline.json",
-        "generated_at": "2026-10-03T08:51:31.679Z",
-        "clean_checkout": true
+        "host": "the host of this study",
+        "order": [
+          "candidate",
+          "baseline"
+        ],
+        "host_fingerprint": "be066b00d396cda4d73d019b7df72a2796469da3ff49e50d4e63a5b5315a27b1",
+        "engine_fingerprint": {
+          "baseline": "4861e648b9bfe83f8aae56847f6f13a5cfc8ebb6e23951bcdd13aa98daa7d030",
+          "candidate": "c26a1451297d9925cdd52ab01d721852854dff6e2fa5d428bbe0fb8c979db0fb"
+        },
+        "reports": {
+          "baseline": "storage-scan-qualification/rel-0.1.8-eight-query-baseline.json",
+          "candidate": "storage-scan-qualification/rel-0.1.8-eight-query-candidate.json"
+        },
+        "generated_at": {
+          "baseline": "2026-12-23T06:38:23.086Z",
+          "candidate": "2026-12-23T06:27:53.212Z"
+        },
+        "gate": {
+          "baseline": {
+            "scope": "memo-dashboard latency, not raw engine speed",
+            "requiredSpeedup": 50,
+            "enforced": true,
+            "passed": true,
+            "resultMismatches": []
+          },
+          "candidate": {
+            "scope": "memo-dashboard latency, not raw engine speed",
+            "requiredSpeedup": 50,
+            "enforced": true,
+            "passed": true,
+            "resultMismatches": []
+          }
+        },
+        "all_answers_exact": true,
+        "concurrency_errors_both_engines": 0,
+        "comparisons": {
+          "engineQueries": [
+            {
+              "query": "Q1: Full table count",
+              "baseline_wire_median_ms": 0.43,
+              "candidate_wire_median_ms": 0.47,
+              "wire_median_change_pct": 9.3,
+              "clickhouse_median_change_pct": 73.0,
+              "fact_table_segments": {
+                "baseline": 190,
+                "candidate": 107
+              },
+              "baseline_median_ms": 0.74,
+              "candidate_median_ms": 0.86,
+              "baseline_min_ms": 0.66,
+              "candidate_min_ms": 0.56,
+              "baseline_max_ms": 1.59,
+              "candidate_max_ms": 1.21,
+              "median_speedup": 0.8605,
+              "minimum_speedup": 1.1786,
+              "median_change_pct": 16.22,
+              "minimum_change_pct": -15.15
+            },
+            {
+              "query": "Q2: Filtered count",
+              "baseline_wire_median_ms": 3.52,
+              "candidate_wire_median_ms": 2.72,
+              "wire_median_change_pct": -22.73,
+              "clickhouse_median_change_pct": 30.21,
+              "fact_table_segments": {
+                "baseline": 190,
+                "candidate": 107
+              },
+              "baseline_median_ms": 4.28,
+              "candidate_median_ms": 3.36,
+              "baseline_min_ms": 3.54,
+              "candidate_min_ms": 2.71,
+              "baseline_max_ms": 5,
+              "candidate_max_ms": 7.36,
+              "median_speedup": 1.2738,
+              "minimum_speedup": 1.3063,
+              "median_change_pct": -21.5,
+              "minimum_change_pct": -23.45
+            },
+            {
+              "query": "Q3: Group by status",
+              "baseline_wire_median_ms": 10.24,
+              "candidate_wire_median_ms": 14.47,
+              "wire_median_change_pct": 41.31,
+              "clickhouse_median_change_pct": 22.07,
+              "fact_table_segments": {
+                "baseline": 190,
+                "candidate": 107
+              },
+              "baseline_median_ms": 11.44,
+              "candidate_median_ms": 13.2,
+              "baseline_min_ms": 10.15,
+              "candidate_min_ms": 11.76,
+              "baseline_max_ms": 12.95,
+              "candidate_max_ms": 29.39,
+              "median_speedup": 0.8667,
+              "minimum_speedup": 0.8631,
+              "median_change_pct": 15.38,
+              "minimum_change_pct": 15.86
+            },
+            {
+              "query": "Q4: Region × status breakdown",
+              "baseline_wire_median_ms": 15.69,
+              "candidate_wire_median_ms": 15.96,
+              "wire_median_change_pct": 1.72,
+              "clickhouse_median_change_pct": 50.71,
+              "fact_table_segments": {
+                "baseline": 188,
+                "candidate": 107
+              },
+              "baseline_median_ms": 15.41,
+              "candidate_median_ms": 35.48,
+              "baseline_min_ms": 13.6,
+              "candidate_min_ms": 19.57,
+              "baseline_max_ms": 18.23,
+              "candidate_max_ms": 95.14,
+              "median_speedup": 0.4343,
+              "minimum_speedup": 0.6949,
+              "median_change_pct": 130.24,
+              "minimum_change_pct": 43.9
+            },
+            {
+              "query": "Q5: Monthly revenue (2023)",
+              "baseline_wire_median_ms": 11.06,
+              "candidate_wire_median_ms": 16.63,
+              "wire_median_change_pct": 50.36,
+              "clickhouse_median_change_pct": 44.88,
+              "fact_table_segments": {
+                "baseline": 188,
+                "candidate": 107
+              },
+              "baseline_median_ms": 12.24,
+              "candidate_median_ms": 16.48,
+              "baseline_min_ms": 11.28,
+              "candidate_min_ms": 14.41,
+              "baseline_max_ms": 13.2,
+              "candidate_max_ms": 56.82,
+              "median_speedup": 0.7427,
+              "minimum_speedup": 0.7828,
+              "median_change_pct": 34.64,
+              "minimum_change_pct": 27.75
+            },
+            {
+              "query": "Q6: Top 10 spenders",
+              "baseline_wire_median_ms": 21.1,
+              "candidate_wire_median_ms": 28.66,
+              "wire_median_change_pct": 35.83,
+              "clickhouse_median_change_pct": 16.99,
+              "fact_table_segments": {
+                "baseline": 186,
+                "candidate": 107
+              },
+              "baseline_median_ms": 20.97,
+              "candidate_median_ms": 37.7,
+              "baseline_min_ms": 19.81,
+              "candidate_min_ms": 23.06,
+              "baseline_max_ms": 23.7,
+              "candidate_max_ms": 449.97,
+              "median_speedup": 0.5562,
+              "minimum_speedup": 0.8591,
+              "median_change_pct": 79.78,
+              "minimum_change_pct": 16.41
+            },
+            {
+              "query": "Q7: Regional analytics",
+              "baseline_wire_median_ms": 37.39,
+              "candidate_wire_median_ms": 51.04,
+              "wire_median_change_pct": 36.51,
+              "clickhouse_median_change_pct": 44.25,
+              "fact_table_segments": {
+                "baseline": 186,
+                "candidate": 107
+              },
+              "baseline_median_ms": 37.06,
+              "candidate_median_ms": 58.97,
+              "baseline_min_ms": 35.04,
+              "candidate_min_ms": 47.52,
+              "baseline_max_ms": 38.64,
+              "candidate_max_ms": 161.38,
+              "median_speedup": 0.6285,
+              "minimum_speedup": 0.7374,
+              "median_change_pct": 59.12,
+              "minimum_change_pct": 35.62
+            },
+            {
+              "query": "Q8: Join users + orders",
+              "baseline_wire_median_ms": 19.3,
+              "candidate_wire_median_ms": 20.86,
+              "wire_median_change_pct": 8.08,
+              "clickhouse_median_change_pct": 15.33,
+              "fact_table_segments": {
+                "baseline": 184,
+                "candidate": 107
+              },
+              "baseline_median_ms": 20.14,
+              "candidate_median_ms": 19.28,
+              "baseline_min_ms": 17.87,
+              "candidate_min_ms": 16.58,
+              "baseline_max_ms": 26.03,
+              "candidate_max_ms": 25.51,
+              "median_speedup": 1.0446,
+              "minimum_speedup": 1.0778,
+              "median_change_pct": -4.27,
+              "minimum_change_pct": -7.22
+            }
+          ],
+          "queries": [
+            {
+              "query": "Q1: Full table count",
+              "baseline_wire_median_ms": 0.86,
+              "candidate_wire_median_ms": 0.28,
+              "wire_median_change_pct": -67.44,
+              "clickhouse_median_change_pct": -15.22,
+              "fact_table_segments": {
+                "baseline": 196,
+                "candidate": 199
+              },
+              "baseline_median_ms": 0.89,
+              "candidate_median_ms": 0.52,
+              "baseline_min_ms": 0.7,
+              "candidate_min_ms": 0.43,
+              "baseline_max_ms": 1.86,
+              "candidate_max_ms": 2.23,
+              "median_speedup": 1.7115,
+              "minimum_speedup": 1.6279,
+              "median_change_pct": -41.57,
+              "minimum_change_pct": -38.57
+            },
+            {
+              "query": "Q2: Filtered count",
+              "baseline_wire_median_ms": 0.38,
+              "candidate_wire_median_ms": 0.31,
+              "wire_median_change_pct": -18.42,
+              "clickhouse_median_change_pct": -19.72,
+              "fact_table_segments": {
+                "baseline": 196,
+                "candidate": 199
+              },
+              "baseline_median_ms": 0.43,
+              "candidate_median_ms": 0.45,
+              "baseline_min_ms": 0.39,
+              "candidate_min_ms": 0.4,
+              "baseline_max_ms": 0.62,
+              "candidate_max_ms": 0.62,
+              "median_speedup": 0.9556,
+              "minimum_speedup": 0.975,
+              "median_change_pct": 4.65,
+              "minimum_change_pct": 2.56
+            },
+            {
+              "query": "Q3: Group by status",
+              "baseline_wire_median_ms": 0.43,
+              "candidate_wire_median_ms": 0.29,
+              "wire_median_change_pct": -32.56,
+              "clickhouse_median_change_pct": 1.89,
+              "fact_table_segments": {
+                "baseline": 196,
+                "candidate": 192
+              },
+              "baseline_median_ms": 1.18,
+              "candidate_median_ms": 0.88,
+              "baseline_min_ms": 0.71,
+              "candidate_min_ms": 0.84,
+              "baseline_max_ms": 2.36,
+              "candidate_max_ms": 1.37,
+              "median_speedup": 1.3409,
+              "minimum_speedup": 0.8452,
+              "median_change_pct": -25.42,
+              "minimum_change_pct": 18.31
+            },
+            {
+              "query": "Q4: Region × status breakdown",
+              "baseline_wire_median_ms": 0.74,
+              "candidate_wire_median_ms": 0.28,
+              "wire_median_change_pct": -62.16,
+              "clickhouse_median_change_pct": -13.57,
+              "fact_table_segments": {
+                "baseline": 196,
+                "candidate": 189
+              },
+              "baseline_median_ms": 1.3,
+              "candidate_median_ms": 0.5,
+              "baseline_min_ms": 1.06,
+              "candidate_min_ms": 0.45,
+              "baseline_max_ms": 2.22,
+              "candidate_max_ms": 0.77,
+              "median_speedup": 2.6,
+              "minimum_speedup": 2.3556,
+              "median_change_pct": -61.54,
+              "minimum_change_pct": -57.55
+            },
+            {
+              "query": "Q5: Monthly revenue (2023)",
+              "baseline_wire_median_ms": 0.58,
+              "candidate_wire_median_ms": 0.33,
+              "wire_median_change_pct": -43.1,
+              "clickhouse_median_change_pct": -13.68,
+              "fact_table_segments": {
+                "baseline": 194,
+                "candidate": 188
+              },
+              "baseline_median_ms": 0.8,
+              "candidate_median_ms": 0.6,
+              "baseline_min_ms": 0.54,
+              "candidate_min_ms": 0.51,
+              "baseline_max_ms": 1.11,
+              "candidate_max_ms": 1.5,
+              "median_speedup": 1.3333,
+              "minimum_speedup": 1.0588,
+              "median_change_pct": -25.0,
+              "minimum_change_pct": -5.56
+            },
+            {
+              "query": "Q6: Top 10 spenders",
+              "baseline_wire_median_ms": 10.39,
+              "candidate_wire_median_ms": 0.59,
+              "wire_median_change_pct": -94.32,
+              "clickhouse_median_change_pct": 25.59,
+              "fact_table_segments": {
+                "baseline": 194,
+                "candidate": 107
+              },
+              "baseline_median_ms": 9.45,
+              "candidate_median_ms": 1.34,
+              "baseline_min_ms": 8.98,
+              "candidate_min_ms": 0.89,
+              "baseline_max_ms": 12.07,
+              "candidate_max_ms": 2.5,
+              "median_speedup": 7.0522,
+              "minimum_speedup": 10.0899,
+              "median_change_pct": -85.82,
+              "minimum_change_pct": -90.09
+            },
+            {
+              "query": "Q7: Regional analytics",
+              "baseline_wire_median_ms": 0.4,
+              "candidate_wire_median_ms": 0.47,
+              "wire_median_change_pct": 17.5,
+              "clickhouse_median_change_pct": 16.16,
+              "fact_table_segments": {
+                "baseline": 192,
+                "candidate": 107
+              },
+              "baseline_median_ms": 0.89,
+              "candidate_median_ms": 0.96,
+              "baseline_min_ms": 0.67,
+              "candidate_min_ms": 0.53,
+              "baseline_max_ms": 1.53,
+              "candidate_max_ms": 1.7,
+              "median_speedup": 0.9271,
+              "minimum_speedup": 1.2642,
+              "median_change_pct": 7.87,
+              "minimum_change_pct": -20.9
+            },
+            {
+              "query": "Q8: Join users + orders",
+              "baseline_wire_median_ms": 0.34,
+              "candidate_wire_median_ms": 0.5,
+              "wire_median_change_pct": 47.06,
+              "clickhouse_median_change_pct": 17.55,
+              "fact_table_segments": {
+                "baseline": 192,
+                "candidate": 107
+              },
+              "baseline_median_ms": 0.69,
+              "candidate_median_ms": 0.82,
+              "baseline_min_ms": 0.59,
+              "candidate_min_ms": 0.57,
+              "baseline_max_ms": 1.7,
+              "candidate_max_ms": 1.71,
+              "median_speedup": 0.8415,
+              "minimum_speedup": 1.0351,
+              "median_change_pct": 18.84,
+              "minimum_change_pct": -3.39
+            }
+          ]
+        },
+        "mixed_workload_16_clients_qps": {
+          "baseline": 251.6,
+          "candidate": 232.6
+        },
+        "samples_per_arm_and_query": 15
       },
       {
-        "arm": "candidate",
-        "report": "storage-scan-qualification/rel-0.1.7-eight-query-candidate.json",
-        "generated_at": "2026-10-03T09:07:24.458Z",
-        "clean_checkout": true
-      },
-      {
-        "arm": "candidate",
-        "report": "storage-scan-qualification/rel-0.1.7-eight-query-candidate-repeat.json",
-        "generated_at": "2026-10-03T09:21:04.374Z",
-        "clean_checkout": true
-      },
-      {
-        "arm": "baseline",
-        "report": "storage-scan-qualification/rel-0.1.7-eight-query-baseline-repeat.json",
-        "generated_at": "2026-10-03T09:35:39.137Z",
-        "clean_checkout": true
+        "host": "the host of this study",
+        "order": [
+          "baseline",
+          "candidate"
+        ],
+        "host_fingerprint": "be066b00d396cda4d73d019b7df72a2796469da3ff49e50d4e63a5b5315a27b1",
+        "engine_fingerprint": {
+          "baseline": "4861e648b9bfe83f8aae56847f6f13a5cfc8ebb6e23951bcdd13aa98daa7d030",
+          "candidate": "c26a1451297d9925cdd52ab01d721852854dff6e2fa5d428bbe0fb8c979db0fb"
+        },
+        "reports": {
+          "baseline": "storage-scan-qualification/rel-0.1.8-eight-query-baseline-repeat.json",
+          "candidate": "storage-scan-qualification/rel-0.1.8-eight-query-candidate-repeat.json"
+        },
+        "generated_at": {
+          "baseline": "2026-12-23T06:46:39.697Z",
+          "candidate": "2026-12-23T06:52:27.857Z"
+        },
+        "gate": {
+          "baseline": {
+            "scope": "memo-dashboard latency, not raw engine speed",
+            "requiredSpeedup": 50,
+            "enforced": true,
+            "passed": true,
+            "resultMismatches": []
+          },
+          "candidate": {
+            "scope": "memo-dashboard latency, not raw engine speed",
+            "requiredSpeedup": 50,
+            "enforced": true,
+            "passed": true,
+            "resultMismatches": []
+          }
+        },
+        "all_answers_exact": true,
+        "concurrency_errors_both_engines": 0,
+        "comparisons": {
+          "engineQueries": [
+            {
+              "query": "Q1: Full table count",
+              "baseline_wire_median_ms": 0.27,
+              "candidate_wire_median_ms": 0.24,
+              "wire_median_change_pct": -11.11,
+              "clickhouse_median_change_pct": 5.95,
+              "fact_table_segments": {
+                "baseline": 190,
+                "candidate": 197
+              },
+              "baseline_median_ms": 1.02,
+              "candidate_median_ms": 0.47,
+              "baseline_min_ms": 0.86,
+              "candidate_min_ms": 0.42,
+              "baseline_max_ms": 1.29,
+              "candidate_max_ms": 1.31,
+              "median_speedup": 2.1702,
+              "minimum_speedup": 2.0476,
+              "median_change_pct": -53.92,
+              "minimum_change_pct": -51.16
+            },
+            {
+              "query": "Q2: Filtered count",
+              "baseline_wire_median_ms": 3.55,
+              "candidate_wire_median_ms": 1.72,
+              "wire_median_change_pct": -51.55,
+              "clickhouse_median_change_pct": -17.13,
+              "fact_table_segments": {
+                "baseline": 190,
+                "candidate": 197
+              },
+              "baseline_median_ms": 4.09,
+              "candidate_median_ms": 2.01,
+              "baseline_min_ms": 3.91,
+              "candidate_min_ms": 1.92,
+              "baseline_max_ms": 4.55,
+              "candidate_max_ms": 2.52,
+              "median_speedup": 2.0348,
+              "minimum_speedup": 2.0365,
+              "median_change_pct": -50.86,
+              "minimum_change_pct": -50.9
+            },
+            {
+              "query": "Q3: Group by status",
+              "baseline_wire_median_ms": 10.09,
+              "candidate_wire_median_ms": 8.39,
+              "wire_median_change_pct": -16.85,
+              "clickhouse_median_change_pct": 2.78,
+              "fact_table_segments": {
+                "baseline": 190,
+                "candidate": 197
+              },
+              "baseline_median_ms": 11.22,
+              "candidate_median_ms": 8.96,
+              "baseline_min_ms": 10.45,
+              "candidate_min_ms": 8.39,
+              "baseline_max_ms": 12.14,
+              "candidate_max_ms": 9.84,
+              "median_speedup": 1.2522,
+              "minimum_speedup": 1.2455,
+              "median_change_pct": -20.14,
+              "minimum_change_pct": -19.71
+            },
+            {
+              "query": "Q4: Region × status breakdown",
+              "baseline_wire_median_ms": 15.02,
+              "candidate_wire_median_ms": 12.57,
+              "wire_median_change_pct": -16.31,
+              "clickhouse_median_change_pct": 7.93,
+              "fact_table_segments": {
+                "baseline": 188,
+                "candidate": 197
+              },
+              "baseline_median_ms": 15.1,
+              "candidate_median_ms": 13.04,
+              "baseline_min_ms": 13.27,
+              "candidate_min_ms": 10.99,
+              "baseline_max_ms": 16.78,
+              "candidate_max_ms": 14.37,
+              "median_speedup": 1.158,
+              "minimum_speedup": 1.2075,
+              "median_change_pct": -13.64,
+              "minimum_change_pct": -17.18
+            },
+            {
+              "query": "Q5: Monthly revenue (2023)",
+              "baseline_wire_median_ms": 11.69,
+              "candidate_wire_median_ms": 8.34,
+              "wire_median_change_pct": -28.66,
+              "clickhouse_median_change_pct": -0.26,
+              "fact_table_segments": {
+                "baseline": 188,
+                "candidate": 197
+              },
+              "baseline_median_ms": 12.26,
+              "candidate_median_ms": 9.45,
+              "baseline_min_ms": 11.71,
+              "candidate_min_ms": 8.43,
+              "baseline_max_ms": 13.9,
+              "candidate_max_ms": 11.05,
+              "median_speedup": 1.2974,
+              "minimum_speedup": 1.3891,
+              "median_change_pct": -22.92,
+              "minimum_change_pct": -28.01
+            },
+            {
+              "query": "Q6: Top 10 spenders",
+              "baseline_wire_median_ms": 20.52,
+              "candidate_wire_median_ms": 18.6,
+              "wire_median_change_pct": -9.36,
+              "clickhouse_median_change_pct": 2.98,
+              "fact_table_segments": {
+                "baseline": 186,
+                "candidate": 197
+              },
+              "baseline_median_ms": 26.04,
+              "candidate_median_ms": 18.17,
+              "baseline_min_ms": 23.12,
+              "candidate_min_ms": 16.96,
+              "baseline_max_ms": 34.27,
+              "candidate_max_ms": 25.82,
+              "median_speedup": 1.4331,
+              "minimum_speedup": 1.3632,
+              "median_change_pct": -30.22,
+              "minimum_change_pct": -26.64
+            },
+            {
+              "query": "Q7: Regional analytics",
+              "baseline_wire_median_ms": 36.31,
+              "candidate_wire_median_ms": 27.69,
+              "wire_median_change_pct": -23.74,
+              "clickhouse_median_change_pct": 2.67,
+              "fact_table_segments": {
+                "baseline": 186,
+                "candidate": 196
+              },
+              "baseline_median_ms": 37.98,
+              "candidate_median_ms": 29.88,
+              "baseline_min_ms": 36.6,
+              "candidate_min_ms": 28.3,
+              "baseline_max_ms": 41.01,
+              "candidate_max_ms": 39.8,
+              "median_speedup": 1.2711,
+              "minimum_speedup": 1.2933,
+              "median_change_pct": -21.33,
+              "minimum_change_pct": -22.68
+            },
+            {
+              "query": "Q8: Join users + orders",
+              "baseline_wire_median_ms": 18.46,
+              "candidate_wire_median_ms": 16.54,
+              "wire_median_change_pct": -10.4,
+              "clickhouse_median_change_pct": -3.36,
+              "fact_table_segments": {
+                "baseline": 184,
+                "candidate": 196
+              },
+              "baseline_median_ms": 19.83,
+              "candidate_median_ms": 16.78,
+              "baseline_min_ms": 17.65,
+              "candidate_min_ms": 15.84,
+              "baseline_max_ms": 22.68,
+              "candidate_max_ms": 18.57,
+              "median_speedup": 1.1818,
+              "minimum_speedup": 1.1143,
+              "median_change_pct": -15.38,
+              "minimum_change_pct": -10.25
+            }
+          ],
+          "queries": [
+            {
+              "query": "Q1: Full table count",
+              "baseline_wire_median_ms": 0.34,
+              "candidate_wire_median_ms": 0.46,
+              "wire_median_change_pct": 35.29,
+              "clickhouse_median_change_pct": 10.87,
+              "fact_table_segments": {
+                "baseline": 196,
+                "candidate": 199
+              },
+              "baseline_median_ms": 0.55,
+              "candidate_median_ms": 0.47,
+              "baseline_min_ms": 0.46,
+              "candidate_min_ms": 0.41,
+              "baseline_max_ms": 0.65,
+              "candidate_max_ms": 1.27,
+              "median_speedup": 1.1702,
+              "minimum_speedup": 1.122,
+              "median_change_pct": -14.55,
+              "minimum_change_pct": -10.87
+            },
+            {
+              "query": "Q2: Filtered count",
+              "baseline_wire_median_ms": 0.38,
+              "candidate_wire_median_ms": 0.33,
+              "wire_median_change_pct": -13.16,
+              "clickhouse_median_change_pct": 4.94,
+              "fact_table_segments": {
+                "baseline": 196,
+                "candidate": 199
+              },
+              "baseline_median_ms": 0.56,
+              "candidate_median_ms": 0.58,
+              "baseline_min_ms": 0.48,
+              "candidate_min_ms": 0.4,
+              "baseline_max_ms": 1.17,
+              "candidate_max_ms": 1.51,
+              "median_speedup": 0.9655,
+              "minimum_speedup": 1.2,
+              "median_change_pct": 3.57,
+              "minimum_change_pct": -16.67
+            },
+            {
+              "query": "Q3: Group by status",
+              "baseline_wire_median_ms": 0.4,
+              "candidate_wire_median_ms": 0.37,
+              "wire_median_change_pct": -7.5,
+              "clickhouse_median_change_pct": -3.59,
+              "fact_table_segments": {
+                "baseline": 196,
+                "candidate": 199
+              },
+              "baseline_median_ms": 0.83,
+              "candidate_median_ms": 0.72,
+              "baseline_min_ms": 0.65,
+              "candidate_min_ms": 0.59,
+              "baseline_max_ms": 1.16,
+              "candidate_max_ms": 1.21,
+              "median_speedup": 1.1528,
+              "minimum_speedup": 1.1017,
+              "median_change_pct": -13.25,
+              "minimum_change_pct": -9.23
+            },
+            {
+              "query": "Q4: Region × status breakdown",
+              "baseline_wire_median_ms": 0.33,
+              "candidate_wire_median_ms": 0.44,
+              "wire_median_change_pct": 33.33,
+              "clickhouse_median_change_pct": 8.92,
+              "fact_table_segments": {
+                "baseline": 196,
+                "candidate": 199
+              },
+              "baseline_median_ms": 1.42,
+              "candidate_median_ms": 0.89,
+              "baseline_min_ms": 1.1,
+              "candidate_min_ms": 0.67,
+              "baseline_max_ms": 3.07,
+              "candidate_max_ms": 1.33,
+              "median_speedup": 1.5955,
+              "minimum_speedup": 1.6418,
+              "median_change_pct": -37.32,
+              "minimum_change_pct": -39.09
+            },
+            {
+              "query": "Q5: Monthly revenue (2023)",
+              "baseline_wire_median_ms": 0.46,
+              "candidate_wire_median_ms": 0.48,
+              "wire_median_change_pct": 4.35,
+              "clickhouse_median_change_pct": 17.82,
+              "fact_table_segments": {
+                "baseline": 196,
+                "candidate": 199
+              },
+              "baseline_median_ms": 0.8,
+              "candidate_median_ms": 0.76,
+              "baseline_min_ms": 0.71,
+              "candidate_min_ms": 0.61,
+              "baseline_max_ms": 1.32,
+              "candidate_max_ms": 1.52,
+              "median_speedup": 1.0526,
+              "minimum_speedup": 1.1639,
+              "median_change_pct": -5.0,
+              "minimum_change_pct": -14.08
+            },
+            {
+              "query": "Q6: Top 10 spenders",
+              "baseline_wire_median_ms": 8.95,
+              "candidate_wire_median_ms": 0.35,
+              "wire_median_change_pct": -96.09,
+              "clickhouse_median_change_pct": 0.82,
+              "fact_table_segments": {
+                "baseline": 194,
+                "candidate": 199
+              },
+              "baseline_median_ms": 8.99,
+              "candidate_median_ms": 1.01,
+              "baseline_min_ms": 8.52,
+              "candidate_min_ms": 0.89,
+              "baseline_max_ms": 9.61,
+              "candidate_max_ms": 1.61,
+              "median_speedup": 8.901,
+              "minimum_speedup": 9.573,
+              "median_change_pct": -88.77,
+              "minimum_change_pct": -89.55
+            },
+            {
+              "query": "Q7: Regional analytics",
+              "baseline_wire_median_ms": 0.45,
+              "candidate_wire_median_ms": 0.53,
+              "wire_median_change_pct": 17.78,
+              "clickhouse_median_change_pct": -9.11,
+              "fact_table_segments": {
+                "baseline": 194,
+                "candidate": 198
+              },
+              "baseline_median_ms": 0.71,
+              "candidate_median_ms": 0.86,
+              "baseline_min_ms": 0.54,
+              "candidate_min_ms": 0.72,
+              "baseline_max_ms": 1.46,
+              "candidate_max_ms": 1.33,
+              "median_speedup": 0.8256,
+              "minimum_speedup": 0.75,
+              "median_change_pct": 21.13,
+              "minimum_change_pct": 33.33
+            },
+            {
+              "query": "Q8: Join users + orders",
+              "baseline_wire_median_ms": 0.31,
+              "candidate_wire_median_ms": 0.31,
+              "wire_median_change_pct": 0.0,
+              "clickhouse_median_change_pct": 1.71,
+              "fact_table_segments": {
+                "baseline": 192,
+                "candidate": 198
+              },
+              "baseline_median_ms": 0.98,
+              "candidate_median_ms": 0.92,
+              "baseline_min_ms": 0.81,
+              "candidate_min_ms": 0.59,
+              "baseline_max_ms": 1.97,
+              "candidate_max_ms": 1.79,
+              "median_speedup": 1.0652,
+              "minimum_speedup": 1.3729,
+              "median_change_pct": -6.12,
+              "minimum_change_pct": -27.16
+            }
+          ]
+        },
+        "mixed_workload_16_clients_qps": {
+          "baseline": 202.9,
+          "candidate": 256.9
+        },
+        "samples_per_arm_and_query": 15
       }
     ],
-    "baseline_gate": {
-      "scope": "memo-dashboard latency, not raw engine speed",
-      "requiredSpeedup": 50,
-      "enforced": true,
-      "passed": true,
-      "resultMismatches": []
-    },
-    "candidate_gate": {
-      "scope": "memo-dashboard latency, not raw engine speed",
-      "requiredSpeedup": 50,
-      "enforced": true,
-      "passed": true,
-      "resultMismatches": []
-    },
+    "pairs_scope": "Two pairs on this host, the first candidate first, the second baseline first, shared with the Q05 study. They contradict each other; the alternating measurement decides.",
     "all_gates_passed_all_runs": true,
     "all_answers_exact": true,
     "concurrency_errors_both_engines_all_runs": 0,
-    "comparisons": {
-      "engineQueries": [
-        {
-          "query": "Q1: Full table count",
-          "baseline_median_ms": 1.49,
-          "candidate_median_ms": 0.33,
-          "baseline_min_ms": 1.41,
-          "candidate_min_ms": 0.28,
-          "median_speedup": 4.5152,
-          "minimum_speedup": 5.0357,
-          "median_change_pct": -77.85,
-          "minimum_change_pct": -80.14
-        },
-        {
-          "query": "Q2: Filtered count",
-          "baseline_median_ms": 28.48,
-          "candidate_median_ms": 2.88,
-          "baseline_min_ms": 26.83,
-          "candidate_min_ms": 2.54,
-          "median_speedup": 9.8889,
-          "minimum_speedup": 10.563,
-          "median_change_pct": -89.89,
-          "minimum_change_pct": -90.53
-        },
-        {
-          "query": "Q3: Group by status",
-          "baseline_median_ms": 85.6,
-          "candidate_median_ms": 10.37,
-          "baseline_min_ms": 83.68,
-          "candidate_min_ms": 9.43,
-          "median_speedup": 8.2546,
-          "minimum_speedup": 8.8738,
-          "median_change_pct": -87.89,
-          "minimum_change_pct": -88.73
-        },
-        {
-          "query": "Q4: Region \u00d7 status breakdown",
-          "baseline_median_ms": 101.96,
-          "candidate_median_ms": 14.11,
-          "baseline_min_ms": 98.11,
-          "candidate_min_ms": 13.16,
-          "median_speedup": 7.2261,
-          "minimum_speedup": 7.4552,
-          "median_change_pct": -86.16,
-          "minimum_change_pct": -86.59
-        },
-        {
-          "query": "Q5: Monthly revenue (2023)",
-          "baseline_median_ms": 54.1,
-          "candidate_median_ms": 13.07,
-          "baseline_min_ms": 53.06,
-          "candidate_min_ms": 12.16,
-          "median_speedup": 4.1393,
-          "minimum_speedup": 4.3635,
-          "median_change_pct": -75.84,
-          "minimum_change_pct": -77.08
-        },
-        {
-          "query": "Q6: Top 10 spenders",
-          "baseline_median_ms": 279.98,
-          "candidate_median_ms": 21.48,
-          "baseline_min_ms": 268.9,
-          "candidate_min_ms": 18.99,
-          "median_speedup": 13.0345,
-          "minimum_speedup": 14.1601,
-          "median_change_pct": -92.33,
-          "minimum_change_pct": -92.94
-        },
-        {
-          "query": "Q7: Regional analytics",
-          "baseline_median_ms": 222.03,
-          "candidate_median_ms": 35.03,
-          "baseline_min_ms": 213.5,
-          "candidate_min_ms": 31.35,
-          "median_speedup": 6.3383,
-          "minimum_speedup": 6.8102,
-          "median_change_pct": -84.22,
-          "minimum_change_pct": -85.32
-        },
-        {
-          "query": "Q8: Join users + orders",
-          "baseline_median_ms": 163.16,
-          "candidate_median_ms": 16.24,
-          "baseline_min_ms": 155.71,
-          "candidate_min_ms": 15.13,
-          "median_speedup": 10.0468,
-          "minimum_speedup": 10.2915,
-          "median_change_pct": -90.05,
-          "minimum_change_pct": -90.28
-        }
+    "slower_over_http_by_pair": [
+      [
+        "Q1: Full table count",
+        "Q3: Group by status",
+        "Q4: Region × status breakdown",
+        "Q5: Monthly revenue (2023)",
+        "Q6: Top 10 spenders",
+        "Q7: Regional analytics"
       ],
-      "queries": [
-        {
-          "query": "Q1: Full table count",
-          "baseline_median_ms": 1.67,
-          "candidate_median_ms": 0.56,
-          "baseline_min_ms": 1.53,
-          "candidate_min_ms": 0.32,
-          "median_speedup": 2.9821,
-          "minimum_speedup": 4.7812,
-          "median_change_pct": -66.47,
-          "minimum_change_pct": -79.08
-        },
-        {
-          "query": "Q2: Filtered count",
-          "baseline_median_ms": 1.66,
-          "candidate_median_ms": 0.6,
-          "baseline_min_ms": 1.52,
-          "candidate_min_ms": 0.51,
-          "median_speedup": 2.7667,
-          "minimum_speedup": 2.9804,
-          "median_change_pct": -63.86,
-          "minimum_change_pct": -66.45
-        },
-        {
-          "query": "Q3: Group by status",
-          "baseline_median_ms": 1.99,
-          "candidate_median_ms": 0.5,
-          "baseline_min_ms": 1.84,
-          "candidate_min_ms": 0.45,
-          "median_speedup": 3.98,
-          "minimum_speedup": 4.0889,
-          "median_change_pct": -74.87,
-          "minimum_change_pct": -75.54
-        },
-        {
-          "query": "Q4: Region \u00d7 status breakdown",
-          "baseline_median_ms": 1.81,
-          "candidate_median_ms": 0.62,
-          "baseline_min_ms": 1.66,
-          "candidate_min_ms": 0.55,
-          "median_speedup": 2.9194,
-          "minimum_speedup": 3.0182,
-          "median_change_pct": -65.75,
-          "minimum_change_pct": -66.87
-        },
-        {
-          "query": "Q5: Monthly revenue (2023)",
-          "baseline_median_ms": 1.98,
-          "candidate_median_ms": 0.57,
-          "baseline_min_ms": 1.78,
-          "candidate_min_ms": 0.45,
-          "median_speedup": 3.4737,
-          "minimum_speedup": 3.9556,
-          "median_change_pct": -71.21,
-          "minimum_change_pct": -74.72
-        },
-        {
-          "query": "Q6: Top 10 spenders",
-          "baseline_median_ms": 39.74,
-          "candidate_median_ms": 7.15,
-          "baseline_min_ms": 38.14,
-          "candidate_min_ms": 6.52,
-          "median_speedup": 5.558,
-          "minimum_speedup": 5.8497,
-          "median_change_pct": -82.01,
-          "minimum_change_pct": -82.91
-        },
-        {
-          "query": "Q7: Regional analytics",
-          "baseline_median_ms": 1.99,
-          "candidate_median_ms": 0.51,
-          "baseline_min_ms": 1.68,
-          "candidate_min_ms": 0.46,
-          "median_speedup": 3.902,
-          "minimum_speedup": 3.6522,
-          "median_change_pct": -74.37,
-          "minimum_change_pct": -72.62
-        },
-        {
-          "query": "Q8: Join users + orders",
-          "baseline_median_ms": 1.84,
-          "candidate_median_ms": 0.56,
-          "baseline_min_ms": 1.69,
-          "candidate_min_ms": 0.39,
-          "median_speedup": 3.2857,
-          "minimum_speedup": 4.3333,
-          "median_change_pct": -69.57,
-          "minimum_change_pct": -76.92
-        }
-      ]
-    },
-    "comparisons_scope": "first baseline run against the first candidate run",
-    "pooled_engine_track": [
-      {
-        "query": "Q1: Full table count",
-        "baseline_run_medians_ms": [
-          1.49,
-          1.68
-        ],
-        "candidate_run_medians_ms": [
-          0.33,
-          0.36
-        ],
-        "baseline_pooled_median_ms": 1.55,
-        "candidate_pooled_median_ms": 0.36,
-        "baseline_pooled_min_ms": 1.41,
-        "candidate_pooled_min_ms": 0.28,
-        "pooled_median_change_pct": -76.77,
-        "pooled_min_change_pct": -80.14
-      },
-      {
-        "query": "Q2: Filtered count",
-        "baseline_run_medians_ms": [
-          28.48,
-          25.86
-        ],
-        "candidate_run_medians_ms": [
-          2.88,
-          2.67
-        ],
-        "baseline_pooled_median_ms": 26.87,
-        "candidate_pooled_median_ms": 2.73,
-        "baseline_pooled_min_ms": 24.8,
-        "candidate_pooled_min_ms": 2.54,
-        "pooled_median_change_pct": -89.84,
-        "pooled_min_change_pct": -89.76
-      },
-      {
-        "query": "Q3: Group by status",
-        "baseline_run_medians_ms": [
-          85.6,
-          86.63
-        ],
-        "candidate_run_medians_ms": [
-          10.37,
-          11.17
-        ],
-        "baseline_pooled_median_ms": 85.73,
-        "candidate_pooled_median_ms": 10.73,
-        "baseline_pooled_min_ms": 82.37,
-        "candidate_pooled_min_ms": 9.43,
-        "pooled_median_change_pct": -87.48,
-        "pooled_min_change_pct": -88.55
-      },
-      {
-        "query": "Q4: Region \u00d7 status breakdown",
-        "baseline_run_medians_ms": [
-          101.96,
-          102.06
-        ],
-        "candidate_run_medians_ms": [
-          14.11,
-          13.35
-        ],
-        "baseline_pooled_median_ms": 101.97,
-        "candidate_pooled_median_ms": 13.52,
-        "baseline_pooled_min_ms": 98.11,
-        "candidate_pooled_min_ms": 12.64,
-        "pooled_median_change_pct": -86.74,
-        "pooled_min_change_pct": -87.12
-      },
-      {
-        "query": "Q5: Monthly revenue (2023)",
-        "baseline_run_medians_ms": [
-          54.1,
-          54.89
-        ],
-        "candidate_run_medians_ms": [
-          13.07,
-          12.58
-        ],
-        "baseline_pooled_median_ms": 54.67,
-        "candidate_pooled_median_ms": 12.73,
-        "baseline_pooled_min_ms": 51.98,
-        "candidate_pooled_min_ms": 12.16,
-        "pooled_median_change_pct": -76.72,
-        "pooled_min_change_pct": -76.61
-      },
-      {
-        "query": "Q6: Top 10 spenders",
-        "baseline_run_medians_ms": [
-          279.98,
-          281.51
-        ],
-        "candidate_run_medians_ms": [
-          21.48,
-          23.35
-        ],
-        "baseline_pooled_median_ms": 280.11,
-        "candidate_pooled_median_ms": 22.55,
-        "baseline_pooled_min_ms": 268.9,
-        "candidate_pooled_min_ms": 18.99,
-        "pooled_median_change_pct": -91.95,
-        "pooled_min_change_pct": -92.94
-      },
-      {
-        "query": "Q7: Regional analytics",
-        "baseline_run_medians_ms": [
-          222.03,
-          232.61
-        ],
-        "candidate_run_medians_ms": [
-          35.03,
-          38.59
-        ],
-        "baseline_pooled_median_ms": 224.82,
-        "candidate_pooled_median_ms": 36.44,
-        "baseline_pooled_min_ms": 213.5,
-        "candidate_pooled_min_ms": 29.72,
-        "pooled_median_change_pct": -83.79,
-        "pooled_min_change_pct": -86.08
-      },
-      {
-        "query": "Q8: Join users + orders",
-        "baseline_run_medians_ms": [
-          163.16,
-          161.34
-        ],
-        "candidate_run_medians_ms": [
-          16.24,
-          15.48
-        ],
-        "baseline_pooled_median_ms": 163.09,
-        "candidate_pooled_median_ms": 16.04,
-        "baseline_pooled_min_ms": 155.23,
-        "candidate_pooled_min_ms": 14.68,
-        "pooled_median_change_pct": -90.17,
-        "pooled_min_change_pct": -90.54
-      }
+      []
     ],
-    "pooled_scope": "both runs of each arm, 30 samples per arm",
-    "baseline_run_to_run_max_median_change_pct": 11.31,
-    "candidate_run_to_run_max_median_change_pct": 9.23,
-    "mixed_workload_16_clients_qps": {
-      "baseline": [
-        30.2,
-        30.5
-      ],
-      "candidate": [
-        217.0,
-        262.6
+    "alternating": {
+      "description": "One MySQL, both images and a third arm loaded side by side on this host, each server with its own replica, 8 CPUs, 8 GiB, memo off. Per query and round two warmups and 15 samples over HTTP and over the wire on each arm, the order reversed every round, 16 rounds; then 16 clients on the mixed Q2-Q8 workload, 10 s, three times per arm. The third arm is the candidate's image kept from merging its segments (PINTAIL_COMPACTION_INPUT_ROWS=1, PINTAIL_COMPACTION_OUTPUT_ROWS=50000); it only explains. The rule was fixed before any figure was seen.",
+      "phases": [
+        {
+          "phase": "A",
+          "what": "After loading, once no segment count had changed for a minute: 74 segments in the baseline, 107 in the candidate, 200 in the third arm.",
+          "raw": "storage-scan-qualification/rel-0.1.8-alternating-a.jsonl",
+          "rule": "slower = median of the per-round ratios above 1.10 and the candidate slower in at least three quarters of the rounds",
+          "queries": [
+            {
+              "protocol": "http",
+              "query": "Q1: Full table count",
+              "rounds": 16,
+              "round_ratios": [
+                0.7709,
+                0.9089,
+                0.9848,
+                1.2034,
+                1.0196,
+                0.8993,
+                1.0425,
+                0.7123,
+                1.1031,
+                0.9091,
+                0.8201,
+                0.9854,
+                0.9204,
+                1.1029,
+                1.248,
+                1.1452
+              ],
+              "median_ratio": 0.9851,
+              "rounds_candidate_slower": 7,
+              "baseline_median_ms": 0.416,
+              "candidate_median_ms": 0.406,
+              "baseline_min_ms": 0.296,
+              "candidate_min_ms": 0.288,
+              "many_segments_median_ms": 0.491,
+              "many_segments_median_ratio": 1.1715,
+              "merged_against_unmerged_ratio": 0.8334,
+              "merged_against_unmerged_rounds_slower": 3,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 4.817,
+                "candidate": 1.405,
+                "many": 1.18
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q2: Filtered count",
+              "rounds": 16,
+              "round_ratios": [
+                0.5501,
+                0.6001,
+                0.5344,
+                0.5801,
+                0.5635,
+                0.553,
+                0.5826,
+                0.6018,
+                0.5935,
+                0.5993,
+                0.5678,
+                0.5893,
+                0.6139,
+                0.5841,
+                0.5502,
+                0.5911
+              ],
+              "median_ratio": 0.5833,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 3.572,
+              "candidate_median_ms": 2.061,
+              "baseline_min_ms": 3.085,
+              "candidate_min_ms": 1.685,
+              "many_segments_median_ms": 1.994,
+              "many_segments_median_ratio": 0.5537,
+              "merged_against_unmerged_ratio": 1.0479,
+              "merged_against_unmerged_rounds_slower": 13,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 5.113,
+                "candidate": 4.812,
+                "many": 3.437
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q3: Group by status",
+              "rounds": 16,
+              "round_ratios": [
+                0.8441,
+                1.0925,
+                0.8001,
+                0.775,
+                0.7667,
+                0.8541,
+                0.8293,
+                0.7935,
+                0.7581,
+                0.8255,
+                0.7639,
+                0.851,
+                0.7658,
+                0.8077,
+                0.8669,
+                0.7753
+              ],
+              "median_ratio": 0.8039,
+              "rounds_candidate_slower": 1,
+              "baseline_median_ms": 10.102,
+              "candidate_median_ms": 8.162,
+              "baseline_min_ms": 9.199,
+              "candidate_min_ms": 7.235,
+              "many_segments_median_ms": 7.418,
+              "many_segments_median_ratio": 0.7316,
+              "merged_against_unmerged_ratio": 1.0934,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 13.97,
+                "candidate": 12.15,
+                "many": 30.261
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q4: Region × status breakdown",
+              "rounds": 16,
+              "round_ratios": [
+                0.8252,
+                0.9147,
+                0.761,
+                0.8516,
+                0.7829,
+                0.8178,
+                0.8185,
+                0.8176,
+                0.903,
+                0.8419,
+                0.8145,
+                0.815,
+                0.8146,
+                0.8249,
+                0.8375,
+                0.7995
+              ],
+              "median_ratio": 0.8182,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 14.056,
+              "candidate_median_ms": 11.549,
+              "baseline_min_ms": 12.846,
+              "candidate_min_ms": 10.372,
+              "many_segments_median_ms": 10.857,
+              "many_segments_median_ratio": 0.7694,
+              "merged_against_unmerged_ratio": 1.064,
+              "merged_against_unmerged_rounds_slower": 15,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 18.618,
+                "candidate": 15.591,
+                "many": 17.436
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q5: Monthly revenue (2023)",
+              "rounds": 16,
+              "round_ratios": [
+                0.7918,
+                1.1097,
+                0.8084,
+                0.8205,
+                0.7954,
+                0.8028,
+                0.8425,
+                0.8115,
+                0.8513,
+                0.8247,
+                0.8209,
+                0.8303,
+                0.7992,
+                0.8017,
+                0.8091,
+                0.8009
+              ],
+              "median_ratio": 0.8103,
+              "rounds_candidate_slower": 1,
+              "baseline_median_ms": 13.596,
+              "candidate_median_ms": 11.052,
+              "baseline_min_ms": 12.365,
+              "candidate_min_ms": 10.161,
+              "many_segments_median_ms": 7.299,
+              "many_segments_median_ratio": 0.5392,
+              "merged_against_unmerged_ratio": 1.5226,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 17.336,
+                "candidate": 13.816,
+                "many": 10.315
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q6: Top 10 spenders",
+              "rounds": 16,
+              "round_ratios": [
+                0.8563,
+                0.8575,
+                0.755,
+                0.8089,
+                0.8779,
+                0.811,
+                0.7961,
+                0.8831,
+                0.8644,
+                0.8208,
+                0.8663,
+                0.813,
+                0.8224,
+                0.7957,
+                0.8572,
+                0.6524
+              ],
+              "median_ratio": 0.8216,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 19.616,
+              "candidate_median_ms": 16.209,
+              "baseline_min_ms": 16.929,
+              "candidate_min_ms": 14.13,
+              "many_segments_median_ms": 15.366,
+              "many_segments_median_ratio": 0.7881,
+              "merged_against_unmerged_ratio": 1.0537,
+              "merged_against_unmerged_rounds_slower": 13,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 27.784,
+                "candidate": 27.744,
+                "many": 146.783
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q7: Regional analytics",
+              "rounds": 16,
+              "round_ratios": [
+                0.8343,
+                0.9415,
+                0.9129,
+                0.824,
+                0.8419,
+                0.9289,
+                0.9149,
+                0.9662,
+                0.7645,
+                0.8592,
+                0.8555,
+                0.8828,
+                0.9135,
+                0.8851,
+                0.9798,
+                0.8938
+              ],
+              "median_ratio": 0.8895,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 36.305,
+              "candidate_median_ms": 32.693,
+              "baseline_min_ms": 32.562,
+              "candidate_min_ms": 30.876,
+              "many_segments_median_ms": 26.273,
+              "many_segments_median_ratio": 0.7163,
+              "merged_against_unmerged_ratio": 1.2471,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 57.682,
+                "candidate": 42.995,
+                "many": 30.808
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q8: Join users + orders",
+              "rounds": 16,
+              "round_ratios": [
+                0.6902,
+                0.7038,
+                0.9018,
+                0.8189,
+                0.8663,
+                0.8889,
+                0.8002,
+                0.912,
+                0.8415,
+                0.7948,
+                0.8769,
+                0.8489,
+                0.7905,
+                0.8802,
+                0.7856,
+                0.763
+              ],
+              "median_ratio": 0.8302,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 18.1,
+              "candidate_median_ms": 15.061,
+              "baseline_min_ms": 14.803,
+              "candidate_min_ms": 12.271,
+              "many_segments_median_ms": 14.366,
+              "many_segments_median_ratio": 0.7886,
+              "merged_against_unmerged_ratio": 1.0752,
+              "merged_against_unmerged_rounds_slower": 11,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 21.189,
+                "candidate": 22.014,
+                "many": 17.696
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q1: Full table count",
+              "rounds": 16,
+              "round_ratios": [
+                0.7333,
+                0.6613,
+                0.9457,
+                1.1357,
+                0.9416,
+                1.0127,
+                1.0588,
+                1.1135,
+                0.8889,
+                1.0676,
+                0.828,
+                1.1742,
+                0.9574,
+                1.2391,
+                0.929,
+                1.157
+              ],
+              "median_ratio": 0.9851,
+              "rounds_candidate_slower": 8,
+              "baseline_median_ms": 0.152,
+              "candidate_median_ms": 0.157,
+              "baseline_min_ms": 0.105,
+              "candidate_min_ms": 0.115,
+              "many_segments_median_ms": 0.216,
+              "many_segments_median_ratio": 1.4188,
+              "merged_against_unmerged_ratio": 0.7146,
+              "merged_against_unmerged_rounds_slower": 0,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 1.793,
+                "candidate": 0.503,
+                "many": 0.591
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q2: Filtered count",
+              "rounds": 16,
+              "round_ratios": [
+                0.4704,
+                0.5105,
+                0.5106,
+                0.5237,
+                0.5012,
+                0.5087,
+                0.4939,
+                0.5046,
+                0.5,
+                0.5999,
+                0.4895,
+                0.5339,
+                0.5483,
+                0.547,
+                0.5002,
+                0.5296
+              ],
+              "median_ratio": 0.5096,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 3.141,
+              "candidate_median_ms": 1.629,
+              "baseline_min_ms": 2.741,
+              "candidate_min_ms": 1.448,
+              "many_segments_median_ms": 1.562,
+              "many_segments_median_ratio": 0.4983,
+              "merged_against_unmerged_ratio": 1.0236,
+              "merged_against_unmerged_rounds_slower": 11,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 4.131,
+                "candidate": 2.17,
+                "many": 2.274
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q3: Group by status",
+              "rounds": 16,
+              "round_ratios": [
+                0.779,
+                0.909,
+                0.7758,
+                0.7742,
+                0.7684,
+                0.8321,
+                0.7757,
+                0.7884,
+                0.7718,
+                0.8027,
+                0.8226,
+                0.8396,
+                0.7351,
+                0.7831,
+                0.8318,
+                0.8223
+              ],
+              "median_ratio": 0.7857,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 9.391,
+              "candidate_median_ms": 7.433,
+              "baseline_min_ms": 8.239,
+              "candidate_min_ms": 6.757,
+              "many_segments_median_ms": 6.877,
+              "many_segments_median_ratio": 0.7288,
+              "merged_against_unmerged_ratio": 1.0761,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 9.987,
+                "candidate": 7.878,
+                "many": 7.988
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q4: Region × status breakdown",
+              "rounds": 16,
+              "round_ratios": [
+                0.7965,
+                0.8399,
+                0.8128,
+                0.8203,
+                0.8336,
+                0.8223,
+                0.8359,
+                0.8614,
+                0.8206,
+                0.8495,
+                0.8608,
+                0.8498,
+                0.8209,
+                0.8613,
+                0.9232,
+                0.8652
+              ],
+              "median_ratio": 0.8379,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 12.799,
+              "candidate_median_ms": 10.779,
+              "baseline_min_ms": 11.84,
+              "candidate_min_ms": 9.941,
+              "many_segments_median_ms": 10.097,
+              "many_segments_median_ratio": 0.7905,
+              "merged_against_unmerged_ratio": 1.0731,
+              "merged_against_unmerged_rounds_slower": 15,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 14.465,
+                "candidate": 11.661,
+                "many": 10.97
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q5: Monthly revenue (2023)",
+              "rounds": 16,
+              "round_ratios": [
+                0.8196,
+                0.7986,
+                0.7942,
+                0.8098,
+                0.8172,
+                0.7992,
+                0.7836,
+                0.8044,
+                0.7311,
+                0.8489,
+                0.7939,
+                0.7916,
+                0.7772,
+                0.7952,
+                0.7611,
+                0.788
+              ],
+              "median_ratio": 0.7947,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 12.944,
+              "candidate_median_ms": 10.371,
+              "baseline_min_ms": 12.044,
+              "candidate_min_ms": 9.675,
+              "many_segments_median_ms": 6.818,
+              "many_segments_median_ratio": 0.5241,
+              "merged_against_unmerged_ratio": 1.54,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 15.411,
+                "candidate": 10.945,
+                "many": 7.451
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q6: Top 10 spenders",
+              "rounds": 16,
+              "round_ratios": [
+                0.8012,
+                0.8525,
+                0.7739,
+                0.856,
+                0.8002,
+                0.8306,
+                0.8106,
+                0.9478,
+                0.8263,
+                0.8222,
+                0.9397,
+                0.8073,
+                0.8303,
+                0.7691,
+                0.7405,
+                0.8325
+              ],
+              "median_ratio": 0.8243,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 19.28,
+              "candidate_median_ms": 15.858,
+              "baseline_min_ms": 16.418,
+              "candidate_min_ms": 13.93,
+              "many_segments_median_ms": 14.877,
+              "many_segments_median_ratio": 0.7736,
+              "merged_against_unmerged_ratio": 1.0519,
+              "merged_against_unmerged_rounds_slower": 13,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 19.035,
+                "candidate": 15.841,
+                "many": 17.89
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q7: Regional analytics",
+              "rounds": 16,
+              "round_ratios": [
+                0.7754,
+                0.9187,
+                0.8954,
+                0.7798,
+                0.9091,
+                0.9209,
+                0.9011,
+                0.9212,
+                0.8542,
+                0.95,
+                0.9594,
+                0.83,
+                0.9295,
+                0.8931,
+                1.0211,
+                0.7634
+              ],
+              "median_ratio": 0.9051,
+              "rounds_candidate_slower": 1,
+              "baseline_median_ms": 35.569,
+              "candidate_median_ms": 32.185,
+              "baseline_min_ms": 32.365,
+              "candidate_min_ms": 30.6,
+              "many_segments_median_ms": 25.434,
+              "many_segments_median_ratio": 0.7163,
+              "merged_against_unmerged_ratio": 1.2633,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 34.957,
+                "candidate": 38.041,
+                "many": 26.459
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q8: Join users + orders",
+              "rounds": 16,
+              "round_ratios": [
+                0.8378,
+                0.747,
+                0.893,
+                0.811,
+                0.8496,
+                0.7867,
+                0.7376,
+                0.752,
+                0.8791,
+                0.9099,
+                0.8561,
+                0.8486,
+                0.8666,
+                0.8577,
+                0.7754,
+                0.6937
+              ],
+              "median_ratio": 0.8432,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 17.215,
+              "candidate_median_ms": 14.379,
+              "baseline_min_ms": 14.602,
+              "candidate_min_ms": 11.547,
+              "many_segments_median_ms": 13.382,
+              "many_segments_median_ratio": 0.7612,
+              "merged_against_unmerged_ratio": 1.0624,
+              "merged_against_unmerged_rounds_slower": 11,
+              "disk_read_bytes": null,
+              "first_warmup_ms_round_1": {
+                "baseline": 19.006,
+                "candidate": 13.836,
+                "many": 13.927
+              },
+              "slower": false
+            }
+          ],
+          "mixed16": {
+            "baseline": {
+              "qps": [
+                292.9,
+                305.2,
+                315.9
+              ],
+              "errors": 0
+            },
+            "candidate": {
+              "qps": [
+                299.6,
+                341.2,
+                335.8
+              ],
+              "errors": 0
+            },
+            "many": {
+              "qps": [
+                366.4,
+                386.3,
+                377.7
+              ],
+              "errors": 0
+            }
+          },
+          "clickhouse_control_ms": [
+            74.83,
+            66.22,
+            63.99,
+            68.42,
+            65.81,
+            65.89,
+            65.15,
+            65.32,
+            64.44,
+            64.52,
+            67.4,
+            63.59,
+            66.53,
+            68.71,
+            71.39,
+            73.08
+          ],
+          "rounds": [
+            {
+              "round": 1,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.04
+            },
+            {
+              "round": 2,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.04
+            },
+            {
+              "round": 3,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 4,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 5,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.0
+            },
+            {
+              "round": 6,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 7,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.02
+            },
+            {
+              "round": 8,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 9,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 10,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.0
+            },
+            {
+              "round": 11,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 12,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 13,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 14,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 15,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.02
+            },
+            {
+              "round": 16,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            }
+          ],
+          "settle": [
+            {
+              "kind": "settle",
+              "when": "after loading",
+              "settled": true,
+              "segments": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              }
+            },
+            {
+              "kind": "settle",
+              "when": "after the restart",
+              "settled": true,
+              "segments": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              }
+            }
+          ],
+          "idle": [],
+          "steal_pct": {
+            "median": 0.0,
+            "max": 0.49
+          }
+        },
+        {
+          "phase": "B",
+          "what": "The same replicas after 38 idle minutes, no segment count changed since phase A. A first start took no figure: its wire connections, opened before the idle time, had been closed by then. The rounds then ran with new connections on the untouched replicas. disk_warm and disk are the bytes the server's process read from disk during the warmups and the samples: zero in every block.",
+          "raw": "storage-scan-qualification/rel-0.1.8-alternating-b.jsonl",
+          "rule": "slower = median of the per-round ratios above 1.10 and the candidate slower in at least three quarters of the rounds",
+          "queries": [
+            {
+              "protocol": "http",
+              "query": "Q1: Full table count",
+              "rounds": 16,
+              "round_ratios": [
+                1.0304,
+                1.0277,
+                0.9502,
+                1.3647,
+                1.0894,
+                0.8215,
+                1.1037,
+                1.2146,
+                0.9158,
+                0.769,
+                0.8693,
+                0.8389,
+                0.7761,
+                0.822,
+                1.1855,
+                0.8321
+              ],
+              "median_ratio": 0.933,
+              "rounds_candidate_slower": 7,
+              "baseline_median_ms": 0.635,
+              "candidate_median_ms": 0.593,
+              "baseline_min_ms": 0.366,
+              "candidate_min_ms": 0.364,
+              "many_segments_median_ms": 0.699,
+              "many_segments_median_ratio": 1.1084,
+              "merged_against_unmerged_ratio": 0.8313,
+              "merged_against_unmerged_rounds_slower": 3,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 1.683,
+                "candidate": 2.202,
+                "many": 1.781
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q2: Filtered count",
+              "rounds": 16,
+              "round_ratios": [
+                0.5842,
+                0.5892,
+                0.5769,
+                0.6233,
+                0.6578,
+                0.5812,
+                0.6613,
+                0.586,
+                0.6273,
+                0.5252,
+                0.609,
+                0.571,
+                0.6198,
+                0.5531,
+                0.7022,
+                0.6987
+              ],
+              "median_ratio": 0.5991,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 3.922,
+              "candidate_median_ms": 2.373,
+              "baseline_min_ms": 3.28,
+              "candidate_min_ms": 1.942,
+              "many_segments_median_ms": 2.216,
+              "many_segments_median_ratio": 0.5592,
+              "merged_against_unmerged_ratio": 1.0583,
+              "merged_against_unmerged_rounds_slower": 14,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 5.305,
+                "candidate": 3.674,
+                "many": 3.173
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q3: Group by status",
+              "rounds": 16,
+              "round_ratios": [
+                0.8319,
+                0.8434,
+                0.8396,
+                0.7911,
+                0.7904,
+                0.8072,
+                0.8348,
+                0.8376,
+                0.8753,
+                0.8081,
+                0.7521,
+                0.8378,
+                0.8519,
+                0.7861,
+                0.8379,
+                0.7738
+              ],
+              "median_ratio": 0.8333,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 11.775,
+              "candidate_median_ms": 9.569,
+              "baseline_min_ms": 9.598,
+              "candidate_min_ms": 7.967,
+              "many_segments_median_ms": 8.825,
+              "many_segments_median_ratio": 0.7537,
+              "merged_against_unmerged_ratio": 1.07,
+              "merged_against_unmerged_rounds_slower": 15,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 13.674,
+                "candidate": 11.335,
+                "many": 11.015
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q4: Region × status breakdown",
+              "rounds": 16,
+              "round_ratios": [
+                0.8519,
+                0.8225,
+                0.7663,
+                0.876,
+                0.8828,
+                0.8993,
+                0.8724,
+                0.8424,
+                0.8498,
+                0.8333,
+                1.1335,
+                0.8285,
+                0.8891,
+                0.9249,
+                0.7864,
+                0.8027
+              ],
+              "median_ratio": 0.8508,
+              "rounds_candidate_slower": 1,
+              "baseline_median_ms": 15.404,
+              "candidate_median_ms": 13.003,
+              "baseline_min_ms": 13.147,
+              "candidate_min_ms": 11.115,
+              "many_segments_median_ms": 12.402,
+              "many_segments_median_ratio": 0.8018,
+              "merged_against_unmerged_ratio": 1.0821,
+              "merged_against_unmerged_rounds_slower": 12,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 17.776,
+                "candidate": 16.136,
+                "many": 14.818
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q5: Monthly revenue (2023)",
+              "rounds": 16,
+              "round_ratios": [
+                0.8392,
+                0.8315,
+                0.9923,
+                0.8388,
+                0.8238,
+                0.8143,
+                0.7806,
+                0.8933,
+                0.8175,
+                0.8212,
+                0.8543,
+                0.8474,
+                0.7422,
+                0.818,
+                0.8,
+                0.8001
+              ],
+              "median_ratio": 0.8225,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 15.312,
+              "candidate_median_ms": 12.561,
+              "baseline_min_ms": 12.98,
+              "candidate_min_ms": 10.812,
+              "many_segments_median_ms": 8.335,
+              "many_segments_median_ratio": 0.5531,
+              "merged_against_unmerged_ratio": 1.4895,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 16.474,
+                "candidate": 14.753,
+                "many": 10.349
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q6: Top 10 spenders",
+              "rounds": 16,
+              "round_ratios": [
+                0.7806,
+                0.9218,
+                0.8989,
+                0.9563,
+                0.8699,
+                0.9308,
+                0.9854,
+                1.026,
+                0.5896,
+                0.8201,
+                0.9528,
+                0.9868,
+                0.9133,
+                0.7042,
+                0.837,
+                0.9614
+              ],
+              "median_ratio": 0.9176,
+              "rounds_candidate_slower": 1,
+              "baseline_median_ms": 25.011,
+              "candidate_median_ms": 21.358,
+              "baseline_min_ms": 18.556,
+              "candidate_min_ms": 15.309,
+              "many_segments_median_ms": 21.36,
+              "many_segments_median_ratio": 0.8634,
+              "merged_against_unmerged_ratio": 0.9857,
+              "merged_against_unmerged_rounds_slower": 7,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 34.831,
+                "candidate": 29.002,
+                "many": 27.124
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q7: Regional analytics",
+              "rounds": 16,
+              "round_ratios": [
+                0.9416,
+                0.6718,
+                0.9277,
+                0.9571,
+                0.7401,
+                0.9046,
+                0.7164,
+                0.7262,
+                0.9758,
+                0.8009,
+                0.9975,
+                0.7917,
+                0.6526,
+                0.8225,
+                0.7986,
+                0.975
+              ],
+              "median_ratio": 0.8117,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 44.012,
+              "candidate_median_ms": 36.617,
+              "baseline_min_ms": 32.542,
+              "candidate_min_ms": 32.322,
+              "many_segments_median_ms": 27.771,
+              "many_segments_median_ratio": 0.6061,
+              "merged_against_unmerged_ratio": 1.339,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 50.598,
+                "candidate": 37.781,
+                "many": 31.952
+              },
+              "slower": false
+            },
+            {
+              "protocol": "http",
+              "query": "Q8: Join users + orders",
+              "rounds": 16,
+              "round_ratios": [
+                0.9258,
+                0.769,
+                0.8137,
+                0.9303,
+                0.7615,
+                0.7868,
+                0.9775,
+                0.702,
+                0.8685,
+                0.8563,
+                1.0305,
+                0.9815,
+                0.8876,
+                0.9012,
+                0.7596,
+                0.8818
+              ],
+              "median_ratio": 0.8752,
+              "rounds_candidate_slower": 1,
+              "baseline_median_ms": 21.445,
+              "candidate_median_ms": 19.002,
+              "baseline_min_ms": 16.171,
+              "candidate_min_ms": 13.689,
+              "many_segments_median_ms": 17.599,
+              "many_segments_median_ratio": 0.8027,
+              "merged_against_unmerged_ratio": 1.0377,
+              "merged_against_unmerged_rounds_slower": 12,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 24.717,
+                "candidate": 26.75,
+                "many": 20.993
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q1: Full table count",
+              "rounds": 16,
+              "round_ratios": [
+                0.8527,
+                1.0612,
+                0.9862,
+                1.3283,
+                0.9227,
+                1.0579,
+                1.0963,
+                1.0685,
+                0.8581,
+                1.0837,
+                0.8764,
+                1.0778,
+                0.7003,
+                0.9588,
+                0.7338,
+                0.7935
+              ],
+              "median_ratio": 0.9725,
+              "rounds_candidate_slower": 7,
+              "baseline_median_ms": 0.245,
+              "candidate_median_ms": 0.225,
+              "baseline_min_ms": 0.132,
+              "candidate_min_ms": 0.151,
+              "many_segments_median_ms": 0.311,
+              "many_segments_median_ratio": 1.3243,
+              "merged_against_unmerged_ratio": 0.7118,
+              "merged_against_unmerged_rounds_slower": 1,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 1.118,
+                "candidate": 0.726,
+                "many": 0.851
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q2: Filtered count",
+              "rounds": 16,
+              "round_ratios": [
+                0.5297,
+                0.5649,
+                0.525,
+                0.478,
+                0.5597,
+                0.5533,
+                0.581,
+                0.5795,
+                0.5313,
+                0.5263,
+                0.6276,
+                0.5805,
+                0.5661,
+                0.5013,
+                0.5377,
+                0.5599
+              ],
+              "median_ratio": 0.5565,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 3.406,
+              "candidate_median_ms": 1.879,
+              "baseline_min_ms": 2.795,
+              "candidate_min_ms": 1.492,
+              "many_segments_median_ms": 1.774,
+              "many_segments_median_ratio": 0.5043,
+              "merged_against_unmerged_ratio": 1.0623,
+              "merged_against_unmerged_rounds_slower": 12,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 3.895,
+                "candidate": 2.189,
+                "many": 1.943
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q3: Group by status",
+              "rounds": 16,
+              "round_ratios": [
+                0.8472,
+                0.8653,
+                0.7619,
+                0.7138,
+                0.8507,
+                0.8603,
+                0.8233,
+                0.7616,
+                0.838,
+                0.771,
+                0.8239,
+                0.7516,
+                0.758,
+                0.8286,
+                0.7514,
+                0.8427
+              ],
+              "median_ratio": 0.8236,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 10.761,
+              "candidate_median_ms": 8.698,
+              "baseline_min_ms": 8.926,
+              "candidate_min_ms": 7.417,
+              "many_segments_median_ms": 7.976,
+              "many_segments_median_ratio": 0.7432,
+              "merged_against_unmerged_ratio": 1.0682,
+              "merged_against_unmerged_rounds_slower": 15,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 11.418,
+                "candidate": 9.062,
+                "many": 8.064
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q4: Region × status breakdown",
+              "rounds": 16,
+              "round_ratios": [
+                0.8515,
+                0.8455,
+                0.825,
+                0.8227,
+                0.9806,
+                0.9207,
+                0.823,
+                0.7375,
+                0.8899,
+                0.8378,
+                0.7279,
+                0.8374,
+                0.8987,
+                0.9224,
+                0.8581,
+                0.7365
+              ],
+              "median_ratio": 0.8417,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 14.518,
+              "candidate_median_ms": 12.14,
+              "baseline_min_ms": 12.65,
+              "candidate_min_ms": 10.695,
+              "many_segments_median_ms": 11.511,
+              "many_segments_median_ratio": 0.7866,
+              "merged_against_unmerged_ratio": 1.063,
+              "merged_against_unmerged_rounds_slower": 15,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 14.41,
+                "candidate": 12.961,
+                "many": 10.608
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q5: Monthly revenue (2023)",
+              "rounds": 16,
+              "round_ratios": [
+                0.8398,
+                0.8088,
+                0.7975,
+                0.8459,
+                0.8139,
+                0.7809,
+                0.8071,
+                0.853,
+                0.8999,
+                0.771,
+                0.8024,
+                0.8131,
+                0.698,
+                0.8197,
+                0.8196,
+                0.8059
+              ],
+              "median_ratio": 0.8109,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 14.3,
+              "candidate_median_ms": 11.897,
+              "baseline_min_ms": 12.649,
+              "candidate_min_ms": 10.254,
+              "many_segments_median_ms": 7.854,
+              "many_segments_median_ratio": 0.5318,
+              "merged_against_unmerged_ratio": 1.5179,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 14.402,
+                "candidate": 10.624,
+                "many": 8.673
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q6: Top 10 spenders",
+              "rounds": 16,
+              "round_ratios": [
+                0.8253,
+                0.8882,
+                0.8032,
+                0.7648,
+                0.839,
+                0.7328,
+                0.717,
+                0.7992,
+                0.7929,
+                0.7874,
+                0.8105,
+                0.7579,
+                0.8177,
+                0.7946,
+                0.8922,
+                0.9224
+              ],
+              "median_ratio": 0.8012,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 22.302,
+              "candidate_median_ms": 18.163,
+              "baseline_min_ms": 17.329,
+              "candidate_min_ms": 14.691,
+              "many_segments_median_ms": 17.451,
+              "many_segments_median_ratio": 0.7889,
+              "merged_against_unmerged_ratio": 1.0181,
+              "merged_against_unmerged_rounds_slower": 10,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 22.384,
+                "candidate": 17.672,
+                "many": 22.998
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q7: Regional analytics",
+              "rounds": 16,
+              "round_ratios": [
+                0.9586,
+                0.6394,
+                0.7446,
+                0.9961,
+                0.8916,
+                0.9665,
+                0.73,
+                0.7372,
+                0.8709,
+                0.8988,
+                0.7657,
+                0.8032,
+                0.684,
+                0.7353,
+                0.9696,
+                0.7908
+              ],
+              "median_ratio": 0.797,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 45.05,
+              "candidate_median_ms": 36.337,
+              "baseline_min_ms": 32.568,
+              "candidate_min_ms": 31.331,
+              "many_segments_median_ms": 27.044,
+              "many_segments_median_ratio": 0.593,
+              "merged_against_unmerged_ratio": 1.3543,
+              "merged_against_unmerged_rounds_slower": 16,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 35.366,
+                "candidate": 38.175,
+                "many": 27.237
+              },
+              "slower": false
+            },
+            {
+              "protocol": "wire",
+              "query": "Q8: Join users + orders",
+              "rounds": 16,
+              "round_ratios": [
+                0.8904,
+                0.7598,
+                0.882,
+                0.9035,
+                0.8209,
+                0.8457,
+                0.9079,
+                0.8092,
+                0.8313,
+                0.8191,
+                0.9272,
+                0.9975,
+                0.8796,
+                0.7843,
+                0.7755,
+                0.8826
+              ],
+              "median_ratio": 0.8626,
+              "rounds_candidate_slower": 0,
+              "baseline_median_ms": 19.103,
+              "candidate_median_ms": 16.172,
+              "baseline_min_ms": 16.04,
+              "candidate_min_ms": 12.854,
+              "many_segments_median_ms": 15.379,
+              "many_segments_median_ratio": 0.7951,
+              "merged_against_unmerged_ratio": 1.0472,
+              "merged_against_unmerged_rounds_slower": 13,
+              "disk_read_bytes": {
+                "baseline": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "candidate": {
+                  "warmups": 0,
+                  "samples": 0
+                },
+                "many": {
+                  "warmups": 0,
+                  "samples": 0
+                }
+              },
+              "first_warmup_ms_round_1": {
+                "baseline": 17.715,
+                "candidate": 15.233,
+                "many": 16.128
+              },
+              "slower": false
+            }
+          ],
+          "mixed16": {
+            "baseline": {
+              "qps": [
+                266.4,
+                272.7,
+                261.3
+              ],
+              "errors": 0
+            },
+            "candidate": {
+              "qps": [
+                263.1,
+                290.9,
+                278.6
+              ],
+              "errors": 0
+            },
+            "many": {
+              "qps": [
+                330.9,
+                344,
+                304.6
+              ],
+              "errors": 0
+            }
+          },
+          "clickhouse_control_ms": [
+            70.3,
+            77.51,
+            70.87,
+            66.92,
+            68.24,
+            68.7,
+            80.59,
+            75.44,
+            68.77,
+            73.47,
+            78.04,
+            75.41,
+            70.3,
+            79.49,
+            75.75,
+            70.86
+          ],
+          "rounds": [
+            {
+              "round": 1,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 2,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.03
+            },
+            {
+              "round": 3,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 4,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.02
+            },
+            {
+              "round": 5,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 6,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            },
+            {
+              "round": 7,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.0
+            },
+            {
+              "round": 8,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.03
+            },
+            {
+              "round": 9,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.0
+            },
+            {
+              "round": 10,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.0
+            },
+            {
+              "round": 11,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.02
+            },
+            {
+              "round": 12,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.09
+            },
+            {
+              "round": 13,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.04
+            },
+            {
+              "round": 14,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.05
+            },
+            {
+              "round": 15,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.02
+            },
+            {
+              "round": 16,
+              "segments_before": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "segments_after": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              },
+              "steal_pct": 0.01
+            }
+          ],
+          "settle": [
+            {
+              "kind": "settle",
+              "when": "after the idle time",
+              "settled": true,
+              "segments": {
+                "baseline": 74,
+                "candidate": 107,
+                "many": 200
+              }
+            }
+          ],
+          "idle": [],
+          "steal_pct": {
+            "median": 0.0,
+            "max": 1.69
+          }
+        }
       ]
     },
     "regressions": [],
-    "slower_within_host_noise": [],
-    "baseline_report": "storage-scan-qualification/rel-0.1.7-eight-query-baseline.json",
-    "candidate_report": "storage-scan-qualification/rel-0.1.7-eight-query-candidate.json",
-    "background": "No unrelated containers. The host had finished restoring its disk before these runs; see the host-load samples.",
     "status": "PASS",
-    "interpretation": "Every candidate run is faster than every baseline run on every query: pooled engine-track medians fall 76.7% to 92.0%, far beyond the same-build run-to-run spread (11.3% baseline, 9.2% candidate). The 0.1.6 study's Q8 and Q1 regressions are gone. Memo-track pooled medians fall 64% to 81%."
+    "interpretation": "The two pairs contradict each other. First pair (candidate first): 0.1.8 slower on six of eight memo-disabled queries over HTTP, +15% to +130%, with ClickHouse 15% to 73% slower in the same run and the fact table merged to 107 segments. Second pair (baseline first): 0.1.8 faster on all eight, the fact table still at 197 segments. The cause of the slow first candidate run was not found. The alternating measurement, both builds side by side after their merges, decides by the rule fixed before it: 0.1.8 is slower on no query over HTTP or wire. Its merged layout costs Q5 about 1.5x and Q7 1.25-1.35x against the unmerged layout of the same build."
   },
   "tpch": {
     "status": "PASS",
@@ -553,100 +3055,96 @@
       "lineitem": 6000749
     },
     "binary_sha256": {
-      "baseline": "32438504013f4b688b1e54fbf2f718b27c9e0686b5c6a4176b01254fd4db2d9f",
-      "candidate": "4d977aaeb2f598e03ce2dd2df8519682e298aff37198c0d8005c558a2fe4b2bd"
+      "baseline": "2baa0d79e4e3f9cf341a42e95149e66c54af32bf6bd82ec1cb8529fe0b60a57e",
+      "candidate": "b26c8410a5eff1b79ad46131385654fecce86fc0337b8feeeb8ec9c540b1a2e7"
     },
     "queries": [
       {
         "query": "q01-pricing-summary",
         "samples_ms": {
           "baseline": [
-            2950,
-            3103,
-            2993
+            4064,
+            3934,
+            3716
           ],
           "candidate": [
-            3016,
-            3366,
-            2781
+            316,
+            309,
+            117
           ]
         },
-        "baseline_median_ms": 2993,
-        "candidate_median_ms": 3016,
-        "median_speedup": 0.9924
+        "baseline_median_ms": 3934,
+        "candidate_median_ms": 309,
+        "median_speedup": 12.7314
       },
       {
         "query": "q03-shipping-priority",
         "samples_ms": {
           "baseline": [
-            131,
-            153,
-            136
+            99,
+            174,
+            94
           ],
           "candidate": [
-            75,
-            64,
-            62
+            144,
+            83,
+            68
           ]
         },
-        "baseline_median_ms": 136,
-        "candidate_median_ms": 64,
-        "median_speedup": 2.125
+        "baseline_median_ms": 99,
+        "candidate_median_ms": 83,
+        "median_speedup": 1.1928
       },
       {
         "query": "q05-local-supplier-volume",
         "samples_ms": {
           "baseline": [
-            215,
-            291,
-            238
+            199,
+            213,
+            202
           ],
           "candidate": [
-            148,
-            131,
-            115
+            291,
+            157,
+            184
           ]
         },
-        "baseline_median_ms": 238,
-        "candidate_median_ms": 131,
-        "median_speedup": 1.8168
+        "baseline_median_ms": 202,
+        "candidate_median_ms": 184,
+        "median_speedup": 1.0978
       },
       {
         "query": "q10-returned-item-reporting",
         "samples_ms": {
           "baseline": [
-            244,
-            289,
-            272
+            391,
+            276,
+            241
           ],
           "candidate": [
-            184,
-            187,
-            155
+            273,
+            203,
+            251
           ]
         },
-        "baseline_median_ms": 272,
-        "candidate_median_ms": 184,
-        "median_speedup": 1.4783
+        "baseline_median_ms": 276,
+        "candidate_median_ms": 251,
+        "median_speedup": 1.0996
       }
     ],
-    "placement": "native process on the measurement host; the MySQL source ran in a container on the same host; each arm ran its own tree's harness (identical sources)",
-    "buffer_pool": "Raised to 4 GiB by a watcher outside the repository once the final server answered over TCP, while it counted no line-item rows, and read back at 4 GiB until the container was removed after the queries, in every pass.",
-    "discarded_runs": [
-      {
-        "reason": "A first baseline attempt failed before measuring: the docker daemon could not create the MySQL container (it still wrote through the host's retired disk mount). The daemon was restarted and the pass started again."
-      }
-    ],
+    "placement": "native process on the measurement host; the MySQL source ran in a container on the same host; both arms ran the candidate tree's harness, whose seeder is newer than the baseline's and writes the same rows",
+    "buffer_pool": "Raised to 4 GiB by a watcher outside the repository once the final server answered over TCP, while it counted no line-item rows, and read back at 4 GiB about 25 seconds later, before the queries, in every pass.",
+    "discarded_runs": [],
     "raw_reports": [
-      "storage-scan-qualification/rel-0.1.7-tpch-baseline-1.json",
-      "storage-scan-qualification/rel-0.1.7-tpch-candidate-1.json",
-      "storage-scan-qualification/rel-0.1.7-tpch-baseline-2.json",
-      "storage-scan-qualification/rel-0.1.7-tpch-candidate-2.json",
-      "storage-scan-qualification/rel-0.1.7-tpch-baseline-3.json",
-      "storage-scan-qualification/rel-0.1.7-tpch-candidate-3.json"
+      "storage-scan-qualification/rel-0.1.8-tpch-baseline-1.json",
+      "storage-scan-qualification/rel-0.1.8-tpch-baseline-2.json",
+      "storage-scan-qualification/rel-0.1.8-tpch-baseline-3.json",
+      "storage-scan-qualification/rel-0.1.8-tpch-candidate-1.json",
+      "storage-scan-qualification/rel-0.1.8-tpch-candidate-2.json",
+      "storage-scan-qualification/rel-0.1.8-tpch-candidate-3.json"
     ],
     "mysql_version": "8.4.11",
-    "interpretation": "All 24 comparisons byte-exact. q03 2.13x, q05 1.82x, q10 1.48x faster; q01 unchanged (candidate median +0.8%, inside both arms' spread)."
+    "interpretation": "All 24 comparisons byte-exact. q01 12.7x faster in the median and faster in every pass. q03, q05 and q10 have lower medians (1.10-1.19x) but overlapping samples; no change is claimed for them."
   },
   "uniform_probe": {
     "status": "PASS",
@@ -655,432 +3153,1405 @@
     "measured_iterations": 7,
     "settled_memo_disabled": true,
     "fixture_segments": 20,
-    "fixture_format": 6,
+    "fixture_format": 7,
+    "fixture_bytes": 86117771,
     "cases": [
       {
         "probe": "scan",
         "case": "narrow-last",
         "baseline": {
-          "median_ms": 37.873,
-          "min_ms": 37.808,
+          "median_ms": 14.893,
+          "min_ms": 14.457,
           "result_or_decoded": 1221
         },
         "candidate": {
-          "median_ms": 11.255,
-          "min_ms": 11.192,
+          "median_ms": 14.94,
+          "min_ms": 14.646,
           "result_or_decoded": 1221
         },
-        "median_speedup": 3.365
+        "median_speedup": 0.9969
       },
       {
         "probe": "scan",
         "case": "wide",
         "baseline": {
-          "median_ms": 1343.769,
-          "min_ms": 1332.461,
+          "median_ms": 1079.145,
+          "min_ms": 1052.834,
           "result_or_decoded": 29304
         },
         "candidate": {
-          "median_ms": 698.305,
-          "min_ms": 694.542,
+          "median_ms": 292.129,
+          "min_ms": 282.318,
           "result_or_decoded": 29304
         },
-        "median_speedup": 1.9243
+        "median_speedup": 3.6941
       },
       {
         "probe": "scan",
         "case": "text-all",
         "baseline": {
-          "median_ms": 23.136,
-          "min_ms": 23.007,
+          "median_ms": 14.067,
+          "min_ms": 13.887,
           "result_or_decoded": 1221
         },
         "candidate": {
-          "median_ms": 10.166,
-          "min_ms": 9.968,
+          "median_ms": 9.773,
+          "min_ms": 9.65,
           "result_or_decoded": 1221
         },
-        "median_speedup": 2.2758
+        "median_speedup": 1.4394
       },
       {
         "probe": "scan",
         "case": "text-selective",
         "baseline": {
-          "median_ms": 22.963,
-          "min_ms": 22.92,
+          "median_ms": 14.074,
+          "min_ms": 13.832,
           "result_or_decoded": 1221
         },
         "candidate": {
-          "median_ms": 10.325,
-          "min_ms": 10.107,
+          "median_ms": 10.588,
+          "min_ms": 9.696,
           "result_or_decoded": 1221
         },
-        "median_speedup": 2.224
+        "median_speedup": 1.3292
       },
       {
         "probe": "scan",
         "case": "mixed-selective",
         "baseline": {
-          "median_ms": 119.28,
-          "min_ms": 118.62,
-          "result_or_decoded": 3663
-        },
-        "candidate": {
-          "median_ms": 62.896,
-          "min_ms": 62.473,
+          "median_ms": 83.845,
+          "min_ms": 81.871,
           "result_or_decoded": 2442
         },
-        "median_speedup": 1.8965
+        "candidate": {
+          "median_ms": 80.567,
+          "min_ms": 77.622,
+          "result_or_decoded": 2442
+        },
+        "median_speedup": 1.0407
       },
       {
         "probe": "query",
         "case": "numeric-filter",
         "baseline": {
-          "median_ms": 20.228,
-          "min_ms": 19.184,
+          "median_ms": 3.241,
+          "min_ms": 3.189,
           "result_or_decoded": 19956522
         },
         "candidate": {
-          "median_ms": 2.356,
-          "min_ms": 2.318,
+          "median_ms": 2.856,
+          "min_ms": 2.675,
           "result_or_decoded": 19956522
         },
-        "median_speedup": 8.5857
+        "median_speedup": 1.1348
       },
       {
         "probe": "query",
         "case": "text-filter",
         "baseline": {
-          "median_ms": 18.346,
-          "min_ms": 17.747,
+          "median_ms": 2.592,
+          "min_ms": 2.401,
           "result_or_decoded": 2500000
         },
         "candidate": {
-          "median_ms": 1.619,
-          "min_ms": 1.489,
+          "median_ms": 1.87,
+          "min_ms": 1.732,
           "result_or_decoded": 2500000
         },
-        "median_speedup": 11.3317
+        "median_speedup": 1.3861
       },
       {
         "probe": "query",
         "case": "text-all",
         "baseline": {
-          "median_ms": 25.0,
-          "min_ms": 24.781,
+          "median_ms": 3.109,
+          "min_ms": 2.921,
           "result_or_decoded": 20000000
         },
         "candidate": {
-          "median_ms": 1.849,
-          "min_ms": 1.758,
+          "median_ms": 2.204,
+          "min_ms": 2.142,
           "result_or_decoded": 20000000
         },
-        "median_speedup": 13.5208
+        "median_speedup": 1.4106
       },
       {
         "probe": "query",
         "case": "wide-expression",
         "baseline": {
-          "median_ms": 12863.205,
-          "min_ms": 12802.667,
+          "median_ms": 11123.254,
+          "min_ms": 10965.588,
           "result_or_decoded": 55200000460000000
         },
         "candidate": {
-          "median_ms": 8506.138,
-          "min_ms": 8456.33,
+          "median_ms": 11454.327,
+          "min_ms": 11108.294,
           "result_or_decoded": 55200000460000000
         },
-        "median_speedup": 1.5122
+        "median_speedup": 0.9711
       }
     ],
-    "of_record": "quiet-host repeat (both arms, baseline first)",
+    "of_record": "the repeat (both arms, baseline first)",
     "first_round": {
       "cases": [
         {
           "probe": "scan",
           "case": "narrow-last",
           "baseline": {
-            "median_ms": 42.804,
-            "min_ms": 39.009,
+            "median_ms": 15.804,
+            "min_ms": 14.998,
             "result_or_decoded": 1221
           },
           "candidate": {
-            "median_ms": 11.642,
-            "min_ms": 11.55,
+            "median_ms": 15.149,
+            "min_ms": 15.066,
             "result_or_decoded": 1221
           },
-          "median_speedup": 3.6767
+          "median_speedup": 1.0432
         },
         {
           "probe": "scan",
           "case": "wide",
           "baseline": {
-            "median_ms": 1598.111,
-            "min_ms": 1579.299,
+            "median_ms": 1004.366,
+            "min_ms": 991.333,
             "result_or_decoded": 29304
           },
           "candidate": {
-            "median_ms": 698.916,
-            "min_ms": 687.502,
+            "median_ms": 354.039,
+            "min_ms": 320.861,
             "result_or_decoded": 29304
           },
-          "median_speedup": 2.2866
+          "median_speedup": 2.8369
         },
         {
           "probe": "scan",
           "case": "text-all",
           "baseline": {
-            "median_ms": 25.396,
-            "min_ms": 25.228,
+            "median_ms": 13.568,
+            "min_ms": 13.494,
             "result_or_decoded": 1221
           },
           "candidate": {
-            "median_ms": 10.078,
-            "min_ms": 9.935,
+            "median_ms": 12.536,
+            "min_ms": 10.477,
             "result_or_decoded": 1221
           },
-          "median_speedup": 2.5199
+          "median_speedup": 1.0823
         },
         {
           "probe": "scan",
           "case": "text-selective",
           "baseline": {
-            "median_ms": 24.075,
-            "min_ms": 23.991,
+            "median_ms": 13.907,
+            "min_ms": 13.859,
             "result_or_decoded": 1221
           },
           "candidate": {
-            "median_ms": 9.925,
-            "min_ms": 9.86,
+            "median_ms": 11.112,
+            "min_ms": 10.514,
             "result_or_decoded": 1221
           },
-          "median_speedup": 2.4257
+          "median_speedup": 1.2515
         },
         {
           "probe": "scan",
           "case": "mixed-selective",
           "baseline": {
-            "median_ms": 134.167,
-            "min_ms": 133.87,
-            "result_or_decoded": 3663
-          },
-          "candidate": {
-            "median_ms": 61.819,
-            "min_ms": 61.711,
+            "median_ms": 81.5,
+            "min_ms": 80.074,
             "result_or_decoded": 2442
           },
-          "median_speedup": 2.1703
+          "candidate": {
+            "median_ms": 90.673,
+            "min_ms": 83.88,
+            "result_or_decoded": 2442
+          },
+          "median_speedup": 0.8988
         },
         {
           "probe": "query",
           "case": "numeric-filter",
           "baseline": {
-            "median_ms": 19.446,
-            "min_ms": 17.906,
+            "median_ms": 3.486,
+            "min_ms": 3.281,
             "result_or_decoded": 19956522
           },
           "candidate": {
-            "median_ms": 1.991,
-            "min_ms": 1.897,
+            "median_ms": 3.426,
+            "min_ms": 3.256,
             "result_or_decoded": 19956522
           },
-          "median_speedup": 9.767
+          "median_speedup": 1.0175
         },
         {
           "probe": "query",
           "case": "text-filter",
           "baseline": {
-            "median_ms": 21.83,
-            "min_ms": 20.839,
+            "median_ms": 2.397,
+            "min_ms": 2.345,
             "result_or_decoded": 2500000
           },
           "candidate": {
-            "median_ms": 1.582,
-            "min_ms": 1.501,
+            "median_ms": 1.803,
+            "min_ms": 1.726,
             "result_or_decoded": 2500000
           },
-          "median_speedup": 13.799
+          "median_speedup": 1.3295
         },
         {
           "probe": "query",
           "case": "text-all",
           "baseline": {
-            "median_ms": 32.253,
-            "min_ms": 29.674,
+            "median_ms": 2.951,
+            "min_ms": 2.873,
             "result_or_decoded": 20000000
           },
           "candidate": {
-            "median_ms": 1.798,
-            "min_ms": 1.678,
+            "median_ms": 2.294,
+            "min_ms": 2.147,
             "result_or_decoded": 20000000
           },
-          "median_speedup": 17.9383
+          "median_speedup": 1.2864
         },
         {
           "probe": "query",
           "case": "wide-expression",
           "baseline": {
-            "median_ms": 12722.409,
-            "min_ms": 12678.551,
+            "median_ms": 12436.675,
+            "min_ms": 11369.567,
             "result_or_decoded": 55200000460000000
           },
           "candidate": {
-            "median_ms": 8523.288,
-            "min_ms": 8443.144,
+            "median_ms": 12791.073,
+            "min_ms": 11508.158,
             "result_or_decoded": 55200000460000000
           },
-          "median_speedup": 1.4927
+          "median_speedup": 0.9723
         }
       ],
-      "note": "Baseline ran while the host was still restoring its disk (host agents busy on one to four logical CPUs); its wide scan read 1,598 ms against 1,344 ms in the repeat. Not claimed."
+      "note": "Same order, same host, both arms. mixed-selective was 11% slower in the candidate's median in this round and 4% faster in the repeat; wide-expression 2.8% slower here and 3.0% in the repeat."
     },
     "binary_sha256": {
       "baseline": {
-        "pintail": "32438504013f4b688b1e54fbf2f718b27c9e0686b5c6a4176b01254fd4db2d9f",
-        "storage_adversarial_probe": "b361edd0069746f9a207ba5adaf068d57729336ff633e93d6980be9f64b70129",
-        "storage_scan_probe": "7196c0df95d8a0b856976e316653327689034ec82845a832c983179f07a0818a",
-        "storage_query_probe": "bea6e4c7f40dd3728c880322d80d6a558f188eb6d2536ba1dc22f8af95dfb22a"
+        "pintail": "2baa0d79e4e3f9cf341a42e95149e66c54af32bf6bd82ec1cb8529fe0b60a57e",
+        "storage_adversarial_probe": "fb6d5528c6206b7f0af5641f675048af1efacfefbc2ffbbd55311baf4b5a0107",
+        "storage_query_probe": "bcf78e04e0593a6c90ca72290d4d88aba6d753cf6cae960b85cb3b7722eb51a1",
+        "storage_scan_probe": "0e3e801c05697a2cb85584b05d58e4e4d09606e036471aa6d8e6ded8d8262ed1"
       },
       "candidate": {
-        "pintail": "4d977aaeb2f598e03ce2dd2df8519682e298aff37198c0d8005c558a2fe4b2bd",
-        "storage_adversarial_probe": "28ceaa6e59443e11d32a44f941037e730b906c24e45dc6a163c3e3ba78e642a3",
-        "storage_scan_probe": "1f92eeb5a4d8ca12b2767438f8e5140af274add0a3c4e2b6f15edf19c5467784",
-        "storage_query_probe": "dbdc0da55875ce5b67711086ca439668ded1d6b9febe7d4cce8ba2b54ac54369"
+        "pintail": "b26c8410a5eff1b79ad46131385654fecce86fc0337b8feeeb8ec9c540b1a2e7",
+        "storage_adversarial_probe": "1201ada771c35ed0f77a09666a6a98c29ac0d628681e142baebb7b24cb0609ba",
+        "storage_query_probe": "e8fd6f72b1dffe9f31db11e2695d6d16e290348ff4b3dfb637e04894e5cb873b",
+        "storage_scan_probe": "6b4550d67d31ff7cededdbd0d9a3fa4996a5251ad883c5f38210980bbd562625"
       }
     },
-    "interpretation": "Every case faster in 0.1.7, median and minimum: scans 1.90-3.37x, the three count queries 8.6-13.5x, wide arithmetic 1.51x. mixed-selective decodes one column fewer (3,663 -> 2,442 blocks). The 0.1.6 dense-text-scan regression is gone. Not attributed to a commit."
+    "interpretation": "Wide scan 2.8-3.7x faster, dense text scans 1.1-1.4x, text counts 1.3-1.4x, narrow-last unchanged. wide-expression is 3% slower on the median in both rounds, inside the 12% by which one unchanged build differs between the rounds. mixed-selective changes direction between the rounds; no change is claimed. Decoded blocks are identical. Not attributed to a commit."
   },
   "host_observation": {
-    "host_type": "16-vCPU cloud host (AMD Ryzen 9 9950X), 31 GiB RAM, /dev/kvm present, local docker daemon",
+    "host_type": "16-vCPU cloud host (AMD EPYC), 31 GiB RAM, /dev/kvm present, local docker daemon",
     "logical_cpus": 16,
     "ram_gib": 31,
     "kvm_present": true,
     "comparable_with_previous_requalification": false,
-    "note": "0.1.6 ran on 8-vCPU hosts; compare arms only within this requalification. Every workload of this study ran on this one host, sequentially.",
+    "note": "The 0.1.7 study ran on an AMD Ryzen 9 9950X host; compare arms only within this requalification. The probes, the TPC-H passes and every 20M measurement ran on this host, one after another.",
     "hosts": [
-      "one host for probes, TPC-H, the 20M pair and the format-7 supplement"
+      "one host for the probes, TPC-H, both 20M pairs and the alternating measurement"
     ],
     "unrelated_containers": 0,
-    "unexpected_high_cpu_processes": [
-      "The host was still restoring its disk during the first probes; its management and disk-restore agents kept one to four logical CPUs busy at times during the baseline adversarial and scan probes. The uniform probes were repeated on the quiet host for that reason."
-    ],
+    "unexpected_high_cpu_processes": [],
     "scope": "Includes this study's own builds, seeding, snapshots and harness containers; busy-CPU figures are whole-host, not background-only.",
-    "raw_report": "storage-scan-qualification/rel-0.1.7-host-load.json"
+    "raw_report": "storage-scan-qualification/rel-0.1.8-host-load.json"
   },
   "artifacts": {
     "raw_directory": "storage-scan-qualification/",
-    "raw_prefix": "rel-0.1.7-"
-  },
-  "format7_supplement": {
-    "description": "The candidate seeded both fixtures itself (segment format 7, manifest version 4) and ran its own probes on them.",
-    "adversarial": {
-      "cases": [
-        {
-          "case": 0,
-          "fixture_rows": 20000000,
-          "selected": 632501,
-          "decoded": 1221,
-          "pruned": 3648
-        },
-        {
-          "case": 1,
-          "fixture_rows": 20000000,
-          "selected": 632501,
-          "decoded": 1452,
-          "pruned": 18024
-        },
-        {
-          "case": 2,
-          "fixture_rows": 20000000,
-          "selected": 822359,
-          "decoded": 4884,
-          "pruned": 14592
-        },
-        {
-          "case": 3,
-          "fixture_rows": 20000000,
-          "selected": 0,
-          "decoded": 1221,
-          "pruned": 18255
-        }
-      ],
-      "answer_digests_identical": true,
-      "segment_bytes": 1501693860,
-      "change_vs_format6_pct": -0.66
-    },
-    "uniform_fixture_bytes": {
-      "format6": 153845369,
-      "format7": 86117771,
-      "change_pct": -44.02
-    },
-    "baseline_opens_format7": false,
-    "baseline_error": "CorruptManifest { offset: 6, reason: \"unsupported format version\" }",
-    "candidate_format6_vs_format7_median_ms": {
-      "scan_wide": {
-        "format6": [
-          698.305,
-          730.385
-        ],
-        "format7": [
-          832.081,
-          781.918
-        ]
-      },
-      "scan_text_all": {
-        "format6": [
-          10.166,
-          9.956
-        ],
-        "format7": [
-          10.469,
-          10.372
-        ]
-      },
-      "scan_mixed_selective": {
-        "format6": [
-          62.896,
-          62.688
-        ],
-        "format7": [
-          62.946,
-          63.305
-        ]
-      },
-      "scan_narrow_last": {
-        "format6": [
-          11.255,
-          11.893
-        ],
-        "format7": [
-          11.576,
-          11.611
-        ]
-      },
-      "query_text_all": {
-        "format6": [
-          1.798,
-          1.849
-        ],
-        "format7": [
-          2.102,
-          2.141
-        ]
-      },
-      "query_wide_expression": {
-        "format6": [
-          8523.288,
-          8506.138
-        ],
-        "format7": [
-          9066.196,
-          9234.082
-        ]
-      }
-    },
-    "interpretation": "Reading format 7 is slower than format 6 for wide projections: wide scan +7% to +19%, wide arithmetic +6% to +9%, the text-all count +14% to +19% (about 0.3 ms). Not attributed. Still 1.6-1.7x (wide scan) and 1.39-1.42x (wide arithmetic) faster than v0.1.6 on format 6.",
-    "raw_prefix": "storage-scan-qualification/rel-0.1.7-format7-"
+    "raw_prefix": "rel-0.1.8-"
   },
   "previous_requalifications": {
+    "0.1.7": {
+      "baseline": "596a934c5bfef63de4acad1e46806e152e79ecca",
+      "candidate": "938dd95a1d0f8f7ae56775e098fea8950c372f97",
+      "requalification": {
+        "kind": "release requalification: previous stable release (baseline) against the 0.1.7 release tree (candidate)",
+        "baseline_tag": "v0.1.6",
+        "baseline_tag_object": "2e0939feec665b49ad3bdf0714916a1b0e63adb1",
+        "candidate_release": "0.1.7",
+        "note": "Both releases contain the Q05 join change and the storage-scan change this evidence originally qualified; the pair measures every other engine change between the two releases, including segment format 7, positioned block reads behind one block cache, vector decoding kernels, and decoding a filter column that is also projected only once."
+      },
+      "fixture": {
+        "rows": 20000000,
+        "batch_rows": 524288,
+        "predicate": "One clustered matching block per 32 blocks, plus sparse scan-boundary matches; one all-null block per 32 and scattered nulls every 97 rows.",
+        "projected_nulls": "Binary every 13 rows; variable-width text every 17 rows.",
+        "opaque_payload_bytes_per_nonnull_row": 64,
+        "generator": "Deterministic xorshift/multiply sequence, eight words per row.",
+        "segments": 39,
+        "segment_bytes": 1511607179,
+        "note": "Same generator and parameters as the original study. segment_bytes is the whole fixture directory (39 segments, manifest, WAL); identical file list and sizes before and after the candidate opened it, so nothing was rewritten. 2,439,848 bytes more than the 0.1.6 study's copy, which v0.1.5 wrote in segment format 4.",
+        "seeded_by": "v0.1.6 (segment format 6)"
+      },
+      "probe_sources": {
+        "baseline": "storage_adversarial_probe, storage_scan_probe and storage_query_probe as they exist at v0.1.6.",
+        "candidate": "The same three examples as they exist in the candidate tree; the sources are identical between the two releases."
+      },
+      "comparison": {
+        "all_answer_files_byte_identical": true,
+        "both_arms_checked_against_independent_expected_rows": true,
+        "digests_match_original_study": true,
+        "cases": [
+          {
+            "name": "clustered-text-only",
+            "baseline": {
+              "case": 0,
+              "fixture_rows": 20000000,
+              "selected": 632501,
+              "decoded": 1221,
+              "pruned": 3648
+            },
+            "candidate": {
+              "case": 0,
+              "fixture_rows": 20000000,
+              "selected": 632501,
+              "decoded": 1221,
+              "pruned": 3648
+            },
+            "sha256": "fdb2ecca57e49172840d2cfc4edf7d4ede0bff411aaa0c2a4b44b55b0a0f83b2"
+          },
+          {
+            "name": "clustered-reordered-projection",
+            "baseline": {
+              "case": 1,
+              "fixture_rows": 20000000,
+              "selected": 632501,
+              "decoded": 1529,
+              "pruned": 22816
+            },
+            "candidate": {
+              "case": 1,
+              "fixture_rows": 20000000,
+              "selected": 632501,
+              "decoded": 1452,
+              "pruned": 18024
+            },
+            "sha256": "fca0f18f251aa29b5d6ba76b877023467e2fb636f251f49e9aaf48aa00df1bb9"
+          },
+          {
+            "name": "null-predicate",
+            "baseline": {
+              "case": 2,
+              "fixture_rows": 20000000,
+              "selected": 822359,
+              "decoded": 6105,
+              "pruned": 18240
+            },
+            "candidate": {
+              "case": 2,
+              "fixture_rows": 20000000,
+              "selected": 822359,
+              "decoded": 4884,
+              "pruned": 14592
+            },
+            "sha256": "f5ded31acc293ad4276119716ef059425bdcf5adc8517be105d1ee6d7f681740"
+          },
+          {
+            "name": "no-match",
+            "baseline": {
+              "case": 3,
+              "fixture_rows": 20000000,
+              "selected": 0,
+              "decoded": 1221,
+              "pruned": 23124
+            },
+            "candidate": {
+              "case": 3,
+              "fixture_rows": 20000000,
+              "selected": 0,
+              "decoded": 1221,
+              "pruned": 18255
+            },
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        ],
+        "counter_note": "The candidate decodes the predicate column once when it is also projected (cases 1 and 2: one output column fewer, 77 and 1,221 blocks), and its pruned counter no longer counts that column; answers are unchanged.",
+        "binary_sha256": {
+          "baseline": "b361edd0069746f9a207ba5adaf068d57729336ff633e93d6980be9f64b70129",
+          "candidate": "28ceaa6e59443e11d32a44f941037e730b906c24e45dc6a163c3e3ba78e642a3"
+        }
+      },
+      "rc": {
+        "status": "PASS",
+        "run": "release chain validation for 0.1.7",
+        "head": "d9c6210c6c3c46fe09ef5e1488e0941a371d1ad8",
+        "engine_identical_to_candidate": true,
+        "oracle_queries": 2586,
+        "oracle_source": "MySQL 8.4.11",
+        "e2e_84": {
+          "passed": 7061,
+          "failed": 0,
+          "skipped": 49,
+          "warned": 6
+        },
+        "e2e_80": {
+          "passed": 7061,
+          "failed": 0,
+          "skipped": 49,
+          "warned": 6
+        },
+        "note": "Banked by the release chain, not re-run here. Commits between that HEAD and the candidate change no engine crate and no benchmark harness source."
+      },
+      "eight_query_benchmark": {
+        "rows": {
+          "users": 100000,
+          "products": 10000,
+          "orders": 20000000
+        },
+        "baseline_checkout": "596a934c",
+        "candidate_checkout": "938dd95a",
+        "host_fingerprint": "4b800c7c08ffd65d246173f6ec8763885c7d32ee19942b1e8a4eaab39c66d299",
+        "logical_cpus": 16,
+        "ram_gib": 31,
+        "placement": "container on the docker host, --cpus=8 --memory=8g (same as MySQL/ClickHouse), 4 GiB per-query memory ceiling",
+        "iterations": "warm: 2 warmup + 15 measured; cold: 5 distinct memo-cold variants",
+        "mysql_reference": {
+          "note": "Neither tree's banked MySQL reference matched this host; every run measured its own from a clean checkout. Only Pintail samples are compared."
+        },
+        "baseline_engine_fingerprint": "672a25fb926f4a80e8ca130b26c6b426f29d780f8489761bdefb148f7cc963be",
+        "candidate_engine_fingerprint": "4861e648b9bfe83f8aae56847f6f13a5cfc8ebb6e23951bcdd13aa98daa7d030",
+        "runs_in_order": [
+          {
+            "arm": "baseline",
+            "report": "storage-scan-qualification/rel-0.1.7-eight-query-baseline.json",
+            "generated_at": "2026-10-03T08:51:31.679Z",
+            "clean_checkout": true
+          },
+          {
+            "arm": "candidate",
+            "report": "storage-scan-qualification/rel-0.1.7-eight-query-candidate.json",
+            "generated_at": "2026-10-03T09:07:24.458Z",
+            "clean_checkout": true
+          },
+          {
+            "arm": "candidate",
+            "report": "storage-scan-qualification/rel-0.1.7-eight-query-candidate-repeat.json",
+            "generated_at": "2026-10-03T09:21:04.374Z",
+            "clean_checkout": true
+          },
+          {
+            "arm": "baseline",
+            "report": "storage-scan-qualification/rel-0.1.7-eight-query-baseline-repeat.json",
+            "generated_at": "2026-10-03T09:35:39.137Z",
+            "clean_checkout": true
+          }
+        ],
+        "baseline_gate": {
+          "scope": "memo-dashboard latency, not raw engine speed",
+          "requiredSpeedup": 50,
+          "enforced": true,
+          "passed": true,
+          "resultMismatches": []
+        },
+        "candidate_gate": {
+          "scope": "memo-dashboard latency, not raw engine speed",
+          "requiredSpeedup": 50,
+          "enforced": true,
+          "passed": true,
+          "resultMismatches": []
+        },
+        "all_gates_passed_all_runs": true,
+        "all_answers_exact": true,
+        "concurrency_errors_both_engines_all_runs": 0,
+        "comparisons": {
+          "engineQueries": [
+            {
+              "query": "Q1: Full table count",
+              "baseline_median_ms": 1.49,
+              "candidate_median_ms": 0.33,
+              "baseline_min_ms": 1.41,
+              "candidate_min_ms": 0.28,
+              "median_speedup": 4.5152,
+              "minimum_speedup": 5.0357,
+              "median_change_pct": -77.85,
+              "minimum_change_pct": -80.14
+            },
+            {
+              "query": "Q2: Filtered count",
+              "baseline_median_ms": 28.48,
+              "candidate_median_ms": 2.88,
+              "baseline_min_ms": 26.83,
+              "candidate_min_ms": 2.54,
+              "median_speedup": 9.8889,
+              "minimum_speedup": 10.563,
+              "median_change_pct": -89.89,
+              "minimum_change_pct": -90.53
+            },
+            {
+              "query": "Q3: Group by status",
+              "baseline_median_ms": 85.6,
+              "candidate_median_ms": 10.37,
+              "baseline_min_ms": 83.68,
+              "candidate_min_ms": 9.43,
+              "median_speedup": 8.2546,
+              "minimum_speedup": 8.8738,
+              "median_change_pct": -87.89,
+              "minimum_change_pct": -88.73
+            },
+            {
+              "query": "Q4: Region × status breakdown",
+              "baseline_median_ms": 101.96,
+              "candidate_median_ms": 14.11,
+              "baseline_min_ms": 98.11,
+              "candidate_min_ms": 13.16,
+              "median_speedup": 7.2261,
+              "minimum_speedup": 7.4552,
+              "median_change_pct": -86.16,
+              "minimum_change_pct": -86.59
+            },
+            {
+              "query": "Q5: Monthly revenue (2023)",
+              "baseline_median_ms": 54.1,
+              "candidate_median_ms": 13.07,
+              "baseline_min_ms": 53.06,
+              "candidate_min_ms": 12.16,
+              "median_speedup": 4.1393,
+              "minimum_speedup": 4.3635,
+              "median_change_pct": -75.84,
+              "minimum_change_pct": -77.08
+            },
+            {
+              "query": "Q6: Top 10 spenders",
+              "baseline_median_ms": 279.98,
+              "candidate_median_ms": 21.48,
+              "baseline_min_ms": 268.9,
+              "candidate_min_ms": 18.99,
+              "median_speedup": 13.0345,
+              "minimum_speedup": 14.1601,
+              "median_change_pct": -92.33,
+              "minimum_change_pct": -92.94
+            },
+            {
+              "query": "Q7: Regional analytics",
+              "baseline_median_ms": 222.03,
+              "candidate_median_ms": 35.03,
+              "baseline_min_ms": 213.5,
+              "candidate_min_ms": 31.35,
+              "median_speedup": 6.3383,
+              "minimum_speedup": 6.8102,
+              "median_change_pct": -84.22,
+              "minimum_change_pct": -85.32
+            },
+            {
+              "query": "Q8: Join users + orders",
+              "baseline_median_ms": 163.16,
+              "candidate_median_ms": 16.24,
+              "baseline_min_ms": 155.71,
+              "candidate_min_ms": 15.13,
+              "median_speedup": 10.0468,
+              "minimum_speedup": 10.2915,
+              "median_change_pct": -90.05,
+              "minimum_change_pct": -90.28
+            }
+          ],
+          "queries": [
+            {
+              "query": "Q1: Full table count",
+              "baseline_median_ms": 1.67,
+              "candidate_median_ms": 0.56,
+              "baseline_min_ms": 1.53,
+              "candidate_min_ms": 0.32,
+              "median_speedup": 2.9821,
+              "minimum_speedup": 4.7812,
+              "median_change_pct": -66.47,
+              "minimum_change_pct": -79.08
+            },
+            {
+              "query": "Q2: Filtered count",
+              "baseline_median_ms": 1.66,
+              "candidate_median_ms": 0.6,
+              "baseline_min_ms": 1.52,
+              "candidate_min_ms": 0.51,
+              "median_speedup": 2.7667,
+              "minimum_speedup": 2.9804,
+              "median_change_pct": -63.86,
+              "minimum_change_pct": -66.45
+            },
+            {
+              "query": "Q3: Group by status",
+              "baseline_median_ms": 1.99,
+              "candidate_median_ms": 0.5,
+              "baseline_min_ms": 1.84,
+              "candidate_min_ms": 0.45,
+              "median_speedup": 3.98,
+              "minimum_speedup": 4.0889,
+              "median_change_pct": -74.87,
+              "minimum_change_pct": -75.54
+            },
+            {
+              "query": "Q4: Region × status breakdown",
+              "baseline_median_ms": 1.81,
+              "candidate_median_ms": 0.62,
+              "baseline_min_ms": 1.66,
+              "candidate_min_ms": 0.55,
+              "median_speedup": 2.9194,
+              "minimum_speedup": 3.0182,
+              "median_change_pct": -65.75,
+              "minimum_change_pct": -66.87
+            },
+            {
+              "query": "Q5: Monthly revenue (2023)",
+              "baseline_median_ms": 1.98,
+              "candidate_median_ms": 0.57,
+              "baseline_min_ms": 1.78,
+              "candidate_min_ms": 0.45,
+              "median_speedup": 3.4737,
+              "minimum_speedup": 3.9556,
+              "median_change_pct": -71.21,
+              "minimum_change_pct": -74.72
+            },
+            {
+              "query": "Q6: Top 10 spenders",
+              "baseline_median_ms": 39.74,
+              "candidate_median_ms": 7.15,
+              "baseline_min_ms": 38.14,
+              "candidate_min_ms": 6.52,
+              "median_speedup": 5.558,
+              "minimum_speedup": 5.8497,
+              "median_change_pct": -82.01,
+              "minimum_change_pct": -82.91
+            },
+            {
+              "query": "Q7: Regional analytics",
+              "baseline_median_ms": 1.99,
+              "candidate_median_ms": 0.51,
+              "baseline_min_ms": 1.68,
+              "candidate_min_ms": 0.46,
+              "median_speedup": 3.902,
+              "minimum_speedup": 3.6522,
+              "median_change_pct": -74.37,
+              "minimum_change_pct": -72.62
+            },
+            {
+              "query": "Q8: Join users + orders",
+              "baseline_median_ms": 1.84,
+              "candidate_median_ms": 0.56,
+              "baseline_min_ms": 1.69,
+              "candidate_min_ms": 0.39,
+              "median_speedup": 3.2857,
+              "minimum_speedup": 4.3333,
+              "median_change_pct": -69.57,
+              "minimum_change_pct": -76.92
+            }
+          ]
+        },
+        "comparisons_scope": "first baseline run against the first candidate run",
+        "pooled_engine_track": [
+          {
+            "query": "Q1: Full table count",
+            "baseline_run_medians_ms": [
+              1.49,
+              1.68
+            ],
+            "candidate_run_medians_ms": [
+              0.33,
+              0.36
+            ],
+            "baseline_pooled_median_ms": 1.55,
+            "candidate_pooled_median_ms": 0.36,
+            "baseline_pooled_min_ms": 1.41,
+            "candidate_pooled_min_ms": 0.28,
+            "pooled_median_change_pct": -76.77,
+            "pooled_min_change_pct": -80.14
+          },
+          {
+            "query": "Q2: Filtered count",
+            "baseline_run_medians_ms": [
+              28.48,
+              25.86
+            ],
+            "candidate_run_medians_ms": [
+              2.88,
+              2.67
+            ],
+            "baseline_pooled_median_ms": 26.87,
+            "candidate_pooled_median_ms": 2.73,
+            "baseline_pooled_min_ms": 24.8,
+            "candidate_pooled_min_ms": 2.54,
+            "pooled_median_change_pct": -89.84,
+            "pooled_min_change_pct": -89.76
+          },
+          {
+            "query": "Q3: Group by status",
+            "baseline_run_medians_ms": [
+              85.6,
+              86.63
+            ],
+            "candidate_run_medians_ms": [
+              10.37,
+              11.17
+            ],
+            "baseline_pooled_median_ms": 85.73,
+            "candidate_pooled_median_ms": 10.73,
+            "baseline_pooled_min_ms": 82.37,
+            "candidate_pooled_min_ms": 9.43,
+            "pooled_median_change_pct": -87.48,
+            "pooled_min_change_pct": -88.55
+          },
+          {
+            "query": "Q4: Region × status breakdown",
+            "baseline_run_medians_ms": [
+              101.96,
+              102.06
+            ],
+            "candidate_run_medians_ms": [
+              14.11,
+              13.35
+            ],
+            "baseline_pooled_median_ms": 101.97,
+            "candidate_pooled_median_ms": 13.52,
+            "baseline_pooled_min_ms": 98.11,
+            "candidate_pooled_min_ms": 12.64,
+            "pooled_median_change_pct": -86.74,
+            "pooled_min_change_pct": -87.12
+          },
+          {
+            "query": "Q5: Monthly revenue (2023)",
+            "baseline_run_medians_ms": [
+              54.1,
+              54.89
+            ],
+            "candidate_run_medians_ms": [
+              13.07,
+              12.58
+            ],
+            "baseline_pooled_median_ms": 54.67,
+            "candidate_pooled_median_ms": 12.73,
+            "baseline_pooled_min_ms": 51.98,
+            "candidate_pooled_min_ms": 12.16,
+            "pooled_median_change_pct": -76.72,
+            "pooled_min_change_pct": -76.61
+          },
+          {
+            "query": "Q6: Top 10 spenders",
+            "baseline_run_medians_ms": [
+              279.98,
+              281.51
+            ],
+            "candidate_run_medians_ms": [
+              21.48,
+              23.35
+            ],
+            "baseline_pooled_median_ms": 280.11,
+            "candidate_pooled_median_ms": 22.55,
+            "baseline_pooled_min_ms": 268.9,
+            "candidate_pooled_min_ms": 18.99,
+            "pooled_median_change_pct": -91.95,
+            "pooled_min_change_pct": -92.94
+          },
+          {
+            "query": "Q7: Regional analytics",
+            "baseline_run_medians_ms": [
+              222.03,
+              232.61
+            ],
+            "candidate_run_medians_ms": [
+              35.03,
+              38.59
+            ],
+            "baseline_pooled_median_ms": 224.82,
+            "candidate_pooled_median_ms": 36.44,
+            "baseline_pooled_min_ms": 213.5,
+            "candidate_pooled_min_ms": 29.72,
+            "pooled_median_change_pct": -83.79,
+            "pooled_min_change_pct": -86.08
+          },
+          {
+            "query": "Q8: Join users + orders",
+            "baseline_run_medians_ms": [
+              163.16,
+              161.34
+            ],
+            "candidate_run_medians_ms": [
+              16.24,
+              15.48
+            ],
+            "baseline_pooled_median_ms": 163.09,
+            "candidate_pooled_median_ms": 16.04,
+            "baseline_pooled_min_ms": 155.23,
+            "candidate_pooled_min_ms": 14.68,
+            "pooled_median_change_pct": -90.17,
+            "pooled_min_change_pct": -90.54
+          }
+        ],
+        "pooled_scope": "both runs of each arm, 30 samples per arm",
+        "baseline_run_to_run_max_median_change_pct": 11.31,
+        "candidate_run_to_run_max_median_change_pct": 9.23,
+        "mixed_workload_16_clients_qps": {
+          "baseline": [
+            30.2,
+            30.5
+          ],
+          "candidate": [
+            217.0,
+            262.6
+          ]
+        },
+        "regressions": [],
+        "slower_within_host_noise": [],
+        "baseline_report": "storage-scan-qualification/rel-0.1.7-eight-query-baseline.json",
+        "candidate_report": "storage-scan-qualification/rel-0.1.7-eight-query-candidate.json",
+        "background": "No unrelated containers. The host had finished restoring its disk before these runs; see the host-load samples.",
+        "status": "PASS",
+        "interpretation": "Every candidate run is faster than every baseline run on every query: pooled engine-track medians fall 76.7% to 92.0%, far beyond the same-build run-to-run spread (11.3% baseline, 9.2% candidate). The 0.1.6 study's Q8 and Q1 regressions are gone. Memo-track pooled medians fall 64% to 81%."
+      },
+      "tpch": {
+        "status": "PASS",
+        "profile": "sf1",
+        "mysql_buffer_pool_bytes": 4294967296,
+        "pintail_query_memory_bytes": 4294967296,
+        "query_spill_limit_bytes": 17179869184,
+        "global_spill_limit_bytes": 34359738368,
+        "settled_memo_disabled": true,
+        "runs_per_arm": 3,
+        "byte_exact_comparisons": 24,
+        "counts": {
+          "region": 5,
+          "nation": 25,
+          "supplier": 10000,
+          "part": 200000,
+          "partsupp": 800000,
+          "customer": 150000,
+          "orders": 1500000,
+          "lineitem": 6000749
+        },
+        "binary_sha256": {
+          "baseline": "32438504013f4b688b1e54fbf2f718b27c9e0686b5c6a4176b01254fd4db2d9f",
+          "candidate": "4d977aaeb2f598e03ce2dd2df8519682e298aff37198c0d8005c558a2fe4b2bd"
+        },
+        "queries": [
+          {
+            "query": "q01-pricing-summary",
+            "samples_ms": {
+              "baseline": [
+                2950,
+                3103,
+                2993
+              ],
+              "candidate": [
+                3016,
+                3366,
+                2781
+              ]
+            },
+            "baseline_median_ms": 2993,
+            "candidate_median_ms": 3016,
+            "median_speedup": 0.9924
+          },
+          {
+            "query": "q03-shipping-priority",
+            "samples_ms": {
+              "baseline": [
+                131,
+                153,
+                136
+              ],
+              "candidate": [
+                75,
+                64,
+                62
+              ]
+            },
+            "baseline_median_ms": 136,
+            "candidate_median_ms": 64,
+            "median_speedup": 2.125
+          },
+          {
+            "query": "q05-local-supplier-volume",
+            "samples_ms": {
+              "baseline": [
+                215,
+                291,
+                238
+              ],
+              "candidate": [
+                148,
+                131,
+                115
+              ]
+            },
+            "baseline_median_ms": 238,
+            "candidate_median_ms": 131,
+            "median_speedup": 1.8168
+          },
+          {
+            "query": "q10-returned-item-reporting",
+            "samples_ms": {
+              "baseline": [
+                244,
+                289,
+                272
+              ],
+              "candidate": [
+                184,
+                187,
+                155
+              ]
+            },
+            "baseline_median_ms": 272,
+            "candidate_median_ms": 184,
+            "median_speedup": 1.4783
+          }
+        ],
+        "placement": "native process on the measurement host; the MySQL source ran in a container on the same host; each arm ran its own tree's harness (identical sources)",
+        "buffer_pool": "Raised to 4 GiB by a watcher outside the repository once the final server answered over TCP, while it counted no line-item rows, and read back at 4 GiB until the container was removed after the queries, in every pass.",
+        "discarded_runs": [
+          {
+            "reason": "A first baseline attempt failed before measuring: the docker daemon could not create the MySQL container (it still wrote through the host's retired disk mount). The daemon was restarted and the pass started again."
+          }
+        ],
+        "raw_reports": [
+          "storage-scan-qualification/rel-0.1.7-tpch-baseline-1.json",
+          "storage-scan-qualification/rel-0.1.7-tpch-candidate-1.json",
+          "storage-scan-qualification/rel-0.1.7-tpch-baseline-2.json",
+          "storage-scan-qualification/rel-0.1.7-tpch-candidate-2.json",
+          "storage-scan-qualification/rel-0.1.7-tpch-baseline-3.json",
+          "storage-scan-qualification/rel-0.1.7-tpch-candidate-3.json"
+        ],
+        "mysql_version": "8.4.11",
+        "interpretation": "All 24 comparisons byte-exact. q03 2.13x, q05 1.82x, q10 1.48x faster; q01 unchanged (candidate median +0.8%, inside both arms' spread)."
+      },
+      "uniform_probe": {
+        "status": "PASS",
+        "rows": 20000000,
+        "warmups": 2,
+        "measured_iterations": 7,
+        "settled_memo_disabled": true,
+        "fixture_segments": 20,
+        "fixture_format": 6,
+        "cases": [
+          {
+            "probe": "scan",
+            "case": "narrow-last",
+            "baseline": {
+              "median_ms": 37.873,
+              "min_ms": 37.808,
+              "result_or_decoded": 1221
+            },
+            "candidate": {
+              "median_ms": 11.255,
+              "min_ms": 11.192,
+              "result_or_decoded": 1221
+            },
+            "median_speedup": 3.365
+          },
+          {
+            "probe": "scan",
+            "case": "wide",
+            "baseline": {
+              "median_ms": 1343.769,
+              "min_ms": 1332.461,
+              "result_or_decoded": 29304
+            },
+            "candidate": {
+              "median_ms": 698.305,
+              "min_ms": 694.542,
+              "result_or_decoded": 29304
+            },
+            "median_speedup": 1.9243
+          },
+          {
+            "probe": "scan",
+            "case": "text-all",
+            "baseline": {
+              "median_ms": 23.136,
+              "min_ms": 23.007,
+              "result_or_decoded": 1221
+            },
+            "candidate": {
+              "median_ms": 10.166,
+              "min_ms": 9.968,
+              "result_or_decoded": 1221
+            },
+            "median_speedup": 2.2758
+          },
+          {
+            "probe": "scan",
+            "case": "text-selective",
+            "baseline": {
+              "median_ms": 22.963,
+              "min_ms": 22.92,
+              "result_or_decoded": 1221
+            },
+            "candidate": {
+              "median_ms": 10.325,
+              "min_ms": 10.107,
+              "result_or_decoded": 1221
+            },
+            "median_speedup": 2.224
+          },
+          {
+            "probe": "scan",
+            "case": "mixed-selective",
+            "baseline": {
+              "median_ms": 119.28,
+              "min_ms": 118.62,
+              "result_or_decoded": 3663
+            },
+            "candidate": {
+              "median_ms": 62.896,
+              "min_ms": 62.473,
+              "result_or_decoded": 2442
+            },
+            "median_speedup": 1.8965
+          },
+          {
+            "probe": "query",
+            "case": "numeric-filter",
+            "baseline": {
+              "median_ms": 20.228,
+              "min_ms": 19.184,
+              "result_or_decoded": 19956522
+            },
+            "candidate": {
+              "median_ms": 2.356,
+              "min_ms": 2.318,
+              "result_or_decoded": 19956522
+            },
+            "median_speedup": 8.5857
+          },
+          {
+            "probe": "query",
+            "case": "text-filter",
+            "baseline": {
+              "median_ms": 18.346,
+              "min_ms": 17.747,
+              "result_or_decoded": 2500000
+            },
+            "candidate": {
+              "median_ms": 1.619,
+              "min_ms": 1.489,
+              "result_or_decoded": 2500000
+            },
+            "median_speedup": 11.3317
+          },
+          {
+            "probe": "query",
+            "case": "text-all",
+            "baseline": {
+              "median_ms": 25.0,
+              "min_ms": 24.781,
+              "result_or_decoded": 20000000
+            },
+            "candidate": {
+              "median_ms": 1.849,
+              "min_ms": 1.758,
+              "result_or_decoded": 20000000
+            },
+            "median_speedup": 13.5208
+          },
+          {
+            "probe": "query",
+            "case": "wide-expression",
+            "baseline": {
+              "median_ms": 12863.205,
+              "min_ms": 12802.667,
+              "result_or_decoded": 55200000460000000
+            },
+            "candidate": {
+              "median_ms": 8506.138,
+              "min_ms": 8456.33,
+              "result_or_decoded": 55200000460000000
+            },
+            "median_speedup": 1.5122
+          }
+        ],
+        "of_record": "quiet-host repeat (both arms, baseline first)",
+        "first_round": {
+          "cases": [
+            {
+              "probe": "scan",
+              "case": "narrow-last",
+              "baseline": {
+                "median_ms": 42.804,
+                "min_ms": 39.009,
+                "result_or_decoded": 1221
+              },
+              "candidate": {
+                "median_ms": 11.642,
+                "min_ms": 11.55,
+                "result_or_decoded": 1221
+              },
+              "median_speedup": 3.6767
+            },
+            {
+              "probe": "scan",
+              "case": "wide",
+              "baseline": {
+                "median_ms": 1598.111,
+                "min_ms": 1579.299,
+                "result_or_decoded": 29304
+              },
+              "candidate": {
+                "median_ms": 698.916,
+                "min_ms": 687.502,
+                "result_or_decoded": 29304
+              },
+              "median_speedup": 2.2866
+            },
+            {
+              "probe": "scan",
+              "case": "text-all",
+              "baseline": {
+                "median_ms": 25.396,
+                "min_ms": 25.228,
+                "result_or_decoded": 1221
+              },
+              "candidate": {
+                "median_ms": 10.078,
+                "min_ms": 9.935,
+                "result_or_decoded": 1221
+              },
+              "median_speedup": 2.5199
+            },
+            {
+              "probe": "scan",
+              "case": "text-selective",
+              "baseline": {
+                "median_ms": 24.075,
+                "min_ms": 23.991,
+                "result_or_decoded": 1221
+              },
+              "candidate": {
+                "median_ms": 9.925,
+                "min_ms": 9.86,
+                "result_or_decoded": 1221
+              },
+              "median_speedup": 2.4257
+            },
+            {
+              "probe": "scan",
+              "case": "mixed-selective",
+              "baseline": {
+                "median_ms": 134.167,
+                "min_ms": 133.87,
+                "result_or_decoded": 3663
+              },
+              "candidate": {
+                "median_ms": 61.819,
+                "min_ms": 61.711,
+                "result_or_decoded": 2442
+              },
+              "median_speedup": 2.1703
+            },
+            {
+              "probe": "query",
+              "case": "numeric-filter",
+              "baseline": {
+                "median_ms": 19.446,
+                "min_ms": 17.906,
+                "result_or_decoded": 19956522
+              },
+              "candidate": {
+                "median_ms": 1.991,
+                "min_ms": 1.897,
+                "result_or_decoded": 19956522
+              },
+              "median_speedup": 9.767
+            },
+            {
+              "probe": "query",
+              "case": "text-filter",
+              "baseline": {
+                "median_ms": 21.83,
+                "min_ms": 20.839,
+                "result_or_decoded": 2500000
+              },
+              "candidate": {
+                "median_ms": 1.582,
+                "min_ms": 1.501,
+                "result_or_decoded": 2500000
+              },
+              "median_speedup": 13.799
+            },
+            {
+              "probe": "query",
+              "case": "text-all",
+              "baseline": {
+                "median_ms": 32.253,
+                "min_ms": 29.674,
+                "result_or_decoded": 20000000
+              },
+              "candidate": {
+                "median_ms": 1.798,
+                "min_ms": 1.678,
+                "result_or_decoded": 20000000
+              },
+              "median_speedup": 17.9383
+            },
+            {
+              "probe": "query",
+              "case": "wide-expression",
+              "baseline": {
+                "median_ms": 12722.409,
+                "min_ms": 12678.551,
+                "result_or_decoded": 55200000460000000
+              },
+              "candidate": {
+                "median_ms": 8523.288,
+                "min_ms": 8443.144,
+                "result_or_decoded": 55200000460000000
+              },
+              "median_speedup": 1.4927
+            }
+          ],
+          "note": "Baseline ran while the host was still restoring its disk (host agents busy on one to four logical CPUs); its wide scan read 1,598 ms against 1,344 ms in the repeat. Not claimed."
+        },
+        "binary_sha256": {
+          "baseline": {
+            "pintail": "32438504013f4b688b1e54fbf2f718b27c9e0686b5c6a4176b01254fd4db2d9f",
+            "storage_adversarial_probe": "b361edd0069746f9a207ba5adaf068d57729336ff633e93d6980be9f64b70129",
+            "storage_scan_probe": "7196c0df95d8a0b856976e316653327689034ec82845a832c983179f07a0818a",
+            "storage_query_probe": "bea6e4c7f40dd3728c880322d80d6a558f188eb6d2536ba1dc22f8af95dfb22a"
+          },
+          "candidate": {
+            "pintail": "4d977aaeb2f598e03ce2dd2df8519682e298aff37198c0d8005c558a2fe4b2bd",
+            "storage_adversarial_probe": "28ceaa6e59443e11d32a44f941037e730b906c24e45dc6a163c3e3ba78e642a3",
+            "storage_scan_probe": "1f92eeb5a4d8ca12b2767438f8e5140af274add0a3c4e2b6f15edf19c5467784",
+            "storage_query_probe": "dbdc0da55875ce5b67711086ca439668ded1d6b9febe7d4cce8ba2b54ac54369"
+          }
+        },
+        "interpretation": "Every case faster in 0.1.7, median and minimum: scans 1.90-3.37x, the three count queries 8.6-13.5x, wide arithmetic 1.51x. mixed-selective decodes one column fewer (3,663 -> 2,442 blocks). The 0.1.6 dense-text-scan regression is gone. Not attributed to a commit."
+      },
+      "host_observation": {
+        "host_type": "16-vCPU cloud host (AMD Ryzen 9 9950X), 31 GiB RAM, /dev/kvm present, local docker daemon",
+        "logical_cpus": 16,
+        "ram_gib": 31,
+        "kvm_present": true,
+        "comparable_with_previous_requalification": false,
+        "note": "0.1.6 ran on 8-vCPU hosts; compare arms only within this requalification. Every workload of this study ran on this one host, sequentially.",
+        "hosts": [
+          "one host for probes, TPC-H, the 20M pair and the format-7 supplement"
+        ],
+        "unrelated_containers": 0,
+        "unexpected_high_cpu_processes": [
+          "The host was still restoring its disk during the first probes; its management and disk-restore agents kept one to four logical CPUs busy at times during the baseline adversarial and scan probes. The uniform probes were repeated on the quiet host for that reason."
+        ],
+        "scope": "Includes this study's own builds, seeding, snapshots and harness containers; busy-CPU figures are whole-host, not background-only.",
+        "raw_report": "storage-scan-qualification/rel-0.1.7-host-load.json"
+      },
+      "artifacts": {
+        "raw_directory": "storage-scan-qualification/",
+        "raw_prefix": "rel-0.1.7-"
+      },
+      "format7_supplement": {
+        "description": "The candidate seeded both fixtures itself (segment format 7, manifest version 4) and ran its own probes on them.",
+        "adversarial": {
+          "cases": [
+            {
+              "case": 0,
+              "fixture_rows": 20000000,
+              "selected": 632501,
+              "decoded": 1221,
+              "pruned": 3648
+            },
+            {
+              "case": 1,
+              "fixture_rows": 20000000,
+              "selected": 632501,
+              "decoded": 1452,
+              "pruned": 18024
+            },
+            {
+              "case": 2,
+              "fixture_rows": 20000000,
+              "selected": 822359,
+              "decoded": 4884,
+              "pruned": 14592
+            },
+            {
+              "case": 3,
+              "fixture_rows": 20000000,
+              "selected": 0,
+              "decoded": 1221,
+              "pruned": 18255
+            }
+          ],
+          "answer_digests_identical": true,
+          "segment_bytes": 1501693860,
+          "change_vs_format6_pct": -0.66
+        },
+        "uniform_fixture_bytes": {
+          "format6": 153845369,
+          "format7": 86117771,
+          "change_pct": -44.02
+        },
+        "baseline_opens_format7": false,
+        "baseline_error": "CorruptManifest { offset: 6, reason: \"unsupported format version\" }",
+        "candidate_format6_vs_format7_median_ms": {
+          "scan_wide": {
+            "format6": [
+              698.305,
+              730.385
+            ],
+            "format7": [
+              832.081,
+              781.918
+            ]
+          },
+          "scan_text_all": {
+            "format6": [
+              10.166,
+              9.956
+            ],
+            "format7": [
+              10.469,
+              10.372
+            ]
+          },
+          "scan_mixed_selective": {
+            "format6": [
+              62.896,
+              62.688
+            ],
+            "format7": [
+              62.946,
+              63.305
+            ]
+          },
+          "scan_narrow_last": {
+            "format6": [
+              11.255,
+              11.893
+            ],
+            "format7": [
+              11.576,
+              11.611
+            ]
+          },
+          "query_text_all": {
+            "format6": [
+              1.798,
+              1.849
+            ],
+            "format7": [
+              2.102,
+              2.141
+            ]
+          },
+          "query_wide_expression": {
+            "format6": [
+              8523.288,
+              8506.138
+            ],
+            "format7": [
+              9066.196,
+              9234.082
+            ]
+          }
+        },
+        "interpretation": "Reading format 7 is slower than format 6 for wide projections: wide scan +7% to +19%, wide arithmetic +6% to +9%, the text-all count +14% to +19% (about 0.3 ms). Not attributed. Still 1.6-1.7x (wide scan) and 1.39-1.42x (wide arithmetic) faster than v0.1.6 on format 6.",
+        "raw_prefix": "storage-scan-qualification/rel-0.1.7-format7-"
+      }
+    },
     "0.1.6": {
       "baseline": "2d328f8e2ed5681c0189607cbea424867faa869b",
       "candidate": "8b343370ca9741b94d04012c88ffdd6dd330e24e",
@@ -1315,7 +4786,7 @@
               "candidate_matches_mysql": true
             },
             {
-              "query": "Q4: Region \u00d7 status breakdown",
+              "query": "Q4: Region × status breakdown",
               "baseline_median_ms": 121.78,
               "candidate_median_ms": 136.86,
               "baseline_min_ms": 108,
@@ -1421,7 +4892,7 @@
               "candidate_matches_mysql": true
             },
             {
-              "query": "Q4: Region \u00d7 status breakdown",
+              "query": "Q4: Region × status breakdown",
               "baseline_median_ms": 2.19,
               "candidate_median_ms": 1.87,
               "baseline_min_ms": 1.63,
@@ -1541,7 +5012,7 @@
             "pooled_min_change_pct": 0.19
           },
           {
-            "query": "Q4: Region \u00d7 status breakdown",
+            "query": "Q4: Region × status breakdown",
             "baseline_run_medians_ms": [
               121.78,
               115.04
@@ -2123,7 +5594,7 @@
               "candidate_matches_mysql": true
             },
             {
-              "query": "Q4: Region \u00d7 status breakdown",
+              "query": "Q4: Region × status breakdown",
               "baseline_median_ms": 160.28,
               "candidate_median_ms": 188.55,
               "baseline_min_ms": 145.99,
@@ -2229,7 +5700,7 @@
               "candidate_matches_mysql": true
             },
             {
-              "query": "Q4: Region \u00d7 status breakdown",
+              "query": "Q4: Region × status breakdown",
               "baseline_median_ms": 5.2,
               "candidate_median_ms": 2.88,
               "baseline_min_ms": 4.96,
@@ -2775,7 +6246,7 @@
             "candidate_matches_mysql": true
           },
           {
-            "query": "Q4: Region \u00d7 status breakdown",
+            "query": "Q4: Region × status breakdown",
             "baseline_median_ms": 4.47,
             "candidate_median_ms": 4.56,
             "baseline_min_ms": 4.35,
@@ -2857,7 +6328,7 @@
             "candidate_matches_mysql": true
           },
           {
-            "query": "Q4: Region \u00d7 status breakdown",
+            "query": "Q4: Region × status breakdown",
             "baseline_median_ms": 148.43,
             "candidate_median_ms": 157.06,
             "baseline_min_ms": 145.41,
@@ -3153,7 +6624,7 @@
           "median_speedup": 1.0178
         }
       ],
-      "interpretation": "Scan-bound SQL improves 1.26\u20131.51x. Wide arithmetic is 1.018x: no material gain. Wide projected scan is 1.046x. The earlier 0.99x and 1.03x observations do not establish a regression."
+      "interpretation": "Scan-bound SQL improves 1.26–1.51x. Wide arithmetic is 1.018x: no material gain. Wide projected scan is 1.046x. The earlier 0.99x and 1.03x observations do not establish a regression."
     },
     "host_observation": {
       "start": "2026-09-09T18:54:10Z",
