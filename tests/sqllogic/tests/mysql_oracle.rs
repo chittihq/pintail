@@ -57,7 +57,7 @@ const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 const FUZZ_MYSQL_BATCH_CASES: usize = 1_000;
 /// Generated parametric loops + hand-written edges + typed multi-table diversify cases.
 /// Prefer `bun run scripts/oracle-coverage.ts` over this count when judging diversity.
-const EXPECTED_CASES: usize = 4502;
+const EXPECTED_CASES: usize = 4503;
 /// orders.status declaration order - deliberately disagrees with the
 /// alphabetical order at every adjacent pair.
 const ENUM_LABELS: [&str; 5] = ["pending", "processing", "shipped", "delivered", "cancelled"];
@@ -6083,6 +6083,12 @@ fn engine_error_cases() -> Vec<OracleCase> {
             "format decimals past 32 bits and quotients",
             "SELECT status, FORMAT(AVG(total), 8), FORMAT(SUM(total) / 7, 9) \
              FROM orders GROUP BY status ORDER BY status",
+        ),
+        ordered(
+            "extract a clock from text with an over-long year",
+            "SELECT EXTRACT(MINUTE FROM '2001000001-01-01T'), EXTRACT(HOUR FROM '2001000001-01-01'), \
+                    EXTRACT(HOUR_SECOND FROM '200100-01-01'), EXTRACT(DAY_MINUTE FROM '12345-01-01'), \
+                    EXTRACT(MINUTE FROM '20016100-01-01')",
         ),
         // Text written with an exponent casts to DECIMAL with the point
         // moved; an exponent too large to apply answers the top of the type.

@@ -1587,6 +1587,15 @@ pub(super) fn extract_time(
             .iter()
             .fold(0, |total, part| total * 100 + part));
     }
+    if over_long_year(&text) {
+        let (_, hours, minutes, seconds) =
+            short_time_text(text.trim_start()).ok_or(ExecError::InvalidDateTime)?;
+        return Ok(
+            [0, hours, minutes, seconds][index(leading)..=index(trailing)]
+                .iter()
+                .fold(0, |total, part| total * 100 + part),
+        );
+    }
     let text = rounded.as_deref().unwrap_or(&text);
     let text = text.trim();
     let whole = text.split_once('.').map_or(text, |(whole, _)| whole);
@@ -1826,6 +1835,13 @@ fn clockless_date(text: &str) -> bool {
     let rest = &bytes[at..];
     !(rest.first().is_some_and(u8::is_ascii_whitespace)
         && rest.iter().any(|byte| !byte.is_ascii_whitespace()))
+}
+
+/// Whether text would be a date but for a year of more than four digits. It
+/// is read as a TIME from its front, `2001000001-01-01` as the largest one.
+fn over_long_year(text: &str) -> bool {
+    let text = text.trim_start();
+    text.bytes().take_while(u8::is_ascii_digit).count() > 4 && clockless_date(text)
 }
 
 /// HHMMSS packed into an integer, up to the largest TIME.
