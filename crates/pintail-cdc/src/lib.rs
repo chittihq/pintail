@@ -76,6 +76,7 @@ use crate::{
     decoder::{RowAlignment, UnknownColumn, decode_row, image_ordinals, insert_key, physical_key},
     fence::{EventPlace, Fence, Fences},
     gtid::MysqlGtidSet,
+    head::Database,
     rowimage::RowPlan,
 };
 
@@ -724,6 +725,7 @@ async fn run_cdc_inner(
     // The server the open stream reads; none until it is asked.
     let mut stream_server: Option<String>;
     let mut stream_server_id: Option<u32>;
+    let mut case_sensitive;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
     let mut names_changed = false;
@@ -882,9 +884,10 @@ async fn run_cdc_inner(
             ))
         });
         let mut stream = match opened {
-            Ok((stream, server, server_id)) => {
-                stream_server = server;
-                stream_server_id = server_id;
+            Ok((stream, server)) => {
+                stream_server = server.name;
+                stream_server_id = server.id;
+                case_sensitive = server.case_sensitive;
                 if observed.answered_at.is_none() || reconnecting_since.is_some() {
                     observed.answered_at = Some(Instant::now());
                 }
@@ -947,6 +950,7 @@ async fn run_cdc_inner(
             }
             Err(error) => return Err(error),
         };
+        let mirrored = Database::new(&report.database, case_sensitive);
         let mut stream_error = None;
         let mut out_of_order = None;
         // MariaDB writes end_log_pos 0 on every event inside a transaction -
@@ -1083,9 +1087,8 @@ async fn run_cdc_inner(
                                         else {
                                             break 'ahead false;
                                         };
-                                        let target_index = table_map
-                                            .database_name()
-                                            .eq_ignore_ascii_case(&report.database)
+                                        let target_index = mirrored
+                                            .is(&table_map.database_name())
                                             .then(|| {
                                                 target_indexes
                                                     .get(
@@ -1506,10 +1509,7 @@ async fn run_cdc_inner(
                             rows_event.table_id()
                         ))
                     })?;
-                    if !table_map
-                        .database_name()
-                        .eq_ignore_ascii_case(&report.database)
-                    {
+                    if !mirrored.is(&table_map.database_name()) {
                         continue;
                     }
                     let table_name = table_map.table_name().into_owned();
@@ -1680,11 +1680,7 @@ async fn run_cdc_inner(
                     // naming it, so this misses none, and over-quarantining
                     // costs a resync rather than a wrong answer - and the
                     // stream moves on.
-                    let parsed = match ddl::parse_ddl_in(
-                        &statement,
-                        &report.database,
-                        &query.schema(),
-                    ) {
+                    let parsed = match ddl::parse_ddl_in(&statement, mirrored, &query.schema()) {
                         Ok(parsed) => parsed,
                         Err(error) => {
                             pintail_log::log_error!(
@@ -1702,7 +1698,7 @@ async fn run_cdc_inner(
                             // head - a CREATE only the one it makes; for any
                             // other kind they are looked for in its text.
                             let named_in_head =
-                                ddl::tables_named(&statement, &report.database, &query.schema());
+                                ddl::tables_named(&statement, mirrored, &query.schema());
                             let named = targets
                                 .iter()
                                 .enumerate()
@@ -1744,11 +1740,8 @@ async fn run_cdc_inner(
                             // and the repair copies it from a fresh probe - which
                             // reads the source's own catalogue, not this text.
                             if !named_any
-                                && let Some(table) = created_table_name(
-                                    &statement,
-                                    &report.database,
-                                    &query.schema(),
-                                )
+                                && let Some(table) =
+                                    created_table_name(&statement, mirrored, &query.schema())
                             {
                                 // A dropped table of the same name gives it up, as
                                 // it does to a readable CREATE: left in place, the
@@ -1800,7 +1793,7 @@ async fn run_cdc_inner(
                     // from a foreign session is still this schema's DDL.
                     let tracks_schema = !parsed.actions.is_empty()
                         && (query.schema().is_empty()
-                            || query.schema().eq_ignore_ascii_case(&report.database)
+                            || mirrored.is(&query.schema())
                             || parsed.names_tracked_schema);
                     // A statement at or before a table's copy position is
                     // already in the copy: the copy read the table after the
@@ -3690,7 +3683,7 @@ fn find_source_table<'a>(report: &'a ProbeReport, table: &str) -> Option<&'a Sou
 /// statement's head without parsing the rest - for a CREATE the parser
 /// rejects. `None` for any other statement, a temporary table (which row
 /// events never carry), or a table in another schema.
-fn created_table_name(statement: &str, database: &str, session: &str) -> Option<String> {
+fn created_table_name(statement: &str, database: Database<'_>, session: &str) -> Option<String> {
     let tokens = head::Tokens::of(statement);
     if let Some(statement) = tokens.after_set_statement(statement) {
         return created_table_name(statement, database, session);
@@ -3862,26 +3855,48 @@ async fn mark_end_on(connection: &mut mysql_async::Conn) -> Option<String> {
 /// The server a log position belongs to: its UUID, or its server ID where
 /// it has none (`MariaDB`). `None` when the source does not say.
 async fn connection_identity(connection: &mut mysql_async::Conn) -> Option<String> {
-    server_identity(connection).await.0
+    server_identity(connection).await.name
 }
 
-/// The server's identity as [`connection_identity`] gives it, and its
-/// number, asked in one query so that both are one server's.
-async fn server_identity(connection: &mut mysql_async::Conn) -> (Option<String>, Option<u32>) {
-    if let Ok(Some((uuid, id))) = connection
-        .query_first::<(Option<String>, u32), _>("SELECT @@server_uuid, @@server_id")
+/// The server a connection reached.
+#[derive(Default)]
+struct SourceServer {
+    /// As [`connection_identity`] gives it.
+    name: Option<String>,
+    /// Its number.
+    id: Option<u32>,
+    /// Whether it tells two names that differ only in case apart, as one
+    /// with `lower_case_table_names=0` does.
+    case_sensitive: bool,
+}
+
+/// What the server says of itself, asked in one query so that all of it is
+/// one server's.
+async fn server_identity(connection: &mut mysql_async::Conn) -> SourceServer {
+    if let Ok(Some((uuid, id, case))) = connection
+        .query_first::<(Option<String>, u32, u8), _>(
+            "SELECT @@server_uuid, @@server_id, @@lower_case_table_names",
+        )
         .await
     {
         let uuid = uuid.filter(|uuid| !uuid.is_empty());
-        return (
-            Some(uuid.unwrap_or_else(|| format!("server_id={id}"))),
-            Some(id),
-        );
+        return SourceServer {
+            name: Some(uuid.unwrap_or_else(|| format!("server_id={id}"))),
+            id: Some(id),
+            case_sensitive: case == 0,
+        };
     }
     // A server without UUIDs (MariaDB) refuses the first query.
-    match connection.query_first::<u32, _>("SELECT @@server_id").await {
-        Ok(Some(id)) => (Some(format!("server_id={id}")), Some(id)),
-        _ => (None, None),
+    match connection
+        .query_first::<(u32, u8), _>("SELECT @@server_id, @@lower_case_table_names")
+        .await
+    {
+        Ok(Some((id, case))) => SourceServer {
+            name: Some(format!("server_id={id}")),
+            id: Some(id),
+            case_sensitive: case == 0,
+        },
+        _ => SourceServer::default(),
     }
 }
 
@@ -4858,7 +4873,7 @@ async fn open_stream(
     position: &StreamPosition,
     server_id: u32,
     blocking: bool,
-) -> Result<(BinlogStream, Option<String>, Option<u32>), CdcError> {
+) -> Result<(BinlogStream, SourceServer), CdcError> {
     let mut connection = pool.get_conn().await?;
     if matches!(position.kind, PositionKind::FilePosition) {
         let logs = connection
@@ -4884,12 +4899,12 @@ async fn open_stream(
     // dump starts: an end a mark carries counts only against it.
     // The server's number as well: the dump's first events carry the number
     // of the server that sends them, which may be another behind a proxy.
-    let (server, server_id) = server_identity(&mut connection).await;
+    let server = server_identity(&mut connection).await;
     let stream = connection
         .get_binlog_stream(request)
         .await
         .map_err(CdcError::Mysql)?;
-    Ok((stream, server, server_id))
+    Ok((stream, server))
 }
 
 async fn reconnect_from_checkpoint(
@@ -7577,7 +7592,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_create_still_names_its_table() {
-        let name = |sql: &str| super::created_table_name(sql, "app", "");
+        let name = |sql: &str| super::created_table_name(sql, "app".into(), "");
         assert_eq!(
             name("CREATE TABLE t2 (\n  fld1 int(6) unsigned zerofill) charset utf8mb4"),
             Some("t2".to_owned())
@@ -7610,7 +7625,7 @@ mod tests {
         );
         assert_eq!(name("CREATE TABLE`t7`(a int)"), Some("t7".to_owned()));
         assert_eq!(
-            super::created_table_name("CREATE TABLE t8 (a int)", "app", "other"),
+            super::created_table_name("CREATE TABLE t8 (a int)", "app".into(), "other"),
             None,
             "made in another database's session"
         );

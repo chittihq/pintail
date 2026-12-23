@@ -9,7 +9,7 @@ use sqlparser::{
 
 use crate::{
     CdcError,
-    head::{Head, Name, Tokens},
+    head::{Database, Head, Name, Tokens},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1123,11 +1123,12 @@ pub(crate) fn parse_ddl(statement: &str, database: &str) -> Result<ParsedDdl, Cd
 /// the log does not say), does to the tables of `database`. A name without
 /// a database of its own is the session's.
 #[allow(clippy::too_many_lines)] // linear DDL-statement classification table
-pub(crate) fn parse_ddl_in(
+pub(crate) fn parse_ddl_in<'a>(
     statement: &str,
-    database: &str,
+    database: impl Into<Database<'a>>,
     session: &str,
 ) -> Result<ParsedDdl, CdcError> {
+    let database = database.into();
     let tokens = Tokens::of(statement);
     if let Some(statement) = tokens.after_set_statement(statement) {
         return parse_ddl_in(statement, database, session);
@@ -1459,7 +1460,7 @@ fn other_schema_statement(
     statement: &str,
     tokens: &Tokens,
     head: &Head,
-    database: &str,
+    database: Database<'_>,
     session: &str,
 ) -> Result<ParsedDdl, CdcError> {
     match (head.verb.as_str(), head.object.as_str()) {
@@ -1467,7 +1468,7 @@ fn other_schema_statement(
             if head
                 .names
                 .first()
-                .is_some_and(|name| name.table.eq_ignore_ascii_case(database))
+                .is_some_and(|name| database.is(&name.table))
             {
                 ParsedDdl {
                     actions: vec![DdlAction::DropDatabase],
@@ -1519,7 +1520,7 @@ pub(crate) fn without_set_statement(statement: &str) -> String {
 fn renamed_by_tokens(
     statement: &str,
     head: &Head,
-    database: &str,
+    database: Database<'_>,
     session: &str,
 ) -> Result<ParsedDdl, CdcError> {
     if head.names.is_empty() || !head.names.len().is_multiple_of(2) {
@@ -1561,7 +1562,12 @@ fn renamed_by_tokens(
 /// The tables of `database` a table statement names - for a CREATE, the
 /// one it makes - read from its tokens. `None` for a statement of another
 /// kind, whose tables can only be looked for in its text.
-pub(crate) fn tables_named(statement: &str, database: &str, session: &str) -> Option<Vec<String>> {
+pub(crate) fn tables_named<'a>(
+    statement: &str,
+    database: impl Into<Database<'a>>,
+    session: &str,
+) -> Option<Vec<String>> {
+    let database = database.into();
     let tokens = Tokens::of(statement);
     if let Some(inner) = tokens.after_set_statement(statement) {
         return tables_named(inner, database, session);
@@ -1640,7 +1646,11 @@ fn note_kind_not_read(verb: &str, object: &str) {
 
 /// An `ALTER TABLE` this cannot read whole that has a `RENAME [TO | AS]`
 /// clause, as a rename followed by a copy under the new name.
-fn renamed_and_not_read(statement: &str, database: &str, session: &str) -> Option<ParsedDdl> {
+fn renamed_and_not_read(
+    statement: &str,
+    database: Database<'_>,
+    session: &str,
+) -> Option<ParsedDdl> {
     let head = Tokens::of(statement).head();
     if head.verb != "ALTER" {
         return None;
@@ -1703,7 +1713,7 @@ fn copied_under_new_name(action: DdlAction) -> Vec<DdlAction> {
 /// schema's DDL to a tracked table of the same name.
 fn table_in_schema(
     name: &ObjectName,
-    database: &str,
+    database: Database<'_>,
     session: &str,
     parsed: &mut ParsedDdl,
 ) -> Result<Option<String>, CdcError> {
@@ -1726,11 +1736,11 @@ fn table_in_schema(
                     "DDL object name `{name}` has a schema qualifier that is not an identifier"
                 ))
             })?;
-        if !schema.value.eq_ignore_ascii_case(database) {
+        if !database.is(&schema.value) {
             return Ok(None);
         }
         parsed.names_tracked_schema = true;
-    } else if !session.is_empty() && !session.eq_ignore_ascii_case(database) {
+    } else if !session.is_empty() && !database.is(session) {
         // Unqualified, in another database's session.
         return Ok(None);
     }

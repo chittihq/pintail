@@ -60,12 +60,6 @@ DROP DATABASE ${name};
     const touched = [...await untouched(subject, known), ...(stood ? [stood] : [])]
     const foreign = await subject.replicaRows('SELECT id,body FROM a_side WHERE id BETWEEN 9000 AND 9010').then(rows => rows.map(row => row.join(' ')), error => [String(error).slice(0, 120)])
     if (foreign.length) touched.push(`a_side holds rows of another database: ${foreign.join(', ')}`)
-    if (twin && touched.length) {
-      // Known to fail until 0.1.9 (docs/limitations.md). Says what puts it right.
-      await subject.ask('/snapshot', { force: true })
-      const left = await subject.settle('after-a-forced-copy', 60_000)
-      touched.push(`after a forced copy: ${left.length ? left.map(w => `${w.table} ${w.reads}`).join(', ') : 'every table exact and live'}`)
-    }
     ctx.check('database:another-one-changes-nothing', touched.length === 0, touched.join(', ') || `${others.length} other databases dropped`)
     await subject.prove()
   })
@@ -73,8 +67,7 @@ DROP DATABASE ${name};
 
 /**
  * Rows only: two databases whose names differ in case alone hold the same
- * tables, and both are written to. Known to fail until 0.1.9: the stream takes
- * one for the other (docs/limitations.md). What a resync does is noted first.
+ * tables, and both are written to, before a resync and after it.
  */
 async function twinRows(ctx: Context) {
   const subject = new Subject(ctx, 'int', 'cdc')

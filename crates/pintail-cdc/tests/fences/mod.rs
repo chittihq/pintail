@@ -730,6 +730,72 @@ async fn a_name_typed_in_other_letters_finds_its_rows() {
     mirror.assert_exact("fresh");
 }
 
+/// `App` and `app` are two databases on a server that tells case apart.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_database_whose_name_differs_only_in_case_is_another_one() {
+    let mirror = Mirror::of(
+        "CREATE TABLE plain (id INT PRIMARY KEY, v INT); INSERT INTO plain VALUES (1,1),(2,2);\
+         CREATE TABLE keyless (v INT); INSERT INTO keyless VALUES (1);\
+         CREATE DATABASE App; CREATE TABLE App.plain LIKE plain; CREATE TABLE App.keyless LIKE keyless;",
+    )
+    .await;
+    let exact = |when: &str| {
+        println!("{when}");
+        for table in ["plain", "keyless"] {
+            mirror.assert_exact(table);
+        }
+    };
+    mirror.source(
+        "INSERT INTO App.plain VALUES (1,1),(9,9); DELETE FROM App.plain WHERE id = 1;\
+         INSERT INTO App.keyless VALUES (9); INSERT INTO plain VALUES (3,3);",
+    );
+    mirror.cycle().await;
+    exact("after rows there");
+    mirror.source(
+        "USE App; ALTER TABLE plain ADD COLUMN extra INT; TRUNCATE TABLE App.keyless;\
+         RENAME TABLE plain TO moved; CREATE TABLE fresh (id INT PRIMARY KEY); USE app;\
+         DROP DATABASE App; INSERT INTO plain VALUES (4,4); INSERT INTO keyless VALUES (4);",
+    );
+    mirror.cycle().await;
+    exact("after statements there");
+    assert_eq!(
+        mirror.states().keys().collect::<Vec<_>>(),
+        ["keyless", "plain"]
+    );
+}
+
+/// And one database on a server that does not, however the DSN spells it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_database_spelt_in_other_letters_is_followed_where_case_does_not_count() {
+    let mysql = MysqlContainer::start_variant(
+        "mysql84-one-case",
+        "mysql:8.4",
+        "mysql",
+        &[
+            "--server-id=187",
+            "--log-bin=mysql-bin",
+            "--gtid-mode=ON",
+            "--enforce-gtid-consistency=ON",
+            "--lower-case-table-names=1",
+        ],
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let mirror = Mirror::on(
+        mysql,
+        "CREATE TABLE plain (id INT PRIMARY KEY, v INT); INSERT INTO plain VALUES (1,1);",
+    )
+    .await;
+    mirror.store_probe(&probe(&mirror.pool, "APP").await.expect("probe"));
+    mirror.source(
+        "INSERT INTO plain VALUES (2,2); USE App; ALTER TABLE plain ADD COLUMN extra INT;\
+         INSERT INTO plain VALUES (3,3,3); TRUNCATE TABLE APP.plain; INSERT INTO aPP.plain VALUES (4,4,4);",
+    );
+    mirror.cycle().await;
+    mirror.assert_exact("plain");
+}
+
 /// The probe stored when a statement is read again, or before it is read at
 /// all, can be from after it.
 #[tokio::test(flavor = "multi_thread")]

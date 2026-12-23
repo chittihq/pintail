@@ -550,12 +550,49 @@ impl Head {
     /// Whether every table the statement names is of another database than
     /// `database`, a name without one being of `session`'s. A statement that
     /// names none belongs to no other.
-    pub(crate) fn of_another_database(&self, database: &str, session: &str) -> bool {
+    pub(crate) fn of_another_database(&self, database: Database<'_>, session: &str) -> bool {
         !self.names.is_empty()
             && self
                 .names
                 .iter()
                 .all(|name| !name.in_database(database, session))
+    }
+}
+
+/// The mirrored database, and how its server tells names apart.
+///
+/// With `lower_case_table_names=0`, `App` and `app` are two databases, and a
+/// name is the mirrored one's only as it is written. With 1 or 2 they are one,
+/// and a statement or a DSN may spell it either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Database<'a> {
+    name: &'a str,
+    case_sensitive: bool,
+}
+
+impl<'a> Database<'a> {
+    pub(crate) const fn new(name: &'a str, case_sensitive: bool) -> Self {
+        Self {
+            name,
+            case_sensitive,
+        }
+    }
+
+    /// Whether `name` is this database.
+    pub(crate) fn is(self, name: &str) -> bool {
+        if self.case_sensitive {
+            name == self.name
+        } else {
+            name.eq_ignore_ascii_case(self.name)
+        }
+    }
+}
+
+/// On a server that does not tell case apart.
+#[cfg(test)]
+impl<'a> From<&'a str> for Database<'a> {
+    fn from(name: &'a str) -> Self {
+        Self::new(name, false)
     }
 }
 
@@ -570,10 +607,10 @@ impl Name {
     /// Whether this names a table of `database`. Without a database of its
     /// own the name is of the session's, and an unknown session's (empty) is
     /// taken to be `database`.
-    pub(crate) fn in_database(&self, database: &str, session: &str) -> bool {
+    pub(crate) fn in_database(&self, database: Database<'_>, session: &str) -> bool {
         match self.schema.as_deref() {
-            Some(schema) => schema.eq_ignore_ascii_case(database),
-            None => session.is_empty() || session.eq_ignore_ascii_case(database),
+            Some(schema) => database.is(schema),
+            None => session.is_empty() || database.is(session),
         }
     }
 }
@@ -738,11 +775,26 @@ mod tests {
     }
 
     #[test]
+    fn a_name_in_other_letters_is_another_database_only_where_case_counts() {
+        use super::Database;
+        let statement = Tokens::of("DROP TABLE App.a, `APP`.b").head();
+        let (told_apart, one) = (Database::new("app", true), Database::new("app", false));
+        assert!(statement.of_another_database(told_apart, "app"));
+        assert!(!statement.of_another_database(one, "other"));
+        let unqualified = Tokens::of("TRUNCATE t").head();
+        assert!(unqualified.of_another_database(told_apart, "App"));
+        assert!(!unqualified.of_another_database(told_apart, "app"));
+        assert!(!unqualified.of_another_database(one, "App"));
+        // A log that does not say whose the session was.
+        assert!(!unqualified.of_another_database(told_apart, ""));
+    }
+
+    #[test]
     fn a_statement_is_of_another_database_only_when_every_name_is() {
         let other = |statement: &str, session: &str| {
             Tokens::of(statement)
                 .head()
-                .of_another_database("app", session)
+                .of_another_database("app".into(), session)
         };
         assert!(other("DROP TABLE other.a, other.b", "app"));
         assert!(!other("DROP TABLE other.a, app.b", "app"));
