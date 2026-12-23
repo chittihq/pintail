@@ -2285,6 +2285,59 @@ fn store_recopys_probe(
     store_live_probe(metadata, database_id, probed, Own::All)
 }
 
+/// Renames an open table, its rows and its files to what the source calls it
+/// now, where that differs from before in its letters alone. A copy under the
+/// new spelling would register a second row beside the first, which then
+/// waits for a copy for good, and write into files nobody opens again.
+fn take_the_sources_spelling(
+    metadata: &MetaStore,
+    database_id: &str,
+    target: &mut CdcTarget,
+    name: &str,
+    probed: &TakenProbe,
+) -> Result<(), CdcError> {
+    let old = target.source.name.clone();
+    if old == name {
+        return Ok(());
+    }
+    let root = target.store.directory().parent().map(Path::to_path_buf);
+    let root = root.ok_or_else(|| CdcError::Ddl("table directory has no parent".to_owned()))?;
+    let directory = pintail_store::table_directory(&root, name);
+    // Not where the file system has one name for both.
+    let moves = std::fs::canonicalize(&directory).ok().as_deref() != Some(target.store.directory());
+    // What another release left beside the row under other letters.
+    for row in metadata.tables(database_id)? {
+        if row.name != old && same_in_any_case(&row.name, name) {
+            metadata.remove_table(database_id, &row.name)?;
+        }
+    }
+    let inventory = || {
+        let own = Own::None;
+        Ok(live_probe_json(metadata, database_id, probed, own)?)
+    };
+    let standing = metadata.rename_table(
+        database_id,
+        &old,
+        name,
+        &TableRename {
+            step: "",
+            probe_json: &inventory,
+            old_name_followed: false,
+            // The one row left is told from the new name by its letters.
+            tells_case_apart: true,
+            now: &Utc::now().to_rfc3339(),
+        },
+    )?;
+    if moves {
+        remove_generation_files(&root, &mut [], &BTreeSet::new(), name)?;
+        target.store.rename_directory(&directory)?;
+    }
+    metadata.finish_table_rename(database_id, name, &standing)?;
+    // No statement did it, and the position of the last that did one is gone.
+    metadata.forget_table_renames(database_id)?;
+    Ok(())
+}
+
 /// Copies every target anew. Returns them in the order they came in, which
 /// is what the stream finds them by, and which of them the source no longer
 /// has: those are retired and keep their rows.
@@ -2299,7 +2352,7 @@ async fn resnapshot_targets(
     let order = targets
         .iter()
         .enumerate()
-        .map(|(index, target)| (target.source.name.clone(), index))
+        .map(|(index, target)| (in_any_case(&target.source.name), index))
         .collect::<HashMap<_, _>>();
     // The copy below rebuilds every target from the source as it IS, not as
     // it was when the stream started. The position was usually lost because
@@ -2338,6 +2391,7 @@ async fn resnapshot_targets(
                     None,
                 )??;
             }
+            take_the_sources_spelling(&metadata, database_id, &mut target, &fresh.name, &probed)?;
             target.source = fresh;
         }
         target.store.reset_for_resnapshot()?;
@@ -2393,7 +2447,7 @@ async fn resnapshot_targets(
         record_table_charset(pool, &metadata, database_id, &refreshed.database, name).await?;
     }
     metadata.follow_generation_marks(database_id)?;
-    let place = |target: &CdcTarget| order.get(&target.source.name).copied();
+    let place = |target: &CdcTarget| order.get(&in_any_case(&target.source.name)).copied();
     let gone = retired.iter().filter_map(place).collect();
     let mut targets = snapshot
         .targets

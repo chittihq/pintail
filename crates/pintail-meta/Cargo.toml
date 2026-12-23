@@ -12,6 +12,7 @@ failpoints = ["pintail-failpoint/failpoints"]
 
 [dependencies]
 pintail-failpoint.workspace = true
+pintail-types.workspace = true
 anyhow.workspace = true
 rusqlite.workspace = true
 

@@ -28,7 +28,7 @@ use pintail_sql::{
     IndexFacts, MetadataError, SourceFacts, Statement, execute_metadata, parse_statement,
 };
 use pintail_store::TableSnapshot;
-use pintail_types::{DataType, Value};
+use pintail_types::{DataType, TableNames, Value, in_any_case, same_in_any_case};
 use thiserror::Error;
 
 /// Default hard memory ceiling for one client query.
@@ -511,6 +511,8 @@ struct LoadedReplica {
     /// shared-execution key instead of the answer from before the change.
     load_id: u64,
     database: DatabaseRecord,
+    /// How the source tells the names of these apart.
+    names: TableNames,
     tables: Vec<TableRecord>,
     targets: Vec<ReaderTarget>,
     /// The catalog and column facts this load answers with. Both follow
@@ -2316,16 +2318,22 @@ impl ReplicaEngine {
         let tables = metadata
             .tables(database_id)
             .map_err(|error| QueryError::Internal(error.to_string()))?;
-        let table_records = tables
-            .iter()
-            .map(|table| (table.name.to_ascii_lowercase(), table))
-            .collect::<BTreeMap<_, _>>();
+        let names = report.names();
+        // Where an earlier release left one table a second row in other
+        // letters, the row that is not retired is the table's.
+        let mut table_records = BTreeMap::new();
+        for table in &tables {
+            let record = table_records.entry(names.key(&table.name)).or_insert(table);
+            if table.orphaned_at.is_none() {
+                *record = table;
+            }
+        }
         let root = self.tables_root(database_id);
         let mut opened = 0;
         let targets = report
             .tables
             .into_iter()
-            .filter(|source| table_records.contains_key(&source.name.to_ascii_lowercase()))
+            .filter(|source| table_records.contains_key(&names.key(&source.name)))
             .map(|mut source| {
                 let history = metadata
                     .schema_history(database_id, &source.name)
@@ -2335,7 +2343,7 @@ impl ReplicaEngine {
                     source.columns = serde_json::from_str(&record.columns_json)
                         .map_err(|error| QueryError::Internal(error.to_string()))?;
                 }
-                let record = table_records.get(&source.name.to_ascii_lowercase());
+                let record = table_records.get(&names.key(&source.name));
                 let ready = record.is_none_or(|record| table_copy_is_complete(record));
                 if let (false, Some(record)) = (ready, record) {
                     pintail_log::log_info!(
@@ -2354,7 +2362,7 @@ impl ReplicaEngine {
                     replica
                         .targets
                         .iter()
-                        .find(|target| target.source.name.eq_ignore_ascii_case(&source.name))
+                        .find(|target| names.same(&target.source.name, &source.name))
                         .filter(|target| target.unreadable.is_none())
                         .map(|target| (target, stamp))
                 });
@@ -2387,6 +2395,7 @@ impl ReplicaEngine {
             LoadedReplica {
                 server_version: report.server.version,
                 load_id: NEXT_REPLICA_LOAD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                names,
                 database,
                 tables,
                 targets,
@@ -2958,7 +2967,7 @@ fn source_result_nullability(
                 .iter()
                 .find(|fact| {
                     fact.database.eq_ignore_ascii_case(database.name())
-                        && fact.table.eq_ignore_ascii_case(table.name())
+                        && same_in_any_case(&fact.table, table.name())
                         && fact.column.eq_ignore_ascii_case(&column.name)
                 })
                 .and_then(|fact| fact.nullable)
@@ -3026,7 +3035,7 @@ fn build_catalog(replica: &LoadedReplica) -> Result<CatalogSnapshot, QueryError>
     let row_counts = replica
         .tables
         .iter()
-        .map(|table| (table.name.to_ascii_lowercase(), table.rows_synced))
+        .map(|table| (replica.names.key(&table.name), table.rows_synced))
         .collect::<BTreeMap<_, _>>();
     // A source with case-sensitive table names can hold `T1` and `t1`, which
     // names here cannot tell apart. Both stay out of the catalog: a query
@@ -3035,18 +3044,18 @@ fn build_catalog(replica: &LoadedReplica) -> Result<CatalogSnapshot, QueryError>
     let mut spellings = BTreeMap::<String, usize>::new();
     for target in &replica.targets {
         *spellings
-            .entry(target.source.name.to_ascii_lowercase())
+            .entry(in_any_case(&target.source.name))
             .or_default() += 1;
     }
     let entries = replica
         .targets
         .iter()
         .enumerate()
-        .filter(|(_, target)| spellings[&target.source.name.to_ascii_lowercase()] == 1)
+        .filter(|(_, target)| spellings[&in_any_case(&target.source.name)] == 1)
         .map(|(index, target)| {
             let id = table_id(index)?;
             let rows = row_counts
-                .get(&target.source.name.to_ascii_lowercase())
+                .get(&replica.names.key(&target.source.name))
                 .copied()
                 .or(target.source.estimated_rows)
                 .unwrap_or(0);

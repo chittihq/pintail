@@ -176,7 +176,7 @@ fn position_key(mark: CopyMark, database_id: &str, table: &str) -> String {
     format!(
         "{}:{database_id}:{}",
         mark.key(),
-        table.to_ascii_lowercase()
+        pintail_types::in_any_case(table)
     )
 }
 
@@ -187,7 +187,7 @@ fn transactions_key(mark: CopyMark, database_id: &str, table: &str) -> String {
     format!(
         "{}_gtids:{database_id}:{}",
         mark.key(),
-        table.to_ascii_lowercase()
+        pintail_types::in_any_case(table)
     )
 }
 
@@ -332,7 +332,7 @@ pub(crate) fn rename_table_settings(
     const OF_TABLE: &str = "substr(key, -length(?1)) = ?1 COLLATE NOCASE \
          AND length(key) > length(?1) \
          AND instr(substr(key, 1, length(key) - length(?1)), ':') = 0";
-    let end = |name: &str| format!(":{database_id}:{}", name.to_ascii_lowercase());
+    let end = |name: &str| format!(":{database_id}:{}", pintail_types::in_any_case(name));
     let (old, new) = (end(old_name), end(new_name));
     if old == new {
         return Ok(());

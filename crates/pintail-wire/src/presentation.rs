@@ -6,7 +6,7 @@ use pintail_sql::{
     BoundJoinKind, BoundQuery, DatePart, ScalarFunction, SourceFacts, SpatialFunction,
     WindowFunction,
 };
-use pintail_types::{DataType, Value};
+use pintail_types::{DataType, Value, same_in_any_case};
 
 use crate::engine::QueryField;
 
@@ -294,7 +294,7 @@ fn column_fact<'a>(
     let table = database.table_by_id(reference.table_id)?;
     facts.columns.iter().find(|fact| {
         fact.database.eq_ignore_ascii_case(database.name())
-            && fact.table.eq_ignore_ascii_case(table.name())
+            && same_in_any_case(&fact.table, table.name())
             && fact.column.eq_ignore_ascii_case(&reference.name)
     })
 }

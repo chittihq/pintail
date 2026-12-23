@@ -2736,3 +2736,72 @@ async fn a_polled_database_is_copied_from_whatever_its_source_has_executed() {
         .expect("polled");
     assert_eq!(behind().await, None);
 }
+
+/// A table that is called `Report` here and `report` at a source with one
+/// name for both: the source before wrote it so, or it was made again. The
+/// copy of everything after a lost position gives it its new name.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_full_copy_calls_a_table_what_the_source_calls_it_now() {
+    let mysql = MysqlContainer::start_variant(
+        "mysql84-one-case",
+        "mysql:8.4",
+        "mysql",
+        &[
+            "--server-id=187",
+            "--log-bin=mysql-bin",
+            "--gtid-mode=ON",
+            "--enforce-gtid-consistency=ON",
+            "--lower-case-table-names=1",
+        ],
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let mirror = Mirror::on(
+        mysql,
+        "CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (1,1);\
+         CREATE TABLE zebra (id INT PRIMARY KEY, v INT); INSERT INTO zebra VALUES (1,1);",
+    )
+    .await;
+    let mut before = mirror.open().0;
+    for table in &mut before.tables {
+        if table.name == "report" {
+            table.name = "Report".to_owned();
+        }
+    }
+    let probe_json = || Ok(serde_json::to_string(&before)?);
+    let metadata = mirror.metadata();
+    let standing = metadata
+        .rename_table(
+            DATABASE_ID,
+            "report",
+            "Report",
+            &pintail_meta::TableRename {
+                step: "",
+                probe_json: &probe_json,
+                old_name_followed: false,
+                tells_case_apart: true,
+                now: NOW,
+            },
+        )
+        .expect("as the source before wrote it");
+    metadata
+        .finish_table_rename(DATABASE_ID, "Report", &standing)
+        .expect("renamed");
+    let directory = |name| pintail_store::table_directory(&mirror.root, name);
+    std::fs::rename(directory("report"), directory("Report")).expect("files");
+
+    mirror.source(
+        "INSERT INTO report VALUES (2,2); INSERT INTO zebra VALUES (2,2); FLUSH BINARY LOGS;",
+    );
+    let last = mirror.source("SHOW BINARY LOGS;");
+    let last = last.lines().last().and_then(|line| line.split('\t').next());
+    mirror.source(&format!("PURGE BINARY LOGS TO '{}';", last.expect("a log")));
+    mirror.cycle().await;
+    mirror.source("INSERT INTO report VALUES (3,3); INSERT INTO zebra VALUES (3,3);");
+    mirror.cycle().await;
+    let rows = mirror.states_of_all().into_keys().collect::<Vec<_>>();
+    assert_eq!(rows, ["report", "zebra"]);
+    mirror.assert_exact("report");
+    mirror.assert_exact("zebra");
+    assert!(!directory("Report").exists());
+}

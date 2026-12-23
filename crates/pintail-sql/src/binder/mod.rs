@@ -4716,7 +4716,7 @@ fn resolve_wildcard_table<'a>(
             [relation] => table.relation_name.eq_ignore_ascii_case(relation),
             [database, table_name] => {
                 table.database_name.eq_ignore_ascii_case(database)
-                    && table.table_name.eq_ignore_ascii_case(table_name)
+                    && pintail_types::same_in_any_case(&table.table_name, table_name)
             }
             _ => false,
         })
@@ -5810,7 +5810,7 @@ fn bind_column(identifiers: &[Ident], tables: &[BoundTable]) -> Result<BoundExpr
                 });
                 table.is_some_and(|table| {
                     table.database_name.eq_ignore_ascii_case(&database.value)
-                        && table.table_name.eq_ignore_ascii_case(&table_name.value)
+                        && pintail_types::same_in_any_case(&table.table_name, &table_name.value)
                         && column.name.eq_ignore_ascii_case(&column_name.value)
                 })
             }

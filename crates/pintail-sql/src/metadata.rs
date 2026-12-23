@@ -762,7 +762,7 @@ fn table_indexes(
                 .iter()
                 .find(|index| {
                     index.database.eq_ignore_ascii_case(database)
-                        && index.table.eq_ignore_ascii_case(table_name)
+                        && pintail_types::same_in_any_case(&index.table, table_name)
                         && index.unique
                         && same_columns(&index.columns, key_columns)
                 })
@@ -777,7 +777,7 @@ fn table_indexes(
     // then the non-unique secondaries introspection tools read.
     for index in &facts.indexes {
         if !index.database.eq_ignore_ascii_case(database)
-            || !index.table.eq_ignore_ascii_case(table_name)
+            || !pintail_types::same_in_any_case(&index.table, table_name)
         {
             continue;
         }
@@ -805,7 +805,7 @@ fn same_columns(left: &[String], right: &[String]) -> bool {
 fn leading_index_column(facts: &SourceFacts, database: &str, table: &str, column: &str) -> bool {
     facts.indexes.iter().any(|index| {
         index.database.eq_ignore_ascii_case(database)
-            && index.table.eq_ignore_ascii_case(table)
+            && pintail_types::same_in_any_case(&index.table, table)
             && (!index.unique || index.columns.len() > 1)
             && index
                 .columns
@@ -1119,7 +1119,8 @@ fn table_foreign_keys<'facts>(
     facts: &'facts SourceFacts,
 ) -> impl Iterator<Item = &'facts ForeignKeyFacts> {
     facts.foreign_keys.iter().filter(move |key| {
-        key.database.eq_ignore_ascii_case(database) && key.table.eq_ignore_ascii_case(table)
+        key.database.eq_ignore_ascii_case(database)
+            && pintail_types::same_in_any_case(&key.table, table)
     })
 }
 
@@ -2318,7 +2319,7 @@ fn column_fact<'facts>(
 ) -> Option<&'facts ColumnFacts> {
     facts.columns.iter().find(|fact| {
         fact.database.eq_ignore_ascii_case(database)
-            && fact.table.eq_ignore_ascii_case(table)
+            && pintail_types::same_in_any_case(&fact.table, table)
             && fact.column.eq_ignore_ascii_case(column)
     })
 }

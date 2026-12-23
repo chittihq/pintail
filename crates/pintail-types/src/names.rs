@@ -110,4 +110,74 @@ mod tests {
         assert_eq!(find(&["Report"], "REPORT"), Some("Report"));
         assert_eq!(find(&["Report"], "reports"), None);
     }
+
+    /// No code of the workspace compares the names of tables by itself. This
+    /// reads the text for what a table's name is called there, so it finds
+    /// the comparison written as all of them were, not every one there could
+    /// be.
+    #[test]
+    fn nothing_else_compares_the_names_of_tables() {
+        const NAMES: [&str; 13] = [
+            "table.name",
+            "table.name()",
+            "table_name",
+            "table_name()",
+            "source.name",
+            "source().name",
+            "record.name",
+            "row.name",
+            "target.name",
+            "referenced_table",
+            "fact.table",
+            "index.table",
+            "key.table",
+        ];
+        fn sources(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(directory).expect("a directory").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(crates).expect("the crates").flatten() {
+            let source = entry.path().join("src");
+            if source.is_dir() {
+                sources(&source, &mut files);
+            }
+        }
+        assert!(files.len() > 50, "{files:?}");
+        let mut own = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("text");
+            let text = text.split("#[cfg(test)]\nmod tests").next().expect("code");
+            // A chain of calls over several lines is one expression.
+            let text = text.split_whitespace().collect::<String>();
+            for comparison in [".eq_ignore_ascii_case(", ".to_ascii_lowercase()"] {
+                for (at, _) in text.match_indices(comparison) {
+                    let (before, after) = (&text[..at], &text[at + comparison.len()..]);
+                    let argument = after.split([')', ',']).next().unwrap_or_default();
+                    let argument = argument.trim_start_matches('&');
+                    let named = |name: &&str| {
+                        before.ends_with(*name)
+                            || comparison.ends_with('(')
+                                && argument.trim_end_matches('(') == name.trim_end_matches("()")
+                    };
+                    if NAMES.iter().any(named) {
+                        let from = before.char_indices().rev().nth(50).map_or(0, |(at, _)| at);
+                        let line = &before[from..];
+                        own.push(format!("{}: {line}{comparison}{argument}", file.display()));
+                    }
+                }
+            }
+        }
+        // A table written over the wire is a local database's, which has no
+        // source: its names are one in any case.
+        own.retain(|line| !line.contains("/pintail-write/"));
+        assert!(own.is_empty(), "{}", own.join("\n"));
+    }
 }

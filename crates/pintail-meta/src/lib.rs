@@ -577,7 +577,10 @@ impl GenerationMark {
             Self::StatementPosition => "schema_statement_position",
             Self::TableCharset => "schema_table_charset",
         };
-        format!("{kind}:{database_id}:{}", table_name.to_ascii_lowercase())
+        format!(
+            "{kind}:{database_id}:{}",
+            pintail_types::in_any_case(table_name)
+        )
     }
 }
 
@@ -3130,7 +3133,7 @@ impl MetaStore {
         }
         self.delete_setting(&format!(
             "schema_table_charset_first:{database_id}:{}",
-            table_name.to_ascii_lowercase()
+            pintail_types::in_any_case(table_name)
         ))
     }
 
