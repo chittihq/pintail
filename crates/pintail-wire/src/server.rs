@@ -5572,10 +5572,14 @@ fn substitute_parameters(sql: &str, parameters: &[String]) -> Result<String, Str
 /// identifiers and comments — while preserving byte length so offsets into
 /// the result still index the original statement.
 ///
-/// `MySQL` executes the body of a version comment (`/*! ... */`), so its
-/// contents stay visible; a `?` in there really is a parameter.
+/// `MySQL` executes the body of a version comment (`/*! ... */`), so it is
+/// read as the SQL it is: a `?` in there is a parameter, one inside a string
+/// literal in there is not.
 fn sql_code_only(sql: &str) -> Vec<u8> {
-    let bytes = sql.as_bytes();
+    code_only(sql.as_bytes())
+}
+
+fn code_only(bytes: &[u8]) -> Vec<u8> {
     let mut code = vec![b' '; bytes.len()];
     let mut index = 0;
     while index < bytes.len() {
@@ -5627,7 +5631,7 @@ fn sql_code_only(sql: &str) -> Vec<u8> {
                     index += 1;
                 }
                 if let Some(body) = pintail_sql::executable_comment_body(&bytes[start..index]) {
-                    code[index - body.len()..index].copy_from_slice(body);
+                    code[index - body.len()..index].copy_from_slice(&code_only(body));
                 }
                 index = (index + 2).min(bytes.len());
             }
@@ -6891,6 +6895,14 @@ ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
         // MySQL executes a version comment, so a parameter inside one counts.
         assert_eq!(placeholder_offsets("SELECT /*!40001 ? */ FROM t").len(), 1);
         assert_eq!(placeholder_offsets("SELECT 1 /*!999999 + ? */").len(), 0);
+        // The comment's body is SQL, so a quoted '?' in there is text.
+        for sql in [
+            "SELECT ?, /*! '?' */ FROM t",
+            "SELECT /*!80000 \"?\", ? */ AS `a?` FROM t",
+            "SELECT ? /*! AS `a?` */ FROM t",
+        ] {
+            assert_eq!(placeholder_offsets(sql).len(), 1, "{sql}");
+        }
 
         // "limit" inside a comment previously flipped the clause context and
         // produced an integer preview for an ordinary expression parameter.
