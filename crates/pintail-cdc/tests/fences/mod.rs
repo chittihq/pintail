@@ -907,6 +907,44 @@ async fn a_table_whose_name_differs_only_in_case_is_another_one() {
     mirror.assert_exact("MOVED");
 }
 
+/// `Report` and `report` both had a row, and `Report` was dropped: it is
+/// retired with its rows. An online schema change then swaps another table in
+/// under the name `report`. That takes the place of the retired one, whose
+/// letters it does not share, and the stream goes on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_swap_under_a_name_retired_in_other_letters_is_followed() {
+    let mirror = Mirror::of(
+        "CREATE TABLE Report (id INT PRIMARY KEY, v INT); INSERT INTO Report VALUES (1,1);\
+         CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (2,2);\
+         CREATE TABLE stage (id INT PRIMARY KEY, v INT); INSERT INTO stage VALUES (3,3);\
+         CREATE TABLE beside (id INT PRIMARY KEY);",
+    )
+    .await;
+    // Neither is followed while the source has both.
+    let mut unlisted = mirror.open_matching(|name| name == "beside").0;
+    unlisted
+        .tables
+        .retain(|table| !table.name.eq_ignore_ascii_case("report"));
+    mirror.store_probe(&unlisted);
+    mirror.source("DROP TABLE Report;");
+    mirror.cycle_taking(Takes::None).await;
+    mirror.store_probe(&mirror.probe().await);
+    let rows = mirror.states_of_all().into_keys().collect::<Vec<_>>();
+    assert_eq!(rows, ["Report", "beside", "report", "stage"]);
+
+    mirror.source(
+        "RENAME TABLE report TO report_old, stage TO report; INSERT INTO report VALUES (4,4);\
+         INSERT INTO report_old VALUES (5,5); INSERT INTO beside VALUES (6);",
+    );
+    mirror.cycle_taking(Takes::None).await;
+    let rows = mirror.states_of_all().into_keys().collect::<Vec<_>>();
+    assert_eq!(rows, ["beside", "report", "report_old"]);
+    for table in ["beside", "report", "report_old"] {
+        mirror.assert_exact(table);
+    }
+}
+
 /// And one database on a server that does not, however the DSN spells it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]

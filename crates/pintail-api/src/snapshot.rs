@@ -1316,42 +1316,6 @@ fn snapshot_event(database_id: &str, progress: SnapshotProgress) -> ApiEvent {
     }
 }
 
-/// Has the row and the files of `source`'s table under another spelling give
-/// way before it is copied. They are of the same table, which the source
-/// writes otherwise since it was made again; or of a retired one, where the
-/// source tells the two apart and only one of them can be followed. The copy
-/// would register a second row beside it otherwise, and leave one of the two
-/// waiting for a copy for good.
-fn take_the_spelling_of(
-    metadata: &pintail_meta::MetaStore,
-    database_id: &str,
-    source: &pintail_probe::SourceTable,
-    directory: &FsPath,
-) -> Result<(), String> {
-    let row = metadata
-        .table(database_id, &source.name)
-        .map_err(display)?
-        .map(|row| row.name);
-    let retired_only = row.is_none();
-    let spelled = metadata
-        .superseded_table_name(database_id, &source.name, retired_only)
-        .map_err(display)?;
-    let Some(spelled) = spelled.filter(|spelled| *spelled != source.name) else {
-        return Ok(());
-    };
-    if let Some(root) = directory.parent() {
-        let files = table_directory(root, &spelled);
-        if files.exists() {
-            std::fs::remove_dir_all(&files).map_err(display)?;
-            pintail_store::publish_changes_under(&files);
-        }
-    }
-    metadata
-        .supersede_table_generation(database_id, &source.name, retired_only)
-        .map_err(display)?;
-    Ok(())
-}
-
 /// Opens a table store at its durable schema-history version: live DDL can
 /// evolve a store past the probe's version-1 shape, and opening it with a
 /// stale schema fails with a version mismatch (the resync path did exactly
@@ -1365,8 +1329,9 @@ pub(crate) fn open_tracked_store(
     wipe_on_schema_mismatch: bool,
     copy: Option<TableCopy>,
 ) -> Result<pintail_store::TableStore, String> {
-    if copy.is_some() {
-        take_the_spelling_of(metadata, database_id, source, &directory)?;
+    if let (Some(_), Some(root)) = (&copy, directory.parent()) {
+        pintail_cdc::take_the_spelling(metadata, database_id, root, &source.name)
+            .map_err(display)?;
     }
     let history = metadata
         .schema_history(database_id, &source.name)

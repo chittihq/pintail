@@ -3601,15 +3601,17 @@ fn follow_rename(
     // everything the control plane has of it at once. It is still marked as
     // dropped if the process dies in between, and found again. A name that
     // only waits for its table has neither: the rename below takes its row.
-    let only_waits = named_row(metadata, database_id, mirrored, new_name)?
-        .is_some_and(|row| waits_for_its_table(&row) && !row.copy_complete);
-    if !only_waits
-        && let Some(orphan) = metadata.superseded_table_name(database_id, new_name, true)?
-    {
-        let tracked = target_indexes.values().copied().collect();
-        remove_generation_files(&root, targets, &tracked, &orphan)?;
-        metadata.remove_table(database_id, &orphan)?;
-    }
+    // Whatever its letters: only one table of the name can be followed.
+    let tracked = target_indexes.values().copied().collect();
+    clear_retired(
+        metadata,
+        database_id,
+        &root,
+        targets,
+        &tracked,
+        new_name,
+        |row| mirrored.same(&row.name, new_name) && waits_for_its_table(row) && !row.copy_complete,
+    )?;
     let old_name = std::mem::replace(&mut targets[index].source.name, new_name.to_owned());
     target_indexes.remove(&in_any_case(&old_name));
     target_indexes.insert(in_any_case(new_name), index);
@@ -5102,7 +5104,71 @@ fn supersede_generation(
         stored_name.as_deref().unwrap_or(table),
     )?;
     let reset = metadata.supersede_table_generation(database_id, table, orphaned_only)?;
+    clear_retired(
+        metadata,
+        database_id,
+        root,
+        targets,
+        &tracked,
+        table,
+        |row| row.name == table,
+    )?;
     Ok(reset)
+}
+
+/// Removes the retired tables whose name is `name` in whatever letters, but
+/// for the rows that `stays` names: the files first, then the row, as
+/// [`supersede_generation`] does.
+fn clear_retired(
+    metadata: &MetaStore,
+    database_id: &str,
+    root: &Path,
+    targets: &mut [CdcTarget],
+    tracked: &BTreeSet<usize>,
+    name: &str,
+    stays: impl Fn(&TableRecord) -> bool,
+) -> Result<(), CdcError> {
+    for row in metadata.tables(database_id)? {
+        if row.orphaned_at.is_some() && same_in_any_case(&row.name, name) && !stays(&row) {
+            remove_generation_files(root, targets, tracked, &row.name)?;
+            metadata.remove_table(database_id, &row.name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Has the rows and the files of `name`'s table under other spellings give
+/// way before the table is copied under that one. They are of the same table,
+/// which the source writes otherwise since it was made again; or of a retired
+/// one, where the source tells the two apart and only one of them can be
+/// followed. The copy would register a second row beside them otherwise, and
+/// leave one of the two waiting for a copy for good.
+///
+/// # Errors
+///
+/// Returns an error when the control plane or the files cannot be changed.
+pub fn take_the_spelling(
+    metadata: &MetaStore,
+    database_id: &str,
+    root: &Path,
+    name: &str,
+) -> Result<(), CdcError> {
+    let own = metadata.table(database_id, name)?.map(|row| row.name);
+    let retired_only = own.is_none();
+    let spelled = metadata.superseded_table_name(database_id, name, retired_only)?;
+    if let Some(spelled) = spelled.filter(|spelled| spelled != name) {
+        remove_generation_files(root, &mut [], &BTreeSet::new(), &spelled)?;
+        metadata.supersede_table_generation(database_id, name, retired_only)?;
+    }
+    clear_retired(
+        metadata,
+        database_id,
+        root,
+        &mut [],
+        &BTreeSet::new(),
+        name,
+        |row| row.name == name,
+    )
 }
 
 /// Removes the files stored under a table's name. A store still open on them
