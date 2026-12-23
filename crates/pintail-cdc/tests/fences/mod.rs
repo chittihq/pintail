@@ -2138,6 +2138,73 @@ async fn a_statement_about_a_table_that_is_not_open_counts() {
     }
 }
 
+/// A table was copied again after the source had put another one under its
+/// name, and it is not open when that is read. The copy is of the table that
+/// has the name: under every setting for new tables it stays as it is, is
+/// opened where the statement is read, and is followed from there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_copy_made_ahead_of_its_statement_stays_though_it_is_not_open() {
+    for (statement, live) in [
+        (
+            "DROP TABLE report; CREATE TABLE report (id INT PRIMARY KEY, v INT)",
+            &["fresh", "report"][..],
+        ),
+        (
+            "RENAME TABLE report TO old, fresh TO report",
+            &["old", "report"],
+        ),
+        (
+            "RENAME TABLE app.report TO staging.gone, staging.other TO app.report",
+            &["fresh", "report"],
+        ),
+    ] {
+        for takes in [Takes::Any, Takes::None, Takes::Except(&["report"])] {
+            for whole in [true, false] {
+                let case = format!("{takes:?}, whole: {whole}, {statement}");
+                let mirror = Mirror::of(
+                    "CREATE TABLE report (id INT PRIMARY KEY, v INT);\
+                     INSERT INTO report VALUES (1,1);\
+                     CREATE TABLE fresh LIKE report; INSERT INTO fresh VALUES (5,50);\
+                     CREATE DATABASE staging; CREATE TABLE staging.other LIKE report;",
+                )
+                .await;
+                let mut unlisted = mirror.open().0;
+                unlisted.tables.retain(|table| table.name != "report");
+                mirror.source(&format!("{statement}; INSERT INTO report VALUES (7,70);"));
+                let ahead = mirror.probe().await;
+                mirror.recopy(&ahead, "report").await.expect("its copy");
+                mirror.store_probe(&unlisted);
+                mirror.source("INSERT INTO report VALUES (8,80); DELETE FROM report WHERE id = 7;");
+                let control = Connection::open(&mirror.metadata_path).expect("control plane");
+                if whole {
+                    control
+                        .execute_batch(
+                            "CREATE TRIGGER once BEFORE UPDATE ON tables \
+                               WHEN NEW.name = 'report' AND NEW.state = 'snapshotting' \
+                               BEGIN SELECT RAISE(ABORT, 'it was copied already'); END;",
+                        )
+                        .expect("arm");
+                } else {
+                    mirror
+                        .metadata()
+                        .fail_table_copy(DATABASE_ID, "report", "cut short", true)
+                        .expect("owed");
+                }
+                mirror.cycle_taking(takes).await;
+                let states = mirror.states().into_keys().collect::<Vec<_>>();
+                assert_eq!(states, live, "{case}");
+                if whole {
+                    mirror.assert_exact("report");
+                    mirror.source("INSERT INTO report VALUES (9,90);");
+                    mirror.cycle_taking(takes).await;
+                    mirror.assert_exact("report");
+                }
+            }
+        }
+    }
+}
+
 /// A run dies inside the rename of a followed table that was never copied:
 /// before the copy under the new name, before the old name goes, and before
 /// the checkpoint. Alone, as the second of two renames in one statement, and

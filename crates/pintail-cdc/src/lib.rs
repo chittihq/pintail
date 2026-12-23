@@ -2557,9 +2557,26 @@ async fn apply_ddl_actions(
                     .get(&new_name.to_ascii_lowercase())
                     .copied()
                     .filter(|&index| Some(index) != old || !mirrored.tells_case_apart());
-                let copied_as_new = new.is_some_and(|index| {
+                let mut copied_as_new = new.is_some_and(|index| {
                     holds(index) && mirrored.same(&targets[index].source.name, &new_name)
                 });
+                // Or it is not open, and its copy says as much.
+                let mut in_the_way = None;
+                if new.is_none() {
+                    let own = old.map(|index| targets[index].source.name.clone());
+                    let rows = metadata.tables(database_id)?.into_iter();
+                    in_the_way = rows
+                        .filter(|row| {
+                            row.orphaned_at.is_none()
+                                && row.name.eq_ignore_ascii_case(&new_name)
+                                && own.as_ref() != Some(&row.name)
+                        })
+                        .min_by_key(|row| row.name != new_name);
+                    if let Some(row) = &in_the_way {
+                        copied_as_new = mirrored.same(&row.name, &new_name)
+                            && copied_since(metadata, database_id, row, place)?;
+                    }
+                }
                 let old_moves = old.filter(|&index| !holds(index));
                 // As the source's catalogue spells it, where it still has the
                 // name: a server that keeps names in lower case logs them as
@@ -2597,14 +2614,22 @@ async fn apply_ddl_actions(
                     // The new name's copy was made after this statement, so
                     // it is the renamed table already. What the old name
                     // still holds is the same table from before.
-                    (moved, Some(taken)) if copied_as_new => {
-                        owe_unfinished_copy(
-                            metadata,
-                            database_id,
-                            targets,
-                            taken,
-                            blocked_targets,
-                        )?;
+                    (moved, taken) if copied_as_new => {
+                        if let Some(taken) = taken {
+                            owe_unfinished_copy(
+                                metadata,
+                                database_id,
+                                targets,
+                                taken,
+                                blocked_targets,
+                            )?;
+                        } else {
+                            // To open it.
+                            queue.push_front(DdlAction::Create {
+                                table: new_name,
+                                if_not_exists: true,
+                            });
+                        }
                         if let Some(index) = moved {
                             retire_table(
                                 metadata,
@@ -2645,6 +2670,23 @@ async fn apply_ddl_actions(
                                 &format!("{statement}; {new_name} is already tracked"),
                                 None,
                             )?;
+                        }
+                    }
+                    (Some(index), None) if in_the_way.is_some() => {
+                        let reason = format!("{statement}; {new_name} is already tracked");
+                        quarantine_schema_change(
+                            metadata,
+                            database_id,
+                            &targets[index],
+                            index,
+                            blocked_targets,
+                            &reason,
+                            None,
+                        )?;
+                        if let Some(row) =
+                            in_the_way.filter(|row| mirrored.same(&row.name, &new_name))
+                        {
+                            metadata.mark_table_needs_resync(database_id, &row.name, &reason)?;
                         }
                     }
                     (Some(index), None) => {
@@ -3190,6 +3232,35 @@ async fn apply_ddl_actions(
                 {
                     continue;
                 }
+                let row = named_row(metadata, database_id, mirrored, &table)?;
+                if let Some(row) = row.filter(|row| row.orphaned_at.is_none()) {
+                    if row.copy_complete && copied_since(metadata, database_id, &row, place)? {
+                        // Copied after this statement: these are the rows the
+                        // table has. What is behind the copy passes it, and
+                        // what comes after it is taken in from here on.
+                        let source = find_source_table(&refreshed, mirrored, &table);
+                        if let Some(source) = source.filter(|_| row.paused.is_none()) {
+                            let root = new_table_root(options, targets)?;
+                            open_copied_table(
+                                metadata,
+                                (metadata_path, &root),
+                                database_id,
+                                source,
+                                targets,
+                                target_indexes,
+                                [&mut *snapshot_fences, &mut *read_to],
+                                place.kind,
+                                &probed,
+                            )?;
+                        }
+                        continue;
+                    }
+                    // It may be the table that is there already, and that is
+                    // copied in its own time.
+                    if if_not_exists {
+                        continue;
+                    }
+                }
                 if !owed.contains(&table.to_ascii_lowercase())
                     && given_to_a_table_not_followed(
                         metadata,
@@ -3239,20 +3310,7 @@ async fn apply_ddl_actions(
                     continue;
                 };
                 let table = source.name.clone();
-                let root = options
-                    .new_table_root
-                    .clone()
-                    .or_else(|| {
-                        targets
-                            .first()
-                            .and_then(|target| target.store.directory().parent())
-                            .map(Path::to_path_buf)
-                    })
-                    .ok_or_else(|| {
-                        CdcError::Ddl(
-                            "auto-including a table requires a target storage root".to_owned(),
-                        )
-                    })?;
+                let root = new_table_root(options, targets)?;
                 supersede_generation(
                     metadata,
                     database_id,
@@ -3382,14 +3440,14 @@ async fn apply_ddl_actions(
                 target_indexes.insert(table.to_ascii_lowercase(), index);
                 // Stored by the copy itself, before it read a row. The stream
                 // has yet to read what the source did meanwhile.
-                for (mark, marks) in [
-                    (CopyMark::Holds, &mut *snapshot_fences),
-                    (CopyMark::ReadTo, &mut *read_to),
-                ] {
-                    if let Some(stored) = metadata.copy_mark(mark, database_id, &table)? {
-                        marks.insert(index, Fence::new(stored, place.kind));
-                    }
-                }
+                load_copy_marks(
+                    metadata,
+                    database_id,
+                    &table,
+                    index,
+                    place.kind,
+                    [&mut *snapshot_fences, &mut *read_to],
+                )?;
                 recovery_point("cdc.create.after_copy")?;
                 // The children of a new table can be older than it, and what
                 // it deleted before this copy is behind the fence.
@@ -3628,17 +3686,17 @@ fn is_followed(row: &TableRecord) -> bool {
     waits_for_its_table(row) || row.orphaned_at.is_none()
 }
 
-/// Whether the rows of a table that is not open are a copy made after the
-/// statement at `place`: that copy is of whatever had the name by then, and
-/// the statement says nothing of it.
+/// Whether the table of this row, which is not open, had its copy begun after
+/// the statement at `place`: it is whatever had the name by then, and the
+/// statement says nothing of it. The copy need not be whole. One that is still
+/// owed is of that later table as well.
 fn copied_since(
     metadata: &MetaStore,
     database_id: &str,
     row: &TableRecord,
     place: &EventPlace<'_>,
 ) -> Result<bool, CdcError> {
-    Ok(row.copy_complete
-        && row.orphaned_at.is_none()
+    Ok(row.orphaned_at.is_none()
         && metadata
             .copy_mark(CopyMark::Holds, database_id, &row.name)?
             .is_some_and(|mark| Fence::new(mark, place.kind).holds(place)))
@@ -3667,6 +3725,85 @@ fn retire_row(
         metadata.mark_table_orphaned(database_id, name, reason, &now)?;
     }
     Ok(())
+}
+
+/// Where the tables lie that the stream makes.
+fn new_table_root(options: &CdcOptions, targets: &[CdcTarget]) -> Result<PathBuf, CdcError> {
+    options
+        .new_table_root
+        .clone()
+        .or_else(|| {
+            targets
+                .first()
+                .and_then(|target| target.store.directory().parent())
+                .map(Path::to_path_buf)
+        })
+        .ok_or_else(|| {
+            CdcError::Ddl("auto-including a table requires a target storage root".to_owned())
+        })
+}
+
+/// Takes the marks of a table's copy as those of the open table `index`.
+fn load_copy_marks(
+    metadata: &MetaStore,
+    database_id: &str,
+    table: &str,
+    index: usize,
+    kind: PositionKind,
+    [snapshot_fences, read_to]: [&mut Fences; 2],
+) -> Result<(), CdcError> {
+    for (mark, marks) in [
+        (CopyMark::Holds, snapshot_fences),
+        (CopyMark::ReadTo, read_to),
+    ] {
+        if let Some(stored) = metadata.copy_mark(mark, database_id, table)? {
+            marks.insert(index, Fence::new(stored, kind));
+        }
+    }
+    Ok(())
+}
+
+/// Opens a table that has a whole copy and that this run did not open, and
+/// lists it. One whose files do not open is owed a copy.
+#[allow(clippy::too_many_arguments)]
+fn open_copied_table(
+    metadata: &MetaStore,
+    (metadata_path, root): (&Path, &Path),
+    database_id: &str,
+    source: &SourceTable,
+    targets: &mut Vec<CdcTarget>,
+    target_indexes: &mut BTreeMap<String, usize>,
+    marks: [&mut Fences; 2],
+    kind: PositionKind,
+    probed: &TakenProbe,
+) -> Result<(), CdcError> {
+    let name = &source.name;
+    let opened = CdcTarget::open_tracked(
+        metadata_path,
+        database_id,
+        source.clone(),
+        new_table_directory(root, name),
+        StoreOptions::default(),
+    );
+    let target = match opened {
+        Ok(target) => target,
+        Err(CdcError::Store(error)) if superseded_layout(&error) => {
+            let reason = format!("its stored files no longer match its schema: {error}");
+            metadata.mark_table_needs_resync(database_id, name, &reason)?;
+            return Ok(());
+        }
+        Err(CdcError::InvalidConfiguration(reason)) => {
+            metadata.mark_table_needs_resync(database_id, name, &reason)?;
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let index = targets.len();
+    targets.push(target);
+    target_indexes.insert(name.to_ascii_lowercase(), index);
+    load_copy_marks(metadata, database_id, name, index, kind, marks)?;
+    let own = Own::Table(&targets[index].source);
+    store_live_probe(metadata, database_id, probed, own)
 }
 
 /// Whether a statement gives the name to a new table that is not mirrored: the
