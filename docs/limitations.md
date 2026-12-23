@@ -240,6 +240,11 @@ stays readable as a list of things to fix.
   `MySQL` refuses it with error 1690, and in a prepared statement a result
   past 9223372036854775807 reads as a negative number.
 - A MEDIUMINT column is declared INT in result-set metadata.
+- The column of a recursive CTE takes its anchor's type, and a member's value
+  past that type is answered where MySQL refuses it with error 1264 (`SELECT
+  tinyint_col ... UNION ALL SELECT n + 100 ...`). A prepared statement then
+  declares the column BIGINT; a prepared result large enough to be streamed
+  has been declared by then, and ends with an error at that value instead.
 - JSON paths support member steps, numeric and `last`-relative indexes,
   ranges (`[M to N]`), wildcards (`.*`, `[*]`) and recursive descent (`**`)
   in the multi-target functions (`JSON_EXTRACT`, `JSON_CONTAINS_PATH`), with

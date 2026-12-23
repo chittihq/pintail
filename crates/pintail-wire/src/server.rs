@@ -3533,39 +3533,52 @@ fn query_output_to_response(
             String::new(),
         );
     }
-    let columns = output
-        .fields
-        .iter()
-        .map(|field| mysql_column(field, group_concat_max_len, charset, negotiated))
-        .collect::<Vec<_>>();
-    let mut rows = EncodedRows::with_capacity(output.rows.len());
-    let encoded = encode_rows(
-        &output.fields,
-        &output.rows,
-        binary,
-        charset,
-        &mut rows,
-        |rows| {
-            if encoded_limit > 0 && rows.resident_bytes() > encoded_limit {
-                return Err((
-                    ErrorKind::ErUnknownError,
-                    format!(
-                        "query memory limit exceeded: the encoded result set alone is over \
-                     {encoded_limit} bytes; narrow the projection or add a LIMIT"
-                    ),
-                ));
+    // Nothing is sent yet, so a column declared too narrow for one of its
+    // values is declared again and the rows are encoded from the start.
+    let mut fields = output.fields;
+    loop {
+        let columns = fields
+            .iter()
+            .map(|field| mysql_column(field, group_concat_max_len, charset, negotiated))
+            .collect::<Vec<_>>();
+        let mut rows = EncodedRows::with_capacity(output.rows.len());
+        let encoded = encode_rows(
+            &fields,
+            &columns,
+            &output.rows,
+            binary,
+            charset,
+            &mut rows,
+            |rows| {
+                if encoded_limit > 0 && rows.resident_bytes() > encoded_limit {
+                    return Err((
+                        ErrorKind::ErUnknownError,
+                        format!(
+                            "query memory limit exceeded: the encoded result set alone is over \
+                         {encoded_limit} bytes; narrow the projection or add a LIMIT"
+                        ),
+                    ));
+                }
+                Ok(())
+            },
+        );
+        match encoded {
+            Ok(()) => {
+                return Response::Rows(Box::new(ResultSet {
+                    columns,
+                    rows,
+                    binary,
+                }));
             }
-            Ok(())
-        },
-    );
-    if let Err((kind, message)) = encoded {
-        return Response::Error(kind, message);
+            Err(Unencoded::Stopped(kind, message)) => return Response::Error(kind, message),
+            Err(Unencoded::Misfit { column, value }) => {
+                let declared = fields[column]
+                    .wire_column
+                    .get_or_insert_with(|| columns[column].clone());
+                widen(declared, &value);
+            }
+        }
     }
-    Response::Rows(Box::new(ResultSet {
-        columns,
-        rows,
-        binary,
-    }))
 }
 
 fn single_byte_charset(name: &str) -> Option<pintail_types::CharacterSet> {
@@ -3631,13 +3644,14 @@ fn put_encoded_text_cell(row: &mut TextRow<'_>, cell: Cell<'_>, field: &QueryFie
 /// hands a chunk on - and stopping at the first error either returns.
 fn encode_rows(
     fields: &[QueryField],
+    columns: &[Column],
     rows: &ResultRows,
     binary: bool,
     charset: &str,
     into: &mut EncodedRows,
     mut after_row: impl FnMut(&mut EncodedRows) -> Result<(), (ErrorKind, String)>,
-) -> Result<(), (ErrorKind, String)> {
-    let binary_failure = |error: io::Error| (ErrorKind::ErUnknownError, error.to_string());
+) -> Result<(), Unencoded> {
+    let stopped = |(kind, message)| Unencoded::Stopped(kind, message);
     let mut cells = Vec::new();
     for source in rows.sources() {
         match source {
@@ -3645,49 +3659,77 @@ fn encode_rows(
                 for row in values {
                     if binary {
                         cells.clear();
-                        for (field, value) in fields.iter().zip(row) {
+                        for (index, (field, value)) in fields.iter().zip(row).enumerate() {
                             let encoded = wire_text_value(value, field, charset);
-                            cells.push(
-                                binary_column_value(field, &encoded).map_err(binary_failure)?,
-                            );
+                            let cell = binary_column_value(&columns[index], &encoded);
+                            cells.push(cell.map_err(|Misfit| Unencoded::Misfit {
+                                column: index,
+                                value: value.clone(),
+                            })?);
                         }
                         into.push_binary_row(&cells);
                     } else {
                         let mut text = into.text_row();
-                        for (field, value) in fields.iter().zip(row) {
+                        for (column, (field, value)) in fields.iter().zip(row).enumerate() {
+                            if !text_fits(field, &Cell::Value(value)) {
+                                let value = value.clone();
+                                return Err(Unencoded::Misfit { column, value });
+                            }
                             let encoded = wire_text_value(value, field, charset);
                             put_text_value(&mut text, &encoded, field);
                         }
                     }
-                    after_row(into)?;
+                    after_row(into).map_err(stopped)?;
                 }
             }
             RowSource::Batch(batch) => {
                 for row in batch.selection().selected_rows() {
                     if binary {
                         cells.clear();
-                        for (field, column) in fields.iter().zip(batch.columns()) {
+                        for (index, (field, column)) in
+                            fields.iter().zip(batch.columns()).enumerate()
+                        {
                             let value = column.value_owned(row).unwrap_or(Value::Null);
                             let encoded = wire_text_value(&value, field, charset);
-                            cells.push(
-                                binary_column_value(field, &encoded).map_err(binary_failure)?,
-                            );
+                            let cell = binary_column_value(&columns[index], &encoded);
+                            cells.push(cell.map_err(|Misfit| Unencoded::Misfit {
+                                column: index,
+                                value: value.clone(),
+                            })?);
                         }
                         into.push_binary_row(&cells);
                     } else {
                         let mut text = into.text_row();
-                        for (field, column) in fields.iter().zip(batch.columns()) {
+                        for (index, (field, column)) in
+                            fields.iter().zip(batch.columns()).enumerate()
+                        {
+                            let mut fits = true;
                             column.with_cell(row, |cell| {
+                                fits = text_fits(field, &cell);
                                 put_encoded_text_cell(&mut text, cell, field, charset);
                             });
+                            if !fits {
+                                return Err(Unencoded::Misfit {
+                                    column: index,
+                                    value: column.value_owned(row).unwrap_or(Value::Null),
+                                });
+                            }
                         }
                     }
-                    after_row(into)?;
+                    after_row(into).map_err(stopped)?;
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Why rows could not be put into packets.
+enum Unencoded {
+    /// Column `column` was declared too narrow for `value`.
+    Misfit { column: usize, value: Value },
+    /// What `after_row` stopped them with.
+    Stopped(ErrorKind, String),
 }
 
 /// Encoded bytes a streamed result gathers before handing them to the
@@ -3719,6 +3761,8 @@ struct WireSink {
     /// streaming; gone once it has.
     begin: Option<tokio::sync::oneshot::Sender<RowStream>>,
     fields: Vec<QueryField>,
+    /// The declarations the client has been sent.
+    columns: Vec<Column>,
     chunks: Option<tokio::sync::mpsc::Sender<RowChunk>>,
 }
 
@@ -3733,6 +3777,7 @@ impl WireSink {
             describe,
             begin: Some(begin),
             fields: Vec::new(),
+            columns: Vec::new(),
             chunks: None,
         }
     }
@@ -3774,8 +3819,9 @@ impl crate::engine::RowSink for WireSink {
                     self.encoding.negotiated,
                 )
             })
-            .collect();
+            .collect::<Vec<_>>();
         let (sender, chunks) = tokio::sync::mpsc::channel(STREAM_CHUNKS);
+        self.columns.clone_from(&columns);
         if begin.send(RowStream { columns, chunks }).is_err() {
             return false;
         }
@@ -3793,6 +3839,7 @@ impl crate::engine::RowSink for WireSink {
         let mut gone = false;
         let encoded = encode_rows(
             &self.fields,
+            &self.columns,
             &rows,
             self.encoding.binary,
             &self.encoding.charset,
@@ -3812,9 +3859,21 @@ impl crate::engine::RowSink for WireSink {
         match encoded {
             Ok(()) => chunk.is_empty() || chunks.blocking_send(RowChunk::Rows(chunk)).is_ok(),
             Err(_) if gone => false,
-            Err((kind, message)) => {
+            Err(failure) => {
                 // The rows could not be put into packets: that is how the
-                // result ends, after what was already sent.
+                // result ends, after what was already sent. The client has
+                // the declarations, so a value outside its own is refused.
+                let (kind, message) = match failure {
+                    Unencoded::Stopped(kind, message) => (kind, message),
+                    Unencoded::Misfit { column, .. } => (
+                        ErrorKind::ErUnknownError,
+                        format!(
+                            "a value of column '{}' does not fit the type the column was \
+                             declared with; CAST the column to a wider type",
+                            self.fields[column].name
+                        ),
+                    ),
+                };
                 let _ = chunks.blocking_send(RowChunk::Failed(kind, message));
                 self.chunks = None;
                 false
@@ -3847,11 +3906,34 @@ fn is_year_field(field: &QueryField) -> bool {
 
 fn bit_field_bytes(field: &QueryField, value: u64) -> Option<Vec<u8>> {
     let column = field.wire_column.as_ref()?;
-    (column.coltype == ColumnType::MysqlTypeBit).then(|| {
-        let width = usize::try_from(column.column_length.div_ceil(8))
-            .unwrap_or(8)
-            .min(8);
-        value.to_be_bytes()[8 - width..].to_vec()
+    (column.coltype == ColumnType::MysqlTypeBit)
+        .then(|| bit_bytes(column, i128::from(value)))
+        .flatten()
+}
+
+/// The bytes of a BIT column's value, most significant first; `None` where
+/// the column is too narrow for it.
+fn bit_bytes(column: &Column, value: i128) -> Option<Vec<u8>> {
+    let bits = column.column_length.min(64);
+    let value = u64::try_from(value).ok()?;
+    if bits < 64 && value >> bits != 0 {
+        return None;
+    }
+    let width = usize::try_from(bits.div_ceil(8)).ok()?;
+    Some(value.to_be_bytes()[8 - width..].to_vec())
+}
+
+/// Whether the text protocol writes `cell` whole under its declaration.
+/// Digits are digits whatever integer is declared; only a BIT column's text
+/// is bytes of the declared width.
+fn text_fits(field: &QueryField, cell: &Cell<'_>) -> bool {
+    let number = match cell {
+        Cell::Unsigned(number) | Cell::Value(Value::UInt64(number)) => i128::from(*number),
+        Cell::Signed(number) | Cell::Value(Value::Int64(number)) => i128::from(*number),
+        _ => return true,
+    };
+    field.wire_column.as_ref().is_none_or(|column| {
+        column.coltype != ColumnType::MysqlTypeBit || bit_bytes(column, number).is_some()
     })
 }
 
@@ -3937,116 +4019,131 @@ fn text_column_value(value: &Value) -> Option<Vec<u8>> {
     }
 }
 
-/// Renders one value in the binary protocol: fixed-width bytes for numeric
-/// and temporal columns, length-encoded text for everything else. Getting a
-/// column's width wrong here is silent — the client decodes *something*,
-/// just not the value that was meant.
+/// A value that the declaration its column was sent under cannot carry.
+struct Misfit;
+
+/// Renders one value in the binary protocol under `column`, the declaration
+/// the client decodes it by: fixed-width bytes for numeric and temporal
+/// columns, length-encoded text for everything else.
+///
+/// A binary row does not say what it holds, so a client reads bytes of
+/// another width or kind as some other value and reports nothing. This is
+/// the one place that writes them, and a value the declaration cannot carry
+/// whole is a [`Misfit`] here, never a shortened one.
 // One arm per wire type: splitting it hides the correspondence.
 #[allow(clippy::too_many_lines)]
-fn binary_column_value(field: &QueryField, value: &Value) -> io::Result<Option<Vec<u8>>> {
-    if let Some(number) = match value {
-        Value::Int64(number) => Some(u64::from_ne_bytes(number.to_ne_bytes())),
-        Value::UInt64(number) => Some(*number),
-        _ => None,
-    } && let Some(bytes) = bit_field_bytes(field, number)
-    {
-        let mut encoded = Vec::new();
-        put_length_encoded_bytes(&mut encoded, &bytes);
-        return Ok(Some(encoded));
-    }
-    if let Some(column) = &field.wire_column {
-        if matches!(column.coltype, ColumnType::MysqlTypeNewdecimal)
-            && !matches!(value, Value::Null)
-        {
-            let mut encoded = Vec::new();
-            put_length_encoded_bytes(&mut encoded, &text_column_value(value).unwrap_or_default());
-            return Ok(Some(encoded));
-        }
-        let integer = match value {
-            Value::Int64(value) => Some(*value),
-            Value::UInt64(value) => Some(i64::from_le_bytes(value.to_le_bytes())),
-            Value::Boolean(value) => Some(i64::from(*value)),
-            _ => None,
-        };
-        if let Some(integer) = integer {
-            let width = match column.coltype {
-                ColumnType::MysqlTypeTiny => Some(IntWidth::Tiny),
-                ColumnType::MysqlTypeShort | ColumnType::MysqlTypeYear => Some(IntWidth::Short),
-                ColumnType::MysqlTypeLong => Some(IntWidth::Long),
-                ColumnType::MysqlTypeLonglong => Some(IntWidth::LongLong),
-                _ => None,
-            };
-            if let Some(width) = width {
-                return Ok(Some(encode_binary_int(integer, width)));
-            }
-        }
+fn binary_column_value(column: &Column, value: &Value) -> Result<Option<Vec<u8>>, Misfit> {
+    if matches!(value, Value::Null) {
+        return Ok(None);
     }
     let length_encoded = |bytes: &[u8]| {
         let mut encoded = Vec::new();
         put_length_encoded_bytes(&mut encoded, bytes);
         encoded
     };
-    Ok(Some(match (field.data_type, value) {
-        (_, Value::Null) => return Ok(None),
-        (_, Value::Boolean(value)) => encode_binary_int(i64::from(*value), IntWidth::Tiny),
-        (Some(DataType::Int8), Value::Int64(value)) => encode_binary_int(*value, IntWidth::Tiny),
-        (Some(DataType::Int16 | DataType::Year), Value::Int64(value)) => {
-            encode_binary_int(*value, IntWidth::Short)
+    let integer = match value {
+        Value::Int64(number) => Some(i128::from(*number)),
+        Value::UInt64(number) => Some(i128::from(*number)),
+        Value::Boolean(flag) => Some(i128::from(*flag)),
+        // A whole number computed as a DECIMAL: `GREATEST(unsigned_col, 1)`.
+        Value::Utf8(digits) => digits.parse().ok(),
+        _ => None,
+    };
+    let text = match value {
+        Value::Utf8(text) | Value::Enum { label: text, .. } => Some(text.as_str()),
+        _ => None,
+    };
+    let width = match column.coltype {
+        ColumnType::MysqlTypeTiny => Some(IntWidth::Tiny),
+        ColumnType::MysqlTypeShort | ColumnType::MysqlTypeYear => Some(IntWidth::Short),
+        ColumnType::MysqlTypeLong => Some(IntWidth::Long),
+        ColumnType::MysqlTypeLonglong => Some(IntWidth::LongLong),
+        _ => None,
+    };
+    if let Some(width) = width {
+        let number = integer.ok_or(Misfit)?;
+        let bits = match width {
+            IntWidth::Tiny => 8,
+            IntWidth::Short => 16,
+            IntWidth::Long => 32,
+            IntWidth::LongLong => 64,
+        };
+        let range = if column.colflags.contains(ColumnFlags::UNSIGNED_FLAG) {
+            0..1_i128 << bits
+        } else {
+            -(1_i128 << (bits - 1))..1_i128 << (bits - 1)
+        };
+        if !range.contains(&number) {
+            return Err(Misfit);
         }
-        (Some(DataType::Int32), Value::Int64(value)) => encode_binary_int(*value, IntWidth::Long),
-        (_, Value::Int64(value)) => encode_binary_int(*value, IntWidth::LongLong),
-        (Some(DataType::UInt8), Value::UInt64(value)) => {
-            encode_binary_int(i64::from_le_bytes(value.to_le_bytes()), IntWidth::Tiny)
+        let low = number.to_le_bytes();
+        let low = low[..8].try_into().expect("eight of sixteen bytes");
+        return Ok(Some(encode_binary_int(i64::from_le_bytes(low), width)));
+    }
+    Ok(Some(match column.coltype {
+        ColumnType::MysqlTypeBit => {
+            let number = integer.ok_or(Misfit)?;
+            length_encoded(&bit_bytes(column, number).ok_or(Misfit)?)
         }
-        (Some(DataType::UInt16 | DataType::Year), Value::UInt64(value)) => {
-            encode_binary_int(i64::from_le_bytes(value.to_le_bytes()), IntWidth::Short)
+        ColumnType::MysqlTypeFloat | ColumnType::MysqlTypeDouble => {
+            // Doubles count every integer up to 2^53.
+            let number = match (value, integer) {
+                (Value::Float64(number), _) => number.get(),
+                (_, Some(number)) if number.unsigned_abs() <= 1 << 53 => {
+                    number.to_string().parse().map_err(|_| Misfit)?
+                }
+                _ => return Err(Misfit),
+            };
+            if column.coltype == ColumnType::MysqlTypeDouble {
+                number.to_le_bytes().to_vec()
+            } else {
+                // A FLOAT keeps about seven digits of any number in its
+                // range; past that it has none.
+                let single = number.to_string().parse::<f32>().map_err(|_| Misfit)?;
+                if single.is_infinite() && number.is_finite() {
+                    return Err(Misfit);
+                }
+                single.to_le_bytes().to_vec()
+            }
         }
-        (Some(DataType::UInt32), Value::UInt64(value)) => {
-            encode_binary_int(i64::from_le_bytes(value.to_le_bytes()), IntWidth::Long)
+        ColumnType::MysqlTypeDate => {
+            let text = text.ok_or(Misfit)?;
+            // The all-zero date is a value MySQL returns, and the binary
+            // protocol carries it as a zero-length temporal rather than a
+            // calendar date.
+            if text == "0000-00-00" {
+                vec![0]
+            } else {
+                let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| Misfit)?;
+                let (year, month, day) = calendar(date)?;
+                encode_binary_datetime(year, month, day, None)
+            }
         }
-        (_, Value::UInt64(value)) => {
-            encode_binary_int(i64::from_le_bytes(value.to_le_bytes()), IntWidth::LongLong)
+        ColumnType::MysqlTypeDatetime | ColumnType::MysqlTypeTimestamp => {
+            let text = text.ok_or(Misfit)?;
+            if text.starts_with("0000-00-00") {
+                vec![0]
+            } else {
+                let moment = parse_datetime(text)
+                    .or_else(|| {
+                        NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                            .ok()?
+                            .and_hms_opt(0, 0, 0)
+                    })
+                    .ok_or(Misfit)?;
+                let (year, month, day) = calendar(moment.date())?;
+                let small = |field: u32| u8::try_from(field).map_err(|_| Misfit);
+                let clock = (
+                    small(moment.hour())?,
+                    small(moment.minute())?,
+                    small(moment.second())?,
+                    Some(moment.and_utc().timestamp_subsec_micros()),
+                );
+                encode_binary_datetime(year, month, day, Some(clock))
+            }
         }
-        (Some(DataType::Float32), Value::Float64(value)) => {
-            let value = value.get().to_string().parse::<f32>().map_err(io_invalid)?;
-            value.to_le_bytes().to_vec()
-        }
-        (_, Value::Float64(value)) => value.get().to_le_bytes().to_vec(),
-        // The all-zero date is a value MySQL returns, and the binary protocol
-        // carries it as a zero-length temporal rather than a calendar date.
-        (Some(DataType::Date32 | DataType::DateTime64 { .. }), Value::Utf8(value))
-            if value.starts_with("0000-00-00") =>
-        {
-            vec![0]
-        }
-        (Some(DataType::Date32), Value::Utf8(value)) => {
-            let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(io_invalid)?;
-            encode_binary_datetime(
-                u16::try_from(date.year()).unwrap_or(0),
-                u8::try_from(date.month()).map_err(io_invalid)?,
-                u8::try_from(date.day()).map_err(io_invalid)?,
-                None,
-            )
-        }
-        (Some(DataType::DateTime64 { .. }), Value::Utf8(value)) => {
-            let datetime = parse_datetime(value).ok_or_else(|| {
-                io_invalid(format!("invalid canonical MySQL DATETIME value: {value}"))
-            })?;
-            let micros = datetime.and_utc().timestamp_subsec_micros();
-            encode_binary_datetime(
-                u16::try_from(datetime.year()).unwrap_or(0),
-                u8::try_from(datetime.month()).map_err(io_invalid)?,
-                u8::try_from(datetime.day()).map_err(io_invalid)?,
-                Some((
-                    u8::try_from(datetime.hour()).map_err(io_invalid)?,
-                    u8::try_from(datetime.minute()).map_err(io_invalid)?,
-                    u8::try_from(datetime.second()).map_err(io_invalid)?,
-                    Some(micros),
-                )),
-            )
-        }
-        (Some(DataType::Time64 { .. }), Value::Utf8(value)) => {
-            let time = MysqlTimeValue::parse(value).map_err(io_invalid)?;
+        ColumnType::MysqlTypeTime => {
+            let time = MysqlTimeValue::parse(text.ok_or(Misfit)?).map_err(|_| Misfit)?;
             encode_binary_time(
                 time.negative,
                 time.days,
@@ -4056,46 +4153,72 @@ fn binary_column_value(field: &QueryField, value: &Value) -> io::Result<Option<V
                 Some(time.micros),
             )
         }
-        (_, Value::Utf8(value) | Value::Enum { label: value, .. }) => {
-            match field.wire_hint {
-                // The advertised type decides the binary encoding; the
-                // carried value is canonical text.
-                Some(crate::engine::WireTypeHint::Time) => {
-                    let time = MysqlTimeValue::parse(value).map_err(io_invalid)?;
-                    encode_binary_time(
-                        time.negative,
-                        time.days,
-                        time.hours,
-                        time.minutes,
-                        time.seconds,
-                        Some(time.micros),
-                    )
-                }
-                Some(crate::engine::WireTypeHint::Datetime) => {
-                    let datetime = parse_datetime(value).ok_or_else(|| {
-                        io_invalid(format!("invalid canonical MySQL DATETIME value: {value}"))
-                    })?;
-                    let micros = datetime.and_utc().timestamp_subsec_micros();
-                    encode_binary_datetime(
-                        u16::try_from(datetime.year()).unwrap_or(0),
-                        u8::try_from(datetime.month()).map_err(io_invalid)?,
-                        u8::try_from(datetime.day()).map_err(io_invalid)?,
-                        Some((
-                            u8::try_from(datetime.hour()).map_err(io_invalid)?,
-                            u8::try_from(datetime.minute()).map_err(io_invalid)?,
-                            u8::try_from(datetime.second()).map_err(io_invalid)?,
-                            Some(micros),
-                        )),
-                    )
-                }
-                Some(crate::engine::WireTypeHint::JsonText) | None => {
-                    length_encoded(value.as_bytes())
-                }
-            }
-        }
-        (_, Value::DecimalAverage(value)) => length_encoded(value.label.as_bytes()),
-        (_, Value::Binary(value)) => length_encoded(value),
+        _ => length_encoded(&text_column_value(value).unwrap_or_default()),
     }))
+}
+
+fn calendar(date: NaiveDate) -> Result<(u16, u8, u8), Misfit> {
+    Ok((
+        u16::try_from(date.year()).map_err(|_| Misfit)?,
+        u8::try_from(date.month()).map_err(|_| Misfit)?,
+        u8::try_from(date.day()).map_err(|_| Misfit)?,
+    ))
+}
+
+/// Gives `column` a declaration that carries `value`, and whatever it
+/// carried before: a wider integer, then DECIMAL, a DOUBLE for a FLOAT, and
+/// text for a value of
+/// another kind. Each step goes up that ladder, so it ends.
+fn widen(column: &mut Column, value: &Value) {
+    let whole = matches!(
+        value,
+        Value::Int64(_) | Value::UInt64(_) | Value::Boolean(_)
+    );
+    let negative = matches!(value, Value::Int64(number) if *number < 0);
+    let decimal = match value {
+        Value::Utf8(text) => pintail_types::parse_decimal_wide(text, 30)
+            .map(|_| text.split_once('.').map_or(0, |(_, digits)| digits.len())),
+        Value::DecimalAverage(average) => Some(usize::from(average.scale)),
+        _ => None,
+    };
+    let number = matches!(
+        column.coltype,
+        ColumnType::MysqlTypeBit
+            | ColumnType::MysqlTypeTiny
+            | ColumnType::MysqlTypeShort
+            | ColumnType::MysqlTypeYear
+            | ColumnType::MysqlTypeLong
+            | ColumnType::MysqlTypeLonglong
+    );
+    let mut flags = ColumnFlags::empty();
+    flags.set(
+        ColumnFlags::NOT_NULL_FLAG,
+        column.colflags.contains(ColumnFlags::NOT_NULL_FLAG),
+    );
+    if number && whole && column.coltype != ColumnType::MysqlTypeLonglong {
+        let unsigned = column.colflags.contains(ColumnFlags::UNSIGNED_FLAG)
+            || column.coltype == ColumnType::MysqlTypeBit;
+        column.coltype = ColumnType::MysqlTypeLonglong;
+        column.column_length = 20;
+        column.decimals = 0;
+        flags |= ColumnFlags::BINARY_FLAG;
+        flags.set(ColumnFlags::UNSIGNED_FLAG, unsigned && !negative);
+    } else if number && (whole || decimal.is_some()) {
+        column.coltype = ColumnType::MysqlTypeNewdecimal;
+        column.column_length = 67;
+        column.decimals = u8::try_from(decimal.unwrap_or(0)).unwrap_or(30).min(30);
+        flags |= ColumnFlags::BINARY_FLAG;
+    } else if column.coltype == ColumnType::MysqlTypeFloat && matches!(value, Value::Float64(_)) {
+        column.coltype = ColumnType::MysqlTypeDouble;
+        column.column_length = 22;
+        flags |= ColumnFlags::BINARY_FLAG;
+    } else {
+        column.coltype = ColumnType::MysqlTypeVarString;
+        column.column_length = 1024;
+        column.decimals = 31;
+        column.character_set = 224;
+    }
+    column.colflags = flags;
 }
 
 fn parse_datetime(value: &str) -> Option<NaiveDateTime> {
@@ -5733,10 +5856,6 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 fn io_other(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
-}
-
-fn io_invalid(error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
 }
 
 /// How often one key's connections are written down. Inside the window a
@@ -7588,9 +7707,131 @@ mod result_ceiling_tests {
             assert_eq!(&row[1..], &[0x12, 0xff]);
         }
         assert_eq!(
-            super::binary_column_value(&field, &value).unwrap(),
+            super::binary_column_value(field.wire_column.as_ref().unwrap(), &value)
+                .ok()
+                .unwrap(),
             Some(vec![2, 0x12, 0xff])
         );
+    }
+
+    /// Whatever a column was declared as, a value it cannot carry is never
+    /// sent cut: before anything is sent the column is declared wider, and
+    /// after that the result ends with an error.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table of declarations and values
+    fn a_value_outside_its_declaration_is_never_sent_cut() {
+        use super::{ColumnFlags, ColumnType, DataType, Value};
+        let field = |coltype, length, unsigned, data_type| {
+            let mut declaration = super::Column::new("x", coltype);
+            declaration.column_length = length;
+            declaration
+                .colflags
+                .set(ColumnFlags::UNSIGNED_FLAG, unsigned);
+            super::QueryField {
+                wire_column: Some(declaration),
+                name: "x".to_owned(),
+                data_type: Some(data_type),
+                nullable: true,
+                collation: None,
+                group_concat: false,
+                geometry: false,
+                timestamp: false,
+                wire_hint: None,
+            }
+        };
+        let text = |digits: &str| Value::Utf8(digits.to_owned());
+        let tiny = ColumnType::MysqlTypeTiny;
+        let big = ColumnType::MysqlTypeLonglong;
+        for (declared, value, data_type, expected) in [
+            ((tiny, 4, false), Value::Int64(300), DataType::Int64, big),
+            ((tiny, 3, true), Value::Int64(-1), DataType::Int64, big),
+            (
+                (big, 20, false),
+                Value::UInt64(u64::MAX),
+                DataType::UInt64,
+                ColumnType::MysqlTypeNewdecimal,
+            ),
+            (
+                (big, 20, true),
+                Value::Int64(-1),
+                DataType::Int64,
+                ColumnType::MysqlTypeNewdecimal,
+            ),
+            (
+                (big, 20, false),
+                text("1.5"),
+                DataType::Decimal {
+                    precision: 2,
+                    scale: 1,
+                },
+                ColumnType::MysqlTypeNewdecimal,
+            ),
+            (
+                (big, 20, false),
+                text("abc"),
+                DataType::Utf8,
+                ColumnType::MysqlTypeVarString,
+            ),
+            (
+                (ColumnType::MysqlTypeBit, 8, true),
+                Value::UInt64(300),
+                DataType::UInt64,
+                big,
+            ),
+            (
+                (ColumnType::MysqlTypeDate, 10, false),
+                text("2024-01-02 03:04:05"),
+                DataType::Utf8,
+                ColumnType::MysqlTypeVarString,
+            ),
+        ] {
+            let fields = vec![field(declared.0, declared.1, declared.2, data_type)];
+            // A row that fits comes first: it is encoded again too.
+            let rows = vec![vec![Value::Null], vec![value.clone()]];
+            let output = super::QueryOutput {
+                fields,
+                rows: rows.into(),
+                stats: super::QueryStats::default(),
+                truncated: false,
+                affected: None,
+            };
+            let response =
+                super::query_output_to_response(Ok(output), 1024, "utf8mb4", 224, true, 0);
+            let super::Response::Rows(result) = response else {
+                panic!("{value:?} was not answered");
+            };
+            assert_eq!(result.columns[0].coltype, expected, "{value:?}");
+            assert_eq!(result.rows.iter().count(), 2, "{value:?}");
+            assert!(
+                super::binary_column_value(&result.columns[0], &value).is_ok(),
+                "{value:?}"
+            );
+        }
+        // What fits stays as it was declared.
+        for value in [Value::Int64(-128), Value::Int64(127), text("5")] {
+            let column = field(tiny, 4, false, DataType::Int64).wire_column.unwrap();
+            assert!(super::binary_column_value(&column, &value).is_ok_and(|cell| cell.is_some()));
+        }
+        // A streamed result has been declared before its rows are read.
+        let (begin, stream) = tokio::sync::oneshot::channel();
+        let encoding = super::WireEncoding {
+            group_concat_max_len: 1024,
+            charset: "utf8mb4".to_owned(),
+            negotiated: 224,
+            binary: true,
+        };
+        let mut sink = super::WireSink::new(encoding, None, begin);
+        let fields = [field(tiny, 4, false, DataType::Int64)];
+        assert!(crate::engine::RowSink::begin(&mut sink, &fields));
+        let rows = vec![vec![Value::Int64(300)]].into();
+        assert!(!crate::engine::RowSink::rows(&mut sink, rows));
+        let mut stream = stream.blocking_recv().unwrap();
+        match stream.chunks.blocking_recv() {
+            Some(super::RowChunk::Failed(_, message)) => {
+                assert!(message.contains("does not fit the type"), "{message}");
+            }
+            _ => panic!("the stream did not end with an error"),
+        }
     }
 
     #[test]
@@ -7617,7 +7858,9 @@ mod result_ceiling_tests {
             assert_eq!(&row[1..], b"10.349990000000000000000000000000");
         }
         assert_eq!(
-            super::binary_column_value(&field, &value).unwrap(),
+            super::binary_column_value(field.wire_column.as_ref().unwrap(), &value)
+                .ok()
+                .unwrap(),
             Some(number.to_le_bytes().to_vec())
         );
     }
@@ -7648,7 +7891,12 @@ mod result_ceiling_tests {
         super::put_text_value(&mut plain.text_row(), &super::Value::UInt64(0), &computed);
         assert_eq!(&plain.iter().next().unwrap()[1..], b"0");
         assert_eq!(
-            super::binary_column_value(&field, &super::Value::UInt64(2001)).unwrap(),
+            super::binary_column_value(
+                field.wire_column.as_ref().unwrap(),
+                &super::Value::UInt64(2001)
+            )
+            .ok()
+            .unwrap(),
             Some(2001_u16.to_le_bytes().to_vec())
         );
     }
