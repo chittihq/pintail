@@ -240,6 +240,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   in place too. A schema change that still needs a recopy states its reason
   in the quarantine. The migrations gate covers fourteen more column-change
   shapes and can run under either row-metadata setting.
+- A JSON constant compared with a BIGINT, BIGINT UNSIGNED or YEAR column is
+  converted to the column's type first, as in MySQL: `id = CAST('"5"' AS JSON)`
+  is true for 5, and a lookup by key stays one. This holds for `=`, `<`, `IN`,
+  `BETWEEN`, a simple `CASE` and `NULLIF`, also over the derived, CTE and union
+  columns that MySQL types as BIGINT. JSON numbers are read exactly, also past
+  2^53, and `GREATEST` and `LEAST` over JSON compare as in MySQL. The shapes
+  that still differ or are refused are in `docs/limitations.md`.
+- A DECIMAL user variable keeps its type through `SET`, `SELECT ... INTO` and
+  copies, and a NULL bound as a `LIMIT` count reads as 0.
 - A JSON value compared with `TRUE`, `FALSE` or a predicate (`=`, `<>`,
   `<=>`, ordering, `IN`) is compared as a JSON boolean, as in MySQL, instead
   of being refused, where the predicate is written beside it; one that
