@@ -91,6 +91,16 @@
   },
   {
     "phase": "snapshot",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -1312,6 +1322,116 @@
   {
     "phase": "snapshot",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "query:calls by either side: as plain text",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "index:calls by either side: two contacts is read by both columns' indexes",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot",
+    "check": "index:calls by either side: lists on both sides is read by both columns' indexes",
     "status": "PASS"
   },
   {
@@ -1531,6 +1651,16 @@
   },
   {
     "phase": "orm-compat",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -2752,6 +2882,106 @@
   {
     "phase": "orm-compat",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "orm-compat",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -2851,6 +3081,16 @@
   },
   {
     "phase": "crud",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -4072,6 +4312,116 @@
   {
     "phase": "crud",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "query:calls by either side: as plain text",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "index:calls by either side: two contacts is read by both columns' indexes",
+    "status": "PASS"
+  },
+  {
+    "phase": "crud",
+    "check": "index:calls by either side: lists on both sides is read by both columns' indexes",
     "status": "PASS"
   },
   {
@@ -4171,6 +4521,16 @@
   },
   {
     "phase": "composite-keys",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -5392,6 +5752,106 @@
   {
     "phase": "composite-keys",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "composite-keys",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -5491,6 +5951,16 @@
   },
   {
     "phase": "type-edges",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -6712,6 +7182,106 @@
   {
     "phase": "type-edges",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "type-edges",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -6826,6 +7396,16 @@
   },
   {
     "phase": "ddl",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -8057,6 +8637,116 @@
   {
     "phase": "ddl",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "query:calls by either side: as plain text",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "index:calls by either side: two contacts is read by both columns' indexes",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl",
+    "check": "index:calls by either side: lists on both sides is read by both columns' indexes",
     "status": "PASS"
   },
   {
@@ -8156,6 +8846,16 @@
   },
   {
     "phase": "schema-drift-minimal",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -9387,6 +10087,106 @@
   {
     "phase": "schema-drift-minimal",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-minimal",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -9486,6 +10286,16 @@
   },
   {
     "phase": "schema-drift-unseen",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -10717,6 +11527,106 @@
   {
     "phase": "schema-drift-unseen",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "schema-drift-unseen",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -10846,6 +11756,16 @@
   },
   {
     "phase": "churn",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -12077,6 +12997,106 @@
   {
     "phase": "churn",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "churn",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -12176,6 +13196,16 @@
   },
   {
     "phase": "contention",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -13407,6 +14437,106 @@
   {
     "phase": "contention",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "contention",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -13531,6 +14661,16 @@
   },
   {
     "phase": "execution-budget",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -14762,6 +15902,106 @@
   {
     "phase": "execution-budget",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "execution-budget",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -14986,6 +16226,16 @@
   },
   {
     "phase": "connection-collation",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -16217,6 +17467,106 @@
   {
     "phase": "connection-collation",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "connection-collation",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -16336,6 +17686,16 @@
   },
   {
     "phase": "spill",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -17567,6 +18927,106 @@
   {
     "phase": "spill",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "spill",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -17686,6 +19146,16 @@
   },
   {
     "phase": "pooling",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -18917,6 +20387,106 @@
   {
     "phase": "pooling",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "pooling",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -19111,6 +20681,16 @@
   },
   {
     "phase": "local-database",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -20342,6 +21922,106 @@
   {
     "phase": "local-database",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "local-database",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -20446,6 +22126,16 @@
   },
   {
     "phase": "restart",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -21677,6 +23367,116 @@
   {
     "phase": "restart",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "query:calls by either side: as plain text",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "index:calls by either side: two contacts is read by both columns' indexes",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart",
+    "check": "index:calls by either side: lists on both sides is read by both columns' indexes",
     "status": "PASS"
   },
   {
@@ -21688,7 +23488,7 @@
     "phase": "activity-history",
     "check": "activity-history:the history is in the control plane pintail reads",
     "status": "PASS",
-    "detail": "150031 sync_runs rows for db_abb40e81910e7da86c6c17b441ea8e8d"
+    "detail": "150025 sync_runs rows for db_71faa86001ca0351e038a664ce858287"
   },
   {
     "phase": "activity-history",
@@ -21700,25 +23500,25 @@
     "phase": "activity-history",
     "check": "activity-history:scoped feed stays fast over a large history",
     "status": "PASS",
-    "detail": "p50 4ms p95 10ms over 150000 rows"
+    "detail": "p50 2ms p95 4ms over 150000 rows"
   },
   {
     "phase": "activity-history",
     "check": "activity-history:workspace feed stays fast over a large history",
     "status": "PASS",
-    "detail": "p50 4ms p95 8ms"
+    "detail": "p50 2ms p95 4ms"
   },
   {
     "phase": "activity-history",
     "check": "activity-history:25 concurrent feed reads do not pile up",
     "status": "PASS",
-    "detail": "p50 29ms p99 42ms"
+    "detail": "p50 19ms p99 29ms"
   },
   {
     "phase": "activity-history",
     "check": "activity-history:health answers while the feed is hammered",
     "status": "PASS",
-    "detail": "health p95 40ms"
+    "detail": "health p95 29ms"
   },
   {
     "phase": "activity-history",
@@ -21808,6 +23608,16 @@
   {
     "phase": "activity-history",
     "check": "converge:orders",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "converge:phone_contacts",
     "status": "PASS"
   },
   {
@@ -23043,6 +24853,106 @@
   {
     "phase": "activity-history",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "activity-history",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -23054,25 +24964,25 @@
     "phase": "poll-storm",
     "check": "poll-storm:no request fails under 25 open dashboards",
     "status": "PASS",
-    "detail": "0 failed of 4742"
+    "detail": "0 failed of 4871"
   },
   {
     "phase": "poll-storm",
     "check": "poll-storm:latency stays bounded",
     "status": "PASS",
-    "detail": "4742 requests: p50 4ms p99 15ms"
+    "detail": "4871 requests: p50 2ms p99 8ms"
   },
   {
     "phase": "poll-storm",
     "check": "poll-storm:health never stalls",
     "status": "PASS",
-    "detail": "health p99 4ms"
+    "detail": "health p99 9ms"
   },
   {
     "phase": "poll-storm",
     "check": "poll-storm:replication keeps pace under the storm",
     "status": "PASS",
-    "detail": "orders replica 4335 vs source 4335"
+    "detail": "orders replica 6787 vs source 6787"
   },
   {
     "phase": "poll-storm",
@@ -23162,6 +25072,16 @@
   {
     "phase": "poll-storm",
     "check": "converge:orders",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "converge:phone_contacts",
     "status": "PASS"
   },
   {
@@ -24397,6 +26317,106 @@
   {
     "phase": "poll-storm",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "poll-storm",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -24606,6 +26626,16 @@
   },
   {
     "phase": "control-plane",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -25837,6 +27867,106 @@
   {
     "phase": "control-plane",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "control-plane",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -25946,6 +28076,16 @@
   },
   {
     "phase": "snapshot-ddl-window",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -27177,6 +29317,106 @@
   {
     "phase": "snapshot-ddl-window",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "snapshot-ddl-window",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -27307,6 +29547,16 @@
   },
   {
     "phase": "drop-table-cdc",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -28538,6 +30788,106 @@
   {
     "phase": "drop-table-cdc",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-cdc",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -28657,6 +31007,16 @@
   },
   {
     "phase": "drop-table-recreate",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -29892,12 +32252,117 @@
   },
   {
     "phase": "drop-table-recreate",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
+    "check": "query:calls by either side: as plain text",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-recreate",
     "check": "service:drop-table-recreate:no table left service unexpectedly",
     "status": "PASS"
   },
   {
     "phase": "drop-table-polling",
     "check": "polling:fixtures replicate before the mode switch",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "polling:a poll cycle ended before anything is dropped",
     "status": "PASS"
   },
   {
@@ -29918,6 +32383,16 @@
   {
     "phase": "drop-table-polling",
     "check": "polling:re-probe restores replication for the surviving tables",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "drop-table:one dropped under polling leaves the catalog",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "drop-table:one dropped beside a probe leaves the catalog",
     "status": "PASS"
   },
   {
@@ -30017,6 +32492,16 @@
   },
   {
     "phase": "drop-table-polling",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -31248,6 +33733,106 @@
   {
     "phase": "drop-table-polling",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-table-polling",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -31373,6 +33958,16 @@
   },
   {
     "phase": "restart-during-snapshot",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -32604,6 +35199,106 @@
   {
     "phase": "restart-during-snapshot",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-snapshot",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -32740,6 +35435,16 @@
   },
   {
     "phase": "restart-during-resync",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -33975,6 +36680,106 @@
   },
   {
     "phase": "restart-during-resync",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
+    "check": "query:calls by either side: as plain text",
+    "status": "PASS"
+  },
+  {
+    "phase": "restart-during-resync",
     "check": "service:restart-during-resync:no table left service unexpectedly",
     "status": "PASS"
   },
@@ -33988,7 +36793,7 @@
     "phase": "memory-pressure",
     "check": "memory-pressure:the process survives the storm",
     "status": "PASS",
-    "detail": "wire 238 ok, http 73 ok, dashboards 206 ok; admission-refused×2"
+    "detail": "wire 240 ok, http 111 ok, dashboards 122 ok; no errors"
   },
   {
     "phase": "memory-pressure",
@@ -34000,31 +36805,31 @@
     "phase": "memory-pressure",
     "check": "memory-pressure:work still gets done",
     "status": "PASS",
-    "detail": "wire 238 of 240, http 73"
+    "detail": "wire 240 of 240, http 111"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:wire queries are not starved by the HTTP surface",
     "status": "PASS",
-    "detail": "wire p50 505ms p99 1889ms over 238 queries"
+    "detail": "wire p50 225ms p99 1032ms over 240 queries"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:health never stalls",
     "status": "PASS",
-    "detail": "health p99 18ms over 16 samples"
+    "detail": "health p99 10ms over 9 samples"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:the process stays inside its ceiling",
     "status": "PASS",
-    "detail": "peak RSS 186MB with a 256MB budget"
+    "detail": "peak RSS 163MB with a 256MB budget"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:the replica catches up after the storm",
     "status": "PASS",
-    "detail": "big 201600 vs source 201600"
+    "detail": "big 200900 vs source 200900"
   },
   {
     "phase": "memory-pressure",
@@ -34129,6 +36934,16 @@
   },
   {
     "phase": "memory-pressure",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -35364,6 +38179,106 @@
   },
   {
     "phase": "memory-pressure",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
+    "check": "query:calls by either side: as plain text",
+    "status": "PASS"
+  },
+  {
+    "phase": "memory-pressure",
     "check": "service:memory-pressure:no table left service unexpectedly",
     "status": "PASS"
   },
@@ -35389,13 +38304,13 @@
     "phase": "reconcile-memory",
     "check": "reconcile-memory:reconciliation converges the replica on the source",
     "status": "PASS",
-    "detail": "child 1800000 vs source 1800000 after 6.8s"
+    "detail": "child 1800000 vs source 1800000 after 6.7s"
   },
   {
     "phase": "reconcile-memory",
     "check": "reconcile-memory:reconciliation is bounded in memory",
     "status": "PASS",
-    "detail": "RSS 75MB before, peak 435MB during (margin 768MB)"
+    "detail": "RSS 76MB before, peak 434MB during (margin 768MB)"
   },
   {
     "phase": "reconcile-memory",
@@ -35494,6 +38409,16 @@
   },
   {
     "phase": "reconcile-memory",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -36725,6 +39650,106 @@
   {
     "phase": "reconcile-memory",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "reconcile-memory",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -36870,6 +39895,16 @@
   },
   {
     "phase": "drop-database",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -38101,6 +41136,106 @@
   {
     "phase": "drop-database",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "drop-database",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
@@ -38207,6 +41342,16 @@
   },
   {
     "phase": "ddl-documented-gaps",
+    "check": "converge:phone_calls",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "converge:phone_contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
     "check": "converge:product_reviews",
     "status": "PASS"
   },
@@ -39438,6 +42583,106 @@
   {
     "phase": "ddl-documented-gaps",
     "check": "query:the session database beside a table",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: one contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: two contacts",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: a name in every spelling",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: a name with trailing spaces",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: a contact without a number",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: no such contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: neither contact",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: a number nobody called",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: text parameters",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: a NULL parameter",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: a number against text",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: lists on both sides",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: a third column of another collation",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: a third column of integers",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: or neither side known",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: a filter beside",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: the last few",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: the last by key",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: everyone else",
+    "status": "PASS"
+  },
+  {
+    "phase": "ddl-documented-gaps",
+    "check": "query:calls by either side: as plain text",
     "status": "PASS"
   },
   {
