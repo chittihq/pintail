@@ -232,8 +232,8 @@ pub(crate) struct ReplicationStatus {
     /// Time since the cycle these describe ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_cycle_seconds: Option<f64>,
-    /// Nothing is read at the moment, because the source lacks transactions
-    /// that are applied here.
+    /// Nothing is read at the moment, because the source is another server or
+    /// lacks transactions that are applied here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for_source: Option<WaitingForSource>,
 }
@@ -243,6 +243,14 @@ pub(crate) struct ReplicationStatus {
 pub(crate) struct WaitingForSource {
     pub since: String,
     pub missing_transactions: u64,
+    /// What the server that answers calls itself.
+    pub server: String,
+    /// The server the rows here came from, as far as is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_from: Option<String>,
+    /// It does not go on by itself: the connection has to be corrected, or
+    /// a forced snapshot to say that this is the right server.
+    pub needs_confirmation: bool,
     pub message: String,
 }
 
@@ -251,6 +259,9 @@ impl From<pintail_cdc::SourceWait> for WaitingForSource {
         Self {
             since: wait.since.to_rfc3339(),
             missing_transactions: wait.missing,
+            server: wait.server.clone(),
+            read_from: wait.read_from.clone(),
+            needs_confirmation: wait.doubt.is_some(),
             message: wait.to_string(),
         }
     }

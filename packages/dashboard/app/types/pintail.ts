@@ -96,9 +96,21 @@ export interface ReplicationStatus {
   replication_lag_seconds?: number
   backlog_transactions?: number
   last_cycle_seconds?: number
-  /// Nothing is read at the moment: the source lacks transactions that are
-  /// applied here. The message says since when and what ends it.
-  waiting_for_source?: { since: string; missing_transactions: number; message: string }
+  /// Nothing is read at the moment: the source is another server or lacks
+  /// transactions that are applied here. The message says since when, and what
+  /// ends it.
+  waiting_for_source?: {
+    since: string
+    missing_transactions: number
+    /// What the server that answers calls itself.
+    server: string
+    /// The server the rows here came from, as far as is known.
+    read_from?: string
+    /// It does not go on by itself: an operator corrects the connection, or
+    /// says with a forced snapshot that this is the right server.
+    needs_confirmation: boolean
+    message: string
+  }
 }
 
 /// Where a source table stands against the catalog: `missing` is an

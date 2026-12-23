@@ -290,6 +290,13 @@ pub enum PollError {
     /// Source rows did not match the probed schema.
     #[error("polling decode failed: {0}")]
     Decode(String),
+    /// The database is empty or missing at the source.
+    #[error(
+        "the source has no tables in database {0}: it is empty or missing there, so nothing here \
+         was changed. Correct the connection if it leads to the wrong server; to take over the \
+         empty database, reset this one"
+    )]
+    NoTables(String),
 }
 
 impl PollError {
@@ -459,6 +466,10 @@ async fn poll_every_table(
                 if !table_is_gone(&mut connection, &report.database, name, &error).await? {
                     return Err(error);
                 }
+                if !has_tables(&mut connection, &report.database).await? {
+                    // Another server, more likely than one that dropped all.
+                    return Err(PollError::NoTables(report.database.clone()));
+                }
                 let now = Utc::now().to_rfc3339();
                 metadata.mark_table_orphaned(database_id, name, SOURCE_LACKS_TABLE, &now)?;
                 gone.push(name.clone());
@@ -521,6 +532,18 @@ async fn table_is_gone(
         )
         .await?;
     Ok(listed == Some(0))
+}
+
+/// Whether the source has any table in `database`.
+async fn has_tables(connection: &mut Conn, database: &str) -> Result<bool, PollError> {
+    let tables: Option<u64> = connection
+        .exec_first(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
+            (database,),
+        )
+        .await?;
+    Ok(tables != Some(0))
 }
 
 /// Segment upgrades one finished polling cycle may start: each rewrites a

@@ -1,8 +1,8 @@
 import { docker } from '../../lib'
 import { Source, until, type Context, type Scenario } from '../harness'
-import { Subject, withSubject, type Run } from '../subject'
+import { Subject, withSubject, type Run, type Status } from '../subject'
 
-const promise = 'crates/pintail-cdc/src/lineage.rs: another server behind the same database is followed if it holds the same data, and copied if it does not'
+const promise = 'crates/pintail-cdc/src/lineage.rs: another server behind the same database is followed if it holds the same data, and otherwise nothing here is replaced before an operator says so'
 
 /** Binary logs without the names of transactions: a position is one server's own. */
 const byFile = ['--gtid-mode=OFF', '--enforce-gtid-consistency=OFF']
@@ -153,7 +153,7 @@ const late = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   const again = [...early, ...await copied()]
   ctx.check('server:copies-no-table-from-a-late-replica', refused.includes('409') && refused.includes('has to wait'), refused)
   ctx.check('server:stands-still-behind-a-late-replica', !faults.length, faults.join(', '))
-  ctx.check('server:says-why-since-when-and-what-to-do', /lacks \d+ transactions.*since \d{4}-.*copied again.*forced snapshot/.test(first.message), first.message)
+  ctx.check('server:says-why-since-when-and-what-to-do', /lacks \d+ transactions.*since \d{4}-.*goes on by itself.*for an operator to say.*forced snapshot/.test(first.message), first.message)
   ctx.check('server:a-late-replica-copies-nothing', !again.length, again.join(', '))
   ctx.check('server:a-late-replica-loses-nothing', !wrong.length, wrong.join(' || '))
   await subject.prove()
@@ -256,7 +256,19 @@ const held = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await subject.prove()
 })
 
-/** The replica never got the last writes the mirror holds: they are gone at the source, and have to go here. */
+/** Waits until the mirror asks for a decision, and returns what it says. */
+async function asks(subject: Subject, timeout = 30_000) {
+  let wait: Status['replication']['waiting_for_source']
+  await until('it asks an operator', async () => { wait = (await subject.status()).replication.waiting_for_source; return Boolean(wait?.needs_confirmation) }, timeout)
+  return wait!
+}
+const uuid = (source: Source) => value(source, 'SELECT @@server_uuid')
+/** Tables that are not as they were: every one here is live and whole. A source that cannot be reached is an error of all of them. */
+const notLive = (subject: Subject) => subject.meta(db => db.query("SELECT name,state FROM tables WHERE db_id=? AND (orphaned_at IS NOT NULL OR copy_complete=0 OR state NOT IN ('streaming','error'))").all(subject.id)) as { name: string; state: string }[]
+/** The operator's word that this server is the right one. */
+const confirm = (subject: Subject) => subject.ask('/snapshot', { force: true })
+
+/** The replica never got the last writes the mirror holds: they are gone at the source. Once it has had its time for them, an operator says whether they go here. */
 const lost = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await level(primary, replica)
   await statement(replica, 'STOP REPLICA')
@@ -265,11 +277,106 @@ const lost = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   const copied = await copies(subject)
   await promote(replica)
   await pointAt(subject, replica)
-  wrong.push(...await exact(subject, 'quiet-after-the-loss', 180_000))
-  const again = await copied()
+  const { message } = await asks(subject, 180_000)
+  const { faults } = await standsStill(subject, 20)
+  const early = await copied()
+  ctx.check('server:a-loss-is-not-taken-over-by-itself', !early.length && !faults.length && !notLive(subject).length, [...early, ...faults, JSON.stringify(notLive(subject))].join(', '))
+  ctx.check('server:a-loss-is-told', /lacks \d+ transactions.*forced snapshot/.test(message) && message.includes(await uuid(replica)) && message.includes(await uuid(primary)), message)
+  await confirm(subject)
+  wrong.push(...await exact(subject, 'confirmed'))
   await subject.sql(round(3))
-  ctx.check('server:what-was-lost-is-copied', again.length > 0, wrong.join(' || '))
+  wrong.push(...await exact(subject, 'after-writes-there'))
   ctx.check('server:what-was-lost-is-gone', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
+/**
+ * The connection leads to a server that has nothing to do with the mirror:
+ * one with other rows in the same tables, or with an empty database, or
+ * without the database. Nothing here is replaced, retired or claimed, and
+ * once the connection is put right the mirror goes on where it was.
+ */
+const different = (ctx: Context, has: 'rows' | 'no-tables' | 'no-database') => pair(ctx, async (subject, primary) => {
+  const other = new Source(false, ['--server-id=956'])
+  try {
+    await other.start()
+    const connection = await other.connect()
+    try {
+      if (has !== 'no-database') await connection.query(`CREATE DATABASE ${subject.schema}`)
+      if (has === 'rows') await connection.query(`USE ${subject.schema}; ${Subject.small('a_side', 3, 'other')} ${Subject.small('b_doomed', 3, 'other')} ${subject.createSubject('other')} ${keyless('other')} ${Subject.small('z_tail', 3, 'other')}`)
+    } finally { connection.destroy() }
+    const copied = await copies(subject)
+    const before = await served(subject)
+    await subject.configure({ dsn: subject.directDsn(other) })
+    const faults: string[] = []
+    if (has === 'no-database') {
+      // The server refuses the connection itself, so there is nothing to ask it.
+      await until('it fails', async () => (await subject.activity()).some(run => run.status === 'error' && /Unknown database|Access denied/.test(run.error ?? '')), 60_000)
+      if ((await subject.status()).replication.caught_up) faults.push('claims to be caught up')
+    } else {
+      const wait = await asks(subject)
+      const [here, there] = [await uuid(primary), await uuid(other)]
+      ctx.check('server:a-different-server-is-called-that', wait.message.includes('this is a different server') && wait.message.includes(here) && wait.message.includes(there) && wait.read_from === here && wait.server === there, JSON.stringify(wait))
+      faults.push(...(await standsStill(subject, 70)).faults)
+      await ctx.restart()
+      faults.push(...(await standsStill(subject, 10)).faults)
+      for (const [suffix, body] of [['/tables/a_side/resync', undefined], ['/snapshot', { force: false }], ['/mode', { mode: 'polling' }]] as const) {
+        const answer = await subject.api(`${subject.path}${suffix}`, 'POST', body).then(() => 'accepted', String)
+        if (!answer.includes('409')) faults.push(`${suffix}: ${answer}`)
+      }
+      const probed = await subject.api(`${subject.path}/probe`).then(() => 'stored', String)
+      if (!probed.includes('409')) faults.push(`a probe of it is ${probed}`)
+    }
+    if (has !== 'rows') {
+      // Even the operator's word retires no table for a server that has none.
+      await confirm(subject).catch(() => {})
+      await until('the forced copy is refused', async () => (await subject.activity()).some(run => run.kind === 'snapshot' && run.status === 'error'), 60_000)
+    }
+    const now = await served(subject)
+    if (now !== before) faults.push(`served ${before}, then ${now}`)
+    ctx.check('server:nothing-is-replaced-by-a-different-server', !faults.length && !notLive(subject).length, `${faults.join(', ')} ${JSON.stringify(notLive(subject))}`)
+    const taken = (await copied()).filter(copy => !/error/.test(copy))
+    await subject.sql(round(2))
+    await subject.configure({ dsn: subject.directDsn(primary) })
+    const wrong = await exact(subject, 'the-connection-is-put-right')
+    const again = (await copied()).filter(copy => !/error/.test(copy))
+    ctx.check('server:goes-on-with-the-right-connection', !wrong.length && !taken.length && !again.length && !(await subject.status()).replication.waiting_for_source, [...wrong, ...taken, ...again].join(' || '))
+    if (has === 'rows') {
+      await pointAt(subject, other)
+      await asks(subject)
+      await confirm(subject)
+      const wrong = await exact(subject, 'confirmed')
+      await subject.sql(round(3))
+      wrong.push(...await exact(subject, 'after-writes-there'))
+      ctx.check('server:a-confirmed-server-is-followed', !wrong.length, wrong.join(' || '))
+    }
+    await subject.prove()
+  } finally { await other.close() }
+})
+
+/**
+ * The server is the right one, but its database is empty, and the log that
+ * says why is purged. A copy of everything would find no table and retire all
+ * of them.
+ */
+const emptied = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await promote(replica)
+  const before = await served(subject)
+  await ctx.stop()
+  await statement(primary, `SET sql_log_bin=0; DROP DATABASE ${subject.schema}; CREATE DATABASE ${subject.schema}; SET sql_log_bin=1; FLUSH BINARY LOGS; CREATE DATABASE padding; FLUSH BINARY LOGS`)
+  const [logs] = await primary.root.query({ sql: 'SHOW BINARY LOGS', rowsAsArray: true })
+  await statement(primary, `PURGE BINARY LOGS TO '${(logs as unknown[][]).at(-1)![0]}'`)
+  await ctx.start()
+  const { message } = await asks(subject)
+  const { faults } = await standsStill(subject, 10)
+  const now = await served(subject)
+  ctx.check('server:an-empty-database-retires-nothing', !faults.length && now === before && !notLive(subject).length, `${faults.join(', ')} ${now} ${JSON.stringify(notLive(subject))}`)
+  ctx.check('server:an-empty-database-is-told', message.includes('has no tables in this database'), message)
+  // The tables come back as a restored dump brings them.
+  await subject.follow(primary)
+  await subject.sql(`${Subject.small('a_side', 5, 'again')} ${Subject.small('b_doomed', 5, 'again')} ${subject.createSubject('again')} ${keyless('again')} ${Subject.small('z_tail', 5, 'again')}`)
+  const wrong = await exact(subject, 'the-tables-are-back', 90_000)
+  ctx.check('server:goes-on-with-the-tables', !wrong.length, wrong.join(' || '))
   await subject.prove()
 })
 
@@ -295,11 +402,18 @@ const backAgain = (ctx: Context, how: 'server' | 'purges' | 'drop') => pair(ctx,
       const connection = await other.connect()
       try { await connection.query(`CREATE DATABASE ${subject.schema}; USE ${subject.schema}; ${Subject.small('a_side', 3, 'other')} ${subject.createSubject('other')}`) } finally { connection.destroy() }
       await subject.configure({ dsn: subject.directDsn(other) })
+      await asks(subject)
+      const early = tables.filter(name => row(name).retired === 1)
+      ctx.check('server:nothing-is-retired-before-it-is-confirmed', !early.length, early.join())
+      await confirm(subject)
       await retired(tables)
       await ctx.stop()
       await subject.sql('DROP TABLE z_tail')
-      await ctx.start(site)
-      await subject.configure({ dsn: subject.directDsn(primary) }).catch(() => {})
+      await ctx.start()
+      // Back to the first one: a different server again, for what is here by now.
+      await subject.configure({ dsn: subject.directDsn(primary) })
+      await asks(subject)
+      await confirm(subject)
     } else {
       const purge = async () => {
         await statement(primary, 'FLUSH BINARY LOGS')
@@ -326,11 +440,14 @@ const backAgain = (ctx: Context, how: 'server' | 'purges' | 'drop') => pair(ctx,
       if (!replication.caught_up) return
       for (const table of ['b_doomed', 'k_notes']) if (row(table).retired) false_claims.add(`caught up while ${table} is retired and the source has it`)
     }
-    const deadline = Date.now() + 60_000
-    while (ctx.alive && Date.now() < deadline) { await watch().catch(() => {}); await Bun.sleep(100) }
-    await ctx.fired(site)
-    const between = ['b_doomed', 'k_notes'].map(table => `${table} ${JSON.stringify(row(table))}`).join(', ')
-    await ctx.start()
+    let between = 'copied by the forced snapshot'
+    if (how !== 'server') {
+      const deadline = Date.now() + 60_000
+      while (ctx.alive && Date.now() < deadline) { await watch().catch(() => {}); await Bun.sleep(100) }
+      await ctx.fired(site)
+      between = ['b_doomed', 'k_notes'].map(table => `${table} ${JSON.stringify(row(table))}`).join(', ')
+      await ctx.start()
+    }
     await until('they are copied', async () => { await watch(); return ['b_doomed', 'k_notes'].every(table => row(table).whole === 1 && row(table).retired === 0) }, 90_000)
     await subject.sql(`${round(5)}; UPDATE b_doomed SET body='later' WHERE id=3; DELETE FROM b_doomed WHERE id=4`)
     const wrong = await subject.settle('written after they are back', 60_000, ['z_tail'])
@@ -388,10 +505,25 @@ async function byPosition(ctx: Context, image?: string) {
       const to = await place(other)
       ctx.check('server:the-position-exists-there', from.file === to.file && from.offset === to.offset, `${JSON.stringify(from)} and ${JSON.stringify(to)}`)
       await statement(other, `USE ${subject.schema}; ${round(4)}`)
+      const elsewhere = await copies(subject)
+      const rows = await served(subject)
+      await subject.configure({ dsn: subject.directDsn(other) })
+      const { message } = await asks(subject)
+      const { faults } = await standsStill(subject, 10)
+      await ctx.restart()
+      faults.push(...(await standsStill(subject, 10)).faults)
+      if (await served(subject) !== rows) faults.push('serves something else')
+      ctx.check('server:a-different-server-is-called-that', message.includes('this is a different server'), message)
+      await subject.sql(round(5))
+      await subject.configure({ dsn: subject.directDsn(first) })
+      wrong.push(...await exact(subject, 'the-connection-is-put-right'))
+      const taken = await elsewhere()
+      ctx.check('server:nothing-is-replaced-by-a-different-server', !faults.length && !taken.length && !wrong.length, [...faults, ...taken, ...wrong].join(' || '))
       await pointAt(subject, other)
+      await asks(subject)
+      await confirm(subject)
       wrong.push(...await exact(subject, 'on-the-other-server', 120_000))
       await subject.sql(round(3))
-      wrong.push(...await exact(subject, 'after-writes-there'))
       ctx.check('server:the-other-server-is-followed', !wrong.length, wrong.join(' || '))
       await subject.prove()
     })
@@ -454,6 +586,10 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-wait-ended', area: 'operator', promise, run: ended },
   { slug: 'server-wait-polled', area: 'operator', promise, run: polled },
   { slug: 'server-commit-held-back', area: 'operator', long: true, promise, run: held },
+  { slug: 'server-different', area: 'operator', long: true, promise, run: ctx => different(ctx, 'rows') },
+  { slug: 'server-different-no-tables', area: 'operator', long: true, promise, run: ctx => different(ctx, 'no-tables') },
+  { slug: 'server-different-no-database', area: 'operator', promise, run: ctx => different(ctx, 'no-database') },
+  { slug: 'server-emptied', area: 'operator', promise, run: emptied },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },

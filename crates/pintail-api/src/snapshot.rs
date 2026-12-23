@@ -719,6 +719,26 @@ fn retire_tables_the_source_dropped(
     Ok(())
 }
 
+/// Refuses a source whose database is empty or missing while there are tables
+/// here. It is another server, more likely than one that dropped them all, and
+/// nothing is retired or emptied for it, whoever asked for a copy.
+pub(crate) fn refuse_empty_source(
+    metadata: &pintail_meta::MetaStore,
+    database_id: &str,
+    report: &ProbeReport,
+) -> anyhow::Result<()> {
+    let lives = |table: &pintail_meta::TableRecord| table.orphaned_at.is_none();
+    if report.tables.is_empty() && metadata.tables(database_id)?.iter().any(lives) {
+        anyhow::bail!(
+            "the source has no tables in database {}: it is empty or missing there, so nothing \
+             here was changed. Correct the connection if it leads to the wrong server; to take \
+             over the empty database, reset this one",
+            report.database
+        );
+    }
+    Ok(())
+}
+
 /// Stores the probe a copy starts from, and retires what it lacks, at once: a
 /// probe stored between the two still took such a table for a live one that
 /// the stream will drop, and the copy's position is past that `DROP`.
@@ -731,6 +751,7 @@ pub(crate) fn store_copys_probe(
     probe: &pintail_cdc::TakenProbe,
     live: bool,
 ) -> anyhow::Result<()> {
+    refuse_empty_source(metadata, database_id, &probe.report)?;
     let own = pintail_cdc::Own::All;
     metadata.rebuild_database_probe_json(database_id, &Utc::now().to_rfc3339(), || {
         retire_tables_the_source_dropped(metadata, database_id, &probe.report, live)?;

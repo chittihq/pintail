@@ -761,6 +761,7 @@ async fn run_cdc_inner(
     // The server the open stream reads; none until it is asked.
     let mut stream_server: Option<String>;
     let mut stream_server_id: Option<u32>;
+    let mut stream_called: Option<String>;
     let mut server_names;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
@@ -773,6 +774,57 @@ async fn run_cdc_inner(
         enabled: options.auto_resnapshot,
         snapshot_options: &options.resnapshot_options,
     };
+    // Nothing is read from a server that lacks what is stored here, or that
+    // is another one. The next cycle asks again; one that has no next does so
+    // itself.
+    macro_rules! stand_still {
+        () => {{
+            if options.blocking {
+                tokio::select! {
+                    () = tokio::time::sleep(LOOK_AGAIN) => {
+                        pending = PendingTransaction::default();
+                        continue;
+                    }
+                    () = stop_raised(options.stop.as_ref()) => {}
+                }
+            }
+            observed.answered_at.get_or_insert_with(Instant::now);
+            settle_paused_skips(&metadata, database_id, &targets, &paused_skipped)?;
+            let mut outcome = observed.outcome(&position, position.pos);
+            outcome.watermark = Watermark::Unknown;
+            outcome.waits_for_source = true;
+            return finish_result(
+                commits,
+                mutations,
+                &position,
+                outcome,
+                targets,
+                options.stop.as_ref(),
+                false,
+                &blocked_targets,
+                (resnapshot_attempted, handed_over),
+            );
+        }};
+    }
+    // The position a copy of everything goes on from, where the source may be
+    // copied from again.
+    macro_rules! recover {
+        ($error:expr) => {
+            match Box::pin(resnapshot_context.recover(
+                $error,
+                &mut targets,
+                &mut target_indexes,
+                &mut blocked_targets,
+                &paused_targets,
+                &mut resnapshot_attempted,
+            ))
+            .await?
+            {
+                Some(position) => position,
+                None => stand_still!(),
+            }
+        };
+    }
     loop {
         // Every path back here - start, reconnect, recopy - rebuilt the
         // position from its checkpoint, which does not carry the floor.
@@ -805,16 +857,7 @@ async fn run_cdc_inner(
                 .map(|index| &targets[*index]),
         );
         if let Some(reason) = rows_past_the_position(&position, stored, recorded.as_deref()) {
-            position = resnapshot_context
-                .recover(
-                    lineage::anew(&metadata, database_id, reason)?,
-                    &mut targets,
-                    &mut target_indexes,
-                    &mut blocked_targets,
-                    &paused_targets,
-                    &mut resnapshot_attempted,
-                )
-                .await?;
+            position = recover!(CdcError::NeedsResync { reason });
             continue;
         }
         [snapshot_fences, read_to] = {
@@ -948,36 +991,11 @@ async fn run_cdc_inner(
             ))
         });
         let mut stream = match opened {
-            Ok(None) => {
-                // Nothing is read from a server that lacks what is stored
-                // here. The next cycle asks again; one that has no next
-                // does so itself.
-                if options.blocking {
-                    tokio::select! {
-                        () = tokio::time::sleep(LOOK_AGAIN) => continue,
-                        () = stop_raised(options.stop.as_ref()) => {}
-                    }
-                }
-                observed.answered_at.get_or_insert_with(Instant::now);
-                settle_paused_skips(&metadata, database_id, &targets, &paused_skipped)?;
-                let mut outcome = observed.outcome(&position, position.pos);
-                outcome.watermark = Watermark::Unknown;
-                outcome.waits_for_source = true;
-                return finish_result(
-                    commits,
-                    mutations,
-                    &position,
-                    outcome,
-                    targets,
-                    options.stop.as_ref(),
-                    false,
-                    &blocked_targets,
-                    (resnapshot_attempted, handed_over),
-                );
-            }
+            Ok(None) => stand_still!(),
             Ok(Some((stream, server))) => {
                 stream_server = server.name;
                 stream_server_id = server.id;
+                stream_called = server.called;
                 server_names = server.names;
                 if observed.answered_at.is_none() || reconnecting_since.is_some() {
                     observed.answered_at = Some(Instant::now());
@@ -994,16 +1012,7 @@ async fn run_cdc_inner(
                 stream
             }
             Err(error @ CdcError::NeedsResync { .. }) => {
-                position = resnapshot_context
-                    .recover(
-                        error,
-                        &mut targets,
-                        &mut target_indexes,
-                        &mut blocked_targets,
-                        &paused_targets,
-                        &mut resnapshot_attempted,
-                    )
-                    .await?;
+                position = recover!(error);
                 pending = PendingTransaction::default();
                 reconnect_attempts = 0;
                 continue;
@@ -1023,16 +1032,7 @@ async fn run_cdc_inner(
                     Ok(position) => position,
                     Err(error @ CdcError::NeedsResync { .. }) => {
                         reconnect_attempts = 0;
-                        resnapshot_context
-                            .recover(
-                                error,
-                                &mut targets,
-                                &mut target_indexes,
-                                &mut blocked_targets,
-                                &paused_targets,
-                                &mut resnapshot_attempted,
-                            )
-                            .await?
+                        recover!(error)
                     }
                     Err(error) => return Err(error),
                 };
@@ -1592,6 +1592,7 @@ async fn run_cdc_inner(
                     // proxy: no end a mark carries counts on this stream.
                     if artificial && stream_server_id != Some(event.header().server_id()) {
                         stream_server = None;
+                        stream_called = None;
                     }
                     if !rotate.is_fake() && !artificial {
                         position.file = sanitize_binlog_filename(&rotate.name())?;
@@ -2048,21 +2049,23 @@ async fn run_cdc_inner(
                 // or tests. A checkpoint at 127 replays the whole binlog, and
                 // on an append-keyed table that duplicates every row.
                 EventData::FormatDescriptionEvent(_) => {
-                    if matches!(position.kind, PositionKind::FilePosition)
-                        && let Some(reason) = lineage::log_opened(
-                            &metadata,
-                            database_id,
-                            lineage::LogHead {
-                                file: position.file.clone(),
-                                begun: event.header().timestamp(),
-                                server: event.header().server_id(),
-                                sent_by: stream_server.clone(),
-                            },
-                        )?
-                    {
-                        flush!();
-                        other_log = Some(lineage::anew(&metadata, database_id, reason)?);
-                        break;
+                    let mut recognized = true;
+                    if matches!(position.kind, PositionKind::FilePosition) {
+                        let head = lineage::LogHead {
+                            file: position.file.clone(),
+                            begun: event.header().timestamp(),
+                            server: event.header().server_id(),
+                            sent_by: stream_server.clone(),
+                        };
+                        recognized = head.tells();
+                        if let Some(reason) = lineage::log_opened(&metadata, database_id, head)? {
+                            flush!();
+                            other_log = Some(CdcError::NeedsResync { reason });
+                            break;
+                        }
+                    }
+                    if recognized {
+                        lineage::goes_on(&metadata, database_id, stream_called.as_deref())?;
                     }
                 }
                 _ => {
@@ -2097,16 +2100,7 @@ async fn run_cdc_inner(
         flush!();
         if let Some(error) = other_log {
             drop(stream);
-            position = resnapshot_context
-                .recover(
-                    error,
-                    &mut targets,
-                    &mut target_indexes,
-                    &mut blocked_targets,
-                    &paused_targets,
-                    &mut resnapshot_attempted,
-                )
-                .await?;
+            position = recover!(error);
             pending = PendingTransaction::default();
             reconnect_attempts = 0;
             continue;
@@ -2131,16 +2125,7 @@ async fn run_cdc_inner(
                 }
                 Err(error @ CdcError::NeedsResync { .. }) => {
                     reconnect_attempts = 0;
-                    resnapshot_context
-                        .recover(
-                            error,
-                            &mut targets,
-                            &mut target_indexes,
-                            &mut blocked_targets,
-                            &paused_targets,
-                            &mut resnapshot_attempted,
-                        )
-                        .await?
+                    recover!(error)
                 }
                 Err(error) => return Err(error),
             };
@@ -2216,7 +2201,20 @@ impl AutoResnapshotContext<'_> {
         blocked_targets: &mut BTreeSet<usize>,
         paused_targets: &BTreeSet<usize>,
         attempted: &mut bool,
-    ) -> Result<StreamPosition, CdcError> {
+    ) -> Result<Option<StreamPosition>, CdcError> {
+        let metadata = &MetaStore::open(self.metadata_path)?;
+        // Before anything is marked, emptied or retired.
+        if !lineage::may_be_copied_from(
+            self.pool,
+            metadata,
+            self.database_id,
+            &self.report.database,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+        metadata.mark_database_needs_resync(self.database_id, &error.to_string())?;
         if !self.enabled || *attempted {
             return Err(error);
         }
@@ -2273,7 +2271,7 @@ impl AutoResnapshotContext<'_> {
         blocked_targets.extend(&gone);
         target_indexes.retain(|_, index| !gone.contains(index));
         *attempted = true;
-        StreamPosition::from_checkpoint(checkpoint, self.report.server.flavor)
+        StreamPosition::from_checkpoint(checkpoint, self.report.server.flavor).map(Some)
     }
 }
 
@@ -2353,6 +2351,7 @@ fn take_the_sources_spelling(
 /// Copies every target anew. Returns them in the order they came in, which
 /// is what the stream finds them by, and which of them the source no longer
 /// has: those are retired and keep their rows.
+#[allow(clippy::too_many_lines)] // linear probe, reset, and copy sequence
 async fn resnapshot_targets(
     pool: &Pool,
     metadata_path: &Path,
@@ -2375,6 +2374,12 @@ async fn resnapshot_targets(
     let begun = ProbeStart::now(&MetaStore::open(metadata_path)?, database_id)?;
     let probed = begun.found(probe_source(pool, &report.database).await?);
     let refreshed = &probed.report;
+    if refreshed.tables.is_empty() {
+        // Since it was asked: the next cycle finds it so.
+        return Err(CdcError::NeedsResync {
+            reason: "the source has no tables in this database any more".to_owned(),
+        });
+    }
     let mirrored = Database::new(&refreshed.database, refreshed.names());
     let mut metadata = MetaStore::open(metadata_path)?;
     // A table whose DROP was purged too. There is nothing to copy, and the
@@ -4382,6 +4387,9 @@ struct SourceServer {
     name: Option<String>,
     /// Its number.
     id: Option<u32>,
+    /// What tells it from any other: its UUID, or, where it has none, where it
+    /// runs and its number.
+    called: Option<String>,
     /// How it tells the names of its tables apart.
     names: TableNames,
 }
@@ -4396,19 +4404,26 @@ async fn server_identity(connection: &mut mysql_async::Conn) -> SourceServer {
         .await
     {
         let uuid = uuid.filter(|uuid| !uuid.is_empty());
+        let called = match &uuid {
+            Some(uuid) => Some(uuid.clone()),
+            None => pintail_snapshot::server_name(connection).await,
+        };
         return SourceServer {
             name: Some(uuid.unwrap_or_else(|| format!("server_id={id}"))),
+            called,
             id: Some(id),
             names: TableNames::new(case == 0),
         };
     }
     // A server without UUIDs (MariaDB) refuses the first query.
+    let called = pintail_snapshot::server_name(connection).await;
     match connection
         .query_first::<(u32, u8), _>("SELECT @@server_id, @@lower_case_table_names")
         .await
     {
         Ok(Some((id, case))) => SourceServer {
             name: Some(format!("server_id={id}")),
+            called,
             id: Some(id),
             names: TableNames::new(case == 0),
         },
@@ -5456,7 +5471,17 @@ async fn open_stream(
     blocking: bool,
 ) -> Result<Option<(BinlogStream, SourceServer)>, CdcError> {
     let mut connection = pool.get_conn().await?;
+    // The server this stream reads, asked on its own connection before the
+    // dump starts: an end a mark carries counts only against it.
+    // The server's number as well: the dump's first event carries the number
+    // of the server that sends it, which may be another behind a proxy.
+    let server = server_identity(&mut connection).await;
     if matches!(position.kind, PositionKind::FilePosition) {
+        let by_whom = lineage::Served::by(metadata, database_id, &server)?;
+        if by_whom == lineage::Served::ByAnother {
+            lineage::other_name(metadata, database_id, &server)?;
+            return Ok(None);
+        }
         let logs = connection
             .query::<mysql_async::Row, _>("SHOW BINARY LOGS")
             .await?;
@@ -5466,22 +5491,22 @@ async fn open_stream(
                 .then(|| row.get::<u64, _>(1))
                 .flatten()
         });
-        if available_size.is_none_or(|size| position.pos > size) {
+        let retained = available_size.is_some_and(|size| position.pos <= size);
+        // Where the log can be read, it tells a server that was only moved
+        // from another one.
+        if by_whom == lineage::Served::PerhapsByAnother && !retained {
+            lineage::other_name(metadata, database_id, &server)?;
+            return Ok(None);
+        }
+        if !retained {
             let reason = format!(
                 "binlog checkpoint {}:{} is no longer retained by the source",
                 position.file, position.pos
             );
-            metadata.mark_database_needs_resync(database_id, &reason)?;
             return Err(CdcError::NeedsResync { reason });
         }
-        lineage::is_where_the_copy_was_read(&mut connection, metadata, database_id).await?;
     }
     let request = position.request(server_id, blocking)?;
-    // The server this stream reads, asked on its own connection before the
-    // dump starts: an end a mark carries counts only against it.
-    // The server's number as well: the dump's first event carries the number
-    // of the server that sends it, which may be another behind a proxy.
-    let server = server_identity(&mut connection).await;
     if let Some(applied) = &position.gtid_set
         && !lineage::holds_history(
             &mut connection,
@@ -5511,7 +5536,7 @@ async fn reconnect_from_checkpoint(
     error: MysqlError,
 ) -> Result<StreamPosition, CdcError> {
     if matches!(&error, MysqlError::Server(server) if server.code == 1236) {
-        return Err(classify_stream_error(metadata, database_id, error)?);
+        return Err(classify_stream_error(error));
     }
     if !options.blocking || *attempts >= options.max_reconnect_attempts {
         return Err(CdcError::Mysql(error));
@@ -7648,17 +7673,12 @@ fn record_dlq(
     Ok(())
 }
 
-fn classify_stream_error(
-    metadata: &MetaStore,
-    database_id: &str,
-    error: MysqlError,
-) -> Result<CdcError, CdcError> {
+fn classify_stream_error(error: MysqlError) -> CdcError {
     if matches!(&error, MysqlError::Server(server) if server.code == 1236) {
         let reason = error.to_string();
-        metadata.mark_database_needs_resync(database_id, &reason)?;
-        Ok(CdcError::NeedsResync { reason })
+        CdcError::NeedsResync { reason }
     } else {
-        Ok(CdcError::Mysql(error))
+        CdcError::Mysql(error)
     }
 }
 

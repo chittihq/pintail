@@ -54,7 +54,8 @@ impl CopyMark {
 /// the position it was written for or followed to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceMark {
-    /// Since when a server has lacked transactions the mirror holds, and what
+    /// Since when nothing is read from the source, as it lacks transactions the
+    /// mirror holds or is another server than it was read from, and what
     /// is known of the wait for them.
     LacksSince,
     /// When the log files a stream by file and offset opened were begun.
@@ -62,6 +63,8 @@ pub enum SourceMark {
     /// The server a position by file and offset was read from, until a
     /// stream has opened its log.
     CopiedFrom,
+    /// What the server that a stream last read calls itself.
+    ReadFrom,
     /// The highest row version stored, where it lies above the numbers of
     /// the transactions applied.
     VersionFloor,
@@ -71,10 +74,11 @@ pub enum SourceMark {
 }
 
 impl SourceMark {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::LacksSince,
         Self::LogHeads,
         Self::CopiedFrom,
+        Self::ReadFrom,
         Self::VersionFloor,
         Self::WithoutEffect,
     ];
@@ -90,6 +94,7 @@ impl SourceMark {
             Self::LacksSince => "cdc.source_lacks_since",
             Self::LogHeads => "cdc.log_heads",
             Self::CopiedFrom => "cdc.copied_from",
+            Self::ReadFrom => "cdc.read_from",
             Self::VersionFloor => "cdc.version_floor",
             Self::WithoutEffect => "cdc.without_effect",
         };

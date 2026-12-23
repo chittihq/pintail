@@ -152,6 +152,17 @@ impl MysqlGtidSet {
         }
     }
 
+    /// The servers that numbered its transactions.
+    pub(crate) fn servers(&self) -> Vec<&str> {
+        let mut servers = self
+            .entries
+            .keys()
+            .filter_map(|key| key.split(':').next())
+            .collect::<Vec<_>>();
+        servers.dedup();
+        servers
+    }
+
     /// Whether both sets name the same transactions of one server and tag.
     pub(crate) fn agrees_on(&self, other: &Self, sid: [u8; 16], tag: Option<&str>) -> bool {
         let key = key_of(sid, tag);

@@ -6,7 +6,7 @@ use axum::{
 use chrono::Utc;
 use mysql_async::prelude::Queryable as _;
 use pintail_meta::{DatabaseRecord, DatabaseUpdate, MetaStore};
-use pintail_probe::{RecommendedMode, probe};
+use pintail_probe::{ProbeReport, RecommendedMode, probe};
 use pintail_types::same_in_any_case;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -438,6 +438,9 @@ pub(crate) async fn update(
             )));
         }
     }
+    if request.dsn.is_none() && request.mode == "polling" && existing.mode != "polling" {
+        state.require_settled_source(&id, "polling")?;
+    }
     let now = Utc::now().to_rfc3339();
     let metadata = state.metadata()?;
     metadata
@@ -554,6 +557,7 @@ pub(crate) async fn probe_database(
         .map_err(ApiError::internal)?;
     let probe = begun.found(report);
     let report = &probe.report;
+    refuse_anothers_probe(&state, &id, &pool, report).await?;
     pool.disconnect().await.map_err(ApiError::internal)?;
     // The reject policy refuses to accept a probe whose included tables
     // lack a usable key, so replication never starts against them.
@@ -585,6 +589,26 @@ pub(crate) async fn probe_database(
     Ok(Json(json))
 }
 
+/// Refuses a probe of a server that is not, or not now, the one this mirror
+/// is of: what it says of the tables, and of how they can be replicated,
+/// must not take the place of what is known.
+pub(crate) async fn refuse_anothers_probe(
+    state: &ApiState,
+    id: &str,
+    pool: &mysql_async::Pool,
+    report: &ProbeReport,
+) -> Result<(), ApiError> {
+    let path = state.metadata_path()?.to_path_buf();
+    if let Some(reason) = pintail_cdc::source_is_behind(pool, &path, id)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::conflict(reason));
+    }
+    crate::snapshot::refuse_empty_source(&state.metadata()?, id, report)
+        .map_err(|error| ApiError::conflict(error.to_string()))
+}
+
 /// Stores a probe an operator asked for, beside whatever else runs, and the
 /// mode it settles.
 fn store_operators_probe(
@@ -611,7 +635,12 @@ pub(crate) async fn set_mode(
     principal.authorize_database(&id)?;
     // Before the write, not after: the identifier alone names a database in
     // any workspace, and only this lookup ties it to the caller's.
-    load_database(&state, &principal, &id)?;
+    let existing = load_database(&state, &principal, &id)?;
+    if request.mode == "polling" && existing.effective_mode.as_deref() != Some("polling") {
+        // Polling reads whatever server answers, and would replace the rows
+        // here with that one's bit by bit.
+        state.require_settled_source(&id, "polling")?;
+    }
     state
         .metadata()?
         .set_database_mode(&id, &request.mode, &Utc::now().to_rfc3339())

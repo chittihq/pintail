@@ -1329,35 +1329,49 @@ but may be wrong.
   second way out, because MariaDB always replicates in file-position mode.
 
 - A source in GTID mode that has lost transactions the mirror holds, as after
-  a failover to a replica that had not received them, makes the mirror take a
-  full copy of the database. It waits for them first: a minute in which the
+  a failover to a replica that had not received them, stops replication until
+  an operator decides. The mirror waits for them first: a minute in which the
   server gets none of them, or an hour if it is set up to replicate from
   another. A server that holds a commit back for a semi-synchronous replica is
   waited for without end. Nothing is applied meanwhile, no table can be copied
   or reconciled, and the tables answer with the rows they have. The status
-  says so in `waiting_for_source`, and a forced snapshot ends the wait.
-- A DSN that is changed by mistake to another server costs the mirror's rows
-  where that server has a database of the same name: the wait above, or none
-  if it shares no transaction with the former source, and then a full copy
-  that empties each table before it is read. Nobody is asked before that.
+  says so in `waiting_for_source`, and a forced snapshot ends the wait by
+  copying the whole database from that server.
+- Replication stops the same way, at once, when the source is a different
+  server: one that shares no transaction with the mirror, or, by file and
+  offset, one with another UUID. The same goes for a server whose GTID history
+  was reset without setting `gtid_purged`, and for one that has no table in the
+  database once the mirror's position is purged. None of them is copied from
+  before a forced snapshot says that it is the right one.
+- By file and offset, a server without UUIDs, as every MariaDB, is known by its
+  host name, port, and `server_id`, and by when its log files were begun. A
+  different server is not noticed where all of the first three are the same and
+  the mirror's position is purged there. A server that was only moved to
+  another host asks for a forced snapshot if that position is purged.
+- A mirror that was last run by a release before 0.1.9 and replicates by file
+  and offset learns which server it is of when its stream next opens. If the
+  connection leads to a different server by then, that one is taken for it.
+- A polled database keeps no record of its server. It follows whatever the
+  connection leads to, which replaces its rows as the tables are polled and
+  reconciled. Only a database that is empty or missing there stops it.
+- A full copy that is cut short is continued from whatever server the
+  connection leads to by then.
 - A server that has executed every transaction the mirror holds is taken to
   hold its data. One whose data was changed without the binary log is not
   noticed, nor one whose numbering was reset and has passed the mirror's since.
 - Transactions of a replica that is read for a while count as the mirror's
   history once one of them changed the mirrored database. Going back to a
-  primary that never got them then makes the mirror wait for them, and copy
-  everything in the end.
+  primary that never got them then makes the mirror wait for them, and ask in
+  the end.
 
 - A source's TLS certificate is checked only against public authorities. One
   signed by a private authority needs `verify_ca=false`, which also turns off
   the host name check.
 
 - In file-position mode, which every MariaDB source uses, any other server
-  behind the DSN makes the mirror take a full copy, a replica of the same data
-  too: the position is an offset in the former server's log and names no place
-  in the new one's. The log is recognised by the server's UUID and by when its
-  files were begun. MariaDB has no UUID, so a log file begun there by a server
-  of the same number in the same second, under the same name, is taken for it.
+  behind the DSN stops the mirror until a forced snapshot copies everything
+  from it, a replica of the same data too: the position is an offset in the
+  former server's log and names no place in the new one's.
 
 - Every connection to a source is set to UTC and utf8mb4 and asked once whether
   it is. A proxy that keeps those settings for a new connection and loses them

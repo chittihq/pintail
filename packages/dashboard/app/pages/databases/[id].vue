@@ -111,8 +111,20 @@ async function saveReconcileInterval() {
 
 const resnapshotting = ref(false)
 
+/// Why nothing is read from the source, while that is so.
+const sourceWait = computed(() => database.value?.replication?.waiting_for_source)
+const confirmingSource = ref(false)
+
+/// A resnapshot is also the word that a server in doubt is the right one, so
+/// it is asked for by its name then.
+function askResnapshot() {
+  if (sourceWait.value?.needs_confirmation) confirmingSource.value = true
+  else void resnapshot()
+}
+
 async function resnapshot() {
   if (!database.value || resnapshotting.value) return
+  confirmingSource.value = false
   resnapshotting.value = true
   try {
     // Navigating to the snapshot tab is the "it started" signal, so it only
@@ -284,7 +296,7 @@ function describeTable(table: TableSummary) {
           <Play v-if="database.mode === 'paused'" /><Pause v-else />
           {{ database.mode === 'paused' ? 'Resume' : 'Pause' }}
         </Button>
-        <Button :disabled="resnapshotting" @click="resnapshot"><LoaderCircle v-if="resnapshotting" class="animate-spin" /><RefreshCw v-else /> Resnapshot</Button>
+        <Button :disabled="resnapshotting" @click="askResnapshot"><LoaderCircle v-if="resnapshotting" class="animate-spin" /><RefreshCw v-else /> Resnapshot</Button>
       </div>
     </header>
 
@@ -312,10 +324,32 @@ function describeTable(table: TableSummary) {
       </p>
     </Card>
 
-    <Alert v-if="database.replication?.waiting_for_source" data-testid="waiting-for-source" variant="destructive" class="mb-4">
+    <Alert v-if="sourceWait" data-testid="waiting-for-source" variant="destructive" class="mb-4">
       <AlertTriangle />
-      <AlertDescription>Replication stands still: {{ database.replication.waiting_for_source.message }}</AlertDescription>
+      <AlertTitle>{{ sourceWait.needs_confirmation ? 'Replication stopped: is this the right server?' : 'Replication stands still' }}</AlertTitle>
+      <AlertDescription>
+        <p class="first-letter:uppercase">{{ sourceWait.message }}</p>
+        <Button v-if="sourceWait.needs_confirmation" variant="outline" size="sm" class="mt-2" data-testid="confirm-source-open" @click="confirmingSource = true">This is the right server…</Button>
+      </AlertDescription>
     </Alert>
+
+    <Dialog v-model:open="confirmingSource">
+      <DialogContent data-testid="confirm-source">
+        <DialogHeader>
+          <DialogTitle>Replace every table with this server's?</DialogTitle>
+          <DialogDescription>
+            Every table of {{ database.name }} is emptied and copied again from server
+            <span class="font-mono break-all">{{ sourceWait?.server }}</span>. The rows from server
+            <span class="font-mono break-all">{{ sourceWait?.read_from ?? 'unknown' }}</span> are gone then, and tables this
+            server does not have are retired. If the connection leads to the wrong server, cancel and correct it in the settings instead.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button variant="outline" @click="confirmingSource = false">Cancel</Button>
+          <Button variant="destructive" data-testid="confirm-source-copy" @click="resnapshot">Replace every table</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
 
     <Alert v-if="modeOf(database) === 'polling'" variant="destructive" class="mb-4">
       <AlertTriangle />

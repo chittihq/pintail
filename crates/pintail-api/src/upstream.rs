@@ -245,7 +245,7 @@ pub(crate) async fn list(
     principal.authorize_database(&id)?;
     let record = crate::databases::load_database(&state, &principal, &id)?;
     require_source(&record)?;
-    let report = probe_source(&state, &record).await?;
+    let report = probe_source(&state, &record, false).await?;
     let catalog = state.metadata()?.tables(&id).map_err(ApiError::internal)?;
     let include = decode_names(record.include_tables.as_deref());
     let tables = classify(
@@ -307,7 +307,7 @@ pub(crate) async fn add(
     }
     let begun =
         pintail_cdc::ProbeStart::now(&state.metadata()?, &id).map_err(ApiError::internal)?;
-    let probe = begun.found(probe_source(&state, &record).await?);
+    let probe = begun.found(probe_source(&state, &record, true).await?);
     let report = &probe.report;
     let mut unknown = Vec::new();
     let mut names = Vec::new();
@@ -520,16 +520,32 @@ fn require_source(record: &DatabaseRecord) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn probe_source(state: &ApiState, record: &DatabaseRecord) -> Result<ProbeReport, ApiError> {
+/// What the source has. With `to_store`, only of the source this mirror is
+/// of.
+async fn probe_source(
+    state: &ApiState,
+    record: &DatabaseRecord,
+    to_store: bool,
+) -> Result<ProbeReport, ApiError> {
     let dsn = state.decrypt_dsn(&record.encrypted_dsn)?;
     let pool = crate::dsn::source_pool(&dsn)
         .await
         .map_err(ApiError::bad_request)?;
     // Listing and adding need names and shapes; the counts shown are the
     // source's own estimates, never a `COUNT(*)` of every table.
-    let report = probe_with(&pool, &record.name, RowCounts::Estimated).await;
+    let probed = probe_with(&pool, &record.name, RowCounts::Estimated)
+        .await
+        .map_err(|error| ApiError::unavailable(format!("could not probe the source: {error}")));
+    let report = match probed {
+        Ok(report) if to_store => {
+            crate::databases::refuse_anothers_probe(state, &record.id, &pool, &report)
+                .await
+                .map(|()| report)
+        }
+        probed => probed,
+    };
     let _ = pool.disconnect().await;
-    report.map_err(|error| ApiError::unavailable(format!("could not probe the source: {error}")))
+    report
 }
 
 fn decode_names(value: Option<&str>) -> Vec<String> {

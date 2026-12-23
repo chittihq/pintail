@@ -240,6 +240,9 @@ const all: Scenario[] = [
       await subject.configure({ dsn: subject.directDsn(other) })
       await subject.follow(other)
       subject.proxy.restore()
+      // Nothing is taken from it before an operator has said that it is the right one.
+      await until('it asks an operator', async () => Boolean((await subject.status()).replication.waiting_for_source?.needs_confirmation), 60_000)
+      await subject.ask('/snapshot', { force: true })
       const quiet = await subject.settle('on-the-other-server')
       ctx.check('owed:another-server-is-followed', !quiet.length, quiet.map(w => `${w.table}: expected ${w.expected}, found ${w.found} (${w.how}); ${w.reads}`).join(' || '))
       await subject.sql("INSERT INTO a_side VALUES(7000,1,'first'); DELETE FROM a_side WHERE id=1")
