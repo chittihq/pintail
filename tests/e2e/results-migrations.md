@@ -1,8 +1,8 @@
 # Pintail schema-migration differential gate
 
-Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
+Measured 2026-12-23T03:54:29.793Z against `mysql:8.4`.
 
-**458 passed, 0 failed.**
+**752 passed, 0 failed.**
 
 | Family | Check | Status | Detail |
 |---|---|---|---|
@@ -68,6 +68,11 @@ Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
 | varbinary capacity shrinks | the source rewrote the row it already held | PASS |  |
 | stored generated expression changes | the source recomputed the row it already held | PASS |  |
 | virtual generated expression changes | the source recomputed the row it already held | PASS |  |
+| a column dropped, then a rename by CHANGE and the column added back while the mirror was down | mirrors the first statements before it stops | PASS |  |
+| a latin1 table converted to utf8mb4, then text written after the mirror restarted | mirrors the first statements before it stops | PASS |  |
+| a table converted to another collation, then an index added after the mirror restarted | mirrors the first statements before it stops | PASS |  |
+| a generated expression changed, then an index added after the mirror restarted | mirrors the first statements before it stops | PASS |  |
+| two columns swap names again while the mirror was down, a row, then one moved back | mirrors the first statements before it stops | PASS |  |
 | integer width narrows | the whole table matches the source after the migration | PASS |  |
 | integer width narrows | rows the migration never wrote to are not stale | PASS |  |
 | integer width widens | the whole table matches the source after the migration | PASS |  |
@@ -142,6 +147,8 @@ Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
 | numeric defaults | rows the migration never wrote to are not stale | PASS |  |
 | a float default with more digits than the catalogue prints | the whole table matches the source after the migration | PASS |  |
 | a float default with more digits than the catalogue prints | rows the migration never wrote to are not stale | PASS |  |
+| bit and hex defaults the catalogue spells another way | the whole table matches the source after the migration | PASS |  |
+| bit and hex defaults the catalogue spells another way | rows the migration never wrote to are not stale | PASS |  |
 | bit and binary defaults | the whole table matches the source after the migration | PASS |  |
 | bit and binary defaults | rows the migration never wrote to are not stale | PASS |  |
 | calendar and clock literal defaults | the whole table matches the source after the migration | PASS |  |
@@ -268,6 +275,150 @@ Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
 | a rebuilt copy swapped in under the table name | rows the migration never wrote to are not stale | PASS |  |
 | columns added and widened in the middle of a stream of writes | the whole table matches the source after the migration | PASS |  |
 | columns added and widened in the middle of a stream of writes | rows the migration never wrote to are not stale | PASS |  |
+| a column renamed and moved by CHANGE, a row, then moved back, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column renamed and moved by CHANGE, a row, then moved back, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column moved by MODIFY, a row, then moved back, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column moved by MODIFY, a row, then moved back, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column renamed by CHANGE, a row, then another column moved, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column renamed by CHANGE, a row, then another column moved, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column widened by MODIFY, a row, then another column moved, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column widened by MODIFY, a row, then another column moved, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column renamed by RENAME COLUMN, a row, then another column moved, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column renamed by RENAME COLUMN, a row, then another column moved, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a decimal renamed and narrowed by CHANGE, then widened back, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a decimal renamed and narrowed by CHANGE, then widened back, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a decimal narrowed by MODIFY, then widened back, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a decimal narrowed by MODIFY, then widened back, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a primary key column renamed by CHANGE | the whole table matches the source after the migration | PASS |  |
+| a primary key column renamed by CHANGE | rows the migration never wrote to are not stale | PASS |  |
+| a primary key column renamed by RENAME COLUMN | the whole table matches the source after the migration | PASS |  |
+| a primary key column renamed by RENAME COLUMN | rows the migration never wrote to are not stale | PASS |  |
+| two columns swap names in one RENAME COLUMN statement | the whole table matches the source after the migration | PASS |  |
+| two columns swap names in one RENAME COLUMN statement | rows the migration never wrote to are not stale | PASS |  |
+| two columns swap names in one CHANGE statement | the whole table matches the source after the migration | PASS |  |
+| two columns swap names in one CHANGE statement | rows the migration never wrote to are not stale | PASS |  |
+| two columns renamed in one CHANGE statement | the whole table matches the source after the migration | PASS |  |
+| two columns renamed in one CHANGE statement | rows the migration never wrote to are not stale | PASS |  |
+| a column renamed by CHANGE, a row, then one column dropped and another added, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column renamed by CHANGE, a row, then one column dropped and another added, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column widened by MODIFY, a row, then one column dropped and another added, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column widened by MODIFY, a row, then one column dropped and another added, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column dropped, then a rename by CHANGE and the column added back while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column dropped, then a rename by CHANGE and the column added back while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a rename the source undid before the mirror read it | the whole table matches the source after the migration | PASS |  |
+| a rename the source undid before the mirror read it | rows the migration never wrote to are not stale | PASS |  |
+| an enum made text and an enum again while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| an enum made text and an enum again while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column added with a default, a row, then one dropped and another added, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column added with a default, a row, then one dropped and another added, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a varchar widened, a row, then another column widened and one added, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a varchar widened, a row, then another column widened and one added, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a varchar widened, a column added, a row, then it dropped and another added, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a varchar widened, a column added, a row, then it dropped and another added, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column widened, a row, then an enum reordered, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column widened, a row, then an enum reordered, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column widened, a row, then a mediumint widened, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column widened, a row, then a mediumint widened, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a decimal narrowed with a bare DECIMAL, then widened back, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a decimal narrowed with a bare DECIMAL, then widened back, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a set member dropped, then restored, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a set member dropped, then restored, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a timestamp's fraction dropped, then restored, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a timestamp's fraction dropped, then restored, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a character set narrowed, then restored, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a character set narrowed, then restored, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a datetime given fractions, a row, then the fractions dropped, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a datetime given fractions, a row, then the fractions dropped, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| an enum reordered, a row, then reordered back, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| an enum reordered, a row, then reordered back, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column widened, a row, then a column added with a default, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column widened, a row, then a column added with a default, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column widened, a column added with a default, then its default changed, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column widened, a column added with a default, then its default changed, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| an index added, then a column dropped and another added after the first, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| an index added, then a column dropped and another added after the first, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a rename with a conversion, then a column added back under a dropped name, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a rename with a conversion, then a column added back under a dropped name, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a generated column dropped and a column added after a change, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a generated column dropped and a column added after a change, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a table created again, written, truncated and written again while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a table created again, written, truncated and written again while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column dropped and added again under its name in one statement | the whole table matches the source after the migration | PASS |  |
+| a column dropped and added again under its name in one statement | rows the migration never wrote to are not stale | PASS |  |
+| a table converted, a row, then an enum reordered, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a table converted, a row, then an enum reordered, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a latin1 table converted to utf8mb4, then text written after the mirror restarted | the whole table matches the source after the migration | PASS |  |
+| a latin1 table converted to utf8mb4, then text written after the mirror restarted | rows the migration never wrote to are not stale | PASS |  |
+| a text column redeclared, a row, then the table default changed and the column redeclared again, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a text column redeclared, a row, then the table default changed and the column redeclared again, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column added with an expression default, then its default dropped, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column added with an expression default, then its default dropped, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a bit column added with a default, then its default changed, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a bit column added with a default, then its default changed, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a table converted to another collation, then an index added after the mirror restarted | the whole table matches the source after the migration | PASS |  |
+| a table converted to another collation, then an index added after the mirror restarted | rows the migration never wrote to are not stale | PASS |  |
+| a latin1 text column converted, a long row, then made TEXT again, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a latin1 text column converted, a long row, then made TEXT again, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a utf8mb4 column of a latin1 table redeclared, then the table converted, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a utf8mb4 column of a latin1 table redeclared, then the table converted, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a generated expression changed, then an index added after the mirror restarted | the whole table matches the source after the migration | PASS |  |
+| a generated expression changed, then an index added after the mirror restarted | rows the migration never wrote to are not stale | PASS |  |
+| two columns swap names again while the mirror was down, a row, then one moved back | the whole table matches the source after the migration | PASS |  |
+| two columns swap names again while the mirror was down, a row, then one moved back | rows the migration never wrote to are not stale | PASS |  |
+| a latin1 column of a utf8mb4 table redeclared, a row, then the default and the column changed back, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a latin1 column of a utf8mb4 table redeclared, a row, then the default and the column changed back, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a latin1 tinytext converted, a long row, then made tinytext again, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a latin1 tinytext converted, a long row, then made tinytext again, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| a column added with an expression default, then given its text as a literal default, while the mirror was down | the whole table matches the source after the migration | PASS |  |
+| a column added with an expression default, then given its text as a literal default, while the mirror was down | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/0: ADD COLUMN n1 ENUM('r','q','p') NULL; DROP COLUMN n1; ADD INDEX ix_2 (c) | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/0: ADD COLUMN n1 ENUM('r','q','p') NULL; DROP COLUMN n1; ADD INDEX ix_2 (c) | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/1: RENAME COLUMN a TO n1; DEFAULT CHARACTER SET latin1; RENAME COLUMN b TO n2, ADD COLUMN n3 ENUM('p','q','r') NULL; CONVERT TO CHARACTER SET utf8mb4 | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/1: RENAME COLUMN a TO n1; DEFAULT CHARACTER SET latin1; RENAME COLUMN b TO n2, ADD COLUMN n3 ENUM('p','q','r') NULL; CONVERT TO CHARACTER SET utf8mb4 | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/2: ADD COLUMN n1 DECIMAL(10,0) NULL; CHANGE b n2 BIGINT NULL; DEFAULT CHARACTER SET latin1; RENAME COLUMN n1 TO b | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/2: ADD COLUMN n1 DECIMAL(10,0) NULL; CHANGE b n2 BIGINT NULL; DEFAULT CHARACTER SET latin1; RENAME COLUMN n1 TO b | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/3: CONVERT TO CHARACTER SET utf8mb4; CHANGE b n1 ENUM('p','q','r') NULL, ADD COLUMN n2 DECIMAL(10,2) NULL; ADD COLUMN b DECIMAL(10,2) NULL FIRST, ADD COLUMN n4 BIGINT NULL | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/3: CONVERT TO CHARACTER SET utf8mb4; CHANGE b n1 ENUM('p','q','r') NULL, ADD COLUMN n2 DECIMAL(10,2) NULL; ADD COLUMN b DECIMAL(10,2) NULL FIRST, ADD COLUMN n4 BIGINT NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/4: ADD INDEX ix_1 (c); DROP COLUMN b; RENAME COLUMN a TO c, RENAME COLUMN c TO a; CONVERT TO CHARACTER SET utf8mb4 | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/4: ADD INDEX ix_1 (c); DROP COLUMN b; RENAME COLUMN a TO c, RENAME COLUMN c TO a; CONVERT TO CHARACTER SET utf8mb4 | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/5: RENAME COLUMN a TO n1; MODIFY b DECIMAL(10,2) NULL | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/5: RENAME COLUMN a TO n1; MODIFY b DECIMAL(10,2) NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/6: DROP COLUMN a; CONVERT TO CHARACTER SET utf8mb4; MODIFY c BIGINT NULL, ADD COLUMN n1 ENUM('p','q','r') NULL | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/6: DROP COLUMN a; CONVERT TO CHARACTER SET utf8mb4; MODIFY c BIGINT NULL, ADD COLUMN n1 ENUM('p','q','r') NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/7: RENAME COLUMN b TO n1, ADD COLUMN n2 INT UNSIGNED NULL; CONVERT TO CHARACTER SET utf8mb4; ADD INDEX ix_3 (a), ADD COLUMN n4 ENUM('p','q','r') NULL | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/7: RENAME COLUMN b TO n1, ADD COLUMN n2 INT UNSIGNED NULL; CONVERT TO CHARACTER SET utf8mb4; ADD INDEX ix_3 (a), ADD COLUMN n4 ENUM('p','q','r') NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/8: MODIFY b DATETIME NULL, ADD COLUMN n1 DATETIME NULL; DEFAULT CHARACTER SET latin1 | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/8: MODIFY b DATETIME NULL, ADD COLUMN n1 DATETIME NULL; DEFAULT CHARACTER SET latin1 | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/9: DROP COLUMN b; MODIFY c VARCHAR(20) NULL, ADD COLUMN n1 TIMESTAMP NULL; RENAME COLUMN n1 TO n2 | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/9: DROP COLUMN b; MODIFY c VARCHAR(20) NULL, ADD COLUMN n1 TIMESTAMP NULL; RENAME COLUMN n1 TO n2 | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/10: ADD INDEX ix_1 (a); MODIFY a ENUM('p','q','r') NULL, ADD COLUMN n2 VARCHAR(40) NULL | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/10: ADD INDEX ix_1 (a); MODIFY a ENUM('p','q','r') NULL, ADD COLUMN n2 VARCHAR(40) NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/11: CHANGE c n1 SET('a','b','c') NULL; MODIFY n1 VARCHAR(40) NULL; ADD COLUMN n2 DECIMAL(10,2) NULL | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/11: CHANGE c n1 SET('a','b','c') NULL; MODIFY n1 VARCHAR(40) NULL; ADD COLUMN n2 DECIMAL(10,2) NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/12: DROP COLUMN c; MODIFY b ENUM('p','q','r') NULL AFTER a; CONVERT TO CHARACTER SET utf8mb4 | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/12: DROP COLUMN c; MODIFY b ENUM('p','q','r') NULL AFTER a; CONVERT TO CHARACTER SET utf8mb4 | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/13: DROP COLUMN c; ADD INDEX ix_1 (b); ADD INDEX ix_2 (a); MODIFY a DECIMAL(10,0) NULL FIRST, ADD COLUMN n3 BIGINT NULL | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/13: DROP COLUMN c; ADD INDEX ix_1 (b); ADD INDEX ix_2 (a); MODIFY a DECIMAL(10,0) NULL FIRST, ADD COLUMN n3 BIGINT NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/14: ADD INDEX ix_1 (c); CHANGE c n2 ENUM('r','q','p') NULL | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/14: ADD INDEX ix_1 (c); CHANGE c n2 ENUM('r','q','p') NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/15: ADD INDEX ix_1 (b); CONVERT TO CHARACTER SET utf8mb4; CHANGE c n2 DATETIME NULL, ADD COLUMN n3 VARCHAR(20) NULL; MODIFY b ENUM('p','q','r') NULL, ADD COLUMN n4 BIGINT NULL | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/15: ADD INDEX ix_1 (b); CONVERT TO CHARACTER SET utf8mb4; CHANGE c n2 DATETIME NULL, ADD COLUMN n3 VARCHAR(20) NULL; MODIFY b ENUM('p','q','r') NULL, ADD COLUMN n4 BIGINT NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/16: ADD COLUMN n1 DATETIME NULL; MODIFY c DATETIME NULL AFTER a, ADD COLUMN n2 DECIMAL(10,2) NULL; RENAME COLUMN a TO n3; CHANGE b n4 TIMESTAMP NULL | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/16: ADD COLUMN n1 DATETIME NULL; MODIFY c DATETIME NULL AFTER a, ADD COLUMN n2 DECIMAL(10,2) NULL; RENAME COLUMN a TO n3; CHANGE b n4 TIMESTAMP NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/17: CHANGE a n1 SET('a','b','c') NULL; MODIFY n1 VARCHAR(40) NULL, ADD COLUMN n2 DATETIME NULL; CHANGE n2 n3 DATETIME NULL, ADD COLUMN n4 DATETIME(6) NULL | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/17: CHANGE a n1 SET('a','b','c') NULL; MODIFY n1 VARCHAR(40) NULL, ADD COLUMN n2 DATETIME NULL; CHANGE n2 n3 DATETIME NULL, ADD COLUMN n4 DATETIME(6) NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/18: CHANGE b n1 ENUM('r','q','p') NULL; DROP COLUMN n1; RENAME COLUMN a TO n2; RENAME COLUMN n2 TO c, RENAME COLUMN c TO n2 | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/18: CHANGE b n1 ENUM('r','q','p') NULL; DROP COLUMN n1; RENAME COLUMN a TO n2; RENAME COLUMN n2 TO c, RENAME COLUMN c TO n2 | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/19: RENAME COLUMN c TO n1; ADD COLUMN n2 DATETIME NULL AFTER n1; RENAME COLUMN a TO b, RENAME COLUMN b TO a | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/19: RENAME COLUMN c TO n1; ADD COLUMN n2 DATETIME NULL AFTER n1; RENAME COLUMN a TO b, RENAME COLUMN b TO a | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/20: ADD INDEX ix_1 (a); ADD COLUMN n2 ENUM('p','q','r') NULL FIRST, ADD COLUMN n3 DECIMAL(10,2) NULL | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/20: ADD INDEX ix_1 (a); ADD COLUMN n2 ENUM('p','q','r') NULL FIRST, ADD COLUMN n3 DECIMAL(10,2) NULL | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/21: MODIFY b INT NULL; ADD COLUMN n1 VARCHAR(20) NULL, ADD COLUMN n2 INT UNSIGNED NULL; DEFAULT CHARACTER SET latin1 | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/21: MODIFY b INT NULL; ADD COLUMN n1 VARCHAR(20) NULL, ADD COLUMN n2 INT UNSIGNED NULL; DEFAULT CHARACTER SET latin1 | rows the migration never wrote to are not stale | PASS |  |
+| generated pending migration 1222/22: DEFAULT CHARACTER SET latin1; RENAME COLUMN b TO n1 | the whole table matches the source after the migration | PASS |  |
+| generated pending migration 1222/22: DEFAULT CHARACTER SET latin1; RENAME COLUMN b TO n1 | rows the migration never wrote to are not stale | PASS |  |
+| generated live migration 1222/23: ADD INDEX ix_1 (a), ADD COLUMN n2 VARCHAR(40) NULL; DROP COLUMN b, ADD COLUMN n3 DECIMAL(10,2) NULL; CONVERT TO CHARACTER SET utf8mb4 | the whole table matches the source after the migration | PASS |  |
+| generated live migration 1222/23: ADD INDEX ix_1 (a), ADD COLUMN n2 VARCHAR(40) NULL; DROP COLUMN b, ADD COLUMN n3 DECIMAL(10,2) NULL; CONVERT TO CHARACTER SET utf8mb4 | rows the migration never wrote to are not stale | PASS |  |
 | integer width narrows | taken by recopying the table | PASS |  |
 | integer width widens | taken without a quarantine | PASS |  |
 | signedness changes | taken by recopying the table | PASS |  |
@@ -303,15 +454,13 @@ Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
 | enum and set defaults | evolved in place, never quarantined | PASS |  |
 | numeric defaults | evolved in place, never quarantined | PASS |  |
 | a float default with more digits than the catalogue prints | evolved in place, never quarantined | PASS |  |
+| bit and hex defaults the catalogue spells another way | evolved in place, never quarantined | PASS |  |
 | bit and binary defaults | evolved in place, never quarantined | PASS |  |
 | calendar and clock literal defaults | evolved in place, never quarantined | PASS |  |
 | zero-date defaults and implicit zero dates | evolved in place, never quarantined | PASS |  |
 | timestamp literal defaults in a daylight-saving zone | evolved in place, never quarantined | PASS |  |
 | current timestamp defaults in UTC | evolved in place, never quarantined | PASS |  |
 | current timestamp defaults in a daylight-saving zone | evolved in place, never quarantined | PASS |  |
-| a column added and dropped again | evolved in place, never quarantined | PASS |  |
-| a column added and given a new default | evolved in place, never quarantined | PASS |  |
-| columns added in turn, first and after | evolved in place, never quarantined | PASS |  |
 | an expression default | recopied, with the reason given | PASS |  |
 | a json expression default | recopied, with the reason given | PASS |  |
 | a stored generated column | recopied, with the reason given | PASS |  |
@@ -319,7 +468,6 @@ Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
 | a statement led by a comment | evolved in place, never quarantined | PASS |  |
 | a comment between the opening words | evolved in place, never quarantined | PASS |  |
 | a line break between the opening words | evolved in place, never quarantined | PASS |  |
-| two text columns added back to back | evolved in place, never quarantined | PASS |  |
 | a column and its index in one statement | evolved in place, never quarantined | PASS |  |
 | a column and a unique key over it in one statement | recopied, with the reason given | PASS |  |
 | a nullable column beside ALGORITHM | evolved in place, never quarantined | PASS |  |
@@ -360,10 +508,83 @@ Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
 | default changed and comment added | taken without a quarantine | PASS |  |
 | an alter with no clause | taken without a quarantine | PASS |  |
 | a text column added, widened and renamed while the mirror was down | taken by recopying the table | PASS |  |
-| a column added, dropped and added again under another type while the mirror was down | taken without a quarantine | PASS |  |
-| two columns added to a latin1 table and one dropped while the mirror was down | taken without a quarantine | PASS |  |
+| a column added, dropped and added again under another type while the mirror was down | taken by recopying the table | PASS |  |
+| two columns added to a latin1 table and one dropped while the mirror was down | taken by recopying the table | PASS |  |
 | a rebuilt copy swapped in under the table name | taken without a quarantine | PASS |  |
-| columns added and widened in the middle of a stream of writes | taken without a quarantine | PASS |  |
+| columns added and widened in the middle of a stream of writes | taken by recopying the table | PASS |  |
+| a column renamed and moved by CHANGE, a row, then moved back, while the mirror was down | taken by recopying the table | PASS |  |
+| a column moved by MODIFY, a row, then moved back, while the mirror was down | taken by recopying the table | PASS |  |
+| a column renamed by CHANGE, a row, then another column moved, while the mirror was down | taken by recopying the table | PASS |  |
+| a column widened by MODIFY, a row, then another column moved, while the mirror was down | taken by recopying the table | PASS |  |
+| a column renamed by RENAME COLUMN, a row, then another column moved, while the mirror was down | taken by recopying the table | PASS |  |
+| a decimal renamed and narrowed by CHANGE, then widened back, while the mirror was down | taken by recopying the table | PASS |  |
+| a decimal narrowed by MODIFY, then widened back, while the mirror was down | taken by recopying the table | PASS |  |
+| a primary key column renamed by CHANGE | taken by recopying the table | PASS |  |
+| a primary key column renamed by RENAME COLUMN | taken by recopying the table | PASS |  |
+| two columns swap names in one RENAME COLUMN statement | taken without a quarantine | PASS |  |
+| two columns swap names in one CHANGE statement | taken without a quarantine | PASS |  |
+| two columns renamed in one CHANGE statement | taken without a quarantine | PASS |  |
+| a column renamed by CHANGE, a row, then one column dropped and another added, while the mirror was down | taken by recopying the table | PASS |  |
+| a column widened by MODIFY, a row, then one column dropped and another added, while the mirror was down | taken by recopying the table | PASS |  |
+| a column dropped, then a rename by CHANGE and the column added back while the mirror was down | taken by recopying the table | PASS |  |
+| a rename the source undid before the mirror read it | taken by recopying the table | PASS |  |
+| an enum made text and an enum again while the mirror was down | taken by recopying the table | PASS |  |
+| a column added with a default, a row, then one dropped and another added, while the mirror was down | taken by recopying the table | PASS |  |
+| a varchar widened, a row, then another column widened and one added, while the mirror was down | taken by recopying the table | PASS |  |
+| a varchar widened, a column added, a row, then it dropped and another added, while the mirror was down | taken by recopying the table | PASS |  |
+| a column widened, a row, then an enum reordered, while the mirror was down | taken by recopying the table | PASS |  |
+| a column widened, a row, then a mediumint widened, while the mirror was down | taken by recopying the table | PASS |  |
+| a decimal narrowed with a bare DECIMAL, then widened back, while the mirror was down | taken by recopying the table | PASS |  |
+| a set member dropped, then restored, while the mirror was down | taken by recopying the table | PASS |  |
+| a timestamp's fraction dropped, then restored, while the mirror was down | taken by recopying the table | PASS |  |
+| a character set narrowed, then restored, while the mirror was down | taken by recopying the table | PASS |  |
+| a datetime given fractions, a row, then the fractions dropped, while the mirror was down | taken by recopying the table | PASS |  |
+| an enum reordered, a row, then reordered back, while the mirror was down | taken by recopying the table | PASS |  |
+| a column widened, a row, then a column added with a default, while the mirror was down | taken by recopying the table | PASS |  |
+| a column widened, a column added with a default, then its default changed, while the mirror was down | taken by recopying the table | PASS |  |
+| an index added, then a column dropped and another added after the first, while the mirror was down | taken by recopying the table | PASS |  |
+| a rename with a conversion, then a column added back under a dropped name, while the mirror was down | taken by recopying the table | PASS |  |
+| a generated column dropped and a column added after a change, while the mirror was down | taken by recopying the table | PASS |  |
+| a table created again, written, truncated and written again while the mirror was down | taken without a quarantine | PASS |  |
+| a column dropped and added again under its name in one statement | taken by recopying the table | PASS |  |
+| a table converted, a row, then an enum reordered, while the mirror was down | taken by recopying the table | PASS |  |
+| a latin1 table converted to utf8mb4, then text written after the mirror restarted | taken without a quarantine | PASS |  |
+| a text column redeclared, a row, then the table default changed and the column redeclared again, while the mirror was down | taken by recopying the table | PASS |  |
+| a column added with an expression default, then its default dropped, while the mirror was down | taken by recopying the table | PASS |  |
+| a bit column added with a default, then its default changed, while the mirror was down | taken by recopying the table | PASS |  |
+| a table converted to another collation, then an index added after the mirror restarted | taken without a quarantine | PASS |  |
+| a latin1 text column converted, a long row, then made TEXT again, while the mirror was down | taken by recopying the table | PASS |  |
+| a utf8mb4 column of a latin1 table redeclared, then the table converted, while the mirror was down | taken by recopying the table | PASS |  |
+| a generated expression changed, then an index added after the mirror restarted | taken by recopying the table | PASS |  |
+| a generated expression changed, then an index added after the mirror restarted | quarantined at most 1 times | PASS |  |
+| two columns swap names again while the mirror was down, a row, then one moved back | taken by recopying the table | PASS |  |
+| a latin1 column of a utf8mb4 table redeclared, a row, then the default and the column changed back, while the mirror was down | taken by recopying the table | PASS |  |
+| a latin1 tinytext converted, a long row, then made tinytext again, while the mirror was down | taken by recopying the table | PASS |  |
+| a column added with an expression default, then given its text as a literal default, while the mirror was down | taken by recopying the table | PASS |  |
+| generated pending migration 1222/0: ADD COLUMN n1 ENUM('r','q','p') NULL; DROP COLUMN n1; ADD INDEX ix_2 (c) | taken by recopying the table | PASS |  |
+| generated live migration 1222/1: RENAME COLUMN a TO n1; DEFAULT CHARACTER SET latin1; RENAME COLUMN b TO n2, ADD COLUMN n3 ENUM('p','q','r') NULL; CONVERT TO CHARACTER SET utf8mb4 | taken by recopying the table | PASS |  |
+| generated pending migration 1222/2: ADD COLUMN n1 DECIMAL(10,0) NULL; CHANGE b n2 BIGINT NULL; DEFAULT CHARACTER SET latin1; RENAME COLUMN n1 TO b | taken by recopying the table | PASS |  |
+| generated live migration 1222/3: CONVERT TO CHARACTER SET utf8mb4; CHANGE b n1 ENUM('p','q','r') NULL, ADD COLUMN n2 DECIMAL(10,2) NULL; ADD COLUMN b DECIMAL(10,2) NULL FIRST, ADD COLUMN n4 BIGINT NULL | taken by recopying the table | PASS |  |
+| generated pending migration 1222/4: ADD INDEX ix_1 (c); DROP COLUMN b; RENAME COLUMN a TO c, RENAME COLUMN c TO a; CONVERT TO CHARACTER SET utf8mb4 | taken by recopying the table | PASS |  |
+| generated live migration 1222/5: RENAME COLUMN a TO n1; MODIFY b DECIMAL(10,2) NULL | taken by recopying the table | PASS |  |
+| generated pending migration 1222/6: DROP COLUMN a; CONVERT TO CHARACTER SET utf8mb4; MODIFY c BIGINT NULL, ADD COLUMN n1 ENUM('p','q','r') NULL | taken by recopying the table | PASS |  |
+| generated live migration 1222/7: RENAME COLUMN b TO n1, ADD COLUMN n2 INT UNSIGNED NULL; CONVERT TO CHARACTER SET utf8mb4; ADD INDEX ix_3 (a), ADD COLUMN n4 ENUM('p','q','r') NULL | taken by recopying the table | PASS |  |
+| generated pending migration 1222/8: MODIFY b DATETIME NULL, ADD COLUMN n1 DATETIME NULL; DEFAULT CHARACTER SET latin1 | taken by recopying the table | PASS |  |
+| generated live migration 1222/9: DROP COLUMN b; MODIFY c VARCHAR(20) NULL, ADD COLUMN n1 TIMESTAMP NULL; RENAME COLUMN n1 TO n2 | taken by recopying the table | PASS |  |
+| generated pending migration 1222/10: ADD INDEX ix_1 (a); MODIFY a ENUM('p','q','r') NULL, ADD COLUMN n2 VARCHAR(40) NULL | taken by recopying the table | PASS |  |
+| generated live migration 1222/11: CHANGE c n1 SET('a','b','c') NULL; MODIFY n1 VARCHAR(40) NULL; ADD COLUMN n2 DECIMAL(10,2) NULL | taken by recopying the table | PASS |  |
+| generated pending migration 1222/12: DROP COLUMN c; MODIFY b ENUM('p','q','r') NULL AFTER a; CONVERT TO CHARACTER SET utf8mb4 | taken by recopying the table | PASS |  |
+| generated live migration 1222/13: DROP COLUMN c; ADD INDEX ix_1 (b); ADD INDEX ix_2 (a); MODIFY a DECIMAL(10,0) NULL FIRST, ADD COLUMN n3 BIGINT NULL | taken by recopying the table | PASS |  |
+| generated pending migration 1222/14: ADD INDEX ix_1 (c); CHANGE c n2 ENUM('r','q','p') NULL | taken by recopying the table | PASS |  |
+| generated live migration 1222/15: ADD INDEX ix_1 (b); CONVERT TO CHARACTER SET utf8mb4; CHANGE c n2 DATETIME NULL, ADD COLUMN n3 VARCHAR(20) NULL; MODIFY b ENUM('p','q','r') NULL, ADD COLUMN n4 BIGINT NULL | taken by recopying the table | PASS |  |
+| generated pending migration 1222/16: ADD COLUMN n1 DATETIME NULL; MODIFY c DATETIME NULL AFTER a, ADD COLUMN n2 DECIMAL(10,2) NULL; RENAME COLUMN a TO n3; CHANGE b n4 TIMESTAMP NULL | taken by recopying the table | PASS |  |
+| generated live migration 1222/17: CHANGE a n1 SET('a','b','c') NULL; MODIFY n1 VARCHAR(40) NULL, ADD COLUMN n2 DATETIME NULL; CHANGE n2 n3 DATETIME NULL, ADD COLUMN n4 DATETIME(6) NULL | taken by recopying the table | PASS |  |
+| generated pending migration 1222/18: CHANGE b n1 ENUM('r','q','p') NULL; DROP COLUMN n1; RENAME COLUMN a TO n2; RENAME COLUMN n2 TO c, RENAME COLUMN c TO n2 | taken by recopying the table | PASS |  |
+| generated live migration 1222/19: RENAME COLUMN c TO n1; ADD COLUMN n2 DATETIME NULL AFTER n1; RENAME COLUMN a TO b, RENAME COLUMN b TO a | taken without a quarantine | PASS |  |
+| generated pending migration 1222/20: ADD INDEX ix_1 (a); ADD COLUMN n2 ENUM('p','q','r') NULL FIRST, ADD COLUMN n3 DECIMAL(10,2) NULL | taken by recopying the table | PASS |  |
+| generated live migration 1222/21: MODIFY b INT NULL; ADD COLUMN n1 VARCHAR(20) NULL, ADD COLUMN n2 INT UNSIGNED NULL; DEFAULT CHARACTER SET latin1 | taken without a quarantine | PASS |  |
+| generated pending migration 1222/22: DEFAULT CHARACTER SET latin1; RENAME COLUMN b TO n1 | taken by recopying the table | PASS |  |
+| generated live migration 1222/23: ADD INDEX ix_1 (a), ADD COLUMN n2 VARCHAR(40) NULL; DROP COLUMN b, ADD COLUMN n3 DECIMAL(10,2) NULL; CONVERT TO CHARACTER SET utf8mb4 | taken without a quarantine | PASS |  |
 | integer width narrows | the table still matches the source after a restart | PASS |  |
 | integer width widens | the table still matches the source after a restart | PASS |  |
 | signedness changes | the table still matches the source after a restart | PASS |  |
@@ -401,6 +622,7 @@ Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
 | enum and set defaults | the table still matches the source after a restart | PASS |  |
 | numeric defaults | the table still matches the source after a restart | PASS |  |
 | a float default with more digits than the catalogue prints | the table still matches the source after a restart | PASS |  |
+| bit and hex defaults the catalogue spells another way | the table still matches the source after a restart | PASS |  |
 | bit and binary defaults | the table still matches the source after a restart | PASS |  |
 | calendar and clock literal defaults | the table still matches the source after a restart | PASS |  |
 | zero-date defaults and implicit zero dates | the table still matches the source after a restart | PASS |  |
@@ -464,3 +686,75 @@ Measured 2026-12-21T19:27:49.967Z against `mysql:8.4`.
 | two columns added to a latin1 table and one dropped while the mirror was down | the table still matches the source after a restart | PASS |  |
 | a rebuilt copy swapped in under the table name | the table still matches the source after a restart | PASS |  |
 | columns added and widened in the middle of a stream of writes | the table still matches the source after a restart | PASS |  |
+| a column renamed and moved by CHANGE, a row, then moved back, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column moved by MODIFY, a row, then moved back, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column renamed by CHANGE, a row, then another column moved, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column widened by MODIFY, a row, then another column moved, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column renamed by RENAME COLUMN, a row, then another column moved, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a decimal renamed and narrowed by CHANGE, then widened back, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a decimal narrowed by MODIFY, then widened back, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a primary key column renamed by CHANGE | the table still matches the source after a restart | PASS |  |
+| a primary key column renamed by RENAME COLUMN | the table still matches the source after a restart | PASS |  |
+| two columns swap names in one RENAME COLUMN statement | the table still matches the source after a restart | PASS |  |
+| two columns swap names in one CHANGE statement | the table still matches the source after a restart | PASS |  |
+| two columns renamed in one CHANGE statement | the table still matches the source after a restart | PASS |  |
+| a column renamed by CHANGE, a row, then one column dropped and another added, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column widened by MODIFY, a row, then one column dropped and another added, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column dropped, then a rename by CHANGE and the column added back while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a rename the source undid before the mirror read it | the table still matches the source after a restart | PASS |  |
+| an enum made text and an enum again while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column added with a default, a row, then one dropped and another added, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a varchar widened, a row, then another column widened and one added, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a varchar widened, a column added, a row, then it dropped and another added, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column widened, a row, then an enum reordered, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column widened, a row, then a mediumint widened, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a decimal narrowed with a bare DECIMAL, then widened back, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a set member dropped, then restored, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a timestamp's fraction dropped, then restored, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a character set narrowed, then restored, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a datetime given fractions, a row, then the fractions dropped, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| an enum reordered, a row, then reordered back, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column widened, a row, then a column added with a default, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column widened, a column added with a default, then its default changed, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| an index added, then a column dropped and another added after the first, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a rename with a conversion, then a column added back under a dropped name, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a generated column dropped and a column added after a change, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a table created again, written, truncated and written again while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column dropped and added again under its name in one statement | the table still matches the source after a restart | PASS |  |
+| a table converted, a row, then an enum reordered, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a latin1 table converted to utf8mb4, then text written after the mirror restarted | the table still matches the source after a restart | PASS |  |
+| a text column redeclared, a row, then the table default changed and the column redeclared again, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column added with an expression default, then its default dropped, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a bit column added with a default, then its default changed, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a table converted to another collation, then an index added after the mirror restarted | the table still matches the source after a restart | PASS |  |
+| a latin1 text column converted, a long row, then made TEXT again, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a utf8mb4 column of a latin1 table redeclared, then the table converted, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a generated expression changed, then an index added after the mirror restarted | the table still matches the source after a restart | PASS |  |
+| two columns swap names again while the mirror was down, a row, then one moved back | the table still matches the source after a restart | PASS |  |
+| a latin1 column of a utf8mb4 table redeclared, a row, then the default and the column changed back, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a latin1 tinytext converted, a long row, then made tinytext again, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| a column added with an expression default, then given its text as a literal default, while the mirror was down | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/0: ADD COLUMN n1 ENUM('r','q','p') NULL; DROP COLUMN n1; ADD INDEX ix_2 (c) | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/1: RENAME COLUMN a TO n1; DEFAULT CHARACTER SET latin1; RENAME COLUMN b TO n2, ADD COLUMN n3 ENUM('p','q','r') NULL; CONVERT TO CHARACTER SET utf8mb4 | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/2: ADD COLUMN n1 DECIMAL(10,0) NULL; CHANGE b n2 BIGINT NULL; DEFAULT CHARACTER SET latin1; RENAME COLUMN n1 TO b | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/3: CONVERT TO CHARACTER SET utf8mb4; CHANGE b n1 ENUM('p','q','r') NULL, ADD COLUMN n2 DECIMAL(10,2) NULL; ADD COLUMN b DECIMAL(10,2) NULL FIRST, ADD COLUMN n4 BIGINT NULL | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/4: ADD INDEX ix_1 (c); DROP COLUMN b; RENAME COLUMN a TO c, RENAME COLUMN c TO a; CONVERT TO CHARACTER SET utf8mb4 | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/5: RENAME COLUMN a TO n1; MODIFY b DECIMAL(10,2) NULL | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/6: DROP COLUMN a; CONVERT TO CHARACTER SET utf8mb4; MODIFY c BIGINT NULL, ADD COLUMN n1 ENUM('p','q','r') NULL | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/7: RENAME COLUMN b TO n1, ADD COLUMN n2 INT UNSIGNED NULL; CONVERT TO CHARACTER SET utf8mb4; ADD INDEX ix_3 (a), ADD COLUMN n4 ENUM('p','q','r') NULL | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/8: MODIFY b DATETIME NULL, ADD COLUMN n1 DATETIME NULL; DEFAULT CHARACTER SET latin1 | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/9: DROP COLUMN b; MODIFY c VARCHAR(20) NULL, ADD COLUMN n1 TIMESTAMP NULL; RENAME COLUMN n1 TO n2 | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/10: ADD INDEX ix_1 (a); MODIFY a ENUM('p','q','r') NULL, ADD COLUMN n2 VARCHAR(40) NULL | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/11: CHANGE c n1 SET('a','b','c') NULL; MODIFY n1 VARCHAR(40) NULL; ADD COLUMN n2 DECIMAL(10,2) NULL | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/12: DROP COLUMN c; MODIFY b ENUM('p','q','r') NULL AFTER a; CONVERT TO CHARACTER SET utf8mb4 | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/13: DROP COLUMN c; ADD INDEX ix_1 (b); ADD INDEX ix_2 (a); MODIFY a DECIMAL(10,0) NULL FIRST, ADD COLUMN n3 BIGINT NULL | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/14: ADD INDEX ix_1 (c); CHANGE c n2 ENUM('r','q','p') NULL | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/15: ADD INDEX ix_1 (b); CONVERT TO CHARACTER SET utf8mb4; CHANGE c n2 DATETIME NULL, ADD COLUMN n3 VARCHAR(20) NULL; MODIFY b ENUM('p','q','r') NULL, ADD COLUMN n4 BIGINT NULL | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/16: ADD COLUMN n1 DATETIME NULL; MODIFY c DATETIME NULL AFTER a, ADD COLUMN n2 DECIMAL(10,2) NULL; RENAME COLUMN a TO n3; CHANGE b n4 TIMESTAMP NULL | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/17: CHANGE a n1 SET('a','b','c') NULL; MODIFY n1 VARCHAR(40) NULL, ADD COLUMN n2 DATETIME NULL; CHANGE n2 n3 DATETIME NULL, ADD COLUMN n4 DATETIME(6) NULL | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/18: CHANGE b n1 ENUM('r','q','p') NULL; DROP COLUMN n1; RENAME COLUMN a TO n2; RENAME COLUMN n2 TO c, RENAME COLUMN c TO n2 | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/19: RENAME COLUMN c TO n1; ADD COLUMN n2 DATETIME NULL AFTER n1; RENAME COLUMN a TO b, RENAME COLUMN b TO a | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/20: ADD INDEX ix_1 (a); ADD COLUMN n2 ENUM('p','q','r') NULL FIRST, ADD COLUMN n3 DECIMAL(10,2) NULL | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/21: MODIFY b INT NULL; ADD COLUMN n1 VARCHAR(20) NULL, ADD COLUMN n2 INT UNSIGNED NULL; DEFAULT CHARACTER SET latin1 | the table still matches the source after a restart | PASS |  |
+| generated pending migration 1222/22: DEFAULT CHARACTER SET latin1; RENAME COLUMN b TO n1 | the table still matches the source after a restart | PASS |  |
+| generated live migration 1222/23: ADD INDEX ix_1 (a), ADD COLUMN n2 VARCHAR(40) NULL; DROP COLUMN b, ADD COLUMN n3 DECIMAL(10,2) NULL; CONVERT TO CHARACTER SET utf8mb4 | the table still matches the source after a restart | PASS |  |
