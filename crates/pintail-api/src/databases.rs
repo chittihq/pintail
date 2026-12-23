@@ -7,6 +7,7 @@ use chrono::Utc;
 use mysql_async::prelude::Queryable as _;
 use pintail_meta::{DatabaseRecord, DatabaseUpdate, MetaStore};
 use pintail_probe::{RecommendedMode, probe};
+use pintail_types::same_in_any_case;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -115,11 +116,8 @@ fn included_keyless_tables(
         .iter()
         .filter(|table| {
             // As the copy selects them: without regard to case.
-            let named = |names: &[String]| {
-                names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&table.name))
-            };
+            let named =
+                |names: &[String]| names.iter().any(|name| same_in_any_case(name, &table.name));
             (include.is_empty() || named(include))
                 && !named(exclude)
                 && table.key.mode == pintail_types::KeyMode::AppendRowId

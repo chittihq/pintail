@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension as _, params};
 
-use crate::MetaStore;
+use crate::{MetaStore, NAMED};
 
 /// Durable dashboard user.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1653,6 +1653,32 @@ impl MetaStore {
             .context("failed to query tables")?
             .collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to decode tables")
+    }
+
+    /// The row of the table that `name` means at the source, see
+    /// [`crate::NAMED`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when table records cannot be read or decoded.
+    pub fn table(&self, database_id: &str, name: &str) -> Result<Option<TableRecord>> {
+        let spelled = self
+            .connection
+            .query_row(
+                &format!(
+                    "SELECT name FROM tables WHERE db_id = ?1 AND {NAMED} \
+                     ORDER BY name = ?2 DESC LIMIT 1"
+                ),
+                (database_id, name),
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .context("failed to look up a table")?;
+        let Some(spelled) = spelled else {
+            return Ok(None);
+        };
+        let mut rows = self.tables(database_id)?.into_iter();
+        Ok(rows.find(|row| row.name == spelled))
     }
 
     /// Configures an optional source soft-delete column.

@@ -9,6 +9,8 @@
 //! line break or a tab between words, a modifier between ALTER and TABLE,
 //! text inside an executable comment.
 
+use pintail_types::TableNames;
+
 /// One token of a statement. White space and comments are dropped; the text
 /// of `/*! ... */` and `/*M! ... */`, which the servers run, is read as if
 /// the comment were not there.
@@ -280,13 +282,13 @@ impl Tokens {
         ))
     }
 
-    /// Whether `table` is one of the statement's names, quoted or not, in
-    /// any case: for a statement of a kind whose tables have no place.
-    pub(crate) fn mentions(&self, table: &str) -> bool {
+    /// Whether `table` is one of the statement's names, quoted or not:
+    /// for a statement of a kind whose tables have no place.
+    pub(crate) fn mentions(&self, database: Database<'_>, table: &str) -> bool {
         self.tokens.iter().any(|(token, _)| {
             token
                 .identifier()
-                .is_some_and(|name| name.eq_ignore_ascii_case(table))
+                .is_some_and(|name| database.same(name, table))
         })
     }
 
@@ -571,15 +573,12 @@ impl Head {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Database<'a> {
     name: &'a str,
-    case_sensitive: bool,
+    names: TableNames,
 }
 
 impl<'a> Database<'a> {
-    pub(crate) const fn new(name: &'a str, case_sensitive: bool) -> Self {
-        Self {
-            name,
-            case_sensitive,
-        }
+    pub(crate) const fn new(name: &'a str, names: TableNames) -> Self {
+        Self { name, names }
     }
 
     /// Whether `name` is this database.
@@ -590,12 +589,12 @@ impl<'a> Database<'a> {
     /// Whether two names of its tables are of one table: the setting is the
     /// same for both.
     pub(crate) fn same(self, one: &str, other: &str) -> bool {
-        one == other || !self.case_sensitive && one.eq_ignore_ascii_case(other)
+        self.names.same(one, other)
     }
 
     /// Whether its server tells two names apart that differ only in case.
     pub(crate) const fn tells_case_apart(self) -> bool {
-        self.case_sensitive
+        self.names.tells_case_apart()
     }
 }
 
@@ -603,7 +602,7 @@ impl<'a> Database<'a> {
 #[cfg(test)]
 impl<'a> From<&'a str> for Database<'a> {
     fn from(name: &'a str) -> Self {
-        Self::new(name, false)
+        Self::new(name, TableNames::default())
     }
 }
 
@@ -787,9 +786,12 @@ mod tests {
 
     #[test]
     fn a_name_in_other_letters_is_another_database_only_where_case_counts() {
-        use super::Database;
+        use super::{Database, TableNames};
         let statement = Tokens::of("DROP TABLE App.a, `APP`.b").head();
-        let (told_apart, one) = (Database::new("app", true), Database::new("app", false));
+        let (told_apart, one) = (
+            Database::new("app", TableNames::new(true)),
+            Database::new("app", TableNames::default()),
+        );
         assert!(statement.of_another_database(told_apart, "app"));
         assert!(!statement.of_another_database(one, "other"));
         let unqualified = Tokens::of("TRUNCATE t").head();

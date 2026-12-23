@@ -190,7 +190,7 @@ fn repairs_queued(
         let cdc = crate::snapshot::running_mode(database) == Some("cdc");
         queued.retain(|queued| {
             cdc && report.tables.iter().any(|table| {
-                table.requires_reconciliation && table.name.eq_ignore_ascii_case(queued)
+                table.requires_reconciliation && report.names().same(&table.name, queued)
             })
         });
     }

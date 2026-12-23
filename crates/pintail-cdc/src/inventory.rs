@@ -16,6 +16,7 @@ use std::{
 use chrono::Utc;
 use pintail_meta::{MetaStore, TableRecord};
 use pintail_probe::{ProbeReport, SourceTable};
+use pintail_types::TableNames;
 use serde::{Deserialize, Serialize};
 
 use crate::CdcError;
@@ -59,7 +60,8 @@ fn count() -> u64 {
 /// Taken before a probe reads the source.
 pub struct ProbeStart {
     begun: u64,
-    /// When each tracked table had been retired by then, if it had.
+    /// When each row had been retired by then, if it had, by its name as it
+    /// is spelled: how the source compares names is for the probe to say.
     tracked: BTreeMap<String, Option<String>>,
 }
 
@@ -72,7 +74,7 @@ impl ProbeStart {
         Ok(Self {
             begun: count(),
             tracked: tables
-                .map(|table| (table.name.to_ascii_lowercase(), table.orphaned_at))
+                .map(|table| (table.name, table.orphaned_at))
                 .collect(),
         })
     }
@@ -93,6 +95,32 @@ pub struct TakenProbe {
     start: ProbeStart,
     ended: u64,
     pub report: ProbeReport,
+}
+
+impl TakenProbe {
+    /// When each table had been retired as the probe began, if it had, by
+    /// its key at this source.
+    fn tracked(&self) -> BTreeMap<String, &Option<String>> {
+        let names = self.report.names();
+        by_key(&self.start.tracked, |(name, retired)| {
+            (names.key(name), retired, retired.is_none())
+        })
+    }
+}
+
+/// `rows` by the key of their names. Where an earlier release left one table
+/// a second row in other letters, the row that is not retired counts.
+fn by_key<R, T>(
+    rows: impl IntoIterator<Item = R>,
+    of: impl Fn(R) -> (String, T, bool),
+) -> BTreeMap<String, T> {
+    let mut keyed = BTreeMap::new();
+    for (key, row, live) in rows.into_iter().map(of) {
+        if live || !keyed.contains_key(&key) {
+            keyed.insert(key, row);
+        }
+    }
+    keyed
 }
 
 /// The tables a probe is stored for: listed whatever another probe found, as
@@ -116,10 +144,14 @@ fn encode(stored: &Stored) -> Result<String, CdcError> {
     serde_json::to_string(stored).map_err(|error| CdcError::Ddl(error.to_string()))
 }
 
-fn listed<'a>(tables: &'a mut [SourceTable], name: &str) -> Option<&'a mut SourceTable> {
+fn listed<'a>(
+    names: TableNames,
+    tables: &'a mut [SourceTable],
+    name: &str,
+) -> Option<&'a mut SourceTable> {
     tables
         .iter_mut()
-        .find(|table| table.name.eq_ignore_ascii_case(name))
+        .find(|table| names.same(&table.name, name))
 }
 
 fn missed(table: &SourceTable) -> bool {
@@ -192,11 +224,13 @@ fn merged(
     fresh: &TakenProbe,
     own: Own<'_>,
 ) -> Result<Stored, CdcError> {
-    let rows = rows_of(metadata, database_id)?;
+    let names = fresh.report.names();
+    let rows = rows_of(metadata, database_id, names)?;
+    let tracked = fresh.tracked();
     let here_again = here_again(&rows, fresh);
-    let row = |table: &SourceTable| rows.get(&table.name.to_ascii_lowercase());
+    let row = |table: &SourceTable| rows.get(&names.key(&table.name));
     let retired = |table: &SourceTable| row(table).is_some_and(|row| row.orphaned_at.is_some());
-    let then = |table: &SourceTable| fresh.start.tracked.get(&table.name.to_ascii_lowercase());
+    let then = |table: &SourceTable| tracked.get(&names.key(&table.name)).copied();
 
     let mut report = fresh.report.clone();
     report
@@ -235,7 +269,7 @@ fn merged(
             if earlier {
                 let mut later = known;
                 if together {
-                    stay_with_the_later(&mut later.report, report, &rows, stays);
+                    stay_with_the_later(names, &mut later.report, report, &rows, stays);
                     if let Some(read) = later.read.as_mut() {
                         read.ended = read.ended.max(span.ended);
                     }
@@ -249,7 +283,7 @@ fn merged(
                 later
             } else {
                 Stored {
-                    report: take_the_later(report, known.report, &rows, stays),
+                    report: take_the_later(names, report, known.report, &rows, stays),
                     read: Some(Span {
                         ended: same.map_or(span.ended, |read| read.ended.max(span.ended)),
                         ..span
@@ -260,7 +294,7 @@ fn merged(
         }
     };
     for mut table in owned {
-        if listed(&mut result.report.tables, &table.name).is_none() {
+        if listed(names, &mut result.report.tables, &table.name).is_none() {
             table.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
             result.report.tables.push(table);
         }
@@ -287,12 +321,13 @@ type HereAgain = BTreeMap<String, String>;
 ///
 /// One that is paused is held still, retired or not.
 fn here_again(rows: &Rows, fresh: &TakenProbe) -> HereAgain {
+    let (names, tracked) = (fresh.report.names(), fresh.tracked());
     let tables = fresh.report.tables.iter();
     tables
         .filter_map(|table| {
-            let name = table.name.to_ascii_lowercase();
+            let name = names.key(&table.name);
             let row = rows.get(&name).filter(|row| waits_to_be_back(row))?;
-            let then = fresh.start.tracked.get(&name)?;
+            let then = tracked.get(&name).copied()?;
             (*then == row.orphaned_at).then(|| Some((name, row.orphaned_at.clone()?)))?
         })
         .collect()
@@ -302,12 +337,12 @@ fn waits_to_be_back(row: &TableRecord) -> bool {
     row.orphaned_at.is_some() && row.paused.is_none()
 }
 
-fn rows_of(metadata: &MetaStore, database_id: &str) -> Result<Rows, CdcError> {
-    Ok(metadata
-        .tables(database_id)?
-        .into_iter()
-        .map(|row| (row.name.to_ascii_lowercase(), row))
-        .collect())
+fn rows_of(metadata: &MetaStore, database_id: &str, names: TableNames) -> Result<Rows, CdcError> {
+    let rows = metadata.tables(database_id)?;
+    Ok(by_key(rows, |row| {
+        let live = row.orphaned_at.is_none();
+        (names.key(&row.name), row, live)
+    }))
 }
 
 /// The retired tables of a database that a probe found at the source again.
@@ -330,11 +365,14 @@ impl RetiredTables {
         database_id: &str,
         stored: Option<&str>,
     ) -> Result<Self, CdcError> {
-        let known = stored
-            .and_then(|json| serde_json::from_str::<Stored>(json).ok())
-            .map(|stored| stored.here_again)
-            .unwrap_or_default();
-        Ok(Self::among(&rows_of(metadata, database_id)?, &known))
+        let Some(known) = stored.and_then(|json| serde_json::from_str::<Stored>(json).ok()) else {
+            return Ok(Self::among(
+                &rows_of(metadata, database_id, TableNames::default())?,
+                &HereAgain::new(),
+            ));
+        };
+        let rows = rows_of(metadata, database_id, known.report.names())?;
+        Ok(Self::among(&rows, &known.here_again))
     }
 
     /// As `fresh` says, which is not stored.
@@ -347,7 +385,8 @@ impl RetiredTables {
         database_id: &str,
         fresh: &TakenProbe,
     ) -> Result<Self, CdcError> {
-        let rows = rows_of(metadata, database_id)?;
+        let names = fresh.report.names();
+        let rows = rows_of(metadata, database_id, names)?;
         let known = here_again(&rows, fresh);
         Ok(Self::among(&rows, &known))
     }
@@ -367,6 +406,7 @@ impl RetiredTables {
 
 /// `later` over what was `known`, whose whole tables stay.
 fn take_the_later(
+    names: TableNames,
     mut later: ProbeReport,
     known: ProbeReport,
     rows: &Rows,
@@ -378,11 +418,11 @@ fn take_the_later(
         .map(|(name, _)| name.as_str())
         .collect::<BTreeSet<_>>();
     for mut reached in known.tables {
-        if let Some(table) = listed(&mut later.tables, &reached.name) {
-            if missed(&reached) && (stays(&reached) || is_whole(&whole, &reached)) {
+        if let Some(table) = listed(names, &mut later.tables, &reached.name) {
+            if missed(&reached) && (stays(&reached) || is_whole(names, &whole, &reached)) {
                 mark_missed(table);
             }
-        } else if stays(&reached) || is_whole(&whole, &reached) {
+        } else if stays(&reached) || is_whole(names, &whole, &reached) {
             reached.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
             later.tables.push(reached);
         }
@@ -390,13 +430,14 @@ fn take_the_later(
     later
 }
 
-fn is_whole(whole: &BTreeSet<&str>, table: &SourceTable) -> bool {
-    whole.contains(table.name.to_ascii_lowercase().as_str())
+fn is_whole(names: TableNames, whole: &BTreeSet<&str>, table: &SourceTable) -> bool {
+    whole.contains(names.key(&table.name).as_str())
 }
 
 /// What is `known` from a probe that began later, with one that began `earlier`
 /// and ran beside it. Whole tables that one missed count as missed.
 fn stay_with_the_later(
+    names: TableNames,
     known: &mut ProbeReport,
     earlier: ProbeReport,
     rows: &Rows,
@@ -405,14 +446,14 @@ fn stay_with_the_later(
     let mut earlier = earlier.tables;
     for table in &mut known.tables {
         let followed = rows
-            .get(&table.name.to_ascii_lowercase())
+            .get(&names.key(&table.name))
             .is_some_and(|row| row.copy_complete || row.orphaned_at.is_some());
-        if followed && listed(&mut earlier, &table.name).is_none() {
+        if followed && listed(names, &mut earlier, &table.name).is_none() {
             mark_missed(table);
         }
     }
     for mut table in earlier {
-        if listed(&mut known.tables, &table.name).is_none() && stays(&table) {
+        if listed(names, &mut known.tables, &table.name).is_none() && stays(&table) {
             table.warnings = vec![NOT_IN_LATEST_PROBE.to_owned()];
             known.tables.push(table);
         }
@@ -448,10 +489,11 @@ pub(crate) fn probe_json_after_rename(
     renamed: &SourceTable,
 ) -> Result<String, CdcError> {
     let mut stored = merged(metadata, database_id, fresh, Own::Table(renamed))?;
+    let names = stored.report.names();
     stored
         .report
         .tables
-        .retain(|table| !table.name.eq_ignore_ascii_case(old_name) || table.warnings.is_empty());
+        .retain(|table| !names.same(&table.name, old_name) || table.warnings.is_empty());
     encode(&stored)
 }
 
@@ -494,10 +536,10 @@ pub fn forget_missed_table(
     table: &str,
 ) -> Result<(), CdcError> {
     edit_stored_probe(metadata, database_id, |report| {
-        let before = report.tables.len();
+        let (names, before) = (report.names(), report.tables.len());
         report
             .tables
-            .retain(|entry| !(entry.name.eq_ignore_ascii_case(table) && missed(entry)));
+            .retain(|entry| !(names.same(&entry.name, table) && missed(entry)));
         report.tables.len() < before
     })
 }
@@ -585,7 +627,7 @@ mod tests {
 
         fn entry(&self, name: &str) -> Option<SourceTable> {
             let mut stored = stored(&self.metadata, "db").expect("read").expect("stored");
-            listed(&mut stored.report.tables, name).cloned()
+            listed(TableNames::default(), &mut stored.report.tables, name).cloned()
         }
 
         fn names(&self) -> Vec<String> {
@@ -980,5 +1022,36 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(more, ["read"]);
+    }
+
+    /// `Report` was dropped, and the source has a `report`: where it tells
+    /// the two apart that is another table, and nothing brings the first back.
+    /// Of two rows, as they are left then or by an earlier release, the one
+    /// that is not retired is the table's.
+    #[test]
+    fn a_table_in_other_letters_is_back_only_where_the_source_has_one_name_for_both() {
+        for (setting, one_table) in [("0", false), ("1", true), ("2", true)] {
+            for with_its_own_row in [false, true] {
+                let node = live();
+                node.track("Report");
+                read_the_drop(&node.metadata, "Report");
+                if with_its_own_row {
+                    node.track("report");
+                }
+                let mut shows = report(&["stays", "dropped", "gone", "report"]);
+                let variables = &mut shows.variables;
+                variables.insert("lower_case_table_names".to_owned(), setting.to_owned());
+                let shows = node.begun().found(shows);
+                let found = RetiredTables::found_by(&node.metadata, "db", &shows).expect("found");
+                node.store(&shows);
+                let stored = node.metadata.database("db").expect("read").expect("row");
+                let kept = RetiredTables::of(&node.metadata, "db", stored.probe_json.as_deref());
+                assert_eq!(found, kept.expect("kept"));
+                let back = one_table && !with_its_own_row;
+                let at = format!("{setting} {with_its_own_row}");
+                assert_eq!(found.here_again, ["Report"][..usize::from(back)], "{at}");
+                assert!(node.names().contains(&"report".to_owned()), "{at}");
+            }
+        }
     }
 }

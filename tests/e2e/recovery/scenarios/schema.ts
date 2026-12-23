@@ -21,6 +21,41 @@ async function interruptedRepair(ctx: Context, mutation: string) {
   await ctx.sql(mutation)
   await ctx.start()
 }
+/**
+ * A server that tells case apart has two tables in `Report` and `report`. The
+ * mirrored one is dropped after the other was made: that one is a table of its
+ * own. It is copied under its own name, and the one that is gone stays gone.
+ */
+async function inOtherLetters(ctx: Context) {
+  const setting = String((await ctx.rows('SELECT @@lower_case_table_names'))[0]?.[0])
+  ctx.check('letters:the-source-tells-them-apart', setting === '0', setting)
+  await ctx.sql(`CREATE TABLE Report(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO Report VALUES(1,'first'),(2,'first')`)
+  await ctx.converge('the first is followed')
+  await ctx.stopChurn()
+  await ctx.sql(`CREATE TABLE report(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO report VALUES(1,'other'),(3,'other')`)
+  await ctx.sql('DROP TABLE Report')
+  // Followed as far as its DROP is read, and never again.
+  const back = new Set<string>()
+  let gone = false
+  const follow = async (label: string) => {
+    await until(label, async () => {
+      const first = (await ctx.status()).tables.find(table => table.name === 'Report')
+      if (!first || first.state === 'excluded') gone = true
+      else if (gone) back.add(`Report is ${first.state}`)
+      return !(await ctx.compareExact())
+    }, 120_000)
+  }
+  await follow('the other is followed')
+  await ctx.sql(`UPDATE report SET value='later' WHERE id=1; DELETE FROM report WHERE id=3; INSERT INTO report VALUES(4,'later')`)
+  await follow('and goes on')
+  await ctx.restart()
+  await ctx.converge('after a restart')
+  const rows = (await ctx.status()).tables.filter(table => table.name.toLowerCase() === 'report')
+  ctx.check('letters:one-table-is-left', rows.length === 1 && rows[0].name === 'report' && rows[0].state === 'streaming', JSON.stringify(rows))
+  ctx.check('letters:the-first-is-not-brought-back', gone && !back.size, [...back].join(', '))
+  await ctx.startChurn()
+}
+
 /** docs/limitations.md:369 and :373; DDL and polling: drift re-probe and generation replacement. */
 export const schemaScenarios: Scenario[] = [
   { slug: 'repair-alter-add-column', area: 'schema', seed: seedBig, promise: 'docs/limitations.md: ADD COLUMN evolves schema', run: ctx => interruptedRepair(ctx,
@@ -33,6 +68,7 @@ export const schemaScenarios: Scenario[] = [
     await interruptedRepair(ctx, 'RENAME TABLE big TO big2')
     ctx.gap = {table:'big',pattern:/^excluded$/,promise:'docs/limitations.md: the old name of a table renamed mid-copy is retained as a dropped table, never streamed or served'}
   } },
+  { slug: 'dropped-beside-other-letters', area: 'schema', promise: 'crates/pintail-types/src/names.rs: two names in other letters are two tables where the source says so', run: inOtherLetters },
   { slug: 'reconcile-alter', area: 'schema', mode: 'polling', seed: seedBig, promise: 'docs/limitations.md: polling re-probe after DDL', run: async ctx => {
     const previous = ctx.pollStates().find(t => t.table_name === 'big')?.last_reconcile_at
     await until('scheduled reconciliation reaches large table', async () => ctx.pollStates().find(t => t.table_name === 'big')?.last_reconcile_at !== previous)

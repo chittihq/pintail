@@ -15,6 +15,7 @@ use pintail_poll::{
 };
 use pintail_probe::ProbeReport;
 use pintail_snapshot::{SnapshotOptions, SnapshotTarget};
+use pintail_types::asked_for;
 use serde::Serialize;
 
 use crate::{
@@ -141,7 +142,7 @@ fn probed(report: &ProbeReport, name: &str) -> bool {
     report
         .tables
         .iter()
-        .any(|table| table.name.eq_ignore_ascii_case(name))
+        .any(|table| report.names().same(&table.name, name))
 }
 
 fn auto_resync_candidate(
@@ -219,12 +220,7 @@ fn table_last_error(
     database_id: &str,
     table_name: &str,
 ) -> Option<String> {
-    metadata
-        .tables(database_id)
-        .ok()?
-        .into_iter()
-        .find(|table| table.name.eq_ignore_ascii_case(table_name))?
-        .last_error
+    metadata.table(database_id, table_name).ok()??.last_error
 }
 
 /// Whether the control plane records `table_name` with no source key.
@@ -234,13 +230,9 @@ fn table_is_keyless(
     table_name: &str,
 ) -> bool {
     metadata
-        .tables(database_id)
+        .table(database_id, table_name)
         .ok()
-        .and_then(|tables| {
-            tables
-                .into_iter()
-                .find(|table| table.name.eq_ignore_ascii_case(table_name))
-        })
+        .flatten()
         .is_some_and(|table| {
             table
                 .primary_key_json
@@ -493,7 +485,7 @@ async fn run_table_resnapshot_job(
     let mut source = report
         .tables
         .iter()
-        .find(|source| source.name.eq_ignore_ascii_case(table_name))
+        .find(|source| report.names().same(&source.name, table_name))
         .cloned()
         .ok_or_else(|| format!("table {table_name} is absent from the latest probe"))?;
     let directory = snapshot::table_directory(
@@ -717,7 +709,7 @@ fn finish_table_resnapshot(
                         report
                             .tables
                             .iter()
-                            .any(|table| table.name.eq_ignore_ascii_case(table_name))
+                            .any(|table| report.names().same(&table.name, table_name))
                     });
                 if retry {
                     // A worker can fail after publishing its last chunk but
@@ -829,7 +821,7 @@ pub(crate) async fn reconcile(
     principal.require_operator()?;
     principal.authorize_database(&database_id)?;
     crate::databases::load_database(&state, &principal, &database_id)?;
-    require_table(&state, &database_id, &table_name)?;
+    let table_name = require_table(&state, &database_id, &table_name)?;
     state.require_replicated(&database_id, "a table reconciliation")?;
     state.require_current_source(&database_id, "a table reconciliation")?;
     let claim = state
@@ -927,7 +919,7 @@ pub(crate) async fn run_reconcile_job(
     let source = report
         .tables
         .iter()
-        .find(|source| source.name.eq_ignore_ascii_case(table_name))
+        .find(|source| report.names().same(&source.name, table_name))
         .cloned()
         .ok_or_else(|| format!("table {table_name} is absent from the latest probe"))?;
     let directory = snapshot::table_directory(
@@ -1192,7 +1184,7 @@ async fn remove_absent_table(
     if report
         .tables
         .iter()
-        .any(|source| source.name.eq_ignore_ascii_case(table))
+        .any(|source| report.names().same(&source.name, table))
     {
         return Err(ApiError::conflict(format!(
             "{table} still exists on the source; exclude it from replication instead"
@@ -1234,16 +1226,9 @@ fn table_for_pause(
     principal.require_operator()?;
     principal.authorize_database(database_id)?;
     crate::databases::load_database(state, principal, database_id)?;
-    require_table(state, database_id, table_name)?;
+    let table = require_table(state, database_id, table_name)?;
     state.require_replicated(database_id, "a table pause")?;
-    state
-        .metadata()?
-        .tables(database_id)
-        .map_err(ApiError::internal)?
-        .into_iter()
-        .find(|table| table.name.eq_ignore_ascii_case(table_name))
-        .map(|table| table.name)
-        .ok_or_else(|| ApiError::not_found("table does not exist"))
+    Ok(table)
 }
 
 /// The catalog's own spelling of `table_name`.
@@ -1260,12 +1245,9 @@ fn require_table(
     {
         return Err(ApiError::not_found("database does not exist"));
     }
-    metadata
-        .tables(database_id)
-        .map_err(ApiError::internal)?
-        .into_iter()
-        .map(|table| table.name)
-        .find(|name| name.eq_ignore_ascii_case(table_name))
+    let tables = metadata.tables(database_id).map_err(ApiError::internal)?;
+    asked_for(&tables, |table| &table.name, table_name)
+        .map(|table| table.name.clone())
         .ok_or_else(|| ApiError::not_found("table does not exist"))
 }
 
@@ -1305,7 +1287,7 @@ async fn refreshed_probe(
         .report
         .tables
         .iter()
-        .find(|source| source.name.eq_ignore_ascii_case(table_name))
+        .find(|source| probe.report.names().same(&source.name, table_name))
         .map_or(pintail_cdc::Own::None, pintail_cdc::Own::Table);
     let metadata = state.metadata().map_err(display)?;
     pintail_cdc::store_live_probe(&metadata, database_id, &probe, own).map_err(display)?;

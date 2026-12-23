@@ -15,6 +15,7 @@ use pintail_poll::{
 };
 use pintail_probe::ProbeReport;
 use pintail_store::StoreOptions;
+use pintail_types::{in_any_case, same_in_any_case};
 
 use crate::{
     ApiState,
@@ -1002,11 +1003,12 @@ async fn run_cycle(
                 .iter()
                 .filter(|record| record.paused.is_some() && record.orphaned_at.is_none())
                 .count();
+            let names = report.names();
             let mut targets = targets
                 .into_iter()
                 .filter(|target| {
                     !records.iter().any(|record| {
-                        record.name.eq_ignore_ascii_case(&target.source().name)
+                        names.same(&record.name, &target.source().name)
                             && (record.state == "needs_resync" || record.paused.is_some())
                     })
                 })
@@ -1017,7 +1019,7 @@ async fn run_cycle(
             let polled_records = records.iter().filter(|record| {
                 targets
                     .iter()
-                    .any(|target| target.source().name.eq_ignore_ascii_case(&record.name))
+                    .any(|target| names.same(&target.source().name, &record.name))
             });
             let reconcile = reconciliation_due(database, polled_records);
             if reconcile || look_due(database) {
@@ -1048,7 +1050,7 @@ async fn run_cycle(
                         refreshed
                             .tables
                             .iter()
-                            .find(|source| source.name.eq_ignore_ascii_case(&previous.name))
+                            .find(|source| names.same(&source.name, &previous.name))
                             .is_some_and(|source| {
                                 !pintail_probe::stabilize_source_table(previous, source.clone())
                                     .is_ok_and(|source| source.columns == previous.columns)
@@ -1086,7 +1088,7 @@ async fn run_cycle(
                 report
                     .tables
                     .iter()
-                    .any(|table| table.name.eq_ignore_ascii_case(&target.source().name))
+                    .any(|table| names.same(&table.name, &target.source().name))
             });
             if !absent.is_empty() {
                 let names = absent
@@ -1129,20 +1131,22 @@ async fn run_cycle(
             }
             let cursor_overrides = records
                 .iter()
+                .filter(|table| table.orphaned_at.is_none())
                 .filter_map(|table| {
                     table
                         .cursor_column
                         .as_ref()
-                        .map(|cursor| (table.name.to_ascii_lowercase(), cursor.clone()))
+                        .map(|cursor| (in_any_case(&table.name), cursor.clone()))
                 })
                 .collect();
             let soft_delete_columns = records
                 .iter()
+                .filter(|table| table.orphaned_at.is_none())
                 .filter_map(|table| {
                     table
                         .soft_delete_column
                         .as_ref()
-                        .map(|column| (table.name.to_ascii_lowercase(), column.clone()))
+                        .map(|column| (in_any_case(&table.name), column.clone()))
                 })
                 .collect();
             run_poll_cycle(
@@ -1278,19 +1282,18 @@ fn open_targets(
     // A dropped table is retained for reading, not streamed: opening it would
     // apply a re-created table's rows to the old generation's store, and
     // hold the directory the new table has to be copied into.
+    let names = report.names();
     let tracked = records
         .iter()
         .filter(|table| table.orphaned_at.is_none())
-        .map(|table| table.name.to_ascii_lowercase())
+        .map(|table| names.key(&table.name))
         .collect::<BTreeSet<_>>();
     // Two source tables whose names differ only in case cannot be told apart
     // by change capture, which matches names regardless of case. Streaming
     // either would stop the stream for every table, so neither is streamed.
     let mut spellings = std::collections::BTreeMap::<String, usize>::new();
     for source in &report.tables {
-        *spellings
-            .entry(source.name.to_ascii_lowercase())
-            .or_default() += 1;
+        *spellings.entry(in_any_case(&source.name)).or_default() += 1;
     }
     // Skipping is not enough on its own. The changes a tracked table misses
     // while it is ambiguous are gone - nothing queues them - so when the
@@ -1304,7 +1307,7 @@ fn open_targets(
             table.orphaned_at.is_none()
                 && table.state != "needs_resync"
                 && spellings
-                    .get(&table.name.to_ascii_lowercase())
+                    .get(&in_any_case(&table.name))
                     .is_some_and(|count| *count > 1)
         })
         .map(|table| table.name.clone())
@@ -1332,8 +1335,8 @@ fn open_targets(
     }
     let mut targets = Vec::new();
     for source in report.tables.iter().filter(|source| {
-        let name = source.name.to_ascii_lowercase();
-        tracked.contains(&name) && spellings[&name] == 1
+        let name = in_any_case(&source.name);
+        tracked.contains(&names.key(&source.name)) && spellings[&name] == 1
     }) {
         let directory = table_directory(root, &source.name);
         match CdcTarget::open_tracked(
@@ -1433,7 +1436,7 @@ fn settle_plan(database_id: &str, report: &ProbeReport, streamed: Option<(bool, 
             drop_cascade_plan(database_id);
             let mut schedule = cascade_schedule();
             for table in &report.tables {
-                let key = (database_id.to_owned(), table.name.to_ascii_lowercase());
+                let key = (database_id.to_owned(), in_any_case(&table.name));
                 schedule.swept.insert(key);
             }
         }
@@ -1492,10 +1495,11 @@ fn cascade_interval_seconds(
 /// parent's primary key, so its pass is a targeted repair rather than a
 /// full compare.
 fn cascade_targeted(report: &ProbeReport, table: &str) -> bool {
+    let names = report.names();
     let Some(child) = report
         .tables
         .iter()
-        .find(|source| source.name.eq_ignore_ascii_case(table))
+        .find(|source| names.same(&source.name, table))
     else {
         return false;
     };
@@ -1509,7 +1513,7 @@ fn cascade_targeted(report: &ProbeReport, table: &str) -> bool {
             report
                 .tables
                 .iter()
-                .find(|parent| parent.name.eq_ignore_ascii_case(&key.referenced_table))
+                .find(|parent| names.same(&parent.name, &key.referenced_table))
                 .is_some_and(|parent| {
                     parent.key.mode != pintail_types::KeyMode::AppendRowId
                         && parent.key.columns.len() == key.referenced_columns.len()
@@ -1549,7 +1553,7 @@ fn held_children(metadata: &MetaStore, database_id: &str) -> Result<BTreeSet<Str
         if at.is_some_and(|at| pintail_cdc::copy_passed(&hold.place, at)) {
             metadata.release_cascade_hold(&hold).map_err(display)?;
         } else {
-            held.insert(hold.child.to_ascii_lowercase());
+            held.insert(in_any_case(&hold.child));
         }
     }
     Ok(held)
@@ -1577,6 +1581,7 @@ fn cascade_reconciliation_due(
     let held = held_children(&metadata, &database.id)?;
     let records = metadata.tables(&database.id).map_err(display)?;
     let last_ms = &schedule.last_ms;
+    let names = report.names();
     Ok(records
         .into_iter()
         .filter(|record| {
@@ -1585,15 +1590,13 @@ fn cascade_reconciliation_due(
                 report,
                 &record.name,
                 last_ms
-                    .get(&(database.id.clone(), record.name.to_ascii_lowercase()))
+                    .get(&(database.id.clone(), in_any_case(&record.name)))
                     .copied(),
             );
             record.paused.is_none()
                 && record.state != "needs_resync"
-                && !held.contains(&record.name.to_ascii_lowercase())
-                && flagged
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&record.name))
+                && !held.contains(&in_any_case(&record.name))
+                && flagged.iter().any(|name| names.same(name, &record.name))
                 && record
                     .last_reconcile_at
                     .as_deref()
@@ -1653,23 +1656,24 @@ fn start_cascade_plan(
         .filter(|name| {
             !schedule
                 .swept
-                .contains(&(database.id.clone(), name.to_ascii_lowercase()))
+                .contains(&(database.id.clone(), in_any_case(name)))
         })
         .cloned()
         .collect::<BTreeSet<_>>();
+    let names = report.names();
     // The due children and the tables they reference.
     let wanted = |name: &str| {
         due.iter().any(|due| {
-            due.eq_ignore_ascii_case(name)
+            same_in_any_case(due, name)
                 || report
                     .tables
                     .iter()
-                    .find(|source| source.name.eq_ignore_ascii_case(due))
+                    .find(|source| names.same(&source.name, due))
                     .is_some_and(|child| {
                         child
                             .foreign_keys
                             .iter()
-                            .any(|key| key.referenced_table.eq_ignore_ascii_case(name))
+                            .any(|key| names.same(&key.referenced_table, name))
                     })
         })
     };
@@ -1801,12 +1805,12 @@ async fn finish_cascade_pass(
                         .map_or_else(String::new, |error| format!(" error={error}"))
                 );
                 if table.error.is_none() {
-                    let key = (database.id.clone(), table.table.to_ascii_lowercase());
+                    let key = (database.id.clone(), in_any_case(&table.table));
                     schedule.last_ms.insert(key.clone(), table.elapsed_ms);
                     if in_flight
                         .sweep
                         .iter()
-                        .any(|swept| swept.eq_ignore_ascii_case(&table.table))
+                        .any(|swept| same_in_any_case(swept, &table.table))
                     {
                         schedule.swept.insert(key);
                     }
@@ -1864,7 +1868,7 @@ fn only_included(database: &DatabaseRecord, tables: &mut Vec<String>) -> Result<
     let includes = decode_names(database.include_tables.as_deref())?;
     let excludes = decode_names(database.exclude_tables.as_deref())?;
     tables.retain(|table| {
-        let name = table.to_ascii_lowercase();
+        let name = in_any_case(table);
         (includes.is_empty() || includes.contains(&name)) && !excludes.contains(&name)
     });
     Ok(())
@@ -1991,12 +1995,7 @@ fn decode_names(encoded: Option<&str>) -> Result<BTreeSet<String>, String> {
         || Ok(BTreeSet::new()),
         |encoded| {
             serde_json::from_str::<Vec<String>>(encoded)
-                .map(|names| {
-                    names
-                        .into_iter()
-                        .map(|name| name.to_ascii_lowercase())
-                        .collect()
-                })
+                .map(|names| names.into_iter().map(|name| in_any_case(&name)).collect())
                 .map_err(display)
         },
     )

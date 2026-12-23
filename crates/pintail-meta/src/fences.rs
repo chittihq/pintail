@@ -12,7 +12,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::MetaStore;
+use crate::{MetaStore, NAMED};
 
 /// The source position a table's copy was read at.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -180,8 +180,10 @@ pub(crate) fn settle_spellings(
     }
     connection
         .execute(
-            "UPDATE tables SET state = 'needs_resync', last_error = ?3, copy_complete = 0, \
-               copy_pending = 1 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+            &format!(
+                "UPDATE tables SET state = 'needs_resync', last_error = ?3, copy_complete = 0, \
+               copy_pending = 1 WHERE db_id = ?1 AND {NAMED}"
+            ),
             (database_id, row, SPELLINGS_REASON),
         )
         .context("failed to owe a table its copy")?;

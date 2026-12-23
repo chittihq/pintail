@@ -287,7 +287,7 @@ pub(crate) fn suspect_tables(
                     report
                         .tables
                         .iter()
-                        .find(|source| source.name.eq_ignore_ascii_case(&table.name))
+                        .find(|source| report.names().same(&source.name, &table.name))
                         .map(|source| source.columns.clone())
                 }),
         };

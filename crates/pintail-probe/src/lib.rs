@@ -16,7 +16,7 @@ mod migration;
 use std::collections::BTreeMap;
 
 use mysql_async::{Pool, prelude::Queryable};
-use pintail_types::{Column, DataType, KeyMode, SchemaError, TableSchema};
+use pintail_types::{Column, DataType, KeyMode, SchemaError, TableNames, TableSchema};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -37,6 +37,15 @@ pub struct ProbeReport {
     pub tables: Vec<SourceTable>,
     /// Explicit compatibility or fidelity warnings.
     pub warnings: Vec<String>,
+}
+
+impl ProbeReport {
+    /// How the source tells its tables' names apart.
+    #[must_use]
+    pub fn names(&self) -> TableNames {
+        let setting = self.variables.get("lower_case_table_names");
+        TableNames::of_setting(setting.map(String::as_str))
+    }
 }
 
 /// Identifies the source server family.
@@ -774,7 +783,8 @@ pub async fn probe_with(
         .query(
             "SHOW VARIABLES WHERE Variable_name IN (\
              'log_bin','binlog_format','binlog_row_image','binlog_row_metadata',\
-             'gtid_mode','gtid_strict_mode','binlog_expire_logs_seconds')",
+             'gtid_mode','gtid_strict_mode','binlog_expire_logs_seconds',\
+             'lower_case_table_names')",
         )
         .await?;
     let variables = variable_rows

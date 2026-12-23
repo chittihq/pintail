@@ -472,6 +472,15 @@ pub struct CascadePending {
 /// opposed to one a `DROP` in its log took away.
 pub const SOURCE_LACKS_TABLE: &str = "the source no longer has this table";
 
+/// The rows of `tables` that the name `?2` in the database `?1` means: the
+/// one spelled so, and those in other letters unless the source has told a
+/// probe that they are other tables. Every statement about one table finds
+/// its row by this.
+pub(crate) const NAMED: &str = "name = ?2 COLLATE NOCASE AND (name = ?2 OR COALESCE((\
+     SELECT CASE WHEN json_valid(probe_json) \
+       THEN json_extract(probe_json, '$.variables.lower_case_table_names') END \
+     FROM databases WHERE id = ?1), '') != '0')";
+
 /// [`MetaStore::follow_name`], in the caller's transaction.
 fn follow_name(
     connection: &rusqlite::Connection,
@@ -481,17 +490,21 @@ fn follow_name(
 ) -> Result<()> {
     connection
         .execute(
-            "UPDATE tables SET last_error = ?3 \
-             WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE AND orphaned_at IS NOT NULL",
+            &format!(
+                "UPDATE tables SET last_error = ?3 \
+             WHERE db_id = ?1 AND {NAMED} AND orphaned_at IS NOT NULL"
+            ),
             (database_id, name, SOURCE_LACKS_TABLE),
         )
         .with_context(|| format!("failed to follow the name {database_id}.{name}"))?;
     connection
         .execute(
-            "INSERT INTO tables (db_id, name, state, schema_version, orphaned_at, last_error, \
+            &format!(
+                "INSERT INTO tables (db_id, name, state, schema_version, orphaned_at, last_error, \
                copy_complete, copy_pending) \
              SELECT ?1, ?2, 'excluded', 1, ?4, ?3, 0, 1 WHERE NOT EXISTS (\
-               SELECT 1 FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE)",
+               SELECT 1 FROM tables WHERE db_id = ?1 AND {NAMED})"
+            ),
             (database_id, name, SOURCE_LACKS_TABLE, now),
         )
         .with_context(|| format!("failed to note the followed name {database_id}.{name}"))?;
@@ -2262,8 +2275,10 @@ impl MetaStore {
         let changed = self
             .connection
             .execute(
-                "UPDATE tables SET state = 'needs_resync', last_error = ?3, copy_complete = 0 \
-                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                &format!(
+                    "UPDATE tables SET state = 'needs_resync', last_error = ?3, copy_complete = 0 \
+                 WHERE db_id = ?1 AND {NAMED}"
+                ),
                 (database_id, table_name, error),
             )
             .with_context(|| format!("failed to mark {database_id}.{table_name} for resnapshot"))?;
@@ -2307,8 +2322,10 @@ impl MetaStore {
         // A name that only waited for its table has it now.
         transaction
             .execute(
-                "DELETE FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
-                   AND orphaned_at IS NOT NULL AND last_error = ?3 AND copy_complete = 0",
+                &format!(
+                    "DELETE FROM tables WHERE db_id = ?1 AND {NAMED} \
+                   AND orphaned_at IS NOT NULL AND last_error = ?3 AND copy_complete = 0"
+                ),
                 (database_id, new_name, SOURCE_LACKS_TABLE),
             )
             .context("failed to give a followed name its table")?;
@@ -2539,11 +2556,13 @@ impl MetaStore {
         // read as streaming once copied, and the stream passed it over.
         let changed = transaction
             .execute(
-                "UPDATE tables SET state = 'snapshotting', rows_synced = 0, \
+                &format!(
+                    "UPDATE tables SET state = 'snapshotting', rows_synced = 0, \
                    last_error = NULL, orphaned_at = NULL, copy_complete = 0, copy_pending = 1 \
                  WHERE db_id = ?1 AND name = (\
-                   SELECT name FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
-                   ORDER BY name = ?2 DESC LIMIT 1)",
+                   SELECT name FROM tables WHERE db_id = ?1 AND {NAMED} \
+                   ORDER BY name = ?2 DESC LIMIT 1)"
+                ),
                 (database_id, table_name),
             )
             .with_context(|| {
@@ -2580,11 +2599,11 @@ impl MetaStore {
         let changed = self
             .connection
             .execute(
-                "UPDATE tables SET state = ?3, last_error = NULL, copy_complete = 1, copy_pending = 0, \
+                &format!("UPDATE tables SET state = ?3, last_error = NULL, copy_complete = 1, copy_pending = 0, \
                    copy_generation = ?4 \
                  WHERE db_id = ?1 AND name = (\
-                   SELECT name FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
-                   ORDER BY name = ?2 DESC LIMIT 1)",
+                   SELECT name FROM tables WHERE db_id = ?1 AND {NAMED} \
+                   ORDER BY name = ?2 DESC LIMIT 1)"),
                 (database_id, table_name, state, COPY_GENERATION),
             )
             .with_context(|| {
@@ -2626,8 +2645,10 @@ impl MetaStore {
         let changed = self
             .connection
             .execute(
-                "UPDATE tables SET paused = 1 \
-                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                &format!(
+                    "UPDATE tables SET paused = 1 \
+                 WHERE db_id = ?1 AND {NAMED}"
+                ),
                 (database_id, table_name),
             )
             .with_context(|| format!("failed to pause {database_id}.{table_name}"))?;
@@ -2648,8 +2669,10 @@ impl MetaStore {
         let recorded = self
             .connection
             .execute(
-                "UPDATE tables SET paused_skipped = 1 \
-                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE AND paused = 1",
+                &format!(
+                    "UPDATE tables SET paused_skipped = 1 \
+                 WHERE db_id = ?1 AND {NAMED} AND paused = 1"
+                ),
                 (database_id, table_name),
             )
             .with_context(|| {
@@ -2667,10 +2690,12 @@ impl MetaStore {
         // that silently lost a transaction.
         self.connection
             .execute(
-                "UPDATE tables SET state = 'needs_resync', paused_skipped = 0, \
+                &format!(
+                    "UPDATE tables SET state = 'needs_resync', paused_skipped = 0, \
                    last_error = 'a change was skipped as the table resumed; it is recopied' \
-                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE AND paused = 0 \
-                   AND state != 'needs_resync'",
+                 WHERE db_id = ?1 AND {NAMED} AND paused = 0 \
+                   AND state != 'needs_resync'"
+                ),
                 (database_id, table_name),
             )
             .with_context(|| {
@@ -2694,8 +2719,10 @@ impl MetaStore {
             .context("failed to begin table resume")?;
         let skipped: Option<i64> = transaction
             .query_row(
-                "SELECT paused_skipped FROM tables \
-                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                &format!(
+                    "SELECT paused_skipped FROM tables \
+                 WHERE db_id = ?1 AND {NAMED}"
+                ),
                 (database_id, table_name),
                 |row| row.get(0),
             )
@@ -2708,17 +2735,19 @@ impl MetaStore {
         if recopy {
             transaction
                 .execute(
-                    "UPDATE tables SET paused = 0, paused_skipped = 0, state = 'needs_resync', \
+                    &format!("UPDATE tables SET paused = 0, paused_skipped = 0, state = 'needs_resync', \
                        last_error = 'changes were skipped while the table was paused; it is recopied' \
-                     WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                     WHERE db_id = ?1 AND {NAMED}"),
                     (database_id, table_name),
                 )
                 .with_context(|| format!("failed to resume {database_id}.{table_name}"))?;
         } else {
             transaction
                 .execute(
-                    "UPDATE tables SET paused = 0, paused_skipped = 0 \
-                     WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                    &format!(
+                        "UPDATE tables SET paused = 0, paused_skipped = 0 \
+                     WHERE db_id = ?1 AND {NAMED}"
+                    ),
                     (database_id, table_name),
                 )
                 .with_context(|| format!("failed to resume {database_id}.{table_name}"))?;
@@ -2798,7 +2827,7 @@ impl MetaStore {
     pub fn table_copy_pending(&self, database_id: &str, table_name: &str) -> Result<bool> {
         self.connection
             .query_row(
-                "SELECT copy_pending FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                &format!("SELECT copy_pending FROM tables WHERE db_id = ?1 AND {NAMED}"),
                 (database_id, table_name),
                 |row| row.get(0),
             )
@@ -2818,8 +2847,8 @@ impl MetaStore {
         retry: bool,
     ) -> Result<()> {
         self.connection.execute(
-            "UPDATE tables SET state = 'needs_resync', last_error = ?3, copy_complete = 0, copy_pending = ?4 \
-             WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+            &format!("UPDATE tables SET state = 'needs_resync', last_error = ?3, copy_complete = 0, copy_pending = ?4 \
+             WHERE db_id = ?1 AND {NAMED}"),
             (database_id, table_name, error, retry),
         ).context("failed to record interrupted table copy")?;
         Ok(())
@@ -3244,9 +3273,11 @@ impl MetaStore {
         let changed = self
             .connection
             .execute(
-                "UPDATE tables SET state = 'excluded', orphaned_at = ?4, \
+                &format!(
+                    "UPDATE tables SET state = 'excluded', orphaned_at = ?4, \
                    last_error = ?3 \
-                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                 WHERE db_id = ?1 AND {NAMED}"
+                ),
                 (database_id, table_name, ddl_text, now),
             )
             .with_context(|| format!("failed to mark {database_id}.{table_name} orphaned"))?;
@@ -3267,11 +3298,13 @@ impl MetaStore {
         let taken = self
             .connection
             .execute(
-                "UPDATE tables SET orphaned_at = NULL, state = 'needs_resync', \
+                &format!(
+                    "UPDATE tables SET orphaned_at = NULL, state = 'needs_resync', \
                    copy_complete = 0, copy_pending = 1, \
                    last_error = 'the source has this table again; it is recopied' \
-                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
-                   AND orphaned_at IS NOT NULL AND paused = 0",
+                 WHERE db_id = ?1 AND {NAMED} \
+                   AND orphaned_at IS NOT NULL AND paused = 0"
+                ),
                 (database_id, table_name),
             )
             .with_context(|| format!("failed to take {database_id}.{table_name} back"))?;

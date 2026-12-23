@@ -75,7 +75,9 @@ use pintail_snapshot::{
     SnapshotError, SnapshotOptions, SnapshotPosition, SnapshotTarget, run_snapshot,
 };
 use pintail_store::{StoreError, StoreOptions, TableStore};
-use pintail_types::{KeyMode, SchemaError, StoredRow, Value};
+use pintail_types::{
+    KeyMode, SchemaError, StoredRow, TableNames, Value, in_any_case, same_in_any_case,
+};
 use serde_json::json;
 use thiserror::Error;
 
@@ -618,7 +620,7 @@ async fn run_cdc_inner(
     let mut target_indexes = targets
         .iter()
         .enumerate()
-        .map(|(index, target)| (target.source.name.to_ascii_lowercase(), index))
+        .map(|(index, target)| (in_any_case(&target.source.name), index))
         .collect::<BTreeMap<_, _>>();
     let mut metadata = MetaStore::open(metadata_path)?;
     // Tables auto-included mid-stream are snapshotted at a position AHEAD
@@ -639,17 +641,18 @@ async fn run_cdc_inner(
     // events are passed over, the position still advances, and nothing is
     // queued for it. The events it misses are gone for good, which is why
     // resuming it goes through a resync rather than a replay.
+    let by_probe = Database::new(&report.database, report.names());
     let paused_targets = metadata
         .paused_tables(database_id)?
         .iter()
-        .filter_map(|name| target_indexes.get(&name.to_ascii_lowercase()).copied())
+        .filter_map(|name| open_index(&target_indexes, &targets, by_probe, name))
         .collect::<BTreeSet<_>>();
     // Paused targets whose skipped changes this run has already recorded.
     let mut paused_skipped = BTreeSet::new();
     let mut blocked_targets = metadata
         .tables_needing_resync(database_id)?
         .iter()
-        .filter_map(|name| target_indexes.get(&name.to_ascii_lowercase()).copied())
+        .filter_map(|name| open_index(&target_indexes, &targets, by_probe, name))
         .chain(paused_targets.iter().copied())
         .collect::<BTreeSet<_>>();
     // Another release that ran the stream since moved the checkpoint and
@@ -740,7 +743,7 @@ async fn run_cdc_inner(
     // The server the open stream reads; none until it is asked.
     let mut stream_server: Option<String>;
     let mut stream_server_id: Option<u32>;
-    let mut case_sensitive;
+    let mut server_names;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
     let mut handed_over = ChangedNames::default();
@@ -774,7 +777,7 @@ async fn run_cdc_inner(
             metadata
                 .tables_needing_resync(database_id)?
                 .iter()
-                .filter_map(|name| target_indexes.get(&name.to_ascii_lowercase()).copied()),
+                .filter_map(|name| open_index(&target_indexes, &targets, by_probe, name)),
         );
         let recorded = metadata.source_mark(SourceMark::VersionFloor, database_id)?;
         let stored = stored_version_floor(
@@ -824,7 +827,7 @@ async fn run_cdc_inner(
             metadata
                 .tables_needing_resync(database_id)?
                 .iter()
-                .filter_map(|name| target_indexes.get(&name.to_ascii_lowercase()).copied()),
+                .filter_map(|name| open_index(&target_indexes, &targets, by_probe, name)),
         );
         durable = DurablePoint {
             file: position.file.clone(),
@@ -957,7 +960,7 @@ async fn run_cdc_inner(
             Ok(Some((stream, server))) => {
                 stream_server = server.name;
                 stream_server_id = server.id;
-                case_sensitive = server.case_sensitive;
+                server_names = server.names;
                 if observed.answered_at.is_none() || reconnecting_since.is_some() {
                     observed.answered_at = Some(Instant::now());
                 }
@@ -1020,7 +1023,7 @@ async fn run_cdc_inner(
             }
             Err(error) => return Err(error),
         };
-        let mirrored = Database::new(&report.database, case_sensitive);
+        let mirrored = Database::new(&report.database, server_names);
         let mut stream_error = None;
         let mut other_log = None;
         // MariaDB writes end_log_pos 0 on every event inside a transaction -
@@ -1161,11 +1164,7 @@ async fn run_cdc_inner(
                                         let target_index = of_the_mirror
                                             .then(|| {
                                                 target_indexes
-                                                    .get(
-                                                        &table_map
-                                                            .table_name()
-                                                            .to_ascii_lowercase(),
-                                                    )
+                                                    .get(&in_any_case(&table_map.table_name()))
                                                     .copied()
                                                     .filter(|&index| {
                                                         mirrored.same(
@@ -1801,18 +1800,19 @@ async fn run_cdc_inner(
                                 .iter()
                                 .enumerate()
                                 .filter(|(index, target)| {
-                                    target_indexes.get(&target.source.name.to_ascii_lowercase())
+                                    target_indexes.get(&in_any_case(&target.source.name))
                                         == Some(index)
                                         && named_in_head.as_ref().map_or_else(
                                             || {
                                                 statement_names_table(
                                                     &statement,
+                                                    mirrored,
                                                     &target.source.name,
                                                 )
                                             },
                                             |names| {
                                                 names.iter().any(|name| {
-                                                    name.eq_ignore_ascii_case(&target.source.name)
+                                                    mirrored.same(name, &target.source.name)
                                                 })
                                             },
                                         )
@@ -1851,7 +1851,7 @@ async fn run_cdc_inner(
                                 )?
                             {
                                 if !if_not_exists {
-                                    handed_over.given.insert(table.to_ascii_lowercase());
+                                    handed_over.given.insert(in_any_case(&table));
                                 }
                                 // A dropped table of the same name gives it up, as
                                 // it does to a readable CREATE: left in place, the
@@ -2206,7 +2206,7 @@ impl AutoResnapshotContext<'_> {
         let order = targets
             .iter()
             .enumerate()
-            .map(|(index, target)| (target.source.name.to_ascii_lowercase(), index))
+            .map(|(index, target)| (in_any_case(&target.source.name), index))
             .collect::<HashMap<_, _>>();
         let owned_targets = std::mem::take(targets);
         let gone;
@@ -2219,7 +2219,7 @@ impl AutoResnapshotContext<'_> {
             self.snapshot_options.clone(),
         )
         .await?;
-        targets.sort_by_key(|target| order.get(&target.source.name.to_ascii_lowercase()).copied());
+        targets.sort_by_key(|target| order.get(&in_any_case(&target.source.name)).copied());
         pintail_failpoint::hit("cdc.resnapshot.after_targets").map_err(|source| {
             StoreError::Io {
                 action: "recovery failpoint".to_owned(),
@@ -2292,20 +2292,20 @@ async fn resnapshot_targets(
     let begun = ProbeStart::now(&MetaStore::open(metadata_path)?, database_id)?;
     let probed = begun.found(probe_source(pool, &report.database).await?);
     let refreshed = &probed.report;
-    let any_case = Database::new(&refreshed.database, false);
+    let mirrored = Database::new(&refreshed.database, refreshed.names());
     let mut metadata = MetaStore::open(metadata_path)?;
     // A table whose DROP was purged too. There is nothing to copy, and the
     // others must not fail for it.
     let (targets, retired): (Vec<_>, Vec<_>) = targets
         .into_iter()
-        .partition(|target| find_source_table(refreshed, any_case, &target.source.name).is_some());
+        .partition(|target| find_source_table(refreshed, mirrored, &target.source.name).is_some());
     store_recopys_probe(&metadata, database_id, &retired, &probed)?;
     // Before a store is emptied: from here on no table reads as whole, and a
     // database that was paused meanwhile keeps all of its rows.
     metadata.begin_resnapshot(database_id, &Utc::now().to_rfc3339())?;
     let mut snapshot_targets = Vec::with_capacity(targets.len());
     for mut target in targets {
-        if let Some(fresh) = find_source_table(refreshed, any_case, &target.source.name) {
+        if let Some(fresh) = find_source_table(refreshed, mirrored, &target.source.name) {
             let fresh = pintail_probe::stabilize_source_table(&target.source, fresh.clone())
                 .map_err(CdcError::Ddl)?;
             if fresh.columns != target.source.columns {
@@ -2556,7 +2556,7 @@ async fn apply_ddl_actions(
                     && (row.is_some()
                         || open_index(target_indexes, targets, mirrored, &table).is_some());
                 if name_followed {
-                    owed.insert(table.to_ascii_lowercase());
+                    owed.insert(in_any_case(&table));
                 }
                 if renames <= renames_done {
                     // Applied already: a swap done twice is undone. The
@@ -2583,7 +2583,7 @@ async fn apply_ddl_actions(
                 // In whatever letters: a table the server tells apart from it takes
                 // its place here all the same. Not the renamed one itself, though.
                 let new = target_indexes
-                    .get(&new_name.to_ascii_lowercase())
+                    .get(&in_any_case(&new_name))
                     .copied()
                     .filter(|&index| Some(index) != old || !mirrored.tells_case_apart());
                 let mut copied_as_new = new.is_some_and(|index| {
@@ -2597,7 +2597,7 @@ async fn apply_ddl_actions(
                     in_the_way = rows
                         .filter(|row| {
                             row.orphaned_at.is_none()
-                                && row.name.eq_ignore_ascii_case(&new_name)
+                                && same_in_any_case(&row.name, &new_name)
                                 && own.as_ref() != Some(&row.name)
                         })
                         .min_by_key(|row| row.name != new_name);
@@ -2727,7 +2727,7 @@ async fn apply_ddl_actions(
                             Some(DdlAction::Alter {
                                 table: copied,
                                 kind: AlterKind::CopyAfterRename,
-                            }) if copied.eq_ignore_ascii_case(&new_name)
+                            }) if mirrored.same(copied, &new_name)
                         ) {
                             owe_copy(
                                 metadata,
@@ -2762,11 +2762,22 @@ async fn apply_ddl_actions(
                         let handed_on = if name_followed {
                             true
                         } else {
-                            owed.remove(&table.to_ascii_lowercase())
+                            owed.remove(&in_any_case(&table))
                         };
                         if old.is_some() || row.is_some() || handed_on {
                             let now = Utc::now().to_rfc3339();
-                            metadata.follow_name(database_id, &new_name, &now)?;
+                            // Not where the row moves there itself, in its
+                            // new letters: that is one step, below.
+                            let itself = match (old, &row) {
+                                (None, Some(row)) if !name_followed => {
+                                    same_in_any_case(&row.name, &new_name)
+                                        && !copied_since(metadata, database_id, row, place)?
+                                }
+                                _ => false,
+                            };
+                            if !itself {
+                                metadata.follow_name(database_id, &new_name, &now)?;
+                            }
                             if let (None, Some(row)) = (old, row)
                                 && !copied_since(metadata, database_id, &row, place)?
                             {
@@ -2780,7 +2791,7 @@ async fn apply_ddl_actions(
                                         options.new_table_root.as_deref(),
                                         true,
                                     )?;
-                                } else if row.name.eq_ignore_ascii_case(&new_name) {
+                                } else if same_in_any_case(&row.name, &new_name) {
                                     // The row is the renamed table's, in its
                                     // new letters, and owed the copy below.
                                     if let Some(root) = &options.new_table_root {
@@ -2801,7 +2812,7 @@ async fn apply_ddl_actions(
                                     left.push(row.name);
                                 }
                             }
-                            owed.insert(new_name.to_ascii_lowercase());
+                            owed.insert(in_any_case(&new_name));
                         }
                         queue.push_front(DdlAction::Create {
                             table: new_name,
@@ -3153,7 +3164,7 @@ async fn apply_ddl_actions(
                 table,
                 kind: AlterKind::RequiresResnapshot,
             } => {
-                if let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) {
+                if let Some(index) = open_index(target_indexes, targets, mirrored, &table) {
                     let source = find_source_table(&refreshed, mirrored, &table);
                     quarantine_schema_change(
                         metadata,
@@ -3193,7 +3204,7 @@ async fn apply_ddl_actions(
                     }
                     if made_later(&queue, mirrored, &table) {
                         if set_aside_here || followed.is_some() {
-                            owed.insert(table.to_ascii_lowercase());
+                            owed.insert(in_any_case(&table));
                         }
                         // Set aside as an open one is, for the table that has
                         // the name next. One that waits is that already.
@@ -3225,20 +3236,20 @@ async fn apply_ddl_actions(
                 // The retained rows stay readable, but the name no longer
                 // belongs to them: a CREATE or RENAME that reuses it later in
                 // this run is a different table.
-                target_indexes.remove(&table.to_ascii_lowercase());
+                target_indexes.remove(&in_any_case(&table));
                 snapshot_fences.remove(&index);
                 read_to.remove(&index);
                 // Followed until this statement, which gives the name to
                 // another table: that one is followed too.
                 if made_later(&queue, mirrored, &table) {
-                    owed.insert(table.to_ascii_lowercase());
+                    owed.insert(in_any_case(&table));
                 }
             }
             DdlAction::Create {
                 table,
                 if_not_exists,
             } => {
-                if let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) {
+                if let Some(&index) = target_indexes.get(&in_any_case(&table)) {
                     // Or of a table in other letters: only one of the two can
                     // be mirrored, and it is the one that is.
                     if mirrored.same(&targets[index].source.name, &table) {
@@ -3256,7 +3267,7 @@ async fn apply_ddl_actions(
                     && metadata.tables(database_id)?.iter().any(|row| {
                         row.orphaned_at.is_none()
                             && row.name != table
-                            && row.name.eq_ignore_ascii_case(&table)
+                            && same_in_any_case(&row.name, &table)
                     })
                 {
                     continue;
@@ -3290,7 +3301,7 @@ async fn apply_ddl_actions(
                         continue;
                     }
                 }
-                if !owed.contains(&table.to_ascii_lowercase())
+                if !owed.contains(&in_any_case(&table))
                     && given_to_a_table_not_followed(
                         metadata,
                         database_id,
@@ -3330,7 +3341,7 @@ async fn apply_ddl_actions(
                                 SOURCE_LACKS_TABLE,
                             )?;
                         }
-                    } else if owed.contains(&table.to_ascii_lowercase())
+                    } else if owed.contains(&in_any_case(&table))
                         || !options.new_table_includes.is_empty()
                         || !options.new_table_excludes.is_empty()
                     {
@@ -3406,14 +3417,10 @@ async fn apply_ddl_actions(
                     // statement still ahead is behind that copy's fence. Not
                     // for ever: the stream waits here.
                     Err(SnapshotError::EveryTableFailed { changed: true, .. })
-                        if refused
-                            .get(&table.to_ascii_lowercase())
-                            .copied()
-                            .unwrap_or(0)
-                            + 1
+                        if refused.get(&in_any_case(&table)).copied().unwrap_or(0) + 1
                             < COPIES_OF_A_NEW_TABLE =>
                     {
-                        *refused.entry(table.to_ascii_lowercase()).or_default() += 1;
+                        *refused.entry(in_any_case(&table)).or_default() += 1;
                         let tracked = target_indexes.values().copied().collect();
                         remove_generation_files(&root, targets, &tracked, &table)?;
                         // All of them, though the stream waits for it: another
@@ -3466,7 +3473,7 @@ async fn apply_ddl_actions(
                 let target = CdcTarget::new(source, target.into_store())?;
                 let index = targets.len();
                 targets.push(target);
-                target_indexes.insert(table.to_ascii_lowercase(), index);
+                target_indexes.insert(in_any_case(&table), index);
                 // Stored by the copy itself, before it read a row. The stream
                 // has yet to read what the source did meanwhile.
                 load_copy_marks(
@@ -3586,8 +3593,8 @@ fn follow_rename(
         metadata.remove_table(database_id, &orphan)?;
     }
     let old_name = std::mem::replace(&mut targets[index].source.name, new_name.to_owned());
-    target_indexes.remove(&old_name.to_ascii_lowercase());
-    target_indexes.insert(new_name.to_ascii_lowercase(), index);
+    target_indexes.remove(&in_any_case(&old_name));
+    target_indexes.insert(in_any_case(new_name), index);
     let renamed = &targets[index].source;
     let inventory = || {
         Ok(inventory::probe_json_after_rename(
@@ -3646,7 +3653,7 @@ fn retire_table(
 ) -> Result<(), CdcError> {
     let name = targets[index].source.name.clone();
     blocked_targets.insert(index);
-    target_indexes.remove(&name.to_ascii_lowercase());
+    target_indexes.remove(&in_any_case(&name));
     snapshot_fences.remove(&index);
     read_to.remove(&index);
     drop_table(
@@ -3829,7 +3836,7 @@ fn open_copied_table(
     };
     let index = targets.len();
     targets.push(target);
-    target_indexes.insert(name.to_ascii_lowercase(), index);
+    target_indexes.insert(in_any_case(name), index);
     load_copy_marks(metadata, database_id, name, index, kind, marks)?;
     let own = Own::Table(&targets[index].source);
     store_live_probe(metadata, database_id, probed, own)
@@ -3964,7 +3971,7 @@ fn watch_renamed_parent(targets: &mut [CdcTarget], table: &str, new_name: &str) 
             .source
             .foreign_keys
             .iter()
-            .filter(|key| key.referenced_table.eq_ignore_ascii_case(table))
+            .filter(|key| same_in_any_case(&key.referenced_table, table))
             .map(|key| pintail_probe::SourceForeignKey {
                 referenced_table: new_name.to_owned(),
                 ..key.clone()
@@ -3983,7 +3990,7 @@ fn children_of(targets: &[CdcTarget], parent: &str) -> Vec<String> {
     targets
         .iter()
         .map(|target| &target.source)
-        .filter(|child| !child.name.eq_ignore_ascii_case(parent) && cascades_from(child, parent))
+        .filter(|child| !same_in_any_case(&child.name, parent) && cascades_from(child, parent))
         .map(|child| child.name.clone())
         .collect()
 }
@@ -4076,7 +4083,7 @@ fn open_index(
     mirrored: Database<'_>,
     name: &str,
 ) -> Option<usize> {
-    let index = *target_indexes.get(&name.to_ascii_lowercase())?;
+    let index = *target_indexes.get(&in_any_case(name))?;
     mirrored
         .same(&targets[index].source.name, name)
         .then_some(index)
@@ -4122,8 +4129,8 @@ fn created_table(statement: &str, database: Database<'_>, session: &str) -> Opti
         .map(|name| (name.table.clone(), head.if_not_exists))
 }
 
-fn statement_names_table(statement: &str, table: &str) -> bool {
-    !table.is_empty() && head::Tokens::of(statement).mentions(table)
+fn statement_names_table(statement: &str, mirrored: Database<'_>, table: &str) -> bool {
+    !table.is_empty() && head::Tokens::of(statement).mentions(mirrored, table)
 }
 
 /// The tracked table with each `(old name, new name)` pair applied to its
@@ -4289,9 +4296,8 @@ struct SourceServer {
     name: Option<String>,
     /// Its number.
     id: Option<u32>,
-    /// Whether it tells two names that differ only in case apart, as one
-    /// with `lower_case_table_names=0` does.
-    case_sensitive: bool,
+    /// How it tells the names of its tables apart.
+    names: TableNames,
 }
 
 /// What the server says of itself, asked in one query so that all of it is
@@ -4307,7 +4313,7 @@ async fn server_identity(connection: &mut mysql_async::Conn) -> SourceServer {
         return SourceServer {
             name: Some(uuid.unwrap_or_else(|| format!("server_id={id}"))),
             id: Some(id),
-            case_sensitive: case == 0,
+            names: TableNames::new(case == 0),
         };
     }
     // A server without UUIDs (MariaDB) refuses the first query.
@@ -4318,7 +4324,7 @@ async fn server_identity(connection: &mut mysql_async::Conn) -> SourceServer {
         Ok(Some((id, case))) => SourceServer {
             name: Some(format!("server_id={id}")),
             id: Some(id),
-            case_sensitive: case == 0,
+            names: TableNames::new(case == 0),
         },
         _ => SourceServer::default(),
     }
@@ -4397,9 +4403,7 @@ async fn mark_table_defaults(
         // Only a new mark waits for a table the stream follows whole.
         if !marked
             && !blocked.contains(&index)
-            && !incomplete
-                .iter()
-                .any(|table| table.eq_ignore_ascii_case(name))
+            && !incomplete.iter().any(|table| same_in_any_case(table, name))
             && !metadata.schema_history(database_id, name)?.is_empty()
         {
             unmarked.push(name.as_str());
@@ -4429,7 +4433,7 @@ async fn mark_table_defaults(
     for (table, collation) in rows {
         let Some(name) = unmarked
             .iter()
-            .find(|name| name.eq_ignore_ascii_case(&table))
+            .find(|name| report.names().same(name, &table))
         else {
             continue;
         };
@@ -4697,10 +4701,11 @@ fn store_source_column_count(
     source: &SourceTable,
 ) -> Result<(), CdcError> {
     edit_stored_probe(metadata, database_id, |report| {
+        let names = report.names();
         let stored = report
             .tables
             .iter_mut()
-            .find(|table| table.name.eq_ignore_ascii_case(&source.name))
+            .find(|table| names.same(&table.name, &source.name))
             .filter(|table| table.source_column_count != source.source_column_count);
         stored
             .map(|table| table.source_column_count = source.source_column_count)
@@ -4711,7 +4716,7 @@ fn store_source_column_count(
 fn first_generation_charset_key(database_id: &str, table: &str) -> String {
     format!(
         "schema_table_charset_first:{database_id}:{}",
-        table.to_ascii_lowercase()
+        in_any_case(table)
     )
 }
 
@@ -5147,7 +5152,7 @@ fn new_table_directory(root: &Path, table: &str) -> PathBuf {
         .take(48)
         .collect::<String>();
     let mut hasher = DefaultHasher::new();
-    table.to_ascii_lowercase().hash(&mut hasher);
+    in_any_case(table).hash(&mut hasher);
     root.join(format!("table-{safe}-{:016x}", hasher.finish()))
 }
 
@@ -5156,11 +5161,11 @@ fn new_table_matches(table: &str, options: &CdcOptions) -> bool {
         || options
             .new_table_includes
             .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(table));
+            .any(|candidate| same_in_any_case(candidate, table));
     let excluded = options
         .new_table_excludes
         .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(table));
+        .any(|candidate| same_in_any_case(candidate, table));
     included && !excluded
 }
 
@@ -5438,7 +5443,7 @@ fn validate_configuration(
     }
     let mut names = BTreeSet::new();
     for target in targets {
-        if !names.insert(target.source.name.to_ascii_lowercase()) {
+        if !names.insert(in_any_case(&target.source.name)) {
             return Err(CdcError::InvalidConfiguration(format!(
                 "duplicate CDC target {}",
                 target.source.name
@@ -5447,7 +5452,7 @@ fn validate_configuration(
         if !report
             .tables
             .iter()
-            .any(|table| table.name.eq_ignore_ascii_case(&target.source.name))
+            .any(|table| report.names().same(&table.name, &target.source.name))
         {
             return Err(CdcError::InvalidConfiguration(format!(
                 "target {} is absent from the probe report",
@@ -6409,7 +6414,7 @@ fn cascade_watchers(targets: &[CdcTarget]) -> Vec<Vec<String>> {
 fn cascades_from(child: &SourceTable, parent: &str) -> bool {
     child.requires_reconciliation
         && child.foreign_keys.iter().any(|key| {
-            key.referenced_table.eq_ignore_ascii_case(parent)
+            same_in_any_case(&key.referenced_table, parent)
                 && (invisible_fk_rule(&key.delete_rule) || invisible_fk_rule(&key.update_rule))
         })
 }
@@ -7432,15 +7437,15 @@ fn note_new_lives(
             if_not_exists: false,
         }
         | DdlAction::Drop { table } => {
-            given.insert(table.to_ascii_lowercase());
+            given.insert(in_any_case(table));
         }
         DdlAction::Alter {
             table,
             kind: AlterKind::RenameTable { new_name },
-        } => given.extend([table.to_ascii_lowercase(), new_name.to_ascii_lowercase()]),
+        } => given.extend([in_any_case(table), in_any_case(new_name)]),
         DdlAction::DropDatabase => {
             let rows = metadata.tables(database_id)?;
-            given.extend(rows.iter().map(|row| row.name.to_ascii_lowercase()));
+            given.extend(rows.iter().map(|row| in_any_case(&row.name)));
         }
         _ => {}
     }
@@ -8252,23 +8257,26 @@ mod tests {
     /// with its source, so the boundary check errs toward yes.
     #[test]
     fn an_unreadable_statement_names_the_tables_it_mentions() {
-        use super::statement_names_table;
+        use super::{Database, statement_names_table};
+        let app = Database::from("app");
         let create = "CREATE TABLE \"LedgerTemplate\" (\"id\" INT)";
-        assert!(statement_names_table(create, "LedgerTemplate"));
-        assert!(statement_names_table(create, "ledgertemplate"));
+        assert!(statement_names_table(create, app, "LedgerTemplate"));
+        assert!(statement_names_table(create, app, "ledgertemplate"));
         // A different table of similar spelling is not named.
-        assert!(!statement_names_table(create, "Ledger"));
-        assert!(!statement_names_table(create, "TemplateVersion"));
+        assert!(!statement_names_table(create, app, "Ledger"));
+        assert!(!statement_names_table(create, app, "TemplateVersion"));
         // Backticks, qualifiers and trailing punctuation still delimit it.
         assert!(statement_names_table(
             "ALTER TABLE `app`.`events` ADD COLUMN x INT",
+            app,
             "events"
         ));
         assert!(!statement_names_table(
             "ALTER TABLE `app`.`events2` ADD x INT",
+            app,
             "events"
         ));
-        assert!(!statement_names_table("CREATE TABLE t (id INT)", ""));
+        assert!(!statement_names_table("CREATE TABLE t (id INT)", app, ""));
     }
     use super::{
         CdcOptions, CdcTarget, PendingMutation, PendingTransaction, StreamPosition,

@@ -370,3 +370,37 @@ fn a_row_in_other_letters_stays_where_the_source_tells_case_apart() {
         [("Report".to_owned(), true), ("renamed".to_owned(), false)].into()
     );
 }
+
+/// Which row a name means follows from what a probe of the source said. Only
+/// a source that tells case apart has another table under the other letters.
+#[test]
+fn a_name_finds_a_row_in_other_letters_unless_the_source_tells_case_apart() {
+    for (variables, one_table) in [
+        ("{}", true),
+        (r#"{"lower_case_table_names":"0"}"#, false),
+        (r#"{"lower_case_table_names":"1"}"#, true),
+        (r#"{"lower_case_table_names":"2"}"#, true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+        meta.upsert_database("db", "shop", b"unused", NOW).unwrap();
+        let probe = format!(r#"{{"variables":{variables}}}"#);
+        meta.update_database_probe("db", &probe, "cdc", NOW)
+            .unwrap();
+        meta.upsert_snapshot_table("db", "Report", None, None)
+            .unwrap();
+        let row = |name| meta.table("db", name).unwrap().map(|row| row.name);
+        assert_eq!(row("Report").as_deref(), Some("Report"));
+        assert_eq!(row("report").is_some(), one_table, "{variables}");
+        assert_eq!(meta.pause_table("db", "report").is_ok(), one_table);
+        meta.mark_table_orphaned("db", "Report", "DROP TABLE Report", NOW)
+            .unwrap();
+        meta.resume_table("db", "Report").unwrap();
+        assert_eq!(meta.take_table_back("db", "report").unwrap(), one_table);
+        // With a row of its own a name means that one, whatever the source.
+        meta.upsert_snapshot_table("db", "report", None, None)
+            .unwrap();
+        assert_eq!(row("report").as_deref(), Some("report"));
+        assert_eq!(row("Report").as_deref(), Some("Report"));
+    }
+}

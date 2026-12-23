@@ -837,11 +837,11 @@ fn pinned_tables(
     let history_by_name = control
         .tables
         .iter()
-        .map(|table| (table.name.to_ascii_lowercase(), &table.schema_history))
+        .map(|table| (report.names().key(&table.name), &table.schema_history))
         .collect::<BTreeMap<_, _>>();
     let by_name = records
         .iter()
-        .map(|record| (record.name.to_ascii_lowercase(), record))
+        .map(|record| (report.names().key(&record.name), record))
         .collect::<BTreeMap<_, _>>();
     let root = state
         .data_dir()?
@@ -850,7 +850,7 @@ fn pinned_tables(
         .join("tables");
     let mut pinned = PinnedTables::default();
     for source in &report.tables {
-        if !by_name.contains_key(&source.name.to_ascii_lowercase()) {
+        if !by_name.contains_key(&report.names().key(&source.name)) {
             continue;
         }
         let directory = table_directory(&root, &source.name);
@@ -864,7 +864,7 @@ fn pinned_tables(
         // not describe a table that has seen DDL.
         let mut source = source.clone();
         let latest = history_by_name
-            .get(&source.name.to_ascii_lowercase())
+            .get(&report.names().key(&source.name))
             .and_then(|history| history.last());
         let version = latest.map_or(1, |record| record.version);
         if let Some(record) = latest {

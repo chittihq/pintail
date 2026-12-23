@@ -26,7 +26,9 @@ use pintail_meta::{
 use pintail_probe::{ProbeReport, SourceColumn, SourceTable};
 use pintail_snapshot::SnapshotError;
 use pintail_store::{StoreError, TableStore};
-use pintail_types::{KeyMode, PrimaryKey, SchemaError, StoredRow, Value};
+use pintail_types::{
+    KeyMode, PrimaryKey, SchemaError, StoredRow, Value, in_any_case, same_in_any_case,
+};
 use thiserror::Error;
 
 pub use crate::cascade::{
@@ -499,7 +501,7 @@ pub async fn run_cdc_reconciliation(
     for name in selected {
         let index = targets
             .iter()
-            .position(|target| target.source.name.eq_ignore_ascii_case(&name))
+            .position(|target| same_in_any_case(&target.source.name, &name))
             .ok_or_else(|| {
                 PollError::InvalidConfiguration(format!(
                     "reconciliation target {name} is not among the opened targets"
@@ -513,7 +515,7 @@ pub async fn run_cdc_reconciliation(
         if !report
             .tables
             .iter()
-            .any(|source| source.name.eq_ignore_ascii_case(&name))
+            .any(|source| report.names().same(&source.name, &name))
         {
             return Err(PollError::InvalidConfiguration(format!(
                 "target {name} is absent from the probe report"
@@ -1096,7 +1098,7 @@ fn validate_configuration(
     }
     let mut names = BTreeSet::new();
     for target in targets {
-        if !names.insert(target.source.name.to_ascii_lowercase()) {
+        if !names.insert(in_any_case(&target.source.name)) {
             return Err(PollError::InvalidConfiguration(format!(
                 "duplicate polling target {}",
                 target.source.name
@@ -1105,7 +1107,7 @@ fn validate_configuration(
         if !report
             .tables
             .iter()
-            .any(|table| table.name.eq_ignore_ascii_case(&target.source.name))
+            .any(|table| report.names().same(&table.name, &target.source.name))
         {
             return Err(PollError::InvalidConfiguration(format!(
                 "target {} is absent from the probe report",
@@ -2218,14 +2220,12 @@ fn soft_delete_value(value: &Value) -> bool {
 fn option_for_table<'a>(options: &'a BTreeMap<String, String>, table: &str) -> Option<&'a str> {
     options
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(table))
+        .find(|(name, _)| same_in_any_case(name, table))
         .map(|(_, value)| value.as_str())
 }
 
 fn contains_case_insensitive(values: &BTreeSet<String>, expected: &str) -> bool {
-    values
-        .iter()
-        .any(|value| value.eq_ignore_ascii_case(expected))
+    values.iter().any(|value| same_in_any_case(value, expected))
 }
 
 #[cfg(test)]

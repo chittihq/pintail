@@ -22,6 +22,7 @@ use axum::{
 use chrono::Utc;
 use pintail_meta::{DatabaseRecord, DatabaseUpdate, TableRecord};
 use pintail_probe::{ProbeReport, RowCounts, SourceTable, probe_with};
+use pintail_types::{TableNames, asked_for, in_any_case, same_in_any_case};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -109,23 +110,17 @@ struct Selection {
 impl Selection {
     fn new(include: &[String], exclude: &[String]) -> Self {
         Self {
-            includes: include
-                .iter()
-                .map(|name| name.to_ascii_lowercase())
-                .collect(),
-            excludes: exclude
-                .iter()
-                .map(|name| name.to_ascii_lowercase())
-                .collect(),
+            includes: include.iter().map(|name| in_any_case(name)).collect(),
+            excludes: exclude.iter().map(|name| in_any_case(name)).collect(),
         }
     }
 
     fn excluded(&self, name: &str) -> bool {
-        self.excludes.contains(&name.to_ascii_lowercase())
+        self.excludes.contains(&in_any_case(name))
     }
 
     fn selects(&self, name: &str) -> bool {
-        let name = name.to_ascii_lowercase();
+        let name = in_any_case(name);
         (self.includes.is_empty() || self.includes.contains(&name))
             && !self.excludes.contains(&name)
     }
@@ -134,16 +129,24 @@ impl Selection {
 /// Classifies every upstream table against the catalog and the selection,
 /// then appends the catalog tables the source no longer has. Sorted by name.
 pub(crate) fn classify(
+    names: TableNames,
     upstream: &[SourceTable],
     catalog: &[TableRecord],
     include: &[String],
     exclude: &[String],
 ) -> Vec<UpstreamTable> {
     let selection = Selection::new(include, exclude);
+    // Of two tables whose names differ only in case one can be followed: the
+    // other is not missing while a row of the first is live.
     let catalog_entry = |name: &str| {
+        let its_own = |record: &&TableRecord| names.same(&record.name, name);
+        let taken = |record: &&TableRecord| {
+            record.orphaned_at.is_none() && same_in_any_case(&record.name, name)
+        };
         catalog
             .iter()
-            .find(|record| record.name.eq_ignore_ascii_case(name))
+            .find(its_own)
+            .or_else(|| catalog.iter().find(taken))
     };
     let mut tables = upstream
         .iter()
@@ -169,7 +172,7 @@ pub(crate) fn classify(
     for record in catalog {
         if !upstream
             .iter()
-            .any(|source| source.name.eq_ignore_ascii_case(&record.name))
+            .any(|source| names.same(&source.name, &record.name))
         {
             tables.push(UpstreamTable {
                 name: record.name.clone(),
@@ -187,12 +190,13 @@ pub(crate) fn classify(
 
 /// Selected source tables the catalog has no row for.
 pub(crate) fn missing_from_catalog(
+    names: TableNames,
     upstream: &[SourceTable],
     catalog: &[TableRecord],
     include: &[String],
     exclude: &[String],
 ) -> Vec<String> {
-    classify(upstream, catalog, include, exclude)
+    classify(names, upstream, catalog, include, exclude)
         .into_iter()
         .filter(|table| table.status == UpstreamStatus::Missing)
         .map(|table| table.name)
@@ -219,6 +223,7 @@ pub(crate) fn stored_drift(
     };
     let catalog = metadata.tables(&database.id)?;
     Ok(missing_from_catalog(
+        report.names(),
         &report.tables,
         &catalog,
         &decode_names(database.include_tables.as_deref()),
@@ -244,6 +249,7 @@ pub(crate) async fn list(
     let catalog = state.metadata()?.tables(&id).map_err(ApiError::internal)?;
     let include = decode_names(record.include_tables.as_deref());
     let tables = classify(
+        report.names(),
         &report.tables,
         &catalog,
         &include,
@@ -306,11 +312,7 @@ pub(crate) async fn add(
     let mut unknown = Vec::new();
     let mut names = Vec::new();
     for requested in requested {
-        match report
-            .tables
-            .iter()
-            .find(|source| source.name.eq_ignore_ascii_case(requested))
-        {
+        match asked_for(&report.tables, |source| &source.name, requested) {
             Some(source) => {
                 if !names.contains(&source.name) {
                     names.push(source.name.clone());
@@ -352,7 +354,7 @@ pub(crate) async fn add(
         for name in &names {
             if !include
                 .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(name))
+                .any(|existing| same_in_any_case(existing, name))
             {
                 include.push(name.clone());
                 added_to_include.push(name.clone());
@@ -361,7 +363,7 @@ pub(crate) async fn add(
     }
     let mut removed_from_exclude = Vec::new();
     exclude.retain(|existing| {
-        let chosen = names.iter().any(|name| name.eq_ignore_ascii_case(existing));
+        let chosen = names.iter().any(|name| same_in_any_case(name, existing));
         if chosen {
             removed_from_exclude.push(existing.clone());
         }
@@ -615,7 +617,13 @@ mod tests {
     fn an_included_table_the_catalog_lost_is_missing_not_mirrored() {
         let upstream = [source("alpha", Some(10)), source("beta", Some(20))];
         let catalog = [record("alpha", "streaming")];
-        let tables = classify(&upstream, &catalog, &names(&["alpha", "beta"]), &[]);
+        let tables = classify(
+            TableNames::default(),
+            &upstream,
+            &catalog,
+            &names(&["alpha", "beta"]),
+            &[],
+        );
         assert_eq!(
             statuses(&tables),
             vec![
@@ -635,7 +643,13 @@ mod tests {
             source("beta", None),
             source("gamma", None),
         ];
-        let tables = classify(&upstream, &[], &names(&["alpha"]), &names(&["gamma"]));
+        let tables = classify(
+            TableNames::default(),
+            &upstream,
+            &[],
+            &names(&["alpha"]),
+            &names(&["gamma"]),
+        );
         assert_eq!(
             statuses(&tables),
             vec![
@@ -651,7 +665,13 @@ mod tests {
     #[test]
     fn an_empty_include_list_selects_every_table_but_the_excluded() {
         let upstream = [source("alpha", None), source("beta", None)];
-        let tables = classify(&upstream, &[], &[], &names(&["BETA"]));
+        let tables = classify(
+            TableNames::default(),
+            &upstream,
+            &[],
+            &[],
+            &names(&["BETA"]),
+        );
         assert_eq!(
             statuses(&tables),
             vec![
@@ -665,7 +685,7 @@ mod tests {
     fn a_catalog_table_the_source_dropped_is_listed_as_dropped_upstream() {
         let upstream = [source("alpha", None)];
         let catalog = [record("alpha", "streaming"), record("retired", "streaming")];
-        let tables = classify(&upstream, &catalog, &[], &[]);
+        let tables = classify(TableNames::default(), &upstream, &catalog, &[], &[]);
         assert_eq!(
             statuses(&tables),
             vec![
@@ -679,7 +699,13 @@ mod tests {
     fn names_compare_without_case_everywhere() {
         let upstream = [source("Alpha", None), source("Beta", None)];
         let catalog = [record("alpha", "polling")];
-        let tables = classify(&upstream, &catalog, &names(&["ALPHA", "beta"]), &[]);
+        let tables = classify(
+            TableNames::default(),
+            &upstream,
+            &catalog,
+            &names(&["ALPHA", "beta"]),
+            &[],
+        );
         assert_eq!(
             statuses(&tables),
             vec![
@@ -693,7 +719,13 @@ mod tests {
     fn an_excluded_table_still_in_the_catalog_reads_as_mirrored() {
         let upstream = [source("alpha", None)];
         let catalog = [record("alpha", "streaming")];
-        let tables = classify(&upstream, &catalog, &[], &names(&["alpha"]));
+        let tables = classify(
+            TableNames::default(),
+            &upstream,
+            &catalog,
+            &[],
+            &names(&["alpha"]),
+        );
         assert_eq!(statuses(&tables), vec![("alpha", UpstreamStatus::Mirrored)]);
         assert!(tables[0].excluded);
     }
@@ -707,7 +739,13 @@ mod tests {
         ];
         let catalog = [record("alpha", "streaming"), record("gone", "streaming")];
         assert_eq!(
-            missing_from_catalog(&upstream, &catalog, &names(&["alpha", "beta"]), &[]),
+            missing_from_catalog(
+                TableNames::default(),
+                &upstream,
+                &catalog,
+                &names(&["alpha", "beta"]),
+                &[]
+            ),
             vec!["beta".to_owned()]
         );
     }

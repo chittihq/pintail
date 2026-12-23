@@ -44,7 +44,7 @@ use mysql_async::{Conn, Pool};
 use pintail_meta::{CascadeKeyRecord, CascadePending, MetaStore};
 use pintail_probe::{ProbeReport, SourceTable};
 use pintail_store::TableSnapshot;
-use pintail_types::{KeyMode, PrimaryKey};
+use pintail_types::{KeyMode, PrimaryKey, in_any_case, same_in_any_case};
 
 use crate::{
     CdcReconcileOutcome, CdcReconcileResult, MEMBERSHIP_BATCH, PollError, PollTarget,
@@ -81,7 +81,7 @@ pub fn read_cascade_queues(
     let mut queues = HashMap::new();
     for child in children {
         queues.insert(
-            child.to_ascii_lowercase(),
+            in_any_case(child),
             metadata.cascade_pending(database_id, child)?,
         );
     }
@@ -160,12 +160,9 @@ fn cascade_parents(tables: &[CascadeTable], child: usize) -> Option<Vec<CascadeP
         .iter()
         .filter(|key| invisible_fk_rule(&key.delete_rule) || invisible_fk_rule(&key.update_rule))
     {
-        let parent = tables.iter().find(|table| {
-            table
-                .source
-                .name
-                .eq_ignore_ascii_case(&key.referenced_table)
-        })?;
+        let parent = tables
+            .iter()
+            .find(|table| same_in_any_case(&table.source.name, &key.referenced_table))?;
         if parent.source.key.mode == KeyMode::AppendRowId
             || parent.source.key.columns.len() != key.referenced_columns.len()
         {
@@ -200,13 +197,13 @@ pub(crate) fn cascade_order(names: &[String], sources: &[&SourceTable]) -> Vec<S
         let independent = remaining.iter().position(|name| {
             sources
                 .iter()
-                .find(|source| source.name.eq_ignore_ascii_case(name))
+                .find(|source| same_in_any_case(&source.name, name))
                 .is_none_or(|source| {
                     !source.foreign_keys.iter().any(|key| {
-                        !key.referenced_table.eq_ignore_ascii_case(name)
+                        !same_in_any_case(&key.referenced_table, name)
                             && remaining
                                 .iter()
-                                .any(|other| other.eq_ignore_ascii_case(&key.referenced_table))
+                                .any(|other| same_in_any_case(other, &key.referenced_table))
                     })
                 })
         });
@@ -226,7 +223,7 @@ pub fn flagged_children<'a>(
         .filter(|child| {
             child.requires_reconciliation
                 && child.foreign_keys.iter().any(|key| {
-                    key.referenced_table.eq_ignore_ascii_case(parent)
+                    same_in_any_case(&key.referenced_table, parent)
                         && (invisible_fk_rule(&key.delete_rule)
                             || invisible_fk_rule(&key.update_rule))
                 })
@@ -248,7 +245,7 @@ pub fn flagged_children<'a>(
 pub(crate) fn compares_below(report: &ProbeReport, table: &str) -> Vec<CascadeKeyRecord> {
     flagged_children(report.tables.iter(), table)
         .into_iter()
-        .filter(|child| !child.eq_ignore_ascii_case(table))
+        .filter(|child| !same_in_any_case(child, table))
         .map(|child| CascadeKeyRecord {
             child,
             parent: table.to_owned(),
@@ -305,10 +302,10 @@ fn key_moves_with(report: &ProbeReport, child: &str, parent: &str) -> bool {
     report
         .tables
         .iter()
-        .filter(|table| table.name.eq_ignore_ascii_case(child))
+        .filter(|table| same_in_any_case(&table.name, child))
         .any(|table| {
             table.foreign_keys.iter().any(|key| {
-                key.referenced_table.eq_ignore_ascii_case(parent)
+                same_in_any_case(&key.referenced_table, parent)
                     && key.update_rule.eq_ignore_ascii_case("CASCADE")
                     && key.columns.iter().any(|column| {
                         let own = &table.key.columns;
@@ -346,10 +343,10 @@ pub fn plan_cascade_pass(
         let started = Instant::now();
         let pending = queues
             .0
-            .get(&name.to_ascii_lowercase())
+            .get(&in_any_case(&name))
             .cloned()
             .unwrap_or_default();
-        let sweeping = pending.sweep || sweep.iter().any(|swept| swept.eq_ignore_ascii_case(&name));
+        let sweeping = pending.sweep || sweep.iter().any(|swept| same_in_any_case(swept, &name));
         let mut table = PlannedTable {
             name: name.clone(),
             through: pending.through,
@@ -360,7 +357,7 @@ pub fn plan_cascade_pass(
         };
         match tables
             .iter()
-            .position(|table| table.source.name.eq_ignore_ascii_case(&name))
+            .position(|table| same_in_any_case(&table.source.name, &name))
         {
             None => {
                 table.work = Work::Full(Some(format!("{name} is not among the opened targets")));
@@ -370,10 +367,7 @@ pub fn plan_cascade_pass(
             }
         }
         if let Work::Repair { candidates, .. } = &table.work {
-            chained.insert(
-                name.to_ascii_lowercase(),
-                candidates.iter().cloned().collect(),
-            );
+            chained.insert(in_any_case(&name), candidates.iter().cloned().collect());
         }
         table.plan_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         planned.push(table);
@@ -416,20 +410,20 @@ fn plan_table(
             continue;
         };
         for (position, parent) in parents.iter().enumerate() {
-            if parent.name.eq_ignore_ascii_case(parent_name) {
+            if same_in_any_case(&parent.name, parent_name) {
                 keys[position].insert(key.clone());
             }
         }
     }
     for (position, parent) in parents.iter().enumerate() {
-        if let Some(upstream) = chained.get(&parent.name.to_ascii_lowercase())
+        if let Some(upstream) = chained.get(&in_any_case(&parent.name))
             && !upstream.is_empty()
         {
             keys[position].extend(upstream.iter().cloned());
             if !table
                 .chained
                 .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(&parent.name))
+                .any(|(name, _)| same_in_any_case(name, &parent.name))
             {
                 table
                     .chained
@@ -459,14 +453,14 @@ fn plan_table(
             for (parent_name, key_json) in &pending.keys {
                 if let Ok(key) = serde_json::from_str::<PrimaryKey>(key_json) {
                     for (position, parent) in parents.iter().enumerate() {
-                        if parent.name.eq_ignore_ascii_case(parent_name) {
+                        if same_in_any_case(&parent.name, parent_name) {
                             queued_keys[position].insert(key.clone());
                         }
                     }
                 }
             }
             for (position, parent) in parents.iter().enumerate() {
-                if let Some(upstream) = chained.get(&parent.name.to_ascii_lowercase()) {
+                if let Some(upstream) = chained.get(&in_any_case(&parent.name)) {
                     queued_keys[position].extend(upstream.iter().cloned());
                 }
                 let mut wanted = std::mem::take(&mut queued_keys[position])
@@ -672,16 +666,17 @@ pub async fn apply_cascade_plan(
     let mut outcomes = Vec::with_capacity(plan.tables.len());
     // Which planned tables were planned with keys chained from which parent:
     // their parent's repair need not queue those keys for them again.
-    let chained_into =
-        plan.tables
-            .iter()
-            .filter(|table| matches!(table.work, Work::Repair { .. }))
-            .flat_map(|table| {
-                table.chained.iter().map(|(parent, _)| {
-                    (parent.to_ascii_lowercase(), table.name.to_ascii_lowercase())
-                })
-            })
-            .collect::<HashSet<_>>();
+    let chained_into = plan
+        .tables
+        .iter()
+        .filter(|table| matches!(table.work, Work::Repair { .. }))
+        .flat_map(|table| {
+            table
+                .chained
+                .iter()
+                .map(|(parent, _)| (in_any_case(parent), in_any_case(&table.name)))
+        })
+        .collect::<HashSet<_>>();
     let mut failed = HashSet::new();
     for planned in &plan.tables {
         let started = Instant::now();
@@ -735,7 +730,7 @@ pub async fn apply_cascade_plan(
                 "cascade reconcile db={database_id} table={} failed: {error}",
                 planned.name
             );
-            failed.insert(planned.name.to_ascii_lowercase());
+            failed.insert(in_any_case(&planned.name));
             outcome.error = Some(error.to_string());
         }
         outcome.elapsed_ms = planned
@@ -810,7 +805,7 @@ async fn apply_table(
             if !report
                 .tables
                 .iter()
-                .any(|source| source.name.eq_ignore_ascii_case(name))
+                .any(|source| report.names().same(&source.name, name))
             {
                 return Err(PollError::InvalidConfiguration(format!(
                     "target {name} is absent from the probe report"
@@ -932,10 +927,10 @@ async fn apply_table(
             // tables below this one. A table planned in this pass with this
             // table's candidates already looks at all of them but the ones
             // fetched by parent key; the rest are queued.
-            let lower = name.to_ascii_lowercase();
+            let lower = in_any_case(name);
             let mut records = Vec::new();
             for child in &children {
-                let child_lower = child.to_ascii_lowercase();
+                let child_lower = in_any_case(child);
                 let covered = chained_into.contains(&(lower.clone(), child_lower.clone()))
                     && !failed.contains(&child_lower);
                 for key in &written {
@@ -963,7 +958,7 @@ async fn apply_table(
 fn target_index(targets: &[PollTarget], name: &str) -> Result<usize, PollError> {
     targets
         .iter()
-        .position(|target| target.source.name.eq_ignore_ascii_case(name))
+        .position(|target| same_in_any_case(&target.source.name, name))
         .ok_or_else(|| {
             PollError::InvalidConfiguration(format!(
                 "reconciliation target {name} is not among the opened targets"

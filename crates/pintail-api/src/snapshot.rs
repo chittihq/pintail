@@ -24,6 +24,7 @@ use pintail_snapshot::{
     TableSnapshotFailure, run_snapshot_with_progress,
 };
 use pintail_store::{StoreOptions, TableStore};
+use pintail_types::in_any_case;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -96,7 +97,7 @@ pub(crate) fn table_copy_failed(
     unavailable: bool,
 ) {
     let mut failed = failed_copies();
-    let key = (database_id.to_owned(), table.to_ascii_lowercase());
+    let key = (database_id.to_owned(), in_any_case(table));
     let failures = failed.get(&key).map_or(0, |last| last.failures) + 1;
     let spent = spent.min(COPY_RETRY_GAP_MAX);
     let copy = FailedCopy {
@@ -110,7 +111,7 @@ pub(crate) fn table_copy_failed(
 
 /// Forgets how often a table's copy failed: one landed.
 pub(crate) fn table_copy_landed(database_id: &str, table: &str) {
-    failed_copies().remove(&(database_id.to_owned(), table.to_ascii_lowercase()));
+    failed_copies().remove(&(database_id.to_owned(), in_any_case(table)));
 }
 
 /// The source answers again. A table whose copy failed because it did not
@@ -138,7 +139,7 @@ pub(crate) fn end_waits(database_id: &str) {
 /// When the last copy of `table` failed, if none has landed since.
 pub(crate) fn last_copy_failure(database_id: &str, table: &str) -> Option<Instant> {
     failed_copies()
-        .get(&(database_id.to_owned(), table.to_ascii_lowercase()))
+        .get(&(database_id.to_owned(), in_any_case(table)))
         .map(|last| last.at)
 }
 
@@ -146,7 +147,7 @@ pub(crate) fn last_copy_failure(database_id: &str, table: &str) -> Option<Instan
 /// has to wait because the last one failed.
 pub(crate) fn copy_has_to_wait(database_id: &str, table: &str) -> bool {
     failed_copies()
-        .get(&(database_id.to_owned(), table.to_ascii_lowercase()))
+        .get(&(database_id.to_owned(), in_any_case(table)))
         .is_some_and(|last| last.at.elapsed() < last.gap)
 }
 
@@ -705,7 +706,7 @@ fn retire_tables_the_source_dropped(
         let listed = report
             .tables
             .iter()
-            .any(|source| source.name.eq_ignore_ascii_case(&table.name));
+            .any(|source| report.names().same(&source.name, &table.name));
         if table.orphaned_at.is_none() && !listed && !(live && table.copy_complete) {
             metadata.mark_table_orphaned(
                 database_id,
@@ -795,18 +796,19 @@ async fn run_snapshot_job(
     store_copys_probe(&metadata, database_id, &probe, handed_off).map_err(display)?;
     let report = probe.report;
     let sources = selected_sources(&database, &report)?;
+    let names = report.names();
     let tracked = metadata
         .tables(database_id)
         .map_err(display)?
         .into_iter()
-        .map(|table| table.name.to_ascii_lowercase())
+        .map(|table| names.key(&table.name))
         .collect::<BTreeSet<_>>();
     let sources = if handed_off {
         let incomplete = metadata
             .tables_without_complete_copy(database_id)
             .map_err(display)?
             .into_iter()
-            .map(|name| name.to_ascii_lowercase())
+            .map(|name| names.key(&name))
             .collect::<BTreeSet<_>>();
         // One the stream has yet to bring is the stream's to copy.
         let known = database
@@ -816,13 +818,13 @@ async fn run_snapshot_job(
             .map(|report| report.tables.into_iter())
             .into_iter()
             .flatten()
-            .map(|table| table.name.to_ascii_lowercase())
+            .map(|table| names.key(&table.name))
             .collect::<BTreeSet<_>>();
         let total = sources.len();
         let selected = sources
             .into_iter()
             .filter(|source| {
-                let name = source.name.to_ascii_lowercase();
+                let name = names.key(&source.name);
                 incomplete.contains(&name) || (!tracked.contains(&name) && known.contains(&name))
             })
             .collect::<Vec<_>>();
@@ -875,7 +877,7 @@ async fn run_snapshot_job(
             true,
             Some(TableCopy),
         )?;
-        if handed_off && tracked.contains(&source.name.to_ascii_lowercase()) {
+        if handed_off && tracked.contains(&names.key(&source.name)) {
             metadata
                 .begin_table_resnapshot(database_id, &source.name)
                 .map_err(display)?;
@@ -1096,7 +1098,7 @@ pub(crate) fn fence_table_after_copy(
     match fence {
         Some((file, position)) => metadata
             .set_setting(
-                &pintail_cdc::snapshot_fence_key(database_id, &table_name.to_ascii_lowercase()),
+                &pintail_cdc::snapshot_fence_key(database_id, &in_any_case(table_name)),
                 &format!("{file}:{position}"),
             )
             .map_err(display),
@@ -1216,7 +1218,7 @@ fn selected_sources(
         .tables
         .iter()
         .filter(|table| {
-            let name = table.name.to_ascii_lowercase();
+            let name = in_any_case(&table.name);
             (includes.is_empty() || includes.contains(&name)) && !excludes.contains(&name)
         })
         .cloned()
@@ -1233,12 +1235,7 @@ fn decode_name_set(value: Option<&str>) -> Result<BTreeSet<String>, String> {
         || Ok(BTreeSet::new()),
         |value| {
             serde_json::from_str::<Vec<String>>(value)
-                .map(|names| {
-                    names
-                        .into_iter()
-                        .map(|name| name.to_ascii_lowercase())
-                        .collect()
-                })
+                .map(|names| names.into_iter().map(|name| in_any_case(&name)).collect())
                 .map_err(display)
         },
     )
@@ -1319,6 +1316,42 @@ fn snapshot_event(database_id: &str, progress: SnapshotProgress) -> ApiEvent {
     }
 }
 
+/// Has the row and the files of `source`'s table under another spelling give
+/// way before it is copied. They are of the same table, which the source
+/// writes otherwise since it was made again; or of a retired one, where the
+/// source tells the two apart and only one of them can be followed. The copy
+/// would register a second row beside it otherwise, and leave one of the two
+/// waiting for a copy for good.
+fn take_the_spelling_of(
+    metadata: &pintail_meta::MetaStore,
+    database_id: &str,
+    source: &pintail_probe::SourceTable,
+    directory: &FsPath,
+) -> Result<(), String> {
+    let row = metadata
+        .table(database_id, &source.name)
+        .map_err(display)?
+        .map(|row| row.name);
+    let retired_only = row.is_none();
+    let spelled = metadata
+        .superseded_table_name(database_id, &source.name, retired_only)
+        .map_err(display)?;
+    let Some(spelled) = spelled.filter(|spelled| *spelled != source.name) else {
+        return Ok(());
+    };
+    if let Some(root) = directory.parent() {
+        let files = table_directory(root, &spelled);
+        if files.exists() {
+            std::fs::remove_dir_all(&files).map_err(display)?;
+            pintail_store::publish_changes_under(&files);
+        }
+    }
+    metadata
+        .supersede_table_generation(database_id, &source.name, retired_only)
+        .map_err(display)?;
+    Ok(())
+}
+
 /// Opens a table store at its durable schema-history version: live DDL can
 /// evolve a store past the probe's version-1 shape, and opening it with a
 /// stale schema fails with a version mismatch (the resync path did exactly
@@ -1332,6 +1365,9 @@ pub(crate) fn open_tracked_store(
     wipe_on_schema_mismatch: bool,
     copy: Option<TableCopy>,
 ) -> Result<pintail_store::TableStore, String> {
+    if copy.is_some() {
+        take_the_spelling_of(metadata, database_id, source, &directory)?;
+    }
     let history = metadata
         .schema_history(database_id, &source.name)
         .map_err(display)?;
@@ -1587,6 +1623,64 @@ mod tests {
     use super::{fence_table_after_copy, has_handed_off, summarize_names};
     use pintail_meta::MetaStore;
     use pintail_snapshot::SnapshotPosition;
+
+    /// A copy under a new spelling is the same table's where the source has
+    /// one name for both, and takes the place of a retired one elsewhere. It
+    /// leaves one row, under the name the source has, and one directory.
+    #[test]
+    fn a_copy_takes_the_row_and_the_files_of_the_other_spelling() {
+        const NOW: &str = "2026-12-22T00:00:00Z";
+        for (setting, retired, names) in [
+            ("0", true, vec!["report"]),
+            ("0", false, vec!["Report"]),
+            ("1", true, vec!["report"]),
+            ("2", false, vec!["report"]),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let path = directory.path().join("meta.db");
+            let mut metadata = MetaStore::open(&path).expect("open");
+            metadata
+                .upsert_database("db", "shop", b"unused", NOW)
+                .expect("database");
+            let probe = format!(r#"{{"variables":{{"lower_case_table_names":"{setting}"}}}}"#);
+            metadata
+                .update_database_probe("db", &probe, "cdc", NOW)
+                .expect("probe");
+            metadata
+                .upsert_snapshot_table("db", "Report", Some("[\"id\"]"), None)
+                .expect("table");
+            if retired {
+                metadata
+                    .mark_table_orphaned("db", "Report", "DROP TABLE Report", NOW)
+                    .expect("retire");
+            }
+            let files = super::table_directory(directory.path(), "Report");
+            std::fs::create_dir_all(&files).expect("files");
+            std::fs::write(files.join("rows"), "of the table before").expect("rows");
+            let mut source: pintail_probe::SourceTable =
+                serde_json::from_value(serde_json::json!({
+                    "name": "report", "engine": "InnoDB", "estimated_rows": 1,
+                    "columns": [], "unique_keys": [], "requires_reconciliation": false,
+                    "key": {"mode": "primary", "index_name": "PRIMARY", "columns": ["id"]},
+                    "foreign_keys": [], "warnings": [],
+                }))
+                .expect("source");
+            let new = super::table_directory(directory.path(), "report");
+            // Without columns the store itself does not open: that is after.
+            let _ = super::open_tracked_store(
+                &mut metadata,
+                "db",
+                &mut source,
+                new,
+                true,
+                Some(super::TableCopy),
+            );
+            let rows = metadata.tables("db").expect("rows").into_iter();
+            let rows = rows.map(|row| row.name).collect::<Vec<_>>();
+            assert_eq!(rows, names, "{setting} {retired}");
+            assert_eq!(files.join("rows").exists(), names == ["Report"]);
+        }
+    }
 
     fn fence(metadata: &MetaStore) -> Option<String> {
         metadata

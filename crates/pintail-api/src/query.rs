@@ -7,7 +7,7 @@ use axum::{
 };
 use pintail_meta::{DatabaseRecord, TableRecord};
 use pintail_probe::{ProbeReport, SourceTable};
-use pintail_types::{DataType, KeyMode, TableSchema, Value};
+use pintail_types::{DataType, KeyMode, TableNames, TableSchema, Value, asked_for};
 use pintail_wire::QueryError;
 use serde::{
     Deserialize, Serialize,
@@ -341,7 +341,7 @@ pub(crate) async fn list_tables(
     principal.authorize_database(&query.db)?;
     crate::databases::load_database(&state, &principal, &query.db)?;
     let database = load_database(&state, &query.db)?;
-    let table_facts = probed_table_facts(database.probe_json.as_deref());
+    let (names, table_facts) = probed_table_facts(database.probe_json.as_deref());
     let effective_mode = database.effective_mode.as_deref();
     let tables = state
         .metadata()?
@@ -349,7 +349,7 @@ pub(crate) async fn list_tables(
         .map_err(ApiError::internal)?
         .into_iter()
         .map(|record| {
-            let facts = table_facts.get(&record.name.to_ascii_lowercase());
+            let facts = table_facts.get(&names.key(&record.name));
             let key_mode = facts
                 .map(|facts| facts.key_mode)
                 .or_else(|| durable_key_mode(&record));
@@ -593,15 +593,16 @@ fn load_replica(state: &ApiState, database_id: &str) -> Result<LoadedReplica, Ap
             .ok_or_else(|| ApiError::conflict("database has not been probed"))?,
     )
     .map_err(ApiError::internal)?;
+    let names = report.names();
     let tables = metadata.tables(database_id).map_err(ApiError::internal)?;
     let table_records = tables
         .iter()
-        .map(|table| (table.name.to_ascii_lowercase(), table))
+        .map(|table| (names.key(&table.name), table))
         .collect::<BTreeMap<_, _>>();
     let targets = report
         .tables
         .into_iter()
-        .filter(|source| table_records.contains_key(&source.name.to_ascii_lowercase()))
+        .filter(|source| table_records.contains_key(&names.key(&source.name)))
         .map(|mut source| {
             let history = metadata
                 .schema_history(database_id, &source.name)
@@ -624,10 +625,7 @@ fn find_target<'replica>(
     replica: &'replica LoadedReplica,
     name: &str,
 ) -> Result<&'replica SchemaTarget, ApiError> {
-    replica
-        .targets
-        .iter()
-        .find(|target| target.source.name.eq_ignore_ascii_case(name))
+    asked_for(&replica.targets, |target| &target.source.name, name)
         .ok_or_else(|| ApiError::not_found("table does not exist"))
 }
 
@@ -721,23 +719,27 @@ struct ProbedTableFacts {
 /// Identity and cascade facts from the last probe. An unreadable or absent
 /// report yields none rather than failing the table list: these fields are
 /// operator guidance, while corrupt probe state is surfaced by replication.
-fn probed_table_facts(probe_json: Option<&str>) -> BTreeMap<String, ProbedTableFacts> {
+fn probed_table_facts(
+    probe_json: Option<&str>,
+) -> (TableNames, BTreeMap<String, ProbedTableFacts>) {
     probe_json
         .and_then(|json| serde_json::from_str::<pintail_probe::ProbeReport>(json).ok())
         .map(|report| {
-            report
+            let names = report.names();
+            let facts = report
                 .tables
                 .into_iter()
                 .map(|table| {
                     (
-                        table.name.to_ascii_lowercase(),
+                        names.key(&table.name),
                         ProbedTableFacts {
                             key_mode: table.key.mode,
                             cascade_reconciled: table.requires_reconciliation,
                         },
                     )
                 })
-                .collect()
+                .collect();
+            (names, facts)
         })
         .unwrap_or_default()
 }
