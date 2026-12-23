@@ -2067,6 +2067,148 @@ fn statements(mysql: &MysqlContainer) -> u64 {
         .expect("a number")
 }
 
+/// The source sorts a key another way in the middle of a comparison, because
+/// its labels changed places or because a text became one of labels. None of
+/// the walks takes what it read then for the whole table.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_key_declared_anew_under_a_comparison_costs_no_row() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let rows =
+        "WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM d WHERE n < 1999) SELECT";
+    let kinds = [
+        ("labels", "ENUM('a','b')", "ENUM('b','a')"),
+        ("members", "SET('a','b')", "SET('b','a')"),
+        ("words", "VARCHAR(8)", "ENUM('b','a')"),
+    ];
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';",
+        )
+        .expect("user");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = format!(
+        "mysql://root:pintail-root@{}:{}/app",
+        dsn_host(&mysql.host),
+        mysql.port
+    );
+    let mut connection = mysql_async::Conn::from_url(root).await.expect("root");
+    let mut wrong = Vec::new();
+    let mut refused = 0;
+    for way in ["lookup", "checksums", "cursor"] {
+        for (kind, declared, anew) in kinds {
+            for between in [false, true] {
+                let at = format!("{way} {kind} between={between}");
+                let name = format!("{way}_{kind}_{between}");
+                let cursor = if way == "cursor" {
+                    ", updated_at DATETIME NOT NULL"
+                } else {
+                    ""
+                };
+                let value = if way == "cursor" {
+                    ", '2026-01-01'"
+                } else {
+                    ""
+                };
+                mysql
+                    .query_batch(&format!(
+                        "SET SESSION cte_max_recursion_depth = 10000;\
+                         CREATE TABLE {name} (k {declared} NOT NULL, l INT NOT NULL{cursor}, PRIMARY KEY (k, l));\
+                         INSERT INTO {name} {rows} ELT(1 + n DIV 1000, 'a', 'b'), n{value} FROM d;"
+                    ))
+                    .expect("table");
+                let report = probe(&pool, "app").await.expect("probe");
+                let directory = workspace.path().join(&name);
+                let metadata_path = workspace.path().join(format!("{name}.db"));
+                let metadata = MetaStore::open(&metadata_path).expect("metadata");
+                metadata
+                    .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+                    .expect("register the source");
+                let targets = empty_targets(&report, &metadata, &directory, &[&name]);
+                let alter = format!("ALTER TABLE {name} MODIFY k {anew} NOT NULL;");
+                let done = std::sync::atomic::AtomicBool::new(false);
+                let before = statements(&mysql);
+                let chunk_rows = if between { 1 } else { 100 };
+                if !between {
+                    mysql.query_batch(&alter).expect("alter");
+                }
+                let comparing = async {
+                    let compared = if way == "lookup" {
+                        let scope = CdcReconcileScope::Full;
+                        run_cdc_reconciliation(
+                            &pool,
+                            &metadata_path,
+                            DATABASE_ID,
+                            &report,
+                            targets,
+                            scope,
+                            chunk_rows,
+                        )
+                        .await
+                        .map(|result| (result.targets, result.tables[0].error.clone()))
+                    } else {
+                        let options = PollOptions {
+                            chunk_rows,
+                            reconcile: true,
+                            source_defaults_agree: true,
+                            ..PollOptions::default()
+                        };
+                        run_poll_cycle(
+                            &pool,
+                            &metadata_path,
+                            DATABASE_ID,
+                            &report,
+                            targets,
+                            options,
+                        )
+                        .await
+                        .map(|result| (result.targets, None))
+                    };
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                    compared
+                };
+                let altering = async {
+                    // In the middle of the first label's rows.
+                    while between && !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        let read: (String, u64) = connection
+                            .query_first("SHOW GLOBAL STATUS LIKE 'Com_stmt_execute'")
+                            .await
+                            .expect("status")
+                            .expect("a row");
+                        if read.1 > before + 100 {
+                            connection.query_drop(&alter).await.expect("alter");
+                            break;
+                        }
+                    }
+                };
+                let (compared, ()) = tokio::join!(comparing, altering);
+                match compared {
+                    Ok((_, Some(error))) if error.contains("changed the key") => refused += 1,
+                    Err(error) if error.to_string().contains("changed the key") => refused += 1,
+                    Ok((targets, None)) => {
+                        let held = row_count(&targets, &name);
+                        if held != 2_000 {
+                            wrong.push(format!("{at}: {held} of 2000 rows"));
+                        }
+                    }
+                    Ok((_, Some(error))) => wrong.push(format!("{at}: {error}")),
+                    Err(error) => wrong.push(format!("{at}: {error}")),
+                }
+                mysql
+                    .query_batch(&format!("DROP TABLE {name};"))
+                    .expect("drop");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(refused > 0, "no key changed under a walk");
+    connection.disconnect().await.expect("disconnect");
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn options(reconcile: bool) -> PollOptions {
     PollOptions {
         chunk_rows: 2,

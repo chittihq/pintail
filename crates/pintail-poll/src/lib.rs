@@ -18,13 +18,13 @@ use std::{
 };
 
 use chrono::Utc;
-use mysql_async::{Conn, Params, Pool, Row, Value as MysqlValue, prelude::Queryable as _};
+use mysql_async::{Conn, Params, Pool, Row, TxOpts, Value as MysqlValue, prelude::Queryable};
 use pintail_meta::{
     CascadeKeyRecord, MetaStore, PollChunkStateRecord, PollChunkStateUpdate, PollStateRecord,
     PollStateUpdate, SOURCE_LACKS_TABLE,
 };
 use pintail_probe::{ProbeReport, SourceColumn, SourceTable};
-use pintail_snapshot::{SnapshotError, Walk};
+use pintail_snapshot::{Seek, SnapshotError, Walk};
 use pintail_store::{StoreError, TableStore};
 use pintail_types::{
     KeyMode, PrimaryKey, SchemaError, StoredRow, Value, in_any_case, same_in_any_case,
@@ -1427,9 +1427,9 @@ async fn reconcile_by_lookup(
     before_repair: BeforeRepair<'_>,
 ) -> Result<(usize, usize, u64), PollError> {
     let source = target.source.clone();
-    let walk = Walk::new(key_columns(&source)?);
     let places = places_of(&source, &key_columns(&source)?);
-    let table = qualified(source_database, &source);
+    let walk =
+        SourceWalk::open(connection, source_database, &source, key_columns(&source)?).await?;
     let mut ingested = 0;
     let mut source_count = 0_u64;
     let mut last_key: Option<Vec<MysqlValue>> = None;
@@ -1438,7 +1438,6 @@ async fn reconcile_by_lookup(
             .page(
                 connection,
                 &source_projection(&source),
-                &table,
                 last_key.as_deref(),
                 None,
                 chunk_rows,
@@ -2238,7 +2237,7 @@ async fn store_append_changes(
     let sql = format!(
         "SELECT {} FROM {}",
         source_projection(&target.source),
-        qualified(database, &target.source)
+        qualified(database, &target.source.name)
     );
     let mut rows = connection.exec_iter(sql, ()).await?;
     while let Some(row) = rows.next().await? {
@@ -2459,12 +2458,8 @@ fn places_of(table: &SourceTable, columns: &[&SourceColumn]) -> Vec<usize> {
         .collect()
 }
 
-fn qualified(database: &str, table: &SourceTable) -> String {
-    format!(
-        "{}.{}",
-        quote_identifier(database),
-        quote_identifier(&table.name)
-    )
+fn qualified(database: &str, table: &str) -> String {
+    format!("{}.{}", quote_identifier(database), quote_identifier(table))
 }
 
 /// The `WHERE` clause and parameters that continue a key-ordered walk of a
@@ -2605,22 +2600,13 @@ async fn fetch_source_keys(
 ) -> Result<BTreeSet<PrimaryKey>, PollError> {
     let columns = key_columns(table)?;
     let places = (0..columns.len()).collect::<Vec<_>>();
-    let walk = Walk::new(columns);
-    let from = qualified(database, table);
-    let declared = declared_order(connection, database, table, &walk).await?;
+    let walk = SourceWalk::open(connection, database, table, columns).await?;
     let mut output = BTreeSet::new();
     let mut last_key: Option<Vec<MysqlValue>> = None;
     loop {
         let select = key_projection(table);
         let rows = walk
-            .page(
-                connection,
-                &select,
-                &from,
-                last_key.as_deref(),
-                None,
-                chunk_rows,
-            )
+            .page(connection, &select, last_key.as_deref(), None, chunk_rows)
             .await?;
         let fetched = rows.len();
         for row in rows {
@@ -2631,35 +2617,117 @@ async fn fetch_source_keys(
             break;
         }
     }
-    // A key this walk passed over is taken for one that is gone.
-    if declared != declared_order(connection, database, table, &walk).await? {
-        return Err(PollError::Decode(format!(
-            "the source changed the key of {} while it was read",
-            table.name
-        )));
-    }
     Ok(output)
 }
 
-/// How the source declares the table's columns now, where one that `walk`
-/// goes by sorts by its place in the declaration.
-async fn declared_order(
-    connection: &mut Conn,
-    database: &str,
-    table: &SourceTable,
-    walk: &Walk<'_>,
-) -> Result<Vec<String>, PollError> {
-    if walk.numbers().is_empty() {
-        return Ok(Vec::new());
+/// A walk of a source table that goes by how the source declares the columns
+/// now, and not as they were probed, and ends with an error where they are
+/// declared anew under it: one page would then go on in another order than the
+/// last one had, and pass over rows.
+struct SourceWalk {
+    database: String,
+    table: String,
+    columns: Vec<SourceColumn>,
+    /// Of the columns that hold text; empty when none does. Numbers and times
+    /// have one order.
+    declared: Vec<Declared>,
+}
+
+/// A column's name and what its order depends on: its type, its collation,
+/// and the labels it may have.
+type Declared = (String, String, Option<String>, Option<String>);
+
+impl SourceWalk {
+    async fn open(
+        connection: &mut Conn,
+        database: &str,
+        table: &SourceTable,
+        columns: Vec<&SourceColumn>,
+    ) -> Result<Self, PollError> {
+        let mut walk = Self {
+            database: database.to_owned(),
+            table: table.name.clone(),
+            columns: columns.into_iter().cloned().collect(),
+            declared: Vec::new(),
+        };
+        let text = |column: &SourceColumn| {
+            let kind = column.mysql_data_type.to_ascii_lowercase();
+            kind.ends_with("char") || kind.ends_with("text") || kind == "enum" || kind == "set"
+        };
+        if walk.columns.iter().any(text) {
+            walk.declared = walk.declared_now(connection).await?;
+            for column in &mut walk.columns {
+                if let Some((_, kind, ..)) = walk
+                    .declared
+                    .iter()
+                    .find(|(name, ..)| name.eq_ignore_ascii_case(&column.name))
+                {
+                    column.mysql_data_type.clone_from(kind);
+                }
+            }
+        }
+        Ok(walk)
     }
-    Ok(connection
-        .exec(
-            "SELECT CONCAT(COLUMN_NAME, ' ', COLUMN_TYPE) FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE IN ('enum', 'set') \
-             ORDER BY ORDINAL_POSITION",
-            (database, &table.name),
-        )
-        .await?)
+
+    async fn declared_now<C: Queryable>(
+        &self,
+        connection: &mut C,
+    ) -> Result<Vec<Declared>, PollError> {
+        let mut declared: Vec<Declared> = connection
+            .exec(
+                "SELECT COLUMN_NAME, DATA_TYPE, COLLATION_NAME, \
+                        IF(DATA_TYPE IN ('enum', 'set'), COLUMN_TYPE, NULL) \
+                 FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+                (&self.database, &self.table),
+            )
+            .await?;
+        declared.retain(|(name, ..)| {
+            let mut columns = self.columns.iter();
+            columns.any(|column| column.name.eq_ignore_ascii_case(name))
+        });
+        Ok(declared)
+    }
+
+    fn walk(&self) -> Walk<'_> {
+        Walk::new(self.columns.iter().collect())
+    }
+
+    /// See [`Walk::place`].
+    fn place(&self, row: &Row, places: &[usize], width: usize) -> Vec<MysqlValue> {
+        self.walk().place(row, places, width)
+    }
+
+    /// See [`Walk::page`]. The declaration is read in one transaction with the
+    /// page, which keeps the source from changing it in between.
+    async fn page(
+        &self,
+        connection: &mut Conn,
+        select: &str,
+        last: Option<&[MysqlValue]>,
+        first: Option<Seek>,
+        rows: usize,
+    ) -> Result<Vec<Row>, PollError> {
+        let (walk, table) = (self.walk(), qualified(&self.database, &self.table));
+        if self.declared.is_empty() {
+            return Ok(walk
+                .page(connection, select, &table, last, first, rows)
+                .await?);
+        }
+        let mut transaction = connection.start_transaction(TxOpts::default()).await?;
+        let page = walk
+            .page(&mut transaction, select, &table, last, first, rows)
+            .await?;
+        let declared = self.declared_now(&mut transaction).await?;
+        transaction.commit().await?;
+        if declared != self.declared {
+            return Err(PollError::Decode(format!(
+                "the source changed the key of {} while it was read",
+                self.table
+            )));
+        }
+        Ok(page)
+    }
 }
 
 fn unique_collision_keys(target: &PollTarget) -> Result<BTreeSet<PrimaryKey>, PollError> {
@@ -2796,9 +2864,8 @@ async fn fetch_from_cursor(
         }
     }
     let places = places_of(table, &columns);
-    let walk = Walk::new(columns);
+    let walk = SourceWalk::open(connection, database, table, columns).await?;
     let select = source_projection(table);
-    let source = qualified(database, table);
     let mut first = from.map(|from| {
         let condition = format!("{} >= ?", quote_identifier(&cursor.name));
         (condition, vec![from])
@@ -2813,7 +2880,6 @@ async fn fetch_from_cursor(
             .page(
                 connection,
                 &select,
-                &source,
                 last.as_deref(),
                 first.take(),
                 chunk_rows,
