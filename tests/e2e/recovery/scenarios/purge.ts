@@ -85,15 +85,21 @@ async function renumberedBinlogs(ctx: Context) {
  */
 async function newIdentity(ctx: Context) {
   const rebuilt = 'e1d2c3b4-a5f6-4789-8abc-0000000009a1'
-  const owner = async () => (await ctx.replicaRows('SELECT owner FROM accounts WHERE id = 2'))[0]?.[0]
+  const owner = async (id: number) => (await ctx.replicaRows(`SELECT owner FROM accounts WHERE id = ${id}`))[0]?.[0]
+  const notes = async () => (await ctx.replicaRows(`SELECT payload FROM audit WHERE kind = 'identity' ORDER BY payload`)).join()
+  const as = (number: number, statement: string) => ctx.sql(`SET gtid_next = '${rebuilt}:${number}'; START TRANSACTION; ${statement}; COMMIT; SET gtid_next = 'AUTOMATIC'`)
   await ctx.stopChurn()
-  // Stored by the stream first, and so under a number far above one.
-  await ctx.sql(`UPDATE accounts SET owner = 'before' WHERE id = 2`)
-  await until('the row is stored', async () => await owner() === 'before')
-  await ctx.sql(`SET gtid_next = '${rebuilt}:1'; START TRANSACTION; UPDATE accounts SET owner = 'new-identity' WHERE id = 2; COMMIT; SET gtid_next = 'AUTOMATIC'`)
-  await until('the change is applied', async () => await owner() === 'new-identity', 30_000)
-  await ctx.sql(`UPDATE accounts SET owner = 'after' WHERE id = 2`)
-  await until('and the one after it', async () => await owner() === 'after', 30_000)
+  // Stored by the stream first, and so under numbers far above the new server's.
+  await ctx.sql(`UPDATE accounts SET owner = 'before' WHERE id = 2; INSERT INTO accounts VALUES (3, 'before', 1, NOW(6)); INSERT INTO audit VALUES ('identity', '1 before')`)
+  await until('the rows are stored', async () => await owner(2) === 'before' && await owner(3) === 'before' && await notes() === '1 before')
+  await as(1, `UPDATE accounts SET owner = 'new-identity' WHERE id = 2`)
+  await until('the change is applied', async () => await owner(2) === 'new-identity', 30_000)
+  await as(2, 'DELETE FROM accounts WHERE id = 3')
+  await until('the row is gone', async () => await owner(3) === undefined, 30_000)
+  await as(3, `INSERT INTO audit VALUES ('identity', '2 new-identity'), ('identity', '2 new-identity')`)
+  await until('a table without a key has its rows', async () => await notes() === '1 before,2 new-identity,2 new-identity', 30_000)
+  await ctx.sql(`UPDATE accounts SET owner = 'after' WHERE id = 2; INSERT INTO accounts VALUES (3, 'after', 1, NOW(6)); INSERT INTO audit VALUES ('identity', '3 after')`)
+  await until('and the ones after them', async () => await owner(2) === 'after' && await owner(3) === 'after' && await notes() === '1 before,2 new-identity,2 new-identity,3 after', 30_000)
   // The log starts over with the process.
   const copies = ctx.logLines(/cdc\.resnapshot db=/)
   await ctx.restart()

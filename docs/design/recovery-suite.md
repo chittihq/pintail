@@ -299,7 +299,7 @@ it.
 | Slug | Source change | Assert |
 |---|---|---|
 | `renumbered-binlogs-resume` | pintail down; `RESET BINARY LOGS AND GTIDS`, then `gtid_purged` set back to the old history - the files renumber and every transaction survives, as after a major-version upgrade or a restore | the checkpoint's file is gone and the history is intact; the restart resumes by the GTID set with no `cdc.resnapshot` line; exact |
-| `new-source-identity-goes-on` | one transaction committed under a fresh server identity at sequence 1, on a source that holds everything the mirror has, and one after it under the old one | each versions above the stored row it changes and wins over it; nothing is copied; exact after a restart |
+| `new-source-identity-goes-on` | an update, a delete and an insert into a table without a key, each committed under a fresh server identity that numbers from 1, on a source that holds everything the mirror has, and more after them under the old one | each versions above the stored row it changes and wins over it; nothing is copied; exact after a restart |
 | `renumbered-binlogs-quiet-table` | a table included mid-stream and then left alone; the files renumber as above, and it is truncated, written and altered | none of that is taken for something its copy holds; exact, no `cdc.resnapshot` line |
 | `rename-swap-*` | a kill at each step of a three-part swap of two tables | the restart finishes the swap, never undoes it; no table is served without its files; no name of the statement's own stays behind; exact |
 | `new-table-*` | a kill after a new keyless table's rows, its journal, its copy and its statement; rows change before the restart | copied anew behind its own fence; exact, no row twice |
