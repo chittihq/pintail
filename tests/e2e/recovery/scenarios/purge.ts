@@ -78,12 +78,29 @@ async function renumberedBinlogs(ctx: Context) {
   ctx.noDiagnostic(/cdc\.resnapshot/)
   await ctx.startChurn()
 }
-/** A source rebuilt under a new server identity numbers from one; a change versioned below the stored rows would be applied and lost, so the stream recopies. */
+/**
+ * A source that holds everything the mirror has goes on under a new server
+ * identity, which numbers from one. Its change must not lose to the stored
+ * row, whose transaction had a higher number, and nothing is copied for it.
+ */
 async function newIdentity(ctx: Context) {
   const rebuilt = 'e1d2c3b4-a5f6-4789-8abc-0000000009a1'
-  await ctx.sql(`SET gtid_next = '${rebuilt}:1'; START TRANSACTION; UPDATE accounts SET owner = 'rebuilt-source' WHERE id = 2; COMMIT; SET gtid_next = 'AUTOMATIC'`)
-  await ctx.diagnostic(/cdc\.resnapshot .*at or below the \d+ already stored/)
-  await until('recopy returns to streaming', async () => (await ctx.status()).state === 'streaming')
+  const owner = async () => (await ctx.replicaRows('SELECT owner FROM accounts WHERE id = 2'))[0]?.[0]
+  await ctx.stopChurn()
+  // Stored by the stream first, and so under a number far above one.
+  await ctx.sql(`UPDATE accounts SET owner = 'before' WHERE id = 2`)
+  await until('the row is stored', async () => await owner() === 'before')
+  await ctx.sql(`SET gtid_next = '${rebuilt}:1'; START TRANSACTION; UPDATE accounts SET owner = 'new-identity' WHERE id = 2; COMMIT; SET gtid_next = 'AUTOMATIC'`)
+  await until('the change is applied', async () => await owner() === 'new-identity', 30_000)
+  await ctx.sql(`UPDATE accounts SET owner = 'after' WHERE id = 2`)
+  await until('and the one after it', async () => await owner() === 'after', 30_000)
+  // The log starts over with the process.
+  const copies = ctx.logLines(/cdc\.resnapshot db=/)
+  await ctx.restart()
+  await ctx.converge('after a restart')
+  copies.push(...ctx.logLines(/cdc\.resnapshot db=/))
+  ctx.check('identity:nothing-is-copied', !copies.length, copies.join(' | '))
+  await ctx.startChurn()
 }
 /**
  * A table made again with its key columns in another order, in the part of the
@@ -111,7 +128,7 @@ async function keyReorderedInPurgedLog(ctx: Context) {
 export const purgeScenarios: Scenario[] = [
   { slug: 'purge-key-reordered', area: 'purge', promise: 'docs/limitations.md: a table made again with another key in the purged log', run: keyReorderedInPurgedLog },
   { slug: 'renumbered-binlogs-resume', area: 'purge', promise: 'crates/pintail-cdc/src/lib.rs: a GTID resume names no file', run: renumberedBinlogs },
-  { slug: 'new-source-identity-recopies', area: 'purge', promise: 'crates/pintail-cdc/src/lib.rs: a transaction versioned below the stored rows is refused', run: newIdentity },
+  { slug: 'new-source-identity-goes-on', area: 'purge', promise: 'crates/pintail-cdc/src/lib.rs: a transaction versions above every stored row', run: newIdentity },
   { slug: 'purge-cascade-planned-before', area: 'purge', promise: 'crates/pintail-api/src/supervisor.rs: a cascade plan does not outlive the copies of a purge recovery', run: plannedBeforePurge },
   { slug: 'purge-auto-resnapshot', area: 'purge', promise: 'docs/limitations.md: automatic purge recovery', run: ctx => recover(ctx, []) },
   { slug: 'purge-resnapshot-abort-once', area: 'purge', promise: 'crates/pintail-api/src/supervisor.rs: interrupted copy recovery', run: ctx => recover(ctx, ['snapshot.chunk.after_ingest@2']) },
