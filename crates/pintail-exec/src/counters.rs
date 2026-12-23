@@ -152,6 +152,8 @@ pub struct ExecCounters {
     /// Joins that handed their probe scan the build's exact integer keys as
     /// a membership test, so rows no build key matches stay in storage.
     pub probe_memberships: u64,
+    /// Items a `GROUP_CONCAT` read to answer its groups and frames.
+    pub concat_items_read: u64,
 }
 
 thread_local! {
@@ -207,6 +209,7 @@ thread_local! {
             filter_truth_rows_skipped: 0,
             probes_skipped_empty_build: 0,
             probe_memberships: 0,
+            concat_items_read: 0,
         })
     };
 }

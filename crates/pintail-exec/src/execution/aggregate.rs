@@ -2395,6 +2395,7 @@ impl AggregateState {
                 break;
             }
         }
+        count_concat_items(taken);
         if let Err(error) = memory.reserve(bytes) {
             return Some(Err(error));
         }
@@ -2964,6 +2965,7 @@ impl AggregateState {
                 separator,
                 order,
             } => {
+                count_concat_items(items.len());
                 if !order.is_empty() {
                     // Equal explicit order keys put the most recently seen
                     // item first, independently of ascending/descending keys.
@@ -3019,6 +3021,14 @@ impl AggregateState {
             }
         })
     }
+}
+
+fn count_concat_items(items: usize) {
+    crate::counters::count(|counters| {
+        counters.concat_items_read = counters
+            .concat_items_read
+            .saturating_add(u64::try_from(items).unwrap_or(u64::MAX));
+    });
 }
 
 fn replace_retained_value(

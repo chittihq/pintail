@@ -9,7 +9,9 @@ use pintail_catalog::{
     CatalogSnapshot, DatabaseEntry, DatabaseId, TableEntry, TableId, TableStatistics,
 };
 use pintail_exec::collation::Collation;
-use pintail_exec::{Execution, LogicalPlanner, Optimizer, PhysicalPlanner, SnapshotScanProvider};
+use pintail_exec::{
+    Execution, LogicalPlanner, Optimizer, PhysicalPlanner, SnapshotScanProvider, take_exec_counters,
+};
 use pintail_sql::{Binder, parse_statement};
 use pintail_store::{StoreOptions, TableStore};
 use pintail_types::{Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchema, Value};
@@ -54,7 +56,7 @@ fn number(value: &Value) -> Option<i128> {
 
 /// Runs `sql`, returning each row's `id` and window value, and the time.
 fn run(sql: &str) -> (Vec<(i64, Option<i128>)>, std::time::Duration) {
-    let (rows, elapsed) = run_values(sql);
+    let (rows, elapsed) = run_values(sql, ROWS);
     (
         rows.iter()
             .map(|(id, value)| (*id, number(value)))
@@ -63,14 +65,15 @@ fn run(sql: &str) -> (Vec<(i64, Option<i128>)>, std::time::Duration) {
     )
 }
 
-/// Runs `sql`, returning each row's `id` and window value as it came back.
-fn run_values(sql: &str) -> (Vec<(i64, Value)>, std::time::Duration) {
+/// Runs `sql` over `count` rows, returning each row's `id` and window value
+/// as it came back.
+fn run_values(sql: &str, count: i64) -> (Vec<(i64, Value)>, std::time::Duration) {
     let directory = tempfile::tempdir().expect("directory");
     let mut table =
         TableStore::open(directory.path(), schema(), StoreOptions::default()).expect("table");
     table
         .bulk_ingest_snapshot(
-            (1..=ROWS)
+            (1..=count)
                 .map(|id| {
                     StoredRow::new(
                         PrimaryKey::new(vec![KeyPart::Int64(id)]).expect("key"),
@@ -95,7 +98,7 @@ fn run_values(sql: &str) -> (Vec<(i64, Value)>, std::time::Duration) {
             table_id,
             "t",
             schema(),
-            TableStatistics::with_row_count(ROWS.cast_unsigned()),
+            TableStatistics::with_row_count(count.cast_unsigned()),
         )
         .expect("entry")
         .with_key_columns([1])
@@ -202,14 +205,17 @@ fn window_frames_over_a_large_partition_cost_about_one_pass() {
 /// A running `GROUP_CONCAT` reads the items folded so far without copying
 /// them, and stops joining once the session's byte ceiling is passed: each
 /// row pays at most that ceiling, not the whole frame. It copied every
-/// collected item for every row, which was quadratic in the partition.
+/// collected item for every row, which was quadratic in the partition. What
+/// it reads is counted: the time that takes is as much the host's.
 #[test]
 fn a_running_group_concat_pays_at_most_the_ceiling_per_row() {
     let sql = "SELECT id, GROUP_CONCAT(score) OVER (ORDER BY id \
                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t";
-    let (rows, elapsed) = run_values(sql);
-    eprintln!("{elapsed:?}: {sql}");
-    assert_eq!(rows.len(), usize::try_from(ROWS).expect("rows"));
+    let count = 10_000;
+    let _ = take_exec_counters();
+    let (rows, _) = run_values(sql, count);
+    let read = take_exec_counters().concat_items_read;
+    assert_eq!(rows.len(), usize::try_from(count).expect("rows"));
     let text = |value: &Value| value.text().expect("text").to_owned();
     assert_eq!(text(&rows[0].1), "10");
     assert_eq!(text(&rows[2].1), "10,20,30");
@@ -217,8 +223,8 @@ fn a_running_group_concat_pays_at_most_the_ceiling_per_row() {
     let last = text(&rows[rows.len() - 1].1);
     assert_eq!(last.len(), 1_024);
     assert!(last.starts_with("10,20,30,40,50,60,0,10"));
-    // Every row answers a kilobyte, so this takes about two seconds in a
-    // test build beside the rest of the suite; copying the frame per row
-    // took minutes.
-    assert!(elapsed.as_secs_f64() < 10.0, "{sql} took {elapsed:?}");
+    // An item and its comma are two bytes at least, so 513 items pass the
+    // ceiling. Reading each frame whole would be 50 million.
+    let count = count.cast_unsigned();
+    assert!((count..=count * 513).contains(&read), "{read} items read");
 }
