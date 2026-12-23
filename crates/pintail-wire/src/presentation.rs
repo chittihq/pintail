@@ -273,7 +273,13 @@ fn aggregate(
         .as_ref()
         .map(|expr| expression(expr, query, catalog, facts));
     match aggregate.function {
-        AggregateFunction::Count => {
+        // A written integer SUM is typed DECIMAL. One typed BIGINT adds up
+        // the counts of a COUNT the binder took below a join, and is
+        // declared as that COUNT.
+        AggregateFunction::Count | AggregateFunction::Sum
+            if aggregate.function == AggregateFunction::Count
+                || aggregate.data_type == Some(DataType::Int64) =>
+        {
             column.coltype = ColumnType::MysqlTypeLonglong;
             column.column_length = 21;
             set_flags(&mut column, 129);
@@ -1777,6 +1783,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `COUNT` is BIGINT in `MySQL` 8.4, never unsigned, and stays so where
+    /// a large grouped join is folded before it joins and the partial counts
+    /// are added up.
+    #[test]
+    fn a_count_is_a_signed_bigint_wherever_it_is_folded() {
+        let count = (ColumnType::MysqlTypeLonglong, false, 21);
+        for sql in [
+            "SELECT COUNT(*) FROM widths",
+            "SELECT COUNT(b.s32) FROM widths a JOIN widths b ON a.s64 = b.s64 GROUP BY a.s64",
+            "SELECT n FROM (SELECT COUNT(b.s32) AS n FROM widths a \
+             JOIN widths b ON a.s64 = b.s64 GROUP BY a.s64) d",
+            "SELECT IF(COUNT(*) > 1, COUNT(*), 0) FROM widths",
+            "SELECT ROUND(COUNT(*)) FROM widths",
+            "SELECT (SELECT COUNT(*) FROM widths)",
+            "SELECT COUNT(*) FROM widths UNION ALL SELECT 0",
+            "SELECT COUNT(*) FROM widths UNION ALL SELECT s64 FROM widths",
+        ] {
+            assert_eq!(declared(sql), [count], "{sql}");
+        }
+        assert_eq!(
+            declared(
+                "SELECT SUM(b.s32) FROM widths a JOIN widths b ON a.s64 = b.s64 GROUP BY a.s64"
+            )[0]
+            .0,
+            ColumnType::MysqlTypeNewdecimal,
+            "a written SUM keeps its DECIMAL"
+        );
     }
 
     #[test]

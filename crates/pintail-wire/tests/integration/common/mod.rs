@@ -211,8 +211,8 @@ pub fn count(engine: &ReplicaEngine, table: &str) -> Result<u64, String> {
         .execute(DATABASE, &format!("SELECT COUNT(*) FROM {table}"), 10)
         .map_err(|error| error.to_string())?;
     match output.rows[0][0] {
-        Value::UInt64(count) => Ok(count),
-        ref other => panic!("COUNT(*) is not an unsigned integer: {other:?}"),
+        Value::Int64(count) => Ok(count.cast_unsigned()),
+        ref other => panic!("COUNT(*) is not a signed integer: {other:?}"),
     }
 }
 

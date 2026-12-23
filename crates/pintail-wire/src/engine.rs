@@ -3343,7 +3343,7 @@ mod admission_tests {
         }
         let engine = ReplicaEngine::new(directory.path(), &metadata_path);
         let served = engine.execute("db", "SELECT COUNT(*) FROM a", 10).unwrap();
-        assert_eq!(served.rows, vec![vec![Value::UInt64(2)]]);
+        assert_eq!(served.rows, vec![vec![Value::Int64(2)]]);
 
         // The copy of `a` starts over: its store is no longer an answer.
         meta.begin_table_resnapshot("db", "a").unwrap();
@@ -3369,14 +3369,14 @@ mod admission_tests {
         // The copy completes and the table serves again.
         meta.finish_table_resnapshot("db", "a", "ready").unwrap();
         let served = engine.execute("db", "SELECT COUNT(*) FROM a", 10).unwrap();
-        assert_eq!(served.rows, vec![vec![Value::UInt64(2)]]);
+        assert_eq!(served.rows, vec![vec![Value::Int64(2)]]);
 
         // Flagged for a resync it has not started (a quarantine): the store
         // is whole and keeps serving.
         meta.mark_table_needs_resync("db", "a", "ambiguous keyless rows")
             .unwrap();
         let served = engine.execute("db", "SELECT COUNT(*) FROM a", 10).unwrap();
-        assert_eq!(served.rows, vec![vec![Value::UInt64(2)]]);
+        assert_eq!(served.rows, vec![vec![Value::Int64(2)]]);
 
         // A copy interrupted part-way and flagged for retry: the store is
         // partial and is refused until the retry completes.
@@ -3416,7 +3416,7 @@ mod admission_tests {
         let engine = ReplicaEngine::new(directory.path(), &metadata_path)
             .with_recopy_wait(Duration::from_secs(20));
         let count = |engine: &ReplicaEngine| engine.execute("db", "SELECT COUNT(*) FROM a", 10);
-        assert_eq!(count(&engine).unwrap().rows, vec![vec![Value::UInt64(2)]]);
+        assert_eq!(count(&engine).unwrap().rows, vec![vec![Value::Int64(2)]]);
 
         // A second schema generation, as a streamed ALTER records one, and
         // the recopy it queued begins.
@@ -3551,7 +3551,7 @@ mod admission_tests {
         let answered = engine
             .execute("db", "SELECT COUNT(*) FROM a", 10)
             .expect("the copy finished before the statement arrived");
-        assert_eq!(answered.rows, vec![vec![Value::UInt64(2)]]);
+        assert_eq!(answered.rows, vec![vec![Value::Int64(2)]]);
         assert!(
             started.elapsed() < Duration::from_secs(300),
             "the statement waited out a copy that had finished"
@@ -3573,7 +3573,7 @@ mod admission_tests {
                 .execute("db", "SELECT COUNT(*) FROM a", 10)
                 .unwrap()
                 .rows,
-            vec![vec![Value::UInt64(2)]]
+            vec![vec![Value::Int64(2)]]
         );
     }
 
@@ -3601,7 +3601,7 @@ mod admission_tests {
                 .execute("db", "SELECT COUNT(*) FROM a", 10)
                 .unwrap()
                 .rows,
-            vec![vec![Value::UInt64(2)]]
+            vec![vec![Value::Int64(2)]]
         );
     }
 
@@ -3778,7 +3778,7 @@ mod inline_tests {
             .execute("db", "INSERT INTO a VALUES (999, 0)", DESCRIBE_ONLY)
             .unwrap();
         let count = engine.execute("db", "SELECT COUNT(*) FROM a", 10).unwrap();
-        assert_eq!(count.rows.into_values(), vec![vec![Value::UInt64(10)]]);
+        assert_eq!(count.rows.into_values(), vec![vec![Value::Int64(10)]]);
         // A plain EXPLAIN is planned when described: what it names must
         // exist.
         let explained = engine

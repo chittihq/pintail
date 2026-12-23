@@ -133,7 +133,7 @@ fn a_write_between_two_bursts_is_never_answered_from_before_it() {
 
     let first = burst(&fixture, sql);
     for answer in &first {
-        assert_eq!(answer.rows, vec![vec![pintail_types::Value::UInt64(200)]]);
+        assert_eq!(answer.rows, vec![vec![pintail_types::Value::Int64(200)]]);
     }
 
     run(
@@ -145,7 +145,7 @@ fn a_write_between_two_bursts_is_never_answered_from_before_it() {
     // and cannot be answered by anything that ran before the row landed.
     let second = burst(&fixture, sql);
     for answer in &second {
-        assert_eq!(answer.rows, vec![vec![pintail_types::Value::UInt64(201)]]);
+        assert_eq!(answer.rows, vec![vec![pintail_types::Value::Int64(201)]]);
     }
 }
 

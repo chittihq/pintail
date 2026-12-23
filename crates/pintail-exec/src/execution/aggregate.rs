@@ -2853,7 +2853,7 @@ impl AggregateState {
             }
         }
         Ok(match self.value {
-            AggregateValue::Count(count) => Value::UInt64(count),
+            AggregateValue::Count(count) => count_value(count)?,
             AggregateValue::JsonObjectAgg { members } if members.is_empty() => Value::Null,
             AggregateValue::JsonObjectAgg { members } => Value::Utf8(
                 crate::expression::mysql_json_text(&serde_json::Value::Object(members)),
@@ -3860,7 +3860,7 @@ fn merge_finished_value(
             "JSON_OBJECTAGG finished values cannot be merged",
         )),
         AggregateFunction::Count => {
-            add_aggregate_value(Some(current), delta, Some(DataType::UInt64))
+            add_aggregate_value(Some(current), delta, Some(DataType::Int64))
         }
         // Two finished integer totals spelled as decimals add as integers.
         AggregateFunction::Sum if decimal_integer_total(aggregate) => {
@@ -4956,7 +4956,7 @@ fn build_hash_aggregate_scan(
         })
     {
         if let Some(pairs) = count_join_pairs(input, memory)? {
-            let row = vec![Value::UInt64(pairs); aggregates.len()];
+            let row = vec![count_value(pairs)?; aggregates.len()];
             memory.reserve(estimated_row_payload_bytes(&row))?;
             return Ok(MaterializedRows {
                 rows: vec![row],
@@ -4999,7 +4999,7 @@ fn build_hash_aggregate_scan(
         while !drained && let Some(batch) = input.next_batch(memory)? {
             add(batch.visible_row_count())?;
         }
-        let row = vec![Value::UInt64(count); aggregates.len()];
+        let row = vec![count_value(count)?; aggregates.len()];
         memory.reserve(estimated_row_payload_bytes(&row))?;
         return Ok(MaterializedRows {
             rows: vec![row],
@@ -8859,6 +8859,13 @@ pub(super) fn sum_carrier(
 /// Whether a SUM's integer total is answered as a DECIMAL.
 pub(super) fn decimal_integer_total(aggregate: &CompiledAggregate) -> bool {
     aggregate.sum_carrier.is_some() && matches!(aggregate.data_type, Some(DataType::Decimal { .. }))
+}
+
+/// A finished COUNT as the signed integer `MySQL` answers.
+fn count_value(count: u64) -> Result<Value, ExecError> {
+    i64::try_from(count)
+        .map(Value::Int64)
+        .map_err(|_| ExecError::NumericOverflow)
 }
 
 /// `total` as a value of its 64-bit carrier, when it fits one.

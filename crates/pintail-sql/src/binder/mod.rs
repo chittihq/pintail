@@ -8107,7 +8107,8 @@ fn aggregate_result_type(
 ) -> Result<(Option<DataType>, bool), BindError> {
     let input_type = expr.and_then(|expr| expr.data_type);
     match function {
-        AggregateFunction::Count => Ok((Some(DataType::UInt64), false)),
+        // Signed, as MySQL types it: `COUNT(*) - 10` may be negative.
+        AggregateFunction::Count => Ok((Some(DataType::Int64), false)),
         AggregateFunction::Average if is_numeric(input_type) => {
             // MySQL AVG over exact numerics stays exact: DECIMAL widened by
             // div_precision_increment fraction digits. Floats and text keep

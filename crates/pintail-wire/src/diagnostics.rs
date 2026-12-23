@@ -947,7 +947,7 @@ pub(super) mod tests {
             vec![
                 Value::Utf8("3".to_owned()),
                 Value::Null,
-                Value::UInt64(2),
+                Value::Int64(2),
                 Value::Null
             ]
         );
@@ -957,7 +957,7 @@ pub(super) mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(result.rows[0], vec![Value::UInt64(0), Value::Int64(1)]);
+        assert_eq!(result.rows[0], vec![Value::Int64(0), Value::Int64(1)]);
         let result = backend
             .execute(
                 "SELECT COUNT(*)+1 AS amount, (SELECT 1 HAVING amount=1) FROM numbers WHERE n>10",
@@ -1094,16 +1094,16 @@ pub(super) mod tests {
             .execute("SELECT COUNT(*) AS amount FROM numbers ORDER BY (SELECT 1 HAVING amount)")
             .await
             .unwrap();
-        assert_eq!(result.rows[0], vec![Value::UInt64(3)]);
+        assert_eq!(result.rows[0], vec![Value::Int64(3)]);
         let result = backend
             .execute("SELECT COUNT(*) AS amount FROM numbers ORDER BY amount+1,amount+amount")
             .await
             .unwrap();
-        assert_eq!(result.rows[0], vec![Value::UInt64(3)]);
+        assert_eq!(result.rows[0], vec![Value::Int64(3)]);
 
         let result = backend.execute("SELECT grp,COUNT(*) AS amount FROM numbers GROUP BY grp ORDER BY (SELECT 1 HAVING amount>1),grp").await.unwrap();
-        assert_eq!(result.rows[0], vec![Value::Int64(2), Value::UInt64(1)]);
-        assert_eq!(result.rows[1], vec![Value::Int64(1), Value::UInt64(2)]);
+        assert_eq!(result.rows[0], vec![Value::Int64(2), Value::Int64(1)]);
+        assert_eq!(result.rows[1], vec![Value::Int64(1), Value::Int64(2)]);
     }
 
     #[tokio::test]
@@ -1129,7 +1129,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(
             result.rows,
-            vec![vec![Value::UInt64(1)], vec![Value::UInt64(2)]]
+            vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
         );
         let result = backend
             .execute("SELECT @@character_set_client,@@character_set_results")
@@ -1162,10 +1162,10 @@ pub(super) mod tests {
         assert_eq!(
             result.rows,
             vec![
-                vec![Value::UInt64(1)],
-                vec![Value::UInt64(2)],
-                vec![Value::UInt64(1)],
-                vec![Value::UInt64(1)]
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(1)],
+                vec![Value::Int64(1)]
             ]
         );
         let result = backend
@@ -1251,11 +1251,11 @@ pub(super) mod tests {
         assert_eq!(
             result.rows,
             vec![
-                vec![Value::UInt64(2)],
-                vec![Value::UInt64(2)],
-                vec![Value::UInt64(1)],
-                vec![Value::UInt64(1)],
-                vec![Value::UInt64(1)]
+                vec![Value::Int64(2)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(1)],
+                vec![Value::Int64(1)],
+                vec![Value::Int64(1)]
             ]
         );
         let result = backend.execute("SELECT CONVERT('é' USING latin1) COLLATE latin1_bin > CONVERT('€' USING latin1) COLLATE latin1_bin,CONVERT('a\\0' USING latin1)<CONVERT('a' USING latin1)").await.unwrap();
@@ -1803,7 +1803,7 @@ pub(super) mod tests {
         assert_eq!(result.rows.len(), 3);
         let result = backend.execute("SELECT COUNT(*) AS v FROM (SELECT 1 AS v UNION ALL SELECT 1 UNION ALL SELECT 3) AS numbers GROUP BY v HAVING v>1").await.unwrap();
         assert_eq!(result.rows.len(), 1);
-        assert_eq!(result.rows[0][0], pintail_types::Value::UInt64(1));
+        assert_eq!(result.rows[0][0], pintail_types::Value::Int64(1));
     }
 
     #[tokio::test]

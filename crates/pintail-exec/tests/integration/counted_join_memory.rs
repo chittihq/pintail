@@ -114,7 +114,7 @@ fn count_unequal_pairs(rows: u64, limit: usize) -> Result<(Vec<Value>, u64, usiz
 fn a_counted_index_is_charged_to_the_query() {
     let (answer, counted, peak) = count_unequal_pairs(ROWS, 1 << 30).expect("runs");
     let pairs = ROWS * (ROWS - 1);
-    assert_eq!(answer, vec![Value::UInt64(pairs)]);
+    assert_eq!(answer, vec![Value::Int64(pairs.cast_signed())]);
     assert_eq!(counted, pairs, "counted");
     // Every right label is a key the index holds at once.
     let index = usize::try_from(ROWS).expect("small") * LABEL_BYTES;
@@ -138,7 +138,11 @@ fn no_budget_changes_a_counted_joins_answer() {
         let limit = roomy * step / 2;
         match count_unequal_pairs(FEW_ROWS, limit) {
             Ok((answer, counted, peak)) => {
-                assert_eq!(answer, vec![Value::UInt64(pairs)], "under {limit} bytes");
+                assert_eq!(
+                    answer,
+                    vec![Value::Int64(pairs.cast_signed())],
+                    "under {limit} bytes"
+                );
                 assert!(peak <= limit, "peak {peak} bytes is over {limit}");
                 assert!(counted == 0 || counted == pairs, "{counted} pairs counted");
                 answered += 1;

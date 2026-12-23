@@ -119,7 +119,7 @@ fn a_correlated_exists_over_the_same_table_is_a_join() {
             !plan.contains("ExistsSubquery") && (plan.contains("Semi") || plan.contains("Anti")),
             "{sql} stayed a dependent subquery"
         );
-        assert_eq!(count, Value::UInt64(expected.cast_unsigned()), "{sql}");
+        assert_eq!(count, Value::Int64(expected), "{sql}");
         assert!(elapsed.as_secs_f64() < 5.0, "{sql} took {elapsed:?}");
     }
 }

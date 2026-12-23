@@ -126,7 +126,7 @@ impl Fixture {
 
 /// A single `COUNT` row, as [`Fixture::run`] renders it.
 fn counted(rows: u64) -> Vec<String> {
-    vec![format!("[{:?}]", Value::UInt64(rows))]
+    vec![format!("[{:?}]", Value::Int64(rows.cast_signed()))]
 }
 
 #[test]

@@ -286,7 +286,7 @@ fn count_sum(keep: impl Fn(u64) -> bool) -> Vec<Vec<Value>> {
     } else {
         Value::Utf8(sum.to_string())
     };
-    vec![vec![Value::UInt64(count), sum]]
+    vec![vec![Value::Int64(count.cast_signed()), sum]]
 }
 
 fn selected_kind(dim: u64) -> bool {
@@ -392,8 +392,8 @@ fn outer_joins_keep_their_unmatched_probe_rows() {
     assert_eq!(
         rows,
         vec![vec![
-            Value::UInt64(FACTS),
-            Value::UInt64(matched),
+            Value::Int64(FACTS.cast_signed()),
+            Value::Int64(matched.cast_signed()),
             Value::Utf8(total.to_string())
         ]]
     );

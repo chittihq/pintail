@@ -9289,7 +9289,7 @@ mod tests {
         );
         assert_eq!(
             batch.column(1).expect("counts").values(),
-            [Value::UInt64(2), Value::UInt64(1)]
+            [Value::Int64(2), Value::Int64(1)]
         );
     }
 
@@ -9582,7 +9582,7 @@ mod tests {
         let batch = aggregate.next_batch().expect("pull").expect("batch");
         assert_eq!(
             batch.column(0).and_then(|column| column.value(0)),
-            Some(&Value::UInt64(2))
+            Some(&Value::Int64(2))
         );
         assert_eq!(
             batch.column(1).and_then(|column| column.value(0)),
@@ -9607,7 +9607,7 @@ mod tests {
         assert_eq!(batch.visible_row_count(), 3);
         assert_eq!(
             batch.column(1).expect("counts").values(),
-            [Value::UInt64(1), Value::UInt64(1), Value::UInt64(2)]
+            [Value::Int64(1), Value::Int64(1), Value::Int64(2)]
         );
     }
 
@@ -9654,7 +9654,7 @@ mod tests {
         let batch = execution.next_batch().expect("pull").expect("batch");
         assert_eq!(
             batch.column(0).expect("counts").values(),
-            [Value::UInt64(1), Value::UInt64(2), Value::UInt64(1)]
+            [Value::Int64(1), Value::Int64(2), Value::Int64(1)]
         );
     }
 
@@ -11062,7 +11062,7 @@ mod tests {
         let total = |rows: &[Vec<Value>]| {
             rows.iter()
                 .filter_map(|row| match row.get(1) {
-                    Some(Value::UInt64(count)) => Some(*count),
+                    Some(Value::Int64(count)) => u64::try_from(*count).ok(),
                     _ => None,
                 })
                 .sum::<u64>()
@@ -11228,7 +11228,7 @@ mod tests {
         );
         assert_eq!(
             batch.column(1).expect("counts").values(),
-            [Value::UInt64(4), Value::UInt64(1)]
+            [Value::Int64(4), Value::Int64(1)]
         );
         assert_eq!(
             batch.column(2).expect("totals").values(),
@@ -11292,7 +11292,7 @@ mod tests {
         );
         assert_eq!(
             batch.column(1).and_then(|column| column.value(row)),
-            Some(&Value::UInt64(2))
+            Some(&Value::Int64(2))
         );
         assert_eq!(
             batch.column(2).and_then(|column| column.value(row)),
@@ -11300,7 +11300,7 @@ mod tests {
         );
         assert_eq!(
             batch.column(3).and_then(|column| column.value(row)),
-            Some(&Value::UInt64(2))
+            Some(&Value::Int64(2))
         );
         assert_eq!(
             batch
@@ -11400,7 +11400,7 @@ mod tests {
         let batch = execution.next_batch().expect("pull").expect("result batch");
         assert_eq!(
             batch.column(0).and_then(|column| column.value(0)),
-            Some(&Value::UInt64(2))
+            Some(&Value::Int64(2))
         );
         assert_eq!(
             batch.column(1).and_then(|column| column.value(0)),
@@ -11421,7 +11421,7 @@ mod tests {
         assert_eq!(batch.row_count(), 1);
         assert_eq!(
             batch.column(0).and_then(|column| column.value(0)),
-            Some(&Value::UInt64(0))
+            Some(&Value::Int64(0))
         );
         assert_eq!(
             batch.column(1).and_then(|column| column.value(0)),
@@ -11440,7 +11440,7 @@ mod tests {
         let batch = execution.next_batch().expect("pull").expect("result batch");
         assert_eq!(
             batch.column(0).and_then(|column| column.value(0)),
-            Some(&Value::UInt64(3))
+            Some(&Value::Int64(3))
         );
     }
 

@@ -1165,7 +1165,7 @@ fn replace_metadata_counts(plan: LogicalPlan) -> LogicalPlan {
                     function: AggregateFunction::Count,
                     expr: None,
                     distinct: false,
-                    data_type: Some(DataType::UInt64),
+                    data_type: Some(DataType::Int64),
                     nullable: false,
                     separator: None,
                     order_within: Vec::new(),
@@ -1173,12 +1173,16 @@ fn replace_metadata_counts(plan: LogicalPlan) -> LogicalPlan {
         {
             match *input {
                 LogicalPlan::Scan(scan) if scan.predicates.is_empty() => {
-                    if let Some(row_count) = scan.table.row_count {
+                    if let Some(row_count) = scan
+                        .table
+                        .row_count
+                        .and_then(|rows| i64::try_from(rows).ok())
+                    {
                         LogicalPlan::Project {
                             input: Box::new(LogicalPlan::OneRow),
                             expressions: vec![BoundProjection {
                                 name: "COUNT(*)".to_owned(),
-                                expr: literal_expr(Value::UInt64(row_count)),
+                                expr: literal_expr(Value::Int64(row_count)),
                             }],
                         }
                     } else {
@@ -5555,7 +5559,7 @@ mod tests {
         };
         assert_eq!(
             expressions[0].expr.kind,
-            BoundExprKind::Literal(pintail_types::Value::UInt64(100))
+            BoundExprKind::Literal(pintail_types::Value::Int64(100))
         );
         assert_eq!(*input, LogicalPlan::OneRow);
 

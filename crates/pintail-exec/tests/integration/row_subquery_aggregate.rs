@@ -121,6 +121,6 @@ fn an_aggregate_row_subquery_is_one_row() {
         "SELECT COUNT(*) FROM items o WHERE (4, 3) = (SELECT COUNT(*), MAX(id) FROM items)",
     ];
     for sql in cases {
-        assert_eq!(single(sql), Value::UInt64(4), "{sql}");
+        assert_eq!(single(sql), Value::Int64(4), "{sql}");
     }
 }

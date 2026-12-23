@@ -535,7 +535,7 @@ impl World {
             .map(|(spelling, count, sum)| {
                 vec![
                     Value::Utf8((*spelling).to_owned()),
-                    Value::UInt64(*count),
+                    Value::Int64(count.cast_signed()),
                     Value::Utf8(sum.to_string()),
                 ]
             })
@@ -622,7 +622,7 @@ impl World {
         let sql = "SELECT COUNT(*), SUM(amount) FROM facts";
         assert_eq!(
             self.run(sql),
-            vec![vec![Value::UInt64(count), sum]],
+            vec![vec![Value::Int64(count.cast_signed()), sum]],
             "{}",
             self.context(sql)
         );
@@ -669,7 +669,7 @@ impl World {
         );
         assert_eq!(
             self.run(&sql),
-            vec![vec![Value::UInt64(expected)]],
+            vec![vec![Value::Int64(expected.cast_signed())]],
             "{}",
             self.context(&sql)
         );
@@ -718,7 +718,7 @@ impl World {
             .map(|(name, (count, sum))| {
                 vec![
                     Value::Utf8(name.clone()),
-                    Value::UInt64(*count),
+                    Value::Int64(count.cast_signed()),
                     Value::Utf8(sum.to_string()),
                 ]
             })
@@ -743,7 +743,7 @@ impl World {
             }
         }
         let expected = vec![vec![
-            Value::UInt64(matched),
+            Value::Int64(matched.cast_signed()),
             if matched == 0 {
                 Value::Null
             } else {

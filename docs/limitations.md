@@ -219,12 +219,8 @@ stays readable as a list of things to fix.
   and NULLIF compares as it did in 0.1.8-rc4, which differs from `MySQL`
   where `MySQL` stores the constant (`(SELECT 5000000000 + 1 AS x) d`
   beside `CAST('"5000000001"' AS JSON)`). The oracle's sweep of JSON
-  comparisons holds each such statement to the rows 0.1.8-rc4 gave: 334 of
+  comparisons holds each such statement to the rows 0.1.8-rc4 gave: 254 of
   its 54,975 statements.
-- Of the JSON truth sweep's other statements, 34 answer `MySQL`'s rows
-  with another kind of column, measured over the wire: 18 a `COUNT` (BIGINT UNSIGNED, `MySQL`
-  BIGINT); 16 a `NULLIF` beside JSON typed JSON where `MySQL` types the
-  integer or text it answers.
 - A DECIMAL with a fraction past 2^53 cast to JSON orders by its nearest
   double in the JSON order (`9007199254740992.50` and `...992.00` compare
   equal), where `MySQL` compares the decimals.
@@ -237,9 +233,13 @@ stays readable as a list of things to fix.
   values agree; a WHERE reads the JSON as `MySQL` does), and `NULLIF` of a
   JSON constant not written as a literal (`CAST(CAST(x AS DECIMAL) AS
   JSON)`, `JSON_EXTRACT` of a document) beside a BIGINT is typed JSON where
-  `MySQL` types the stored integer. `COUNT` is typed BIGINT UNSIGNED where
-  `MySQL` types it BIGINT, so a union of `COUNT` with a signed integer
-  column is typed DECIMAL.
+  `MySQL` types the stored integer.
+- `+`, `-` and `*` of a signed and an unsigned integer (`u + 1`,
+  `COUNT(*) + u`) are typed BIGINT where `MySQL` types them BIGINT
+  UNSIGNED. A negative result is answered (`u - 5` where `u` is 3) where
+  `MySQL` refuses it with error 1690, and in a prepared statement a result
+  past 9223372036854775807 reads as a negative number.
+- A MEDIUMINT column is declared INT in result-set metadata.
 - JSON paths support member steps, numeric and `last`-relative indexes,
   ranges (`[M to N]`), wildcards (`.*`, `[*]`) and recursive descent (`**`)
   in the multi-target functions (`JSON_EXTRACT`, `JSON_CONTAINS_PATH`), with

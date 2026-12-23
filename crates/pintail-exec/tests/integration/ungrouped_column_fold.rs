@@ -215,11 +215,11 @@ fn ungrouped_column_fold_matches_the_row_fold() {
         assert_eq!(folded.len(), 1, "{filter}");
         if general.is_empty() {
             // No rows: the grouped form has no group at all.
-            assert_eq!(folded[0][0], Value::UInt64(0), "{filter}");
+            assert_eq!(folded[0][0], Value::Int64(0), "{filter}");
             assert!(
                 folded[0][2..]
                     .iter()
-                    .all(|value| matches!(value, Value::Null | Value::UInt64(0))),
+                    .all(|value| matches!(value, Value::Null | Value::Int64(0))),
                 "{filter}: {:?}",
                 folded[0]
             );

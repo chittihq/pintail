@@ -292,7 +292,7 @@ fn assert_column_fold(segment_purchases: u64) {
     );
     let expected: Vec<String> = expected_by_region(segment_purchases)
         .into_iter()
-        .map(|(region, count, cents)| format!("{region}|UInt64({count})|{}", cents_text(cents)))
+        .map(|(region, count, cents)| format!("{region}|Int64({count})|{}", cents_text(cents)))
         .collect();
     assert_eq!(rows, expected, "{profile}");
     let line = join_line(&profile);

@@ -311,7 +311,7 @@ fn check_distinct(fixture: &Fixture, state: &str, failures: &mut Vec<String>) {
             if print {
                 println!("{state}\t{sql}\t{answer:?}");
             }
-            if answer != vec![vec![Value::UInt64(expected(None))]] {
+            if answer != vec![vec![Value::Int64(expected(None).cast_signed())]] {
                 failures.push(format!("{state}: {sql}: {answer:?} != {}", expected(None)));
             }
             let sql = format!(
@@ -329,7 +329,7 @@ fn check_distinct(fixture: &Fixture, state: &str, failures: &mut Vec<String>) {
                 .map(|region| {
                     vec![
                         Value::Utf8((*region).to_owned()),
-                        Value::UInt64(expected(Some(region))),
+                        Value::Int64(expected(Some(region)).cast_signed()),
                     ]
                 })
                 .collect();
@@ -393,7 +393,7 @@ fn check_tuples(fixture: &Fixture, state: &str, failures: &mut Vec<String>) {
             if print {
                 println!("{state}\t{sql}\t{answer:?}");
             }
-            if answer != vec![vec![Value::UInt64(expected(None))]] {
+            if answer != vec![vec![Value::Int64(expected(None).cast_signed())]] {
                 failures.push(format!("{state}: {sql}: {answer:?} != {}", expected(None)));
             }
             if keep == 0 {
@@ -414,7 +414,7 @@ fn check_tuples(fixture: &Fixture, state: &str, failures: &mut Vec<String>) {
                 .map(|region| {
                     vec![
                         Value::Utf8((*region).to_owned()),
-                        Value::UInt64(expected(Some(region))),
+                        Value::Int64(expected(Some(region)).cast_signed()),
                     ]
                 })
                 .collect();

@@ -4368,7 +4368,7 @@ mod tests {
                 &provider,
                 1024 * 1024,
             ),
-            [Value::UInt64(4000)]
+            [Value::Int64(4000)]
         );
     }
 
@@ -4520,7 +4520,7 @@ mod tests {
                 &provider,
                 1024 * 1024,
             ),
-            [Value::UInt64(3999)]
+            [Value::Int64(3999)]
         );
 
         let stats = provider
@@ -4709,7 +4709,7 @@ mod tests {
         }
         // Guard the guard: a fold that silently answered from empty state
         // would return NULL here and match nothing real.
-        assert_eq!(memtable[0], vec![Value::UInt64(64)], "COUNT sanity");
+        assert_eq!(memtable[0], vec![Value::Int64(64)], "COUNT sanity");
         assert_ne!(memtable[4], vec![Value::Null], "VAR_POP must not be NULL");
     }
 
@@ -4870,7 +4870,7 @@ mod tests {
             (
                 "SELECT COUNT(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
                  FROM events",
-                vec![u(1), u(2), u(2), u(2), u(2)],
+                vec![1, 2, 2, 2, 2].into_iter().map(Value::Int64).collect(),
             ),
             // MIN/MAX cannot be un-accumulated; the sliding path recomputes.
             (
@@ -6041,7 +6041,7 @@ mod tests {
                 &catalog,
                 &provider,
             ),
-            [vec![Value::UInt64(1), Value::UInt64(1)]]
+            [vec![Value::UInt64(1), Value::Int64(1)]]
         );
         assert_eq!(
             execute_values(
@@ -6447,8 +6447,8 @@ mod tests {
             &catalog,
             &provider,
         );
-        assert_eq!(rows[0][1], Value::UInt64(2));
-        assert_eq!(rows[4][1], Value::UInt64(3));
+        assert_eq!(rows[0][1], Value::Int64(2));
+        assert_eq!(rows[4][1], Value::Int64(3));
     }
 
     #[test]
@@ -6660,7 +6660,7 @@ mod tests {
                 &provider,
                 limit,
             ),
-            [Value::UInt64(3999)]
+            [Value::Int64(3999)]
         );
         // Scattered survivors across segments and blocks.
         assert_eq!(
@@ -6670,7 +6670,7 @@ mod tests {
                 &provider,
                 limit,
             ),
-            [Value::UInt64(3)]
+            [Value::Int64(3)]
         );
     }
 
@@ -6829,7 +6829,7 @@ mod tests {
         for (offset, row) in rows.iter().enumerate() {
             let id = offset as u64 + 1;
             assert_eq!(row[0], Value::UInt64(id), "group key");
-            assert_eq!(row[1], Value::UInt64(1), "count");
+            assert_eq!(row[1], Value::Int64(1), "count");
             assert_eq!(
                 row[2],
                 Value::Utf8(id.to_string()),
@@ -6847,7 +6847,7 @@ mod tests {
             &provider,
         );
         if let Some(first) = total.first() {
-            assert_eq!(first[0], Value::UInt64(300_000), "distinct group count");
+            assert_eq!(first[0], Value::Int64(300_000), "distinct group count");
         }
     }
 
@@ -6915,7 +6915,7 @@ mod tests {
         for (offset, row) in rows.iter().enumerate() {
             let bucket = i64::try_from(offset).expect("bucket");
             assert_eq!(row[0], Value::Int64(bucket), "group key");
-            assert_eq!(row[1], Value::UInt64(300), "count");
+            assert_eq!(row[1], Value::Int64(300), "count");
             let bucket_sum = Value::Utf8((bucket * 300).to_string());
             assert_eq!(row[2], bucket_sum, "integer sums stay exact");
             // Bucket b holds ids {b, 1000+b, ..., 299000+b}, except bucket 0
@@ -7000,8 +7000,8 @@ mod tests {
         };
         // 500 rows of amount=2 plus 250 odd rows of amount=4 (evens NULL).
         let expect_settled = |row: &[Value]| {
-            assert_eq!(row[0], Value::UInt64(1000), "COUNT(id)");
-            assert_eq!(row[1], Value::UInt64(750), "COUNT(amount)");
+            assert_eq!(row[0], Value::Int64(1000), "COUNT(id)");
+            assert_eq!(row[1], Value::Int64(750), "COUNT(amount)");
             assert_eq!(row[2], Value::Utf8("2000".to_owned()), "SUM(amount)");
             assert_eq!(row[3], Value::Int64(2), "MIN(amount)");
             assert_eq!(row[4], Value::Int64(4), "MAX(amount)");
@@ -7042,8 +7042,8 @@ mod tests {
             crate::execution::sma_fold_hits() > hits_before,
             "insert-only ingest must keep folding"
         );
-        assert_eq!(during_ingest[0], Value::UInt64(1001));
-        assert_eq!(during_ingest[1], Value::UInt64(751));
+        assert_eq!(during_ingest[0], Value::Int64(1001));
+        assert_eq!(during_ingest[1], Value::Int64(751));
         assert_eq!(during_ingest[2], Value::Utf8("2010".to_owned()));
         assert_eq!(during_ingest[4], Value::Int64(10), "MAX sees the new row");
         assert_eq!(during_ingest[5], Value::Utf8("1002.00".to_owned()));
@@ -7060,7 +7060,7 @@ mod tests {
             hits_before,
             "overlapping memtable keys must decline the fold"
         );
-        assert_eq!(overlaid[0], Value::UInt64(1001), "count unchanged");
+        assert_eq!(overlaid[0], Value::Int64(1001), "count unchanged");
         assert_eq!(
             overlaid[2],
             Value::Utf8("2108".to_owned()),
@@ -7158,11 +7158,11 @@ mod tests {
         // The counters are process-wide and other tests share the process,
         // so each side of the pair is a lower bound.
         let before = crate::settled_memo_stats();
-        assert_eq!(count(&table, &catalog), Value::UInt64(1000));
+        assert_eq!(count(&table, &catalog), Value::Int64(1000));
         let stored = crate::settled_memo_stats();
         assert!(stored.stores > before.stores, "{before:?} -> {stored:?}");
         assert!(stored.misses > before.misses, "{before:?} -> {stored:?}");
-        assert_eq!(count(&table, &catalog), Value::UInt64(1000));
+        assert_eq!(count(&table, &catalog), Value::Int64(1000));
         let replayed = crate::settled_memo_stats();
         assert!(replayed.hits > stored.hits, "{stored:?} -> {replayed:?}");
         // A new segment bumps the manifest generation: stale memo entries
@@ -7170,14 +7170,14 @@ mod tests {
         table
             .bulk_ingest_snapshot((1001..=1010).map(|key| row(key, "v")).collect())
             .expect("second segment");
-        assert_eq!(count(&table, &catalog), Value::UInt64(1010));
+        assert_eq!(count(&table, &catalog), Value::Int64(1010));
         // Insert-only memtable rows above the segment key space: the memo
         // result merges with the delta (COUNT is finished-mergeable), so
         // answers stay exact DURING ingest.
         table.ingest_cdc(vec![row(1011, "v")]).expect("cdc ingest");
-        assert_eq!(count(&table, &catalog), Value::UInt64(1011));
+        assert_eq!(count(&table, &catalog), Value::Int64(1011));
         table.ingest_cdc(vec![row(1012, "v")]).expect("cdc ingest");
-        assert_eq!(count(&table, &catalog), Value::UInt64(1012));
+        assert_eq!(count(&table, &catalog), Value::Int64(1012));
         // Filtered aggregates memoize under their own key: same generation,
         // different predicate, different entry — and both stay exact.
         let filtered = |table: &TableStore, catalog: &CatalogSnapshot| {
@@ -7191,16 +7191,16 @@ mod tests {
             )[0][0]
                 .clone()
         };
-        assert_eq!(filtered(&table, &catalog), Value::UInt64(512));
-        assert_eq!(filtered(&table, &catalog), Value::UInt64(512));
-        assert_eq!(count(&table, &catalog), Value::UInt64(1012));
+        assert_eq!(filtered(&table, &catalog), Value::Int64(512));
+        assert_eq!(filtered(&table, &catalog), Value::Int64(512));
+        assert_eq!(count(&table, &catalog), Value::Int64(1012));
         // An update of an EXISTING key overlaps the segment key space: the
         // delta merge must refuse and the full scan stays exact (the row
         // count is unchanged — key 5 is replaced, not added).
         table
             .ingest_cdc(vec![row(5, "updated")])
             .expect("cdc update");
-        assert_eq!(count(&table, &catalog), Value::UInt64(1012));
+        assert_eq!(count(&table, &catalog), Value::Int64(1012));
     }
 
     #[test]
@@ -7295,13 +7295,13 @@ mod tests {
             )
         };
         // Cold, then memoized: identical exact rows.
-        assert_eq!(joined(&orders, &users)[0][1], Value::UInt64(100));
-        assert_eq!(joined(&orders, &users)[0][1], Value::UInt64(100));
+        assert_eq!(joined(&orders, &users)[0][1], Value::Int64(100));
+        assert_eq!(joined(&orders, &users)[0][1], Value::Int64(100));
         // Growing the LEFT table changes its generation: fresh exact result.
         orders
             .bulk_ingest_snapshot((101..=110).map(|id| order_row(id, 1)).collect())
             .expect("orders growth");
-        assert_eq!(joined(&orders, &users)[0][1], Value::UInt64(110));
+        assert_eq!(joined(&orders, &users)[0][1], Value::Int64(110));
         // Growing the RIGHT table changes its generation: user 5 arrives
         // with a new region, and rows for it appear only after the change.
         assert_eq!(joined(&orders, &users).len(), 1);
@@ -7363,10 +7363,10 @@ mod tests {
             vec![
                 vec![
                     Value::Utf8("a-label-well-past-inline".into()),
-                    Value::UInt64(2000)
+                    Value::Int64(2000)
                 ],
-                vec![Value::Utf8("alpha".into()), Value::UInt64(2000)],
-                vec![Value::Utf8("beta".into()), Value::UInt64(2000)],
+                vec![Value::Utf8("alpha".into()), Value::Int64(2000)],
+                vec![Value::Utf8("beta".into()), Value::Int64(2000)],
             ]
         );
         assert_eq!(
@@ -7376,7 +7376,7 @@ mod tests {
                 &provider,
                 64 * 1024 * 1024,
             ),
-            [Value::UInt64(2000)]
+            [Value::Int64(2000)]
         );
         // Row-shaped output through the dictionary path.
         assert_eq!(

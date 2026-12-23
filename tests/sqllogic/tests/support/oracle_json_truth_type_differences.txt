@@ -4,40 +4,19 @@
 #   which a WHERE reads as JSON truth as MySQL does (text would not).
 # - NULLIF of a JSON constant not written as a literal (CAST(CAST(x AS DECIMAL) AS JSON),
 #   JSON_EXTRACT of a document) beside a BIGINT: MySQL types the stored integer, Pintail JSON.
-# - COUNT: Pintail types it BIGINT UNSIGNED, MySQL BIGINT.
-#   A union of COUNT with a signed integer column follows it: DECIMAL where MySQL has BIGINT.
 000abd7f3a13d0c5 review: constants, derived table
-096ec045de61aadc review: grouped derived
 09ed97a4685b977c review: constants, select list
-1951a495e93c8a4e review: grouped derived
-2323b761d409331d review: grouped derived
-28a880a3ab684e77 review: grouped derived
-2e6c98227bcf402b review: grouped derived
 378e365b5bb0ee64 review: constants, select list
 58bbc424bc546647 review: constants, select list
 673b1b8cbe3aa938 review: constants, select list
 675db0ab827caa01 column: union
-6a8a0e47eaed33ee review: grouped derived
-6fec1f37165ecece review: statements
-7d8ca4053de98451 review: grouped derived
 81fafd9730d6292a review: constants, select list
-8e7d5d77aa976000 review: grouped derived
-90ae2f5f3c010f0b review: grouped derived
-950e59d6ade8cb4f review: grouped derived
-977d8afd552d1200 review: grouped derived
-9b3e54b115a9f328 review: grouped derived
-a91bc91043e892ea review: grouped derived
-bb196a487eecdebe review: grouped derived
-c20eb2eb6b241b76 review: grouped derived
 ce24504770412204 review: constants, derived table
 d01ba036567460af column: cte
 d0bd345d5601f4ef column: derived table
 d24d4ffbf427f09a review: constants, derived table
-d60ee9c440c7fdf5 review: grouped derived
-d6a552e502156507 review: grouped derived
 d7d99b9d5180434a review: constants, derived table
 e0607e5aac8d29dc review: constants, derived table
 e0a27de0636c5853 review: constants, select list
-e6db0cecaedcbce8 review: grouped derived
 e9daef539351cb73 review: constants, derived table
 f4c4319a59183c44 column: select list

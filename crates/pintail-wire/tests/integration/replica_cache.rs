@@ -73,8 +73,8 @@ fn count(engine: &ReplicaEngine, table: &str) -> u64 {
         .execute("db-local", &format!("SELECT COUNT(*) FROM {table}"), 10)
         .expect("count");
     match output.rows[0][0] {
-        pintail_types::Value::UInt64(count) => count,
-        ref other => panic!("COUNT(*) is not an unsigned integer: {other:?}"),
+        pintail_types::Value::Int64(count) => count.cast_unsigned(),
+        ref other => panic!("COUNT(*) is not a signed integer: {other:?}"),
     }
 }
 

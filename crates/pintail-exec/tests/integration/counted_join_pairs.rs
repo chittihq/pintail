@@ -210,7 +210,7 @@ fn many_rows_per_key_are_counted_by_key() {
     for (sql, expected) in cases {
         let (answer, counters) = run(sql);
         assert_eq!(answer.len(), 1, "{sql}");
-        assert_eq!(answer[0][0], Value::UInt64(expected), "{sql}");
+        assert_eq!(answer[0][0], Value::Int64(expected.cast_signed()), "{sql}");
         assert_eq!(counters.join_pairs_counted, expected, "{sql}");
     }
 }
@@ -237,7 +237,7 @@ fn an_inequality_is_counted_without_its_pairs() {
     // `<>` over a key, and over text with NULLs: a NULL pairs with nothing.
     let unequal_ids = ROWS * (ROWS - 1);
     let (answer, counters) = run("SELECT COUNT(*) FROM readings a JOIN readings b ON a.id <> b.id");
-    assert_eq!(answer, vec![vec![Value::UInt64(unequal_ids)]]);
+    assert_eq!(answer, vec![vec![Value::Int64(unequal_ids.cast_signed())]]);
     assert_eq!(counters.join_pairs_counted, unequal_ids);
 
     let zones =
@@ -255,7 +255,10 @@ fn an_inequality_is_counted_without_its_pairs() {
         .count() as u64;
     assert_eq!(
         answer,
-        vec![vec![Value::UInt64(unequal_zones), Value::UInt64(with_slot)]]
+        vec![vec![
+            Value::Int64(unequal_zones.cast_signed()),
+            Value::Int64(with_slot.cast_signed())
+        ]]
     );
     assert_eq!(counters.join_pairs_counted, unequal_zones);
 }
@@ -273,9 +276,11 @@ fn a_range_is_counted_per_left_row() {
         .map(|(left, right)| {
             vec![
                 Value::UInt64(left.id),
-                Value::UInt64(right.len() as u64),
-                Value::UInt64(right.len() as u64),
-                Value::UInt64(right.iter().filter(|row| row.zone.is_some()).count() as u64),
+                Value::Int64((right.len() as u64).cast_signed()),
+                Value::Int64((right.len() as u64).cast_signed()),
+                Value::Int64(
+                    (right.iter().filter(|row| row.zone.is_some()).count() as u64).cast_signed(),
+                ),
             ]
         })
         .collect::<Vec<_>>();
@@ -302,9 +307,11 @@ fn a_range_is_counted_per_left_row() {
         .map(|(left, right)| {
             vec![
                 Value::UInt64(left.id),
-                Value::UInt64(right.len() as u64),
-                Value::UInt64(right.len().max(1) as u64),
-                Value::UInt64(right.iter().filter(|row| row.slot.is_some()).count() as u64),
+                Value::Int64((right.len() as u64).cast_signed()),
+                Value::Int64((right.len().max(1) as u64).cast_signed()),
+                Value::Int64(
+                    (right.iter().filter(|row| row.slot.is_some()).count() as u64).cast_signed(),
+                ),
             ]
         })
         .collect::<Vec<_>>();
@@ -367,9 +374,12 @@ fn an_equality_grouped_by_its_left_side_is_counted_per_left_row() {
             .map(|(left, right)| {
                 vec![
                     Value::UInt64(left.id),
-                    Value::UInt64(right.len() as u64),
-                    Value::UInt64(right.len().max(1) as u64),
-                    Value::UInt64(right.iter().filter(|row| row.zone.is_some()).count() as u64),
+                    Value::Int64((right.len() as u64).cast_signed()),
+                    Value::Int64((right.len().max(1) as u64).cast_signed()),
+                    Value::Int64(
+                        (right.iter().filter(|row| row.zone.is_some()).count() as u64)
+                            .cast_signed(),
+                    ),
                 ]
             })
             .collect::<Vec<_>>();
@@ -405,7 +415,11 @@ fn few_rows_per_key_keep_the_join() {
     ];
     for (sql, expected) in cases {
         let (answer, counters) = run(sql);
-        assert_eq!(answer, vec![vec![Value::UInt64(expected)]], "{sql}");
+        assert_eq!(
+            answer,
+            vec![vec![Value::Int64(expected.cast_signed())]],
+            "{sql}"
+        );
         assert_eq!(counters.join_pairs_counted, 0, "{sql}");
     }
 }
@@ -426,10 +440,12 @@ fn an_unpaired_left_row_counts_what_its_null_side_gives() {
             let pairs = right.len() as u64;
             vec![
                 Value::UInt64(left.id),
-                Value::UInt64(pairs),
-                Value::UInt64(pairs.max(1)),
-                Value::UInt64(pairs.max(1)),
-                Value::UInt64(right.iter().filter(|row| row.zone.is_some()).count() as u64),
+                Value::Int64(pairs.cast_signed()),
+                Value::Int64((pairs.max(1)).cast_signed()),
+                Value::Int64((pairs.max(1)).cast_signed()),
+                Value::Int64(
+                    (right.iter().filter(|row| row.zone.is_some()).count() as u64).cast_signed(),
+                ),
             ]
         })
         .collect::<Vec<_>>();
@@ -458,9 +474,9 @@ fn an_unpaired_left_row_counts_what_its_null_side_gives() {
     assert_eq!(
         answer,
         vec![vec![
-            Value::UInt64(rows),
-            Value::UInt64(pairs),
-            Value::UInt64(rows)
+            Value::Int64(rows.cast_signed()),
+            Value::Int64(pairs.cast_signed()),
+            Value::Int64(rows.cast_signed())
         ]],
         "{sql}"
     );
@@ -480,7 +496,7 @@ fn a_volatile_expression_keeps_the_join() {
     let (answer, counters) = run("SELECT COUNT(*) FROM readings a JOIN readings b \
          ON b.id < a.id AND a.pair < 20 GROUP BY UUID_SHORT()");
     assert_eq!(answer.len() as u64, pairs);
-    assert!(answer.iter().all(|row| row == &[Value::UInt64(1)]));
+    assert!(answer.iter().all(|row| row == &[Value::Int64(1)]));
     assert_eq!(counters.join_pairs_counted, 0);
 
     // The same of a counted expression, evaluated once per pair.
@@ -488,13 +504,13 @@ fn a_volatile_expression_keeps_the_join() {
         "SELECT COUNT(IF(RAND() < 2, b.id, NULL)) FROM readings a JOIN readings b \
          ON b.id < a.id AND a.pair < 20",
     );
-    assert_eq!(answer, vec![vec![Value::UInt64(pairs)]]);
+    assert_eq!(answer, vec![vec![Value::Int64(pairs.cast_signed())]]);
     assert_eq!(counters.join_pairs_counted, 0);
 
     // Without the volatile call the same join is counted.
     let (answer, counters) = run("SELECT COUNT(b.id) FROM readings a JOIN readings b \
          ON b.id < a.id AND a.pair < 20");
-    assert_eq!(answer, vec![vec![Value::UInt64(pairs)]]);
+    assert_eq!(answer, vec![vec![Value::Int64(pairs.cast_signed())]]);
     assert_eq!(counters.join_pairs_counted, pairs);
 }
 
@@ -510,7 +526,7 @@ fn a_counted_expression_that_fails_on_an_unpaired_row_keeps_the_join() {
         "SELECT COUNT(*), COUNT(JSON_EXTRACT(b.zone, '$')) FROM readings a JOIN readings b \
          ON b.id < a.id AND a.pair = 0",
     );
-    assert_eq!(answer, vec![vec![Value::UInt64(1), Value::UInt64(0)]]);
+    assert_eq!(answer, vec![vec![Value::Int64(1), Value::Int64(0)]]);
     assert_eq!(counters.join_pairs_counted, 0);
 }
 
@@ -518,7 +534,7 @@ fn a_counted_expression_that_fails_on_an_unpaired_row_keeps_the_join() {
 /// of them, so the right side holds two rows per key.
 fn pairs_by_id() -> Vec<Vec<Value>> {
     (0..ROWS)
-        .map(|id| vec![Value::UInt64(id), Value::UInt64(2)])
+        .map(|id| vec![Value::UInt64(id), Value::Int64(2)])
         .collect()
 }
 
@@ -543,7 +559,7 @@ fn few_rows_per_key_are_given_up_early() {
              ON a.pair = b.pair WHERE a.id IN (2, 8) GROUP BY a.id ORDER BY a.id"
         );
         let (answer, counters) = run(&sql);
-        let two = [2, 8].map(|id| vec![Value::UInt64(id), Value::UInt64(2)]);
+        let two = [2, 8].map(|id| vec![Value::UInt64(id), Value::Int64(2)]);
         assert_eq!(answer, two, "{sql}");
         assert_eq!(counters.join_pairs_counted, 4, "{sql}");
         assert_eq!(counters.counted_join_right_rows, 4, "{sql}");
@@ -613,7 +629,13 @@ fn the_right_side_is_read_through_a_small_left_sides_keys() {
                 .filter_map(|left| {
                     let count = rows.iter().filter(|right| pairs_up(left, right)).count() as u64;
                     let all = if kind == "LEFT" { count.max(1) } else { count };
-                    (all > 0).then(|| [left.id, count, all].map(Value::UInt64).to_vec())
+                    (all > 0).then(|| {
+                        vec![
+                            Value::UInt64(left.id),
+                            Value::Int64(count.cast_signed()),
+                            Value::Int64(all.cast_signed()),
+                        ]
+                    })
                 })
                 .collect::<Vec<_>>();
             let (answer, counters) = run(&sql);
@@ -639,7 +661,7 @@ fn the_right_side_is_read_through_a_small_left_sides_keys() {
         );
         let (answer, counters) = run(&sql);
         assert_eq!(answer.len(), answers, "{sql}");
-        assert!(answer.iter().all(|row| row[1] == Value::UInt64(0)), "{sql}");
+        assert!(answer.iter().all(|row| row[1] == Value::Int64(0)), "{sql}");
         assert_eq!(counters.counted_join_right_rows, 0, "{sql}");
         assert_eq!(counters.counted_join_declined_rows, 0, "{sql}");
     }
@@ -733,12 +755,7 @@ fn a_side_that_assigns_a_variable_is_read_once() {
          GROUP BY a.id ORDER BY a.id"
     );
     let expected = (0..ROWS)
-        .map(|id| {
-            vec![
-                Value::UInt64(id),
-                Value::UInt64(if id < 10 { 2 } else { 0 }),
-            ]
-        })
+        .map(|id| vec![Value::UInt64(id), Value::Int64(if id < 10 { 2 } else { 0 })])
         .collect::<Vec<_>>();
     assert_eq!(counts(&sql), expected, "{sql}");
 
@@ -1187,7 +1204,7 @@ fn changed_rows_and_extreme_keys_are_read_through() {
             .iter()
             .map(|a| {
                 let count = now.iter().filter(|b| pairs_up(a, b)).count() as u64;
-                vec![Value::UInt64(a.id), Value::UInt64(count)]
+                vec![Value::UInt64(a.id), Value::Int64(count.cast_signed())]
             })
             .collect::<Vec<_>>();
         assert_eq!(answer.expect("runs"), expected, "{sql}");
@@ -1293,7 +1310,7 @@ fn a_large_table_is_looked_at_by_its_key_alone() {
         }
         let expected = counts
             .into_iter()
-            .map(|(id, count)| vec![Value::UInt64(id), Value::UInt64(count)])
+            .map(|(id, count)| vec![Value::UInt64(id), Value::Int64(count.cast_signed())])
             .collect::<Vec<_>>();
         assert_eq!(answer.expect("runs"), expected, "{filter}");
         // A look would be dropped here for the rows it finds, or have left

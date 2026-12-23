@@ -127,7 +127,7 @@ fn a_selective_datetime_range_prunes_most_of_a_chronological_table() {
             .count(),
     )
     .expect("count");
-    assert_eq!(rows[0][0], Value::UInt64(expected));
+    assert_eq!(rows[0][0], Value::Int64(expected.cast_signed()));
     assert!(
         stats.segments_pruned + stats.blocks_pruned > 0,
         "a selective range over chronological segments must skip storage; \
@@ -152,5 +152,5 @@ fn an_unselective_range_prunes_nothing_and_stays_exact() {
         &table,
         "SELECT COUNT(*) FROM activity WHERE created_at >= '2026-01-01 00:00:00'",
     );
-    assert_eq!(rows[0][0], Value::UInt64(BATCH * BATCHES));
+    assert_eq!(rows[0][0], Value::Int64((BATCH * BATCHES).cast_signed()));
 }

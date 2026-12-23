@@ -333,7 +333,7 @@ fn counts_sums_and_averages_match_the_general_operators() {
         .collect();
     let expected: Vec<String> = expected
         .iter()
-        .map(|(zone, (rows, valid))| format!("{zone}|UInt64({rows})|UInt64({valid})"))
+        .map(|(zone, (rows, valid))| format!("{zone}|Int64({rows})|Int64({valid})"))
         .collect();
     assert_eq!(counts, expected);
 }
@@ -374,7 +374,7 @@ fn a_repeated_build_key_folds_every_matching_row() {
         .collect();
     let expected: Vec<String> = expected
         .iter()
-        .map(|(zone, rows)| format!("{zone}|UInt64({rows})"))
+        .map(|(zone, rows)| format!("{zone}|Int64({rows})"))
         .collect();
     assert_eq!(counts, expected);
     // The general join, without an aggregate to fuse into.
@@ -467,7 +467,7 @@ fn a_left_join_folds_unmatched_rows_into_the_null_group() {
         })
         .count();
     assert!(
-        rows[0].starts_with(&format!("Null|UInt64({unmatched})|")),
+        rows[0].starts_with(&format!("Null|Int64({unmatched})|")),
         "{rows:?}"
     );
 }
@@ -548,7 +548,7 @@ fn semi_and_anti_joins_count_what_the_keys_say() {
         ),
     ] {
         let (rows, _) = fixture.run(sql);
-        assert_eq!(rows, vec![format!("UInt64({expected})")], "{sql}");
+        assert_eq!(rows, vec![format!("Int64({expected})")], "{sql}");
     }
 }
 

@@ -141,17 +141,17 @@ fn a_binary_collation_keeps_case_apart_and_a_folding_one_merges_it() {
     assert_eq!(
         binary,
         vec![
-            vec!["A".to_owned(), "UInt64(1)".to_owned()],
-            vec!["B".to_owned(), "UInt64(2)".to_owned()],
-            vec!["a".to_owned(), "UInt64(2)".to_owned()],
-            vec!["b".to_owned(), "UInt64(1)".to_owned()],
+            vec!["A".to_owned(), "Int64(1)".to_owned()],
+            vec!["B".to_owned(), "Int64(2)".to_owned()],
+            vec!["a".to_owned(), "Int64(2)".to_owned()],
+            vec!["b".to_owned(), "Int64(1)".to_owned()],
         ]
     );
     let (folded, _) = fixture.run("SELECT COUNT(*) FROM (SELECT name FROM items GROUP BY name) t");
-    assert_eq!(folded, vec![vec!["UInt64(2)".to_owned()]]);
+    assert_eq!(folded, vec![vec!["Int64(2)".to_owned()]]);
     let (pairs, _) =
         fixture.run("SELECT COUNT(*) FROM (SELECT code, grp FROM items GROUP BY code, grp) t");
-    assert_eq!(pairs, vec![vec!["UInt64(4)".to_owned()]]);
+    assert_eq!(pairs, vec![vec!["Int64(4)".to_owned()]]);
 }
 
 #[test]
@@ -168,12 +168,12 @@ fn accent_and_case_variants_share_a_group_across_many_groups() {
         (name, format!("c{}", id % 3), i64::from(id % 7))
     }));
     let (groups, _) = fixture.run("SELECT COUNT(*) FROM (SELECT name FROM items GROUP BY name) t");
-    assert_eq!(groups, vec![vec!["UInt64(5000)".to_owned()]]);
+    assert_eq!(groups, vec![vec!["Int64(5000)".to_owned()]]);
     let (pairs, _) =
         fixture.run("SELECT COUNT(*) FROM (SELECT name, grp FROM items GROUP BY name, grp) t");
     // name-N appears with grp values id % 7 for ids congruent to N mod 5000;
     // 5000 and 7 are coprime, so each name meets all seven.
-    assert_eq!(pairs, vec![vec!["UInt64(35000)".to_owned()]]);
+    assert_eq!(pairs, vec![vec!["Int64(35000)".to_owned()]]);
 }
 
 #[test]

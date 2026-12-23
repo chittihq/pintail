@@ -467,7 +467,7 @@ impl Fixture {
                 .map(|(hub, (count, seq))| {
                     vec![
                         hub.map_or(Value::Null, Value::UInt64),
-                        Value::UInt64(*count),
+                        Value::Int64(count.cast_signed()),
                         Value::UInt64(*seq),
                     ]
                 })
@@ -573,7 +573,7 @@ impl Fixture {
             &format!(
                 "SELECT COUNT(*) FROM parcels WHERE parcel_ref IN ('{other}', '{spelled}', 'none')"
             ),
-            vec![vec![Value::UInt64(listed as u64)]],
+            vec![vec![Value::Int64((listed as u64).cast_signed())]],
         );
         if fresh {
             assert!(

@@ -212,8 +212,8 @@ fn a_small_probe_side_filters_the_build_and_every_join_kind_answers_exactly() {
     assert_eq!(
         rows,
         vec![vec![
-            Value::UInt64(matched_rows + unmatched),
-            Value::UInt64(matched_rows),
+            Value::Int64((matched_rows + unmatched).cast_signed()),
+            Value::Int64(matched_rows.cast_signed()),
             sum.clone()
         ]]
     );
@@ -226,7 +226,10 @@ fn a_small_probe_side_filters_the_build_and_every_join_kind_answers_exactly() {
          WHERE d.grp = 3",
         TIGHT,
     );
-    assert_eq!(rows, vec![vec![Value::UInt64(matched_rows), sum]]);
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(matched_rows.cast_signed()), sum]]
+    );
     assert_eq!(metrics.files, 0);
 
     // Semi and anti joins keep or drop probe rows by whether a match exists.
@@ -235,13 +238,16 @@ fn a_small_probe_side_filters_the_build_and_every_join_kind_answers_exactly() {
          AND EXISTS (SELECT 1 FROM fact f WHERE f.dim_id = d.id)",
         TIGHT,
     );
-    assert_eq!(rows, vec![vec![Value::UInt64(dims_with_facts)]]);
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(dims_with_facts.cast_signed())]]
+    );
     let (rows, _) = fixture.run(
         "SELECT COUNT(*) FROM dim d WHERE d.grp = 3 \
          AND NOT EXISTS (SELECT 1 FROM fact f WHERE f.dim_id = d.id)",
         TIGHT,
     );
-    assert_eq!(rows, vec![vec![Value::UInt64(unmatched)]]);
+    assert_eq!(rows, vec![vec![Value::Int64(unmatched.cast_signed())]]);
 
     // A residual ON predicate and a probe-side NULL-free key still agree
     // with the plain arithmetic.
@@ -256,7 +262,7 @@ fn a_small_probe_side_filters_the_build_and_every_join_kind_answers_exactly() {
          WHERE d.grp = 3",
         TIGHT,
     );
-    assert_eq!(rows, vec![vec![Value::UInt64(positive)]]);
+    assert_eq!(rows, vec![vec![Value::Int64(positive.cast_signed())]]);
 }
 
 #[test]
@@ -275,7 +281,10 @@ fn a_probe_side_past_the_read_ahead_takes_the_whole_build() {
         .count() as u64;
     assert_eq!(
         rows,
-        vec![vec![Value::UInt64(FACTS), Value::UInt64(matched)]]
+        vec![vec![
+            Value::Int64(FACTS.cast_signed()),
+            Value::Int64(matched.cast_signed())
+        ]]
     );
 
     // And the control for the tight ceiling: with the dimensions on the
@@ -291,7 +300,10 @@ fn a_probe_side_past_the_read_ahead_takes_the_whole_build() {
             (count + 1, sum + fact_amount(fact))
         });
     let all_sum = Value::Utf8(all_sum.to_string());
-    assert_eq!(rows, vec![vec![Value::UInt64(all_matched), all_sum]]);
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(all_matched.cast_signed()), all_sum]]
+    );
     // Every dimension is a small probe side, so the build is the facts
     // that reference one: two thirds of them. The facts are still in the
     // memtable, and the side index's key set leaves out the third that
@@ -309,7 +321,10 @@ fn a_probe_side_past_the_read_ahead_takes_the_whole_build() {
     );
     let every_sum: i64 = (1..=FACTS).map(fact_amount).sum();
     let every_sum = Value::Utf8(every_sum.to_string());
-    assert_eq!(rows, vec![vec![Value::UInt64(FACTS), every_sum]]);
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(FACTS.cast_signed()), every_sum]]
+    );
     assert!(
         metrics.files > 0,
         "an unfiltered build of every fact must spill at this ceiling"
@@ -335,8 +350,8 @@ fn a_probe_side_that_is_a_join_filters_the_build_by_the_rows_it_holds() {
     assert_eq!(
         rows,
         vec![vec![
-            Value::UInt64(matched_rows + unmatched),
-            Value::UInt64(matched_rows),
+            Value::Int64((matched_rows + unmatched).cast_signed()),
+            Value::Int64(matched_rows.cast_signed()),
             sum.clone()
         ]]
     );
@@ -347,7 +362,10 @@ fn a_probe_side_that_is_a_join_filters_the_build_by_the_rows_it_holds() {
          JOIN fact f ON f.dim_id = d2.id WHERE d.grp = 3",
         TIGHT,
     );
-    assert_eq!(rows, vec![vec![Value::UInt64(matched_rows), sum]]);
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(matched_rows.cast_signed()), sum]]
+    );
     assert_eq!(metrics.files, 0);
 
     // A joined probe with nothing in it leaves nothing to build.
@@ -356,7 +374,7 @@ fn a_probe_side_that_is_a_join_filters_the_build_by_the_rows_it_holds() {
          LEFT JOIN fact f ON f.dim_id = d.id WHERE d.grp = 99",
         TIGHT,
     );
-    assert_eq!(rows, vec![vec![Value::UInt64(0), Value::UInt64(0)]]);
+    assert_eq!(rows, vec![vec![Value::Int64(0), Value::Int64(0)]]);
     assert_eq!(metrics.files, 0);
 
     // Every dimension joined to itself is a probe side the read-ahead
@@ -379,8 +397,8 @@ fn a_probe_side_that_is_a_join_filters_the_build_by_the_rows_it_holds() {
     assert_eq!(
         rows,
         vec![vec![
-            Value::UInt64(all_matched + unmatched_dims),
-            Value::UInt64(all_matched)
+            Value::Int64((all_matched + unmatched_dims).cast_signed()),
+            Value::Int64(all_matched.cast_signed())
         ]]
     );
 }
@@ -422,7 +440,10 @@ fn an_on_clause_conjunct_of_one_input_filters_it_in_its_scan() {
     );
     assert_eq!(
         rows,
-        vec![vec![Value::UInt64(count), Value::Utf8(sum.to_string())]]
+        vec![vec![
+            Value::Int64(count.cast_signed()),
+            Value::Utf8(sum.to_string())
+        ]]
     );
 
     let dims_in_group = (1..=DIMS).filter(|id| id % 40 == 3).count() as u64;
@@ -440,8 +461,8 @@ fn an_on_clause_conjunct_of_one_input_filters_it_in_its_scan() {
     assert_eq!(
         rows,
         vec![vec![
-            Value::UInt64(count + dims_in_group - dims_matched),
-            Value::UInt64(count)
+            Value::Int64((count + dims_in_group - dims_matched).cast_signed()),
+            Value::Int64(count.cast_signed())
         ]]
     );
 }

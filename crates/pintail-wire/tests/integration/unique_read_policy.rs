@@ -211,14 +211,14 @@ fn a_cdc_table_with_a_secondary_unique_key_streams_under_the_ceiling() {
     let engine = replica.engine(Some(CEILING));
     assert_eq!(
         scalar(&engine, "SELECT COUNT(DISTINCT template) FROM reports"),
-        Ok(Value::UInt64(40))
+        Ok(Value::Int64(40))
     );
     assert_eq!(
         scalar(
             &engine,
             "SELECT COUNT(*) FROM reports WHERE template = 'template_07'"
         ),
-        Ok(Value::UInt64(1500))
+        Ok(Value::Int64(1500))
     );
 }
 
@@ -231,7 +231,7 @@ fn a_polling_table_still_hides_the_older_side_of_a_collision() {
             &roomy,
             "SELECT COUNT(*) FROM reports WHERE message_id = 'm1'"
         ),
-        Ok(Value::UInt64(1)),
+        Ok(Value::Int64(1)),
         "the reused message id resolves to its newer row"
     );
     assert_eq!(
@@ -249,6 +249,6 @@ fn a_cdc_table_flagged_for_reconciliation_keeps_the_policy() {
             &roomy,
             "SELECT COUNT(*) FROM reports WHERE message_id = 'm1'"
         ),
-        Ok(Value::UInt64(1))
+        Ok(Value::Int64(1))
     );
 }

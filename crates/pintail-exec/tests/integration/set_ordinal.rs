@@ -98,6 +98,7 @@ fn run(sql: &str) -> Vec<Vec<String>> {
                         Some(Value::Null) | None => "NULL".to_owned(),
                         Some(Value::Utf8(text) | Value::Enum { label: text, .. }) => text.clone(),
                         Some(Value::UInt64(number)) => number.to_string(),
+                        Some(Value::Int64(number)) => number.to_string(),
                         Some(other) => format!("{other:?}"),
                     })
                     .collect::<Vec<_>>(),
@@ -291,6 +292,7 @@ fn run_mixed(sql: &str) -> Vec<Vec<String>> {
                         Some(Value::Null) | None => "NULL".to_owned(),
                         Some(Value::Utf8(text) | Value::Enum { label: text, .. }) => text.clone(),
                         Some(Value::UInt64(number)) => number.to_string(),
+                        Some(Value::Int64(number)) => number.to_string(),
                         Some(other) => format!("{other:?}"),
                     })
                     .collect::<Vec<_>>(),

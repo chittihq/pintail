@@ -204,8 +204,8 @@ fn a_few_parents_join_exactly_the_children_they_have() {
     assert_eq!(
         fixture.run(LEFT_JOIN),
         vec![vec![
-            Value::UInt64(count),
-            Value::UInt64(count),
+            Value::Int64(count.cast_signed()),
+            Value::Int64(count.cast_signed()),
             Value::Utf8(sum.to_string()),
             Value::Utf8(note.clone())
         ]]
@@ -215,7 +215,10 @@ fn a_few_parents_join_exactly_the_children_they_have() {
             "SELECT COUNT(*), SUM(c.amount) FROM parent p JOIN child c ON c.parent_id = p.id \
              WHERE p.id IN (7, 500, 993)"
         ),
-        vec![vec![Value::UInt64(count), Value::Utf8(sum.to_string())]]
+        vec![vec![
+            Value::Int64(count.cast_signed()),
+            Value::Utf8(sum.to_string())
+        ]]
     );
     // The child scan's own tests, left to the Filters above once the join's
     // keys have chosen a few rows, still decide which of those rows stay.
@@ -234,8 +237,8 @@ fn a_few_parents_join_exactly_the_children_they_have() {
              WHERE p.id IN (7, 500, 993)"
         ),
         vec![vec![
-            Value::UInt64(kept.len() as u64),
-            Value::UInt64(kept.len() as u64),
+            Value::Int64((kept.len() as u64).cast_signed()),
+            Value::Int64((kept.len() as u64).cast_signed()),
             Value::Utf8(kept_sum.to_string())
         ]]
     );
@@ -245,7 +248,7 @@ fn a_few_parents_join_exactly_the_children_they_have() {
         "SELECT COUNT(*), COUNT(c.id) FROM parent p LEFT JOIN child c \
          ON c.parent_id = p.id + 5000 WHERE p.id IN (7, 500)",
     );
-    assert_eq!(childless, vec![vec![Value::UInt64(2), Value::UInt64(0)]]);
+    assert_eq!(childless, vec![vec![Value::Int64(2), Value::Int64(0)]]);
 }
 
 #[test]

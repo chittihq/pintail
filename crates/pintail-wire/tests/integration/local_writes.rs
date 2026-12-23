@@ -112,7 +112,7 @@ fn a_local_database_creates_inserts_and_reads_back() {
     assert_eq!(run(&fixture, "SELECT id FROM tags").unwrap().rows.len(), 1);
     assert_eq!(
         run(&fixture, "SELECT COUNT(*) FROM notes").unwrap().rows[0][0],
-        pintail_types::Value::UInt64(2),
+        pintail_types::Value::Int64(2),
         "the first table is still readable after the second was created"
     );
 }
@@ -273,7 +273,7 @@ fn a_keyless_local_table_keeps_every_row() {
 
     assert_eq!(
         run(&fixture, "SELECT COUNT(*) FROM log").unwrap().rows[0][0],
-        pintail_types::Value::UInt64(3)
+        pintail_types::Value::Int64(3)
     );
     let lines = run(&fixture, "SELECT line FROM log ORDER BY line, n").expect("select");
     assert_eq!(

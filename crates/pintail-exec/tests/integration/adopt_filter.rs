@@ -180,6 +180,8 @@ fn scan_side_selection_keeps_exactly_the_rows_each_predicate_keeps() {
             &catalog,
             "SELECT COUNT(*) FROM items WHERE label = 'basil'"
         ),
-        [Value::UInt64(u64::try_from(expected).expect("small"))]
+        [Value::Int64(
+            (u64::try_from(expected).expect("small")).cast_signed()
+        )]
     );
 }

@@ -76,6 +76,62 @@ fn unions() -> Vec<String> {
     cases
 }
 
+/// COUNT, which `MySQL` types BIGINT: a difference may be negative, and a
+/// set operation with a signed branch stays an integer.
+fn counts() -> Vec<String> {
+    let mut cases = Vec::new();
+    for count in [
+        "COUNT(*)",
+        "COUNT(i32)",
+        "COUNT(DISTINCT b)",
+        "COUNT(*) - 10",
+        "COUNT(*) * -1",
+        "-COUNT(*)",
+        "COUNT(*) DIV 2",
+        "COUNT(*) % 3",
+        "COUNT(*) + MAX(i32)",
+        "ABS(COUNT(*))",
+        "ROUND(COUNT(*))",
+        "IF(COUNT(*) > 1, COUNT(*), 0)",
+        "CASE WHEN COUNT(*) > 1 THEN COUNT(*) ELSE -1 END",
+        "IFNULL(COUNT(*), 0)",
+        "GREATEST(COUNT(*), -1)",
+        "NULLIF(COUNT(*), 0)",
+        "COUNT(*) | 1",
+        "CAST(COUNT(*) AS UNSIGNED)",
+    ] {
+        cases.push(format!("SELECT {count} FROM nums"));
+        cases.push(format!("SELECT {count} FROM nums WHERE id < 0"));
+        cases.push(format!("SELECT b, {count} FROM nums GROUP BY b"));
+        cases.push(format!(
+            "SELECT b, {count} FROM nums GROUP BY b WITH ROLLUP"
+        ));
+        cases.push(format!(
+            "SELECT x, x + 0 FROM (SELECT {count} AS x FROM nums GROUP BY b) d"
+        ));
+    }
+    for sql in [
+        "SELECT id, COUNT(*) OVER (PARTITION BY b) - 3 FROM nums",
+        "SELECT n.id, (SELECT COUNT(*) FROM nums m WHERE m.b = n.b) - 5 FROM nums n",
+        "SELECT a.b, COUNT(*) FROM nums a JOIN nums b ON a.b = b.b GROUP BY a.b",
+        "SELECT a.b, COUNT(b.i8) - 20 FROM nums a LEFT JOIN nums b ON a.b = b.b GROUP BY a.b",
+        "SELECT COUNT(*) AS x FROM nums UNION ALL SELECT 0",
+        "SELECT COUNT(*) AS x FROM nums UNION ALL SELECT i64 FROM nums",
+        "SELECT COUNT(*) AS x FROM nums UNION ALL SELECT u64 FROM nums",
+        "SELECT b, COUNT(*) AS n FROM nums GROUP BY b HAVING n - 3 < 0",
+        "SELECT SUM(n), MAX(n), AVG(n) FROM (SELECT COUNT(*) AS n FROM nums GROUP BY b) d",
+        "SELECT x, COUNT(*) FROM (SELECT i8 AS x FROM nums UNION ALL SELECT u64 FROM nums) d \
+         GROUP BY x",
+    ] {
+        cases.push(sql.to_owned());
+    }
+    cases
+}
+
 pub fn cases() -> Vec<String> {
-    mixed_signs().into_iter().chain(unions()).collect()
+    mixed_signs()
+        .into_iter()
+        .chain(unions())
+        .chain(counts())
+        .collect()
 }
