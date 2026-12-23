@@ -2319,6 +2319,17 @@ impl MetaStore {
         if taken > 0 {
             bail!("cannot rename {database_id}.{old_name}: {new_name} is already tracked");
         }
+        // A second row of the table, in other letters, that an earlier release
+        // registered beside the first. The stream opens no table whose name
+        // the source holds twice, so it is not another table's.
+        transaction
+            .execute(
+                "DELETE FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
+                   AND name != ?2 \
+                   AND EXISTS (SELECT 1 FROM tables WHERE db_id = ?1 AND name = ?2)",
+                (database_id, old_name),
+            )
+            .context("failed to remove a table's second row")?;
         let changed = transaction
             .execute(
                 "UPDATE tables SET name = ?3 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
@@ -2501,7 +2512,9 @@ impl MetaStore {
             .execute(
                 "UPDATE tables SET state = 'snapshotting', rows_synced = 0, \
                    last_error = NULL, orphaned_at = NULL, copy_complete = 0, copy_pending = 1 \
-                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                 WHERE db_id = ?1 AND name = (\
+                   SELECT name FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
+                   ORDER BY name = ?2 DESC LIMIT 1)",
                 (database_id, table_name),
             )
             .with_context(|| {
@@ -2540,7 +2553,9 @@ impl MetaStore {
             .execute(
                 "UPDATE tables SET state = ?3, last_error = NULL, copy_complete = 1, copy_pending = 0, \
                    copy_generation = ?4 \
-                 WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
+                 WHERE db_id = ?1 AND name = (\
+                   SELECT name FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
+                   ORDER BY name = ?2 DESC LIMIT 1)",
                 (database_id, table_name, state, COPY_GENERATION),
             )
             .with_context(|| {
@@ -3263,6 +3278,15 @@ impl MetaStore {
                 (database_id, &name, SOURCE_LACKS_TABLE),
             )
             .context("failed to reset an orphaned table row")?;
+        // The row is the new table's from here on, and spelled as it is: the
+        // copy would register a second one beside it otherwise.
+        transaction
+            .execute(
+                "UPDATE tables SET name = ?3 WHERE db_id = ?1 AND name = ?2 \
+                   AND NOT EXISTS (SELECT 1 FROM tables WHERE db_id = ?1 AND name = ?3)",
+                (database_id, &name, table_name),
+            )
+            .context("failed to spell a table as its new generation")?;
         transaction
             .commit()
             .context("failed to commit superseding an orphaned table")?;
@@ -3298,7 +3322,8 @@ impl MetaStore {
         connection
             .query_row(
                 "SELECT name FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
-                   AND (?3 = 0 OR orphaned_at IS NOT NULL)",
+                   AND (?3 = 0 OR orphaned_at IS NOT NULL) \
+                 ORDER BY name = ?2 DESC LIMIT 1",
                 (database_id, table_name, orphaned_only),
                 |row| row.get(0),
             )

@@ -1947,6 +1947,35 @@ async fn a_followed_name_stays_followed_after_a_death_before_its_new_table_is_co
     }
 }
 
+/// The name of a table that is gone is given to another one in other letters.
+/// It is one table here, and the source can rename it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_name_given_again_in_other_letters_is_one_table() {
+    for statements in [
+        "DROP TABLE Report; CREATE TABLE report (id INT PRIMARY KEY, v INT)",
+        "RENAME TABLE app.Report TO app.old_report, staging.report TO app.report",
+        "RENAME TABLE Report TO v2; RENAME TABLE v2 TO report",
+    ] {
+        let mirror = Mirror::of(
+            "CREATE TABLE Report (id INT PRIMARY KEY, v INT); INSERT INTO Report VALUES (1,1);\
+             CREATE DATABASE staging; CREATE TABLE staging.report (id INT PRIMARY KEY, v INT);",
+        )
+        .await;
+        mirror.source(&format!("{statements}; INSERT INTO report VALUES (2,2);"));
+        mirror.cycle().await;
+        let rows = mirror.states_of_all();
+        let named = rows
+            .keys()
+            .filter(|name| name.eq_ignore_ascii_case("report"));
+        assert_eq!(named.collect::<Vec<_>>(), ["report"], "{statements}");
+        mirror.assert_exact("report");
+        mirror.source("RENAME TABLE report TO renamed; INSERT INTO renamed VALUES (3,3);");
+        mirror.cycle().await;
+        mirror.assert_exact("renamed");
+    }
+}
+
 /// A table is set aside for a copy, and the source's next statement about it
 /// is ahead when a probe is stored: no table is open for it when that is
 /// read. The statement counts for it all the same.

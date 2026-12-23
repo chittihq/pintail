@@ -3469,7 +3469,8 @@ fn made_later(queue: &VecDeque<DdlAction>, name: &str) -> bool {
     })
 }
 
-/// The row of the table `name`, in whatever letters.
+/// The row of the table `name`: the one spelled so, or else in whatever
+/// letters.
 fn named_row(
     metadata: &MetaStore,
     database_id: &str,
@@ -3478,7 +3479,8 @@ fn named_row(
     Ok(metadata
         .tables(database_id)?
         .into_iter()
-        .find(|row| row.name.eq_ignore_ascii_case(name)))
+        .filter(|row| row.name.eq_ignore_ascii_case(name))
+        .min_by_key(|row| row.name != name))
 }
 
 /// The row that says `name` is followed: whatever table has the name at this

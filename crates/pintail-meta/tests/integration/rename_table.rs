@@ -298,3 +298,40 @@ fn a_swap_moves_every_setting_kept_about_the_tables() {
         );
     }
 }
+
+/// A name given again in other letters keeps one row, spelled as the new table
+/// is. Where an earlier release registered a second one, the rename that it
+/// failed at, cycle after cycle, removes that.
+#[test]
+fn a_name_in_other_letters_has_one_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+    meta.create_local_database("db", "scratch", NOW).unwrap();
+    let names = || {
+        let tables = meta.tables("db").unwrap().into_iter();
+        tables.map(|table| table.name).collect::<Vec<_>>()
+    };
+    meta.upsert_snapshot_table("db", "Report", None, None)
+        .unwrap();
+    meta.finish_table_resnapshot("db", "Report", "streaming")
+        .unwrap();
+    meta.mark_table_orphaned("db", "Report", "DROP TABLE Report", NOW)
+        .unwrap();
+    let before = meta.supersede_table_generation("db", "report", true);
+    assert_eq!(before.unwrap().as_deref(), Some("Report"));
+    meta.upsert_snapshot_table("db", "report", None, None)
+        .unwrap();
+    assert_eq!(names(), ["report"]);
+
+    // Beside it, as an earlier release left them.
+    meta.upsert_snapshot_table("db", "REPORT", None, None)
+        .unwrap();
+    meta.finish_table_resnapshot("db", "report", "streaming")
+        .unwrap();
+    let whole = meta.tables("db").unwrap();
+    let whole = whole.iter().filter(|table| table.copy_complete);
+    assert_eq!(whole.count(), 1, "one copy is one table's");
+    meta.rename_table("db", "report", "renamed", &RENAME)
+        .unwrap();
+    assert_eq!(names(), ["renamed"]);
+}
