@@ -35,6 +35,8 @@ mod oracle_physical;
 mod oracle_prepared;
 #[path = "support/oracle_transport.rs"]
 mod oracle_transport;
+#[path = "support/oracle_versions.rs"]
+mod oracle_versions;
 
 use pintail_catalog::{
     CatalogSnapshot, DatabaseEntry, DatabaseId, TableEntry, TableId, TableStatistics,
@@ -513,6 +515,8 @@ fn run_oracle() -> Result<(), String> {
         ));
     }
     let mysql_results = oracle_transport::execute_all(&mysql, &cases)?;
+    let older = oracle_versions::older(&mysql)?;
+    oracle_versions::check_all_named(&cases)?;
     let known = oracle_ledger::load()?;
     let mut listed = BTreeSet::new();
     let mut warnings = Vec::new();
@@ -528,6 +532,18 @@ fn run_oracle() -> Result<(), String> {
                 continue;
             }
         };
+        let changed = oracle_versions::changed(case);
+        let expected = &match changed.map(|changed| changed.expected(case, expected, older)) {
+            Some(Ok(answer)) => answer,
+            Some(Err(error)) => {
+                failures.push(error);
+                continue;
+            }
+            None => expected.clone(),
+        };
+        if let Some(changed) = changed.filter(|_| older) {
+            println!("held to MySQL 8.4, {}: {}", changed.reason, case.sql);
+        }
         assert!(
             pintail_exec::set_session_time_zone(Some(oracle_calendar::session_zone(case.family))),
             "session zone of {}",
