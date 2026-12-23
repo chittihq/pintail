@@ -937,6 +937,13 @@ stays readable as a list of things to fix.
   then take a full copy by itself (see the entry on a new server UUID). One
   that lacks some of those transactions needs a forced snapshot before the
   database can read as caught up.
+- With GTIDs, a source transaction of more than 16.7 million row changes can
+  cost a table later changes. It takes a stop, or a failed write, before the
+  transaction's position is stored, and one of its tables that is paused,
+  excluded, set aside or copied again before the log is read a second time.
+  Another table of that transaction can then miss its next few changes while
+  `caught_up` reads true, until a restart notices and copies everything.
+  Split such transactions at the source.
 - A tagged GTID of MySQL 8.3 and later (`SET gtid_next = 'AUTOMATIC:tag'`)
   stops change capture. One such transaction on the source, in any database,
   can have everything copied again, and after that every cycle ends with
