@@ -937,6 +937,12 @@ stays readable as a list of things to fix.
   then take a full copy by itself (see the entry on a new server UUID). One
   that lacks some of those transactions needs a forced snapshot before the
   database can read as caught up.
+- A tagged GTID of MySQL 8.3 and later (`SET gtid_next = 'AUTOMATIC:tag'`)
+  stops change capture. One such transaction on the source, in any database,
+  can have everything copied again, and after that every cycle ends with
+  `invalid GTID interval`: the last rows stay served, changes are missing,
+  and `caught_up` stays false. A resync does not help. Do not use tags on a
+  mirrored server.
 - A table whose key holds an `ENUM`, `SET` or `BIT` column can miss rows, and
   nothing reports it: when it is copied with more than 100,000 rows, and under
   polling when it is compared with more than 10,000. The next page is asked
