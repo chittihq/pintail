@@ -400,6 +400,9 @@ pub(crate) fn begin_snapshot_job(
     force: bool,
 ) -> Result<String, ApiError> {
     state.require_replicated(database_id, "a snapshot")?;
+    if !force {
+        state.require_current_source(database_id, "a copy of the missing tables")?;
+    }
     let claim = state.acquire_automatic_job(database_id, "a full snapshot")?;
     start_snapshot_holding(state, database_id, force, claim)
 }
@@ -412,6 +415,9 @@ pub(crate) async fn begin_operator_snapshot(
     force: bool,
 ) -> Result<String, ApiError> {
     state.require_replicated(database_id, "a snapshot")?;
+    if !force {
+        state.require_current_source(database_id, "a copy of the missing tables")?;
+    }
     let claim = state
         .acquire_operator_job(database_id, "a full snapshot", Preempt::Yield)
         .await?;
@@ -754,6 +760,9 @@ async fn run_snapshot_job(
     // table the source added since; walking the complete ones re-read the
     // whole source and turned them all pending while it did.
     let handed_off = !force && has_handed_off(&metadata, &database).map_err(display)?;
+    if handed_off {
+        crate::controls::refuse_older_source(state, database_id, &pool).await?;
+    }
     // A full snapshot can run MID-STREAM, so the stored probe can be older
     // than the source: a table created since it was taken is absent from it.
     // Snapshotting the stale list and then handing the stream a position

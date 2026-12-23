@@ -312,6 +312,11 @@ function describeTable(table: TableSummary) {
       </p>
     </Card>
 
+    <Alert v-if="database.replication?.waiting_for_source" data-testid="waiting-for-source" variant="destructive" class="mb-4">
+      <AlertTriangle />
+      <AlertDescription>Replication stands still: {{ database.replication.waiting_for_source.message }}</AlertDescription>
+    </Alert>
+
     <Alert v-if="modeOf(database) === 'polling'" variant="destructive" class="mb-4">
       <AlertTriangle />
       <AlertDescription>Polling mode has no transaction atomicity: a query can observe part of a source transaction. Intermediate states between polls are lost, and deletes converge on the reconcile interval rather than in seconds. Workloads needing cross-table point-in-time correctness should run on a CDC-capable source.</AlertDescription>

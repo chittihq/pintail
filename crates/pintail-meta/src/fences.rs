@@ -53,23 +53,44 @@ impl CopyMark {
 /// goes with the position, when every table is copied anew.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceMark {
-    /// Since when a server has lacked transactions the mirror holds.
+    /// Since when a server has lacked transactions the mirror holds, and what
+    /// is known of the wait for them.
     LacksSince,
     /// When the log files a stream by file and offset opened were begun.
     LogHeads,
     /// The server a position by file and offset was read from, until a
     /// stream has opened its log.
     CopiedFrom,
+    /// The highest row version stored, where it lies above the numbers of
+    /// the transactions applied.
+    VersionFloor,
+    /// The transactions applied that changed nothing mirrored, of the
+    /// servers and tags none of whose transactions has.
+    WithoutEffect,
 }
 
 impl SourceMark {
-    const ALL: [Self; 3] = [Self::LacksSince, Self::LogHeads, Self::CopiedFrom];
+    const ALL: [Self; 5] = [
+        Self::LacksSince,
+        Self::LogHeads,
+        Self::CopiedFrom,
+        Self::VersionFloor,
+        Self::WithoutEffect,
+    ];
+
+    /// The mark as a checkpoint writes it beside its position.
+    #[must_use]
+    pub fn entry(self, database_id: &str, value: String) -> (String, String) {
+        (self.key(database_id), value)
+    }
 
     fn key(self, database_id: &str) -> String {
         let kind = match self {
             Self::LacksSince => "cdc.source_lacks_since",
             Self::LogHeads => "cdc.log_heads",
             Self::CopiedFrom => "cdc.copied_from",
+            Self::VersionFloor => "cdc.version_floor",
+            Self::WithoutEffect => "cdc.without_effect",
         };
         format!("{kind}.{database_id}")
     }

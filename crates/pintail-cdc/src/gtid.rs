@@ -59,11 +59,7 @@ impl MysqlGtidSet {
                 "GTID sequence zero is not a valid committed transaction".to_owned(),
             ));
         }
-        let mut key = format_uuid(sid);
-        if let Some(tag) = tag {
-            write!(key, ":{tag}").expect("writing to a string cannot fail");
-        }
-        self.insert_interval(&key, sequence, sequence);
+        self.insert_interval(&key_of(sid, tag), sequence, sequence);
         Ok(())
     }
 
@@ -113,6 +109,70 @@ impl MysqlGtidSet {
             .fold(0, u64::saturating_add)
     }
 
+    /// The transactions of this set that `other` does not name.
+    pub(crate) fn minus(&self, other: &Self) -> Self {
+        let mut left = Self::default();
+        for (key, intervals) in &self.entries {
+            let taken = other.entries.get(key).map_or(&[][..], Vec::as_slice);
+            for &(start, end) in intervals {
+                let mut from = start;
+                for &(first, last) in taken {
+                    if last < from || first > end {
+                        continue;
+                    }
+                    if first > from {
+                        left.insert_interval(key, from, first - 1);
+                    }
+                    from = last.saturating_add(1);
+                }
+                if from <= end {
+                    left.insert_interval(key, from, end);
+                }
+            }
+        }
+        left
+    }
+
+    /// The transactions the server called `uuid` numbered, under any tag
+    /// when `own`, or those every other server did.
+    pub(crate) fn numbered_by(&self, uuid: &str, own: bool) -> Self {
+        let of = |key: &str| {
+            key.split(':')
+                .next()
+                .unwrap_or(key)
+                .eq_ignore_ascii_case(uuid)
+        };
+        Self {
+            entries: self
+                .entries
+                .iter()
+                .filter(|(key, _)| of(key) == own)
+                .map(|(key, intervals)| (key.clone(), intervals.clone()))
+                .collect(),
+        }
+    }
+
+    /// Whether both sets name the same transactions of one server and tag.
+    pub(crate) fn agrees_on(&self, other: &Self, sid: [u8; 16], tag: Option<&str>) -> bool {
+        let key = key_of(sid, tag);
+        self.entries.get(&key) == other.entries.get(&key)
+    }
+
+    /// Forgets the transactions of one server and tag; whether it named any.
+    pub(crate) fn forget(&mut self, sid: [u8; 16], tag: Option<&str>) -> bool {
+        self.entries.remove(&key_of(sid, tag)).is_some()
+    }
+
+    /// The highest number the set names, of any server and tag.
+    pub(crate) fn highest(&self) -> u64 {
+        self.entries
+            .values()
+            .filter_map(|intervals| intervals.last())
+            .map(|&(_, end)| end)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// How many transactions the set names.
     pub(crate) fn len(&self) -> u64 {
         self.missing_from(&Self::default())
@@ -150,6 +210,15 @@ impl std::fmt::Display for MysqlGtidSet {
         }
         Ok(())
     }
+}
+
+/// What a server's transactions, or those it gave one tag, are listed under.
+fn key_of(sid: [u8; 16], tag: Option<&str>) -> String {
+    let mut key = format_uuid(sid);
+    if let Some(tag) = tag {
+        write!(key, ":{tag}").expect("writing to a string cannot fail");
+    }
+    key
 }
 
 fn parse_interval(value: &str) -> Result<(u64, u64), CdcError> {
@@ -239,6 +308,31 @@ mod tests {
         ] {
             MysqlGtidSet::parse(&broken).expect_err(&broken);
         }
+    }
+
+    #[test]
+    fn takes_one_set_from_another() {
+        let a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let set = |text: String| MysqlGtidSet::parse(&text).expect("set");
+        let held = set(format!("{a}:1-10:20-30:red:1-3,{b}:1-5"));
+        for (taken, left) in [
+            (String::new(), held.to_string()),
+            (held.to_string(), String::new()),
+            (
+                format!("{a}:3-4:9-21:30-40:red:2,{b}:1-9"),
+                format!("{a}:1-2:5-8:22-29,{a}:red:1:3"),
+            ),
+        ] {
+            let taken = set(taken);
+            let rest = held.minus(&taken);
+            assert_eq!(rest.to_string(), left);
+            assert_eq!(rest.len(), held.missing_from(&taken));
+        }
+        assert_eq!(held.numbered_by(&b.to_uppercase(), true).len(), 5);
+        assert_eq!(held.numbered_by(b, false).len(), 24);
+        assert!(held.agrees_on(&set(format!("{a}:red:1-3")), [0xaa; 16], Some("red")));
+        assert!(!held.agrees_on(&set(format!("{a}:red:1-3")), [0xaa; 16], None));
     }
 
     #[test]

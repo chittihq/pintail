@@ -735,7 +735,17 @@ fn after_cycle(state: &ApiState, database_id: &str, source_away: bool) {
     // Not while the source is away: a copy that then got the slot just as it
     // came back would keep every other table waiting for its own length. The
     // cycle that finds the source goes first, and the copies follow it.
-    if !(source_away && OUTAGES.holds_copies(database_id)) {
+    // Nor while it lacks transactions applied here: a table copied from it
+    // would lose what they changed, for good.
+    let behind = state
+        .metadata()
+        .and_then(|metadata| {
+            pintail_cdc::SourceWait::of(&metadata, database_id)
+                .map_err(crate::error::ApiError::internal)
+        })
+        .is_ok_and(|wait| wait.is_some());
+    let held = behind || source_away && OUTAGES.holds_copies(database_id);
+    if !held {
         // A table CDC quarantined (needs_resync) stays frozen until recopied;
         // under binlog_row_metadata=MINIMAL that legitimately happens when the
         // stream falls more than one hidden ALTER behind, so the repair cannot
@@ -877,6 +887,9 @@ async fn run_cycle(
                     .ok()
                     .map(|outcome| (outcome.recopied, outcome.names_changed)),
             );
+            let waits_for_source = streamed
+                .as_ref()
+                .is_ok_and(|outcome| outcome.stream.waits_for_source);
             let result = match streamed {
                 Ok(mut outcome) => {
                     let metadata = MetaStore::open(&metadata_path).map_err(display)?;
@@ -948,16 +961,19 @@ async fn run_cycle(
             // A pass planned during an earlier cycle (or this one) whose
             // planning has finished is applied here, between this cycle's
             // last checkpoint and the next cycle's first event.
-            finish_cascade_pass(
-                state,
-                &pool,
-                &metadata_path,
-                database,
-                &report,
-                &root,
-                &records,
-            )
-            .await;
+            // It reads rows from the source, and may only read newer ones.
+            if !waits_for_source {
+                finish_cascade_pass(
+                    state,
+                    &pool,
+                    &metadata_path,
+                    database,
+                    &report,
+                    &root,
+                    &records,
+                )
+                .await;
+            }
             result
         }
         "polling" => {

@@ -227,6 +227,28 @@ pub(crate) struct ReplicationStatus {
     /// Time since the cycle these describe ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_cycle_seconds: Option<f64>,
+    /// Nothing is read at the moment, because the source lacks transactions
+    /// that are applied here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for_source: Option<WaitingForSource>,
+}
+
+/// Why replication stands still, since when, and what ends that.
+#[derive(Debug, Serialize)]
+pub(crate) struct WaitingForSource {
+    pub since: String,
+    pub missing_transactions: u64,
+    pub message: String,
+}
+
+impl From<pintail_cdc::SourceWait> for WaitingForSource {
+    fn from(wait: pintail_cdc::SourceWait) -> Self {
+        Self {
+            since: wait.since.to_rfc3339(),
+            missing_transactions: wait.missing,
+            message: wait.to_string(),
+        }
+    }
 }
 
 impl ReplicationStatus {
@@ -248,13 +270,20 @@ impl ReplicationStatus {
         } else {
             &*OUTAGES
         };
-        Ok(Some(outages.status(
+        let mut status = outages.status(
             &database.id,
             live,
             tables,
             checkpoint_age(metadata, &database.id)?,
             Instant::now(),
-        )))
+        );
+        if database.mode != "paused" {
+            status.waiting_for_source =
+                pintail_cdc::SourceWait::of(metadata, &database.id)?.map(Into::into);
+            // Also right after a restart, before the first cycle has asked.
+            status.caught_up &= status.waiting_for_source.is_none();
+        }
+        Ok(Some(status))
     }
 }
 
@@ -550,6 +579,7 @@ impl Outages {
             replication_lag_seconds: last.and_then(|last| last.lag).map(|lag| lag.as_secs_f64()),
             backlog_transactions: backlog(watermark),
             last_cycle_seconds: last.map(|last| since(last.at)),
+            waiting_for_source: None,
         }
     }
 }

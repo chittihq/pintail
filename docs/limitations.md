@@ -1332,11 +1332,23 @@ but may be wrong.
 
 - A source in GTID mode that has lost transactions the mirror holds, as after
   a failover to a replica that had not received them, makes the mirror take a
-  full copy of the database: a minute after it is first seen, or an hour while
-  that server still replicates from another. Until then the tables answer with
-  the rows they have and the database does not read as caught up. A server
-  that has executed every transaction the mirror holds is taken to hold its
-  data; one whose data was changed without the binary log is not noticed.
+  full copy of the database. It waits for them first: a minute in which the
+  server gets none of them, or an hour if it is set up to replicate from
+  another. A server that holds a commit back for a semi-synchronous replica is
+  waited for without end. Nothing is applied meanwhile, no table can be copied
+  or reconciled, and the tables answer with the rows they have. The status
+  says so in `waiting_for_source`, and a forced snapshot ends the wait.
+- A DSN that is changed by mistake to another server costs the mirror's rows
+  where that server has a database of the same name: the wait above, or none
+  if it shares no transaction with the former source, and then a full copy
+  that empties each table before it is read. Nobody is asked before that.
+- A server that has executed every transaction the mirror holds is taken to
+  hold its data. One whose data was changed without the binary log is not
+  noticed, nor one whose numbering was reset and has passed the mirror's since.
+- Transactions of a replica that is read for a while count as the mirror's
+  history once one of them changed the mirrored database. Going back to a
+  primary that never got them then makes the mirror wait for them, and copy
+  everything in the end.
 
 - A source's TLS certificate is checked only against public authorities. One
   signed by a private authority needs `verify_ca=false`, which also turns off

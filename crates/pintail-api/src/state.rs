@@ -985,6 +985,29 @@ impl ApiState {
         Ok(())
     }
 
+    /// Refuses an operation that reads single tables from the source while it
+    /// lacks transactions that are applied here: what they changed would be
+    /// lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict with the reason of the wait, and an internal error
+    /// when the control plane cannot be read.
+    pub(crate) fn require_current_source(
+        &self,
+        database_id: &str,
+        operation: &str,
+    ) -> Result<(), ApiError> {
+        match pintail_cdc::SourceWait::of(&self.metadata()?, database_id)
+            .map_err(ApiError::internal)?
+        {
+            Some(wait) => Err(ApiError::conflict(format!(
+                "{operation} has to wait: {wait}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn claim_job(
         &self,
         database_id: &str,

@@ -58,6 +58,7 @@ pub(crate) async fn resync(
     // As the catalog spells it: everything below is recorded by name.
     let table_name = require_table(&state, &database_id, &table_name)?;
     state.require_replicated(&database_id, "a table resnapshot")?;
+    state.require_current_source(&database_id, "a table resnapshot")?;
     let claim = state
         .acquire_operator_job(
             &database_id,
@@ -406,6 +407,24 @@ impl std::fmt::Display for CopyFailure {
     }
 }
 
+/// Refuses to read tables from a server that lacks transactions the stream
+/// has applied, before anything here is emptied for them.
+pub(crate) async fn refuse_older_source(
+    state: &ApiState,
+    database_id: &str,
+    pool: &mysql_async::Pool,
+) -> Result<(), CopyFailure> {
+    let path = state.metadata_path().map_err(display)?.to_path_buf();
+    match pintail_cdc::source_is_behind(pool, &path, database_id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(reason)) => Err(reason.into()),
+        Err(error) => Err(CopyFailure {
+            message: display(&error),
+            source_unavailable: error.source_unavailable(),
+        }),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // linear copy-and-restore sequence
 async fn run_table_resnapshot_job(
     state: &ApiState,
@@ -430,6 +449,7 @@ async fn run_table_resnapshot_job(
         .decrypt_dsn(&database.encrypted_dsn)
         .map_err(display)?;
     let pool = crate::dsn::source_pool(&dsn).await?;
+    refuse_older_source(state, database_id, &pool).await?;
     let report = refreshed_probe(state, database_id, &pool, &database.name).await?;
     let mut source = report
         .tables
@@ -769,6 +789,7 @@ pub(crate) async fn reconcile(
     crate::databases::load_database(&state, &principal, &database_id)?;
     require_table(&state, &database_id, &table_name)?;
     state.require_replicated(&database_id, "a table reconciliation")?;
+    state.require_current_source(&database_id, "a table reconciliation")?;
     let claim = state
         .acquire_operator_job(
             &database_id,
@@ -858,6 +879,7 @@ pub(crate) async fn run_reconcile_job(
         .decrypt_dsn(&database.encrypted_dsn)
         .map_err(display)?;
     let pool = crate::dsn::source_pool(&dsn).await?;
+    refuse_older_source(state, database_id, &pool).await?;
     let defaults = crate::dsn::source_defaults(&dsn).await?;
     let report = refreshed_probe(state, database_id, &pool, &database.name).await?;
     let source = report

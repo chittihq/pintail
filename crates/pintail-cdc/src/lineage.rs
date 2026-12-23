@@ -8,31 +8,163 @@
 //!
 //! Where transactions have names the two are told apart by them: a server
 //! that executed every transaction the mirror applied holds their data, as
-//! far as any replica of it could tell. A position by file and offset is one
-//! server's own. No other server can say where in its log that place would
-//! be, so there the log itself is recognised, by when its files were begun.
+//! far as any replica of it could tell. One that lacks some may still get
+//! them, and nothing is read from it until it has: its rows would be another
+//! server's, or older than the ones here. A position by file and offset is
+//! one server's own. No other server can say where in its log that place
+//! would be, so there the log itself is recognised, by when its files were
+//! begun.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use chrono::{DateTime, Utc};
 use mysql_async::{Conn, Pool, Row, prelude::Queryable as _};
 use pintail_meta::{MetaStore, SourceMark};
 use serde::{Deserialize, Serialize};
 
-use crate::{CdcError, gtid::MysqlGtidSet};
+use crate::{CdcError, SourceServer, gtid::MysqlGtidSet};
 
-/// How long a server may lack transactions the mirror holds before it is
-/// taken to have lost them. A source sends a transaction before it counts it
-/// as executed, and waits for its replicas in between.
+/// How long a server may lack transactions the mirror holds, without getting
+/// any of them, before it is taken to have lost them.
 const LOST_AFTER: Duration = Duration::from_mins(1);
-/// The same for a server that is still applying another one's log.
+/// The same for a server that is set up to apply another one's log, whether
+/// or not it does so at the moment.
 const LOST_BY_A_REPLICA_AFTER: Duration = Duration::from_hours(1);
+/// The most that passes between two looks and counts as waited: the time the
+/// mirror was not running, or could not ask, says nothing of the server.
+const LOOK_COUNTS: Duration = Duration::from_secs(15);
 /// How many log files' beginnings are kept: the stream can be a few ahead of
 /// the position it would resume from.
 const HEADS: usize = 4;
 
+/// A mirror that reads nothing because its source lacks transactions it has
+/// applied.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SourceWait {
+    /// What the server calls itself.
+    pub server: String,
+    /// When it was first seen to lack any.
+    pub since: DateTime<Utc>,
+    /// How many it lacks.
+    pub missing: u64,
+    /// Whether it holds them back for a semi-synchronous replica, for which
+    /// it waits as long as it is set up to.
+    pub acknowledging: bool,
+    /// When it is taken to have lost them, unless it gets one before.
+    /// `None` where it is waited for without end.
+    pub lost_in: Option<Duration>,
+    /// When it was last asked.
+    looked: DateTime<Utc>,
+    /// How long it has got none of them, as far as it was asked.
+    waited: Duration,
+    /// The fewest it has lacked.
+    fewest: u64,
+}
+
+impl SourceWait {
+    /// What `database_id` waits for, if it does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the control plane cannot be read.
+    pub fn of(metadata: &MetaStore, database_id: &str) -> anyhow::Result<Option<Self>> {
+        // One an earlier release wrote says less, and is written anew.
+        Ok(metadata
+            .source_mark(SourceMark::LacksSince, database_id)?
+            .and_then(|stored| serde_json::from_str(&stored).ok()))
+    }
+
+    /// The wait after another look, at `now`, at a server that lacks
+    /// `missing`.
+    fn go_on(
+        known: Option<Self>,
+        server: &str,
+        missing: u64,
+        acknowledging: bool,
+        patience: Duration,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let mut wait = known.unwrap_or_else(|| Self {
+            server: server.to_owned(),
+            since: now,
+            missing,
+            acknowledging,
+            lost_in: None,
+            looked: now,
+            waited: Duration::ZERO,
+            fewest: missing,
+        });
+        if missing < wait.fewest {
+            wait.fewest = missing;
+            wait.waited = Duration::ZERO;
+        } else if !acknowledging {
+            let passed = (now - wait.looked).to_std().unwrap_or_default();
+            wait.waited += passed.min(LOOK_COUNTS);
+        }
+        server.clone_into(&mut wait.server);
+        wait.missing = missing;
+        wait.acknowledging = acknowledging;
+        wait.looked = now;
+        wait.lost_in = (!acknowledging).then(|| patience.saturating_sub(wait.waited));
+        wait
+    }
+}
+
+impl std::fmt::Display for SourceWait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the source, server {}, lacks {} transactions this mirror has applied, so nothing \
+             is read from it since {}. ",
+            self.server,
+            self.missing,
+            self.since.format("%Y-%m-%d %H:%M:%S UTC")
+        )?;
+        if self.acknowledging {
+            formatter.write_str(
+                "It holds them back until a semi-synchronous replica acknowledges them, and \
+                 replication goes on by itself then. ",
+            )?;
+        } else {
+            write!(
+                formatter,
+                "It goes on by itself once the server has them; if it gets none of them within \
+                 {} more, every table is copied again. ",
+                in_words(self.lost_in.unwrap_or_default())
+            )?;
+        }
+        formatter.write_str("To copy everything from this server now, start a forced snapshot.")
+    }
+}
+
+/// `90` seconds or more in minutes, less in seconds.
+fn in_words(duration: Duration) -> String {
+    match duration.as_secs() {
+        seconds @ 0..90 => format!("{seconds} seconds"),
+        seconds => format!("{} minutes", seconds.div_ceil(60)),
+    }
+}
+
+/// Which of `applied` the server has not executed and the mirror needs it
+/// to: all but those `without_effect` that another server numbered.
+fn lacking(
+    server: Option<&str>,
+    applied: &MysqlGtidSet,
+    executed: &MysqlGtidSet,
+    without_effect: Option<&MysqlGtidSet>,
+) -> MysqlGtidSet {
+    let lacks = applied.minus(executed);
+    match (without_effect, server) {
+        // One the server numbered itself and no longer names is a number it
+        // gives out again, whatever the first one did.
+        (Some(idle), Some(server)) => lacks.minus(&idle.numbered_by(server, false)),
+        _ => lacks,
+    }
+}
+
 /// Whether the server on `connection` executed every transaction in
-/// `applied`. `false` also while that cannot be told, or can still change.
+/// `applied` that the mirror needs it to have. `false` while it can still
+/// get them; the database is marked to wait for it.
 ///
 /// # Errors
 ///
@@ -41,99 +173,133 @@ pub(crate) async fn holds_history(
     connection: &mut Conn,
     metadata: &MetaStore,
     database_id: &str,
-    server: Option<&str>,
+    server: &SourceServer,
     applied: &MysqlGtidSet,
+    without_effect: Option<&MysqlGtidSet>,
 ) -> Result<bool, CdcError> {
-    let Some(mut executed) = executed_by(connection).await else {
-        return Ok(false);
-    };
+    let name = server.name.as_deref();
     let known = metadata.source_mark(SourceMark::LacksSince, database_id)?;
-    if applied.missing_from(&executed) > 0 && known.is_none() {
+    let mut executed = executed_by(connection).await?;
+    if known.is_none() && !lacking(name, applied, &executed, without_effect).is_empty() {
+        // A source sends a transaction a moment before it counts it as
+        // executed.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        executed = match executed_by(connection).await {
-            Some(executed) => executed,
-            None => return Ok(false),
-        };
+        executed = executed_by(connection).await?;
     }
-    let missing = applied.missing_from(&executed);
+    let lacks = lacking(name, applied, &executed, without_effect);
+    let missing = lacks.len();
+    let name = name.unwrap_or("unknown");
     if missing == 0 {
         if known.is_some() {
             metadata.set_source_mark(SourceMark::LacksSince, database_id, None)?;
+            pintail_log::log_info!(
+                "cdc db={database_id} the source, server {name}, has every transaction this \
+                 mirror applied: replication goes on"
+            );
         }
         return Ok(true);
     }
-    let server = server.unwrap_or("unknown");
-    let since = known
-        .as_deref()
-        .and_then(|known| known.split_once(' '))
-        .filter(|(of, _)| *of == server)
-        .and_then(|(_, since)| DateTime::parse_from_rfc3339(since).ok());
-    let waited = since.map_or(Duration::ZERO, |since| {
-        (Utc::now() - since.with_timezone(&Utc))
-            .to_std()
-            .unwrap_or_default()
-    });
-    let patience = if missing == applied.len() {
-        // Not one transaction in common: no replica, however late.
-        Duration::ZERO
-    } else if applies_anothers_log(connection).await {
-        LOST_BY_A_REPLICA_AFTER
-    } else {
-        LOST_AFTER
-    };
-    if waited < patience {
-        if since.is_none() {
-            let now = format!("{server} {}", Utc::now().to_rfc3339());
-            metadata.set_source_mark(SourceMark::LacksSince, database_id, Some(&now))?;
-            pintail_log::log_warn!(
-                "cdc db={database_id} the source lacks {missing} transactions this mirror \
-                 holds; it is copied again unless they arrive within {}s",
-                patience.as_secs()
-            );
+    // Not one transaction in common: no replica, however late.
+    if applied.missing_from(&executed) < applied.len() {
+        let acknowledging = lacks.numbered_by(name, false).is_empty()
+            && waits_for_acknowledgement(connection).await;
+        let patience = if applies_anothers_log(connection).await {
+            LOST_BY_A_REPLICA_AFTER
+        } else {
+            LOST_AFTER
+        };
+        let first = known.is_none();
+        let wait = SourceWait::go_on(
+            SourceWait::of(metadata, database_id)?,
+            name,
+            missing,
+            acknowledging,
+            patience,
+            Utc::now(),
+        );
+        if wait.lost_in != Some(Duration::ZERO) {
+            let encoded = serde_json::to_string(&wait)
+                .map_err(|error| CdcError::Decode(error.to_string()))?;
+            metadata.set_source_mark(SourceMark::LacksSince, database_id, Some(&encoded))?;
+            if first {
+                pintail_log::log_warn!("cdc db={database_id} {wait}");
+            } else {
+                pintail_log::log_debug!("cdc db={database_id} {wait}");
+            }
+            return Ok(false);
         }
-        return Ok(false);
     }
     Err(anew(
         metadata,
         database_id,
         format!(
-            "the source, server {server}, never had {missing} of the {} transactions this \
+            "the source, server {name}, never had {missing} of the {} transactions this \
              mirror holds: it is another server than the one they came from, or lost them",
             applied.len()
         ),
     )?)
 }
 
-/// Whether the server a stream reads, `server`, has executed every
-/// transaction in `applied` by now: a replica that was behind when the stream
-/// opened may have caught up and been promoted since. Asked on another
-/// connection, so it counts only from the same server.
-pub(crate) async fn holds_history_by_now(
+/// Why no table of `database_id` may be copied or repaired from the server
+/// `pool` leads to at the moment: it lacks transactions the stream has
+/// applied and will not bring again, so what they changed would be lost.
+///
+/// # Errors
+///
+/// Returns an error when the server or the control plane cannot be read.
+pub async fn source_is_behind(
     pool: &Pool,
-    server: Option<&str>,
-    applied: Option<&MysqlGtidSet>,
-    within: Duration,
-) -> bool {
-    let (Some(server), Some(applied)) = (server, applied) else {
-        return false;
+    metadata_path: &Path,
+    database_id: &str,
+) -> Result<Option<String>, CdcError> {
+    let (applied, idle) = {
+        let metadata = MetaStore::open(metadata_path)?;
+        let checkpoint = metadata.snapshot_checkpoint(database_id)?;
+        let Some(applied) = checkpoint
+            .filter(|checkpoint| checkpoint.kind == "gtid")
+            .and_then(|checkpoint| checkpoint.gtid_set)
+        else {
+            return Ok(None);
+        };
+        (
+            MysqlGtidSet::parse(&applied)?,
+            without_effect(&metadata, database_id)?,
+        )
     };
-    let ask = async {
-        let mut connection = pool.get_conn().await.ok()?;
-        if pintail_snapshot::server_name(&mut connection).await? != server {
-            return Some(false);
-        }
-        if applied.missing_from(&executed_by(&mut connection).await?) == 0 {
-            return Some(true);
-        }
-        // The transaction before this one may not count as executed yet.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        Some(applied.missing_from(&executed_by(&mut connection).await?) == 0)
+    let mut connection = pool.get_conn().await?;
+    let Some(server) = pintail_snapshot::server_name(&mut connection).await else {
+        return Ok(None);
     };
-    matches!(tokio::time::timeout(within, ask).await, Ok(Some(true)))
+    let mut missing = 0;
+    for wait in [Duration::ZERO, Duration::from_secs(1)] {
+        tokio::time::sleep(wait).await;
+        let executed = executed_by(&mut connection).await?;
+        missing = lacking(Some(&server), &applied, &executed, idle.as_ref()).len();
+        if missing == 0 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(format!(
+        "the source, server {server}, lacks {missing} transactions this mirror has applied: a \
+         table read from it now would miss what they changed. Wait until it has them, or copy \
+         the whole database with a forced snapshot"
+    )))
 }
 
-/// Checks a position by file and offset that no stream has read from yet
-/// against the server it was read from.
+/// The transactions the stream applied that changed nothing it mirrors, as
+/// far as they are kept: see [`SourceMark::WithoutEffect`].
+pub(crate) fn without_effect(
+    metadata: &MetaStore,
+    database_id: &str,
+) -> Result<Option<MysqlGtidSet>, CdcError> {
+    metadata
+        .source_mark(SourceMark::WithoutEffect, database_id)?
+        .map(|stored| MysqlGtidSet::parse(&stored))
+        .transpose()
+}
+
+/// Checks a position by file and offset whose log is not known yet, see
+/// [`log_opened`], against the server it was read from.
 ///
 /// # Errors
 ///
@@ -258,34 +424,46 @@ pub(crate) fn anew(
     Ok(CdcError::NeedsResync { reason })
 }
 
-async fn executed_by(connection: &mut Conn) -> Option<MysqlGtidSet> {
+async fn executed_by(connection: &mut Conn) -> Result<MysqlGtidSet, CdcError> {
     let executed = connection
         .query_first::<String, _>("SELECT @@GLOBAL.gtid_executed")
-        .await
-        .ok()??;
-    MysqlGtidSet::parse(&executed).ok()
+        .await?
+        .unwrap_or_default();
+    MysqlGtidSet::parse(&executed)
 }
 
-/// Whether the server applies another server's log at the moment.
+/// Whether the server holds commits back until a semi-synchronous replica
+/// acknowledges them.
+async fn waits_for_acknowledgement(connection: &mut Conn) -> bool {
+    connection
+        .query::<(String, String), _>(
+            "SHOW GLOBAL STATUS LIKE 'Rpl\\_semi\\_sync\\_%wait\\_sessions'",
+        )
+        .await
+        .is_ok_and(|rows| rows.iter().any(|(_, sessions)| sessions != "0"))
+}
+
+/// Whether the server is set up to apply another server's log. One whose
+/// applier is stopped, for a backup or by an error, is as well; and so may be
+/// one that does not let this account ask.
 async fn applies_anothers_log(connection: &mut Conn) -> bool {
-    for (query, column) in [
-        ("SHOW REPLICA STATUS", "Replica_SQL_Running"),
-        ("SHOW SLAVE STATUS", "Slave_SQL_Running"),
-    ] {
+    for query in ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"] {
         if let Ok(channels) = connection.query::<Row, _>(query).await {
-            return channels.iter().any(|channel| {
-                channel
-                    .get_opt::<String, _>(column)
-                    .is_some_and(|running| running.is_ok_and(|running| running == "Yes"))
-            });
+            return !channels.is_empty();
         }
     }
-    false
+    true
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use chrono::{DateTime, Utc};
     use pintail_meta::{MetaStore, SourceMark};
+
+    use super::SourceWait;
+    use crate::gtid::MysqlGtidSet;
 
     #[test]
     fn a_log_file_is_known_by_when_it_was_begun() {
@@ -319,12 +497,75 @@ mod tests {
         }
         assert!(open("bin.000003", 1, 1).is_some());
         assert_eq!(open("bin.000001", 1, 1), None, "forgotten");
-        // A copy of everything forgets the log with the position.
-        metadata
-            .set_source_mark(SourceMark::CopiedFrom, "db-1", Some("a"))
-            .expect("write");
-        assert_eq!(open("bin.000007", 1, 1), None);
-        let copied = metadata.source_mark(SourceMark::CopiedFrom, "db-1");
-        assert_eq!(copied.expect("read"), None);
+    }
+
+    fn a_wait_counts_what_was_seen_of_the_server() {
+        let start = DateTime::<Utc>::from_timestamp(1_000_000, 0).expect("a time");
+        let minute = Duration::from_mins(1);
+        let mut known = None;
+        let mut look = |seconds: u64, missing, acknowledging, patience| {
+            let now = start + Duration::from_secs(seconds);
+            let wait = SourceWait::go_on(known.take(), "a", missing, acknowledging, patience, now);
+            known = Some(wait.clone());
+            wait
+        };
+        assert_eq!(look(0, 9, false, minute).lost_in, Some(minute));
+        assert_eq!(
+            look(10, 9, false, minute).lost_in,
+            Some(Duration::from_secs(50))
+        );
+        // The mirror was stopped for a day.
+        assert_eq!(
+            look(86_400, 9, false, minute).lost_in,
+            Some(Duration::from_secs(35))
+        );
+        // It got two of them: it is getting the rest.
+        assert_eq!(look(86_410, 7, false, minute).lost_in, Some(minute));
+        // Another one lacks more. That is no progress, nor is coming back.
+        assert_eq!(
+            look(86_420, 9, false, minute).lost_in,
+            Some(Duration::from_secs(50))
+        );
+        assert_eq!(
+            look(86_430, 7, false, minute).lost_in,
+            Some(Duration::from_secs(40))
+        );
+        // Held back for a replica's acknowledgement: no time passes.
+        assert_eq!(look(86_440, 7, true, minute).lost_in, None);
+        let after = look(86_450, 7, false, minute);
+        assert_eq!(after.lost_in, Some(Duration::from_secs(30)));
+        assert_eq!(after.since, start);
+        for second in 86_451..=86_480 {
+            look(second, 7, false, minute);
+        }
+        assert_eq!(look(86_481, 7, false, minute).lost_in, Some(Duration::ZERO));
+        // Whether its applier runs changes nothing; that it has one does.
+        assert!(look(86_482, 7, false, minute * 60).lost_in > Some(minute));
+    }
+
+    #[test]
+    fn what_changed_nothing_here_need_not_be_there() {
+        let (a, b) = (
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        );
+        let set = |text: String| MysqlGtidSet::parse(&text).expect("set");
+        let applied = set(format!("{a}:1-100,{b}:1-7"));
+        let idle = set(format!("{b}:1-7"));
+        let lacks = |server, executed: &str| {
+            super::lacking(
+                Some(server),
+                &applied,
+                &set(executed.to_owned()),
+                Some(&idle),
+            )
+            .len()
+        };
+        // Back at the primary, which never had the replica's own.
+        assert_eq!(lacks(a, &format!("{a}:1-120")), 0);
+        assert_eq!(lacks(a, &format!("{a}:1-90")), 10);
+        // The server that made them and lost them gives their numbers out
+        // again.
+        assert_eq!(lacks(b, &format!("{a}:1-120,{b}:1-3")), 4);
     }
 }

@@ -14,7 +14,7 @@ failpoints = ["pintail-failpoint/failpoints"]
 pintail-failpoint.workspace = true
 pintail-log.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["serde"] }
 futures-util.workspace = true
 mysql_async.workspace = true
 mysql_common.workspace = true

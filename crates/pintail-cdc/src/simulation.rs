@@ -24,15 +24,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use pintail_meta::{GenerationMark, MetaStore, SnapshotCheckpointRecord};
+use pintail_meta::{GenerationMark, MetaStore, SnapshotCheckpointRecord, SourceMark};
 use pintail_probe::{SourceColumn, SourceFlavor, SourceKey, SourceTable};
 use pintail_store::{StoreOptions, TableStore};
 use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, Value};
 
 use crate::{
     ApplyBatch, CdcError, CdcTarget, DurablePoint, GtidIdentity, PendingTransaction, PhaseTimes,
-    StreamPosition, apply_column_change, flush_batch, resume_floor, seal_transaction,
-    stage_row_change, stored_version_floor, truncate_target,
+    StreamPosition, apply_column_change, flush_batch, gtid::MysqlGtidSet, resume_floor,
+    seal_transaction, stage_row_change, stored_version_floor, truncate_target,
 };
 
 thread_local! {
@@ -238,7 +238,28 @@ const fn slot_bits(seed: u64) -> u32 {
     if seed.is_multiple_of(2) { 2 } else { 24 }
 }
 
+/// Who committed the source's `sequence`th transaction, and which number it
+/// has there. For half of the seeds one server commits them all. For the
+/// rest three counts alternate at random: a server's own, far ahead, the one
+/// it keeps for a tag, and another server's.
+fn identity(seed: u64, sequence: u64) -> GtidIdentity {
+    let origin = |sequence: u64| {
+        let mixed = (sequence ^ seed.wrapping_mul(0x9E37_79B9)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        if seed & 2 == 0 { 0 } else { (mixed >> 32) % 3 }
+    };
+    let own = origin(sequence);
+    let count = (1..=sequence).filter(|&other| origin(other) == own).count() as u64;
+    let ahead = if own == 0 && seed & 2 != 0 { 700 } else { 0 };
+    GtidIdentity {
+        sid: if own == 2 { [0x6b; 16] } else { SID },
+        tag: (own == 1).then(|| "nightly".to_owned()),
+        sequence: ahead + count,
+    }
+}
+
 struct Simulation {
+    /// The version each transaction's first row had when it was first read.
+    versions: BTreeMap<u64, u64>,
     seed: u64,
     rng: Rng,
     mode: Mode,
@@ -306,6 +327,7 @@ impl Simulation {
                 .expect("simulation position");
         position.slot_bits = slot_bits(seed);
         Self {
+            versions: BTreeMap::new(),
             seed,
             rng,
             mode,
@@ -580,11 +602,7 @@ impl Simulation {
 
     fn open_transaction(&mut self, transaction: &Transaction) {
         if self.mode == Mode::Gtid {
-            self.position.pending_gtid = Some(GtidIdentity {
-                sid: SID,
-                tag: None,
-                sequence: transaction.sequence,
-            });
+            self.position.pending_gtid = Some(identity(self.seed, transaction.sequence));
         }
         self.pending = PendingTransaction::default();
     }
@@ -621,11 +639,18 @@ impl Simulation {
         let transaction = self.log[index].clone();
         self.open_transaction(&transaction);
         let base = transaction.sequence * 100_000;
-        // What the stream asks at every transaction's first event. A replay
-        // of rows a crash left stored past the checkpoint is in order; only
-        // a source whose numbering restarted is not.
-        if let Some(reason) = self.position.out_of_order(base)? {
-            return Err(CdcError::NeedsResync { reason });
+        // Above everything stored; and where a crash may have left this
+        // transaction's rows stored past the checkpoint, at the version they
+        // have.
+        let given = self.position.version(base, 0)?;
+        let first = *self.versions.entry(transaction.sequence).or_insert(given);
+        if given <= self.position.floor
+            || (first <= self.durable.stored_at_resume && given != first)
+        {
+            return Err(CdcError::Decode(format!(
+                "transaction {} versions at {given}, first at {first}, above {} stored",
+                transaction.sequence, self.position.floor
+            )));
         }
         let statement = format!("-- simulated transaction {}", transaction.sequence);
         match &transaction.change {
@@ -778,6 +803,17 @@ impl Simulation {
             .metadata
             .cdc_version_carry(DATABASE)
             .expect("resume carry");
+        self.position.without_effect =
+            crate::lineage::without_effect(&self.metadata, DATABASE).expect("without effect");
+        let recorded = self
+            .metadata
+            .source_mark(SourceMark::VersionFloor, DATABASE)
+            .expect("recorded floor");
+        if let Some(reason) =
+            super::rows_past_the_position(&self.position, stored_at_resume, recorded.as_deref())
+        {
+            self.fail(step, &reason);
+        }
         self.durable = DurablePoint {
             file: self.position.file.clone(),
             pos: self.position.pos,
@@ -807,13 +843,17 @@ impl Simulation {
                 .snapshot_checkpoint(DATABASE)
                 .expect("checkpoint")
         {
-            let wanted = format!(":1-{}", last.sequence);
-            let set = checkpoint.gtid_set.unwrap_or_default();
-            if last.sequence > 1 && !set.ends_with(&wanted) {
+            let text = checkpoint.gtid_set.unwrap_or_default();
+            let set = MysqlGtidSet::parse(&text).expect("the stored set");
+            let named = (1..=last.sequence).all(|sequence| {
+                let gtid = identity(self.seed, sequence);
+                set.contains(gtid.sid, gtid.tag.as_deref(), gtid.sequence)
+            });
+            if !named || set.len() != last.sequence {
                 self.fail(
                     step,
                     &format!(
-                        "checkpoint GTID set {set} does not end at {}",
+                        "checkpoint GTID set {text} is not the {} transactions committed",
                         last.sequence
                     ),
                 );
@@ -1112,7 +1152,7 @@ fn a_keyless_table_refuses_updates_and_deletes_instead_of_guessing() {
 /// never checkpointed leaves those rows above the checkpoint a second time:
 /// under the intent of a smaller replayed batch, or past a checkpoint the
 /// replay already moved. The next restart is still a replay of the same
-/// transactions, not a source whose numbering restarted.
+/// transactions, not a control plane older than its tables.
 #[test]
 fn a_restart_killed_while_replaying_an_unfinished_batch_replays_again() {
     const BATCH: usize = 5;

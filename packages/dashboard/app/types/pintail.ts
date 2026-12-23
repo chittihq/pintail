@@ -96,6 +96,9 @@ export interface ReplicationStatus {
   replication_lag_seconds?: number
   backlog_transactions?: number
   last_cycle_seconds?: number
+  /// Nothing is read at the moment: the source lacks transactions that are
+  /// applied here. The message says since when and what ends it.
+  waiting_for_source?: { since: string; missing_transactions: number; message: string }
 }
 
 /// Where a source table stands against the catalog: `missing` is an

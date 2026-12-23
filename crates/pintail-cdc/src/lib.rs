@@ -27,6 +27,7 @@ mod fence;
 mod gtid;
 mod head;
 mod lineage;
+pub use lineage::{SourceWait, source_is_behind};
 mod narrowing;
 mod rowimage;
 mod shape;
@@ -59,7 +60,7 @@ use mysql_async::{
 };
 use pintail_meta::{
     CascadeKeyRecord, CdcApplyIntent, CopyMark, GenerationMark, MetaStore, SOURCE_LACKS_TABLE,
-    SnapshotCheckpointRecord, TableRename,
+    SnapshotCheckpointRecord, SourceMark, TableRename,
 };
 use pintail_probe::{
     ProbeReport, RowCounts, SourceFlavor, SourceTable, probe as probe_source, probe_with,
@@ -427,6 +428,9 @@ pub struct StreamOutcome {
     /// seconds, so this reads up to a second high. `None` when no
     /// transaction was applied or the source's clock is not known.
     pub lag: Option<Duration>,
+    /// Nothing was read: the source lacks transactions that are applied
+    /// here. [`SourceWait::of`] says more.
+    pub waits_for_source: bool,
 }
 
 /// CDC failure.
@@ -727,7 +731,6 @@ async fn run_cdc_inner(
     let mut stream_server: Option<String>;
     let mut stream_server_id: Option<u32>;
     let mut case_sensitive;
-    let mut holds_history;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
     let mut names_changed = false;
@@ -742,7 +745,7 @@ async fn run_cdc_inner(
     loop {
         // Every path back here - start, reconnect, recopy - rebuilt the
         // position from its checkpoint, which does not carry the floor.
-        let stored_at_resume = stored_version_floor(&targets);
+        let stored_at_resume = stored_version_floor(target_indexes.values().map(|i| &targets[*i]));
         position.floor = position.floor.max(resume_floor(
             &metadata,
             database_id,
@@ -754,6 +757,34 @@ async fn run_cdc_inner(
         // count stored beside it.
         if batch.is_empty() {
             position.carry = metadata.cdc_version_carry(database_id)?;
+            position.without_effect = lineage::without_effect(&metadata, database_id)?;
+        }
+        // A table that waits for its copy may hold rows of an earlier life.
+        blocked_targets.extend(
+            metadata
+                .tables_needing_resync(database_id)?
+                .iter()
+                .filter_map(|name| target_indexes.get(&name.to_ascii_lowercase()).copied()),
+        );
+        let recorded = metadata.source_mark(SourceMark::VersionFloor, database_id)?;
+        let stored = stored_version_floor(
+            target_indexes
+                .values()
+                .filter(|index| !blocked_targets.contains(index))
+                .map(|index| &targets[*index]),
+        );
+        if let Some(reason) = rows_past_the_position(&position, stored, recorded.as_deref()) {
+            position = resnapshot_context
+                .recover(
+                    lineage::anew(&metadata, database_id, reason)?,
+                    &mut targets,
+                    &mut target_indexes,
+                    &mut blocked_targets,
+                    &paused_targets,
+                    &mut resnapshot_attempted,
+                )
+                .await?;
+            continue;
         }
         [snapshot_fences, read_to] = {
             let marks =
@@ -886,11 +917,37 @@ async fn run_cdc_inner(
             ))
         });
         let mut stream = match opened {
-            Ok((stream, server)) => {
+            Ok(None) => {
+                // Nothing is read from a server that lacks what is stored
+                // here. The next cycle asks again; one that has no next
+                // does so itself.
+                if options.blocking {
+                    tokio::select! {
+                        () = tokio::time::sleep(LOOK_AGAIN) => continue,
+                        () = stop_raised(options.stop.as_ref()) => {}
+                    }
+                }
+                observed.answered_at.get_or_insert_with(Instant::now);
+                settle_paused_skips(&metadata, database_id, &targets, &paused_skipped)?;
+                let mut outcome = observed.outcome(&position, position.pos);
+                outcome.watermark = Watermark::Unknown;
+                outcome.waits_for_source = true;
+                return finish_result(
+                    commits,
+                    mutations,
+                    &position,
+                    outcome,
+                    targets,
+                    options.stop.as_ref(),
+                    false,
+                    &blocked_targets,
+                    (resnapshot_attempted, names_changed),
+                );
+            }
+            Ok(Some((stream, server))) => {
                 stream_server = server.name;
                 stream_server_id = server.id;
                 case_sensitive = server.case_sensitive;
-                holds_history = server.holds_history;
                 if observed.answered_at.is_none() || reconnecting_since.is_some() {
                     observed.answered_at = Some(Instant::now());
                 }
@@ -955,7 +1012,7 @@ async fn run_cdc_inner(
         };
         let mirrored = Database::new(&report.database, case_sensitive);
         let mut stream_error = None;
-        let mut out_of_order = None;
+        let mut other_log = None;
         // MariaDB writes end_log_pos 0 on every event inside a transaction -
         // table maps and row events included - so those events take the last
         // real position read, which is the transaction's own GTID event. The
@@ -1081,17 +1138,16 @@ async fn run_cdc_inner(
                                             sequence: gtid.gno(),
                                         });
                                         pending.ordinal = 0;
-                                        if position.out_of_order(event_position)?.is_some() {
-                                            break 'ahead false;
-                                        }
+                                        position.touched = false;
                                     }
                                     EventData::RowsEvent(rows_event) => {
                                         let Some(table_map) = stream.get_tme(rows_event.table_id())
                                         else {
                                             break 'ahead false;
                                         };
-                                        let target_index = mirrored
-                                            .is(&table_map.database_name())
+                                        let of_the_mirror = mirrored.is(&table_map.database_name());
+                                        position.touched |= of_the_mirror;
+                                        let target_index = of_the_mirror
                                             .then(|| {
                                                 target_indexes
                                                     .get(
@@ -1473,30 +1529,7 @@ async fn run_cdc_inner(
                         sequence: gtid.gno(),
                     });
                     pending.ordinal = 0;
-                    if let Some(reason) = position.out_of_order(event_position)? {
-                        flush!();
-                        // Another server's numbers, behind everything the
-                        // mirror holds: they go on above it.
-                        holds_history = holds_history
-                            || lineage::holds_history_by_now(
-                                pool,
-                                stream_server.as_deref(),
-                                position.gtid_set.as_ref(),
-                                options.stream_stall,
-                            )
-                            .await;
-                        if holds_history && position.renumber() {
-                            pintail_log::log_info!(
-                                "cdc db={database_id} the source numbers its transactions \
-                                 anew and holds every one applied before: versions go on \
-                                 from {}",
-                                position.floor
-                            );
-                        } else {
-                            out_of_order = Some(lineage::anew(&metadata, database_id, reason)?);
-                            break;
-                        }
-                    }
+                    position.touched = false;
                 }
                 EventData::RotateEvent(rotate) => {
                     // The artificial rotate that opens a stream is not a
@@ -1509,6 +1542,13 @@ async fn run_cdc_inner(
                         .header()
                         .flags()
                         .contains(EventFlags::LOG_EVENT_ARTIFICIAL_F);
+                    // Made up by the server that sends the stream, where the
+                    // events after it carry the number of the one that wrote
+                    // them. Another than the one that answered, behind a
+                    // proxy: no end a mark carries counts on this stream.
+                    if artificial && stream_server_id != Some(event.header().server_id()) {
+                        stream_server = None;
+                    }
                     if !rotate.is_fake() && !artificial {
                         position.file = sanitize_binlog_filename(&rotate.name())?;
                         position.pos = rotate.position();
@@ -1533,6 +1573,7 @@ async fn run_cdc_inner(
                     if !mirrored.is(&table_map.database_name()) {
                         continue;
                     }
+                    position.touched = true;
                     let table_name = table_map.table_name().into_owned();
                     let Some(&target_index) = target_indexes.get(&table_name.to_ascii_lowercase())
                     else {
@@ -1701,7 +1742,13 @@ async fn run_cdc_inner(
                     // naming it, so this misses none, and over-quarantining
                     // costs a resync rather than a wrong answer - and the
                     // stream moves on.
-                    let parsed = match ddl::parse_ddl_in(&statement, mirrored, &query.schema()) {
+                    let parsed = ddl::parse_ddl_in(&statement, mirrored, &query.schema());
+                    position.touched |= mirrored.is(&query.schema())
+                        || parsed.as_ref().is_ok_and(|parsed| {
+                            !parsed.actions.is_empty() || parsed.names_tracked_schema
+                        })
+                        || parsed.is_err();
+                    let parsed = match parsed {
                         Ok(parsed) => parsed,
                         Err(error) => {
                             pintail_log::log_error!(
@@ -1925,12 +1972,7 @@ async fn run_cdc_inner(
                 // cannot follow a preamble-only read", which nothing states
                 // or tests. A checkpoint at 127 replays the whole binlog, and
                 // on an append-keyed table that duplicates every row.
-                // Sent by another server than the one that answered: no
-                // end a mark carries counts on this stream.
                 EventData::FormatDescriptionEvent(_) => {
-                    if stream_server_id != Some(event.header().server_id()) {
-                        stream_server = None;
-                    }
                     if matches!(position.kind, PositionKind::FilePosition)
                         && let Some(reason) = lineage::log_opened(
                             &metadata,
@@ -1944,7 +1986,7 @@ async fn run_cdc_inner(
                         )?
                     {
                         flush!();
-                        out_of_order = Some(lineage::anew(&metadata, database_id, reason)?);
+                        other_log = Some(lineage::anew(&metadata, database_id, reason)?);
                         break;
                     }
                 }
@@ -1978,7 +2020,7 @@ async fn run_cdc_inner(
         // However the stream ended, the transactions it closed are stored
         // before anything rebuilds the position from the checkpoint.
         flush!();
-        if let Some(error) = out_of_order {
+        if let Some(error) = other_log {
             drop(stream);
             position = resnapshot_context
                 .recover(
@@ -3905,9 +3947,6 @@ struct SourceServer {
     /// Whether it tells two names that differ only in case apart, as one
     /// with `lower_case_table_names=0` does.
     case_sensitive: bool,
-    /// Whether it executed every transaction the mirror had applied when the
-    /// stream opened. Only [`open_stream`] asks.
-    holds_history: bool,
 }
 
 /// What the server says of itself, asked in one query so that all of it is
@@ -3924,7 +3963,6 @@ async fn server_identity(connection: &mut mysql_async::Conn) -> SourceServer {
             name: Some(uuid.unwrap_or_else(|| format!("server_id={id}"))),
             id: Some(id),
             case_sensitive: case == 0,
-            holds_history: false,
         };
     }
     // A server without UUIDs (MariaDB) refuses the first query.
@@ -3936,7 +3974,6 @@ async fn server_identity(connection: &mut mysql_async::Conn) -> SourceServer {
             name: Some(format!("server_id={id}")),
             id: Some(id),
             case_sensitive: case == 0,
-            holds_history: false,
         },
         _ => SourceServer::default(),
     }
@@ -4782,9 +4819,11 @@ fn new_table_matches(table: &str, options: &CdcOptions) -> bool {
     included && !excluded
 }
 
-fn stored_version_floor(targets: &[CdcTarget]) -> u64 {
+/// The highest row version `targets` hold. Of the tables the stream follows:
+/// one that was dropped keeps its rows, which no transaction will meet.
+fn stored_version_floor<'a>(targets: impl IntoIterator<Item = &'a CdcTarget>) -> u64 {
     targets
-        .iter()
+        .into_iter()
         .filter_map(|target| target.store.snapshot().max_row_version())
         .max()
         .unwrap_or(0)
@@ -4915,7 +4954,7 @@ async fn open_stream(
     position: &StreamPosition,
     server_id: u32,
     blocking: bool,
-) -> Result<(BinlogStream, SourceServer), CdcError> {
+) -> Result<Option<(BinlogStream, SourceServer)>, CdcError> {
     let mut connection = pool.get_conn().await?;
     if matches!(position.kind, PositionKind::FilePosition) {
         let logs = connection
@@ -4940,19 +4979,27 @@ async fn open_stream(
     let request = position.request(server_id, blocking)?;
     // The server this stream reads, asked on its own connection before the
     // dump starts: an end a mark carries counts only against it.
-    // The server's number as well: the dump's first events carry the number
-    // of the server that sends them, which may be another behind a proxy.
-    let mut server = server_identity(&mut connection).await;
-    if let Some(applied) = &position.gtid_set {
-        let name = server.name.as_deref();
-        server.holds_history =
-            lineage::holds_history(&mut connection, metadata, database_id, name, applied).await?;
+    // The server's number as well: the dump's first event carries the number
+    // of the server that sends it, which may be another behind a proxy.
+    let server = server_identity(&mut connection).await;
+    if let Some(applied) = &position.gtid_set
+        && !lineage::holds_history(
+            &mut connection,
+            metadata,
+            database_id,
+            &server,
+            applied,
+            position.without_effect.as_ref(),
+        )
+        .await?
+    {
+        return Ok(None);
     }
     let stream = connection
         .get_binlog_stream(request)
         .await
         .map_err(CdcError::Mysql)?;
-    Ok((stream, server))
+    Ok(Some((stream, server)))
 }
 
 async fn reconnect_from_checkpoint(
@@ -5799,6 +5846,9 @@ const BATCH_BYTES: usize = 32 * 1024 * 1024;
 /// delivering. It bounds how stale a query can be on a mirror that is
 /// behind; one that has caught up flushes as soon as the stream goes quiet.
 const BATCH_AGE: Duration = Duration::from_millis(250);
+/// How long a blocking stream waits before it asks a source again that
+/// lacked transactions applied here.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// Row bytes of a spilled transaction held in memory while it is stored.
 /// Past this, the table holding the most is written out as segments its
 /// readers do not see until the transaction's batch is stored.
@@ -6254,7 +6304,13 @@ impl SourceLogEnd {
     /// This end as the source named it to a replica at `position`.
     fn seen_from(mut self, position: &StreamPosition) -> Self {
         self.diverged = match (&position.gtid_set, &self.gtid_set) {
-            (Some(applied), Some(held)) => applied.missing_from(held) > 0,
+            (Some(applied), Some(held)) => {
+                let lacks = applied.minus(held);
+                match &position.without_effect {
+                    Some(idle) => !lacks.minus(idle).is_empty(),
+                    None => !lacks.is_empty(),
+                }
+            }
             _ => false,
         };
         self
@@ -6328,20 +6384,22 @@ impl StreamObservation {
             lag: self.age_ms.zip(offset).map(|(age, offset)| {
                 Duration::from_millis(u64::try_from(age.saturating_add(offset)).unwrap_or(0))
             }),
+            waits_for_source: false,
         }
     }
 }
 
 /// The version floor a stream starts from.
 ///
-/// The floor is the highest row version the targets hold, and a transaction
-/// versioned at or below it means the source's numbering restarted. A
-/// process that died between writing a batch and checkpointing it left rows
-/// above the checkpoint, though, and the replay of those same transactions
-/// then read as a restarted source: every kill in that window cost a full
-/// copy of the database. The apply records what it is about to write before
-/// it writes; when that record is still there, names this checkpoint, and
-/// accounts for everything stored, the floor is the one the checkpoint had.
+/// The floor is the highest row version the targets hold, and every
+/// transaction versions above it. A process that died between writing a
+/// batch and checkpointing it left rows above the checkpoint, though, and
+/// the replay of those transactions has to give them the versions they
+/// have: a table without a key would hold them twice. The apply records what
+/// it is about to write before it writes; when that record is still there,
+/// names this checkpoint, and accounts for everything stored, the floor is
+/// the one the checkpoint had. Rows it does not account for are looked at by
+/// [`rows_past_the_position`].
 fn resume_floor(
     metadata: &MetaStore,
     database_id: &str,
@@ -6357,6 +6415,36 @@ fn resume_floor(
             intent.floor.min(stored)
         }
         _ => stored,
+    })
+}
+
+/// Why a stream cannot go on from `position`, whose floor is set: the tables
+/// hold rows of transactions it has not applied, and no apply announced them.
+/// The control plane is older than the tables, as after a restore of it
+/// alone. Applied again, those transactions would version above their own
+/// rows, and a table without a key would hold them twice.
+///
+/// Rows version by the numbers of their transactions. Where they had to go
+/// higher, the checkpoint recorded how high (`recorded`). `stored` is the
+/// highest version of the tables the stream goes on with.
+fn rows_past_the_position(
+    position: &StreamPosition,
+    stored: u64,
+    recorded: Option<&str>,
+) -> Option<String> {
+    let applied = position.gtid_set.as_ref()?;
+    // An unfinished apply that was announced is not counted in the floor.
+    let stored = stored.min(position.floor);
+    let slot = |version: u64| version >> position.slot_bits;
+    let numbered = applied.highest().saturating_add(position.carry);
+    let recorded = recorded
+        .and_then(|floor| floor.parse().ok())
+        .map_or(0, slot);
+    (slot(stored) > numbered.max(recorded)).then(|| {
+        format!(
+            "the tables hold rows up to version {stored}, past every transaction the position \
+             names: it is older than they are"
+        )
     })
 }
 
@@ -6648,7 +6736,7 @@ fn flush_batch(
         (position.carry != durable.carry).then_some(position.carry),
         unfinished.as_ref(),
         &[],
-        &checkpoint_settings(&batch.settings, database_id, &checkpoint_record),
+        &checkpoint_settings(batch, database_id, &checkpoint_record, position, floor),
     )?;
     recovery_point("cdc.after_checkpoint_commit")?;
     phases.checkpoint += synchronized.elapsed();
@@ -6668,16 +6756,21 @@ fn flush_batch(
 }
 
 /// What a checkpoint writes beside its position: the settings its
-/// statements established, and that the marks follow the stream to it.
+/// statements established, that the marks follow the stream to it, and what
+/// the position keeps about its source.
 fn checkpoint_settings(
-    settings: &[(String, String)],
+    batch: &ApplyBatch,
     database_id: &str,
     checkpoint: &SnapshotCheckpointRecord,
+    position: &StreamPosition,
+    floor: u64,
 ) -> Vec<(String, String)> {
-    settings
+    batch
+        .settings
         .iter()
         .cloned()
         .chain([MetaStore::marks_followed_entry(database_id, checkpoint)])
+        .chain(position.marks(database_id, floor))
         .collect()
 }
 
@@ -7036,6 +7129,12 @@ struct StreamPosition {
     /// Ordinal bits in one GTID version slot: `SLOT_BITS`, except where the
     /// simulation narrows it so that small transactions outgrow a slot.
     slot_bits: u32,
+    /// The open transaction changed something of the mirrored database, or
+    /// may have.
+    touched: bool,
+    /// The transactions applied that did not, of the servers and tags none
+    /// of whose transactions did: see [`SourceMark::WithoutEffect`].
+    without_effect: Option<MysqlGtidSet>,
 }
 
 #[derive(Clone, Copy)]
@@ -7080,6 +7179,8 @@ impl StreamPosition {
                 floor: 0,
                 carry: 0,
                 slot_bits: SLOT_BITS,
+                touched: false,
+                without_effect: None,
             }),
             "gtid" | "filepos" => Ok(Self {
                 kind: PositionKind::FilePosition,
@@ -7100,6 +7201,8 @@ impl StreamPosition {
                 floor: 0,
                 carry: 0,
                 slot_bits: SLOT_BITS,
+                touched: false,
+                without_effect: None,
             }),
             "polling" => Err(CdcError::InvalidCheckpoint(
                 "polling checkpoint cannot start CDC".to_owned(),
@@ -7170,9 +7273,17 @@ impl StreamPosition {
             // and it is stored with the checkpoint, so a replay numbers the
             // same transactions the same way. Stored versions from before
             // the carry existed are the carry-zero case of the same layout.
+            //
+            // Sequences count per server and per tag: a promoted replica, a
+            // replica written to, or a new tag starts at one. Where that
+            // slot is not above every row stored, the transaction takes the
+            // next one that is. The floor moves by one slot for it, however
+            // far apart the counts are that alternate, and a replay finds
+            // the floor of its checkpoint again.
             return gtid
                 .sequence
                 .checked_add(self.carry)
+                .map(|slot| slot.max((self.floor >> self.slot_bits) + 1))
                 .filter(|slot| *slot < 1 << (64 - self.slot_bits))
                 .and_then(|slot| {
                     (slot << self.slot_bits)
@@ -7210,49 +7321,44 @@ impl StreamPosition {
         Ok((u64::from(file_index) << 48) | (u64::from(event_position) << 16) | u64::from(ordinal))
     }
 
-    /// Why the transaction just opened cannot be applied in order, if it
-    /// cannot. A source rebuilt under a new server identity numbers its
-    /// transactions from one again; resumed by GTID, each change it sent
-    /// would version below the stored row it replaces and lose to it,
-    /// silently. Only a fresh copy puts the two back in one order.
-    fn out_of_order(&self, event_position: u64) -> Result<Option<String>, CdcError> {
-        let first = self.version(event_position, 0)?;
-        Ok((first <= self.floor).then(|| {
-            let transaction = self.pending_gtid.as_ref().map_or_else(
-                || format!("{}:{event_position}", self.file),
-                |gtid| format!("GTID sequence {}", gtid.sequence),
-            );
-            format!(
-                "source transaction {transaction} versions at {first}, at or below the \
-                 {floor} already stored; the source's transaction numbering restarted",
-                floor = self.floor
-            )
-        }))
+    /// What a checkpoint at this position records about its source, `floor`
+    /// being the highest version stored by then.
+    fn marks(&self, database_id: &str, floor: u64) -> Vec<(String, String)> {
+        let Some(applied) = &self.gtid_set else {
+            return Vec::new();
+        };
+        let numbered = applied.highest().saturating_add(self.carry);
+        let floor = (floor >> self.slot_bits > numbered)
+            .then(|| SourceMark::VersionFloor.entry(database_id, floor.to_string()));
+        let without_effect = self
+            .without_effect
+            .as_ref()
+            .map(|idle| SourceMark::WithoutEffect.entry(database_id, idle.to_string()));
+        floor.into_iter().chain(without_effect).collect()
     }
 
-    /// Moves the open transaction, which is [`Self::out_of_order`], into the
-    /// slot above everything stored, and every later one along with it. For
-    /// a source that is known to go on from what is stored: a replica that
-    /// was promoted numbers its own transactions from one. `false`, and
-    /// nothing moved, where the slots would run out: a full copy starts them
-    /// over.
-    ///
-    /// The carry this adds to is stored with the checkpoint, and until then
-    /// a replay finds the same floor and moves to the same slot.
-    fn renumber(&mut self) -> bool {
-        let Some(gtid) = &self.pending_gtid else {
-            return false;
-        };
-        let slot = (self.floor >> self.slot_bits) + 1;
-        // Half of them stay for the transactions to come.
-        if slot >> (63 - self.slot_bits) > 0 {
-            return false;
+    /// Keeps `gtid`, about to join the executed set, beside it if it changed
+    /// nothing mirrored and nothing of its server and tag has. One that did
+    /// ends that for all of them: the ones before it are few, and those after
+    /// it could be scattered between ones that count.
+    fn note_effect(&mut self, gtid: &GtidIdentity) -> Result<(), CdcError> {
+        let tag = gtid.tag.as_deref();
+        if self.touched {
+            if let Some(idle) = &mut self.without_effect {
+                idle.forget(gtid.sid, tag);
+            }
+            return Ok(());
         }
-        let Some(carry) = slot.checked_sub(gtid.sequence) else {
-            return false;
+        let Some(applied) = &self.gtid_set else {
+            return Ok(());
         };
-        self.carry = carry;
-        true
+        let none = MysqlGtidSet::default();
+        if applied.agrees_on(self.without_effect.as_ref().unwrap_or(&none), gtid.sid, tag) {
+            self.without_effect
+                .get_or_insert_default()
+                .add_event(gtid.sid, tag, gtid.sequence)?;
+        }
+        Ok(())
     }
 
     /// Closes the open transaction, which staged `mutations` row mutations:
@@ -7265,10 +7371,13 @@ impl StreamPosition {
                 .carry
                 .checked_add(mutations >> self.slot_bits)
                 .ok_or_else(|| CdcError::Decode("GTID version exceeds UInt64".to_owned()))?;
+            self.touched |= mutations > 0;
+            self.note_effect(&gtid)?;
             if let Some(set) = &mut self.gtid_set {
                 set.add_event(gtid.sid, gtid.tag.as_deref(), gtid.sequence)?;
             }
         }
+        self.touched = false;
         Ok(())
     }
 
@@ -7989,7 +8098,7 @@ mod tests {
     }
 
     #[test]
-    fn a_transaction_numbered_below_the_stored_rows_is_refused() {
+    fn a_transaction_numbered_below_the_stored_rows_versions_above_them() {
         let mut position = StreamPosition::from_checkpoint(
             SnapshotCheckpointRecord {
                 kind: "gtid".to_owned(),
@@ -8009,20 +8118,51 @@ mod tests {
         };
         // Freshly copied rows sit at version zero: any transaction follows.
         open(&mut position, 1);
-        assert_eq!(position.out_of_order(120).expect("check"), None);
-
-        // Rows streamed up to sequence 900; the source was rebuilt under a
-        // new identity and numbers from one again.
+        assert_eq!(position.version(120, 0).expect("first"), (1 << 24) + 1);
+        // Where the numbers go on, a transaction's own is its slot.
         open(&mut position, 900);
         position.floor = position.version(120, 3).expect("stored");
         open(&mut position, 901);
-        assert_eq!(position.out_of_order(120).expect("check"), None);
+        assert_eq!(position.version(120, 0).expect("next"), (901 << 24) + 1);
+        // A server that counts from one again goes on above what is stored,
+        // and a replay from the same floor finds the same version.
         open(&mut position, 2);
-        let reason = position
-            .out_of_order(120)
-            .expect("check")
-            .expect("a restarted numbering is refused");
-        assert!(reason.contains("GTID sequence 2"), "{reason}");
+        assert_eq!(position.version(120, 0).expect("low"), (901 << 24) + 1);
+        assert_eq!(position.version(120, 9).expect("low"), (901 << 24) + 10);
+    }
+
+    /// Two counts far apart that alternate, as of a primary and a heartbeat
+    /// of its replica, or of two tags: a slot each, for as long as they do.
+    #[test]
+    fn counts_that_alternate_use_one_slot_a_transaction() {
+        let mut position = StreamPosition::from_checkpoint(
+            SnapshotCheckpointRecord {
+                kind: "gtid".to_owned(),
+                gtid_set: Some("3E11FA47-71CA-11E1-9E33-C80AA9429562:1-900".to_owned()),
+                binlog_file: Some("binlog.000462".to_owned()),
+                binlog_pos: Some(4),
+            },
+            SourceFlavor::Mysql,
+        )
+        .expect("position");
+        let first = 100_000_000_u64;
+        let mut last = 0;
+        for round in 0..20_000 {
+            for (sid, sequence) in [([7; 16], first + round), ([9; 16], 1 + round)] {
+                position.pending_gtid = Some(super::GtidIdentity {
+                    sid,
+                    tag: None,
+                    sequence,
+                });
+                let version = position.version(120, 0).expect("a version");
+                assert!(version > last, "round {round}");
+                last = version;
+                position.floor = version;
+                position.close_transaction(1).expect("close");
+            }
+        }
+        assert_eq!(last >> 24, first + 39_999);
+        assert_eq!(position.carry, 0);
     }
 
     #[test]
@@ -8098,7 +8238,6 @@ mod tests {
         // The next transaction is numbered above every one of them, and one
         // that stays inside its slot leaves the carry alone.
         open(&mut position, 6);
-        assert_eq!(position.out_of_order(300).expect("check"), None);
         assert_eq!(position.version(300, 0).expect("first"), (8 << 24) + 1);
         position.close_transaction(1 << 23).expect("close");
         assert_eq!(position.carry, 2);
@@ -8116,7 +8255,7 @@ mod tests {
     }
 
     #[test]
-    fn a_promoted_replicas_transactions_go_on_above_what_is_stored() {
+    fn rows_the_position_does_not_account_for_are_noticed() {
         let mut position = StreamPosition::from_checkpoint(
             SnapshotCheckpointRecord {
                 kind: "gtid".to_owned(),
@@ -8127,28 +8266,34 @@ mod tests {
             SourceFlavor::Mysql,
         )
         .expect("position");
-        let open = |position: &mut StreamPosition, sequence| {
+        let lost = |position: &StreamPosition, recorded: Option<u64>| {
+            let recorded = recorded.map(|floor| floor.to_string());
+            super::rows_past_the_position(position, position.floor, recorded.as_deref()).is_some()
+        };
+        // Rows of the last transaction applied, and a repair's above them.
+        position.floor = (900 << 24) + 40;
+        assert!(!lost(&position, None));
+        assert!(position.marks("db-1", position.floor).is_empty());
+        // Rows of the one after it: the position is behind the tables.
+        position.floor = (901 << 24) + 1;
+        assert!(lost(&position, None));
+        assert!(lost(&position, Some((900 << 24) + 1)));
+        // A promoted replica's first ten went above what was stored, and the
+        // checkpoint said so.
+        for sequence in 1..=10 {
             position.pending_gtid = Some(super::GtidIdentity {
                 sid: [9; 16],
                 tag: None,
                 sequence,
             });
-        };
-        position.floor = (900 << 24) + 40;
-        open(&mut position, 1);
-        assert!(position.out_of_order(200).expect("check").is_some());
-        assert!(position.renumber());
-        assert_eq!(position.version(200, 0).expect("first"), (901 << 24) + 1);
-        assert_eq!(position.out_of_order(200).expect("check"), None);
-        position.floor = position.version(200, 5).expect("sixth");
-        position.close_transaction(6).expect("close");
-        // The ones after it follow without being moved again.
-        open(&mut position, 2);
-        assert_eq!(position.out_of_order(300).expect("check"), None);
-        assert_eq!(position.version(300, 0).expect("next"), (902 << 24) + 1);
-        // Too few slots left to go on in: a full copy starts them over.
-        position.floor = 1 << 63;
-        assert!(!position.renumber());
+            position.floor = position.version(200, 0).expect("a version");
+            position.close_transaction(1).expect("close");
+        }
+        let marks = position.marks("db-1", position.floor);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].1, position.floor.to_string());
+        assert!(!lost(&position, Some(position.floor)));
+        assert!(lost(&position, Some(position.floor - (1 << 24))));
     }
 
     #[test]

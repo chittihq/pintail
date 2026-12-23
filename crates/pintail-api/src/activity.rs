@@ -137,6 +137,7 @@ pub(crate) async fn retry_dead_letter(
     let table = table.to_owned();
     drop(metadata);
     state.require_replicated(&record.database_id, "a dead-letter retry")?;
+    state.require_current_source(&record.database_id, "a dead-letter retry")?;
     let claim = state
         .acquire_operator_job(
             &record.database_id,

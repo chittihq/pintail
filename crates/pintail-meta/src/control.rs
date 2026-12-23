@@ -1121,6 +1121,11 @@ impl MetaStore {
         if changed == 0 {
             bail!("database {id} does not exist");
         }
+        if update.encrypted_dsn.is_some() {
+            // How long the server before lacked transactions says nothing of
+            // the one the new address leads to.
+            self.set_source_mark(crate::SourceMark::LacksSince, id, None)?;
+        }
         Ok(())
     }
 

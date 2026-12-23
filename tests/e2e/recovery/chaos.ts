@@ -352,7 +352,7 @@ function logFlags(path: string): string[] {
   let text = ''
   try { text = readFileSync(path, 'utf8') } catch { return [] }
   const flags: string[] = []
-  for (const [flag, pattern] of [['panic', /panicked/], ['renumbered', /numbering restarted/], ['needs-resync', /needs_resync|quarantined/],
+  for (const [flag, pattern] of [['panic', /panicked/], ['renumbered', /past every transaction the position names/], ['needs-resync', /needs_resync|quarantined/],
     ['recopy', /resnapshot|copied again|recopy/i], ['corrupt', /corrupt/i], ['fold', /folds one key range/], ['index', /indexed the keys/]] as const) {
     const count = text.split('\n').filter(line => pattern.test(line)).length
     if (count) flags.push(`${flag}:${count}`)

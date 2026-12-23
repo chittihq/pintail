@@ -21,10 +21,10 @@ async function value(source: Source, sql: string) {
   const [rows] = await source.root.query({ sql, rowsAsArray: true, timeout: 60_000 })
   return String((rows as unknown[][])[0]?.[0])
 }
-/** Makes `replica` follow `primary` by the names of transactions; its own history goes. */
+/** Makes `replica` follow `primary` by the names of transactions. It keeps those of its own, as one that was set up by hand does. */
 async function replicate(primary: Source, replica: Source, fresh: boolean) {
   const host = (await docker('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', primary.name)).stdout.trim()
-  if (fresh) await statement(replica, "SET sql_log_bin=0; DROP USER 'pintail'@'%'; SET sql_log_bin=1; RESET BINARY LOGS AND GTIDS")
+  if (fresh) await statement(replica, "SET sql_log_bin=0; DROP USER 'pintail'@'%'; SET sql_log_bin=1")
   await statement(replica, `CHANGE REPLICATION SOURCE TO SOURCE_HOST='${host}',SOURCE_PORT=3306,SOURCE_USER='root',SOURCE_PASSWORD='pintail-root',SOURCE_AUTO_POSITION=1,GET_SOURCE_PUBLIC_KEY=1; START REPLICA`)
 }
 async function level(primary: Source, replica: Source) {
@@ -100,26 +100,131 @@ const promoted = (ctx: Context) => pair(ctx, async (subject, primary, replica) =
   await subject.prove()
 })
 
-/** The mirror is ahead of the replica it is pointed at, for a while: not caught up meanwhile, and not copied. */
+/** What the mirror serves, by a number that every row and change of `round` moves. */
+const served = async (subject: Subject) => JSON.stringify(await subject.replicaRows('SELECT COUNT(*),SUM(seq),MAX(id) FROM a_side'))
+/** Watches a mirror that has to stand still: what it claimed, served and said meanwhile. */
+async function standsStill(subject: Subject, seconds: number) {
+  const before = await served(subject)
+  await until('it says that it waits', async () => Boolean((await subject.status()).replication.waiting_for_source), 30_000)
+  const faults = new Set<string>()
+  let message = ''
+  const end = Date.now() + seconds * 1000
+  while (Date.now() < end) {
+    const { replication } = await subject.status()
+    if (replication.caught_up) faults.add('claims to be caught up')
+    if (!replication.waiting_for_source) faults.add('does not say that it waits')
+    message = replication.waiting_for_source?.message ?? message
+    const now = await served(subject)
+    if (now !== before) faults.add(`served ${before}, then ${now}`)
+    await Bun.sleep(500)
+  }
+  return { faults: [...faults], message }
+}
+
+/**
+ * The mirror is ahead of the replica it is pointed at. The replica has a
+ * transaction of its own and does not apply the primary's at the moment, for
+ * longer than a server that is no replica is given. The mirror waits for it,
+ * through a restart too, and copies nothing.
+ */
 const late = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await level(primary, replica)
-  await statement(replica, 'STOP REPLICA SQL_THREAD')
+  await statement(replica, 'STOP REPLICA')
   await subject.sql(round(2))
   const wrong = await exact(subject, 'ahead-of-the-replica')
+  await statement(replica, `USE ${subject.schema}; INSERT INTO a_side VALUES(9000,1,'its own')`)
   const copied = await copies(subject)
   await pointAt(subject, replica)
-  await Bun.sleep(5_000)
-  const claims: string[] = []
-  for (let n = 0; n < 30; n++) { if ((await subject.status()).replication.caught_up) claims.push(`${n / 2} s`); await Bun.sleep(500) }
-  await statement(replica, 'START REPLICA SQL_THREAD')
+  const first = await standsStill(subject, 80)
+  const early = await copied()
+  await ctx.restart()
+  const second = await standsStill(subject, 10)
+  const refused = await subject.api(`${subject.path}/tables/a_side/resync`, 'POST').then(() => 'accepted', error => String(error))
+  const third = await standsStill(subject, 5)
+  await statement(replica, 'START REPLICA')
   await level(primary, replica)
   await promote(replica)
   await subject.sql(round(3))
   wrong.push(...await exact(subject, 'the-replica-has-caught-up'))
-  const again = await copied()
-  ctx.check('server:not-caught-up-with-a-server-behind', !claims.length, claims.join(', '))
+  const faults = [...first.faults, ...second.faults, ...third.faults]
+  const again = [...early, ...await copied()]
+  ctx.check('server:copies-no-table-from-a-late-replica', refused.includes('409') && refused.includes('has to wait'), refused)
+  ctx.check('server:stands-still-behind-a-late-replica', !faults.length, faults.join(', '))
+  ctx.check('server:says-why-since-when-and-what-to-do', /lacks \d+ transactions.*since \d{4}-.*copied again.*forced snapshot/.test(first.message), first.message)
   ctx.check('server:a-late-replica-copies-nothing', !again.length, again.join(', '))
   ctx.check('server:a-late-replica-loses-nothing', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
+/**
+ * The replica has transactions of its own that change nothing mirrored, a
+ * monitor's among them, made while the mirror reads from it. The primary
+ * never gets them, and the mirror goes back to it all the same.
+ */
+const own = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  const copied = await copies(subject)
+  await pointAt(subject, replica)
+  const wrong = await exact(subject, 'on-the-replica')
+  await statement(replica, "CREATE DATABASE monitor; CREATE TABLE monitor.beat(id INT PRIMARY KEY, n INT); INSERT INTO monitor.beat VALUES(1,0); CREATE USER 'reader'@'%'")
+  for (let n = 0; n < 20; n++) await statement(replica, 'UPDATE monitor.beat SET n=n+1')
+  await subject.follow(primary); await subject.sql(round(2)); await subject.follow(replica)
+  await level(primary, replica)
+  wrong.push(...await exact(subject, 'after-its-own'))
+  await ctx.restart()
+  await statement(replica, 'UPDATE monitor.beat SET n=n+1')
+  wrong.push(...await exact(subject, 'after-its-own-and-a-restart'))
+  const early = await copied()
+  await pointAt(subject, primary)
+  await subject.sql(round(3))
+  wrong.push(...await exact(subject, 'back-at-the-primary', 45_000))
+  const again = [...early, ...await copied()]
+  ctx.check('server:a-replicas-own-transactions-copy-nothing', !again.length, again.join(', '))
+  ctx.check('server:a-replicas-own-transactions-are-no-loss', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
+/** A server the mirror waits for, whose rows the operator wants now: a forced snapshot ends the wait at once. */
+const ended = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  await statement(replica, 'STOP REPLICA')
+  await subject.sql(round(2))
+  await exact(subject, 'ahead-of-the-replica')
+  await pointAt(subject, replica)
+  const { faults } = await standsStill(subject, 5)
+  ctx.check('server:stands-still-until-told', !faults.length, faults.join(', '))
+  const told = Date.now()
+  await subject.ask('/snapshot', { force: true })
+  const wrong = await exact(subject, 'after-the-forced-snapshot', 40_000)
+  const { waiting_for_source } = (await subject.status()).replication
+  ctx.check('server:a-forced-snapshot-ends-the-wait', !wrong.length && !waiting_for_source, `${Date.now() - told} ms; ${wrong.join(' || ')} ${waiting_for_source?.message ?? ''}`)
+  await promote(replica)
+  await subject.sql(round(3))
+  await subject.prove()
+})
+
+/**
+ * The source sends a transaction and holds its commit back until a
+ * semi-synchronous replica acknowledges it, which none does for longer than a
+ * lost transaction is waited for. It lost nothing, and nothing is copied.
+ */
+const held = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  const copied = await copies(subject)
+  await statement(primary, "INSTALL PLUGIN rpl_semi_sync_source SONAME 'semisync_source.so'; SET GLOBAL rpl_semi_sync_source_timeout=600000; SET GLOBAL rpl_semi_sync_source_enabled=ON")
+  const writer = await primary.connect(subject.schema)
+  const commit = writer.query("INSERT INTO a_side VALUES(9100,1,'held back')")
+  const lands = await until('the mirror has it', async () => (await subject.replicaRows('SELECT COUNT(*) FROM a_side WHERE id=9100'))[0][0] === '1', 30_000).then(() => true, () => false)
+  const { faults, message } = await standsStill(subject, 80)
+  await statement(primary, 'SET GLOBAL rpl_semi_sync_source_enabled=OFF')
+  await commit
+  writer.destroy()
+  await subject.sql(round(2))
+  const wrong = await exact(subject, 'after-the-acknowledgement')
+  const again = await copied()
+  ctx.check('server:sent-before-it-is-committed', lands)
+  ctx.check('server:stands-still-while-a-commit-is-held-back', !faults.length && message.includes('semi-synchronous'), `${faults.join(', ')} ${message}`)
+  ctx.check('server:a-held-back-commit-copies-nothing', !again.length && !wrong.length, [...again, ...wrong].join(' || '))
   await subject.prove()
 })
 
@@ -237,6 +342,9 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
   { slug: 'server-replica-late', area: 'operator', long: true, promise, run: late },
+  { slug: 'server-replica-own-writes', area: 'operator', promise, run: own },
+  { slug: 'server-wait-ended', area: 'operator', promise, run: ended },
+  { slug: 'server-commit-held-back', area: 'operator', long: true, promise, run: held },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-other-by-file', area: 'operator', promise, run: ctx => byPosition(ctx) },
   { slug: 'server-other-mariadb', area: 'operator', long: true, promise, run: ctx => byPosition(ctx, 'mariadb:11.4') },
