@@ -29,6 +29,14 @@ pub(crate) fn columns(
                 column.colflags |= ColumnFlags::BINARY_FLAG;
             }
             column.column.clone_from(&projection.name);
+            // The hidden columns sort the totals after their groups; any
+            // other sort key was written.
+            if rollup(query)
+                && query.order_by.len() > query.hidden_sort_columns
+                && rollup_key(&projection.expr, query)
+            {
+                copied_rollup_key(&mut column);
+            }
             if query.recursive.is_some() {
                 column.column_length = column.column_length.saturating_add(1);
                 set_flags(&mut column, 0);
@@ -417,8 +425,11 @@ fn expression(
                     // of up to eleven digits as INT (measured against MySQL
                     // 8.4); a merged one keeps the type, and so does a set
                     // operation, whose rows are stored under its own.
-                    if materialized_derived(input)
+                    if rollup(input) && rollup_key(&projection.expr, input) {
+                        copied_rollup_key(&mut column);
+                    } else if materialized_derived(input)
                         && !united(input)
+                        && !stored_column(&projection.expr, input)
                         && integer(&column)
                         && column.column_length <= 11
                     {
@@ -1138,6 +1149,44 @@ fn united(query: &BoundQuery) -> bool {
     (!query.union_all.is_empty() || !query.set_ops.is_empty()) && !rollup(query)
 }
 
+/// The grouping key `expr` reads, as a slot of either spelling.
+fn key_of<'a>(expr: &BoundExpr, query: &'a BoundQuery) -> Option<&'a BoundExpr> {
+    match &expr.kind {
+        BoundExprKind::GroupKey(index) | BoundExprKind::Aggregate(index) => {
+            query.group_by.get(*index)
+        }
+        _ => None,
+    }
+}
+
+fn rollup_key(expr: &BoundExpr, query: &BoundQuery) -> bool {
+    key_of(expr, query).is_some()
+}
+
+/// Whether `expr` hands on a table's own column, which keeps its declared
+/// type where a computed integer is stored as INT.
+fn stored_column(expr: &BoundExpr, query: &BoundQuery) -> bool {
+    let read = key_of(expr, query).unwrap_or(expr);
+    matches!(resolved_expr(read, query).kind, BoundExprKind::Column(_))
+}
+
+/// A key of `GROUP BY ... WITH ROLLUP` as `MySQL` stores it when it copies
+/// the rollup's rows, to sort them or for the query around it: the key is an
+/// expression there, NULL in the totals, so one of up to eleven digits is an
+/// INT whatever the column was - a YEAR is INT UNSIGNED (measured against
+/// `MySQL` 8.4). A rollup sent as it is produced keeps the column's type.
+fn copied_rollup_key(column: &mut Column) {
+    let year = column.coltype == ColumnType::MysqlTypeYear;
+    if year || (integer(column) && column.column_length <= 11) {
+        column.coltype = ColumnType::MysqlTypeLong;
+        if year {
+            // INT UNSIGNED, without YEAR's zero-filled display.
+            let flags = column.colflags.bits() & !64;
+            set_flags(column, flags);
+        }
+    }
+}
+
 fn group_key(column: &mut Column, expr: &BoundExpr) {
     if !matches!(expr.kind, BoundExprKind::Column(_)) {
         if column.character_set != 63 {
@@ -1812,6 +1861,57 @@ mod tests {
             ColumnType::MysqlTypeNewdecimal,
             "a written SUM keeps its DECIMAL"
         );
+    }
+
+    /// Measured against `MySQL` 8.4: a rollup's key keeps its column's type
+    /// when the rollup is sent as it is produced, and is an INT once its
+    /// rows are copied, to sort them or for a query around it.
+    #[test]
+    fn a_rollup_key_is_an_int_once_the_rows_are_copied() {
+        use ColumnType::{
+            MysqlTypeLong as Int, MysqlTypeLonglong as Big, MysqlTypeTiny as Tiny,
+            MysqlTypeYear as Year,
+        };
+        for (sql, expected) in [
+            (
+                "SELECT y FROM widths GROUP BY y WITH ROLLUP",
+                (Year, true, 4),
+            ),
+            (
+                "SELECT y FROM widths GROUP BY y WITH ROLLUP ORDER BY y",
+                (Int, true, 4),
+            ),
+            (
+                "SELECT k FROM (SELECT y AS k FROM widths GROUP BY y WITH ROLLUP) d",
+                (Int, true, 4),
+            ),
+            (
+                "SELECT k FROM (SELECT y AS k FROM widths GROUP BY y) d",
+                (Year, true, 4),
+            ),
+            (
+                "SELECT k FROM (SELECT s8, MAX(y) AS k FROM widths GROUP BY s8 WITH ROLLUP) d",
+                (Year, true, 4),
+            ),
+            (
+                "SELECT s8 FROM widths GROUP BY s8 WITH ROLLUP",
+                (Tiny, false, 4),
+            ),
+            (
+                "SELECT s8 FROM widths GROUP BY s8 WITH ROLLUP ORDER BY s8",
+                (Int, false, 4),
+            ),
+            (
+                "SELECT s64 FROM widths GROUP BY s64 WITH ROLLUP ORDER BY s64",
+                (Big, false, 20),
+            ),
+            (
+                "SELECT x FROM (SELECT DISTINCT u8 AS x FROM widths) d",
+                (Tiny, true, 3),
+            ),
+        ] {
+            assert_eq!(declared(sql), [expected], "{sql}");
+        }
     }
 
     #[test]

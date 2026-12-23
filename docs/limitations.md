@@ -509,7 +509,9 @@ stays readable as a list of things to fix.
 - `GROUP BY ... WITH ROLLUP` is refused beside `SELECT DISTINCT` and
   beside a window function. `GROUPING()` is accepted in the select list and
   in `HAVING` and refused in `ORDER BY`; name the select item
-  (`GROUPING(a) AS g ... ORDER BY g`) instead.
+  (`GROUPING(a) AS g ... ORDER BY g`) instead. A key of a rollup over a
+  join keeps its column's type (YEAR, TINYINT) where `MySQL`'s plan may copy
+  the rows first and declare it INT.
 - `UUID()` returns a random (version 4) identifier where MySQL returns a
   time-based (version 1) one; length, layout and `IS_UUID` agree.
 - A FROM-less subquery whose aggregate reads an outer column
