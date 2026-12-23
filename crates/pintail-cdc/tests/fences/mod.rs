@@ -730,6 +730,59 @@ async fn a_name_typed_in_other_letters_finds_its_rows() {
     mirror.assert_exact("fresh");
 }
 
+/// The probe each schema statement waits for reads the shapes of all tables
+/// at once, and the same ones as a probe that goes from table to table.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
+    use pintail_probe::{RowCounts, probe_with};
+    let mut many = String::new();
+    for n in 0..60 {
+        write!(
+            many,
+            "CREATE TABLE m{n} (id INT PRIMARY KEY, a VARCHAR(20) DEFAULT 'x', b INT, \
+             UNIQUE KEY (b), KEY two (a, b));"
+        )
+        .expect("writing to a string cannot fail");
+    }
+    let mirror = Mirror::of(&format!(
+        "{many}CREATE TABLE T1 (a INT, b INT NOT NULL, UNIQUE KEY (b)); CREATE TABLE t1 (z INT);\
+         CREATE TABLE line (id INT, no INT, m0_id INT, m1_b INT, half INT AS (no / 2) VIRTUAL, \
+          PRIMARY KEY (id, no), CONSTRAINT up FOREIGN KEY (m0_id) REFERENCES m0 (id) ON DELETE CASCADE,\
+          CONSTRAINT aside FOREIGN KEY (m1_b) REFERENCES m1 (b) ON UPDATE SET NULL);\
+         CREATE TABLE part (line_id INT, line_no INT, KEY (line_no, line_id), \
+          FOREIGN KEY (line_id, line_no) REFERENCES line (id, no) ON DELETE CASCADE);"
+    ))
+    .await;
+    let selects = || {
+        mirror
+            .source("SHOW GLOBAL STATUS LIKE 'Com_select';")
+            .split_whitespace()
+            .last()
+            .and_then(|count| count.parse::<u64>().ok())
+            .expect("a count")
+    };
+    let shapes = |report: ProbeReport| {
+        report
+            .tables
+            .into_iter()
+            .map(|mut table| {
+                (table.estimated_rows, table.rows_are_exact) = (None, false);
+                table
+            })
+            .collect::<Vec<_>>()
+    };
+    let one_by_one = shapes(mirror.probe().await);
+    let before = selects();
+    let at_once = probe_with(&mirror.pool, "app", RowCounts::Estimated)
+        .await
+        .expect("probe");
+    let asked = selects() - before;
+    assert_eq!(one_by_one.len(), 64);
+    assert_eq!(shapes(at_once), one_by_one);
+    assert!(asked < 20, "{asked} statements for 64 tables");
+}
+
 /// `App` and `app` are two databases on a server that tells case apart.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]

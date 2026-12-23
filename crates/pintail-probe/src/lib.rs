@@ -799,15 +799,24 @@ pub async fn probe_with(
             (database,),
         )
         .await?;
-    // Cost here scales with table count, not schema size: each table below
-    // issues its own column, index, foreign-key and key-usage queries. A
-    // measured 82-table source took 11.6 seconds, which is long enough that
-    // a caller with a deadline can abandon a probe the server then completes
-    // for nobody - and until these lines existed there was no way to tell
-    // that apart from a probe that hung.
+    // A counting probe's cost scales with table count, not schema size: each
+    // table below issues its own column, index, foreign-key and key-usage
+    // queries, as near as can be to its count. A measured 82-table source
+    // took 11.6 seconds, which is long enough that a caller with a deadline
+    // can abandon a probe the server then completes for nobody - and until
+    // these lines existed there was no way to tell that apart from a probe
+    // that hung.
     let started = std::time::Instant::now();
     let total = raw_tables.len();
     pintail_log::log_info!("probe start db={database} tables={total}");
+    // One that does not count runs for every schema statement of the stream,
+    // which waits for it, and reads all tables' shapes in one go. All of
+    // them, whatever the statement names: the foreign keys that lead to a
+    // table are other tables' own.
+    let mut catalogue = match counts {
+        RowCounts::Exact => None,
+        RowCounts::Estimated => Some(read_catalogue(&mut connection, database, None).await?),
+    };
     let mut counting_spent = std::time::Duration::ZERO;
     let mut tables = Vec::with_capacity(raw_tables.len());
     let mut vanished = Vec::new();
@@ -832,16 +841,25 @@ pub async fn probe_with(
             }
             RowCounts::Estimated => None,
         };
-        let probed = probe_table(
-            &mut connection,
-            database,
-            name,
-            engine,
-            counted.or(estimated_rows),
-            counted.is_some(),
-            flavor,
-        )
-        .await?;
+        let rows = counted.or(estimated_rows);
+        let probed = match &mut catalogue {
+            Some(catalogue) => {
+                let raw = catalogue.remove(&name).unwrap_or_default();
+                table_from(name, engine, rows, counted.is_some(), flavor, raw)?
+            }
+            None => {
+                probe_table(
+                    &mut connection,
+                    database,
+                    name,
+                    engine,
+                    rows,
+                    counted.is_some(),
+                    flavor,
+                )
+                .await?
+            }
+        };
         pintail_log::log_debug!(
             "probe table db={database} table={probed_name} {}/{total} {}ms",
             index + 1,
@@ -985,8 +1003,6 @@ fn retain_surviving(tables: &mut Vec<SourceTable>, surviving: &[String]) -> Vec<
 
 /// Reads one listed table's shape. `None` when the source no longer holds
 /// the table: it was dropped after the listing that named it.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
 async fn probe_table(
     connection: &mut mysql_async::Conn,
     database: &str,
@@ -996,21 +1012,143 @@ async fn probe_table(
     rows_are_exact: bool,
     flavor: SourceFlavor,
 ) -> Result<Option<SourceTable>, ProbeError> {
-    type IndexRow = (String, u8, u32, Option<String>, Option<u64>);
-    let column_rows: Vec<mysql_async::Row> = connection
+    let raw = read_catalogue(connection, database, Some(&table))
+        .await?
+        .remove(&table)
+        .unwrap_or_default();
+    table_from(table, engine, estimated_rows, rows_are_exact, flavor, raw)
+}
+
+/// What the source's catalogue says of one table, as it says it.
+#[derive(Default)]
+struct RawTable {
+    columns: Vec<RawColumn>,
+    index_parts: Vec<RawIndexPart>,
+    cascade_rules: Vec<CascadeRuleRow>,
+    /// Constraint, column and referenced column of each foreign key member.
+    members: Vec<(String, String, Option<String>)>,
+}
+
+/// Reads the catalogue of one table, or in as many statements that of every
+/// table of the database, by the tables' names.
+#[allow(clippy::too_many_lines)] // four statements and their rows, one after another
+async fn read_catalogue(
+    connection: &mut mysql_async::Conn,
+    database: &str,
+    table: Option<&str>,
+) -> Result<BTreeMap<String, RawTable>, ProbeError> {
+    type IndexRow = (String, String, u8, u32, Option<String>, Option<u64>);
+    type RuleRow = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    );
+    let of_table = if table.is_some() {
+        "AND TABLE_NAME = ?"
+    } else {
+        ""
+    };
+    let parameters = || {
+        std::iter::once(database)
+            .chain(table)
+            .map(mysql_async::Value::from)
+            .collect::<Vec<_>>()
+    };
+    let mut tables = BTreeMap::<String, RawTable>::new();
+    let columns: Vec<mysql_async::Row> = connection
         .exec(
-            "SELECT COLUMN_NAME, ORDINAL_POSITION, IS_NULLABLE, DATA_TYPE, COLUMN_TYPE, \
-                    NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, \
-                    CHARACTER_SET_NAME, COLLATION_NAME, EXTRA, GENERATION_EXPRESSION, \
-                    COLUMN_DEFAULT \
-             FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-             ORDER BY ORDINAL_POSITION",
-            (database, &table),
+            format!(
+                "SELECT COLUMN_NAME, ORDINAL_POSITION, IS_NULLABLE, DATA_TYPE, COLUMN_TYPE, \
+                        NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, \
+                        CHARACTER_SET_NAME, COLLATION_NAME, EXTRA, GENERATION_EXPRESSION, \
+                        COLUMN_DEFAULT, TABLE_NAME \
+                 FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? {of_table} \
+                 ORDER BY TABLE_NAME, ORDINAL_POSITION"
+            ),
+            parameters(),
         )
         .await?;
-    let raw_columns = column_rows
-        .into_iter()
+    for (table, column) in raw_columns(columns)? {
+        tables.entry(table).or_default().columns.push(column);
+    }
+    let indexes: Vec<IndexRow> = connection
+        .exec(
+            format!(
+                "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART \
+                 FROM information_schema.STATISTICS \
+                 WHERE TABLE_SCHEMA = ? {of_table} \
+                 ORDER BY TABLE_NAME, CASE WHEN INDEX_NAME = 'PRIMARY' THEN 0 ELSE 1 END, \
+                          INDEX_NAME, SEQ_IN_INDEX"
+            ),
+            parameters(),
+        )
+        .await?;
+    for (table, name, non_unique, sequence, column, prefix_length) in indexes {
+        if let Some(column) = column {
+            tables
+                .entry(table)
+                .or_default()
+                .index_parts
+                .push(RawIndexPart {
+                    name,
+                    non_unique: non_unique != 0,
+                    sequence,
+                    column,
+                    prefix_length,
+                });
+        }
+    }
+    let rules: Vec<RuleRow> = connection
+        .exec(
+            format!(
+                "SELECT TABLE_NAME, CONSTRAINT_NAME, DELETE_RULE, UPDATE_RULE, \
+                        UNIQUE_CONSTRAINT_NAME, REFERENCED_TABLE_NAME \
+                 FROM information_schema.REFERENTIAL_CONSTRAINTS \
+                 WHERE CONSTRAINT_SCHEMA = ? {of_table} \
+                 ORDER BY TABLE_NAME, CONSTRAINT_NAME"
+            ),
+            parameters(),
+        )
+        .await?;
+    for (table, name, delete_rule, update_rule, unique, referenced) in rules {
+        tables.entry(table).or_default().cascade_rules.push((
+            name,
+            delete_rule,
+            update_rule,
+            unique,
+            referenced,
+        ));
+    }
+    let members: Vec<(String, String, String, Option<String>)> = connection
+        .exec(
+            format!(
+                "SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_COLUMN_NAME \
+                 FROM information_schema.KEY_COLUMN_USAGE \
+                 WHERE TABLE_SCHEMA = ? {of_table} \
+                   AND REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION"
+            ),
+            parameters(),
+        )
+        .await?;
+    for (table, constraint, column, referenced) in members {
+        tables
+            .entry(table)
+            .or_default()
+            .members
+            .push((constraint, column, referenced));
+    }
+    Ok(tables)
+}
+
+/// The rows of `information_schema.COLUMNS` as [`read_catalogue`] asks for
+/// them, each with its table's name.
+fn raw_columns(rows: Vec<mysql_async::Row>) -> Result<Vec<(String, RawColumn)>, ProbeError> {
+    rows.into_iter()
         .map(|mut row| {
             fn take<T>(
                 row: &mut mysql_async::Row,
@@ -1042,7 +1180,8 @@ async fn probe_table(
             let generation_expression: Option<String> =
                 take(&mut row, 11, "GENERATION_EXPRESSION")?;
             let default_value: Option<String> = take(&mut row, 12, "COLUMN_DEFAULT")?;
-            Ok(RawColumn {
+            let table: String = take(&mut row, 13, "TABLE_NAME")?;
+            let column = RawColumn {
                 ordinal,
                 name,
                 nullable: nullable.eq_ignore_ascii_case("YES"),
@@ -1056,60 +1195,36 @@ async fn probe_table(
                 extra,
                 generation_expression: generation_expression.unwrap_or_default(),
                 default_value,
-            })
+            };
+            Ok((table, column))
         })
-        .collect::<Result<Vec<_>, ProbeError>>()?;
+        .collect()
+}
+
+/// A listed table's shape from what the catalogue says of it. `None` when it
+/// says nothing: every table has at least one column, so a listed table
+/// without any is one the source dropped since.
+#[allow(clippy::too_many_lines)] // linear mapping of one table's catalogue rows
+fn table_from(
+    table: String,
+    engine: Option<String>,
+    estimated_rows: Option<u64>,
+    rows_are_exact: bool,
+    flavor: SourceFlavor,
+    raw: RawTable,
+) -> Result<Option<SourceTable>, ProbeError> {
+    let RawTable {
+        columns: raw_columns,
+        index_parts,
+        cascade_rules,
+        members: member_rows,
+    } = raw;
     if raw_columns.is_empty() {
-        // Every table has at least one column, so a listed table without
-        // any is one the source dropped since.
         return Ok(None);
     }
-
-    let index_rows: Vec<IndexRow> = connection
-        .exec(
-            "SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART \
-             FROM information_schema.STATISTICS \
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-             ORDER BY CASE WHEN INDEX_NAME = 'PRIMARY' THEN 0 ELSE 1 END, \
-                      INDEX_NAME, SEQ_IN_INDEX",
-            (database, &table),
-        )
-        .await?;
-    let index_parts = index_rows
-        .into_iter()
-        .filter_map(|(name, non_unique, sequence, column, prefix_length)| {
-            column.map(|column| RawIndexPart {
-                name,
-                non_unique: non_unique != 0,
-                sequence,
-                column,
-                prefix_length,
-            })
-        })
-        .collect::<Vec<_>>();
     let key = choose_key(&raw_columns, &index_parts);
     let unique_keys = usable_unique_keys(&raw_columns, &index_parts);
     let secondary = secondary_indexes(&index_parts);
-    let cascade_rules: Vec<CascadeRuleRow> = connection
-        .exec(
-            "SELECT CONSTRAINT_NAME, DELETE_RULE, UPDATE_RULE, \
-                    UNIQUE_CONSTRAINT_NAME, REFERENCED_TABLE_NAME \
-             FROM information_schema.REFERENTIAL_CONSTRAINTS \
-             WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ? \
-             ORDER BY CONSTRAINT_NAME",
-            (database, &table),
-        )
-        .await?;
-    let member_rows: Vec<(String, String, Option<String>)> = connection
-        .exec(
-            "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_COLUMN_NAME \
-             FROM information_schema.KEY_COLUMN_USAGE \
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-               AND REFERENCED_TABLE_NAME IS NOT NULL \
-             ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
-            (database, &table),
-        )
-        .await?;
     let foreign_keys = cascade_rules
         .iter()
         .filter_map(
