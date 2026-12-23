@@ -47,16 +47,19 @@ const CLIENT_ONLY_PARAMETERS: &[&str] = &[
 /// Set up here, it is set again after each reset. Statements of their own: a
 /// proxy that follows a session's settings can fail to read them in one.
 ///
-/// The last undoes what a server's settings do to reads. Under some of the
-/// modes `sql_mode` can hold, a `CHAR` comes back padded to its full length
-/// or a statement of ours means something else, and a limit on how long a
-/// statement runs cuts a long copy off each time it is tried. The limit has
-/// another name on either server, and neither knows the other's: `MySQL` runs
-/// the text of the first comment and `MariaDB` that of the second.
+/// The last undoes what a server's settings do to reads. Under one of the
+/// modes `sql_mode` can hold, a `CHAR` comes back padded to its full length:
+/// that one goes. The others stay, because a virtual column is computed at
+/// each read in the mode of the session that reads it, and can fail in
+/// another than the one it was made for. A limit on how long a statement runs
+/// cuts a long copy off each time it is tried. It has another name on either
+/// server, and neither knows the other's: `MySQL` runs the text of the first
+/// comment and `MariaDB` that of the second.
 const SESSION: [&str; 3] = [
     "SET NAMES utf8mb4",
     "SET time_zone = '+00:00'",
-    "SET /*!50708 max_execution_time = 0, */ /*M!100101 max_statement_time = 0, */ sql_mode = ''",
+    "SET /*!50708 max_execution_time = 0, */ /*M!100101 max_statement_time = 0, */ \
+     sql_mode = REPLACE(@@sql_mode, 'PAD_CHAR_TO_FULL_LENGTH', '')",
 ];
 
 /// What a source's own defaults would have made of the values read from it:

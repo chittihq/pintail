@@ -7,7 +7,7 @@ const promise = 'crates/pintail-snapshot/src/lib.rs: a row read by a copy is the
 /** A server whose defaults are not the ones every other scenario has: latin1 text, and a clock at +05:30. */
 const elsewhere = ['--character-set-server=latin1', '--collation-server=latin1_swedish_ci', '--default-time-zone=+05:30']
 
-interface Fixture { tables: string[]; seed: string; write: (round: number) => string }
+interface Fixture { tables: string[]; seed: string; write: (round: number) => string; args?: string[] }
 
 /** What latin1 can hold, what it cannot, and names it cannot. */
 const text: Fixture = {
@@ -45,8 +45,21 @@ const time: Fixture = {
     UPDATE moments SET at='2025-06-0${n} 00:10:00.5',wall='2025-06-0${n} 00:10:00.5' WHERE id=2`,
 }
 
+/**
+ * A virtual column is computed at each read, and 5.7 computes it in the mode
+ * of the session that reads it: this one is an error, for the whole table, in
+ * any mode but the one it was made in.
+ */
+const signed: Fixture = {
+  args: ['--sql-mode=NO_ENGINE_SUBSTITUTION,NO_UNSIGNED_SUBTRACTION'],
+  tables: ['levels'],
+  seed: `CREATE TABLE levels(id BIGINT PRIMARY KEY, low INT UNSIGNED, high INT UNSIGNED, less BIGINT AS (low-high) VIRTUAL);
+    INSERT INTO levels(id,low,high) VALUES(1,1,3),(2,5,2),(3,0,4000000000)`,
+  write: n => `INSERT INTO levels(id,low,high) VALUES(${n * 10},${n},7); UPDATE levels SET high=${10 + n} WHERE id=2`,
+}
+
 async function values(ctx: Context, mode: Mode, fixture: Fixture, image?: string) {
-  const source = new Source(false, elsewhere, image)
+  const source = new Source(false, [...elsewhere, ...fixture.args ?? []], image)
   try {
     await source.start()
     const subject = new Subject(ctx, 'int', mode, source)
@@ -428,6 +441,7 @@ export const sessionScenarios: Scenario[] = [...upgrades,
   { slug: 'session-limited-mariadb', area: 'operator', long: true, promise, run: ctx => hostile(ctx, 'cdc', true, 'mariadb:11.4') },
   { slug: 'session-padded-cdc', area: 'operator', long: true, promise, run: ctx => hostile(ctx, 'cdc', false) },
   { slug: 'session-padded-poll', area: 'operator', promise, run: ctx => hostile(ctx, 'polling', false) },
+  { slug: 'session-signed-cdc-57', area: 'operator', promise, run: ctx => values(ctx, 'cdc', signed, 'mysql:5.7') },
   { slug: 'session-wide-cdc-57', area: 'operator', long: true, promise, run: ctx => values(ctx, 'cdc', wide, 'mysql:5.7') }, ...([['text', text], ['wide', wide], ['time', time]] as const).flatMap(([name, fixture]) =>
   (['cdc', 'polling'] as const).map(mode => ({ slug: `session-${name}-${mode === 'cdc' ? 'cdc' : 'poll'}`, area: 'operator' as const, promise,
     run: (ctx: Context) => values(ctx, mode, fixture) })))]
