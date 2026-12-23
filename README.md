@@ -286,7 +286,9 @@ rather than a tuned competitor.
 
 The 0.1.8 figures come from a 16-vCPU AMD EPYC host with a slow disk, and
 those of 0.1.7 from a faster one, so the two releases' tables cannot be
-compared line by line. MySQL suffers most: its data does not fit its buffer
+compared line by line. Measured in alternation on one host, with both
+releases' tables fully merged, 0.1.8 was slower on none of the eight queries.
+MySQL suffers most: its data does not fit its buffer
 pool, and the two queries that read the whole table through an index waited
 for the disk for over twenty minutes each. Take its column as the cost of
 that disk and not as a measure of MySQL.
