@@ -1148,6 +1148,7 @@ async fn run_cdc_inner(
                                             sequence: gtid.gno(),
                                         });
                                         pending.ordinal = 0;
+                                        pending.read = 0;
                                         position.touched = false;
                                     }
                                     EventData::RowsEvent(rows_event) => {
@@ -1192,6 +1193,7 @@ async fn run_cdc_inner(
                                             ) else {
                                                 break 'ahead false;
                                             };
+                                            let read_before = pending.read;
                                             let decoding = Instant::now();
                                             let context = RowsEventContext {
                                                 rows_event: &rows_event,
@@ -1225,8 +1227,12 @@ async fn run_cdc_inner(
                                             phases.decode += decoding.elapsed();
                                             if failed {
                                                 blocked_targets.insert(target_index);
+                                                pending.read = read_before
+                                                    + mutations_read(&rows_event, table_map);
                                             }
                                             position.pos = event_position;
+                                        } else if of_the_mirror {
+                                            pending.read += mutations_read(&rows_event, table_map);
                                         }
                                     }
                                     EventData::XidEvent(_) => {
@@ -1545,6 +1551,7 @@ async fn run_cdc_inner(
                         sequence: gtid.gno(),
                     });
                     pending.ordinal = 0;
+                    pending.read = 0;
                     position.touched = false;
                 }
                 EventData::RotateEvent(rotate) => {
@@ -1594,6 +1601,7 @@ async fn run_cdc_inner(
                     let Some(target_index) =
                         open_index(&target_indexes, &targets, mirrored, &table_name)
                     else {
+                        pending.read += mutations_read(&rows_event, table_map);
                         continue;
                     };
                     let non_transactional = targets[target_index]
@@ -1639,6 +1647,10 @@ async fn run_cdc_inner(
                             decline_schema_drift(database_id, &targets[target_index], table_map);
                         }
                     }
+                    let read_before = pending.read;
+                    if !matches!(alignment, Some(Ok(_))) {
+                        pending.read += mutations_read(&rows_event, table_map);
+                    }
                     match alignment {
                         Some(Ok(alignment)) => {
                             let decoding = Instant::now();
@@ -1672,6 +1684,7 @@ async fn run_cdc_inner(
                             phases.decode += decoding.elapsed();
                             if failed {
                                 blocked_targets.insert(target_index);
+                                pending.read = read_before + mutations_read(&rows_event, table_map);
                             }
                         }
                         Some(Err(error)) => {
@@ -5456,6 +5469,10 @@ struct PendingTransaction {
     discarded_targets: BTreeSet<usize>,
     retained_bytes: usize,
     ordinal: u64,
+    /// The mutations its rows can make: one for a row that came or went, two
+    /// for one that changed, whatever its key did, and those of the tables
+    /// that were passed over too. Never less than `ordinal`.
+    read: u64,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -5882,6 +5899,7 @@ fn stage_read_row(
 ) -> Result<(), CdcError> {
     let target_index = event.target_index;
     let position = event.position;
+    pending.read += mutations_of(before.is_some(), after.is_some());
     let version = position.version(event.event_position, pending.ordinal)?;
     let (first, second) = match (before, after) {
         (None, Some(values)) => {
@@ -6035,6 +6053,7 @@ fn stage_row_change(
     pending: &mut PendingTransaction,
     maximum_bytes: usize,
 ) -> Result<(), CdcError> {
+    pending.read += mutations_of(before.is_some(), after.is_some());
     match (before, after) {
         (None, Some(values)) => {
             let version = position.version(event_position, pending.ordinal)?;
@@ -6127,6 +6146,23 @@ fn keyless_change_error(source: &SourceTable, update: bool) -> CdcError {
         source.name,
         if update { "UPDATE" } else { "DELETE" }
     ))
+}
+
+/// The mutations the rows of an event can make: see
+/// [`PendingTransaction::read`]. For the events whose rows are not staged.
+fn mutations_read(
+    rows_event: &RowsEventData<'_>,
+    table_map: &mysql_async::binlog::events::TableMapEvent<'_>,
+) -> u64 {
+    rows_event
+        .rows(table_map)
+        .map_while(Result::ok)
+        .map(|(before, after)| mutations_of(before.is_some(), after.is_some()))
+        .sum()
+}
+
+const fn mutations_of(before: bool, after: bool) -> u64 {
+    if before && after { 2 } else { 1 }
 }
 
 /// Adds the one or two mutations of a row change to the open transaction.
@@ -6874,10 +6910,7 @@ fn seal_transaction(
     batch.highest_version = highest_version;
     batch.mutations += mutations;
     batch.bytes = batch.bytes.saturating_add(bytes);
-    if let Some(highest) = batch.highest_version {
-        position.floor = position.floor.max(highest);
-    }
-    position.close_transaction(pending.ordinal)?;
+    position.close_transaction(pending.read, batch.highest_version)?;
     batch.file.clone_from(&position.file);
     batch.pos = position.pos;
     batch.transactions += 1;
@@ -7055,9 +7088,9 @@ fn flush_batch(
         binlog_file: Some(checkpoint.binlog_file.clone()),
         binlog_pos: Some(checkpoint.binlog_pos),
     };
-    let floor = batch
-        .highest_version
-        .map_or(durable.floor, |highest| durable.floor.max(highest));
+    // Where the stream stood: above the rows stored, if the last
+    // transactions of the batch were of tables it passed over.
+    let floor = position.floor;
     let unfinished = durable.unfinished_past(floor, &batch.file, batch.pos);
     recovery_point("cdc.before_checkpoint_commit")?;
     metadata.commit_cdc_checkpoint_recording(
@@ -7732,17 +7765,34 @@ impl StreamPosition {
         Ok(())
     }
 
-    /// Closes the open transaction, which staged `mutations` row mutations:
-    /// its GTID joins the executed set, and the slots it ran on into join
-    /// the carry.
-    fn close_transaction(&mut self, mutations: u64) -> Result<(), CdcError> {
+    /// Closes the open transaction, whose rows can make `read` mutations and
+    /// left `highest` as the highest version stored or waiting in the batch:
+    /// its GTID joins the executed set, the slots it ran on into join the
+    /// carry, and the floor goes to the end of its slots.
+    ///
+    /// All of that follows from the log and the position alone, and not from
+    /// which of its tables were read. A process killed before its checkpoint
+    /// reads the same transactions again, and may pass over a table by then
+    /// that is paused, excluded, set aside or copied anew. Were the slots of
+    /// what it passes over left to the next transactions, those would version
+    /// below their own rows of the first time, and the first change that is
+    /// new would lose to one of them.
+    fn close_transaction(&mut self, read: u64, highest: Option<u64>) -> Result<(), CdcError> {
         self.open = false;
+        self.touched |= read > 0;
+        let slots = read >> self.slot_bits;
+        if self.touched && self.pending_gtid.is_some() {
+            let first = self.version(0, 0)?;
+            self.floor = first
+                .checked_add(slots << self.slot_bits)
+                .ok_or_else(|| CdcError::Decode("GTID version exceeds UInt64".to_owned()))?;
+        }
+        self.floor = self.floor.max(highest.unwrap_or(0));
         if let Some(gtid) = self.pending_gtid.take() {
             self.carry = self
                 .carry
-                .checked_add(mutations >> self.slot_bits)
+                .checked_add(slots)
                 .ok_or_else(|| CdcError::Decode("GTID version exceeds UInt64".to_owned()))?;
-            self.touched |= mutations > 0;
             self.note_effect(&gtid)?;
             if let Some(set) = &mut self.gtid_set {
                 set.add_event(gtid.sid, gtid.tag.as_deref(), gtid.sequence)?;
@@ -8541,8 +8591,7 @@ mod tests {
                 let version = position.version(120, 0).expect("a version");
                 assert!(version > last, "round {round}");
                 last = version;
-                position.floor = version;
-                position.close_transaction(1).expect("close");
+                position.close_transaction(1, Some(version)).expect("close");
             }
         }
         assert_eq!(last >> 24, first + 39_999);
@@ -8615,21 +8664,24 @@ mod tests {
         assert_eq!(past_edge, slot_edge + 1);
         let last = position.version(200, mutations - 1).expect("last");
         assert_eq!(last, (5 << 24) + mutations);
-        position.floor = last;
-        position.close_transaction(mutations).expect("close");
+        position
+            .close_transaction(mutations, Some(last))
+            .expect("close");
         assert_eq!(position.carry, 2);
 
         // The next transaction is numbered above every one of them, and one
         // that stays inside its slot leaves the carry alone.
         open(&mut position, 6);
         assert_eq!(position.version(300, 0).expect("first"), (8 << 24) + 1);
-        position.close_transaction(1 << 23).expect("close");
+        position.close_transaction(1 << 23, None).expect("close");
         assert_eq!(position.carry, 2);
 
         // Exactly one slot's worth runs one mutation into the next.
         open(&mut position, 7);
         let full = position.version(400, (1 << 24) - 1).expect("full slot");
-        position.close_transaction(1 << 24).expect("close");
+        position
+            .close_transaction(1 << 24, Some(full))
+            .expect("close");
         open(&mut position, 8);
         assert!(position.version(500, 0).expect("after a full slot") > full);
 
@@ -8670,8 +8722,8 @@ mod tests {
                 tag: None,
                 sequence,
             });
-            position.floor = position.version(200, 0).expect("a version");
-            position.close_transaction(1).expect("close");
+            let version = position.version(200, 0).expect("a version");
+            position.close_transaction(1, Some(version)).expect("close");
         }
         let marks = position.marks("db-1", position.floor);
         assert_eq!(marks.len(), 1);

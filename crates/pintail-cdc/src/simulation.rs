@@ -27,7 +27,7 @@ use std::{
 use pintail_meta::{GenerationMark, MetaStore, SnapshotCheckpointRecord, SourceMark};
 use pintail_probe::{SourceColumn, SourceFlavor, SourceKey, SourceTable};
 use pintail_store::{StoreOptions, TableStore};
-use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, Value};
+use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, StoredRow, Value};
 
 use crate::{
     ApplyBatch, CdcError, CdcTarget, DurablePoint, GtidIdentity, PendingTransaction, PhaseTimes,
@@ -230,12 +230,13 @@ fn store_options(rng: &mut Rng) -> StoreOptions {
     }
 }
 
-/// Ordinal bits of a GTID version slot for a seed. Every other seed gets
+/// Ordinal bits of a GTID version slot for a seed. One seed in four gets
 /// slots of four mutations, so its ordinary transactions run on into the
 /// slots after their own and the carry is live at every crash site; the
-/// rest keep the real width.
+/// rest keep the real width. Half of either have more than one count, see
+/// [`identity`].
 const fn slot_bits(seed: u64) -> u32 {
-    if seed.is_multiple_of(2) { 2 } else { 24 }
+    if matches!(seed % 8, 2 | 4) { 2 } else { 24 }
 }
 
 /// Who committed the source's `sequence`th transaction, and which number it
@@ -652,11 +653,16 @@ impl Simulation {
                 transaction.sequence, self.position.floor
             )));
         }
+        // As the stream finds for every event of the database, whether or not
+        // it follows the table.
+        self.position.touched = true;
         let statement = format!("-- simulated transaction {}", transaction.sequence);
         match &transaction.change {
             Change::Rows(ops) => {
                 for (offset, op) in ops.iter().enumerate() {
                     if self.blocked.contains(&op.table) {
+                        self.pending.read +=
+                            crate::mutations_of(op.before.is_some(), op.after.is_some());
                         continue;
                     }
                     // A row image older than the table's current shape is
@@ -738,9 +744,33 @@ impl Simulation {
     }
 
     /// Reopens everything from disk and replays the source past the durable
-    /// checkpoint.
+    /// checkpoint. Every other time one table is passed over by the replay,
+    /// as one that was paused, excluded, set aside or copied again since is,
+    /// and copied once the replay is done.
     fn restart(&mut self, step: usize) {
-        for index in self.reopen(step) {
+        let replay = self.reopen(step);
+        let passed_over = self
+            .rng
+            .chance(50)
+            .then(|| usize::try_from(self.rng.below(3)).expect("table"))
+            // Its copy would bring the column, which this one does not.
+            .filter(|table| {
+                !replay.iter().any(|&index| {
+                    matches!(self.log[index].change, Change::AddColumn(added) if added == *table)
+                })
+            });
+        self.replay_passing_over(step, &replay, passed_over);
+    }
+
+    /// Reads `replay` again without the table `passed_over`, which is copied
+    /// afterwards.
+    fn replay_passing_over(&mut self, step: usize, replay: &[usize], passed_over: Option<usize>) {
+        if let Some(table) = passed_over {
+            self.trace
+                .push(format!("the replay passes over table {table}"));
+            self.blocked.insert(table);
+        }
+        for &index in replay {
             if let Err(error) = self.deliver(index) {
                 self.fail(
                     step,
@@ -751,6 +781,34 @@ impl Simulation {
                 );
             }
         }
+        if let Some(table) = passed_over {
+            self.copy(table);
+        }
+    }
+
+    /// Copies one table from the source as it is now, beside the stream.
+    fn copy(&mut self, table: usize) {
+        let model = &self.models[table];
+        let rows = if model.keyed {
+            model
+                .rows
+                .iter()
+                .map(|(key, values)| StoredRow::new(key.clone(), values.clone(), 0, false))
+                .collect::<Vec<_>>()
+        } else {
+            // Far from the versions, which are the keys of streamed rows.
+            (1_u64 << 60..)
+                .zip(&model.appended)
+                .map(|(offset, values)| {
+                    let key = PrimaryKey::new(vec![KeyPart::UInt64(offset)]).expect("append key");
+                    StoredRow::new(key, values.clone(), 0, false)
+                })
+                .collect()
+        };
+        let store = &mut self.targets[table].store;
+        store.reset_for_resnapshot().expect("empty for the copy");
+        store.bulk_ingest_snapshot(rows).expect("copy");
+        self.blocked.remove(&table);
     }
 
     /// Reopens everything from disk at the durable checkpoint, and returns
@@ -1197,6 +1255,47 @@ fn a_restart_killed_while_replaying_an_unfinished_batch_replays_again() {
 
             simulation.restart(0);
             simulation.verify(0);
+        }
+    }
+}
+
+/// A table can be paused, excluded, set aside or copied again between a kill
+/// and the replay. What the replay passes over must not move the versions of
+/// the transactions after it: at a lower one, the first change that is new
+/// would lose to a row the killed process stored.
+#[test]
+fn a_replay_that_passes_a_table_over_gives_the_others_their_versions() {
+    for seed in (1..=16).filter(|seed| seed % 4 != 0) {
+        for passed_over in 0..3 {
+            let workspace = tempfile::tempdir().expect("simulation workspace");
+            let mut simulation = Simulation::new(seed, workspace.path());
+            let commit = |simulation: &mut Simulation| {
+                let change = simulation.generate_rows();
+                let sequence = simulation.log.len() as u64 + 1;
+                simulation.log.push(Transaction { sequence, change });
+                simulation.log.len() - 1
+            };
+            for _ in 0..4 {
+                let index = commit(&mut simulation);
+                simulation.deliver(index).expect("before");
+            }
+            let batched = (0..6).map(|_| commit(&mut simulation)).collect::<Vec<_>>();
+            ARMED.with(|armed| armed.set(Some("cdc.before_checkpoint_commit")));
+            let mut batch = ApplyBatch::default();
+            let died = batched
+                .iter()
+                .try_for_each(|&index| simulation.stage(index, &mut batch))
+                .and_then(|()| simulation.flush(&mut batch))
+                .expect_err("killed before the checkpoint");
+            assert!(died.to_string().contains(CRASH_MARKER), "{died}");
+            let replay = simulation.reopen(0);
+            simulation.replay_passing_over(0, &replay, Some(passed_over));
+            simulation.verify(0);
+            for step in 1..=8 {
+                let index = commit(&mut simulation);
+                simulation.deliver(index).expect("after");
+                simulation.verify(step);
+            }
         }
     }
 }
