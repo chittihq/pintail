@@ -472,6 +472,32 @@ pub struct CascadePending {
 /// opposed to one a `DROP` in its log took away.
 pub const SOURCE_LACKS_TABLE: &str = "the source no longer has this table";
 
+/// [`MetaStore::follow_name`], in the caller's transaction.
+fn follow_name(
+    connection: &rusqlite::Connection,
+    database_id: &str,
+    name: &str,
+    now: &str,
+) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE tables SET last_error = ?3 \
+             WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE AND orphaned_at IS NOT NULL",
+            (database_id, name, SOURCE_LACKS_TABLE),
+        )
+        .with_context(|| format!("failed to follow the name {database_id}.{name}"))?;
+    connection
+        .execute(
+            "INSERT INTO tables (db_id, name, state, schema_version, orphaned_at, last_error, \
+               copy_complete, copy_pending) \
+             SELECT ?1, ?2, 'excluded', 1, ?4, ?3, 0, 1 WHERE NOT EXISTS (\
+               SELECT 1 FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE)",
+            (database_id, name, SOURCE_LACKS_TABLE, now),
+        )
+        .with_context(|| format!("failed to note the followed name {database_id}.{name}"))?;
+    Ok(())
+}
+
 /// A checkpoint as one comparable string.
 fn checkpoint_text(checkpoint: &SnapshotCheckpointRecord) -> String {
     format!(
@@ -668,6 +694,9 @@ pub struct TableRename<'a> {
     /// opens its tables from, which must know the new name from now on. Made
     /// in the transaction, from the names before the rename.
     pub probe_json: &'a dyn Fn() -> Result<String>,
+    /// The statement gives the old name to another table, which is followed
+    /// too: [`MetaStore::follow_name`], in the same transaction.
+    pub old_name_followed: bool,
     /// When.
     pub now: &'a str,
 }
@@ -1146,6 +1175,49 @@ impl MetaStore {
     ///
     /// Returns an error when the control-plane transaction cannot commit.
     pub fn remove_table(&self, database_id: &str, table_name: &str) -> Result<Option<String>> {
+        self.remove_table_leaving(database_id, table_name, None)
+    }
+
+    /// Notes that whatever table has `name` is followed, though none of it is
+    /// here: its row waits, retired for [`SOURCE_LACKS_TABLE`], until the
+    /// statement is read that says what became of it. A live row says as much
+    /// already and is left alone. One retired by a `DROP` keeps its rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the control-plane transaction cannot commit.
+    pub fn follow_name(&self, database_id: &str, name: &str, now: &str) -> Result<()> {
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .context("failed to begin following a name")?;
+        follow_name(&transaction, database_id, name, now)?;
+        transaction
+            .commit()
+            .context("failed to commit following a name")
+    }
+
+    /// [`Self::remove_table`] and [`Self::follow_name`] in one step: the table
+    /// goes, and another one of its name is followed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the control-plane transaction cannot commit.
+    pub fn remove_table_following_its_name(
+        &self,
+        database_id: &str,
+        table_name: &str,
+        now: &str,
+    ) -> Result<Option<String>> {
+        self.remove_table_leaving(database_id, table_name, Some(now))
+    }
+
+    fn remove_table_leaving(
+        &self,
+        database_id: &str,
+        table_name: &str,
+        name_followed: Option<&str>,
+    ) -> Result<Option<String>> {
         let transaction = self
             .connection
             .unchecked_transaction()
@@ -1168,6 +1240,9 @@ impl MetaStore {
                 (database_id, &name),
             )
             .with_context(|| format!("failed to remove {database_id}.{name}"))?;
+        if let Some(now) = name_followed {
+            follow_name(&transaction, database_id, &name, now)?;
+        }
         transaction
             .commit()
             .context("failed to commit removing a table")?;
@@ -2226,6 +2301,14 @@ impl MetaStore {
             .pragma_update(None, "defer_foreign_keys", true)
             .context("failed to defer foreign keys for a table rename")?;
         let probe_json = (rename.probe_json)()?;
+        // A name that only waited for its table has it now.
+        transaction
+            .execute(
+                "DELETE FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE \
+                   AND orphaned_at IS NOT NULL AND last_error = ?3 AND copy_complete = 0",
+                (database_id, new_name, SOURCE_LACKS_TABLE),
+            )
+            .context("failed to give a followed name its table")?;
         let taken: i64 = transaction
             .query_row(
                 "SELECT COUNT(*) FROM tables WHERE db_id = ?1 AND name = ?2 COLLATE NOCASE",
@@ -2321,6 +2404,9 @@ impl MetaStore {
                 (database_id, new_name),
             )
             .context("failed to set the renamed table aside")?;
+        if rename.old_name_followed {
+            follow_name(&transaction, database_id, old_name, rename.now)?;
+        }
         transaction
             .commit()
             .context("failed to commit table rename")?;
@@ -3126,8 +3212,9 @@ impl MetaStore {
     /// snapshot fence - is removed, and the table row starts over at schema
     /// version 1 with no copy recorded, so the new table's snapshot and
     /// history are the only ones any reader finds. With `orphaned_only`, only
-    /// a dropped table's retained row qualifies. Returns the row's stored
-    /// name when one was reset.
+    /// a dropped table's retained row qualifies; it waits, as after
+    /// [`Self::follow_name`], until the new table's copy registers it. Returns
+    /// the row's stored name when one was reset.
     ///
     /// # Errors
     ///
@@ -3167,10 +3254,13 @@ impl MetaStore {
         clear_cascade_queue(&transaction, database_id, Some(&name))?;
         transaction
             .execute(
-                "UPDATE tables SET orphaned_at = NULL, last_error = NULL, copy_complete = 0, \
-                   rows_synced = 0, schema_version = 1 \
+                // A retired one waits for its new table until the copy registers
+                // it: a run that dies in between reads the statement again,
+                // and must find the name followed.
+                "UPDATE tables SET last_error = CASE WHEN orphaned_at IS NOT NULL THEN ?3 END, \
+                   copy_complete = 0, copy_pending = 1, rows_synced = 0, schema_version = 1 \
                  WHERE db_id = ?1 AND name = ?2",
-                (database_id, &name),
+                (database_id, &name, SOURCE_LACKS_TABLE),
             )
             .context("failed to reset an orphaned table row")?;
         transaction
@@ -4245,6 +4335,7 @@ mod tests {
         let rename = super::TableRename {
             step: "server:7#1",
             probe_json: &|| Ok("{}".to_owned()),
+            old_name_followed: false,
             now: "2026-12-22T00:00:00Z",
         };
         store

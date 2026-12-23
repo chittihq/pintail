@@ -1725,6 +1725,189 @@ async fn a_new_table_of_a_followed_name_stays_followed_when_renamed_before_its_c
     }
 }
 
+/// The source is ahead of the stream by several statements that hand a
+/// followed table on. Each is read when the name it gives is gone again, and
+/// the table is followed to where it is, and to nothing else.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)] // one case after the other
+async fn a_followed_table_is_followed_through_every_rename_read_late() {
+    const SWAPPED_IN: &str = "RENAME TABLE app.report TO app.report_old, \
+                              staging.report TO app.report";
+    let cases: [(&str, Takes, &[&str], &[&str]); 7] = [
+        (
+            "renamed twice",
+            Takes::None,
+            &[
+                SWAPPED_IN,
+                "RENAME TABLE report TO v2",
+                "RENAME TABLE v2 TO v3",
+            ],
+            &["report_old", "v3"],
+        ),
+        (
+            "renamed and back",
+            Takes::None,
+            &[
+                SWAPPED_IN,
+                "RENAME TABLE report TO v2",
+                "RENAME TABLE v2 TO report",
+            ],
+            &["report", "report_old"],
+        ),
+        (
+            "replaced from elsewhere in between",
+            Takes::None,
+            &[
+                SWAPPED_IN,
+                "RENAME TABLE app.report TO staging.gone, staging.other TO app.report",
+                "RENAME TABLE report TO v2",
+            ],
+            &["report_old", "v2"],
+        ),
+        (
+            "replaced from here in between, both renamed on",
+            Takes::None,
+            &[
+                SWAPPED_IN,
+                "CREATE TABLE fresh (id INT PRIMARY KEY, v INT)",
+                "RENAME TABLE report TO v2, fresh TO report",
+                "RENAME TABLE report TO v3",
+            ],
+            &["report_old", "v2", "v3"],
+        ),
+        (
+            "a new one the list names",
+            Takes::Only("made"),
+            &[
+                "CREATE TABLE made (id INT PRIMARY KEY, v INT)",
+                "RENAME TABLE made TO b",
+                "RENAME TABLE b TO c",
+            ],
+            &["c", "report"],
+        ),
+        (
+            "and dropped",
+            Takes::Only("made"),
+            &[
+                "CREATE TABLE made (id INT PRIMARY KEY, v INT)",
+                "RENAME TABLE made TO b",
+                "DROP TABLE b",
+            ],
+            &["report"],
+        ),
+        (
+            "nobody's",
+            Takes::None,
+            &[
+                "CREATE TABLE made (id INT PRIMARY KEY, v INT)",
+                "RENAME TABLE made TO b",
+            ],
+            &["report"],
+        ),
+    ];
+    let schema = format!(
+        "{HELD} CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (1,1);\
+         CREATE DATABASE staging; CREATE TABLE staging.report (id INT PRIMARY KEY, v INT);\
+         INSERT INTO staging.report VALUES (5,50);\
+         CREATE TABLE staging.other (id INT PRIMARY KEY, v INT);\
+         INSERT INTO staging.other VALUES (6,60);"
+    );
+    for (case, takes, statements, followed) in cases {
+        let mirror = Mirror::of(&schema).await;
+        for statement in statements {
+            mirror.source(&format!("{statement};"));
+        }
+        for round in 0..2 {
+            mirror.cycle_taking(takes).await;
+            let rows = mirror.states_of_all();
+            let mut expected = vec!["beside", "held"];
+            expected.extend(followed);
+            expected.sort_unstable();
+            assert_eq!(
+                rows.keys().collect::<Vec<_>>(),
+                expected,
+                "{case}: {rows:?}"
+            );
+            for table in followed {
+                mirror.assert_exact(table);
+                if round == 0 {
+                    mirror.source(&format!("INSERT INTO {table} VALUES (9,90);"));
+                }
+            }
+        }
+    }
+}
+
+/// A run dies between a rename and the copy of the table that the same
+/// statement puts under the old name. Read again, the statement still knows
+/// that the name was followed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_followed_name_stays_followed_after_a_death_before_its_new_table_is_copied() {
+    for (case, statements) in [
+        (
+            "from elsewhere",
+            "RENAME TABLE app.report TO app.report_old, staging.report TO app.report",
+        ),
+        (
+            "from here",
+            "CREATE TABLE fresh (id INT PRIMARY KEY, v INT);\
+             RENAME TABLE report TO report_old, fresh TO report",
+        ),
+        (
+            "and renamed on since",
+            "RENAME TABLE app.report TO app.report_old, staging.report TO app.report;\
+             RENAME TABLE report TO report_v2",
+        ),
+    ] {
+        let mirror = Mirror::of(
+            "CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (1,1);\
+             CREATE DATABASE staging; CREATE TABLE staging.report (id INT PRIMARY KEY, v INT);\
+             INSERT INTO staging.report VALUES (5,50);",
+        )
+        .await;
+        mirror.source(&format!("{statements};"));
+        let control = Connection::open(&mirror.metadata_path).expect("control plane");
+        // Dead once the first rename is stored: at the note that the name is
+        // followed or at the copy, whichever is the next to write.
+        control
+            .execute_batch(
+                "CREATE TRIGGER no_copy BEFORE INSERT ON tables WHEN NEW.state = 'snapshotting' \
+                   BEGIN SELECT RAISE(ABORT, 'the process died here'); END;\
+                 CREATE TRIGGER no_checkpoint BEFORE UPDATE ON checkpoints \
+                   BEGIN SELECT RAISE(ABORT, 'the process died here'); END;",
+            )
+            .expect("arm");
+        let died = mirror.try_cycle_with(false).await.err();
+        let died = format!("{:?}", died.expect("the cycle ended"));
+        assert!(died.contains("the process died here"), "{case}: {died}");
+        control
+            .execute_batch("DROP TRIGGER no_copy; DROP TRIGGER no_checkpoint")
+            .expect("disarm");
+        mirror.try_cycle_with(false).await.expect("catch-up");
+        let new = if case == "and renamed on since" {
+            "report_v2"
+        } else {
+            "report"
+        };
+        let states = mirror.states_of_all();
+        assert_eq!(
+            states.keys().collect::<Vec<_>>(),
+            [new, "report_old"]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{case}: {states:?}"
+        );
+        mirror.source(&format!("INSERT INTO {new} VALUES (9,90);"));
+        mirror.try_cycle_with(false).await.expect("catch-up");
+        mirror.assert_exact(new);
+        mirror.assert_exact("report_old");
+    }
+}
+
 /// A run ended after the refusal, and the table was dropped before the next
 /// one read its CREATE. It is not left owed a copy nobody can make.
 #[tokio::test(flavor = "multi_thread")]

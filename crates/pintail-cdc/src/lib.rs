@@ -60,7 +60,7 @@ use mysql_async::{
 };
 use pintail_meta::{
     CascadeKeyRecord, CdcApplyIntent, CopyMark, GenerationMark, MetaStore, SOURCE_LACKS_TABLE,
-    SnapshotCheckpointRecord, SourceMark, TableRename,
+    SnapshotCheckpointRecord, SourceMark, TableRecord, TableRename,
 };
 use pintail_probe::{
     ProbeReport, RowCounts, SourceFlavor, SourceTable, probe as probe_source, probe_with,
@@ -2365,8 +2365,10 @@ async fn apply_ddl_actions(
     // schema is handled as the creation of its new name, which runs after the
     // rename in the same statement's order.
     let mut queue = VecDeque::from(actions);
-    // Names whose table was mirrored under another one: they are copied
-    // whatever the settings say of tables that are new.
+    // The names this statement gives to a table that is followed: they are
+    // copied whatever the settings say of tables that are new. Only of this
+    // run - each is a row as well before what it came from goes, so that the
+    // statement read again, or one after it, finds it: see [`followed_row`].
     let mut owed = BTreeSet::new();
     // The renames of this statement a run that died before its checkpoint
     // had applied.
@@ -2409,6 +2411,11 @@ async fn apply_ddl_actions(
                     queue.push_back(DdlAction::Drop {
                         table: table.clone(),
                     });
+                }
+                for row in metadata.tables(database_id)? {
+                    if waits_for_its_table(&row) {
+                        queue.push_back(DdlAction::Drop { table: row.name });
+                    }
                 }
             }
             DdlAction::Alter {
@@ -2473,9 +2480,10 @@ async fn apply_ddl_actions(
                 renames += 1;
                 // Followed until this statement, which gives its name to a
                 // table renamed in: that one is followed too.
-                if target_indexes.contains_key(&table.to_ascii_lowercase())
-                    && made_later(&queue, &table)
-                {
+                let row = followed_row(metadata, database_id, &table)?;
+                let name_followed = made_later(&queue, &table)
+                    && (row.is_some() || target_indexes.contains_key(&table.to_ascii_lowercase()));
+                if name_followed {
                     owed.insert(table.to_ascii_lowercase());
                 }
                 if renames <= renames_done {
@@ -2546,7 +2554,13 @@ async fn apply_ddl_actions(
                                 blocked_targets,
                                 [&mut *snapshot_fences, &mut *read_to],
                                 index,
+                                name_followed,
                             )?;
+                        } else if let Some(row) = row.filter(waits_for_its_table)
+                            && !name_followed
+                        {
+                            let root = options.new_table_root.as_deref();
+                            drop_table(metadata, database_id, targets, &row.name, root, false)?;
                         }
                     }
                     // What the new name holds is not the table this
@@ -2596,6 +2610,7 @@ async fn apply_ddl_actions(
                             &format!("{statement_name}#{renames}"),
                             &refreshed,
                             (statement_position, stream_server),
+                            name_followed,
                         )?;
                     }
                     // The old name's copy is of a table that took the name
@@ -2603,16 +2618,24 @@ async fn apply_ddl_actions(
                     // under a staging name and swapped in, or one whose own
                     // copy is still owed. The new name needs its own.
                     (None, None) => {
-                        if old.is_some()
-                            || owed.remove(&table.to_ascii_lowercase())
-                            || drop_owed_table(
-                                metadata,
-                                database_id,
-                                targets,
-                                &table,
-                                options.new_table_root.as_deref(),
-                            )?
-                        {
+                        let handed_on = if name_followed {
+                            true
+                        } else {
+                            owed.remove(&table.to_ascii_lowercase())
+                        };
+                        if old.is_some() || row.is_some() || handed_on {
+                            let now = Utc::now().to_rfc3339();
+                            metadata.follow_name(database_id, &new_name, &now)?;
+                            if let (None, Some(row)) = (old, row) {
+                                drop_table(
+                                    metadata,
+                                    database_id,
+                                    targets,
+                                    &row.name,
+                                    options.new_table_root.as_deref(),
+                                    name_followed,
+                                )?;
+                            }
                             owed.insert(new_name.to_ascii_lowercase());
                         }
                         queue.push_front(DdlAction::Create { table: new_name });
@@ -2986,20 +3009,29 @@ async fn apply_ddl_actions(
             }
             DdlAction::Drop { table } => {
                 let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) else {
+                    let row = named_row(metadata, database_id, &table)?;
                     // Set aside by this very statement in a run that died
                     // before the table made under its name was copied: that
                     // one is owed still.
-                    if made_later(&queue, &table)
-                        && metadata.tables(database_id)?.into_iter().any(|row| {
-                            row.name.eq_ignore_ascii_case(&table)
-                                && row.orphaned_at.is_some()
-                                && row.last_error.as_deref() == Some(statement)
-                        })
-                    {
-                        owed.insert(table.to_ascii_lowercase());
+                    let set_aside_here = row.as_ref().is_some_and(|row| {
+                        row.orphaned_at.is_some() && row.last_error.as_deref() == Some(statement)
+                    });
+                    let waiting = row.filter(waits_for_its_table);
+                    if made_later(&queue, &table) {
+                        if set_aside_here || waiting.is_some() {
+                            owed.insert(table.to_ascii_lowercase());
+                        }
+                    } else if let Some(row) = waiting {
+                        let root = options.new_table_root.as_deref();
+                        forget_followed_name(
+                            metadata,
+                            database_id,
+                            targets,
+                            &row,
+                            root,
+                            statement,
+                        )?;
                     }
-                    let root = options.new_table_root.as_deref();
-                    forget_table_never_copied(metadata, database_id, targets, &table, root)?;
                     continue;
                 };
                 let version = next_schema_version(targets[index].store.schema().version())?;
@@ -3043,23 +3075,28 @@ async fn apply_ddl_actions(
                 // left the checkpoint before the CREATE, so every cycle
                 // replayed it and failed the same way.
                 let Some(source) = find_source_table(&refreshed, &table).cloned() else {
-                    // Gone since a copy of it was refused, by this run or by
-                    // one that ended there. Its row says that the table is
-                    // followed, whatever it is called by now: the RENAME
-                    // still to be read looks for it. A DROP removes it.
-                    let owed_a_copy = metadata.tables(database_id)?.into_iter().find(|row| {
-                        row.name.eq_ignore_ascii_case(&table)
-                            && row.orphaned_at.is_none()
-                            && !row.copy_complete
-                            && row.state != "excluded"
-                    });
-                    if let Some(row) = owed_a_copy {
-                        metadata.mark_table_orphaned(
-                            database_id,
-                            &row.name,
-                            SOURCE_LACKS_TABLE,
-                            &Utc::now().to_rfc3339(),
-                        )?;
+                    // Followed all the same, whatever it is called by now:
+                    // the RENAME still to be read looks for the row, and a
+                    // DROP removes it. A row that is there already is of a
+                    // copy that was refused, by this run or by one that ended
+                    // there. Without lists, and with new tables taken in, the
+                    // next name is taken in as this one was: no row then.
+                    let now = Utc::now().to_rfc3339();
+                    let row = followed_row(metadata, database_id, &table)?;
+                    if let Some(row) = row {
+                        if row.orphaned_at.is_none() && !row.copy_complete {
+                            metadata.mark_table_orphaned(
+                                database_id,
+                                &row.name,
+                                SOURCE_LACKS_TABLE,
+                                &now,
+                            )?;
+                        }
+                    } else if owed.contains(&table.to_ascii_lowercase())
+                        || !options.new_table_includes.is_empty()
+                        || !options.new_table_excludes.is_empty()
+                    {
+                        metadata.follow_name(database_id, &table, &now)?;
                     }
                     continue;
                 };
@@ -3428,6 +3465,7 @@ fn follow_rename(
     step: &str,
     refreshed: &ProbeReport,
     (statement_position, stream_server): (&str, Option<&str>),
+    old_name_followed: bool,
 ) -> Result<(), CdcError> {
     // A default read under today's names, before this rename was read, may
     // be the other table's: it moves with the table only if it counts here.
@@ -3445,8 +3483,13 @@ fn follow_rename(
         .ok_or_else(|| CdcError::Ddl("table directory has no parent".to_owned()))?;
     // A dropped table still holding the new name gives it up: its files, then
     // everything the control plane has of it at once. It is still marked as
-    // dropped if the process dies in between, and found again.
-    if let Some(orphan) = metadata.superseded_table_name(database_id, new_name, true)? {
+    // dropped if the process dies in between, and found again. A name that
+    // only waits for its table has neither: the rename below takes its row.
+    let only_waits = named_row(metadata, database_id, new_name)?
+        .is_some_and(|row| waits_for_its_table(&row) && !row.copy_complete);
+    if !only_waits
+        && let Some(orphan) = metadata.superseded_table_name(database_id, new_name, true)?
+    {
         let tracked = target_indexes.values().copied().collect();
         remove_generation_files(&root, targets, &tracked, &orphan)?;
         metadata.remove_table(database_id, &orphan)?;
@@ -3481,6 +3524,7 @@ fn follow_rename(
         &TableRename {
             step,
             probe_json: &inventory,
+            old_name_followed,
             now: &Utc::now().to_rfc3339(),
         },
     )?;
@@ -3503,6 +3547,7 @@ fn follow_rename(
 
 /// Removes a table whose name the source gave away, and whose rows another
 /// name's copy already holds.
+#[allow(clippy::too_many_arguments)]
 fn retire_table(
     metadata: &MetaStore,
     database_id: &str,
@@ -3511,13 +3556,14 @@ fn retire_table(
     blocked_targets: &mut BTreeSet<usize>,
     [snapshot_fences, read_to]: [&mut Fences; 2],
     index: usize,
+    name_followed: bool,
 ) -> Result<(), CdcError> {
     let name = targets[index].source.name.clone();
     blocked_targets.insert(index);
     target_indexes.remove(&name.to_ascii_lowercase());
     snapshot_fences.remove(&index);
     read_to.remove(&index);
-    drop_table(metadata, database_id, targets, &name, None)?;
+    drop_table(metadata, database_id, targets, &name, None, name_followed)?;
     // Gone from the stored probe as well, as a table a DROP took is.
     forget_missed_table(metadata, database_id, &name)
 }
@@ -3536,68 +3582,80 @@ fn made_later(queue: &VecDeque<DdlAction>, name: &str) -> bool {
     })
 }
 
-/// Removes the row of a table that is mirrored but not followed - its copy
-/// is still owed, or was given up because the source no longer had the name -
-/// and that the source renamed. Whether there was one.
-fn drop_owed_table(
+/// The row of the table `name`, in whatever letters.
+fn named_row(
     metadata: &MetaStore,
     database_id: &str,
-    targets: &mut [CdcTarget],
-    table: &str,
-    root: Option<&Path>,
-) -> Result<bool, CdcError> {
-    let row = metadata
+    name: &str,
+) -> Result<Option<TableRecord>, CdcError> {
+    Ok(metadata
         .tables(database_id)?
         .into_iter()
-        .find(|row| row.name.eq_ignore_ascii_case(table));
-    match row {
-        Some(row)
-            if row.last_error.as_deref() == Some(SOURCE_LACKS_TABLE)
-                || row.orphaned_at.is_none() && row.state != "excluded" =>
-        {
-            drop_table(metadata, database_id, targets, &row.name, root)?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
+        .find(|row| row.name.eq_ignore_ascii_case(name)))
 }
 
-/// Removes the row of a dropped table that was gone before it could be
-/// copied. One that has files keeps both: its rows are there to be read.
-fn forget_table_never_copied(
+/// The row that says `name` is followed: whatever table has the name at this
+/// place in the log is mirrored, and goes on being so under the names it is
+/// given, whatever the settings say of tables that are new.
+///
+/// It is a live one - of a table that is mirrored, or owed a copy - or one
+/// that waits for its table. Nothing else remembers it. So a statement that
+/// moves a followed table notes the new name before it gives up the old one,
+/// one that puts another table under a followed name leaves a row that waits,
+/// and only the `DROP` of the table ends it.
+fn followed_row(
+    metadata: &MetaStore,
+    database_id: &str,
+    name: &str,
+) -> Result<Option<TableRecord>, CdcError> {
+    Ok(named_row(metadata, database_id, name)?
+        .filter(|row| waits_for_its_table(row) || row.orphaned_at.is_none()))
+}
+
+/// Whether the source did not have the table of this followed name when it
+/// was asked: it is called otherwise by then, or gone, and a statement still
+/// to be read says which.
+fn waits_for_its_table(row: &TableRecord) -> bool {
+    row.orphaned_at.is_some() && row.last_error.as_deref() == Some(SOURCE_LACKS_TABLE)
+}
+
+/// Ends the following of a name whose table was dropped. The row goes if the
+/// table was gone before it could be copied. One that has files keeps both,
+/// as a dropped table does: its rows are there to be read.
+fn forget_followed_name(
     metadata: &MetaStore,
     database_id: &str,
     targets: &[CdcTarget],
-    table: &str,
+    row: &TableRecord,
     root: Option<&Path>,
+    statement: &str,
 ) -> Result<(), CdcError> {
-    let row = metadata.tables(database_id)?.into_iter().find(|row| {
-        row.name.eq_ignore_ascii_case(table)
-            && row.last_error.as_deref() == Some(SOURCE_LACKS_TABLE)
-            && !row.copy_complete
-    });
     let root = root.or_else(|| {
         targets
             .first()
             .and_then(|target| target.store.directory().parent())
     });
-    if let (Some(row), Some(root)) = (row, root)
-        && !new_table_directory(root, &row.name).exists()
-    {
+    let no_files = root.is_some_and(|root| !new_table_directory(root, &row.name).exists());
+    if no_files && !row.copy_complete {
         metadata.remove_table(database_id, &row.name)?;
+    } else {
+        let now = Utc::now().to_rfc3339();
+        metadata.mark_table_orphaned(database_id, &row.name, statement, &now)?;
     }
     Ok(())
 }
 
 /// Removes a table's files, then everything the control plane holds of it.
 /// Marked as dropped before that, so a crash in between leaves a dropped
-/// table, never a live one without its files.
+/// table, never a live one without its files. With `name_followed` the name
+/// goes on being followed, for the table that has it next.
 fn drop_table(
     metadata: &MetaStore,
     database_id: &str,
     targets: &mut [CdcTarget],
     name: &str,
     root: Option<&Path>,
+    name_followed: bool,
 ) -> Result<(), CdcError> {
     // Where an open table lies, or else where the stream makes new ones. A
     // stream with neither has no files of the table to remove: failing here
@@ -3606,12 +3664,13 @@ fn drop_table(
         .iter()
         .find_map(|target| target.store.directory().parent().map(Path::to_path_buf))
         .or_else(|| root.map(Path::to_path_buf));
-    metadata.mark_table_orphaned(
-        database_id,
-        name,
-        "the source renamed this table",
-        &Utc::now().to_rfc3339(),
-    )?;
+    let now = Utc::now().to_rfc3339();
+    let reason = if name_followed {
+        SOURCE_LACKS_TABLE
+    } else {
+        "the source renamed this table"
+    };
+    metadata.mark_table_orphaned(database_id, name, reason, &now)?;
     if let Some(root) = root {
         remove_generation_files(&root, targets, &BTreeSet::new(), name)?;
     } else {
@@ -3624,7 +3683,11 @@ fn drop_table(
             pintail_store::table_directory(Path::new(""), name).display()
         );
     }
-    metadata.remove_table(database_id, name)?;
+    if name_followed {
+        metadata.remove_table_following_its_name(database_id, name, &now)?;
+    } else {
+        metadata.remove_table(database_id, name)?;
+    }
     Ok(())
 }
 

@@ -6,6 +6,7 @@ const NOW: &str = "2026-09-07T00:00:00Z";
 const RENAME: TableRename<'static> = TableRename {
     step: "server:7#1",
     probe_json: &|| Ok(String::new() + "{}"),
+    old_name_followed: false,
     now: NOW,
 };
 
