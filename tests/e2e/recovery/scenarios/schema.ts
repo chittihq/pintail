@@ -1,5 +1,7 @@
 import { until, type Context, type Scenario } from '../harness'
+import { exactDiff } from '../policy'
 import { seedStandard } from '../schema'
+import { Subject, withSubject } from '../subject'
 import { purgeWhileDown, partialIsNotHealthy } from './purge'
 import { fenceScenarios } from './fences'
 
@@ -55,6 +57,39 @@ async function inOtherLetters(ctx: Context) {
   ctx.check('letters:the-first-is-not-brought-back', gone && !back.size, [...back].join(', '))
   await ctx.startChurn()
 }
+/**
+ * A key gets its columns in another order while the database is paused, and a
+ * probe lists it so before the stream has read the statement. Every row is
+ * changed on both sides of that: is each there once, as the source has it?
+ */
+async function keyReorderedAhead(ctx: Context) {
+  const subject = new Subject(ctx, 'int', 'cdc')
+  await withSubject(ctx, subject, async () => {
+    await subject.seedWith(`CREATE TABLE k_pairs(tenant INT NOT NULL, item INT NOT NULL, body VARCHAR(40), UNIQUE KEY pair(tenant,item));
+      INSERT INTO k_pairs WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM i WHERE i<200) SELECT i DIV 50,i,'first' FROM i`)
+    await subject.connectDatabase()
+    await subject.ask('/snapshot', { force: false })
+    await until('the first copy landed', async () => (await subject.status()).state === 'streaming', 60_000)
+    await subject.api(`${subject.path}/mode`, 'POST', { mode: 'paused' })
+    await subject.sql(`UPDATE k_pairs SET body='before' WHERE item<20; ALTER TABLE k_pairs DROP INDEX pair, ADD UNIQUE KEY pair(item,tenant);
+      UPDATE k_pairs SET body='after' WHERE item BETWEEN 100 AND 120; DELETE FROM k_pairs WHERE item>190`)
+    await subject.api(`${subject.path}/probe`)
+    await subject.api(`${subject.path}/mode`, 'POST', { mode: 'cdc' })
+    const all = 'SELECT tenant,item,body FROM k_pairs ORDER BY item,tenant,body'
+    const differs = async () => exactDiff(await subject.rows(all), await subject.replicaRows(all))
+    const exact = async (what: string) => {
+      let last: unknown
+      await until(what, async () => !(last = await differs().catch(error => String(error).slice(0, 200))), 60_000).catch(() => {})
+      return last ? `${what}: ${last}` : ''
+    }
+    const wrong = [await exact('once the stream is past the statement')]
+    await subject.sql("UPDATE k_pairs SET body='later' WHERE item<30; DELETE FROM k_pairs WHERE item BETWEEN 40 AND 45; INSERT INTO k_pairs VALUES(9,900,'new')")
+    wrong.push(await exact('after further changes'))
+    const { tables } = await subject.status()
+    subject.notes.push(`the table reads ${tables.find(t => t.name === 'k_pairs')?.state}`)
+    ctx.check('schema:a-reordered-key-doubles-no-row', !wrong.join(''), `${wrong.filter(Boolean).join(' || ')}; ${subject.notes.at(-1)}`)
+  })
+}
 
 /** docs/limitations.md:369 and :373; DDL and polling: drift re-probe and generation replacement. */
 export const schemaScenarios: Scenario[] = [
@@ -79,5 +114,6 @@ export const schemaScenarios: Scenario[] = [
     await ctx.sql('ALTER TABLE big ADD COLUMN flag TINYINT NOT NULL DEFAULT 0')
     await ctx.start()
   } },
+  { slug: 'key-reordered-under-a-probe', area: 'operator', promise: 'crates/pintail-store/src/store/key_order.rs: a table is followed by the key its rows are stored under', run: keyReorderedAhead },
   ...fenceScenarios,
 ]
