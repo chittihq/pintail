@@ -937,6 +937,11 @@ stays readable as a list of things to fix.
   then take a full copy by itself (see the entry on a new server UUID). One
   that lacks some of those transactions needs a forced snapshot before the
   database can read as caught up.
+- A table whose key holds an `ENUM`, `SET` or `BIT` column can miss rows, and
+  nothing reports it: when it is copied with more than 100,000 rows, and under
+  polling when it is compared with more than 10,000. The next page is asked
+  for by the label as text, while the source sorts by its number. Earlier
+  releases do the same. Compare `COUNT(*)` with the source.
 - After a table's copy failed, the next one waits 15 seconds, and twice as long
   after each further failure, up to five minutes. A table that is dropped and
   made again meanwhile waits out the rest of that time too when its own first
