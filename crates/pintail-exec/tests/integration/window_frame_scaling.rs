@@ -1,22 +1,22 @@
 //! Window frames over a large partition cost about a pass over it: a RANGE
 //! frame over a low-cardinality key, one running to UNBOUNDED FOLLOWING and
-//! one whose rows share frames with their peers each answer 100,000 rows in
-//! well under a second, and answer exactly what folding each frame does.
-
-use std::time::Instant;
+//! one whose rows share frames with their peers each fold a row once or
+//! twice, and answer exactly what folding each frame does. The rows folded
+//! and compared are counted: how long that takes is as much the host's.
 
 use pintail_catalog::{
     CatalogSnapshot, DatabaseEntry, DatabaseId, TableEntry, TableId, TableStatistics,
 };
 use pintail_exec::collation::Collation;
 use pintail_exec::{
-    Execution, LogicalPlanner, Optimizer, PhysicalPlanner, SnapshotScanProvider, take_exec_counters,
+    ExecCounters, Execution, LogicalPlanner, Optimizer, PhysicalPlanner, SnapshotScanProvider,
+    take_exec_counters,
 };
 use pintail_sql::{Binder, parse_statement};
 use pintail_store::{StoreOptions, TableStore};
 use pintail_types::{Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchema, Value};
 
-const ROWS: i64 = 100_000;
+const ROWS: i64 = 10_000;
 
 fn schema() -> TableSchema {
     TableSchema::new(
@@ -54,26 +54,26 @@ fn number(value: &Value) -> Option<i128> {
     }
 }
 
-/// Runs `sql`, returning each row's `id` and window value, and the time.
-fn run(sql: &str) -> (Vec<(i64, Option<i128>)>, std::time::Duration) {
-    let (rows, elapsed) = run_values(sql, ROWS);
+/// Runs `sql`, returning each row's `id` and window value, and the work.
+fn run(sql: &str) -> (Vec<(i64, Option<i128>)>, ExecCounters) {
+    let (rows, work) = run_values(sql);
     (
         rows.iter()
             .map(|(id, value)| (*id, number(value)))
             .collect(),
-        elapsed,
+        work,
     )
 }
 
-/// Runs `sql` over `count` rows, returning each row's `id` and window value
-/// as it came back.
-fn run_values(sql: &str, count: i64) -> (Vec<(i64, Value)>, std::time::Duration) {
+/// Runs `sql`, returning each row's `id` and window value as it came back,
+/// and the work.
+fn run_values(sql: &str) -> (Vec<(i64, Value)>, ExecCounters) {
     let directory = tempfile::tempdir().expect("directory");
     let mut table =
         TableStore::open(directory.path(), schema(), StoreOptions::default()).expect("table");
     table
         .bulk_ingest_snapshot(
-            (1..=count)
+            (1..=ROWS)
                 .map(|id| {
                     StoredRow::new(
                         PrimaryKey::new(vec![KeyPart::Int64(id)]).expect("key"),
@@ -98,7 +98,7 @@ fn run_values(sql: &str, count: i64) -> (Vec<(i64, Value)>, std::time::Duration)
             table_id,
             "t",
             schema(),
-            TableStatistics::with_row_count(count.cast_unsigned()),
+            TableStatistics::with_row_count(ROWS.cast_unsigned()),
         )
         .expect("entry")
         .with_key_columns([1])
@@ -107,7 +107,7 @@ fn run_values(sql: &str, count: i64) -> (Vec<(i64, Value)>, std::time::Duration)
     .expect("database")])
     .expect("catalog");
     let provider = SnapshotScanProvider::new([(database, table_id, &snapshot)]).expect("provider");
-    let started = Instant::now();
+    let _ = take_exec_counters();
     let bound = Binder::new(&catalog, Some("app"))
         .bind(&parse_statement(sql).expect("parse"))
         .unwrap_or_else(|error| panic!("bind {sql}: {error}"));
@@ -128,7 +128,7 @@ fn run_values(sql: &str, count: i64) -> (Vec<(i64, Value)>, std::time::Duration)
         }
     }
     rows.sort_unstable_by_key(|(id, _)| *id);
-    (rows, started.elapsed())
+    (rows, take_exec_counters())
 }
 
 type Expectation<'a> = Box<dyn Fn(i64) -> Option<i128> + 'a>;
@@ -191,14 +191,24 @@ fn window_frames_over_a_large_partition_cost_about_one_pass() {
         ),
     ];
     for (sql, expected) in &cases {
-        let (rows, elapsed) = run(sql);
-        eprintln!("{elapsed:?}: {sql}");
+        let (rows, work) = run(sql);
         assert_eq!(rows.len(), ids.clone().count(), "{sql}");
         // The first query's expectation walks every row per row; sample it.
-        for (id, value) in rows.iter().step_by(997) {
+        for (id, value) in rows.iter().step_by(97) {
             assert_eq!(*value, expected(*id), "{sql} at id {id}");
         }
-        assert!(elapsed.as_secs_f64() < 2.0, "{sql} took {elapsed:?}");
+        // The frame of a score and the one before it folds a row twice; the
+        // first frame of the first query leaves a row out. Folding each
+        // row's frame anew would be ten million rows at the least.
+        let (folded, compared) = (work.window_rows_folded, work.window_peers_compared);
+        let rows = ROWS.cast_unsigned();
+        assert!(
+            (rows - 1..2 * rows).contains(&folded),
+            "{sql}: {folded} folded"
+        );
+        // Each row beside the next, once for the first peer and once for
+        // the last.
+        assert_eq!(compared, 2 * (rows - 1), "{sql}");
     }
 }
 
@@ -211,11 +221,9 @@ fn window_frames_over_a_large_partition_cost_about_one_pass() {
 fn a_running_group_concat_pays_at_most_the_ceiling_per_row() {
     let sql = "SELECT id, GROUP_CONCAT(score) OVER (ORDER BY id \
                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t";
-    let count = 10_000;
-    let _ = take_exec_counters();
-    let (rows, _) = run_values(sql, count);
-    let read = take_exec_counters().concat_items_read;
-    assert_eq!(rows.len(), usize::try_from(count).expect("rows"));
+    let (rows, work) = run_values(sql);
+    let read = work.concat_items_read;
+    assert_eq!(rows.len(), usize::try_from(ROWS).expect("rows"));
     let text = |value: &Value| value.text().expect("text").to_owned();
     assert_eq!(text(&rows[0].1), "10");
     assert_eq!(text(&rows[2].1), "10,20,30");
@@ -225,6 +233,6 @@ fn a_running_group_concat_pays_at_most_the_ceiling_per_row() {
     assert!(last.starts_with("10,20,30,40,50,60,0,10"));
     // An item and its comma are two bytes at least, so 513 items pass the
     // ceiling. Reading each frame whole would be 50 million.
-    let count = count.cast_unsigned();
+    let count = ROWS.cast_unsigned();
     assert!((count..=count * 513).contains(&read), "{read} items read");
 }

@@ -1607,7 +1607,9 @@ fn compute_window_column(
             ) == Ordering::Equal
         })
     };
+    let peers_compared = std::cell::Cell::new(0_u64);
     let same_peers = |left: usize, right: usize| {
+        peers_compared.set(peers_compared.get() + 1);
         window.order.iter().enumerate().all(|(position, key)| {
             compare_sort_values(
                 &keys[left][partition_len + position],
@@ -1619,6 +1621,7 @@ fn compute_window_column(
     };
 
     let mut results = vec![Value::Null; row_count];
+    let mut rows_folded = 0;
     let mut start = 0;
     while start < row_count {
         let mut end = start + 1;
@@ -1936,6 +1939,7 @@ fn compute_window_column(
                                 moments.finish(sample, stddev)
                             }
                             _ if running => {
+                                rows_folded += end.saturating_sub(accumulated);
                                 while accumulated < end {
                                     state.update(
                                         aggregate,
@@ -1947,6 +1951,7 @@ fn compute_window_column(
                                 running_value(&state, memory)?
                             }
                             _ if trailing && start <= accumulated && end == partition.len() => {
+                                rows_folded += accumulated - start;
                                 while accumulated > start {
                                     accumulated -= 1;
                                     state.update(
@@ -1958,6 +1963,7 @@ fn compute_window_column(
                                 running_value(&state, memory)?
                             }
                             _ => {
+                                rows_folded += end.saturating_sub(start);
                                 let mut framed = AggregateState::new(aggregate);
                                 for row in partition.iter().take(end).skip(start) {
                                     framed.update(
@@ -2015,6 +2021,14 @@ fn compute_window_column(
         memory.release(peer_bytes);
         start = end;
     }
+    crate::counters::count(|counters| {
+        counters.window_rows_folded = counters
+            .window_rows_folded
+            .saturating_add(u64::try_from(rows_folded).unwrap_or(u64::MAX));
+        counters.window_peers_compared = counters
+            .window_peers_compared
+            .saturating_add(peers_compared.get());
+    });
     Ok(results)
 }
 

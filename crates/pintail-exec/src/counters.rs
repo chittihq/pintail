@@ -154,6 +154,12 @@ pub struct ExecCounters {
     pub probe_memberships: u64,
     /// Items a `GROUP_CONCAT` read to answer its groups and frames.
     pub concat_items_read: u64,
+    /// Rows folded to answer the written frames of aggregate window
+    /// functions, once for each frame that folded them anew. A moving
+    /// variance, which also takes rows out again, is not counted.
+    pub window_rows_folded: u64,
+    /// Pairs of rows a window compared by its ordering keys to find peers.
+    pub window_peers_compared: u64,
 }
 
 thread_local! {
@@ -210,6 +216,8 @@ thread_local! {
             probes_skipped_empty_build: 0,
             probe_memberships: 0,
             concat_items_read: 0,
+            window_rows_folded: 0,
+            window_peers_compared: 0,
         })
     };
 }
