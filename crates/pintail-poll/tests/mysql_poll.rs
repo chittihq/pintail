@@ -1220,6 +1220,10 @@ async fn other_numbers_in_a_boolean_key_are_compared_and_kept() {
                ('f',2,'a'),('g',3,'a');\
              CREATE TABLE alone (k TINYINT(1) PRIMARY KEY, body VARCHAR(20));\
              INSERT INTO alone VALUES (0,'a'),(2,'a');\
+             CREATE TABLE tied (k TINYINT(1), l INT, body VARCHAR(20), PRIMARY KEY (k, l));\
+             INSERT INTO tied SELECT k, l, CONCAT(k, ' of ', l) FROM \
+               (SELECT -1 AS k UNION ALL SELECT 0 UNION ALL SELECT 1 UNION ALL SELECT 2) AS k, \
+               (SELECT 1 AS l UNION ALL SELECT 2 UNION ALL SELECT 3) AS l;\
              CREATE TABLE owner (id INT PRIMARY KEY); INSERT INTO owner VALUES (1),(2);\
              CREATE TABLE owned (id INT, k TINYINT(1), PRIMARY KEY (id, k),\
                FOREIGN KEY (id) REFERENCES owner (id) ON DELETE CASCADE);\
@@ -1314,6 +1318,42 @@ async fn other_numbers_in_a_boolean_key_are_compared_and_kept() {
         );
         targets = result.targets;
         same(&targets, &compared, when);
+    }
+
+    // Rows that differ in the number alone are one here: the last of them,
+    // wherever a page ends, and it is not written again.
+    let mut tied = empty_targets(&report, &metadata, workspace.path(), &["tied"]);
+    for (chunk_rows, written) in [(5, 6), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)] {
+        let result = run_cdc_reconciliation(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            tied,
+            CdcReconcileScope::Full,
+            chunk_rows,
+        )
+        .await
+        .expect("comparison");
+        let outcome = &result.tables[0];
+        assert_eq!(
+            (outcome.ingested, outcome.tombstones),
+            (written, 0),
+            "pages of {chunk_rows}"
+        );
+        tied = result.targets;
+        assert_eq!(
+            shown(&tied, "tied"),
+            [
+                "0|1|0 of 1",
+                "0|2|0 of 2",
+                "0|3|0 of 3",
+                "1|1|2 of 1",
+                "1|2|2 of 2",
+                "1|3|2 of 3"
+            ],
+            "pages of {chunk_rows}"
+        );
     }
 
     // The replica lacks the parent of (1,2), which the source still holds.

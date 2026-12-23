@@ -1258,7 +1258,7 @@ impl<'a> ReplicaCursor<'a> {
 /// truth values instead, which no index gives it. Without that the answer is
 /// `None` at the first such number, and what was stored until then may have
 /// to be corrected.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn reconcile_by_merge(
     connection: &mut Conn,
     source_database: &str,
@@ -1277,7 +1277,7 @@ async fn reconcile_by_merge(
         for (column, _) in columns.iter_mut().zip(&flags).filter(|(_, flag)| **flag) {
             *column = format!("({column} <> 0)");
         }
-        // Of rows with one key here the last stands, the same each time.
+        // Of rows with one key here the last stands, on whichever page.
         order.splice(0..0, columns.iter().cloned());
     }
     let order = format!(" ORDER BY {}", order.join(","));
@@ -1314,12 +1314,52 @@ async fn reconcile_by_merge(
             return Ok(None);
         }
         let mut page = BTreeMap::new();
+        let mut alike = 0;
         for row in rows {
             source_count = source_count
                 .checked_add(1)
                 .ok_or_else(|| PollError::Decode("source row count exceeds UInt64".to_owned()))?;
             let decoded = decode_row(&target.source, row, source_count, version, false)?;
-            page.insert(decoded.key().clone(), decoded);
+            let key = decoded.key().clone();
+            alike = if page.insert(key, decoded).is_some() {
+                alike + 1
+            } else {
+                1
+            };
+        }
+        if by_truth && fetched == chunk_rows {
+            // More rows may have the key the page ends on: they are read
+            // together with it, by the next page or, where no other key is on
+            // this one, by themselves.
+            let Some((key, _)) = page.pop_last() else {
+                break;
+            };
+            if page.is_empty() {
+                let parts = key.parts().iter().map(key_part_mysql_value);
+                let parts = parts.collect::<Vec<_>>();
+                let same = columns.iter().map(|column| format!("{column} = ?"));
+                let same = same.collect::<Vec<_>>().join(" AND ");
+                let rows = fetch_rows_page(
+                    connection,
+                    source_database,
+                    &source,
+                    &format!(" WHERE {same}"),
+                    parts.clone(),
+                    &order,
+                    usize::MAX,
+                    0,
+                )
+                .await?;
+                let Some(row) = rows.into_iter().next_back() else {
+                    // Gone since; the walk goes on after it.
+                    last_key = Some(parts);
+                    continue;
+                };
+                let decoded = decode_row(&source, row, source_count, version, false)?;
+                page.insert(key, decoded);
+            } else {
+                source_count -= alike;
+            }
         }
         let Some(page_last) = page.keys().next_back().cloned() else {
             break;
