@@ -5,19 +5,19 @@
   "ref": "99960bf74fa919347e4f4e3ca47672f333d6e91f",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "49e496478069d6d738657db42cf778f81f7a3b53",
+    "sourceCommit": "2c8539d939ead1fa6fea29b85a0f225125243bc8",
     "sourceDirty": false,
     "binarySha256": "6 shard builds of the same commit"
   },
-  "artifacts": "validate-out/mtr/runs/mxxpccrm-79036",
-  "measuredAt": "2026-12-21T20:02:57.842Z",
+  "artifacts": "validate-out/mtr/runs/mxzudx76-51813",
+  "measuredAt": "2026-12-23T07:59:41.410Z",
   "stalls": [],
   "totals": {
-    "exact": 14490,
-    "compared": 14790,
-    "queries": 20401,
+    "exact": 14498,
+    "compared": 14792,
+    "queries": 20407,
     "replayed": 23119,
-    "notCompared": 8329
+    "notCompared": 8327
   },
   "results": [
     {
@@ -159,7 +159,7 @@
         "exact": 1,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 5,
+        "pintail-error": 1,
         "mysql-error": 5,
         "tainted": 3,
         "setup": 61,
@@ -169,13 +169,12 @@
         "skipped": 19,
         "volatile": 0,
         "replica-lag": 0,
-        "replica-unsettled": 0,
+        "replica-unsettled": 4,
         "session-diverged": 0
       },
       "errorClasses": {
         "SESSION: Error: unknown column @@lock_wait_timeout": 1,
-        "Error: unknown table mtr_alter_table_big.t2": 3,
-        "Error: unknown table mtr_alter_table_big.t4": 2
+        "Error: unknown table mtr_alter_table_big.t2": 1
       }
     },
     {
@@ -1520,7 +1519,7 @@
         "exact": 21,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 80,
+        "pintail-error": 81,
         "mysql-error": 0,
         "tainted": 0,
         "setup": 96,
@@ -1530,7 +1529,7 @@
         "skipped": 8,
         "volatile": 6,
         "replica-lag": 0,
-        "replica-unsettled": 1,
+        "replica-unsettled": 0,
         "session-diverged": 52
       },
       "errorClasses": {
@@ -1538,7 +1537,7 @@
         "SESSION: Error: Unknown collation: _": 4,
         "Error: unsupported expression: text collation big5_chinese_ci is unsupported; supported: u": 13,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 56,
-        "Error: unsupported expression: text collation big5_bin is unsupported; supported: utf8mb4_": 7,
+        "Error: unsupported expression: text collation big5_bin is unsupported; supported: utf8mb4_": 8,
         "Error: unsupported expression: MATCH (a) AGAINST (X_ IN BOOLEAN MODE)": 1,
         "Error: invalid scalar function CONVERT USING unsupported character set big5": 1,
         "Error: unsupported expression: character set introducer _big5": 2
@@ -1739,7 +1738,7 @@
         "exact": 5,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 178,
+        "pintail-error": 179,
         "mysql-error": 8,
         "tainted": 0,
         "setup": 58,
@@ -1749,7 +1748,7 @@
         "skipped": 2,
         "volatile": 2,
         "replica-lag": 0,
-        "replica-unsettled": 1,
+        "replica-unsettled": 0,
         "session-diverged": 59
       },
       "errorClasses": {
@@ -1757,7 +1756,7 @@
         "SESSION: Error: Unknown collation: _": 4,
         "Error: unsupported expression: text collation eucjpms_japanese_ci is unsupported; supporte": 10,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 164,
-        "Error: unsupported expression: text collation eucjpms_bin is unsupported; supported: utf8m": 1,
+        "Error: unsupported expression: text collation eucjpms_bin is unsupported; supported: utf8m": 2,
         "Error: unsupported expression: character set introducer _eucjpms": 2,
         "Error: invalid scalar function CONVERT USING unsupported character set sjis": 1
       }
@@ -1769,7 +1768,7 @@
         "exact": 13,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 20,
+        "pintail-error": 21,
         "mysql-error": 0,
         "tainted": 0,
         "setup": 82,
@@ -1779,7 +1778,7 @@
         "skipped": 7,
         "volatile": 4,
         "replica-lag": 0,
-        "replica-unsettled": 1,
+        "replica-unsettled": 0,
         "session-diverged": 0
       },
       "errorClasses": {
@@ -1787,7 +1786,7 @@
         "SESSION: Error: Unknown collation: _": 2,
         "Error: unsupported expression: text collation euckr_korean_ci is unsupported; supported: u": 10,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 2,
-        "Error: unsupported expression: text collation euckr_bin is unsupported; supported: utf8mb4": 7,
+        "Error: unsupported expression: text collation euckr_bin is unsupported; supported: utf8mb4": 8,
         "Error: invalid scalar function CONVERT USING unsupported character set euckr": 1
       }
     },
@@ -1842,7 +1841,7 @@
         "exact": 18,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 197,
+        "pintail-error": 198,
         "mysql-error": 0,
         "tainted": 0,
         "setup": 79,
@@ -1852,14 +1851,14 @@
         "skipped": 12,
         "volatile": 6,
         "replica-lag": 0,
-        "replica-unsettled": 1,
+        "replica-unsettled": 0,
         "session-diverged": 60
       },
       "errorClasses": {
         "SESSION: Error: Unknown collation: _": 5,
         "Error: unsupported expression: text collation gb18030_chinese_ci is unsupported; supported": 9,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 164,
-        "Error: unsupported expression: text collation gb18030_bin is unsupported; supported: utf8m": 7,
+        "Error: unsupported expression: text collation gb18030_bin is unsupported; supported: utf8m": 8,
         "Error: unsupported expression: character set introducer _gb18030": 13,
         "Error: invalid scalar function CONVERT USING unsupported character set gb18030": 4
       }
@@ -1975,7 +1974,7 @@
         "exact": 18,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 77,
+        "pintail-error": 78,
         "mysql-error": 0,
         "tainted": 0,
         "setup": 84,
@@ -1985,7 +1984,7 @@
         "skipped": 8,
         "volatile": 6,
         "replica-lag": 0,
-        "replica-unsettled": 1,
+        "replica-unsettled": 0,
         "session-diverged": 52
       },
       "errorClasses": {
@@ -1993,7 +1992,7 @@
         "SESSION: Error: Unknown collation: _": 4,
         "Error: unsupported expression: text collation gb2312_chinese_ci is unsupported; supported:": 14,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 56,
-        "Error: unsupported expression: text collation gb2312_bin is unsupported; supported: utf8mb": 7
+        "Error: unsupported expression: text collation gb2312_bin is unsupported; supported: utf8mb": 8
       }
     },
     {
@@ -2003,7 +2002,7 @@
         "exact": 18,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 186,
+        "pintail-error": 187,
         "mysql-error": 0,
         "tainted": 0,
         "setup": 92,
@@ -2013,7 +2012,7 @@
         "skipped": 9,
         "volatile": 6,
         "replica-lag": 0,
-        "replica-unsettled": 1,
+        "replica-unsettled": 0,
         "session-diverged": 60
       },
       "errorClasses": {
@@ -2021,7 +2020,7 @@
         "SESSION: Error: Unknown collation: _": 4,
         "Error: unsupported expression: text collation gbk_chinese_ci is unsupported; supported: ut": 14,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 164,
-        "Error: unsupported expression: text collation gbk_bin is unsupported; supported: utf8mb4_0": 7,
+        "Error: unsupported expression: text collation gbk_bin is unsupported; supported: utf8mb4_0": 8,
         "Error: unsupported expression: character set introducer _gbk": 1
       }
     },
@@ -2308,7 +2307,7 @@
         "exact": 10,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 83,
+        "pintail-error": 84,
         "mysql-error": 2,
         "tainted": 0,
         "setup": 84,
@@ -2318,7 +2317,7 @@
         "skipped": 2,
         "volatile": 6,
         "replica-lag": 0,
-        "replica-unsettled": 1,
+        "replica-unsettled": 0,
         "session-diverged": 59
       },
       "errorClasses": {
@@ -2328,7 +2327,7 @@
         "SESSION: Error: Unknown collation: _": 4,
         "Error: unsupported expression: text collation sjis_japanese_ci is unsupported; supported: ": 14,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 56,
-        "Error: unsupported expression: text collation sjis_bin is unsupported; supported: utf8mb4_": 7,
+        "Error: unsupported expression: text collation sjis_bin is unsupported; supported: utf8mb4_": 8,
         "Error: unsupported expression: binary(a)": 1
       }
     },
@@ -2422,12 +2421,14 @@
         "Error: unsupported expression: WEIGHT_STRING: weights under utf8mb3_persian_ci are not imp": 1,
         "Error: unsupported expression: text collation utf8mb3_estonian_ci is unsupported; supporte": 1,
         "Error: unsupported expression: BINARY(s1)": 2,
-        "Error: unsupported expression: text collation utf8mb3_danish_ci is unsupported; supported:": 10,
-        "Error: unsupported expression: text collation utf8mb3_spanish2_ci is unsupported; supporte": 10,
-        "Error: unsupported expression: text collation utf8mb3_czech_ci is unsupported; supported: ": 7,
+        "Error: unsupported expression: text collation utf8mb3_danish_ci is unsupported; supported:": 5,
+        "Error: unsupported expression: text collation ucs2_danish_ci is unsupported; supported: ut": 5,
+        "Error: unsupported expression: text collation utf8mb3_spanish2_ci is unsupported; supporte": 5,
+        "Error: unsupported expression: text collation ucs2_spanish2_ci is unsupported; supported: ": 5,
+        "Error: unsupported expression: text collation utf8mb3_czech_ci is unsupported; supported: ": 6,
+        "Error: unsupported expression: text collation ucs2_czech_ci is unsupported; supported: utf": 6,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 2,
         "SESSION: Error: Unknown collation: _": 6,
-        "Error: unsupported expression: text collation ucs2_czech_ci is unsupported; supported: utf": 5,
         "Error: unsupported expression: WEIGHT_STRING(_): the collation of this connection is carri": 24,
         "Error: unsupported expression: WEIGHT_STRING(_latin1 X_): the collation of this expression": 130,
         "Error: unsupported expression: COLLATION(_latin1 X_): the collation of this expression is ": 2,
@@ -2443,7 +2444,7 @@
         "exact": 350,
         "mismatch": 9,
         "name-mismatch": 0,
-        "pintail-error": 19,
+        "pintail-error": 20,
         "mysql-error": 0,
         "tainted": 0,
         "setup": 674,
@@ -2453,7 +2454,7 @@
         "skipped": 216,
         "volatile": 14,
         "replica-lag": 0,
-        "replica-unsettled": 1,
+        "replica-unsettled": 0,
         "session-diverged": 0
       },
       "errorClasses": {
@@ -2461,7 +2462,7 @@
         "Error: unsupported expression: text collation ucs2_czech_ci is unsupported; supported: utf": 1,
         "Error: unsupported expression: WEIGHT_STRING: weights under ucs2_general_ci are not implem": 1,
         "Error: unsupported expression: BINARY(s1)": 1,
-        "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 3,
+        "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 4,
         "SESSION: Error: Unknown collation: _": 1,
         "Error: query engine failed: query memory limit exceeded: _ bytes used, _ requested, _ limi": 2,
         "Error: unsupported expression: COLLATION(group_concat(a)): the collation of this expressio": 1,
@@ -2503,7 +2504,7 @@
         "exact": 22,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 208,
+        "pintail-error": 209,
         "mysql-error": 0,
         "tainted": 0,
         "setup": 1118,
@@ -2513,7 +2514,7 @@
         "skipped": 3,
         "volatile": 6,
         "replica-lag": 0,
-        "replica-unsettled": 1,
+        "replica-unsettled": 0,
         "session-diverged": 64
       },
       "errorClasses": {
@@ -2524,7 +2525,7 @@
         "Error: invalid scalar function CONVERT USING unsupported character set ujis": 9,
         "SESSION: Error: Unknown collation: _": 4,
         "Error: query engine failed: binary value is not valid UTF-_ for numeric coercion": 164,
-        "Error: unsupported expression: text collation ujis_bin is unsupported; supported: utf8mb4_": 7,
+        "Error: unsupported expression: text collation ujis_bin is unsupported; supported: utf8mb4_": 8,
         "Error: invalid scalar function CONVERT USING unsupported character set sjis": 1
       }
     },
@@ -10559,10 +10560,10 @@
       "file": "rename",
       "statements": 206,
       "counts": {
-        "exact": 3,
-        "mismatch": 5,
+        "exact": 9,
+        "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 3,
+        "pintail-error": 2,
         "mysql-error": 6,
         "tainted": 0,
         "setup": 98,
@@ -10578,7 +10579,6 @@
       "errorClasses": {
         "SESSION: Error: unknown column @@innodb_file_per_table": 1,
         "SESSION: Error: unknown column @@lock_wait_timeout": 2,
-        "Error: unknown table mtr_rename.t5": 1,
         "Error: unknown table mtr_rename.v2": 1,
         "Error: unknown table mtr_rename.v3": 1
       }
@@ -11324,17 +11324,17 @@
       "file": "select_safe",
       "statements": 150,
       "counts": {
-        "exact": 7,
+        "exact": 8,
         "mismatch": 4,
         "name-mismatch": 0,
         "pintail-error": 8,
-        "mysql-error": 1,
+        "mysql-error": 0,
         "tainted": 0,
-        "setup": 56,
+        "setup": 57,
         "setup-rejected": 0,
         "unsupported-setup": 0,
         "session": 37,
-        "skipped": 25,
+        "skipped": 24,
         "volatile": 12,
         "replica-lag": 0,
         "replica-unsettled": 0,
@@ -14829,8 +14829,8 @@
       "file": "window_jsonaggs",
       "statements": 93,
       "counts": {
-        "exact": 14,
-        "mismatch": 1,
+        "exact": 15,
+        "mismatch": 0,
         "name-mismatch": 0,
         "pintail-error": 33,
         "mysql-error": 0,
