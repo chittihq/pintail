@@ -5,15 +5,15 @@
   "ref": "99960bf74fa919347e4f4e3ca47672f333d6e91f",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "49e496478069d6d738657db42cf778f81f7a3b53",
+    "sourceCommit": "2c8539d939ead1fa6fea29b85a0f225125243bc8",
     "sourceDirty": false,
-    "binarySha256": "ee655450a707fc223488e8f537c9121fa368c92f4a9854a3d60a55ccd1e31420"
+    "binarySha256": "6eec5cf51f715dbe9b36b5db5e4eb2ae09fab7d8f11ae72e1af261b0a59b7c17"
   },
-  "artifacts": "validate-out/mtr/runs/mxxnwbsa-104018",
-  "measuredAt": "2026-12-21T19:26:07.934Z",
+  "artifacts": "validate-out/mtr/runs/mxzlczzu-103119",
+  "measuredAt": "2026-12-23T03:51:44.142Z",
   "stalls": [],
   "totals": {
-    "exact": 10573,
+    "exact": 10574,
     "compared": 10665,
     "queries": 20617,
     "replayed": 23119,
@@ -15296,8 +15296,8 @@
       "file": "window_jsonaggs",
       "statements": 93,
       "counts": {
-        "exact": 14,
-        "mismatch": 1,
+        "exact": 15,
+        "mismatch": 0,
         "name-mismatch": 0,
         "pintail-error": 31,
         "mysql-error": 0,

@@ -5,12 +5,12 @@
   "ref": "170b1d70737be6f134448f51713cdc1ae215b420",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "49e496478069d6d738657db42cf778f81f7a3b53",
+    "sourceCommit": "2c8539d939ead1fa6fea29b85a0f225125243bc8",
     "sourceDirty": false,
-    "binarySha256": "ee655450a707fc223488e8f537c9121fa368c92f4a9854a3d60a55ccd1e31420"
+    "binarySha256": "6eec5cf51f715dbe9b36b5db5e4eb2ae09fab7d8f11ae72e1af261b0a59b7c17"
   },
-  "artifacts": "validate-out/mtr/runs/mxxnwbsa-104019",
-  "measuredAt": "2026-12-21T19:33:21.265Z",
+  "artifacts": "validate-out/mtr/runs/mxzlczzu-103120",
+  "measuredAt": "2026-12-23T03:58:16.552Z",
   "stalls": [],
   "totals": {
     "exact": 9876,
@@ -8733,7 +8733,7 @@
       },
       "errorClasses": {
         "INSERT: Error: column _ is AUTO_INCREMENT; a local table needs its value supplied": 1,
-        "PREPARED: Error: invalid LIMIT value _": 1,
+        "PREPARED: Error: Incorrect arguments to EXECUTE": 1,
         "INSERT: Error: Column count doesn't match value count: _ columns, _ values": 1
       }
     },
