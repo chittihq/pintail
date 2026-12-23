@@ -914,6 +914,23 @@ stays readable as a list of things to fix.
   delete of one of them removes it. The source has no index in that order, so
   a full comparison of a table with other numbers than 0 and 1 in its key has
   it read and sort the table once for every 10,000 rows.
+- An `ENUM` value that was not in the declaration reads as nothing, as a
+  declared empty label does, and a `SET` with an empty member reads as one
+  without it: rows of a table that differ only in that are one row here.
+- MySQL finds the rows of one `ENUM` or `SET` value by a range, and the next
+  value only by reading the key's index from its start. A copy or a full
+  comparison of a table with such a column in its key does so once for each
+  value, or for each page where a page holds several: a copy of a million rows
+  in 100 pages examined 4.5 million under an `ENUM` of 6 labels, and 51.5
+  million under a `SET` with 4,096 values in use.
+- An `ENUM`, `SET` or `BIT` column named as a table's cursor is not used as
+  one: the table is compared by its checksums in every cycle.
+- Under polling `caught_up` says what the last cycle read. A row that changed
+  while that cycle was still reading, in a table it had read before or in a
+  part it had read of one compared by its checksums, comes with the next
+  cycle, and the database can read as caught up until then. After a full
+  comparison a table found changing in the pass that follows is not counted
+  as current; one that changes behind the page read by that pass can be.
 - Source-key reconciliation materializes the full source and replica keysets in
   memory, so very large tables need memory proportional to their key inventory
   until a bloom-assisted or partitioned anti-join is implemented.
