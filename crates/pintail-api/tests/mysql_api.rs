@@ -1200,6 +1200,122 @@ async fn a_parent_copied_right_after_a_resume_to_auto_leaves_its_children_owed()
     assert_eq!(baskets, moved, "the row under its new key");
 }
 
+/// The copy of a table fails twice, so the next one waits half a minute. The
+/// table is dropped and made again meanwhile, and the stream's own copy of the
+/// new one fails too: that one is made again at the next cycle, as the first
+/// failure of a new table is. Without the global read lock, which a table in
+/// use keeps from being taken, no copy of a table without a key is made.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)] // one course of events
+async fn a_table_made_again_does_not_wait_for_the_copies_of_the_one_before() {
+    let mysql = MysqlContainer::start_with_binlog(true).unwrap_or_else(|error| panic!("{error}"));
+    let source = |sql: &str| {
+        mysql
+            .query_batch(sql)
+            .unwrap_or_else(|error| panic!("{error}"));
+    };
+    source(
+        "CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail';\
+         GRANT ALL ON *.* TO 'pintail'@'%';\
+         CREATE TABLE audit (n INT) ENGINE=InnoDB; INSERT INTO audit VALUES (1);\
+         CREATE TABLE baskets (id INT PRIMARY KEY) ENGINE=InnoDB;\
+         CREATE DATABASE elsewhere; CREATE TABLE elsewhere.held (id INT PRIMARY KEY);",
+    );
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let data = tempfile::tempdir().expect("API data directory");
+    let metadata_path = data.path().join("pintail-meta.db");
+    let state = pintail_api::ApiState::new(
+        data.path(),
+        &metadata_path,
+        b"test-jwt-secret-with-enough-entropy",
+        &"42".repeat(32),
+    )
+    .expect("configured API state");
+    let app = pintail_api::router_with_state(state.clone());
+    let setup = json!({"email": "admin@example.com", "password": "correct horse battery"});
+    let setup = request(&app, Method::POST, "/api/auth/setup", None, Some(setup)).await;
+    let setup = json_response(setup).await;
+    let authorization = format!("Bearer {}", setup["token"].as_str().expect("setup token"));
+    let send = |method: Method, path: String, body: Option<Value>| {
+        let (app, authorization) = (&app, &authorization);
+        async move {
+            let answer = request(app, method, &path, Some(authorization), body).await;
+            assert!(answer.status().is_success(), "{path}: {}", answer.status());
+            json_response(answer).await
+        }
+    };
+    let body = json!({"name": "analytics", "dsn": mysql.dsn(), "mode": "cdc"});
+    let created = send(Method::POST, "/api/databases".to_owned(), Some(body)).await;
+    let database_id = created["id"].as_str().expect("database ID").to_owned();
+    let path = format!("/api/databases/{database_id}");
+    send(Method::GET, format!("{path}/probe"), None).await;
+    let body = json!({"force": false});
+    let run = send(Method::POST, format!("{path}/snapshot"), Some(body)).await;
+    let run = run["run_id"].as_str().expect("run");
+    wait_for_run(&app, &authorization, &database_id, run, "completed").await;
+
+    let mut holder = pool.get_conn().await.expect("holder");
+    holder
+        .query_drop("LOCK TABLES elsewhere.held READ")
+        .await
+        .expect("hold");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .fail_table_copy(&database_id, "audit", "cut short", true)
+        .expect("owed a copy");
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let supervisor = pintail_api::spawn_supervisor(state, shutdown.subscribe());
+    let failures = || {
+        let runs = metadata.sync_runs(Some(&database_id), 100).expect("runs");
+        runs.iter()
+            .filter(|run| run.table_name.as_deref() == Some("audit") && run.status == "error")
+            .count()
+    };
+    let audit = || {
+        let mut tables = metadata.tables(&database_id).expect("tables").into_iter();
+        tables.find(|table| table.name == "audit")
+    };
+    for _ in 0..600 {
+        if failures() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(failures(), 2);
+    source("DROP TABLE audit; CREATE TABLE audit (n INT, v INT); INSERT INTO audit VALUES (2, 7);");
+    let refused = || {
+        audit().is_some_and(|table| {
+            table
+                .last_error
+                .is_some_and(|error| error.starts_with("its first copy failed"))
+        })
+    };
+    for _ in 0..200 {
+        if refused() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(refused(), "{:?}", audit());
+    holder.query_drop("UNLOCK TABLES").await.expect("let go");
+    for _ in 0..130 {
+        if audit().is_some_and(|table| table.copy_complete) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        audit().is_some_and(|table| table.copy_complete),
+        "{:?}",
+        audit()
+    );
+    shutdown.send(()).expect("stop");
+    let _ = supervisor.await;
+    drop(holder);
+    pool.disconnect().await.expect("disconnect");
+}
+
 /// The source alters a table between a copy's probe and the copy. The copy is
 /// refused, and made again at once from what the table is by then: neither a
 /// resync nor a full copy ends with the table refusing queries.

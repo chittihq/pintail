@@ -893,6 +893,11 @@ async fn run_cycle(
                 .is_ok_and(|outcome| outcome.stream.waits_for_source);
             let result = match streamed {
                 Ok(mut outcome) => {
+                    // A copy that failed makes the next one of that table
+                    // wait, and not one of the table that has its name now.
+                    for name in &outcome.names_given {
+                        crate::snapshot::table_copy_landed(&database.id, name);
+                    }
                     let metadata = MetaStore::open(&metadata_path).map_err(display)?;
                     end_holds(&metadata, &held_before, outcome.stream.watermark)?;
                     drop(metadata);

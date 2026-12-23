@@ -393,6 +393,10 @@ pub struct CdcResult {
     /// A rename, a DROP or a CREATE gave a name to another table, or to none:
     /// what was planned by name before this invocation does not hold.
     pub names_changed: bool,
+    /// The names, in lower case, that a statement gave to a table or took from
+    /// one, mirrored or not: what was known of the table that had such a name
+    /// before does not hold for the one that has it now.
+    pub names_given: BTreeSet<String>,
     /// Populated stores in deterministic source-name order.
     pub targets: Vec<CdcTarget>,
 }
@@ -738,7 +742,7 @@ async fn run_cdc_inner(
     let mut case_sensitive;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     let mut resnapshot_attempted = false;
-    let mut names_changed = false;
+    let mut handed_over = ChangedNames::default();
     let resnapshot_context = AutoResnapshotContext {
         pool,
         metadata_path,
@@ -946,7 +950,7 @@ async fn run_cdc_inner(
                     options.stop.as_ref(),
                     false,
                     &blocked_targets,
-                    (resnapshot_attempted, names_changed),
+                    (resnapshot_attempted, handed_over),
                 );
             }
             Ok(Some((stream, server))) => {
@@ -1060,7 +1064,7 @@ async fn run_cdc_inner(
                     // hold more.
                     false,
                     &blocked_targets,
-                    (resnapshot_attempted, names_changed),
+                    (resnapshot_attempted, handed_over),
                 );
             };
         }
@@ -1490,7 +1494,7 @@ async fn run_cdc_inner(
                         options.stop.as_ref(),
                         true,
                         &blocked_targets,
-                        (resnapshot_attempted, names_changed),
+                        (resnapshot_attempted, handed_over),
                     );
                 };
                 next
@@ -1909,6 +1913,9 @@ async fn run_cdc_inner(
                         })
                         .collect::<Vec<_>>();
                     let renames = actions.iter().any(renames_a_table);
+                    for action in &actions {
+                        note_new_lives(action, &metadata, database_id, &mut handed_over.given)?;
+                    }
                     // Sealing takes the transaction's name with it.
                     let gtid = position.pending_gtid.clone();
                     if tracks_schema && pending.has_mutations() {
@@ -1925,7 +1932,7 @@ async fn run_cdc_inner(
                         );
                         // Boxed: a statement's handling holds a probe and a
                         // catalogue read, more than the stream's own state.
-                        let names = target_indexes.clone();
+                        let before = target_indexes.clone();
                         Box::pin(apply_ddl_actions(
                             pool,
                             metadata_path,
@@ -1951,7 +1958,7 @@ async fn run_cdc_inner(
                             &mut batch.settings,
                         ))
                         .await?;
-                        names_changed |= names != target_indexes;
+                        handed_over.changed |= before != target_indexes;
                         recovery_point("cdc.ddl.before_checkpoint")?;
                     }
                     position.pos = event_position;
@@ -2123,7 +2130,7 @@ async fn run_cdc_inner(
             options.stop.as_ref(),
             true,
             &blocked_targets,
-            (resnapshot_attempted, names_changed),
+            (resnapshot_attempted, handed_over),
         );
     }
 }
@@ -7000,7 +7007,7 @@ fn finish_result(
     stop: Option<&CycleStop>,
     caught_up: bool,
     blocked: &BTreeSet<usize>,
-    (recopied, names_changed): (bool, bool),
+    (recopied, names): (bool, ChangedNames),
 ) -> Result<CdcResult, CdcError> {
     maintain_targets(&mut targets, stop, caught_up, blocked);
     targets.sort_by(|left, right| left.source.name.cmp(&right.source.name));
@@ -7010,9 +7017,42 @@ fn finish_result(
         checkpoint: position.checkpoint()?,
         stream,
         recopied,
-        names_changed,
+        names_changed: names.changed,
+        names_given: names.given,
         targets,
     })
+}
+
+/// What an invocation's statements did to the names of tables:
+/// [`CdcResult::names_changed`] and [`CdcResult::names_given`].
+#[derive(Default)]
+struct ChangedNames {
+    changed: bool,
+    given: BTreeSet<String>,
+}
+
+/// Adds to `given` the names that `action` gives to a table or takes from one.
+fn note_new_lives(
+    action: &DdlAction,
+    metadata: &MetaStore,
+    database_id: &str,
+    given: &mut BTreeSet<String>,
+) -> Result<(), CdcError> {
+    match action {
+        DdlAction::Create { table } | DdlAction::Drop { table } => {
+            given.insert(table.to_ascii_lowercase());
+        }
+        DdlAction::Alter {
+            table,
+            kind: AlterKind::RenameTable { new_name },
+        } => given.extend([table.to_ascii_lowercase(), new_name.to_ascii_lowercase()]),
+        DdlAction::DropDatabase => {
+            let rows = metadata.tables(database_id)?;
+            given.extend(rows.iter().map(|row| row.name.to_ascii_lowercase()));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
