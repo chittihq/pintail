@@ -937,6 +937,10 @@ stays readable as a list of things to fix.
   then take a full copy by itself (see the entry on a new server UUID). One
   that lacks some of those transactions needs a forced snapshot before the
   database can read as caught up.
+- After a table's copy failed, the next one waits 15 seconds, and twice as long
+  after each further failure, up to five minutes. A table that is dropped and
+  made again meanwhile waits out the rest of that time too when its own first
+  copy fails or its `CREATE` cannot be read. A resync by hand does not wait.
 - A restart in the middle of a first or forced copy of a whole database starts
   that copy over, the tables it had finished included. Any other end of it - an
   error at the source, a reset connection - keeps them.
