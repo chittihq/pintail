@@ -31,6 +31,8 @@ mod oracle_ledger;
 mod oracle_operators;
 #[path = "support/oracle_physical.rs"]
 mod oracle_physical;
+#[path = "support/oracle_prepared.rs"]
+mod oracle_prepared;
 #[path = "support/oracle_transport.rs"]
 mod oracle_transport;
 
@@ -9510,6 +9512,45 @@ fn json_beside_truth_values_answers_as_mysql_or_refuses() {
 #[ignore = "requires Docker and the mysql:8.4 image; run explicitly as documented"]
 fn columns_have_the_type_mysql_answers_them_with() {
     with_nums_fixture(run_column_types).unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+#[ignore = "requires Docker and the mysql:8.4 image; run explicitly as documented"]
+fn a_prepared_row_says_what_mysql_says() {
+    run_prepared().unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// Every statement of [`oracle_prepared`] gives a client the same rows from
+/// `MySQL` and from Pintail, as text and prepared, or is refused in both
+/// protocols alike.
+fn run_prepared() -> Result<(), String> {
+    let _ = pintail_exec::init_parallel_pool();
+    let mysql = MysqlContainer::start()?;
+    mysql.query_batch(oracle_prepared::WIDTHS_SQL)?;
+    let cases = oracle_prepared::cases();
+    let swept = oracle_prepared::sweep(oracle_transport::options(&mysql)?, &cases)?;
+    println!(
+        "prepared rows: {} statements, {} as MySQL, {} answered only here, {} refused",
+        cases.len(),
+        swept.same,
+        swept.only_here.len(),
+        swept.refused.len()
+    );
+    let _ = std::fs::create_dir_all("../../validate-out");
+    let _ = std::fs::write(
+        "../../validate-out/oracle-prepared.txt",
+        [&swept.wrong, &swept.refused, &swept.only_here]
+            .map(|list| list.join("\n"))
+            .join("\n\n== next ==\n\n"),
+    );
+    if swept.wrong.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} statements give a client other rows than MySQL, the first ten:\n{}",
+        swept.wrong.len(),
+        swept.wrong[..swept.wrong.len().min(10)].join("\n")
+    ))
 }
 
 /// Every statement of [`oracle_column_types`] answers `MySQL`'s rows under

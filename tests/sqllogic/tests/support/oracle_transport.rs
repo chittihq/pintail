@@ -81,6 +81,17 @@ fn endpoint(mysql: &MysqlContainer) -> Result<(String, u16), String> {
     Ok((host, port))
 }
 
+/// How a client reaches the oracle's `app` database.
+pub fn options(mysql: &MysqlContainer) -> Result<OptsBuilder, String> {
+    let (host, port) = endpoint(mysql)?;
+    Ok(OptsBuilder::default()
+        .ip_or_hostname(host)
+        .tcp_port(port)
+        .user(Some("root"))
+        .pass(Some(mysql.password.clone()))
+        .db_name(Some("app")))
+}
+
 type CaseResult = Result<Vec<Vec<OracleValue>>, String>;
 
 /// A result column as `MySQL` describes it: its name and the kind of value
@@ -132,18 +143,12 @@ pub fn execute_all_shaped(
     mysql: &MysqlContainer,
     cases: &[OracleCase],
 ) -> Result<Vec<ShapedResult>, String> {
-    let (host, port) = endpoint(mysql)?;
+    let opts = options(mysql)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     runtime.block_on(async {
-        let opts = OptsBuilder::default()
-            .ip_or_hostname(host)
-            .tcp_port(port)
-            .user(Some("root"))
-            .pass(Some(mysql.password.clone()))
-            .db_name(Some("app"));
         let mut conn = Conn::new(opts).await.map_err(|e| e.to_string())?;
         conn.query_drop("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
             .await
