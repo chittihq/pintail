@@ -13,6 +13,8 @@
     not(test),
     deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)
 )]
+mod seek;
+
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write as _,
@@ -36,6 +38,8 @@ use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, SchemaError, StoredR
 use serde::Serialize;
 use serde_json::json;
 use thiserror::Error;
+
+pub use crate::seek::seek_condition;
 
 /// Runtime controls for one database snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1138,31 +1142,16 @@ async fn snapshot_table(
                 columns.join(", ")
             )
         } else if let Some(cursor) = &cursor {
-            // The seek is spelled out as ordered prefixes - `a > ? OR (a = ?
-            // AND b > ?)` - rather than the row comparison `(a, b) > (?, ?)`.
-            // The two are equivalent on key columns, but MySQL's optimizer
-            // does not range-scan the row form on a composite index: a late
-            // page of a one-million-row composite-key table examined
-            // 910,000 rows with the tuple predicate and 10,000 with this one,
-            // and the whole copy took 6.8 s instead of 23.6 s.
-            let mut alternatives = Vec::with_capacity(cursor.len());
-            for index in 0..cursor.len() {
-                let mut terms = Vec::with_capacity(index + 1);
-                for (prefix, value) in cursor.iter().enumerate().take(index + 1) {
-                    let operator = if prefix == index { ">" } else { "=" };
-                    terms.push(format!(
-                        "{} {operator} ?",
-                        quote_identifier(&target.source.key.columns[prefix])
-                    ));
-                    parameters.push(value.clone());
-                }
-                alternatives.push(format!("({})", terms.join(" AND ")));
-            }
+            let key = key_indices
+                .iter()
+                .map(|index| &target.source.columns[*index])
+                .collect::<Vec<_>>();
+            let (after, values) = seek_condition(&key, cursor);
+            parameters = values;
             parameters.push(MysqlValue::UInt(options.chunk_rows as u64));
             format!(
-                "SELECT {} FROM {qualified_table} WHERE {} ORDER BY {order_by} LIMIT ?",
-                columns.join(", "),
-                alternatives.join(" OR ")
+                "SELECT {} FROM {qualified_table} WHERE {after} ORDER BY {order_by} LIMIT ?",
+                columns.join(", ")
             )
         } else {
             parameters.push(MysqlValue::UInt(options.chunk_rows as u64));
@@ -2203,7 +2192,7 @@ fn quote_identifier(identifier: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         append_fraction, key_part, normalize_date, normalize_datetime, normalize_time,
         quote_identifier, reserve_snapshot_chunk,
@@ -2212,7 +2201,7 @@ mod tests {
     use pintail_types::{KeyPart, Value};
     use std::sync::atomic::AtomicUsize;
 
-    fn source_column(
+    pub(crate) fn source_column(
         data_type: &str,
         column_type: &str,
         pintail_type: pintail_types::DataType,

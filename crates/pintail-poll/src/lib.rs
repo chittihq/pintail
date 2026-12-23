@@ -24,7 +24,7 @@ use pintail_meta::{
     PollStateUpdate, SOURCE_LACKS_TABLE,
 };
 use pintail_probe::{ProbeReport, SourceColumn, SourceTable};
-use pintail_snapshot::SnapshotError;
+use pintail_snapshot::{SnapshotError, seek_condition};
 use pintail_store::{StoreError, TableStore};
 use pintail_types::{
     KeyMode, PrimaryKey, SchemaError, StoredRow, Value, in_any_case, same_in_any_case,
@@ -1006,24 +1006,6 @@ async fn rows_with_other_numbers(
     Ok(found)
 }
 
-/// Where a page of source rows ended: the last row's key as the replica has
-/// it, and each `TINYINT(1)` in it as the source does. The next page begins
-/// after the number the source has there, not after its truth value.
-fn page_end(table: &SourceTable, key: &PrimaryKey, read: &[MysqlValue]) -> Vec<MysqlValue> {
-    key.parts()
-        .iter()
-        .zip(flags_in_key(table))
-        .zip(read)
-        .map(|((part, flag), read)| {
-            if flag {
-                read.clone()
-            } else {
-                key_part_mysql_value(part)
-            }
-        })
-        .collect()
-}
-
 /// The key columns of a whole source row, as they were read.
 fn key_as_read(table: &SourceTable, row: &Row) -> Vec<MysqlValue> {
     table
@@ -1255,7 +1237,7 @@ async fn reconcile_by_lookup(
     let mut last_key: Option<Vec<MysqlValue>> = None;
     loop {
         let (condition, parameters) =
-            keyset_condition(&quoted_key(&target.source), last_key.as_deref());
+            page_after(&key_columns(&target.source)?, last_key.as_deref());
         let rows = fetch_rows_page(
             connection,
             source_database,
@@ -1273,9 +1255,8 @@ async fn reconcile_by_lookup(
             source_count = source_count
                 .checked_add(1)
                 .ok_or_else(|| PollError::Decode("source row count exceeds UInt64".to_owned()))?;
-            let read = key_as_read(&target.source, &row);
+            last_key = Some(key_as_read(&target.source, &row));
             let decoded = decode_row(&target.source, row, source_count, version, false)?;
-            last_key = Some(page_end(&target.source, decoded.key(), &read));
             if snapshot
                 .get(decoded.key())?
                 .is_none_or(|stored| stored.values() != decoded.values())
@@ -2067,6 +2048,26 @@ fn quoted_key(table: &SourceTable) -> Vec<String> {
         .collect()
 }
 
+/// The key's columns, in its order.
+fn key_columns(table: &SourceTable) -> Result<Vec<&SourceColumn>, PollError> {
+    table
+        .key
+        .columns
+        .iter()
+        .map(|name| resolve_column(table, name))
+        .collect()
+}
+
+/// The `WHERE` clause and parameters under which a walk of a source table in
+/// the order of `columns` goes on after a row that read `last` in them, or
+/// nothing for the first page.
+fn page_after(columns: &[&SourceColumn], last: Option<&[MysqlValue]>) -> (String, Vec<MysqlValue>) {
+    last.map_or_else(Default::default, |last| {
+        let (after, parameters) = seek_condition(columns, last);
+        (format!(" WHERE {after}"), parameters)
+    })
+}
+
 /// The `WHERE` clause and parameters that continue a key-ordered walk of a
 /// source table after `last_key`, each in the order of `columns`, or nothing
 /// for the first page.
@@ -2211,7 +2212,7 @@ async fn fetch_source_keys(
     let mut output = BTreeSet::new();
     let mut last_key: Option<Vec<MysqlValue>> = None;
     loop {
-        let (condition, parameters) = keyset_condition(&quoted_key(table), last_key.as_deref());
+        let (condition, parameters) = page_after(&key_columns(table)?, last_key.as_deref());
         let sql = format!(
             "SELECT {} FROM {}.{}{}{} LIMIT {}",
             key_projection(table),
@@ -2224,10 +2225,8 @@ async fn fetch_source_keys(
         let rows: Vec<Row> = connection.exec(sql, Params::Positional(parameters)).await?;
         let fetched = rows.len();
         for row in rows {
-            let read = row.clone().unwrap();
-            let key = decode_key(table, row)?;
-            last_key = Some(page_end(table, &key, &read));
-            output.insert(key);
+            last_key = Some(row.clone().unwrap());
+            output.insert(decode_key(table, row)?);
         }
         if fetched < chunk_rows {
             break;

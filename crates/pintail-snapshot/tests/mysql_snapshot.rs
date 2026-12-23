@@ -659,6 +659,68 @@ async fn other_numbers_in_a_boolean_key_are_copied() {
     }
 }
 
+/// Tables whose key the source sorts by a number and gives as something else.
+const SORTED_BY_NUMBER: &str = "\
+    CREATE TABLE ranked (k ENUM('z','b','a','m','c'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO ranked SELECT ELT(1 + n DIV 3, 'a', 'b', 'c', 'm', 'z'), n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 15) AS d;\
+    CREATE TABLE picked (k SET('y','x','w') PRIMARY KEY, l INT);\
+    INSERT INTO picked SELECT n, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 8) AS d;\
+    CREATE TABLE switched (k BIT(12) PRIMARY KEY, l INT);\
+    INSERT INTO switched VALUES (1,1),(2,2),(5,5),(48,48),(49,49),(50,50),(258,258),(4000,4000);";
+
+/// Every page of a copy begins where the source's own order goes on: a table
+/// under an ENUM, a SET or a BIT is copied whole.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn keys_the_source_sorts_by_number_are_copied_whole() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(&format!(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT ALL ON *.* TO 'pintail'@'%';\
+             {SORTED_BY_NUMBER}"
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("snapshot DSN"));
+    let report = probe(&pool, "app").await.expect("probe source");
+    let workspace = tempfile::tempdir().expect("snapshot workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    MetaStore::open(&metadata_path)
+        .expect("metadata")
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-30T00:00:00Z")
+        .expect("register database");
+    let mut wrong = Vec::new();
+    for source in &report.tables {
+        let copy = run_snapshot(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            vec![target(source, &workspace.path().join(&source.name))],
+            SnapshotOptions {
+                workers: 1,
+                chunk_rows: 2,
+                ..SnapshotOptions::default()
+            },
+        );
+        let expected = mysql
+            .query_batch(&format!("SELECT COUNT(*) FROM {};", source.name))
+            .expect("source rows");
+        match tokio::time::timeout(Duration::from_secs(20), copy).await {
+            Ok(copied) => {
+                let copied = copied.expect("copy");
+                let rows = copied.targets[0].store().snapshot().scan().expect("scan");
+                if rows.len().to_string() != expected.trim() {
+                    wrong.push(format!("{}: {} of {expected}", source.name, rows.len()));
+                }
+            }
+            Err(_) => wrong.push(format!("{}: the copy did not end", source.name)),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_paused_run_flags_no_table() {

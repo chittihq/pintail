@@ -1355,6 +1355,89 @@ async fn other_numbers_in_a_boolean_key_are_compared_and_kept() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// Tables whose key the source sorts by a number and gives as something else.
+const SORTED_BY_NUMBER: &str = "\
+    CREATE TABLE ranked (k ENUM('z','b','a','m','c'), l INT, PRIMARY KEY (k, l));\
+    INSERT INTO ranked SELECT ELT(1 + n DIV 3, 'a', 'b', 'c', 'm', 'z'), n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 15) AS d;\
+    CREATE TABLE picked (k SET('y','x','w') PRIMARY KEY, l INT);\
+    INSERT INTO picked SELECT n, n FROM \
+      (SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 8) AS d;\
+    CREATE TABLE switched (k BIT(12) PRIMARY KEY, l INT);\
+    INSERT INTO switched VALUES (1,1),(2,2),(5,5),(48,48),(49,49),(50,50),(258,258),(4000,4000);";
+
+/// Every page of a comparison begins where the source's own order goes on: a
+/// table under an ENUM, a SET or a BIT is read whole, and none of its rows is
+/// taken for one that the source no longer has.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn keys_the_source_sorts_by_number_are_compared_whole() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(&format!(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             {SORTED_BY_NUMBER}"
+        ))
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let names = ["picked", "ranked", "switched"];
+    let mut wrong = Vec::new();
+    for streamed in [true, false] {
+        let directory = workspace.path().join(streamed.to_string());
+        let targets = empty_targets(&report, &metadata, &directory, &names);
+        let compared = async {
+            if streamed {
+                let scope = CdcReconcileScope::Full;
+                run_cdc_reconciliation(
+                    &pool,
+                    &metadata_path,
+                    DATABASE_ID,
+                    &report,
+                    targets,
+                    scope,
+                    2,
+                )
+                .await
+                .expect("comparison")
+                .targets
+            } else {
+                run_poll_cycle(
+                    &pool,
+                    &metadata_path,
+                    DATABASE_ID,
+                    &report,
+                    targets,
+                    options(true),
+                )
+                .await
+                .expect("poll")
+                .targets
+            }
+        };
+        let targets = tokio::time::timeout(std::time::Duration::from_secs(20), compared)
+            .await
+            .unwrap_or_else(|_| panic!("streamed={streamed}: did not end"));
+        for name in names {
+            let source = mysql
+                .query_batch(&format!("SELECT COUNT(*) FROM {name};"))
+                .expect("source rows");
+            let held = row_count(&targets, name).to_string();
+            if held != source.trim() {
+                wrong.push(format!("streamed={streamed} {name}: {held} of {source}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn options(reconcile: bool) -> PollOptions {
     PollOptions {
         chunk_rows: 2,
