@@ -39,8 +39,7 @@ pub(crate) fn columns(
                 copied_rollup_key(&mut column);
             }
             if query.recursive.is_some() {
-                column.column_length = column.column_length.saturating_add(1);
-                set_flags(&mut column, 0);
+                recursive_column(&mut column);
             }
             if query.distinct && !column.colflags.contains(ColumnFlags::NOT_NULL_FLAG) {
                 column.colflags |= ColumnFlags::from_bits(32768);
@@ -137,6 +136,14 @@ fn projected(
 
 fn is_null_literal(expr: &BoundExpr) -> bool {
     matches!(expr.kind, BoundExprKind::Literal(Value::Null))
+}
+
+/// The column of a recursive CTE: its anchor's, UNSIGNED with it, but
+/// neither its key nor its NOT NULL.
+fn recursive_column(column: &mut Column) {
+    column.column_length = column.column_length.saturating_add(1);
+    let flags = column.colflags.bits() & 32;
+    set_flags(column, flags);
 }
 
 /// Gives the integer `column` the type that holds the integer `right` too.
@@ -433,7 +440,9 @@ fn aggregate(
                     if column.colflags.bits() & 256 != 0 {
                         column.coltype = ColumnType::MysqlTypeEnum;
                     }
-                    let flags = column.colflags.bits() & 1;
+                    // Without UNSIGNED a prepared row could not hold the
+                    // upper half of an unsigned column.
+                    let flags = column.colflags.bits() & (1 | 32);
                     set_flags(&mut column, flags);
                     column.decimals = 31;
                 }
@@ -511,8 +520,7 @@ fn expression(
                         column.coltype = ColumnType::MysqlTypeLong;
                     }
                     if input.recursive.is_some() {
-                        column.column_length = column.column_length.saturating_add(1);
-                        set_flags(&mut column, 0);
+                        recursive_column(&mut column);
                     }
                     if query.from.iter().flat_map(|from| &from.joins).any(|join| {
                         join.kind == BoundJoinKind::Scalar
@@ -2032,6 +2040,13 @@ mod tests {
             ("SELECT u64 - 0 FROM widths", true),
             ("SELECT u8 - u8 FROM widths", true),
             ("SELECT u8 - 5 FROM widths", false),
+            ("SELECT ANY_VALUE(u8) FROM widths GROUP BY id", true),
+            ("SELECT ANY_VALUE(u64) FROM widths GROUP BY id", true),
+            (
+                "WITH RECURSIVE c AS (SELECT u64 AS n FROM widths UNION ALL \
+                 SELECT n FROM c WHERE n < 0) SELECT n FROM c",
+                true,
+            ),
         ] {
             assert_eq!(declared(sql)[0].1, expected, "{sql}");
         }
