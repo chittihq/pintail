@@ -1947,6 +1947,53 @@ async fn a_followed_name_stays_followed_after_a_death_before_its_new_table_is_co
     }
 }
 
+/// A run dies inside the rename of a followed table that was never copied: its
+/// old name is given up, and the copy under the new one has not begun. Alone,
+/// and as the second of two renames in one statement.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_followed_table_survives_a_death_inside_its_own_rename() {
+    for (rename, last) in [
+        ("RENAME TABLE report TO v2", "v2"),
+        ("RENAME TABLE report TO v2, v2 TO v3", "v3"),
+    ] {
+        let mirror = Mirror::of(
+            "CREATE TABLE report (id INT PRIMARY KEY, v INT); INSERT INTO report VALUES (1,1);\
+             CREATE DATABASE staging; CREATE TABLE staging.report (id INT PRIMARY KEY, v INT);\
+             INSERT INTO staging.report VALUES (5,50);",
+        )
+        .await;
+        mirror.source(&format!(
+            "RENAME TABLE app.report TO app.report_old, staging.report TO app.report; {rename};"
+        ));
+        // Only the copy under the last name is one the source can give.
+        let control = Connection::open(&mirror.metadata_path).expect("control plane");
+        control
+            .execute_batch(&format!(
+                "CREATE TRIGGER no_copy BEFORE INSERT ON tables \
+                   WHEN NEW.state = 'snapshotting' AND NEW.name = '{last}' \
+                   BEGIN SELECT RAISE(ABORT, 'the process died here'); END;"
+            ))
+            .expect("arm");
+        let died = mirror.try_cycle_with(false).await.err();
+        let died = format!("{:?}", died.expect("the cycle ended"));
+        assert!(died.contains("the process died here"), "{rename}: {died}");
+        let states = mirror.states_of_all();
+        assert!(!states.contains_key("report"), "given up: {states:?}");
+        control
+            .execute_batch("DROP TRIGGER no_copy;")
+            .expect("disarm");
+        mirror.try_cycle_with(false).await.expect("catch-up");
+        mirror.source(&format!("INSERT INTO {last} VALUES (9,90);"));
+        mirror.try_cycle_with(false).await.expect("catch-up");
+        for table in [last, "report_old"] {
+            assert!(mirror.states().contains_key(table), "{table}: {rename}");
+            mirror.assert_exact(table);
+        }
+        assert_eq!(mirror.states_of_all().len(), 2, "{rename}");
+    }
+}
+
 /// A run ended after the refusal, and the table was dropped before the next
 /// one read its CREATE. It is not left owed a copy nobody can make.
 #[tokio::test(flavor = "multi_thread")]

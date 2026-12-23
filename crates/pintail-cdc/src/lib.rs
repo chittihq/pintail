@@ -3065,7 +3065,11 @@ async fn apply_ddl_actions(
                 }
             }
             DdlAction::Create { table } => {
+                // Or noted by a run that died, or failed, before it had copied
+                // the table: the name the table came from is gone by now.
                 let wanted = owed.contains(&table.to_ascii_lowercase())
+                    || named_row(metadata, database_id, &table)?
+                        .is_some_and(|row| waits_for_its_table(&row))
                     || options.auto_include_new_tables && new_table_matches(&table, options);
                 if let Some(&index) = target_indexes.get(&table.to_ascii_lowercase()) {
                     owe_unfinished_copy(metadata, database_id, targets, index, blocked_targets)?;
