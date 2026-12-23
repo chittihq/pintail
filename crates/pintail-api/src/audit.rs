@@ -568,11 +568,7 @@ mod tests {
 
         let queue = node.state.audit_queue().expect("queue");
         let deadline = Instant::now() + Duration::from_secs(20);
-        while queue.counts().written < 200 {
-            assert!(Instant::now() < deadline, "the writer never caught up");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let counts = queue.counts();
+        let counts = settled(queue, 200, deadline).await;
         assert_eq!(counts.queued, 200);
         assert_eq!((counts.waited, counts.lost), (0, 0), "{counts:?}");
         assert!((1..=200).contains(&counts.commits), "{counts:?}");
@@ -581,7 +577,20 @@ mod tests {
         assert!(rows.iter().all(|row| {
             row.actor_label == "admin@example.com" && row.client_ip.as_deref() == Some("192.0.2.7")
         }));
-        assert_eq!(queue.counts().held_bytes, 0);
+    }
+
+    /// The counts once the writer is done with `written` events and holds no
+    /// room for them. It counts a batch as written first and gives its room
+    /// back after that, so the one does not say the other.
+    async fn settled(queue: &Queue, written: u64, deadline: Instant) -> QueueCounts {
+        loop {
+            let counts = queue.counts();
+            if counts.written >= written && counts.held_bytes == 0 {
+                return counts;
+            }
+            assert!(Instant::now() < deadline, "never settled: {counts:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Another connection holding the store's write lock, the way a long
@@ -631,15 +640,10 @@ mod tests {
         assert!(counts.held_bytes <= capacity, "{counts:?}");
         holder.execute_batch("ROLLBACK").expect("release");
         all.await;
-        while queue.counts().written < 20 {
-            assert!(Instant::now() < deadline, "the writer never caught up");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let counts = queue.counts();
+        let counts = settled(&queue, 20, deadline).await;
         assert_eq!((counts.queued, counts.lost), (20, 0), "{counts:?}");
         assert!(counts.waited >= 12, "{counts:?}");
         assert_eq!(query_rows(&node).len(), 20);
-        assert_eq!(queue.counts().held_bytes, 0);
     }
 
     /// A batch refused because another connection holds the lock is tried
