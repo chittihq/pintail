@@ -1170,6 +1170,20 @@ stays readable as a list of things to fix.
 
 ## MySQL wire protocol
 
+- In a prepared statement a `UNION`, `INTERSECT` or `EXCEPT` column returns
+  wrong numbers in every row, or an error in the client, when it unites
+  `COUNT`, `LENGTH` or a `BIGINT UNSIGNED` column with a signed integer, in
+  either order (`SELECT COUNT(*) ... UNION ALL SELECT 0`), or when its first
+  branch is an integer and a later one a DECIMAL. A derived table that passes
+  the column on does the same. The text protocol sends the right digits but
+  declares the first branch's type, so a client that converts by it can
+  misread a fraction after an integer. `CAST(... AS SIGNED)` of the column in
+  an outer query avoids it, or for a DECIMAL its branch first. Earlier
+  releases do the same.
+- In a prepared statement `IFNULL` or `COALESCE` of an integer column and a
+  literal too large for its type returns the literal cut to that type:
+  `IFNULL(tinyint_col, 300)` is 44. The text protocol answers right.
+
 - `CAST(json AS CHAR)` and `CONCAT(json, '')` are described to the client
   as `VAR_STRING`, where MySQL describes them as `LONGTEXT` (type 251, and
   for `CONCAT` a different length and flag). The values are the same.
