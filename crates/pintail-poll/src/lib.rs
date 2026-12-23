@@ -172,6 +172,10 @@ pub struct TablePollOutcome {
     /// cursor, stays as it was: such a table is known to be current only by a
     /// full comparison that nothing was changed behind.
     pub verified: bool,
+    /// Whether rows moved to the end of a table faster than its cursor walk
+    /// read them, and the rest is left to the next cycle, which goes on from
+    /// where this one stopped.
+    pub stopped_early: bool,
     /// Source aggregate chunks checked during this cycle.
     pub chunks_scanned: usize,
     /// Mismatched chunks whose full rows were fetched.
@@ -363,19 +367,28 @@ pub async fn run_poll_cycle(
                 && (outcome.ingested, outcome.tombstones) == (0, 0);
             // Rows the source marks as deleted are counted there and not kept
             // here, so the two counts say nothing about such a table.
-            table.verified = if option_for_table(&after.soft_delete_columns, &table.table).is_some()
-            {
-                still
-            } else {
-                let target = next
-                    .targets
-                    .iter()
-                    .find(|target| target.source.name == table.table);
-                target.map(live_rows).transpose()? == Some(outcome.source_count)
-            };
+            table.verified = !outcome.stopped_early
+                && if option_for_table(&after.soft_delete_columns, &table.table).is_some() {
+                    still
+                } else {
+                    let target = next
+                        .targets
+                        .iter()
+                        .find(|target| target.source.name == table.table);
+                    target.map(live_rows).transpose()? == Some(outcome.source_count)
+                };
         } else {
-            table.verified = outcome.verified;
+            // A table without a key is read by one statement, as of one moment.
+            // One summed in pieces that was still changing is not.
+            table.verified = outcome.verified
+                && (table.strategy == PollStrategy::AppendRebuild
+                    || (
+                        outcome.chunks_redumped,
+                        outcome.ingested,
+                        outcome.tombstones,
+                    ) == (0, 0, 0));
         }
+        table.stopped_early = outcome.stopped_early;
         table.changed |= outcome.changed;
         table.ingested += outcome.ingested;
         table.tombstones += outcome.tombstones;
@@ -1534,6 +1547,7 @@ async fn poll_table(
     } else {
         None
     };
+    let mut stopped_early = false;
     let mut sync = match strategy {
         PollStrategy::Cursor => {
             let cursor = cursor.as_ref().expect("cursor strategy");
@@ -1561,6 +1575,7 @@ async fn poll_table(
                 )
                 .await?
             };
+            stopped_early = reached.is_some();
             if let Some(reached) = reached {
                 token.maximum = reached;
                 token_json = token.encode()?;
@@ -1620,14 +1635,8 @@ async fn poll_table(
             .await?
         }
         PollStrategy::AppendRebuild => {
-            let (ingested, tombstones) = sync_append_table(
-                connection,
-                source_database,
-                target,
-                version,
-                options.chunk_rows,
-            )
-            .await?;
+            let (ingested, tombstones) =
+                sync_append_table(connection, source_database, target, version).await?;
             TableSync {
                 ingested,
                 tombstones,
@@ -1712,6 +1721,7 @@ async fn poll_table(
         reconciled: sync.reconciled,
         compared_in_full: reconcile_requested,
         verified: strategy != PollStrategy::Cursor,
+        stopped_early,
         chunks_scanned: sync.chunks_scanned,
         chunks_redumped: sync.chunks_redumped,
         unique_repairs: sync.unique_repairs,
@@ -2106,18 +2116,15 @@ async fn sync_append_table(
     database: &str,
     target: &mut PollTarget,
     version: u64,
-    chunk_rows: usize,
 ) -> Result<(usize, usize), PollError> {
-    let rows = fetch_rows(
-        connection,
-        database,
-        &target.source,
-        "",
-        Vec::new(),
-        "",
-        chunk_rows,
-    )
-    .await?;
+    // One statement: nothing says where a second would have to go on, and a
+    // row deleted between two of them had another passed over.
+    let sql = format!(
+        "SELECT {} FROM {}",
+        source_projection(&target.source),
+        qualified(database, &target.source)
+    );
+    let rows: Vec<Row> = connection.exec(sql, ()).await?;
     let mut source_rows = Vec::with_capacity(rows.len());
     for (index, row) in rows.into_iter().enumerate() {
         source_rows.push(decode_row(
@@ -2604,41 +2611,6 @@ async fn fetch_from_cursor(
         }
         last = Some(place);
     }
-}
-
-async fn fetch_rows(
-    connection: &mut Conn,
-    database: &str,
-    table: &SourceTable,
-    condition: &str,
-    parameters: Vec<MysqlValue>,
-    order: &str,
-    chunk_rows: usize,
-) -> Result<Vec<Row>, PollError> {
-    let mut output = Vec::new();
-    let mut offset = 0_usize;
-    loop {
-        let rows = fetch_rows_page(
-            connection,
-            database,
-            table,
-            condition,
-            parameters.clone(),
-            order,
-            chunk_rows,
-            offset,
-        )
-        .await?;
-        let fetched = rows.len();
-        output.extend(rows);
-        if fetched < chunk_rows {
-            break;
-        }
-        offset = offset
-            .checked_add(fetched)
-            .ok_or_else(|| PollError::Decode("poll offset exceeds usize".to_owned()))?;
-    }
-    Ok(output)
 }
 
 #[allow(clippy::too_many_arguments)]

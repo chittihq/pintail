@@ -3060,6 +3060,7 @@ mod tests {
                     reconciled: true,
                     compared_in_full: true,
                     verified,
+                    stopped_early: false,
                     chunks_scanned: 0,
                     chunks_redumped: 0,
                     unique_repairs: 0,

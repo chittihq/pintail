@@ -1700,6 +1700,145 @@ async fn labels_reordered_since_the_probe_cost_no_row() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// Rows change without a pause while tables are compared in full. A table
+/// without a key keeps every row that nobody deleted. None that changed in
+/// the pass after the comparison, or whose walk was cut short, is taken for
+/// current.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn what_changes_in_the_last_pass_is_not_taken_for_current() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "SET SESSION cte_max_recursion_depth = 10000;\
+             CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE keyed (id INT PRIMARY KEY, n INT NOT NULL);\
+             INSERT INTO keyed WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < 40) SELECT n, 0 FROM d;\
+             CREATE TABLE moving (id INT PRIMARY KEY, updated_at DATETIME(6) NOT NULL);\
+             INSERT INTO moving VALUES (1,NOW(6)),(2,NOW(6)),(3,NOW(6));\
+             CREATE TABLE loose (id INT NOT NULL, n INT NOT NULL);\
+             INSERT INTO loose WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < 6000) SELECT n, 0 FROM d;",
+        )
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let names = ["keyed", "loose", "moving"];
+    let mut targets = empty_targets(&report, &metadata, workspace.path(), &names);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let root = format!(
+        "mysql://root:pintail-root@{}:{}/app",
+        dsn_host(&mysql.host),
+        mysql.port
+    );
+    // Three writers, so that `moving` goes on moving between two of its pages.
+    let writer = |statements: fn(u32) -> String| {
+        let (root, done) = (root.clone(), &done);
+        async move {
+            let mut connection = mysql_async::Conn::from_url(root).await.expect("root");
+            let mut round = 0_u32;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                round += 1;
+                connection
+                    .query_drop(statements(round))
+                    .await
+                    .expect("a change");
+            }
+            connection.disconnect().await.expect("disconnect");
+        }
+    };
+    let reading = async {
+        let (mut current, mut lost) = (BTreeMap::<&str, usize>::new(), 0);
+        let mut stopped = 0;
+        for _ in 0..30 {
+            let polled = run_poll_cycle(
+                &pool,
+                &metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                PollOptions {
+                    chunk_rows: 1,
+                    reconcile: true,
+                    source_defaults_agree: true,
+                    ..PollOptions::default()
+                },
+            )
+            .await
+            .expect("poll");
+            for name in names {
+                *current.entry(name).or_default() += usize::from(outcome(&polled, name).verified);
+            }
+            // Where its walk was cut short, rows are left to read.
+            let moving = outcome(&polled, "moving");
+            assert!(!(moving.stopped_early && moving.verified), "{moving:?}");
+            stopped += usize::from(moving.stopped_early);
+            let kept = shown(&polled.targets, "loose");
+            let kept = kept
+                .iter()
+                .filter(|row| {
+                    let id = row.split('|').next().and_then(|id| id.parse::<u32>().ok());
+                    id.is_some_and(|id| id > 5_000)
+                })
+                .count();
+            lost += usize::from(kept != 1_000);
+            targets = polled.targets;
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        (current, lost, stopped, targets)
+    };
+    let (((current, lost, stopped, targets), ()), ((), ())) = tokio::join!(
+        async {
+            tokio::join!(
+                reading,
+                writer(|round| format!(
+                    "UPDATE keyed SET n = {round} WHERE id = {}",
+                    round % 40 + 1
+                )),
+            )
+        },
+        async {
+            tokio::join!(
+                writer(|_| "UPDATE moving SET updated_at = NOW(6)".to_owned()),
+                // The first 5,000 go one by one, and those after them move up.
+                writer(|round| {
+                    let id = round.min(5_001);
+                    format!("DELETE FROM loose WHERE id = {id} AND id <= 5000 AND SLEEP(0.002) = 0")
+                }),
+            )
+        }
+    );
+    assert_eq!(lost, 0, "cycles in which a row nobody deleted was missing");
+    assert_eq!(current["keyed"], 0, "{current:?}");
+    assert_eq!(current["loose"], 30, "{current:?}");
+    assert!(stopped > 0, "no walk was cut short");
+    // The source is quiet now: everything is brought and known to be.
+    let polled = run_poll_cycle(
+        &pool,
+        &metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        PollOptions {
+            reconcile: true,
+            source_defaults_agree: true,
+            ..PollOptions::default()
+        },
+    )
+    .await
+    .expect("poll");
+    for name in names {
+        assert!(outcome(&polled, name).verified, "{name}");
+    }
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn options(reconcile: bool) -> PollOptions {
     PollOptions {
         chunk_rows: 2,
