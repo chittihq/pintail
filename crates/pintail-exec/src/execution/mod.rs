@@ -5927,6 +5927,12 @@ enum PullOperator {
         cursor: usize,
         column_types: Vec<DataType>,
     },
+    /// Batches already read of `rest`, each with what it is charged, and
+    /// then the others.
+    Replayed {
+        batches: std::collections::VecDeque<(RecordBatch, usize)>,
+        rest: Box<Self>,
+    },
     /// Each input row beside the rows of a `JSON_TABLE` computed from it.
     JsonTable(Box<json_table::JsonTableOperator>),
     Sort {
@@ -5976,6 +5982,12 @@ impl PullOperator {
             Self::KeyLookupJoin(join) => join.release_reservations(memory),
             Self::KeyMembership(membership) => membership.release(memory),
             Self::JsonTable(operator) => operator.release(memory),
+            Self::Replayed { batches, rest } => {
+                for (_, bytes) in batches.drain(..) {
+                    memory.release(bytes);
+                }
+                rest.release_reservations(memory);
+            }
             Self::CrossJoin { inputs, .. } | Self::UnionAll { inputs, .. } => {
                 for input in inputs {
                     input.release_reservations(memory);
@@ -6365,7 +6377,8 @@ impl PullOperator {
             Self::Scan { stream, .. } => stream.next_batch_memory_upper_bound(usize::MAX),
             Self::Filter { input, .. }
             | Self::KeyFilter { input, .. }
-            | Self::Profiled { input, .. } => input.scan_transient_floor(),
+            | Self::Profiled { input, .. }
+            | Self::Replayed { rest: input, .. } => input.scan_transient_floor(),
             _ => 0,
         }
     }
@@ -6940,6 +6953,13 @@ impl PullOperator {
                 project_batch(expressions, batch, memory).map(Some)
             }
             Self::JsonTable(operator) => operator.next_batch(memory),
+            Self::Replayed { batches, rest } => match batches.pop_front() {
+                Some((batch, bytes)) => {
+                    memory.release(bytes);
+                    Ok(Some(batch))
+                }
+                None => rest.next_batch(memory),
+            },
             Self::Rows {
                 rows,
                 cursor,
@@ -7334,12 +7354,43 @@ fn build_operator(
     memory: &MemoryTracker,
     collation: Collation,
 ) -> Result<(PullOperator, Vec<BoundColumn>), ExecError> {
-    let Some(sink) = memory.profile.as_ref() else {
-        return build_operator_inner(plan, provider, memory, collation);
+    let label = memory.profile.is_some().then(|| plan_label(&plan));
+    build_recorded(memory, label, || {
+        build_operator_inner(plan, provider, memory, collation)
+    })
+}
+
+/// [`build_operator`] for a join over sides that are built already.
+fn build_join_over(
+    plan: PhysicalPlan,
+    sides: counted_join::BuiltSides,
+    provider: &dyn ScanProvider,
+    memory: &MemoryTracker,
+    collation: Collation,
+) -> Result<(PullOperator, Vec<BoundColumn>), ExecError> {
+    let label = memory.profile.is_some().then(|| plan_label(&plan));
+    build_recorded(memory, label, || {
+        if matches!(plan, PhysicalPlan::HashJoin { .. }) {
+            build_node_hash_join(plan, Some(sides), provider, memory, collation)
+        } else {
+            build_node_nested_loop_join(plan, Some(sides), provider, memory, collation)
+        }
+    })
+}
+
+/// Runs `construct`, and under a profile records it as the node `label` names
+/// and wraps what it built for its pulls to be recorded there too.
+fn build_recorded(
+    memory: &MemoryTracker,
+    label: Option<String>,
+    construct: impl FnOnce() -> Result<(PullOperator, Vec<BoundColumn>), ExecError>,
+) -> Result<(PullOperator, Vec<BoundColumn>), ExecError> {
+    let (Some(sink), Some(label)) = (memory.profile.as_ref(), label) else {
+        return construct();
     };
-    let slot = sink.enter(plan_label(&plan));
+    let slot = sink.enter(label);
     let started = Instant::now();
-    let built = build_operator_inner(plan, provider, memory, collation);
+    let built = construct();
     sink.leave(slot, started.elapsed());
     let (operator, columns) = built?;
     Ok((
@@ -7468,7 +7519,7 @@ fn build_operator_inner(
             build_node_union_all(plan, provider, memory, collation)
         }
         plan @ PhysicalPlan::HashJoin { .. } => {
-            build_node_hash_join(plan, provider, memory, collation)
+            build_node_hash_join(plan, None, provider, memory, collation)
         }
         PhysicalPlan::KeyLookupJoin {
             left,
@@ -7493,7 +7544,7 @@ fn build_operator_inner(
             collation,
         ),
         plan @ PhysicalPlan::NestedLoopJoin { .. } => {
-            build_node_nested_loop_join(plan, provider, memory, collation)
+            build_node_nested_loop_join(plan, None, provider, memory, collation)
         }
         plan @ PhysicalPlan::Filter { .. } => build_node_filter(plan, provider, memory, collation),
         plan @ PhysicalPlan::HashAggregate { .. } => {
@@ -7725,6 +7776,7 @@ fn build_node_union_all(
 #[inline(never)]
 fn build_node_hash_join(
     plan: PhysicalPlan,
+    sides: Option<counted_join::BuiltSides>,
     provider: &dyn ScanProvider,
     memory: &MemoryTracker,
     collation: Collation,
@@ -7750,8 +7802,13 @@ fn build_node_hash_join(
     // index lookups it enabled saved them.
     let probe_prefetch =
         probe_prefetch_applies(kind, probe_estimate, build_estimate) || probe_prefetch_forced(kind);
-    let (left, left_columns) = build_operator(*left, provider, memory, collation)?;
-    let (right, right_columns) = build_operator(*right, provider, memory, collation)?;
+    let ((left, left_columns), (right, right_columns)) = match sides {
+        Some(sides) => (sides.left, sides.right),
+        None => (
+            build_operator(*left, provider, memory, collation)?,
+            build_operator(*right, provider, memory, collation)?,
+        ),
+    };
     // Each join key decides its own collation from the columns it
     // compares, so a plan may join general_ci here and 0900_ai_ci in
     // the next operator. The two sides of ONE key may
@@ -7841,6 +7898,7 @@ fn build_node_hash_join(
 #[inline(never)]
 fn build_node_nested_loop_join(
     plan: PhysicalPlan,
+    sides: Option<counted_join::BuiltSides>,
     provider: &dyn ScanProvider,
     memory: &MemoryTracker,
     collation: Collation,
@@ -7856,8 +7914,13 @@ fn build_node_nested_loop_join(
     else {
         unreachable!("the caller matched NestedLoopJoin")
     };
-    let (mut left, left_columns) = build_operator(*left, provider, memory, collation)?;
-    let (mut right, right_columns) = build_operator(*right, provider, memory, collation)?;
+    let ((mut left, left_columns), (mut right, right_columns)) = match sides {
+        Some(sides) => (sides.left, sides.right),
+        None => (
+            build_operator(*left, provider, memory, collation)?,
+            build_operator(*right, provider, memory, collation)?,
+        ),
+    };
     let mut output_columns = left_columns.clone();
     if !matches!(kind, BoundJoinKind::Semi | BoundJoinKind::Anti) {
         output_columns.extend(right_columns.clone());
@@ -7984,11 +8047,12 @@ fn build_node_hash_aggregate(
     // rows each left row pairs with; the join is not run.
     let (input, columns) =
         match counted_join::plan(&input, &group_by, &aggregates, provider, memory, collation)? {
-            Some(counted) => {
+            Ok(counted) => {
                 aggregates = counted.aggregates;
                 (counted.input, counted.columns)
             }
-            None => build_operator(*input, provider, memory, collation)?,
+            Err(None) => build_operator(*input, provider, memory, collation)?,
+            Err(Some(sides)) => build_join_over(*input, sides, provider, memory, collation)?,
         };
     let (input, columns) = precompute_dependent_aggregate_arguments(
         input,

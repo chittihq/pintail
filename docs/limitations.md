@@ -158,8 +158,9 @@ stays readable as a list of things to fix.
   evaluates the expression once per right row it reads and once for all
   unpaired left rows, so it warns fewer times than MySQL does, or for a row
   that pairs with nothing.
-  Where such a count is tried and given up and either side is a derived
-  aggregate, a warning raised over the sides' rows can be reported twice.
+  Where such a count is given up for memory once its left side is being read,
+  and a side is a derived table, that side is built again and a warning raised
+  over its rows can be reported twice.
 - A `LATERAL` body that puts an outer column beside an aggregate is refused:
   `LATERAL (SELECT DATEDIFF(o.d, MAX(p.d)) FROM p ...)` fails with "neither
   grouped nor aggregated", where MySQL answers.

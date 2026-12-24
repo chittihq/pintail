@@ -101,6 +101,9 @@ pub struct ExecCounters {
     /// it proved to hold too few rows per key to be counted, and so was
     /// left to read them again as a join.
     pub counted_join_declined_rows: u64,
+    /// Joins given the sides their count had read before it was given up,
+    /// which were not built a second time for them.
+    pub counted_join_sides_handed: u64,
     /// Right rows a join's grouped `COUNT`s were taken from. Of an equality
     /// join with a small left side, those that carry one of its keys.
     pub counted_join_right_rows: u64,
@@ -198,6 +201,7 @@ thread_local! {
             membership_probes: 0,
             join_pairs_counted: 0,
             counted_join_declined_rows: 0,
+            counted_join_sides_handed: 0,
             counted_join_right_rows: 0,
             counted_join_looks_dropped: 0,
             range_join_searches: 0,

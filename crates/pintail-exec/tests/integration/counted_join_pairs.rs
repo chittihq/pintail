@@ -916,13 +916,15 @@ fn a_costly_side_warns_once() {
         assert_eq!(warned, 2, "{from}");
         assert!(counters.counted_join_declined_rows > 0, "{from}");
     }
-    // The groups are kept and what is worked out over them is not: a count
-    // given up over such a side repeats what that raised.
+    // The groups are kept and what is worked out over them is not: the join
+    // goes on with the side the count had begun to read, so that is worked
+    // out, and warns, once.
     let sql = "SELECT a.id, COUNT(b.v) FROM readings a JOIN (SELECT pair, id, 1 / pair AS v \
                FROM readings GROUP BY pair, id) b ON a.pair = b.pair GROUP BY a.id";
     let tried = run_with_session(sql);
     assert!(tried.counters.counted_join_declined_rows > 0);
-    assert_eq!(tried.warnings(), 4);
+    assert_eq!(tried.counters.counted_join_sides_handed, 1);
+    assert_eq!(tried.warnings(), 2);
     for right in [asked_together, asked_apart] {
         for key in ["pair", "half"] {
             let from = format!("readings a JOIN {right} b ON a.{key} = b.{key}");

@@ -46,15 +46,19 @@
 //!   here, once a right row and once for all unpaired left ones, and not
 //!   once a pair: the join that would warn so makes every pair, and can
 //!   take minutes where the count is instant.
-//! - **A count given up.** The join then reads both sides from the start,
-//!   with the warnings and the budget the statement had. A side with an
-//!   aggregate or a correlated subquery in it may keep an answer that is
-//!   not worked out again (see `plain`), so what such sides warned of
-//!   stands, and may be warned of twice. A side that is more than a scan is
-//!   also costly to build twice: it is not tried where its keys are known
+//! - **A count given up.** Sides that are scans are read from the start by
+//!   the join, with the warnings and the budget the statement had. A side
+//!   that is more than a scan is costly to build twice, so the join is given
+//!   both as they stand, the rows read so far first (`BuiltSides`), and what
+//!   they warned of is warned of once. Only where those rows took more than
+//!   a share of the budget, or the left side was already being counted, are
+//!   such sides built again too. A side with an aggregate or a correlated
+//!   subquery in it may keep an answer that is not worked out again (see
+//!   `plain`), so there what the sides warned of stands, and may be warned
+//!   of twice. The count is not tried where a costly side's keys are known
 //!   to be single or its rows too few, and a join given up over one is not
-//!   tried again. No side may assign a user variable, which a second
-//!   reading would assign again.
+//!   tried again. No side may assign a user variable, which a second reading
+//!   would assign again.
 //! - **What is read of the right side.** An equality join reads a small
 //!   left side first and leaves out the right rows whose key it does not
 //!   carry. So does the count: those rows pair with nothing, and a left
@@ -93,6 +97,15 @@ use crate::{ColumnVector, RecordBatch};
 
 /// Rows either side may hold before the join is left as it was.
 const MAX_SIDE_ROWS: usize = 4 << 20;
+
+/// [`MAX_SIDE_ROWS`], or what a test puts in its place.
+fn max_side_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = tests::SIDE_ROWS.get() {
+        return rows;
+    }
+    MAX_SIDE_ROWS
+}
 
 /// Right rows of an equality join read to decide whether it is counted: a
 /// join that keeps its own path reads them a second time.
@@ -266,6 +279,52 @@ fn count_declined(rows: u64) {
         counters.counted_join_declined_rows =
             counters.counted_join_declined_rows.saturating_add(rows);
     });
+}
+
+/// The sides of a join whose count was given up, for the join to go on with:
+/// each with its columns, and still charged what it holds.
+pub(super) struct BuiltSides {
+    pub(super) left: (PullOperator, Vec<BoundColumn>),
+    pub(super) right: (PullOperator, Vec<BoundColumn>),
+}
+
+/// The right batches a count has read, kept for the join while they are few.
+struct Kept<'a> {
+    memory: &'a MemoryTracker,
+    /// `None` once they are let go, or where they are not wanted.
+    batches: Option<VecDeque<(RecordBatch, usize)>>,
+    bytes: usize,
+}
+
+impl Kept<'_> {
+    fn push(&mut self, batch: &RecordBatch) {
+        let Some(batches) = &mut self.batches else {
+            return;
+        };
+        let bytes = batch.estimated_bytes();
+        if self.bytes.saturating_add(bytes) > self.memory.limit() / LOOK_MEMORY_SHARE
+            || self.memory.reserve(bytes).is_err()
+        {
+            self.let_go();
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        batches.push_back((batch.clone(), bytes));
+    }
+
+    /// Gives the batches up; whether there were any, and so room was made.
+    fn let_go(&mut self) -> bool {
+        self.batches = None;
+        let bytes = std::mem::take(&mut self.bytes);
+        self.memory.release(bytes);
+        bytes > 0
+    }
+}
+
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        self.let_go();
+    }
 }
 
 /// The aggregate's new input: its rows, their layout, and the aggregates
@@ -624,6 +683,21 @@ impl Ahead<'_> {
     }
 }
 
+impl Ahead<'_> {
+    /// The rows as an operator, which gives back what is charged for them as
+    /// it hands them out, and with the last what the keys hold.
+    fn into_operator(mut self) -> PullOperator {
+        let mut batches = std::mem::take(&mut self.batches);
+        if let Some((_, bytes)) = batches.back_mut() {
+            *bytes = bytes.saturating_add(std::mem::take(&mut self.keys));
+        }
+        PullOperator::Replayed {
+            batches,
+            rest: Box::new(PullOperator::Empty),
+        }
+    }
+}
+
 impl Drop for Ahead<'_> {
     fn drop(&mut self) {
         self.drop_keys();
@@ -778,7 +852,8 @@ fn count_column(index: usize) -> BoundColumn {
 
 /// The aggregate's input with the join counted rather than run, when
 /// `input` is a join this module counts and the aggregate only counts.
-/// `None` leaves the plan to be built as it stands, from the first row.
+/// Otherwise the join is to be built, over the sides given with the answer
+/// where there are any.
 pub(super) fn plan(
     input: &PhysicalPlan,
     group_by: &[BoundExpr],
@@ -786,18 +861,29 @@ pub(super) fn plan(
     provider: &dyn ScanProvider,
     memory: &MemoryTracker,
     collation: Collation,
-) -> Result<Option<Counted>, ExecError> {
+) -> Result<Result<Counted, Option<BuiltSides>>, ExecError> {
     let plain = sides_are(input, plan_is_plain);
     if !plain && given_up(memory).contains(input) {
-        return Ok(None);
+        return Ok(Err(None));
     }
     let before = memory.held_by_operators();
     let warnings = super::StatementWarnings::held();
     let mut sides = Sides::new();
+    let mut built = None;
     let counted = attempt(
-        input, group_by, aggregates, provider, memory, collation, &mut sides,
+        input, group_by, aggregates, provider, memory, collation, &mut sides, &mut built,
     )?;
-    if counted.is_none() {
+    if let Some(built) = built {
+        // What is still charged is theirs, and so are the warnings but for
+        // the count's own.
+        drop(sides);
+        crate::counters::count(|counters| {
+            counters.counted_join_sides_handed =
+                counters.counted_join_sides_handed.saturating_add(1);
+        });
+        return Ok(Err(Some(built)));
+    }
+    let Some(counted) = counted else {
         // The two sides are gone by now, and dropping an operator releases
         // nothing, so what is still charged for one beyond `before` was
         // theirs.
@@ -810,13 +896,13 @@ pub(super) fn plan(
         if sides_are(input, plan_is_redone) {
             warnings.restore();
         }
-    } else if !plain {
+        return Ok(Err(None));
+    };
+    if !plain {
         given_up(memory).retain(|join| join != input);
-        sides.keep_own();
-    } else {
-        sides.keep_own();
     }
-    Ok(counted)
+    sides.keep_own();
+    Ok(Ok(counted))
 }
 
 /// The statement's joins whose count was given up over a costly side, and
@@ -955,8 +1041,9 @@ fn reads_sides_apart(
             .all(|expression| reads_only(expression, right) && !reads_only(expression, &[]))
 }
 
-/// [`plan`], leaving what the two sides hold charged when it answers `None`.
-#[allow(clippy::too_many_lines)] // one shape check and one pass over each side
+/// [`plan`], leaving what the two sides hold charged when it answers `None`,
+/// and the sides themselves in `built` where the join can go on with them.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one shape check and one pass over each side
 fn attempt(
     input: &PhysicalPlan,
     group_by: &[BoundExpr],
@@ -965,6 +1052,7 @@ fn attempt(
     memory: &MemoryTracker,
     collation: Collation,
     sides: &mut Sides,
+    built: &mut Option<BuiltSides>,
 ) -> Result<Option<Counted>, ExecError> {
     let (left, right, kind, ranges, condition, equal) = match input {
         PhysicalPlan::NestedLoopJoin {
@@ -1252,19 +1340,27 @@ fn attempt(
     // What the keys and values hold outside the indexes' own slots.
     let mut outside = 0_usize;
     let mut read = 0_u64;
-    loop {
+    let mut kept = Kept {
+        memory,
+        batches: (!sides_are(input, plan_is_plain)).then(VecDeque::new),
+        bytes: 0,
+    };
+    let declined = 'read: loop {
         // The indexes share the budget with the scan that feeds them: one
         // grown until the scan has no room for its next batch does not fit.
-        if memory
-            .ensure_transient(right.scan_transient_floor())
-            .is_err()
-        {
-            return Ok(None);
+        let room = || {
+            memory
+                .ensure_transient(right.scan_transient_floor())
+                .is_ok()
+        };
+        if !(room() || kept.let_go() && room()) {
+            break 'read true;
         }
         let Some(batch) = sides.watch(|| right.next_batch(memory))? else {
-            break;
+            break 'read false;
         };
         memory.check_interruption()?;
+        kept.push(&batch);
         'rows: for row in batch.selection().selected_rows() {
             for conjunct in &right_only {
                 if !predicate_truth(&conjunct.evaluate(&batch, row)?)? {
@@ -1278,7 +1374,7 @@ fn attempt(
                 let (paired, keys) = pairings[0].rows_and_keys();
                 if too_few_per_key(most.saturating_sub(read - paired), keys) {
                     count_declined(read);
-                    return Ok(None);
+                    break 'read true;
                 }
             }
             read += 1;
@@ -1293,7 +1389,7 @@ fn attempt(
                     // on a row no left row pairs with, so the join is left
                     // to answer, and to fail only where a pair does.
                     let Ok(value) = argument.evaluate(&batch, row) else {
-                        return Ok(None);
+                        break 'read true;
                     };
                     if matches!(value, Value::Null) {
                         continue;
@@ -1305,7 +1401,7 @@ fn attempt(
                     pairing.push(&batch, row)?
                 };
                 let Some(bytes) = taken else {
-                    return Ok(None);
+                    break 'read true;
                 };
                 outside = outside.saturating_add(bytes);
             }
@@ -1316,28 +1412,54 @@ fn attempt(
         let slots = pairings.iter().fold(0_usize, |bytes, pairing| {
             bytes.saturating_add(pairing.slot_bytes())
         });
-        if !held.grow_to(outside.saturating_add(slots)) {
-            return Ok(None);
+        let wanted = outside.saturating_add(slots);
+        if !(held.grow_to(wanted) || kept.let_go() && held.grow_to(wanted)) {
+            break 'read true;
         }
-        if pairings.iter().any(|pairing| pairing.len() > MAX_SIDE_ROWS) {
-            return Ok(None);
+        if pairings
+            .iter()
+            .any(|pairing| pairing.len() > max_side_rows())
+        {
+            count_declined(read);
+            break 'read true;
         }
+    };
+    let declined = declined || {
+        crate::counters::count(|counters| {
+            counters.counted_join_right_rows =
+                counters.counted_join_right_rows.saturating_add(read);
+        });
+        // Read through the left side's keys, the right side is all the join
+        // would read, and it has been read.
+        let (paired, keys) = pairings[0].rows_and_keys();
+        let too_few = !equal.is_empty() && ahead.is_none() && too_few_per_key(paired, keys);
+        if too_few {
+            count_declined(read);
+        }
+        too_few
+    };
+    if declined {
+        if let Some(batches) = kept.batches.take() {
+            kept.bytes = 0;
+            let left = match ahead {
+                Some(ahead) => ahead.into_operator(),
+                None => left,
+            };
+            let right = PullOperator::Replayed {
+                batches,
+                rest: Box::new(right),
+            };
+            *built = Some(BuiltSides {
+                left: (left, left_columns),
+                right: (right, right_columns),
+            });
+        }
+        return Ok(None);
     }
+    drop(kept);
     drop(right);
     if let Some(ahead) = &mut ahead {
         ahead.drop_keys();
-    }
-    crate::counters::count(|counters| {
-        counters.counted_join_right_rows = counters.counted_join_right_rows.saturating_add(read);
-    });
-    // Read through the left side's keys, the right side is all the join
-    // would read, and it has been read.
-    if !equal.is_empty() && ahead.is_none() {
-        let (paired, keys) = pairings[0].rows_and_keys();
-        if too_few_per_key(paired, keys) {
-            count_declined(read);
-            return Ok(None);
-        }
     }
     for pairing in &mut pairings {
         if let Pairing::Range(counter) = pairing {
@@ -1423,8 +1545,9 @@ fn attempt(
                 }
                 reserved = reserved.saturating_add(bytes);
                 rows.push(values);
-                if rows.len() > MAX_SIDE_ROWS {
+                if rows.len() > max_side_rows() {
                     memory.release(reserved);
+                    count_declined(read);
                     return Ok(None);
                 }
             } else {
@@ -1491,6 +1614,12 @@ mod tests {
 
     const ROWS: u64 = 6_000;
     const HELD_BEFORE: usize = 12_345;
+
+    thread_local! {
+        /// The rows a side may hold in this thread's tests.
+        pub(super) static SIDE_ROWS: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     fn schema() -> TableSchema {
         TableSchema::new(
@@ -1633,8 +1762,58 @@ mod tests {
             )
             .ok()?;
             let declined = take_exec_counters().counted_join_declined_rows;
-            Some((counted.is_some(), declined, memory.used()))
+            let left = match counted {
+                Ok(_) => return Some((true, declined, memory.used())),
+                Err(None) => 0,
+                Err(Some(sides)) => drained(sides, &memory),
+            };
+            Some((false, declined, memory.used() - left))
         })
+    }
+
+    /// What the join's sides keep charged once they are read to their ends
+    /// and handed back, built from the plan and with no count tried.
+    fn kept_by_the_sides(sql: &str) -> usize {
+        with_plan(sql, ROWS, |mut plan, provider| {
+            let PhysicalPlan::HashAggregate { input, .. } = aggregate(&mut plan) else {
+                unreachable!("an aggregate was found")
+            };
+            let PhysicalPlan::HashJoin { left, right, .. } = &**input else {
+                unreachable!("the sides are joined by a key")
+            };
+            let memory = MemoryTracker::new(1 << 28);
+            for side in [left, right] {
+                let mut side = super::super::build_operator(
+                    (**side).clone(),
+                    provider,
+                    &memory,
+                    Collation::default(),
+                )
+                .expect("builds")
+                .0;
+                while side.next_batch(&memory).expect("reads").is_some() {}
+                side.release_reservations(&memory);
+            }
+            memory.used()
+        })
+    }
+
+    /// Reads the sides a count left the join to their ends: every row of
+    /// them is still there. What is then charged for them.
+    fn drained(sides: super::BuiltSides, memory: &MemoryTracker) -> usize {
+        assert_eq!(take_exec_counters().counted_join_sides_handed, 0, "taken");
+        let mut left = 0;
+        for (mut side, _) in [sides.left, sides.right] {
+            let mut rows = 0;
+            while let Some(batch) = side.next_batch(memory).expect("reads on") {
+                rows += batch.visible_row_count() as u64;
+            }
+            assert!(rows == ROWS || rows == 2 * ROWS, "{rows}");
+            let used = memory.used();
+            side.release_reservations(memory);
+            left += used - memory.used();
+        }
+        left
     }
 
     fn joined(counted: &str, key: &str) -> String {
@@ -1681,6 +1860,36 @@ mod tests {
         assert!(refused > 0, "no budget refused the index");
     }
 
+    /// A side of more rows than are worth holding leaves the join to its own
+    /// path, whichever side it is, and gives back what was held of both.
+    #[test]
+    fn a_side_of_too_many_rows_is_not_counted() {
+        const ROOMY: usize = 1 << 28;
+        let rows = usize::try_from(ROWS).expect("small");
+        let by_few = joined("b.note", "few");
+        // The same join with a counted row for each left one.
+        let by_id = "SELECT a.id, COUNT(b.note) FROM readings a LEFT JOIN readings b \
+                        ON a.few = b.few GROUP BY a.id";
+        for (sql, limit, counted) in [
+            (by_few.as_str(), rows, true),
+            (by_id, rows, true),
+            // Six thousand left rows, and five keys on the right.
+            (by_id, rows - 1, false),
+            // The right side's five keys alone are too many.
+            (by_id, 4, false),
+        ] {
+            SIDE_ROWS.set(Some(limit));
+            let ended = attempt(sql, ROWS, ROOMY);
+            SIDE_ROWS.set(None);
+            let (was, declined, used) = ended.expect("runs");
+            assert_eq!(was, counted, "{sql} of {limit} rows a side");
+            assert_eq!(declined > 0, !counted, "{sql} of {limit} rows a side");
+            if !counted {
+                assert_eq!(used, HELD_BEFORE, "{sql} of {limit} rows a side");
+            }
+        }
+    }
+
     const GROUPED: &str = "(SELECT few, id, MAX(note) AS note FROM readings GROUP BY few, id)";
     const GROUPED_PAIRS: &str =
         "(SELECT pair, id, MAX(note) AS note FROM readings GROUP BY pair, id)";
@@ -1710,7 +1919,8 @@ mod tests {
             let sql = beside(side, "pair");
             let (counted, declined, used) = attempt(&sql, ROWS, ROOMY).expect("runs");
             assert!(!counted && declined == read, "{sql}: {declined}");
-            assert_eq!(used, HELD_BEFORE, "{sql}");
+            // As much as the sides keep charged when the join builds them.
+            assert_eq!(used, HELD_BEFORE + kept_by_the_sides(&sql), "{sql}");
         }
         // The subquery's answers are still there, and still charged.
         let sql = beside(ASKED, "pair");
@@ -1783,7 +1993,7 @@ mod tests {
                         &memory,
                         Collation::default(),
                     );
-                    assert_eq!(answer.expect("runs").is_some(), counted, "{sql}");
+                    assert_eq!(answer.expect("runs").is_ok(), counted, "{sql}");
                     assert_eq!(take_exec_counters().counted_join_declined_rows, declined);
                     assert_eq!(super::given_up(&memory).len(), listed, "{sql}");
                 }
@@ -1824,7 +2034,7 @@ mod tests {
                     Collation::default(),
                 )
                 .expect("runs")
-                .expect("counted");
+                .unwrap_or_else(|_| panic!("not counted"));
                 let looks = take_exec_counters().counted_join_looks_dropped;
                 assert_eq!(looks, dropped, "under {limit} bytes, {estimate} rows");
                 let id = counted
@@ -2020,7 +2230,7 @@ mod tests {
                     Collation::default(),
                 )
                 .expect("runs")
-                .expect("counted");
+                .unwrap_or_else(|_| panic!("not counted"));
                 let super::PullOperator::Rows { rows, .. } = &counted.input else {
                     panic!("the counts are rows")
                 };
@@ -2083,7 +2293,7 @@ mod tests {
                     Collation::default(),
                 );
                 assert_eq!(take_exec_counters().counted_join_looks_dropped, 0);
-                counted.map(|counted| counted.is_some()).ok()
+                counted.map(|counted| counted.is_ok()).ok()
             })
         };
         let mut ends = std::collections::BTreeSet::new();
