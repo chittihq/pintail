@@ -1422,10 +1422,24 @@ fn open_targets(
             // automatic resync recopies it, and stream the rest.
             Err(error) if store_layout_refused(&error) => {
                 let reason = format!("its stored files no longer match its schema: {error}");
-                MetaStore::open(metadata_path)
-                    .and_then(|metadata| {
-                        metadata.mark_table_needs_resync(database_id, &source.name, &reason)
-                    })
+                let metadata = MetaStore::open(metadata_path).map_err(display)?;
+                // Its files are the same until it is copied, and every cycle
+                // up to then finds them so. It was set aside and reported
+                // before, for this or for what led to it.
+                let waits = metadata
+                    .tables(database_id)
+                    .map_err(display)?
+                    .iter()
+                    .any(|row| names.same(&row.name, &source.name) && row.state == "needs_resync");
+                if waits {
+                    pintail_log::log_debug!(
+                        "table db={database_id} table={} still waits for its copy: {reason}",
+                        source.name
+                    );
+                    continue;
+                }
+                metadata
+                    .mark_table_needs_resync(database_id, &source.name, &reason)
                     .map_err(display)?;
                 pintail_log::report!(
                     pintail_log::ERROR,
@@ -2961,6 +2975,23 @@ mod tests {
                 ("orders".to_owned(), "needs_resync".to_owned()),
             ],
             "only the stale table is quarantined, so the automatic resync recopies it"
+        );
+
+        // Every cycle until the copy finds the files the same. Said again, it
+        // was an error in the log each time, and took the place of the
+        // statement a table had been set aside for.
+        drop(targets);
+        let why = "ALTER TABLE orders DROP COLUMN total";
+        metadata
+            .mark_table_needs_resync("db-1", "orders", why)
+            .expect("set aside for another reason");
+        let targets = open_targets(&metadata_path, "db-1", &root, &report, &records)
+            .expect("the next cycle opens the others");
+        assert_eq!(targets.len(), 1);
+        let row = metadata.tables("db-1").expect("tables").pop().expect("row");
+        assert_eq!(
+            (row.name.as_str(), row.last_error.as_deref()),
+            ("orders", Some(why))
         );
     }
 
