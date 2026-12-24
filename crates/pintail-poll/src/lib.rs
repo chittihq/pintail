@@ -20,10 +20,10 @@ use std::{
 use chrono::Utc;
 use mysql_async::{Conn, Params, Pool, Row, TxOpts, Value as MysqlValue, prelude::Queryable};
 use pintail_meta::{
-    CascadeKeyRecord, MetaStore, PollChunkStateRecord, PollChunkStateUpdate, PollStateRecord,
-    PollStateUpdate, SOURCE_LACKS_TABLE,
+    CascadeKeyRecord, CopyMark, MetaStore, PollChunkStateRecord, PollChunkStateUpdate,
+    PollStateRecord, PollStateUpdate, SOURCE_LACKS_TABLE,
 };
-use pintail_probe::{ProbeReport, SourceColumn, SourceTable};
+use pintail_probe::{ProbeReport, SourceColumn, SourceFlavor, SourceTable};
 use pintail_snapshot::{Seek, SnapshotError, Walk};
 use pintail_store::{StoreError, TableStore};
 use pintail_types::{
@@ -852,7 +852,7 @@ pub async fn run_cdc_reconciliation(
             &mut connection,
             &mut metadata,
             database_id,
-            &report.database,
+            report,
             target,
             chunk_rows,
             &below,
@@ -995,8 +995,8 @@ fn tombstone_values(
 /// Verifies `candidates` against the source: a candidate the source still
 /// holds is refreshed with the source's row, one it no longer holds is
 /// tombstoned. Returns (refreshed, tombstoned) after ingesting both, and
-/// adds every key it wrote to `written` when given one. `before_tombstones`
-/// is called before a batch that holds any is stored. A key that rows of the
+/// adds every key it wrote to `written` when given one. `before_repair`
+/// is told of every batch before it is stored. A key that rows of the
 /// source can share is left as it is where those have been `walked`.
 #[allow(clippy::too_many_arguments)]
 async fn repair_candidates(
@@ -1007,7 +1007,7 @@ async fn repair_candidates(
     candidates: &[PrimaryKey],
     version: u64,
     mut written: Option<&mut Vec<PrimaryKey>>,
-    mut before_tombstones: Option<BeforeRepair<'_>>,
+    before_repair: &mut BeforeRepair<'_>,
     walked: bool,
 ) -> Result<(usize, usize), PollError> {
     let mut refreshed = 0;
@@ -1089,26 +1089,68 @@ async fn repair_candidates(
                 ));
             }
         }
-        if repairs.iter().any(StoredRow::is_deleted)
-            && let Some(before_tombstones) = &mut before_tombstones
-        {
-            before_tombstones()?;
-        }
         if !repairs.is_empty() {
+            let changes = repairs.iter().any(StoredRow::is_deleted);
+            before_repair.stores(connection, changes).await?;
             target.store.ingest(repairs)?;
         }
     }
     Ok((refreshed, tombstoned))
 }
 
-/// Called when a full compare is about to store a repair.
-type BeforeRepair<'a> = &'a mut (dyn FnMut() -> Result<(), PollError> + Send);
+/// What has to be on record before rows read from the source are stored.
+#[derive(Default)]
+struct BeforeRepair<'a> {
+    /// Of a table that a stream follows. A polled one has neither to tell.
+    streamed: Option<StreamedRepair<'a>>,
+}
+
+/// A repair of a table that a stream follows.
+struct StreamedRepair<'a> {
+    metadata: &'a mut MetaStore,
+    database_id: &'a str,
+    table: &'a str,
+    flavor: SourceFlavor,
+    /// What the tables below follow, until they are told.
+    below: &'a [CascadeKeyRecord],
+}
+
+impl BeforeRepair<'_> {
+    /// Called between reading rows from the source and storing them, with
+    /// whether they change anything that the tables below follow.
+    ///
+    /// The source answers by name and as it is now. The stream can be behind,
+    /// and a rename it has yet to read may have given the name to another
+    /// table: the rows are that one's then, and would move along with the
+    /// rename. So how far the source had got goes on record first, as after a
+    /// copy's first read. A rename up to there costs the table a copy.
+    async fn stores(&mut self, connection: &mut Conn, changes: bool) -> Result<(), PollError> {
+        let Some(repair) = &mut self.streamed else {
+            return Ok(());
+        };
+        if changes && !repair.below.is_empty() {
+            let below = std::mem::take(&mut repair.below);
+            repair
+                .metadata
+                .queue_cascade_keys(repair.database_id, below)?;
+        }
+        if let Some(place) = pintail_snapshot::source_place(connection, repair.flavor).await? {
+            repair.metadata.set_copy_mark(
+                CopyMark::ReadTo,
+                repair.database_id,
+                repair.table,
+                &place,
+            )?;
+        }
+        Ok(())
+    }
+}
 
 async fn reconcile_cdc_target(
     connection: &mut Conn,
     metadata: &mut MetaStore,
     database_id: &str,
-    source_database: &str,
+    report: &ProbeReport,
     target: &mut PollTarget,
     chunk_rows: usize,
     below: &[CascadeKeyRecord],
@@ -1131,13 +1173,17 @@ async fn reconcile_cdc_target(
         .poll_state(database_id, &target.source.name)?
         .map_or(0, |state| state.version);
     let mut version = repair_version(&snapshot, &target.store, durable_version)?;
-    let mut told = below.is_empty();
-    let mut before_repair = || -> Result<(), PollError> {
-        if !std::mem::replace(&mut told, true) {
-            metadata.queue_cascade_keys(database_id, below)?;
-        }
-        Ok(())
+    let name = target.source.name.clone();
+    let mut before_repair = BeforeRepair {
+        streamed: Some(StreamedRepair {
+            metadata: &mut *metadata,
+            database_id,
+            table: &name,
+            flavor: report.server.flavor,
+            below,
+        }),
     };
+    let source_database = report.database.as_str();
     let (ingested, tombstone_count, source_count) = if let Some(walk) =
         merges(connection, source_database, &target.source).await?
     {
@@ -1594,7 +1640,7 @@ async fn reconcile_by_merge(
     version: u64,
     chunk_rows: usize,
     by_truth: bool,
-    before_repair: BeforeRepair<'_>,
+    before_repair: &mut BeforeRepair<'_>,
 ) -> Result<Option<(usize, usize, u64)>, PollError> {
     let source = target.source.clone();
     let flags = flags_in_key(&source);
@@ -1712,7 +1758,7 @@ async fn reconcile_by_merge(
         ingested += page.len();
         repairs.extend(page.into_values());
         if !repairs.is_empty() {
-            before_repair()?;
+            before_repair.stores(connection, true).await?;
             target.store.ingest(repairs)?;
         }
         last_key = Some(page_last.parts().iter().map(key_part_mysql_value).collect());
@@ -1726,7 +1772,7 @@ async fn reconcile_by_merge(
             .map(|(key, values)| StoredRow::new(key, values, version, true))
             .collect::<Vec<_>>();
         tombstones += repairs.len();
-        before_repair()?;
+        before_repair.stores(connection, true).await?;
         target.store.ingest(repairs)?;
     }
     Ok(Some((ingested, tombstones, source_count)))
@@ -1743,7 +1789,7 @@ async fn reconcile_by_lookup(
     snapshot: &pintail_store::TableSnapshot,
     version: u64,
     chunk_rows: usize,
-    before_repair: BeforeRepair<'_>,
+    before_repair: &mut BeforeRepair<'_>,
 ) -> Result<(usize, usize, u64), PollError> {
     let source = target.source.clone();
     let places = places_of(&source, &key_columns(&source)?);
@@ -1810,7 +1856,7 @@ async fn reconcile_by_lookup(
         }
         ingested += mutations.len();
         if !mutations.is_empty() {
-            before_repair()?;
+            before_repair.stores(connection, true).await?;
             target.store.ingest(mutations)?;
         }
         if fetched < chunk_rows {
@@ -1956,7 +2002,7 @@ async fn poll_table(
             options.chunk_rows,
             false,
             // Polling owes no cascade: it reads each table below by itself.
-            &mut || Ok(()),
+            &mut BeforeRepair::default(),
         )
         .await?
         .map(|(ingested, gone, _)| (ingested, gone))
@@ -2882,7 +2928,7 @@ async fn tombstone_absent_keys(
     target: &mut PollTarget,
     snapshot: &pintail_store::TableSnapshot,
     version: u64,
-    before_repair: BeforeRepair<'_>,
+    before_repair: &mut BeforeRepair<'_>,
 ) -> Result<usize, PollError> {
     let Some((first, last)) = snapshot.key_bounds() else {
         return Ok(0);
@@ -2907,7 +2953,7 @@ async fn tombstone_absent_keys(
             &keys,
             version,
             None,
-            Some(&mut *before_repair),
+            before_repair,
             true,
         )
         .await?;

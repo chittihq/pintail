@@ -47,10 +47,10 @@ use pintail_store::TableSnapshot;
 use pintail_types::{KeyMode, PrimaryKey, in_any_case, same_in_any_case};
 
 use crate::{
-    CdcReconcileOutcome, CdcReconcileResult, MEMBERSHIP_BATCH, PollError, PollTarget,
-    ProjectedChunks, column_ids_named, column_membership_condition, decode_row, fetch_rows_page,
-    key_at, make_durable, reconcile_cdc_target, recorded_version, repair_candidates,
-    repair_version,
+    BeforeRepair, CdcReconcileOutcome, CdcReconcileResult, MEMBERSHIP_BATCH, PollError, PollTarget,
+    ProjectedChunks, StreamedRepair, column_ids_named, column_membership_condition, decode_row,
+    fetch_rows_page, key_at, make_durable, reconcile_cdc_target, recorded_version,
+    repair_candidates, repair_version,
 };
 
 /// A replica table as the planning half of a cascade pass reads it.
@@ -824,7 +824,7 @@ async fn apply_table(
                 connection,
                 metadata,
                 database_id,
-                &report.database,
+                report,
                 &mut targets[index],
                 chunk_rows,
                 &below,
@@ -855,6 +855,16 @@ async fn apply_table(
             let prior_count = state.as_ref().map_or(0, |state| state.source_count);
             let version = repair_version(&snapshot, &target.store, durable_version)?;
             let mut written = Vec::new();
+            let mut before_repair = BeforeRepair {
+                streamed: Some(StreamedRepair {
+                    metadata: &mut *metadata,
+                    database_id,
+                    table: name,
+                    flavor: report.server.flavor,
+                    // They are told below, by the keys that were written.
+                    below: &[],
+                }),
+            };
             let (refreshed, tombstoned) = repair_candidates(
                 connection,
                 &report.database,
@@ -863,7 +873,7 @@ async fn apply_table(
                 candidates,
                 version,
                 Some(&mut written),
-                None,
+                &mut before_repair,
                 false,
             )
             .await?;
@@ -901,6 +911,7 @@ async fn apply_table(
                     }
                     if !repairs.is_empty() {
                         inserted += repairs.len();
+                        before_repair.stores(connection, true).await?;
                         target.store.ingest(repairs)?;
                     }
                 }

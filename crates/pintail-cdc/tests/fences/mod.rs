@@ -1483,6 +1483,98 @@ async fn a_table_renamed_while_it_waits_to_be_copied_is_not_taken_for_another() 
     }
 }
 
+/// The rows a cascade removed are looked for at the source, by the table's
+/// name. With a rename still to be read that name is another table's, and what
+/// was found there moves along with the rename: the table is copied then.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_repair_that_read_the_table_that_took_the_name_costs_a_copy() {
+    use pintail_poll::{CdcReconcileScope, PollTarget, run_cdc_reconciliation};
+    let mirror =
+        Mirror::of("CREATE TABLE cart (id INT PRIMARY KEY); INSERT INTO cart VALUES (1),(2),(3);")
+            .await;
+    for (prefix, full) in [("a", false), ("b", true)] {
+        let (line, spare) = (format!("{prefix}_line"), format!("{prefix}_spare"));
+        let table = |name: &str| {
+            format!(
+                "CREATE TABLE {name} (id INT PRIMARY KEY, cart_id INT, v VARCHAR(20), \
+                   FOREIGN KEY (cart_id) REFERENCES cart (id) ON DELETE CASCADE);"
+            )
+        };
+        mirror.source(&format!(
+            "{}{} INSERT INTO cart VALUES (1),(2),(3) ON DUPLICATE KEY UPDATE id = cart.id; \
+             INSERT INTO {line} VALUES (1,1,'of line'),(2,2,'of line'),(3,3,'of line'); \
+             INSERT INTO {spare} VALUES (2,3,'of spare'),(4,3,'of spare');",
+            table(&line),
+            table(&spare),
+        ));
+        mirror.cycle().await;
+        let repair = async || {
+            let (report, targets) = mirror.open();
+            let targets = targets
+                .into_iter()
+                .map(|target| {
+                    let source = target.source().clone();
+                    PollTarget::new(source, target.into_store()).expect("target")
+                })
+                .filter(|target| !full || target.source().name == line)
+                .collect();
+            let due = vec![line.clone()];
+            let scope = if full {
+                CdcReconcileScope::Full
+            } else {
+                CdcReconcileScope::Cascade(&due)
+            };
+            let repaired = run_cdc_reconciliation(
+                &mirror.pool,
+                &mirror.metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                scope,
+                100,
+            )
+            .await
+            .expect("repair");
+            assert!(repaired.tables.iter().all(|table| table.error.is_none()));
+        };
+        // With nothing ahead a repair costs no copy, now or at a rename that
+        // comes after it.
+        mirror.source("DELETE FROM cart WHERE id = 1;");
+        mirror.cycle().await;
+        repair().await;
+        mirror.assert_exact(&line);
+        let aside = format!("{prefix}_aside");
+        mirror.source(&format!(
+            "RENAME TABLE {line} TO {aside}; RENAME TABLE {aside} TO {line};"
+        ));
+        mirror.cycle().await;
+        mirror.assert_exact(&line);
+
+        mirror.source("DELETE FROM cart WHERE id = 2;");
+        mirror.cycle().await;
+        mirror.source(&format!(
+            "RENAME TABLE {line} TO {aside}, {spare} TO {line}, {aside} TO {spare};"
+        ));
+        repair().await;
+        mirror.cycle().await;
+        // `spare` is the table that was repaired as `line`.
+        assert!(
+            mirror.flagged(&spare),
+            "{spare} holds {:?}",
+            mirror.mirrored(&spare)
+        );
+        mirror.source("DELETE FROM cart WHERE id = 3;");
+        let now = mirror.probe().await;
+        mirror
+            .recopy(&now, &spare)
+            .await
+            .expect("the copy it is owed");
+        mirror.cycle().await;
+        mirror.assert_exact(&spare);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_name_in_other_letters_keeps_every_table_its_own_through_a_full_copy() {

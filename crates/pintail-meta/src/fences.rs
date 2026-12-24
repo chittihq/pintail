@@ -34,7 +34,8 @@ pub enum CopyMark {
     Holds,
     /// Where the source stood once the copy had the table locked for its
     /// first read. A table renamed since the snapshot was taken and up to
-    /// there was read under a name that was another table's before.
+    /// there was read under a name that was another table's before. A repair
+    /// of single rows reads by name as well, and leaves the mark for them.
     ReadTo,
 }
 

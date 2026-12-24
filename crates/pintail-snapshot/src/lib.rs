@@ -978,6 +978,20 @@ async fn hold_table(
     Ok(())
 }
 
+/// How far the source on `connection` has got, as a mark on a table whose
+/// rows were read before this. `None` where it names no position.
+///
+/// # Errors
+///
+/// Returns an error when the source's answer cannot be read.
+pub async fn source_place(
+    connection: &mut mysql_async::Conn,
+    flavor: SourceFlavor,
+) -> Result<Option<SnapshotFence>, SnapshotError> {
+    let position = capture_position(connection, flavor).await?;
+    Ok(fence_at(&position))
+}
+
 /// The position as a mark on a table's copy, where the source names one.
 fn fence_at(position: &SnapshotPosition) -> Option<SnapshotFence> {
     match position {

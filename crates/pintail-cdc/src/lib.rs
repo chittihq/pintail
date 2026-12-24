@@ -2829,8 +2829,8 @@ async fn apply_ddl_actions(
                         &targets[index].source.name,
                         index,
                         blocked_targets,
-                        "it was renamed while it waited to be copied, and the copy read the table \
-                         that took its name",
+                        "it was renamed before its rows were read from the source by its name, \
+                         which was another table's by then",
                     )?;
                 }
                 let mut seen = children_of(targets, &new_name);
