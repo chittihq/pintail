@@ -951,14 +951,12 @@ pub fn same_data(metadata: &MetaStore, database_id: &str, server: &str) -> Resul
     if !known.knows(server) {
         polled.also.push(server.to_owned());
     }
-    // It has a history of its own, by which it is judged from here on.
-    let wait = known.wait.as_ref();
-    if let Some(has) = wait
-        .and_then(|wait| wait.has.as_ref())
-        .filter(|has| !has.is_empty())
-    {
+    // It has a history of its own, by which it is judged from here on. Of one
+    // without any only its name is left to go by, until it has one.
+    if let Some(has) = known.wait.as_ref().and_then(|wait| wait.has.as_ref()) {
+        let has = MysqlGtidSet::parse(has)?;
         let seen = known.seen.clone().unwrap_or_default();
-        polled.seen = Some(seen.and(&MysqlGtidSet::parse(has)?).to_string());
+        polled.seen = (!has.is_empty()).then(|| seen.and(&has).to_string());
     }
     metadata.set_polled_source(database_id, &polled)?;
     metadata.set_source_wait(database_id, None)?;
@@ -1765,6 +1763,7 @@ mod tests {
 
     #[test]
     fn a_server_with_a_history_of_its_own_is_asked_about_once() {
+        const C: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
         let directory = tempfile::tempdir().expect("directory");
         let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
         let now = "2026-12-24T00:00:00Z";
@@ -1788,6 +1787,13 @@ mod tests {
         assert!(passes(A, &a) && !passes(B, &b));
         assert!(same_data(&metadata, "db-1", B).expect("stored"));
         assert!(passes(A, &a) && passes(B, &b) && passes(A, &a));
+        // One that had none when it was asked about, and begins one later.
+        assert!(!passes(C, ""));
+        assert!(same_data(&metadata, "db-1", C).expect("stored"));
+        assert!(passes(C, "") && passes(C, ""));
+        assert!(passes(C, &format!("{C}:1")) && passes(C, &format!("{C}:1-7")));
+        // It had one by then, and lost it.
+        assert!(!passes(C, ""));
     }
 
     #[test]
