@@ -1573,8 +1573,26 @@ mod tests {
         assert!(any_host(&metadata, "db-1", None).expect("stored"));
         assert!(!ask("four:3306/7") && ask(two));
         assert!(any_host(&metadata, "db-1", Some(two)).expect("stored"));
+        // A copy from one it let in is no copy from a stranger, and another
+        // way to read the source ends what was said of its servers.
+        let named = || metadata.polled_source("db-1").expect("read");
+        metadata
+            .begin_resnapshot("db-1", Some("five:3306/7"), now)
+            .expect("a copy");
+        assert!(named().any_host.is_some() && ask(one) && ask("six:3306/7"));
+        metadata
+            .set_database_replication_state("db-1", "polling", now)
+            .expect("polled");
+        assert!(named().any_host.is_some());
         // It is no word on whose log this is.
+        metadata
+            .set_database_mode("db-1", "auto", now)
+            .expect("the mode");
         mode("cdc");
+        metadata
+            .set_database_replication_state("db-1", "cdc", now)
+            .expect("streamed");
+        assert_eq!(named(), pintail_meta::PolledSource::default());
         assert!(!ask(two));
         assert!(!same(two));
         let wait = SourceWait::of(&metadata, "db-1").expect("read");

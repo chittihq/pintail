@@ -145,7 +145,10 @@ pub(crate) fn copied_from(metadata: &MetaStore, database_id: &str, server: &str)
     let before = metadata.source_server(database_id)?;
     let mut polled = metadata.polled_source(database_id)?;
     if before.as_deref() != Some(server) {
-        if polled.also.iter().any(|name| name == server) {
+        // One that passed whatever its host is called is known as well.
+        let end = server.find(':').map(|at| &server[at..]);
+        let any_host = polled.any_host.is_some() && polled.any_host.as_deref() == end;
+        if any_host || polled.also.iter().any(|name| name == server) {
             polled.also.retain(|name| name != server);
             polled.also.extend(before);
         } else {
@@ -489,6 +492,21 @@ impl MetaStore {
                 Some(value) => self.set_setting(&key, value)?,
                 None => self.delete_setting(&key)?,
             }
+        }
+        Ok(())
+    }
+
+    /// Forgets the servers a database was polled from: by change capture it
+    /// is of one, and what was said of the others is not true for good.
+    pub(crate) fn forget_polled_source(connection: &Connection, database_id: &str) -> Result<()> {
+        for key in [
+            source_also_key(database_id),
+            source_seen_key(database_id),
+            source_any_host_key(database_id),
+        ] {
+            connection
+                .execute("DELETE FROM settings WHERE key = ?1", [&key])
+                .with_context(|| format!("failed to clear {key}"))?;
         }
         Ok(())
     }

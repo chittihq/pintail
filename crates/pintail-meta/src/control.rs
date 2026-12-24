@@ -1344,6 +1344,9 @@ impl MetaStore {
                 .commit()
                 .context("failed to commit replication-state update");
         }
+        if effective_mode == "cdc" {
+            Self::forget_polled_source(&transaction, id)?;
+        }
         // A failed job or cycle marks every table 'error', the half-copied
         // ones with the rest. Lifted below they answered as healthy with a
         // fraction of their rows, and nothing repaired them: the automatic
