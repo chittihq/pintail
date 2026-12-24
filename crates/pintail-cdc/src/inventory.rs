@@ -16,7 +16,7 @@ use std::{
 use chrono::Utc;
 use pintail_meta::{MetaStore, TableRecord};
 use pintail_probe::{ProbeReport, SourceTable};
-use pintail_types::TableNames;
+use pintail_types::{TableNames, in_any_case};
 use serde::{Deserialize, Serialize};
 
 use crate::CdcError;
@@ -392,7 +392,16 @@ impl RetiredTables {
 
     fn among(rows: &Rows, known: &HereAgain) -> Self {
         let mut tables = Self::default();
-        for (name, row) in rows.iter().filter(|(_, row)| waits_to_be_back(row)) {
+        // Of two names that differ in their letters only one is mirrored, and
+        // that is the one that is: the other waits until that goes.
+        let live = rows.values().filter(|row| row.orphaned_at.is_none());
+        let live = live
+            .map(|row| in_any_case(&row.name))
+            .collect::<BTreeSet<_>>();
+        for (name, row) in rows
+            .iter()
+            .filter(|(_, row)| waits_to_be_back(row) && !live.contains(&in_any_case(&row.name)))
+        {
             if known.get(name) == row.orphaned_at.as_ref() {
                 tables.here_again.push(row.name.clone());
             } else {
@@ -731,6 +740,29 @@ mod tests {
         assert_ne!(here_again, retired);
         node.store(&node.probe(ALL));
         assert_eq!(signature(), here_again);
+    }
+
+    /// On a server that tells `Gone` from `gone`, the retired one stays as it
+    /// is beside the other, which is mirrored: the stream has one place for
+    /// both, and one of them would read as current without its changes.
+    #[test]
+    fn a_retired_table_stays_away_beside_a_live_one_in_other_letters() {
+        let node = live();
+        node.metadata
+            .mark_table_orphaned("db", "gone", "DROP TABLE", NOW)
+            .expect("retire");
+        node.track("Gone");
+        let look = || {
+            let mut found = report(&["stays", "dropped", "gone", "Gone"]);
+            let setting = "lower_case_table_names".to_owned();
+            found.variables.insert(setting, "0".to_owned());
+            node.store(&node.begun().found(found));
+            let stored = node.metadata.database("db").expect("read").expect("row");
+            RetiredTables::of(&node.metadata, "db", stored.probe_json.as_deref()).expect("retired")
+        };
+        assert_eq!(look(), RetiredTables::default());
+        node.metadata.remove_table("db", "Gone").expect("remove");
+        assert_eq!(look().here_again, ["gone"]);
     }
 
     #[test]
