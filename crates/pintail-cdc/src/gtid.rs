@@ -133,6 +133,17 @@ impl MysqlGtidSet {
         left
     }
 
+    /// These and those of `other`.
+    pub(crate) fn and(&self, other: &Self) -> Self {
+        let mut all = self.clone();
+        for (key, intervals) in &other.entries {
+            for (start, end) in intervals {
+                all.insert_interval(key, *start, *end);
+            }
+        }
+        all
+    }
+
     /// The transactions the server called `uuid` numbered, under any tag
     /// when `own`, or those every other server did.
     pub(crate) fn numbered_by(&self, uuid: &str, own: bool) -> Self {

@@ -67,6 +67,11 @@ pub struct SourceWait {
     waited: Duration,
     /// The fewest it has lacked.
     fewest: u64,
+    /// The server that lacked transactions it had numbered itself, and all of
+    /// those it did, for as long as the mirror stands where it does. Another
+    /// server that answers in between says nothing of them.
+    #[serde(default)]
+    pub(crate) own: Option<(String, String)>,
 }
 
 /// Why everything here would be replaced by what a server has that may not be
@@ -128,6 +133,7 @@ impl SourceWait {
             looked: now,
             waited: Duration::ZERO,
             fewest: u64::MAX,
+            own: None,
         }
     }
 
@@ -159,6 +165,7 @@ impl SourceWait {
             looked: now,
             waited: Duration::ZERO,
             fewest: missing,
+            own: None,
         });
         if missing < wait.fewest {
             wait.fewest = missing;
@@ -560,16 +567,40 @@ pub(crate) async fn waits_for_acknowledgement(connection: &mut Conn) -> bool {
         .is_ok_and(|rows| rows.iter().any(|(_, sessions)| sessions != "0"))
 }
 
-/// Whether the server is set up to apply another server's log. One whose
-/// applier is stopped, for a backup or by an error, is as well; and so may be
-/// one that does not let this account ask.
-pub(crate) async fn applies_anothers_log(connection: &mut Conn) -> bool {
+/// What the server says of a log of another's that it applies.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Upstream {
+    /// Whether it is set up to. One whose applier is stopped, for a backup or
+    /// by an error, is as well; and so may be one that does not let this
+    /// account ask.
+    pub(crate) set_up: bool,
+    /// The transactions it got from there, where it certainly is a replica.
+    pub(crate) received: Option<MysqlGtidSet>,
+}
+
+pub(crate) async fn upstream(connection: &mut Conn) -> Result<Upstream, CdcError> {
     for query in ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"] {
-        if let Ok(channels) = connection.query::<Row, _>(query).await {
-            return !channels.is_empty();
+        let Ok(channels) = connection.query::<Row, _>(query).await else {
+            continue;
+        };
+        if channels.is_empty() {
+            return Ok(Upstream::default());
         }
+        let mut received = MysqlGtidSet::default();
+        for channel in &channels {
+            if let Some(Ok(set)) = channel.get_opt::<String, _>("Retrieved_Gtid_Set") {
+                received = received.and(&MysqlGtidSet::parse(&set)?);
+            }
+        }
+        return Ok(Upstream {
+            set_up: true,
+            received: Some(received),
+        });
     }
-    true
+    Ok(Upstream {
+        set_up: true,
+        received: None,
+    })
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@ async function replicate(primary: Source, replica: Source, fresh: boolean) {
 }
 async function level(primary: Source, replica: Source) {
   const executed = (await value(primary, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')
-  const waited = await value(replica, `SELECT WAIT_FOR_EXECUTED_GTID_SET('${executed}',60)`)
+  const waited = await value(replica, `SELECT WAIT_FOR_EXECUTED_GTID_SET('${executed}',45)`)
   if (waited !== '0') {
     const [rows] = await replica.root.query('SELECT LAST_ERROR_MESSAGE FROM performance_schema.replication_applier_status_by_worker UNION SELECT LAST_ERROR_MESSAGE FROM performance_schema.replication_connection_status')
     throw new Error(`the replica did not catch up: ${waited} ${JSON.stringify(rows)}`)
@@ -938,6 +938,59 @@ const parted = (ctx: Context) => pair(ctx, async (subject, primary, replica) => 
 })
 
 /**
+ * The primary is lost, its replica takes over, and the primary comes back
+ * from an older backup under its old UUID, as a replica of the new one. From
+ * there it gets the transactions it had numbered itself. The mirror waits for
+ * them and goes on, and nobody is asked for longer than it was no replica.
+ */
+const former = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  const dump = ['exec', primary.name, 'sh', '-c']
+  const secret = 'export MYSQL_PWD=pintail-root;'
+  await docker(...dump, `${secret} mysqldump -uroot --single-transaction --set-gtid-purged=ON --databases ${subject.schema} > /tmp/backup.sql`)
+  const backedUp = (await value(primary, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')
+  await subject.sql(round(2)); await subject.sql(round(3))
+  const wrong = await exact(subject, 'ahead-of-the-backup')
+  await level(primary, replica)
+  const all = (await value(primary, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')
+  const setUp = (await value(replica, `SELECT GTID_SUBTRACT(@@GLOBAL.gtid_executed,'${all}')`)).replaceAll('\n', '')
+  await promote(replica)
+  const copied = await copies(subject)
+  subject.proxy.leadTo(replica.host, replica.port)
+  await subject.follow(replica)
+  await subject.sql(round(4))
+  wrong.push(...await exact(subject, 'on-the-one-that-took-over'))
+  const before = await served(subject)
+  subject.proxy.cut()
+  await statement(primary, `SET sql_log_bin=0; DROP DATABASE ${subject.schema}; SET sql_log_bin=1; RESET BINARY LOGS AND GTIDS`)
+  await docker(...dump, `${secret} mysql -uroot < /tmp/backup.sql`)
+  const restored = (await value(primary, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')
+  if (restored !== backedUp) throw new Error(`restored to ${restored}, not ${backedUp}`)
+  // A replica skips what carries its own number, so it needs a new one to get its own transactions back.
+  await statement(primary, `SET GLOBAL gtid_purged='+${setUp}'; SET GLOBAL server_id=1953`)
+  subject.proxy.leadTo(primary.host, primary.port)
+  subject.proxy.restore()
+  await asks(subject, 60_000)
+  await replicate(replica, primary, false)
+  await statement(primary, 'STOP REPLICA SQL_THREAD')
+  const faults: string[] = []
+  await until('it waits', async () => { const { waiting_for_source: wait } = (await subject.status()).replication; return Boolean(wait && !wait.needs_confirmation) }, 60_000)
+  const { faults: moved } = await standsStill(subject, 15)
+  faults.push(...moved)
+  if ((await subject.status()).replication.waiting_for_source?.needs_confirmation) faults.push('asks an operator')
+  if (await served(subject) !== before) faults.push('serves something else')
+  await statement(primary, 'START REPLICA SQL_THREAD')
+  await level(replica, primary)
+  wrong.push(...await exact(subject, 'level-with-the-new-primary', 90_000))
+  await subject.sql(round(5))
+  await level(replica, primary)
+  await subject.follow(primary)
+  wrong.push(...await exact(subject, 'after-writes-there'))
+  const again = await copied()
+  ctx.check('server:a-former-primary-is-waited-for', !faults.length && !wrong.length && !again.length, [...faults, ...wrong, ...again].join(' || '))
+  await subject.prove()
+})
+
+/**
  * A source without GTIDs is restarted, and killed. Its log file ends there
  * without naming the next one; the server that sends it does. The mirror goes
  * on in that file by itself.
@@ -993,6 +1046,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-purged-while-opening', area: 'operator', promise, run: purgedWhileOpening },
   { slug: 'server-without-a-log', area: 'operator', promise, run: withoutALog },
   { slug: 'server-parted-by-a-proxy', area: 'operator', promise, run: parted },
+  { slug: 'server-former-primary', area: 'operator', long: true, promise, run: former },
   { slug: 'server-restarted-by-file', area: 'operator', long: true, promise, run: ctx => restarted(ctx) },
   { slug: 'server-restarted-mariadb', area: 'operator', long: true, promise, run: ctx => restarted(ctx, 'mariadb:11.4') },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
