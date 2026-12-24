@@ -1637,10 +1637,30 @@ enum Takes {
     None,
 }
 
+/// How often a copy asks for the tables in use before it goes on without the
+/// global read lock.
+const LOOKS_OF_A_COPY: u64 = 10;
+
+/// How often the source was asked for the tables in use.
+async fn looks_at_open_tables(connection: &mut mysql_async::Conn) -> u64 {
+    use mysql_async::prelude::Queryable as _;
+
+    let (_, looks): (String, u64) = connection
+        .query_first("SHOW GLOBAL STATUS LIKE 'Com_show_open_tables'")
+        .await
+        .expect("status")
+        .expect("a row");
+    looks
+}
+
 impl Mirror {
     /// Runs a cycle, and one of `changes` at the source each time the copy of
     /// the new `table` has begun and has not read it yet: a held table makes
     /// a copy wait before it takes its position. Returns how many ran.
+    ///
+    /// The copies are told apart by what they ask the source, which counts it.
+    /// Between one that is refused and the next there can be a millisecond:
+    /// the table's state changes there and back unseen.
     async fn cycle_changing(&self, table: &str, changes: &[&str], takes: Takes) -> usize {
         use mysql_async::prelude::Queryable as _;
 
@@ -1655,21 +1675,25 @@ impl Mirror {
             self.cycle_taking(takes).await;
             ended.store(true, std::sync::atomic::Ordering::Release);
         };
+        let before = looks_at_open_tables(&mut writer).await;
         let change = async {
-            let (mut ran, mut copying) = (0, false);
+            let (mut ran, mut last) = (0, 0);
             while ran < changes.len() && !ended.load(std::sync::atomic::Ordering::Acquire) {
+                let looks = looks_at_open_tables(&mut writer).await - before;
+                let copy = looks.div_ceil(LOOKS_OF_A_COPY);
                 let state = self.states_of_all().get(table).cloned();
-                let begun = state.as_deref() == Some("snapshotting");
-                if begun && !copying {
+                if copy > last && state.as_deref() == Some("snapshotting") {
                     writer.query_drop(changes[ran]).await.expect(changes[ran]);
                     ran += 1;
+                    last = copy;
                 }
-                copying = begun;
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             ran
         };
         let ((), ran) = tokio::join!(run, change);
+        let looks = looks_at_open_tables(&mut writer).await - before;
+        assert_eq!(looks % LOOKS_OF_A_COPY, 0, "a copy looks {looks} times");
         holder.query_drop("UNLOCK TABLES").await.expect("let go");
         ran
     }
