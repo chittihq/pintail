@@ -260,13 +260,24 @@ async function onTableAction(table: TableSummary, action: 'resync' | 'reconcile'
   }
 }
 
+// The first report of a copy and its end change what the list says.
+const copiesReported = computed(() =>
+  Object.keys(tableProgress.value).filter((key) => key.startsWith(`${databaseId.value}:`)).sort().join('\n'))
+watch(copiesReported, () => void loadDatabaseDetail(false))
+
 /// Live copy progress for a table, when the event stream has reported any.
 /// The bar's fraction derives from elapsed/(elapsed + eta): the snapshot
 /// engine computes the ETA from measured throughput, so the fraction moves
 /// honestly even though the source's total row count is unknown here.
+///
+/// A report that just came is of a copy that runs, whatever the list says: the
+/// list is read every few seconds, and a table is marked only once its copy
+/// begins, which is after the request for it was accepted. An old report with
+/// no end is one whose end was missed.
 function progressOf(table: TableSummary) {
   const entry = tableProgress.value[`${databaseId.value}:${table.name}`]
-  if (!entry || table.state !== 'snapshotting') return null
+  const running = entry?.reported && Date.now() - entry.updatedAt < 5_000
+  if (!entry || (table.state !== 'snapshotting' && !running)) return null
   const elapsed = (Date.now() - entry.startedAt) / 1000
   const fraction = entry.etaSeconds != null && entry.etaSeconds >= 0
     ? Math.min(0.99, elapsed / Math.max(elapsed + entry.etaSeconds, 1))

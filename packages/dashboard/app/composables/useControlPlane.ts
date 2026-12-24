@@ -75,8 +75,10 @@ export function useControlPlane() {
   const deadLetters = useState<DlqRecord[]>('cp-dlq', () => [])
   /** Live copy progress per \`databaseId:table\`, parsed from the event
    *  stream's snapshot.progress / resnapshot.progress frames. \`startedAt\`
-   *  anchors the ETA-derived completion fraction the progress bar renders. */
-  const tableProgress = useState<Record<string, { rows: number; etaSeconds: number | null; startedAt: number; updatedAt: number }>>(
+   *  anchors the ETA-derived completion fraction the progress bar renders.
+   *  \`reported\` is an entry the stream brought, and not the server's
+   *  retained copy: its end is reported too. */
+  const tableProgress = useState<Record<string, { rows: number; etaSeconds: number | null; startedAt: number; updatedAt: number; reported?: boolean }>>(
     'cp-table-progress',
     () => ({}),
   )
@@ -336,6 +338,7 @@ export function useControlPlane() {
                     etaSeconds: event.eta_seconds ?? null,
                     startedAt: existing?.startedAt ?? Date.now(),
                     updatedAt: Date.now(),
+                    reported: true,
                   },
                 }
               } else if (
