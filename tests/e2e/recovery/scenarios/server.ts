@@ -345,7 +345,8 @@ const different = (ctx: Context, has: 'rows' | 'no-tables' | 'no-database') => p
       // Even the operator's word retires no table for a server that has none.
       const word = await subject.api(`${subject.path}/snapshot`, 'POST', { force: true, server: await uuid(other) }).then(() => 'accepted', String)
       if (has === 'no-tables' && !(word.includes('409') && word.includes('no tables'))) faults.push(`confirmed without a table: ${word}`)
-      if (has === 'no-database') await until('the forced copy is refused', async () => (await subject.activity()).some(run => run.kind === 'snapshot' && run.status === 'error'), 60_000)
+      // Each of those that were asked for, also the last: one that has not ended yet is no copy that was taken.
+      if (has === 'no-database') await until('every forced copy is refused', async () => { const asked = await copied(); return asked.length > 0 && asked.every(copy => /error/.test(copy)) }, 60_000)
     }
     const now = await served(subject)
     if (now !== before) faults.push(`served ${before}, then ${now}`)
