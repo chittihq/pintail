@@ -1647,6 +1647,20 @@ async fn run_cdc_inner(
                         position.pos = rotate.position();
                         // Offsets count from the start of the new file.
                         logged_position = position.pos;
+                    } else if log_known
+                        && matches!(position.kind, PositionKind::FilePosition)
+                        && !rotate.name().is_empty()
+                    {
+                        // Not the one that opens the stream: the server goes
+                        // on to its next file. One that ended with the server
+                        // - it stopped, or was killed - names no other, and
+                        // what follows has its offsets in the next.
+                        let next = sanitize_binlog_filename(&rotate.name())?;
+                        if next != position.file {
+                            position.file = next;
+                            position.pos = rotate.position().max(4);
+                            logged_position = position.pos;
+                        }
                     } else if matches!(position.kind, PositionKind::MysqlGtid)
                         && !rotate.name().is_empty()
                     {

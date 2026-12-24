@@ -30,7 +30,10 @@ async function replicate(primary: Source, replica: Source, fresh: boolean) {
 async function level(primary: Source, replica: Source) {
   const executed = (await value(primary, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')
   const waited = await value(replica, `SELECT WAIT_FOR_EXECUTED_GTID_SET('${executed}',60)`)
-  if (waited !== '0') throw new Error(`the replica did not catch up: ${waited}`)
+  if (waited !== '0') {
+    const [rows] = await replica.root.query('SELECT LAST_ERROR_MESSAGE FROM performance_schema.replication_applier_status_by_worker UNION SELECT LAST_ERROR_MESSAGE FROM performance_schema.replication_connection_status')
+    throw new Error(`the replica did not catch up: ${waited} ${JSON.stringify(rows)}`)
+  }
 }
 const promote = (replica: Source) => statement(replica, 'STOP REPLICA; RESET REPLICA ALL')
 
@@ -934,6 +937,40 @@ const parted = (ctx: Context) => pair(ctx, async (subject, primary, replica) => 
   await subject.prove()
 })
 
+/**
+ * A source without GTIDs is restarted, and killed. Its log file ends there
+ * without naming the next one; the server that sends it does. The mirror goes
+ * on in that file by itself.
+ */
+async function restarted(ctx: Context, image?: string) {
+  const source = new Source(true, image ? [] : byFile, image)
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.sql(keyless('seed'))
+      await subject.land()
+      await ctx.restart()
+      await subject.sql(round(1))
+      const wrong = await exact(subject, 'level')
+      const copied = await copies(subject)
+      let n = 2
+      for (const how of ['restarted', 'killed', 'restarted-while-down']) {
+        if (how === 'restarted-while-down') { await ctx.stop(); await subject.sql(round(n++)) }
+        if (how === 'killed') { await source.killServer(); await source.startServer() } else await source.restartServer()
+        await subject.follow(source)
+        await subject.sql(round(n++))
+        if (how === 'restarted-while-down') await ctx.start()
+        wrong.push(...await exact(subject, how))
+      }
+      const again = (await copied()).filter(copy => !/^resnapshot/.test(copy))
+      ctx.check('server:a-restart-of-the-source-is-followed', !wrong.length && !again.length, [...wrong, ...again].join(' || '))
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -956,6 +993,8 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-purged-while-opening', area: 'operator', promise, run: purgedWhileOpening },
   { slug: 'server-without-a-log', area: 'operator', promise, run: withoutALog },
   { slug: 'server-parted-by-a-proxy', area: 'operator', promise, run: parted },
+  { slug: 'server-restarted-by-file', area: 'operator', long: true, promise, run: ctx => restarted(ctx) },
+  { slug: 'server-restarted-mariadb', area: 'operator', long: true, promise, run: ctx => restarted(ctx, 'mariadb:11.4') },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },
