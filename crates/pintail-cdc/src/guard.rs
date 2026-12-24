@@ -850,6 +850,14 @@ pub(crate) fn note(
     answer: &Answer,
 ) -> Result<(), CdcError> {
     match answer {
+        // An operator can have said since it was asked that it is known.
+        Answer::Stands(_)
+            if known.polled
+                && !known.knows(said.name())
+                && Known::of(metadata, database_id)?.knows(said.name()) =>
+        {
+            Ok(())
+        }
         Answer::Stands(wait) => keep(metadata, database_id, known.wait.as_ref(), wait),
         Answer::Passes { .. } => {
             // A place in a log is the server's own until the log has shown it,
@@ -1906,7 +1914,17 @@ mod tests {
         assert!(passes(A, &a) && passes(B, &b) && passes(A, &a));
         // One that had none when it was asked about, and begins one later.
         assert!(!passes(C, ""));
+        assert!(passes(A, &a));
+        let asked = metadata.source_wait("db-1").expect("read");
+        assert!(asked.is_some_and(|asked| asked.contains(C)));
+        // A cycle that asks just before the answer, and stores what follows
+        // after it.
+        let before = Known::of(&metadata, "db-1").expect("known");
+        let asked = said(C, "");
+        let late = decide(&before, &asked, Purpose::Tables, Utc::now());
         assert!(same_data(&metadata, "db-1", C).expect("stored"));
+        note(&metadata, "db-1", &before, &asked, &late).expect("noted");
+        assert_eq!(metadata.source_wait("db-1").expect("read"), None);
         assert!(passes(C, "") && passes(C, ""));
         assert!(passes(C, &format!("{C}:1")) && passes(C, &format!("{C}:1-7")));
         // It had one by then, and lost it.
