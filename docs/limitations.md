@@ -942,6 +942,11 @@ stays readable as a list of things to fix.
   MySQL cannot represent losslessly - narrowing utf8mb4 to a charset without
   those characters - does change values, and the replica keeps the originals
   until the table is resnapshotted.
+- Change capture by GTIDs needs `gtid_mode = ON`. A source that is on its way to
+  or from there (`ON_PERMISSIVE`) refuses to send its log by them, and once it
+  is `ON` it refuses to send a transaction that was written without one. All
+  tables are copied again each time, which under `ON_PERMISSIVE` is in every
+  cycle; use polling until the source is `ON`.
 - A table whose conversion was not recorded, as by the releases from 0.1.7 up
   to the candidates of 0.1.8 or where the statement was kept out of the binary
   log, stores new text garbled until it is resynced. Under change capture such

@@ -580,14 +580,23 @@ async fn run_snapshot_inner(
         }
     };
     // Before a row is read, so that no table is ever whole without it.
-    if let Err(error) = fence_targets(
-        &metadata,
-        database_id,
-        &targets,
-        &position,
-        &captured_position,
-        report.server.flavor,
-    ) {
+    let by_name = followed_by_name(&metadata, database_id, report.server.flavor);
+    let fence = match by_name {
+        Ok(by_name) => place_of(&mut coordinator, &captured_position, by_name).await,
+        Err(error) => Err(error),
+    };
+    let fenced = fence.and_then(|fence| {
+        let (position, captured) = (&position, &captured_position);
+        fence_targets(
+            &metadata,
+            database_id,
+            &targets,
+            position,
+            captured,
+            fence.as_ref(),
+        )
+    });
+    if let Err(error) = fenced {
         if globally_consistent {
             let _unlock = coordinator.query_drop("UNLOCK TABLES").await;
         }
@@ -862,14 +871,13 @@ fn fence_targets(
     targets: &[SnapshotTarget],
     position: &SnapshotPosition,
     captured: &SnapshotPosition,
-    flavor: SourceFlavor,
+    fence: Option<&SnapshotFence>,
 ) -> Result<(), SnapshotError> {
     // A polling database has no stream to hold back.
     if matches!(position, SnapshotPosition::Unavailable) {
         return Ok(());
     }
     let ahead = position != captured;
-    let fence = fence_at(captured, followed_by_name(metadata, database_id, flavor)?);
     for target in targets {
         let name = &target.source.name;
         let resumed = metadata
@@ -880,7 +888,7 @@ fn fence_targets(
             continue;
         }
         metadata.clear_copy_mark(CopyMark::ReadTo, database_id, name)?;
-        match (&fence, ahead) {
+        match (fence, ahead) {
             (_, false) => metadata.clear_copy_mark(CopyMark::Holds, database_id, name)?,
             (Some(fence), true) => {
                 metadata.set_copy_mark(CopyMark::Holds, database_id, name, fence)?;
@@ -973,7 +981,7 @@ async fn hold_table(
         let now = capture_position(&mut connection, origin.flavor).await?;
         let by_name = followed_by_name(metadata, database_id, origin.flavor)?;
         if now != origin.captured
-            && let Some(now) = fence_at(&now, by_name)
+            && let Some(now) = place_of(&mut connection, &now, by_name).await?
         {
             metadata.set_copy_mark(CopyMark::ReadTo, database_id, name, &now)?;
         }
@@ -996,7 +1004,7 @@ pub async fn source_place(
     by_name: bool,
 ) -> Result<Option<SnapshotFence>, SnapshotError> {
     let position = capture_position(connection, flavor).await?;
-    Ok(fence_at(&position, by_name))
+    place_of(connection, &position, by_name).await
 }
 
 /// Whether the database is followed by the names of transactions, which then
@@ -1015,13 +1023,31 @@ pub fn followed_by_name(
         && checkpoint.is_some_and(|checkpoint| checkpoint.kind == "gtid"))
 }
 
+/// The `position` that the source on `connection` gave, as a mark on a table's
+/// copy: see [`fence_at`]. A mark that has nothing but the names is of no use for
+/// a transaction without one, and the stream would take that for new. Only
+/// under `gtid_mode = ON` is there none.
+async fn place_of(
+    connection: &mut mysql_async::Conn,
+    position: &SnapshotPosition,
+    by_name: bool,
+) -> Result<Option<SnapshotFence>, SnapshotError> {
+    let unplaced = matches!(position, SnapshotPosition::Gtid { file: None, .. });
+    let named = by_name && unplaced && {
+        let mode = connection.query_first::<String, _>("SELECT @@GLOBAL.gtid_mode");
+        answered(mode.await)?.is_some_and(|mode| mode.eq_ignore_ascii_case("ON"))
+    };
+    Ok(fence_at(position, named))
+}
+
 /// The position as a mark on a table's copy, where the source names one.
 ///
 /// An account that may not ask where the log ends is still told which
-/// transactions the source has. For a stream `by_name` they are enough, and
+/// transactions the source has. Where all have names, for a stream that goes by
+/// them, they are enough, and
 /// the mark is of no file: every release that knows the names goes by them
 /// alone, and a stream by file and offset is never given such a mark.
-fn fence_at(position: &SnapshotPosition, by_name: bool) -> Option<SnapshotFence> {
+fn fence_at(position: &SnapshotPosition, all_named: bool) -> Option<SnapshotFence> {
     let named = |set: &str| Some(set.split_whitespace().collect());
     match position {
         SnapshotPosition::Gtid {
@@ -1033,7 +1059,7 @@ fn fence_at(position: &SnapshotPosition, by_name: bool) -> Option<SnapshotFence>
             position: *position,
             gtid_set: named(set),
         }),
-        SnapshotPosition::Gtid { set, .. } if by_name => Some(SnapshotFence {
+        SnapshotPosition::Gtid { set, .. } if all_named => Some(SnapshotFence {
             file: String::new(),
             position: 0,
             gtid_set: named(set),

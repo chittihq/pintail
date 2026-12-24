@@ -1902,6 +1902,60 @@ async fn repairs_behind_a_swap(told: bool) {
     }
 }
 
+/// While a source is moved to or from names for its transactions it has some
+/// without. No server sends its log by the names then, nor a transaction that
+/// has none once all have them again, so a stream never meets one. A mark that
+/// has nothing but the names would call it new, and there is none either: the
+/// copy of one table is refused.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires mysql:8.4 and mysql:5.7 on the configured Docker host"]
+async fn a_source_with_transactions_that_have_no_name_gets_no_mark_by_names() {
+    for image in ["mysql:8.4", "mysql:5.7"] {
+        let arguments = [
+            "--server-id=315",
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+            "--gtid-mode=ON",
+            "--enforce-gtid-consistency=ON",
+        ];
+        let source = MysqlContainer::start_variant("permissive", image, "mysql", &arguments)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let line = "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1);";
+        let mut mirror = Mirror::on(source, line).await;
+        mirror.cycle().await;
+        mirror.revoke("REPLICATION CLIENT");
+        mirror.source(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; INSERT INTO line VALUES (2); \
+             SET gtid_next = 'ANONYMOUS'; INSERT INTO line VALUES (3);",
+        );
+        let refused = mirror.recopy(&mirror.probe().await, "line").await;
+        let refused = refused.expect_err(image).to_string();
+        assert!(refused.contains("cannot be fenced"), "{image}: {refused}");
+        let mark = pintail_meta::CopyMark::Holds;
+        let mark = mirror.metadata().copy_mark(mark, DATABASE_ID, "line");
+        assert_eq!(mark.expect("read"), None, "{image}");
+
+        mirror.source("SET GLOBAL gtid_mode = ON; INSERT INTO line VALUES (4);");
+        // The server refuses to send the one without a name, so everything is
+        // copied and followed from there.
+        let caught_up = mirror.try_cycle_with(true).await.expect(image);
+        assert!(
+            caught_up.recopied,
+            "{image} sent a transaction without a name"
+        );
+        drop(caught_up);
+        mirror.assert_exact("line");
+        mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE;");
+        let refused = mirror
+            .try_cycle()
+            .await
+            .err()
+            .map(|error| error.to_string());
+        let refused = refused.unwrap_or_default();
+        assert!(refused.contains("GTID_MODE"), "{image}: {refused}");
+    }
+}
+
 /// Rows that were read are stored with how far the source had got. A source
 /// that goes away before it says so has not said that it has no position: what
 /// was read is dropped, and read again when it is back.
