@@ -27,6 +27,7 @@ use pintail_sql::json_field;
 mod json_order;
 mod logical;
 mod optimizer;
+mod plain_columns;
 pub mod spill;
 mod storage;
 mod temporal_rewrite;

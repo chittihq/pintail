@@ -32,6 +32,8 @@ impl Optimizer {
         // pushdown so the produced column ranges reach the scan's pruning
         // bounds and vectorized filter mask.
         let plan = crate::temporal_rewrite::rewrite_temporal_predicates(plan);
+        let mut plan = plan;
+        crate::plain_columns::drop_plain_readings(&mut plan);
         let mut plan = push_predicates(plan);
         // After pushdown, because it reads the constants pushdown placed on
         // scans and writes new ones back onto other scans. Twice, so a
