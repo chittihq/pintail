@@ -3702,6 +3702,46 @@ mod piles {
         assert_eq!([0, 2, 3, 4].map(is_base), [true, false, true, true]);
     }
 
+    /// Two flushes can share a version, as those of one large transaction or
+    /// of one polling cycle do. A change lies over a base of its own version
+    /// that was written before it, so it is not folded into one such base and
+    /// carried over the next.
+    #[test]
+    fn a_change_is_folded_into_all_the_bases_of_its_version_it_lies_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 1_000,
+            max_compaction_input_rows: 160,
+            compaction_fan_in: 1_000,
+            ..inline_merges()
+        };
+        let segments = [
+            small_rows(0..100, 7),
+            small_rows(100..200, 7),
+            (75..125)
+                .map(|id| wide_row(id, "changed", 7, false))
+                .collect(),
+        ];
+        let mut table = table_of(directory.path(), options, &segments);
+        let before = table.snapshot().scan().unwrap();
+        let in_bases = |table: &TableStore| {
+            let segments = &table.manifest.segments;
+            (0..segments.len())
+                .filter(|index| super::super::pile::is_base(segments, *index))
+                .map(|index| segments[index].row_count)
+                .sum::<u64>()
+        };
+        assert_eq!(in_bases(&table), 200);
+        let mut merges = 0;
+        while table.compact().unwrap().input_segments() > 0 {
+            merges += 1;
+            assert!(in_bases(&table) >= 200, "a base was lost in merge {merges}");
+            assert_eq!(table.snapshot().scan().unwrap(), before);
+        }
+        assert_eq!(merges, 2, "one key range after the other");
+        assert_eq!(table.segment_count(), 2);
+    }
+
     /// That a merge of a table was too large is forgotten when one of its folds
     /// is done. A merge of its pile says nothing of that.
     #[test]

@@ -4034,11 +4034,12 @@ impl CompactionCandidate {
 
     /// Whether this segment lies over `other`: their keys overlap and
     /// everything here is at least as new as everything there, some of it
-    /// newer.
+    /// newer. Of rows of one version the one further on in the manifest is
+    /// the newer, as when two flushes share the version of one transaction.
     fn lies_over(&self, other: &Self) -> bool {
         // The versions first: they are cheaper to compare than keys.
         self.min_version >= other.max_version
-            && self.max_version > other.max_version
+            && (self.max_version > other.max_version || self.index > other.index)
             && self.overlaps(other)
     }
 }

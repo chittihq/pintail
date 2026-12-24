@@ -513,7 +513,8 @@ fn planned_merges_never_change_what_a_table_answers() {
             })
             .collect::<Vec<_>>();
         for serial in 0..batches {
-            version += dice.roll(3).min(1);
+            // Half of the seeds have many flushes that share a version.
+            version += dice.roll(2 + seed % 2).min(1);
             let from = if dice.roll(3) == 0 {
                 dice.roll(keys)
             } else {
