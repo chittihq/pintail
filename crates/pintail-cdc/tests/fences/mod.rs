@@ -818,6 +818,53 @@ async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
     assert_eq!(shapes(beside.expect("probe")), expected);
 }
 
+/// Tables that a statement is not about are not read again for it, and are
+/// stored as they are known. `MariaDB` keeps a virtual column from the log, so
+/// one that was added shows in nothing but the count of columns, and the rows
+/// cannot be placed by an old one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MariaDB 11 on the configured Docker host"]
+async fn a_statement_beside_a_table_leaves_its_count_of_columns_alone() {
+    let mysql = MysqlContainer::start_variant(
+        "count-beside",
+        "mariadb:11",
+        "mariadb",
+        &[
+            "--server-id=312",
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+            "--binlog-row-image=FULL",
+        ],
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let mirror = Mirror::on(
+        mysql,
+        "CREATE TABLE counted (id INT PRIMARY KEY, a INT); INSERT INTO counted VALUES (1,1);\
+         CREATE TABLE beside (id INT PRIMARY KEY, a INT); INSERT INTO beside VALUES (1,1);",
+    )
+    .await;
+    for (count, then) in [
+        (3, "ALTER TABLE beside ADD INDEX by_a (a)"),
+        (4, "RENAME TABLE beside TO aside"),
+    ] {
+        mirror.source(&format!(
+            "ALTER TABLE counted ADD COLUMN v{count} INT AS (a + 1) VIRTUAL; {then};"
+        ));
+        mirror.cycle().await;
+        let (report, _) = mirror.open_matching(|_| false);
+        let counted = report.tables.iter().find(|table| table.name == "counted");
+        assert_eq!(
+            counted.expect("listed").source_column_count,
+            count,
+            "{then}"
+        );
+        mirror.source(&format!("INSERT INTO counted (id, a) VALUES ({count},7);"));
+        mirror.cycle().await;
+        assert!(!mirror.flagged("counted"), "{:?}", mirror.states());
+    }
+    assert_eq!(mirror.mirrored("counted"), ["1\t1", "3\t7", "4\t7"]);
+}
+
 /// A column that is dropped goes from the indexes it was in. The mirror says so
 /// from the statement on, and not from the next one that has the source looked
 /// at.

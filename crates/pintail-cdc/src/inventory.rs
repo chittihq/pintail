@@ -176,6 +176,9 @@ pub(crate) fn is_as_shown(shown: &SourceTable, open: &SourceTable) -> bool {
         && shown.key == open.key
         && shown.unique_keys == open.unique_keys
         && shown.secondary_indexes == open.secondary_indexes
+        // It counts the columns the mirror leaves out as well: one that was
+        // added is in nothing else here, and the rows are placed by it.
+        && shown.source_column_count == open.source_column_count
         && shown.columns.len() == open.columns.len()
         && shown
             .columns
@@ -1129,6 +1132,16 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(more, ["read"]);
+    }
+
+    /// What a statement can change of a table without a column of the mirror's.
+    #[test]
+    fn a_table_with_another_count_of_columns_is_not_as_it_was_shown() {
+        let shown = report(&["stays"]).tables.remove(0);
+        let mut open = shown.clone();
+        assert!(is_as_shown(&shown, &open));
+        open.source_column_count += 1;
+        assert!(!is_as_shown(&shown, &open));
     }
 
     /// `Report` was dropped, and the source has a `report`: where it tells
