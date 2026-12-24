@@ -3525,8 +3525,10 @@ async fn apply_ddl_actions(
                     // the RENAME still to be read looks for the row, and a
                     // DROP removes it. A row that is there already is of a
                     // copy that was refused, by this run or by one that ended
-                    // there. Without lists, and with new tables taken in, the
-                    // next name is taken in as this one was: no row then.
+                    // there. Nor need there be such a statement: the source
+                    // shows no table of a name another one is replacing just
+                    // then. A later probe that shows it brings it in by its
+                    // row.
                     let now = Utc::now().to_rfc3339();
                     let row = followed_row(metadata, database_id, mirrored, &table)?;
                     if let Some(row) = row {
@@ -3539,10 +3541,7 @@ async fn apply_ddl_actions(
                                 SOURCE_LACKS_TABLE,
                             )?;
                         }
-                    } else if owed.contains(&in_any_case(&table))
-                        || !options.new_table_includes.is_empty()
-                        || !options.new_table_excludes.is_empty()
-                    {
+                    } else {
                         metadata.follow_name(database_id, &table, &now)?;
                     }
                     continue;

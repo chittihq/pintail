@@ -2544,6 +2544,124 @@ async fn a_new_table_whose_next_probe_failed_is_copied_by_the_next_cycle() {
     mirror.assert_exact("made");
 }
 
+/// Statements that replace a table hide it from the catalogue for a moment.
+/// This one holds the moment: `CREATE TABLE ... SELECT` has the name's lock
+/// and no table yet, until `release` lets its row go.
+struct Replaced {
+    lock: mysql_async::Conn,
+    running: tokio::task::JoinHandle<()>,
+}
+
+impl Mirror {
+    async fn replace(&self, table: &str) -> Replaced {
+        use mysql_async::prelude::Queryable as _;
+
+        let mut lock = self.pool.get_conn().await.expect("lock");
+        lock.query_drop("DO GET_LOCK('replacing', 0)")
+            .await
+            .expect("take the lock");
+        let owner = self
+            .mysql
+            .dsn()
+            .replacen("pintail:pintail@", "root:pintail-root@", 1);
+        let mut owner = mysql_async::Conn::new(Opts::from_url(&owner).expect("owner DSN"))
+            .await
+            .expect("owner");
+        let create = format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, v INT) \
+             SELECT 1 AS id, 9 + GET_LOCK('replacing', 60) AS v"
+        );
+        // Not a statement the log has, as the middle of one is not.
+        owner
+            .query_drop("SET SESSION sql_log_bin = 0")
+            .await
+            .expect("no log");
+        owner
+            .query_drop(format!("DROP TABLE {table}"))
+            .await
+            .expect("drop");
+        let running = tokio::spawn(async move {
+            owner.query_drop(create).await.expect("replace");
+            owner.disconnect().await.expect("done");
+        });
+        let replaced = Replaced { lock, running };
+        self.wait_for("User lock").await;
+        let shown = self.source(&format!(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_NAME = '{table}'"
+        ));
+        assert_eq!(shown.trim(), "0", "the catalogue shows {table}");
+        replaced
+    }
+
+    /// Whether a session of the source is in `state` at some time soon.
+    async fn wait_for(&self, state: &str) -> bool {
+        for _ in 0..300 {
+            let waiting = self.source(&format!(
+                "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE = '{state}'"
+            ));
+            if waiting.trim() != "0" {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+}
+
+impl Replaced {
+    async fn release(mut self) {
+        use mysql_async::prelude::Queryable as _;
+
+        self.lock
+            .query_drop("DO RELEASE_LOCK('replacing')")
+            .await
+            .expect("let go");
+        self.running.await.expect("replaced");
+    }
+}
+
+/// The `CREATE` of a table is read while a later statement is replacing it,
+/// and the catalogue does not show it. It was taken for one whose `DROP` is
+/// still to be read: none came, and nothing remembered the table. Its name is
+/// kept now, for the next probe that shows it, unless the settings leave the
+/// table out or the log says that it is gone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_new_table_that_is_being_replaced_as_its_create_is_read_is_not_forgotten() {
+    let none = Vec::<String>::new();
+    for (takes, kept) in [
+        (Takes::Any, vec!["made".to_owned()]),
+        (Takes::Only("made"), vec!["made".to_owned()]),
+        (Takes::Except(&["made"]), none.clone()),
+        (Takes::None, none.clone()),
+    ] {
+        let mirror = Mirror::of(HELD).await;
+        let waiting = || {
+            let tables = mirror.metadata().tables(DATABASE_ID).expect("tables");
+            let retired = tables.into_iter().filter(|row| row.orphaned_at.is_some());
+            retired.map(|row| row.name).collect::<Vec<_>>()
+        };
+        mirror.source(
+            "CREATE TABLE made (id INT PRIMARY KEY, v INT);\
+             CREATE TABLE brief (id INT PRIMARY KEY); DROP TABLE brief;\
+             INSERT INTO beside VALUES (2);",
+        );
+        let replaced = mirror.replace("made").await;
+        mirror.cycle_taking(takes).await;
+        replaced.release().await;
+        assert_eq!(waiting(), kept);
+        mirror.assert_exact("beside");
+        let begun = ProbeStart::now(&mirror.metadata(), DATABASE_ID).expect("begun");
+        let probe = begun.found(mirror.probe().await);
+        let found = pintail_cdc::RetiredTables::found_by(&mirror.metadata(), DATABASE_ID, &probe);
+        assert_eq!(found.expect("retired").here_again, kept);
+
+        mirror.source("DROP TABLE made;");
+        mirror.cycle_taking(takes).await;
+        assert_eq!(waiting(), none);
+    }
+}
+
 const TWO_TABLES: &str = "CREATE TABLE live (id INT PRIMARY KEY, body VARCHAR(20));\
      CREATE TABLE spare (id INT PRIMARY KEY, body VARCHAR(20));\
      INSERT INTO live VALUES (1,'live'),(2,'live'); INSERT INTO spare VALUES (1,'spare');";

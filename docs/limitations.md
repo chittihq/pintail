@@ -1148,6 +1148,16 @@ stays readable as a list of things to fix.
   its new key from the next probe on. Until the stream has read the
   statements it can refuse queries, or be copied an extra time. The copy those
   statements lead to ends either.
+- While a statement replaces a table, the source's catalogue may not show it:
+  an `ALTER TABLE` or a swapping `RENAME TABLE` of a `MyISAM` table on
+  `MySQL`, and on `MariaDB` also a copying `ALTER TABLE`, a swapping `RENAME
+  TABLE` or a `CREATE OR REPLACE TABLE` of an `InnoDB` one. A new table is
+  then mirrored, and one that a full copy or a resync set aside at that
+  moment is copied again, after the next look at the source's tables, once in
+  a reconciliation interval.
+- A table that is dropped by a statement the binary log does not have
+  (`sql_log_bin = 0`) stays as it was, or as a retired one if it was never
+  copied, until an operator removes it.
 - Two probes that read the source at the same time cannot be put in order.
   When a table was given another key, foreign key or engine between the two
   readings, the one that began later counts, though it may have read the table
