@@ -380,10 +380,13 @@ impl<R> PartitionedBuild<R> {
     }
 
     fn clear(&mut self) {
+        // Emptied maps would keep their slots, which nothing is charged for
+        // once the table is given back.
         for partition in &mut self.partitions {
-            partition.clear();
+            *partition = JoinKeyMap::default();
         }
-        self.batches.clear();
+        self.dense = None;
+        self.batches = Vec::new();
         self.kept_row_bytes = std::sync::OnceLock::new();
     }
 }
@@ -1636,7 +1639,11 @@ pub(super) fn build_hash_join_state(
         // it is inserted resident.
         let mut kept: Option<u32> = None;
         while rows.peek().is_some() {
-            let mut used_before_batch = memory.used();
+            let buffers =
+                |grace: &Option<GraceJoin>| grace.as_ref().map_or(0, GraceJoin::buffers_charged);
+            // Without the partitions' buffers, here and wherever it is
+            // compared: they are not the build's to give back.
+            let mut used_before_batch = memory.used().saturating_sub(buffers(&grace));
             // Keys first, binned by the partition each will land in; the inserts
             // follow one partition at a time.
             let mut binned: Vec<Vec<(JoinHashKey, usize)>> = vec![Vec::new(); build.partitions()];
@@ -1753,11 +1760,15 @@ pub(super) fn build_hash_join_state(
                         // reservations are included because the map is empty now.
                         let this_batch = memory
                             .used()
+                            .saturating_sub(partitions.buffers_charged())
                             .saturating_sub(used_before_batch)
                             .saturating_sub(binned_bytes);
                         memory.release(build_reserved.saturating_add(this_batch));
                         build_reserved = 0;
-                        used_before_batch = memory.used().saturating_sub(binned_bytes);
+                        used_before_batch = memory
+                            .used()
+                            .saturating_sub(partitions.buffers_charged())
+                            .saturating_sub(binned_bytes);
                         let value = right_key.evaluate(&batch, row)?;
                         let key = normalized_join_key(value, key_mode)?
                             .and_then(|key| {
@@ -1775,8 +1786,12 @@ pub(super) fn build_hash_join_state(
                 }
             }
             memory.release(binned_bytes);
-            build_reserved =
-                build_reserved.saturating_add(memory.used().saturating_sub(used_before_batch));
+            build_reserved = build_reserved.saturating_add(
+                memory
+                    .used()
+                    .saturating_sub(buffers(&grace))
+                    .saturating_sub(used_before_batch),
+            );
             // Proactive spill at half the ceiling, like sort and aggregation:
             // drain the resident map into partition files and route the rest
             // of the build (and later the probe) through them.
@@ -2760,6 +2775,19 @@ impl GraceJoin {
             partition_reserved: 0,
             skew: None,
         }
+    }
+
+    /// What the partitions' write buffers are charged. Each run gives its
+    /// own back when it is sealed, so a build that measures its charge by
+    /// what the tracker holds leaves these out: given back with the build
+    /// too, they were bytes of another operator's.
+    fn buffers_charged(&self) -> usize {
+        self.build_files
+            .iter()
+            .chain(&self.probe_files)
+            .filter(|run| run.charged)
+            .count()
+            * GRACE_BUFFER
     }
 }
 
@@ -5708,6 +5736,86 @@ mod tests {
     }
 
     use crate::collation::Collation;
+
+    /// A build that goes to partitions, whether it is refused by the budget
+    /// or passes its share, gives back what it took and no more: what is
+    /// charged for others beside it stays.
+    #[test]
+    fn a_build_that_spills_gives_back_what_it_took_and_no_more() {
+        use super::{GRACE_PARTITIONS, JoinKeyMode, KeyForm, PullOperator, next_hash_join_batch};
+        use crate::expression::CompiledExpr;
+        use pintail_sql::BoundJoinKind;
+        use pintail_types::{DataType, Value};
+
+        const OTHERS: usize = 700_000;
+        // Text keys, so that the build takes the general path.
+        let rows = |count: u64, width: usize| PullOperator::Rows {
+            rows: (0..count)
+                .map(|id| vec![Value::Utf8(format!("{id}{}", "x".repeat(width)))])
+                .collect(),
+            cursor: 0,
+            column_types: vec![DataType::Utf8],
+        };
+        let mode = JoinKeyMode {
+            form: KeyForm::CollatedText(Collation::default()),
+            null_safe: false,
+        };
+        let key = CompiledExpr::Column(0);
+        for limit in [4 << 20, 5 << 20, 6 << 20, 64 << 20] {
+            let memory = MemoryTracker::new(limit);
+            memory.reserve(OTHERS).expect("room");
+            let mut state = super::build_hash_join_state(
+                &mut rows(12_000, 100),
+                &key,
+                mode,
+                &[],
+                0,
+                &memory,
+                Collation::default(),
+            )
+            .expect("builds");
+            let spilled = state.grace.is_some();
+            assert_eq!(spilled, limit < 64 << 20, "under {limit} bytes");
+            let buffers = state
+                .grace
+                .as_ref()
+                .map_or(0, super::GraceJoin::buffers_charged);
+            assert!(buffers <= GRACE_PARTITIONS * super::GRACE_BUFFER);
+            assert_eq!(
+                memory.used(),
+                OTHERS + buffers + state.build_reserved,
+                "under {limit} bytes"
+            );
+            if spilled {
+                // The least and the greatest key are all it still holds.
+                assert!(state.build_reserved < 1_024, "{}", state.build_reserved);
+            }
+            let mut left = rows(12_000, 100);
+            let mut joined = 0;
+            while let Some(batch) = next_hash_join_batch(
+                &mut left,
+                BoundJoinKind::Inner,
+                &key,
+                mode,
+                &[],
+                1,
+                &[DataType::Utf8, DataType::Utf8],
+                None,
+                &[],
+                None,
+                &mut state,
+                &memory,
+            )
+            .expect("joins")
+            {
+                joined += batch.visible_row_count();
+                assert!(memory.used() >= OTHERS, "under {limit} bytes");
+            }
+            assert_eq!(joined, 12_000, "under {limit} bytes");
+            state.finish(&memory);
+            assert_eq!(memory.used(), OTHERS, "under {limit} bytes");
+        }
+    }
 
     #[test]
     fn skew_scalar_checks_every_match_before_returning_a_row() {
