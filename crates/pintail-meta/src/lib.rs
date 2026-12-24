@@ -2872,6 +2872,25 @@ impl MetaStore {
             .context("failed to read pending table copy")
     }
 
+    /// Owes a table a copy that was asked for and could not begin. Its rows
+    /// are as they were, and are answered from until it does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state cannot be persisted.
+    pub fn owe_table_copy(&self, database_id: &str, table_name: &str, error: &str) -> Result<()> {
+        self.connection
+            .execute(
+                &format!(
+                    "UPDATE tables SET state = 'needs_resync', last_error = ?3, \
+                       copy_pending = 1 WHERE db_id = ?1 AND {NAMED}"
+                ),
+                (database_id, table_name, error),
+            )
+            .context("failed to owe a table its copy")?;
+        Ok(())
+    }
+
     /// Records a failed copy, retaining retry intent unless a successful
     /// source probe established that the table no longer exists.
     ///
@@ -3463,11 +3482,18 @@ impl MetaStore {
     /// Clears prior snapshot progress and prepares a fresh source handoff.
     ///
     /// The caller resets table storage before invoking the snapshot engine.
+    /// `server` is the one that passed the guard, and the only one the copy
+    /// goes on from if it is cut short; `None` begins again what is owed.
     ///
     /// # Errors
     ///
     /// Returns an error when the control-plane transaction cannot commit.
-    pub fn begin_resnapshot(&self, database_id: &str, now: &str) -> Result<()> {
+    pub fn begin_resnapshot(
+        &self,
+        database_id: &str,
+        server: Option<&str>,
+        now: &str,
+    ) -> Result<()> {
         let transaction = self
             .connection
             .unchecked_transaction()
@@ -3483,6 +3509,10 @@ impl MetaStore {
             .context("failed to clear source checkpoint")?;
         clear_cascade_queue(&transaction, database_id, None)?;
         fences::remove_all(&transaction, database_id)?;
+        self.set_source_wait(database_id, None)?;
+        if let Some(server) = server {
+            self.set_source_server(database_id, server)?;
+        }
         transaction
             .execute(
                 "UPDATE tables SET state = 'snapshotting', rows_synced = 0, \

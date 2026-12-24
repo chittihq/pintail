@@ -1031,27 +1031,6 @@ impl ApiState {
         }
     }
 
-    /// Refuses an operation that would take the rows of a server which an
-    /// operator has yet to call the right one.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::require_current_source`].
-    pub(crate) fn require_settled_source(
-        &self,
-        database_id: &str,
-        operation: &str,
-    ) -> Result<(), ApiError> {
-        match pintail_cdc::SourceWait::of(&self.metadata()?, database_id)
-            .map_err(ApiError::internal)?
-        {
-            Some(wait) if wait.doubt.is_some() => Err(ApiError::conflict(format!(
-                "{operation} has to wait: {wait}"
-            ))),
-            _ => Ok(()),
-        }
-    }
-
     fn claim_job(
         &self,
         database_id: &str,

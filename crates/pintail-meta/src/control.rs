@@ -1124,7 +1124,7 @@ impl MetaStore {
         if update.encrypted_dsn.is_some() {
             // How long the server before lacked transactions says nothing of
             // the one the new address leads to.
-            self.set_source_mark(crate::SourceMark::LacksSince, id, None)?;
+            self.set_source_wait(id, None)?;
         }
         Ok(())
     }
@@ -1528,6 +1528,15 @@ impl MetaStore {
             .execute("DELETE FROM checkpoints WHERE db_id = ?1", [id])
             .context("failed to clear the replication checkpoint")?;
         crate::fences::remove_all(&transaction, id)?;
+        // Whatever server answers next is the one: an operator starts over.
+        for key in [
+            crate::fences::source_server_key(id),
+            crate::fences::source_wait_key(id),
+        ] {
+            transaction
+                .execute("DELETE FROM settings WHERE key = ?1", [&key])
+                .with_context(|| format!("failed to clear {key}"))?;
+        }
         transaction
             .execute("DELETE FROM dlq WHERE db_id = ?1", [id])
             .context("failed to clear quarantined events")?;

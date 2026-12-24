@@ -54,17 +54,11 @@ impl CopyMark {
 /// the position it was written for or followed to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceMark {
-    /// Since when nothing is read from the source, as it lacks transactions the
-    /// mirror holds or is another server than it was read from, and what
-    /// is known of the wait for them.
-    LacksSince,
-    /// When the log files a stream by file and offset opened were begun.
+    /// When the log files a stream opened were begun.
     LogHeads,
     /// The server a position by file and offset was read from, until a
     /// stream has opened its log.
     CopiedFrom,
-    /// What the server that a stream last read calls itself.
-    ReadFrom,
     /// The highest row version stored, where it lies above the numbers of
     /// the transactions applied.
     VersionFloor,
@@ -74,11 +68,9 @@ pub enum SourceMark {
 }
 
 impl SourceMark {
-    const ALL: [Self; 6] = [
-        Self::LacksSince,
+    const ALL: [Self; 4] = [
         Self::LogHeads,
         Self::CopiedFrom,
-        Self::ReadFrom,
         Self::VersionFloor,
         Self::WithoutEffect,
     ];
@@ -91,15 +83,25 @@ impl SourceMark {
 
     fn key(self, database_id: &str) -> String {
         let kind = match self {
-            Self::LacksSince => "cdc.source_lacks_since",
             Self::LogHeads => "cdc.log_heads",
             Self::CopiedFrom => "cdc.copied_from",
-            Self::ReadFrom => "cdc.read_from",
             Self::VersionFloor => "cdc.version_floor",
             Self::WithoutEffect => "cdc.without_effect",
         };
         format!("{kind}.{database_id}")
     }
+}
+
+/// What the server a database is of calls itself. It outlives the position,
+/// which a copy of everything takes away before it has another, and is kept
+/// of a polled database too.
+pub(crate) fn source_server_key(database_id: &str) -> String {
+    format!("cdc.source_server.{database_id}")
+}
+
+/// Why nothing is taken from the server that answers.
+pub(crate) fn source_wait_key(database_id: &str) -> String {
+    format!("cdc.source_wait.{database_id}")
 }
 
 /// Where the database's stream stood when its [`SourceMark`]s were last
@@ -374,6 +376,49 @@ pub(crate) fn rename_table_settings(
 }
 
 impl MetaStore {
+    /// What the server this database is of calls itself: the one it was last
+    /// read or copied from, or an operator has confirmed. `None` before the
+    /// first, and of a database only releases before 0.1.9 have read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn source_server(&self, database_id: &str) -> Result<Option<String>> {
+        self.setting(&source_server_key(database_id))
+    }
+
+    /// Notes the [`Self::source_server`], for the guard that has let it pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be written.
+    pub fn set_source_server(&self, database_id: &str, server: &str) -> Result<()> {
+        self.set_setting(&source_server_key(database_id), server)
+    }
+
+    /// Why nothing is taken from the server that answers, as the guard
+    /// stored it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn source_wait(&self, database_id: &str) -> Result<Option<String>> {
+        self.setting(&source_wait_key(database_id))
+    }
+
+    /// Stores the [`Self::source_wait`], or ends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be written.
+    pub fn set_source_wait(&self, database_id: &str, wait: Option<&str>) -> Result<()> {
+        let key = source_wait_key(database_id);
+        match wait {
+            Some(wait) => self.set_setting(&key, wait),
+            None => self.delete_setting(&key),
+        }
+    }
+
     /// What is kept about the server the database's position belongs to, for
     /// a stream that goes on there. Nothing once an earlier release has moved
     /// the position, or while the database is polled, which reads no log.

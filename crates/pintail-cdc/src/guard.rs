@@ -1,0 +1,761 @@
+//! The one question asked before anything here is changed on the strength of
+//! what a server says: is it the server this mirror is of?
+//!
+//! Emptying, replacing or retiring a table, owing it a copy, dropping its
+//! fence, storing a probe, beginning a copy or going on with one, comparing
+//! rows by polling: each of them takes what the server says for the truth.
+//! So each needs a [`Source`], which only [`admit`] gives out, or stands in
+//! the stream behind [`ask`]. What the guard answers is one of four things:
+//!
+//! - it is the server known here, or the first one there is;
+//! - it is a complete replica: it executed all that was applied here;
+//! - it lacks some of that and can still get it, so the mirror waits;
+//! - it is another server, or its history is another one by now, so an
+//!   operator is asked.
+//!
+//! The question is put in three steps: what is known here, what the server
+//! says, and what follows. The last is a function of the first two alone.
+
+use std::{path::Path, time::Duration};
+
+use chrono::{DateTime, Utc};
+use mysql_async::{Conn, Opts, OptsBuilder, Pool, prelude::Queryable as _};
+use pintail_meta::{MetaStore, SourceMark};
+
+use crate::{
+    CdcError, SourceServer,
+    gtid::MysqlGtidSet,
+    lineage::{
+        Doubt, LOST_AFTER, LOST_BY_A_REPLICA_AFTER, SourceWait, applies_anothers_log, executed_by,
+        keep, lacking, waits_for_acknowledgement, without_effect,
+    },
+    server_identity,
+};
+
+/// What passing the guard is needed for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Purpose {
+    /// To open the log at the position reached. The log then says more of the
+    /// server than it can be asked, and nothing is changed before it has.
+    Stream,
+    /// To read tables, or what tables there are.
+    Tables,
+}
+
+/// The place a mirror has reached.
+#[derive(Clone, Debug)]
+enum Place {
+    /// After these transactions, in the log of any server that has them.
+    Transactions(MysqlGtidSet),
+    /// In one server's log.
+    Log { file: String, position: u64 },
+    /// Nowhere in a log: it is polled, or owed its first copy or a new one.
+    Nowhere,
+}
+
+/// What is known here of the server before it is asked anything.
+#[derive(Clone, Debug)]
+pub(crate) struct Known {
+    /// The one this mirror is of.
+    server: Option<String>,
+    /// The one a position by file and offset was read from, while no stream
+    /// has opened its log.
+    copied_from: Option<String>,
+    place: Place,
+    /// The place as text, which a wait is of.
+    at: String,
+    without_effect: Option<MysqlGtidSet>,
+    wait: Option<SourceWait>,
+    /// Whether there is a table that would be retired.
+    has_tables: bool,
+}
+
+impl Known {
+    pub(crate) fn of(metadata: &MetaStore, database_id: &str) -> Result<Self, CdcError> {
+        let checkpoint = metadata.snapshot_checkpoint(database_id)?;
+        let at = checkpoint
+            .as_ref()
+            .map_or_else(String::new, |checkpoint| format!("{checkpoint:?}"));
+        let place = match checkpoint {
+            None => Place::Nowhere,
+            Some(checkpoint) if checkpoint.kind == "polling" => Place::Nowhere,
+            // `MariaDB` names its transactions in another way, and is read by
+            // file and offset all the same.
+            Some(checkpoint)
+                if let Some(applied) = checkpoint
+                    .gtid_set
+                    .as_deref()
+                    .and_then(|applied| MysqlGtidSet::parse(applied).ok())
+                    .filter(|applied| !applied.is_empty()) =>
+            {
+                Place::Transactions(applied)
+            }
+            Some(checkpoint) => Place::Log {
+                file: checkpoint.binlog_file.unwrap_or_default(),
+                position: checkpoint.binlog_pos.unwrap_or_default(),
+            },
+        };
+        Ok(Self {
+            server: metadata.source_server(database_id)?,
+            copied_from: metadata.source_mark(SourceMark::CopiedFrom, database_id)?,
+            place,
+            at,
+            without_effect: without_effect(metadata, database_id)?,
+            wait: SourceWait::of(metadata, database_id)?,
+            has_tables: metadata
+                .tables(database_id)?
+                .iter()
+                .any(|table| table.orphaned_at.is_none()),
+        })
+    }
+
+    fn applied(&self) -> Option<&MysqlGtidSet> {
+        match &self.place {
+            Place::Transactions(applied) => Some(applied),
+            _ => None,
+        }
+    }
+
+    /// Where what is here came from, as far as is known. A release before
+    /// 0.1.9 kept no name, but transactions carry one.
+    fn read_from(&self) -> Option<String> {
+        self.server
+            .clone()
+            .or_else(|| self.copied_from.clone())
+            .or_else(|| self.applied().map(|applied| applied.servers().join(" or ")))
+    }
+}
+
+/// What the server said.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Said {
+    pub(crate) server: SourceServer,
+    /// The transactions it has executed, where they have names.
+    executed: Option<MysqlGtidSet>,
+    /// Whether it holds commits back for a semi-synchronous replica.
+    acknowledging: bool,
+    /// Whether it is set up to apply another server's log.
+    replicates: bool,
+    /// Its log files and their sizes, where the place is one of them.
+    logs: Vec<(String, u64)>,
+    /// How many tables it has in the database, where that was asked.
+    tables: Option<u64>,
+}
+
+impl Said {
+    fn name(&self) -> &str {
+        self.server.called.as_deref().unwrap_or("unknown")
+    }
+}
+
+/// What follows.
+#[derive(Clone, Debug)]
+pub(crate) enum Answer {
+    /// It may be read. `retained` is whether its log still has the place.
+    Passes { retained: bool },
+    /// Nothing is taken from it, for now or until an operator has decided.
+    Stands(Box<SourceWait>),
+}
+
+/// Whether the server's log still has a place.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Retention {
+    Kept,
+    /// The file is gone, and files after it are there.
+    Purged,
+    /// The log never had the place, or was started over since.
+    Another,
+}
+
+fn retention(logs: &[(String, u64)], file: &str, position: u64) -> Retention {
+    if let Some((_, size)) = logs
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(file))
+    {
+        return if position <= *size {
+            Retention::Kept
+        } else {
+            Retention::Another
+        };
+    }
+    let numbered = |name: &str| {
+        let (series, number) = name.rsplit_once('.')?;
+        Some((series.to_owned(), number.parse::<u64>().ok()?))
+    };
+    let Some((series, number)) = numbered(file) else {
+        return Retention::Another;
+    };
+    let purged = logs
+        .iter()
+        .filter_map(|(name, _)| numbered(name))
+        .all(|(of, kept)| of == series && kept > number);
+    if purged && !logs.is_empty() {
+        Retention::Purged
+    } else {
+        Retention::Another
+    }
+}
+
+/// Decides what follows from what is `known` and what the server `said`, at
+/// `now`.
+pub(crate) fn decide(known: &Known, said: &Said, purpose: Purpose, now: DateTime<Utc>) -> Answer {
+    let stands = |doubt| {
+        Answer::Stands(Box::new(SourceWait::in_doubt(
+            known.wait.as_ref(),
+            said.name(),
+            known.read_from(),
+            doubt,
+            &known.at,
+            now,
+        )))
+    };
+    // What the log told a stream, no question put to the server can take
+    // back; only the log can, which a stream is let look at again.
+    if let Some(wait) = &known.wait
+        && wait.at == known.at
+        && wait.server == said.name()
+        && wait.doubt.is_some()
+        && wait.by_log
+        && purpose == Purpose::Tables
+    {
+        let mut wait = wait.clone();
+        wait.seen(now);
+        return Answer::Stands(Box::new(wait));
+    }
+    let retained = match &known.place {
+        Place::Transactions(applied) => match transactions(known, said, applied, now) {
+            Ok(()) => true,
+            Err(Unfit::Doubt(doubt)) => return stands(doubt),
+            Err(Unfit::Wait(wait)) => return Answer::Stands(wait),
+        },
+        Place::Log { file, position } => match log(known, said, file, *position) {
+            Ok(retained) => retained,
+            Err(doubt) => return stands(doubt),
+        },
+        Place::Nowhere => {
+            if let (Some(before), Some(now)) = (&known.server, &said.server.called)
+                && before != now
+            {
+                return stands(Doubt::AnotherServer(
+                    "it is not the one the rows here were copied from".to_owned(),
+                ));
+            }
+            true
+        }
+    };
+    if purpose == Purpose::Tables && said.tables == Some(0) && known.has_tables {
+        return stands(Doubt::NoTables);
+    }
+    Answer::Passes { retained }
+}
+
+enum Unfit {
+    Doubt(Doubt),
+    Wait(Box<SourceWait>),
+}
+
+/// Whether the server has executed all that was applied here.
+fn transactions(
+    known: &Known,
+    said: &Said,
+    applied: &MysqlGtidSet,
+    now: DateTime<Utc>,
+) -> Result<(), Unfit> {
+    let nothing = MysqlGtidSet::default();
+    let executed = said.executed.as_ref().unwrap_or(&nothing);
+    let name = said.server.name.as_deref();
+    let lacks = lacking(name, applied, executed, known.without_effect.as_ref());
+    if lacks.is_empty() {
+        return Ok(());
+    }
+    let own = lacks.numbered_by(said.name(), true);
+    let acknowledging = said.acknowledging && own.len() == lacks.len();
+    if applied.missing_from(executed) == applied.len() && !acknowledging {
+        // Not one transaction in common: no replica, however late.
+        return Err(Unfit::Doubt(Doubt::AnotherServer(format!(
+            "it never had any of the {} transactions this mirror holds",
+            applied.len()
+        ))));
+    }
+    let patience = if said.replicates {
+        LOST_BY_A_REPLICA_AFTER
+    } else {
+        LOST_AFTER
+    };
+    // The time a wait at another place, or for a doubt of another kind, took
+    // says nothing of this one.
+    let before = known
+        .wait
+        .clone()
+        .filter(|wait| wait.at == known.at && !matches!(wait.doubt, Some(Doubt::NoTables)));
+    let mut wait = SourceWait::go_on(
+        before,
+        said.name(),
+        lacks.len(),
+        acknowledging,
+        patience,
+        now,
+    );
+    wait.read_from = known.read_from();
+    wait.at.clone_from(&known.at);
+    Err(Unfit::Wait(Box::new(wait)))
+}
+
+/// Whether a place by file and offset is one in this server's log, and still
+/// there.
+fn log(known: &Known, said: &Said, file: &str, position: u64) -> Result<bool, Doubt> {
+    let retention = retention(&said.logs, file, position);
+    let before = known.server.as_ref().or(known.copied_from.as_ref());
+    // A server without a UUID is known by the host it runs on, which can
+    // change. Its log tells, where a stream has read it before.
+    let by_host = |name: &str| name.contains('/');
+    let another = || {
+        Doubt::AnotherServer(
+            "the place this mirror has reached in the log of the one says nothing in the other's"
+                .to_owned(),
+        )
+    };
+    if let (Some(before), Some(now)) = (before, &said.server.called)
+        && before != now
+    {
+        let can_have_moved = by_host(before) && by_host(now) && known.copied_from.is_none();
+        if !can_have_moved || retention != Retention::Kept {
+            return Err(another());
+        }
+    }
+    match retention {
+        Retention::Kept => Ok(true),
+        Retention::Purged => Ok(false),
+        Retention::Another if before.is_some() => Err(Doubt::StartedOver(format!(
+            "its log does not have {file}:{position}, where this mirror stands, and does not go \
+             on from there either"
+        ))),
+        Retention::Another => Err(another()),
+    }
+}
+
+/// Asks the server on `connection`, and says what follows from the answer.
+///
+/// # Errors
+///
+/// Returns an error when the server cannot be asked.
+pub(crate) async fn ask(
+    connection: &mut Conn,
+    known: &Known,
+    database: &str,
+    purpose: Purpose,
+) -> Result<(Said, Answer), CdcError> {
+    let mut said = Said {
+        server: server_identity(connection).await,
+        ..Said::default()
+    };
+    match &known.place {
+        Place::Transactions(applied) => {
+            let mut looks = 0;
+            loop {
+                let executed = executed_by(connection).await?;
+                let name = said.server.name.as_deref();
+                let lacks = lacking(name, applied, &executed, known.without_effect.as_ref());
+                said.executed = Some(executed);
+                if lacks.is_empty() {
+                    break;
+                }
+                said.acknowledging = waits_for_acknowledgement(connection).await;
+                // A source sends a transaction a moment before it counts it
+                // as executed, and commits it a moment after the replica it
+                // waited for has answered.
+                let sure = known.wait.is_some()
+                    && lacks.numbered_by(said.name(), true).is_empty()
+                    && applied.missing_from(said.executed.as_ref().unwrap_or(applied))
+                        < applied.len();
+                looks += 1;
+                if sure || looks == 2 {
+                    said.replicates = applies_anothers_log(connection).await;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        Place::Log { .. } => {
+            said.logs = connection
+                .query::<mysql_async::Row, _>("SHOW BINARY LOGS")
+                .await?
+                .iter()
+                .filter_map(|row| Some((row.get::<String, _>(0)?, row.get::<u64, _>(1)?)))
+                .collect();
+        }
+        Place::Nowhere => {}
+    }
+    if purpose == Purpose::Tables && known.has_tables {
+        said.tables = connection
+            .exec_first(
+                "SELECT COUNT(*) FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
+                (database,),
+            )
+            .await?;
+    }
+    let answer = decide(known, &said, purpose, Utc::now());
+    Ok((said, answer))
+}
+
+/// Stores what follows. Whoever let the server pass for its tables alone has
+/// not ended a wait of the stream, which ends with the log.
+pub(crate) fn note(
+    metadata: &MetaStore,
+    database_id: &str,
+    known: &Known,
+    said: &Said,
+    answer: &Answer,
+) -> Result<(), CdcError> {
+    match answer {
+        Answer::Stands(wait) => keep(metadata, database_id, known.wait.as_ref(), wait),
+        Answer::Passes { .. } => {
+            // A place in a log is the server's own until the log has shown it,
+            // to a stream. A database that is polled has none.
+            if matches!(known.place, Place::Nowhere) || metadata.is_polled(database_id)? {
+                passed(metadata, database_id, said.server.called.as_deref())?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The server called `server` is the one this mirror is of: a wait is over,
+/// and its name is known from here on.
+pub(crate) fn passed(
+    metadata: &MetaStore,
+    database_id: &str,
+    server: Option<&str>,
+) -> Result<(), CdcError> {
+    if metadata.source_wait(database_id)?.is_some() {
+        metadata.set_source_wait(database_id, None)?;
+        pintail_log::log_info!(
+            "cdc db={database_id} the source, server {}, is the one this mirror is of: \
+             replication goes on",
+            server.unwrap_or("unknown")
+        );
+    }
+    if let Some(server) = server
+        && metadata.source_server(database_id)?.as_deref() != Some(server)
+    {
+        metadata.set_source_server(database_id, server)?;
+    }
+    Ok(())
+}
+
+/// Stores a doubt that the log told a stream which had opened it.
+pub(crate) fn doubt_by_log(
+    metadata: &MetaStore,
+    database_id: &str,
+    server: Option<&str>,
+    why: String,
+) -> Result<(), CdcError> {
+    let known = Known::of(metadata, database_id)?;
+    let same = known.server.as_deref().or(known.copied_from.as_deref()) == server;
+    // By file and offset nothing but a name says that it is the same, and
+    // two servers without a UUID can have one name.
+    let certain = known.applied().is_some() || server.is_some_and(|name| !name.contains('/'));
+    let doubt = if same && certain {
+        Doubt::StartedOver(why)
+    } else {
+        Doubt::AnotherServer(why)
+    };
+    let mut wait = SourceWait::in_doubt(
+        known.wait.as_ref(),
+        server.unwrap_or("unknown"),
+        known.read_from(),
+        doubt,
+        &known.at,
+        Utc::now(),
+    );
+    wait.by_log = true;
+    keep(metadata, database_id, known.wait.as_ref(), &wait)
+}
+
+/// A source that has passed the guard: every connection of its pool is one to
+/// the server that did. Only [`admit`] makes one, and a stream that has opened
+/// its log there.
+#[derive(Debug)]
+pub struct Source {
+    pool: Pool,
+    server: Option<String>,
+}
+
+impl Source {
+    /// Connections to the server that passed, and to no other.
+    #[must_use]
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// What it calls itself.
+    #[must_use]
+    pub fn server(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
+    /// Closes the connections.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server cannot be told.
+    pub async fn disconnect(self) -> Result<(), mysql_async::Error> {
+        self.pool.disconnect().await
+    }
+}
+
+/// What [`admit`] answers.
+#[derive(Debug)]
+pub enum Admission {
+    /// It may be read, and what it says be acted on.
+    Passes(Source),
+    /// It may not, for the reason stored with the database.
+    Stands(Box<SourceWait>),
+}
+
+/// Asks whether the tables of `database_id` may be read from the server that
+/// `pool` leads to, and what it says of them be acted on. `confirmed` is what
+/// an operator called the server that is the right one, whatever is known.
+///
+/// # Errors
+///
+/// Returns [`CdcError::NotConfirmed`] when another server answers than was
+/// confirmed, and an error when the server or the control plane cannot be
+/// read.
+pub async fn admit(
+    pool: &Pool,
+    metadata_path: &Path,
+    database_id: &str,
+    database: &str,
+    confirmed: Option<&str>,
+) -> Result<Admission, CdcError> {
+    // No handle of the control plane is held while the server is asked.
+    let known = Known::of(&MetaStore::open(metadata_path)?, database_id)?;
+    let mut connection = pool.get_conn().await?;
+    let (said, answer) = ask(&mut connection, &known, database, Purpose::Tables).await?;
+    if let Some(confirmed) = confirmed {
+        if said.server.called.as_deref() != Some(confirmed) {
+            return Err(CdcError::NotConfirmed {
+                confirmed: confirmed.to_owned(),
+                answers: said.name().to_owned(),
+            });
+        }
+        if known.has_tables && said.tables == Some(0) {
+            // No word makes an empty database the right one for these tables.
+            return Ok(Admission::Stands(Box::new(SourceWait::in_doubt(
+                known.wait.as_ref(),
+                said.name(),
+                known.read_from(),
+                Doubt::NoTables,
+                &known.at,
+                Utc::now(),
+            ))));
+        }
+        let opts = connection.opts().clone();
+        return Ok(Admission::Passes(bound(&opts, said.server.called)));
+    }
+    note(
+        &MetaStore::open(metadata_path)?,
+        database_id,
+        &known,
+        &said,
+        &answer,
+    )?;
+    Ok(match answer {
+        Answer::Stands(wait) => Admission::Stands(wait),
+        Answer::Passes { .. } => {
+            let opts = connection.opts().clone();
+            Admission::Passes(bound(&opts, said.server.called))
+        }
+    })
+}
+
+/// A pool to the address of `opts` whose every connection fails unless the
+/// server called `server` answers it. An address can lead to more than one.
+pub(crate) fn bound(opts: &Opts, server: Option<String>) -> Source {
+    let pool = match &server {
+        None => Pool::new(opts.clone()),
+        Some(name) => {
+            let mut setup = opts.setup().to_vec();
+            // Run last to first.
+            setup.insert(0, only_on(name));
+            Pool::new(OptsBuilder::from_opts(opts.clone()).setup(setup))
+        }
+    };
+    Source { pool, server }
+}
+
+/// A statement that fails on any server but the one called `name`: a
+/// subquery of two rows is an error where it is evaluated, and only there.
+fn only_on(name: &str) -> String {
+    let this = if name.contains('/') {
+        "CONCAT(@@hostname, ':', @@port, '/', @@server_id)"
+    } else {
+        "@@server_uuid"
+    };
+    let name = name.replace('\\', "\\\\").replace('\'', "''");
+    format!("SELECT IF({this} = '{name}', 1, (SELECT 1 UNION SELECT 2))")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const B: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+    fn known(server: Option<&str>, place: Place) -> Known {
+        Known {
+            server: server.map(str::to_owned),
+            copied_from: None,
+            place,
+            at: "here".to_owned(),
+            without_effect: None,
+            wait: None,
+            has_tables: true,
+        }
+    }
+
+    fn after(applied: &str) -> Place {
+        Place::Transactions(MysqlGtidSet::parse(applied).expect("a set"))
+    }
+
+    fn said(server: &str, executed: &str) -> Said {
+        Said {
+            server: SourceServer {
+                name: Some(server.to_owned()),
+                called: Some(server.to_owned()),
+                ..SourceServer::default()
+            },
+            executed: Some(MysqlGtidSet::parse(executed).expect("a set")),
+            tables: Some(3),
+            ..Said::default()
+        }
+    }
+
+    /// `passes`, `waits`, or the kind of doubt.
+    fn answer(known: &mut Known, said: &Said, purpose: Purpose, seconds: i64) -> &'static str {
+        let now = DateTime::<Utc>::from_timestamp(1_000_000 + seconds, 0).expect("a time");
+        match decide(known, said, purpose, now) {
+            Answer::Passes { .. } => "passes",
+            Answer::Stands(wait) => {
+                let kind = match &wait.doubt {
+                    None => "waits",
+                    Some(Doubt::AnotherServer(_)) => "another",
+                    Some(Doubt::StartedOver(_)) => "started over",
+                    Some(Doubt::Lost) => "lost",
+                    Some(Doubt::NoTables) => "no tables",
+                };
+                known.wait = Some(*wait);
+                kind
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_with_all_of_it_passes_whatever_it_is_called() {
+        for purpose in [Purpose::Stream, Purpose::Tables] {
+            let mut mirror = known(Some(A), after(&format!("{A}:1-100")));
+            let own = format!("{A}:1-100,{B}:1-9");
+            assert_eq!(answer(&mut mirror, &said(B, &own), purpose, 0), "passes");
+            let more = format!("{A}:1-130");
+            assert_eq!(answer(&mut mirror, &said(A, &more), purpose, 0), "passes");
+            // From before 0.1.9: the names of the transactions are enough.
+            let mut older = known(None, after(&format!("{A}:1-100")));
+            assert_eq!(answer(&mut older, &said(A, &more), purpose, 0), "passes");
+        }
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_this_one_leads_to_a_question() {
+        let place = || Place::Log {
+            file: "bin.000007".to_owned(),
+            position: 500,
+        };
+        let (here, moved) = ("one:3306/7", "two:3306/7");
+        let with = |server: &str, logs: &[(&str, u64)]| Said {
+            logs: logs
+                .iter()
+                .map(|(name, size)| ((*name).to_owned(), *size))
+                .collect(),
+            ..said(server, "")
+        };
+        let ask = |before: Option<&str>, said: &Said| {
+            answer(&mut known(before, place()), said, Purpose::Tables, 0)
+        };
+        let kept = [("bin.000006", 900), ("bin.000007", 500)];
+        let purged = [("bin.000008", 900)];
+        let shorter = [("bin.000007", 499)];
+        let anew = [("bin.000001", 900)];
+        assert_eq!(ask(Some(here), &with(here, &kept)), "passes");
+        assert_eq!(ask(Some(here), &with(here, &purged)), "passes");
+        assert_eq!(ask(Some(here), &with(here, &shorter)), "started over");
+        assert_eq!(ask(Some(here), &with(here, &anew)), "started over");
+        // It runs elsewhere now: only its log can say that it is the same.
+        assert_eq!(ask(Some(here), &with(moved, &kept)), "passes");
+        assert_eq!(ask(Some(here), &with(moved, &purged)), "another");
+        assert_eq!(ask(Some(A), &with(B, &kept)), "another");
+        // Of a release that kept no name, the first server is the one, unless
+        // its log says otherwise.
+        assert_eq!(ask(None, &with(here, &kept)), "passes");
+        assert_eq!(ask(None, &with(here, &anew)), "another");
+    }
+
+    #[test]
+    fn what_a_stream_read_in_the_log_holds_for_every_table() {
+        let mut mirror = known(
+            Some("one:3306/7"),
+            Place::Log {
+                file: "bin.000007".to_owned(),
+                position: 500,
+            },
+        );
+        let mut same = said("one:3306/7", "");
+        same.logs = vec![("bin.000007".to_owned(), 900)];
+        let mut wait = SourceWait::in_doubt(
+            None,
+            "one:3306/7",
+            None,
+            Doubt::AnotherServer("its log was begun at another time".to_owned()),
+            "here",
+            Utc::now(),
+        );
+        wait.by_log = true;
+        mirror.wait = Some(wait);
+        assert_eq!(answer(&mut mirror, &same, Purpose::Tables, 0), "another");
+        assert_eq!(answer(&mut mirror, &same, Purpose::Stream, 0), "passes");
+    }
+
+    #[test]
+    fn without_a_place_in_a_log_the_name_decides() {
+        for purpose in [Purpose::Stream, Purpose::Tables] {
+            let ask = |before: Option<&str>, now: &str| {
+                answer(
+                    &mut known(before, Place::Nowhere),
+                    &said(now, ""),
+                    purpose,
+                    0,
+                )
+            };
+            assert_eq!(ask(Some(A), A), "passes");
+            assert_eq!(ask(Some(A), B), "another");
+            assert_eq!(ask(None, B), "passes", "the first there is");
+        }
+    }
+
+    #[test]
+    fn an_empty_database_retires_nothing() {
+        let mut empty = said(A, &format!("{A}:1-100"));
+        empty.tables = Some(0);
+        for place in [after(&format!("{A}:1-100")), Place::Nowhere] {
+            let mut mirror = known(Some(A), place);
+            // The log tells of each DROP; a list of tables does not.
+            assert_eq!(answer(&mut mirror, &empty, Purpose::Stream, 0), "passes");
+            assert_eq!(answer(&mut mirror, &empty, Purpose::Tables, 0), "no tables");
+            mirror.has_tables = false;
+            mirror.wait = None;
+            assert_eq!(answer(&mut mirror, &empty, Purpose::Tables, 0), "passes");
+        }
+    }
+}

@@ -78,7 +78,6 @@ pub(crate) async fn resync(
             "resnapshot",
             &Utc::now().to_rfc3339(),
         )
-        .and_then(|()| metadata.begin_table_resnapshot(&database_id, &table_name))
         .map_err(ApiError::internal)?;
     drop(metadata);
 
@@ -101,7 +100,11 @@ pub(crate) async fn resync(
             &database_id,
             &table_name,
             &run_id,
-            Err(message.clone().into()),
+            Err(CopyFailure {
+                message: message.clone(),
+                unbegun: Some(Unbegun::Owed),
+                ..CopyFailure::default()
+            }),
             0,
         );
         return Err(ApiError::unavailable(message));
@@ -288,15 +291,13 @@ pub(crate) fn auto_resync_quarantined(state: &ApiState, database_id: &str) {
         return;
     };
     let run_id = crate::state::random_identifier("run_", 16);
-    let started = metadata
-        .start_sync_run(
-            &run_id,
-            database_id,
-            Some(&table_name),
-            "resnapshot",
-            &Utc::now().to_rfc3339(),
-        )
-        .and_then(|()| metadata.begin_table_resnapshot(database_id, &table_name));
+    let started = metadata.start_sync_run(
+        &run_id,
+        database_id,
+        Some(&table_name),
+        "resnapshot",
+        &Utc::now().to_rfc3339(),
+    );
     drop(metadata);
     if started.is_err() {
         // Bookkeeping never started, so no attempt did: leave the cooldown
@@ -396,11 +397,23 @@ pub(crate) async fn copied_as_it_is_by_now<T>(
     copy().await
 }
 
+/// What becomes of a copy that did not begin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Unbegun {
+    /// It was asked for, and is made once it can be.
+    Owed,
+    /// The guard did not let it, and an operator asks again.
+    Refused,
+}
+
 /// A table copy's failure, and whether the source being unreachable was all
 /// that went wrong.
+#[derive(Default)]
 pub(crate) struct CopyFailure {
     pub(crate) message: String,
     pub(crate) source_unavailable: bool,
+    /// It failed before anything here was changed for it.
+    pub(crate) unbegun: Option<Unbegun>,
     /// The source had changed every table of the copy since its probe.
     pub(crate) changed: bool,
 }
@@ -411,6 +424,7 @@ impl From<pintail_snapshot::SnapshotError> for CopyFailure {
             message: display(&error),
             source_unavailable: error.source_unavailable(),
             changed: error.changed_since_the_probe(),
+            ..CopyFailure::default()
         }
     }
 }
@@ -421,6 +435,7 @@ impl From<String> for CopyFailure {
             message,
             source_unavailable: false,
             changed: false,
+            ..CopyFailure::default()
         }
     }
 }
@@ -434,25 +449,6 @@ impl From<CopyFailure> for String {
 impl std::fmt::Display for CopyFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.message)
-    }
-}
-
-/// Refuses to read tables from a server that lacks transactions the stream
-/// has applied, before anything here is emptied for them.
-pub(crate) async fn refuse_older_source(
-    state: &ApiState,
-    database_id: &str,
-    pool: &mysql_async::Pool,
-) -> Result<(), CopyFailure> {
-    let path = state.metadata_path().map_err(display)?.to_path_buf();
-    match pintail_cdc::source_is_behind(pool, &path, database_id).await {
-        Ok(None) => Ok(()),
-        Ok(Some(reason)) => Err(reason.into()),
-        Err(error) => Err(CopyFailure {
-            message: display(&error),
-            source_unavailable: error.source_unavailable(),
-            changed: false,
-        }),
     }
 }
 
@@ -473,14 +469,24 @@ async fn run_table_resnapshot_job(
             .to_owned()
             .into());
     }
-    // The metadata handle cannot be held across the probe's await, so it is
-    // released here and reopened once the fresh report is in hand.
+    // The metadata handle cannot be held across an await, so it is released
+    // here and reopened once the fresh report is in hand.
     drop(metadata);
-    let dsn = state
-        .decrypt_dsn(&database.encrypted_dsn)
+    let origin = state
+        .admitted_source(&database, None)
+        .await
+        .map_err(|refused| {
+            let mut failure = CopyFailure::from(refused);
+            failure.unbegun.get_or_insert(Unbegun::Owed);
+            failure
+        })?;
+    let pool = origin.pool().clone();
+    // From here on the table is owed its copy, however this one ends.
+    state
+        .metadata()
+        .map_err(display)?
+        .begin_table_resnapshot(database_id, table_name)
         .map_err(display)?;
-    let pool = crate::dsn::source_pool(&dsn).await?;
-    refuse_older_source(state, database_id, &pool).await?;
     let report = refreshed_probe(state, database_id, &pool, &database.name, table_name).await?;
     let mut source = report
         .tables
@@ -565,6 +571,7 @@ async fn run_table_resnapshot_job(
         message: display(&error),
         source_unavailable: pintail_probe::source_unavailable(&error),
         changed: false,
+        ..CopyFailure::default()
     })?;
     let snapshot = snapshot?;
 
@@ -608,6 +615,7 @@ async fn run_table_resnapshot_job(
     Ok(rows)
 }
 
+#[allow(clippy::too_many_lines)] // one arm per way a copy ends
 fn finish_table_resnapshot(
     state: &ApiState,
     database_id: &str,
@@ -688,6 +696,24 @@ fn finish_table_resnapshot(
                 eta_seconds: None,
                 at: Utc::now().to_rfc3339(),
             });
+        }
+        Err(CopyFailure {
+            message: error,
+            source_unavailable,
+            unbegun: Some(unbegun),
+            ..
+        }) => {
+            // The table is as it was, and answers as it did.
+            if let Ok(metadata) = state.metadata() {
+                let _ = metadata.finish_sync_run(run_id, "error", 0, 0, elapsed_ms, Some(&error));
+                if unbegun == Unbegun::Owed {
+                    // It was asked for, and is made once it can be.
+                    let _ = metadata.owe_table_copy(database_id, table_name, &error);
+                }
+            }
+            let spent = Duration::from_millis(elapsed_ms);
+            snapshot::table_copy_failed(database_id, table_name, spent, source_unavailable);
+            report_copy_failure(state, database_id, table_name, error, source_unavailable);
         }
         Err(CopyFailure {
             message: error,
@@ -912,8 +938,11 @@ pub(crate) async fn run_reconcile_job(
     let dsn = state
         .decrypt_dsn(&database.encrypted_dsn)
         .map_err(display)?;
-    let pool = crate::dsn::source_pool(&dsn).await?;
-    refuse_older_source(state, database_id, &pool).await?;
+    let origin = state
+        .admitted_source(&database, None)
+        .await
+        .map_err(CopyFailure::from)?;
+    let pool = origin.pool().clone();
     let defaults = crate::dsn::source_defaults(&dsn).await?;
     let report = refreshed_probe(state, database_id, &pool, &database.name, table_name).await?;
     let source = report
@@ -1170,12 +1199,12 @@ async fn remove_absent_table(
         .database(database_id)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("database does not exist"))?;
-    let dsn = state.decrypt_dsn(&database.encrypted_dsn)?;
-    let pool = crate::dsn::source_pool(&dsn)
+    let source = state
+        .admitted_source(&database, None)
         .await
-        .map_err(ApiError::bad_request)?;
-    let report = refreshed_probe(state, database_id, &pool, &database.name, table).await;
-    let _ = pool.disconnect().await;
+        .map_err(|refused| refused.refuses("a table removal"))?;
+    let report = refreshed_probe(state, database_id, source.pool(), &database.name, table).await;
+    let _ = source.disconnect().await;
     let report = report.map_err(|error| {
         ApiError::unavailable(format!(
             "could not confirm the source no longer has {table}: {error}"
@@ -1281,6 +1310,7 @@ async fn refreshed_probe(
             message: display(&error),
             source_unavailable: error.source_unavailable(),
             changed: false,
+            ..CopyFailure::default()
         })?;
     let probe = begun.found(report);
     let own = probe

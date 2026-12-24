@@ -364,7 +364,9 @@ mod tests {
     }
 
     /// A session opened elsewhere would read a source in the server's own
-    /// character set and time zone, and nothing about the answer shows it.
+    /// character set and time zone, and nothing about the answer shows it. The
+    /// guard opens its own to the address, and with the settings, of one that
+    /// was opened here.
     #[test]
     fn no_other_code_opens_a_connection_to_a_source() {
         fn walk(directory: &std::path::Path, found: &mut Vec<String>) {
@@ -374,6 +376,7 @@ mod tests {
                     walk(&path, found);
                 } else if path.extension().is_some_and(|extension| extension == "rs")
                     && !path.ends_with("pintail-api/src/dsn.rs")
+                    && !path.ends_with("pintail-cdc/src/guard.rs")
                 {
                     let text = std::fs::read_to_string(&path).expect("a source file");
                     for opened in [

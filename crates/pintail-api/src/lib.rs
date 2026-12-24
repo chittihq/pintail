@@ -41,6 +41,7 @@ pub(crate) fn startup_milliseconds() -> u64 {
 mod job_tests;
 mod query;
 mod snapshot;
+mod source;
 mod state;
 mod storage;
 mod supervisor;

@@ -27,7 +27,7 @@ fn only_a_forced_copy_marks_the_database_row_snapshotting() {
     );
 
     metadata
-        .begin_resnapshot("db-1", now)
+        .begin_resnapshot("db-1", None, now)
         .expect("forced copy begins");
     assert_eq!(
         metadata.databases_left_snapshotting().expect("sweep"),

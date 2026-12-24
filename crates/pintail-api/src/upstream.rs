@@ -405,7 +405,7 @@ pub(crate) async fn add(
         .map_err(ApiError::internal)?
         .is_some();
     let (run_id, snapshot_state) =
-        match crate::snapshot::begin_operator_snapshot(&state, &id, false).await {
+        match crate::snapshot::begin_operator_snapshot(&state, &id, false, None).await {
             Ok(run_id) => (Some(run_id), "snapshotting"),
             // A live database's selection now names tables its catalog lacks,
             // which is exactly what the supervisor's catalog repair copies; it
@@ -520,32 +520,31 @@ fn require_source(record: &DatabaseRecord) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// What the source has. With `to_store`, only of the source this mirror is
-/// of.
+/// What tables the server that answers has. With `to_store`, asked of the
+/// source this mirror is of, and of no other.
 async fn probe_source(
     state: &ApiState,
     record: &DatabaseRecord,
     to_store: bool,
 ) -> Result<ProbeReport, ApiError> {
-    let dsn = state.decrypt_dsn(&record.encrypted_dsn)?;
-    let pool = crate::dsn::source_pool(&dsn)
-        .await
-        .map_err(ApiError::bad_request)?;
+    let pool = if to_store {
+        let source = state
+            .admitted_source(record, None)
+            .await
+            .map_err(|refused| refused.refuses("adding tables"))?;
+        source.pool().clone()
+    } else {
+        // Only shown, so whatever server answers may be.
+        let dsn = state.decrypt_dsn(&record.encrypted_dsn)?;
+        crate::dsn::source_pool(&dsn)
+            .await
+            .map_err(ApiError::bad_request)?
+    };
     // Listing and adding need names and shapes; the counts shown are the
     // source's own estimates, never a `COUNT(*)` of every table.
-    let probed = probe_with(&pool, &record.name, RowCounts::Estimated)
-        .await
-        .map_err(|error| ApiError::unavailable(format!("could not probe the source: {error}")));
-    let report = match probed {
-        Ok(report) if to_store => {
-            crate::databases::refuse_anothers_probe(state, &record.id, &pool, &report)
-                .await
-                .map(|()| report)
-        }
-        probed => probed,
-    };
+    let report = probe_with(&pool, &record.name, RowCounts::Estimated).await;
     let _ = pool.disconnect().await;
-    report
+    report.map_err(|error| ApiError::unavailable(format!("could not probe the source: {error}")))
 }
 
 fn decode_names(value: Option<&str>) -> Vec<String> {

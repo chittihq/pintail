@@ -97,13 +97,13 @@ export class Source {
    * and come back as the same source at the same address. The default keeps
    * everything in memory, which a restart would wipe.
    */
-  constructor(readonly persistent = false, private readonly serverArgs: string[] = [], private readonly image = 'mysql:8.4') {}
+  constructor(readonly persistent = false, private readonly serverArgs: string[] = [], private readonly image = 'mysql:8.4', private readonly hostname = '') {}
   /** `disk` sizes the in-memory volume that holds the tables and the binary logs. */
   async start(disk = '2g') {
     this.host = await dockerHost()
     const publish = this.persistent ? `${await freePort()}:3306` : '0:3306'
     const storage = this.persistent ? [] : ['--tmpfs', `/var/lib/mysql:rw,size=${disk}`]
-    await docker('run', '--detach', '--name', this.name, '--publish', publish, ...storage,
+    await docker('run', '--detach', '--name', this.name, '--publish', publish, ...storage, ...(this.hostname ? ['--hostname', this.hostname] : []),
       '--env', 'MYSQL_ROOT_PASSWORD=pintail-root', this.image, '--server-id=953', '--log-bin=mysql-bin',
       '--binlog-format=ROW', '--binlog-row-image=FULL',
       // MariaDB names its transactions by itself, and has no such settings. Its default collation is not one Pintail compares in.

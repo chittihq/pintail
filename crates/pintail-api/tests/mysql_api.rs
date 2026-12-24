@@ -1041,7 +1041,7 @@ async fn copies_only_the_incomplete_table(mode: &str, live: &str) {
     let metadata = MetaStore::open(&metadata_path).expect("metadata");
     let now = "2026-07-30T00:00:00Z";
     metadata
-        .begin_resnapshot(&database_id, now)
+        .begin_resnapshot(&database_id, None, now)
         .expect("a forced copy begins");
     metadata
         .fail_database_job(&database_id, "it failed", now)
@@ -1074,7 +1074,9 @@ async fn copies_only_the_incomplete_table(mode: &str, live: &str) {
         .snapshot_checkpoint(&database_id)
         .expect("read")
         .expect("a position");
-    metadata.begin_resnapshot(&database_id, now).expect("begin");
+    metadata
+        .begin_resnapshot(&database_id, None, now)
+        .expect("begin");
     metadata
         .insert_snapshot_checkpoint_if_absent(
             &database_id,

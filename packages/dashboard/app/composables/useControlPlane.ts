@@ -535,11 +535,13 @@ export function useControlPlane() {
     }
   }
 
-  async function forceSnapshot(databaseId: string) {
+  /// `server` is the one an operator was shown and calls the right one. Without
+  /// it a server that is in doubt is refused.
+  async function forceSnapshot(databaseId: string, server?: string) {
     const done = await mutate('Resnapshot', () =>
       request(`/databases/${databaseId}/snapshot`, {
         method: 'POST',
-        body: JSON.stringify({ force: true }),
+        body: JSON.stringify({ force: true, server }),
       }))
     if (done) toast('Resnapshot accepted')
     return done

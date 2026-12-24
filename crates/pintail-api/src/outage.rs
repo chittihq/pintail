@@ -251,6 +251,10 @@ pub(crate) struct WaitingForSource {
     /// It does not go on by itself: the connection has to be corrected, or
     /// a forced snapshot to say that this is the right server.
     pub needs_confirmation: bool,
+    /// What a forced snapshot names as its `server` to confirm this one.
+    /// Absent where a reset alone takes the database over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
     pub message: String,
 }
 
@@ -262,6 +266,7 @@ impl From<pintail_cdc::SourceWait> for WaitingForSource {
             server: wait.server.clone(),
             read_from: wait.read_from.clone(),
             needs_confirmation: wait.doubt.is_some(),
+            confirm: wait.confirmed_by().map(str::to_owned),
             message: wait.to_string(),
         }
     }

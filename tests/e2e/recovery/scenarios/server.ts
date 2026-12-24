@@ -2,7 +2,7 @@ import { docker } from '../../lib'
 import { Source, until, type Context, type Scenario } from '../harness'
 import { Subject, withSubject, type Run, type Status } from '../subject'
 
-const promise = 'crates/pintail-cdc/src/lineage.rs: another server behind the same database is followed if it holds the same data, and otherwise nothing here is replaced before an operator says so'
+const promise = 'crates/pintail-cdc/src/guard.rs: another server behind the same database is followed if it holds the same data, and otherwise nothing here is replaced before an operator says so'
 
 /** Binary logs without the names of transactions: a position is one server's own. */
 const byFile = ['--gtid-mode=OFF', '--enforce-gtid-consistency=OFF']
@@ -197,7 +197,7 @@ const ended = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   const { faults } = await standsStill(subject, 5)
   ctx.check('server:stands-still-until-told', !faults.length, faults.join(', '))
   const told = Date.now()
-  await subject.ask('/snapshot', { force: true })
+  await confirm(subject)
   const wrong = await exact(subject, 'after-the-forced-snapshot', 40_000)
   const { waiting_for_source } = (await subject.status()).replication
   ctx.check('server:a-forced-snapshot-ends-the-wait', !wrong.length && !waiting_for_source, `${Date.now() - told} ms; ${wrong.join(' || ')} ${waiting_for_source?.message ?? ''}`)
@@ -206,7 +206,7 @@ const ended = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await subject.prove()
 })
 
-/** The mirror waits for a server and is set to poll it instead. Polling reads tables, not a log: nothing is waited for any more, and tables are copied again. */
+/** The mirror waits for a server and is set to poll it instead. That says nothing of whose rows those are: it waits on, and once the server is confirmed its tables are copied, and polled. */
 const polled = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await level(primary, replica)
   await statement(replica, 'STOP REPLICA')
@@ -214,17 +214,20 @@ const polled = (ctx: Context) => pair(ctx, async (subject, primary, replica) => 
   await exact(subject, 'ahead-of-the-replica')
   await pointAt(subject, replica)
   const { faults } = await standsStill(subject, 5)
-  ctx.check('server:stands-still-until-it-is-polled', !faults.length, faults.join(', '))
   await subject.ask('/mode', { mode: 'polling' })
-  const { waiting_for_source } = (await subject.status()).replication
-  ctx.check('server:a-polled-server-is-not-waited-for', !waiting_for_source, waiting_for_source?.message)
-  // At once, before a cycle has polled any table; and to its end, which the acceptance does not promise.
-  const asked = await subject.api<{ run_id: string }>(`${subject.path}/tables/a_side/resync`, 'POST').then(({ run_id }) => run_id, error => String(error))
+  faults.push(...(await standsStill(subject, 15)).faults)
+  const refused = await subject.api(`${subject.path}/tables/a_side/resync`, 'POST').then(() => 'accepted', String)
+  if (!refused.includes('409')) faults.push(`a copy of a table is ${refused}`)
+  ctx.check('server:polling-does-not-get-round-the-wait', !faults.length && !notLive(subject).length, `${faults.join(', ')} ${JSON.stringify(notLive(subject))}`)
+  await confirm(subject)
+  await until('caught up', async () => { const { replication } = await subject.status(); return replication.caught_up && !replication.waiting_for_source }, 90_000)
+  // To its end, which the acceptance does not promise.
+  const asked = await subject.api<{ run_id: string }>(`${subject.path}/tables/a_side/resync`, 'POST').then(({ run_id }) => run_id, String)
   let run: Run | undefined
   await until('the copy that was asked for ends', async () => { run = (await subject.activity()).find(run => run.id === asked); return Boolean(run && run.status !== 'running') }, 60_000).catch(() => {})
   ctx.check('server:a-polled-server-is-copied-from', run?.status === 'completed', `${asked}: ${JSON.stringify(run)}`)
-  await until('caught up', async () => { const { replication } = await subject.status(); return replication.caught_up && !replication.waiting_for_source }, 90_000)
   await promote(replica)
+  await statement(replica, `USE ${subject.schema}; ${round(3)}`)
   const rows = async () => JSON.stringify((await replica.root.query({ sql: `SELECT COUNT(*),SUM(seq),MAX(id) FROM ${subject.schema}.a_side`, rowsAsArray: true }))[0]).replace(/"/g, '')
   await until('it serves what the server has', async () => (await served(subject)).replace(/"/g, '') === await rows(), 60_000)
   ctx.check('server:a-polled-server-is-followed', true)
@@ -264,9 +267,9 @@ async function asks(subject: Subject, timeout = 30_000) {
 }
 const uuid = (source: Source) => value(source, 'SELECT @@server_uuid')
 /** Tables that are not as they were: every one here is live and whole. A source that cannot be reached is an error of all of them. */
-const notLive = (subject: Subject) => subject.meta(db => db.query("SELECT name,state FROM tables WHERE db_id=? AND (orphaned_at IS NOT NULL OR copy_complete=0 OR state NOT IN ('streaming','error'))").all(subject.id)) as { name: string; state: string }[]
+const notLive = (subject: Subject) => subject.meta(db => db.query("SELECT name,state FROM tables WHERE db_id=? AND (orphaned_at IS NOT NULL OR copy_complete=0 OR state NOT IN ('streaming','polling','error'))").all(subject.id)) as { name: string; state: string }[]
 /** The operator's word that this server is the right one. */
-const confirm = (subject: Subject) => subject.ask('/snapshot', { force: true })
+const confirm = async (subject: Subject) => subject.ask('/snapshot', { force: true, server: (await subject.status()).replication.waiting_for_source?.confirm })
 
 /** The replica never got the last writes the mirror holds: they are gone at the source. Once it has had its time for them, an operator says whether they go here. */
 const lost = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
@@ -309,6 +312,12 @@ const different = (ctx: Context, has: 'rows' | 'no-tables' | 'no-database') => p
     const before = await served(subject)
     await subject.configure({ dsn: subject.directDsn(other) })
     const faults: string[] = []
+    // Before any cycle has asked: whatever is sent now has to ask by itself.
+    if (has !== 'no-database') await subject.api(`${subject.path}/tables/a_side/resync`, 'POST').catch(() => {})
+    for (const [suffix, method, body] of [['/snapshot', 'POST', { force: true }], ['/snapshot', 'POST', { force: true, server: 'another' }], ['/tables/z_tail', 'DELETE', undefined]] as const) {
+      const answer = await subject.api(`${subject.path}${suffix}`, method, body).then(() => 'accepted', String)
+      if (!/409|503/.test(answer) && has !== 'no-database') faults.push(`${method} ${suffix} ${JSON.stringify(body)}: ${answer}`)
+    }
     if (has === 'no-database') {
       // The server refuses the connection itself, so there is nothing to ask it.
       await until('it fails', async () => (await subject.activity()).some(run => run.status === 'error' && /Unknown database|Access denied/.test(run.error ?? '')), 60_000)
@@ -320,7 +329,7 @@ const different = (ctx: Context, has: 'rows' | 'no-tables' | 'no-database') => p
       faults.push(...(await standsStill(subject, 70)).faults)
       await ctx.restart()
       faults.push(...(await standsStill(subject, 10)).faults)
-      for (const [suffix, body] of [['/tables/a_side/resync', undefined], ['/snapshot', { force: false }], ['/mode', { mode: 'polling' }]] as const) {
+      for (const [suffix, body] of [['/tables/a_side/resync', undefined], ['/snapshot', { force: false }]] as const) {
         const answer = await subject.api(`${subject.path}${suffix}`, 'POST', body).then(() => 'accepted', String)
         if (!answer.includes('409')) faults.push(`${suffix}: ${answer}`)
       }
@@ -329,8 +338,9 @@ const different = (ctx: Context, has: 'rows' | 'no-tables' | 'no-database') => p
     }
     if (has !== 'rows') {
       // Even the operator's word retires no table for a server that has none.
-      await confirm(subject).catch(() => {})
-      await until('the forced copy is refused', async () => (await subject.activity()).some(run => run.kind === 'snapshot' && run.status === 'error'), 60_000)
+      const word = await subject.api(`${subject.path}/snapshot`, 'POST', { force: true, server: await uuid(other) }).then(() => 'accepted', String)
+      if (has === 'no-tables' && !(word.includes('409') && word.includes('no tables'))) faults.push(`confirmed without a table: ${word}`)
+      if (has === 'no-database') await until('the forced copy is refused', async () => (await subject.activity()).some(run => run.kind === 'snapshot' && run.status === 'error'), 60_000)
     }
     const now = await served(subject)
     if (now !== before) faults.push(`served ${before}, then ${now}`)
@@ -578,6 +588,136 @@ async function tagged(ctx: Context) {
   } finally { await source.close() }
 }
 
+/** A server with other rows in the tables of the mirror, and logs of its own. */
+async function stranger(subject: Subject, id: number, rows: number, origin: string, args: string[] = [], image?: string, hostname = '') {
+  const other = new Source(false, [`--server-id=${id}`, ...args], image, hostname)
+  await other.start()
+  const connection = await other.connect()
+  try { await connection.query(`CREATE DATABASE ${subject.schema}; USE ${subject.schema}; ${Subject.small('a_side', rows, origin)} ${Subject.small('b_doomed', rows, origin)} ${subject.createSubject(origin)} ${keyless(origin)} ${Subject.small('z_tail', rows, origin)}`) } finally { connection.destroy() }
+  return other
+}
+
+
+
+/**
+ * A copy of everything from a server that was confirmed is cut short, and by
+ * then the address leads to a third one. The word was for the second.
+ */
+const cutShort = (ctx: Context) => pair(ctx, async (subject, primary) => {
+  const second = await stranger(subject, 958, 5, 'second')
+  try {
+    const third = await stranger(subject, 959, 7, 'third')
+    try {
+      // The confirmation holds for the server it was given for, and no other.
+      subject.proxy.leadTo(second.host, second.port)
+      const { confirm: name } = await asks(subject, 60_000)
+      subject.proxy.leadTo(third.host, third.port)
+      const answer = await subject.api(`${subject.path}/snapshot`, 'POST', { force: true, server: name }).then(() => 'accepted', String)
+      ctx.check('server:a-confirmation-is-for-one-server', /409/.test(answer) && !notLive(subject).length, `${answer} ${JSON.stringify(notLive(subject))}`)
+      subject.proxy.leadTo(second.host, second.port)
+      const site = 'snapshot.before_targets'
+      await ctx.restart(site)
+      await subject.ask('/snapshot', { force: true, server: await uuid(second) })
+      await ctx.fired(site)
+      subject.proxy.leadTo(third.host, third.port)
+      await ctx.start()
+      const { message } = await asks(subject, 90_000)
+      await Bun.sleep(10_000)
+      const rows = subject.meta(db => db.query('SELECT COALESCE(SUM(rows_synced),0) AS rows FROM tables WHERE db_id=?').get(subject.id)) as { rows: number }
+      ctx.check('server:a-copy-goes-on-from-its-server-alone', message.includes(await uuid(third)) && message.includes(await uuid(second)) && rows.rows === 0, `${message} ${JSON.stringify(rows)}`)
+      subject.proxy.leadTo(second.host, second.port)
+      await subject.follow(second)
+      const wrong = await exact(subject, 'the-second-is-back', 120_000)
+      await subject.sql(round(3))
+      wrong.push(...await exact(subject, 'after-writes-there'))
+      ctx.check('server:and-then-by-itself', !wrong.length, wrong.join(' || '))
+      await subject.prove()
+    } finally { await third.close() }
+  } finally { await second.close() }
+})
+
+/**
+ * Two servers without a UUID under one host name, port and number, as two
+ * deployments of one manifest have them. The log of the second has the file
+ * and the offset the mirror stands at, and says that it is another.
+ */
+async function sameName(ctx: Context) {
+  const image = 'mariadb:11.4', host = 'mariadb-0'
+  const first = new Source(false, [], image, host)
+  try {
+    await first.start()
+    const subject = new Subject(ctx, 'int', 'cdc', first)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.sql(keyless('seed'))
+      await subject.land()
+      await ctx.restart()
+      await subject.sql(round(1))
+      const wrong = await exact(subject, 'level')
+      const other = await stranger(subject, 953, 90, 'other', [], image, host)
+      try {
+        // Past the offset in the first one's log.
+        await statement(other, 'CREATE DATABASE padding; CREATE TABLE padding.filler(id INT PRIMARY KEY, body LONGBLOB)')
+        for (let n = 0; n < 12; n++) await statement(other, `INSERT INTO padding.filler VALUES(${n},REPEAT('x',1000000))`)
+        const copied = await copies(subject)
+        const before = await served(subject)
+        await subject.configure({ dsn: subject.directDsn(other) })
+        await asks(subject, 60_000)
+        // While a question of the log stands, no table is copied either.
+        const resync = await subject.api(`${subject.path}/tables/a_side/resync`, 'POST').then(() => 'accepted', String)
+        await Bun.sleep(20_000)
+        const { faults } = await standsStill(subject, 5)
+        if (!resync.includes('409')) faults.push(`a copy of one table is ${resync}`)
+        if (await served(subject) !== before) faults.push('serves something else')
+        ctx.check('server:a-log-of-another-leads-to-a-question', !faults.length && !notLive(subject).length && !(await copied()).length, `${faults.join(', ')} ${JSON.stringify(notLive(subject))}`)
+        await subject.configure({ dsn: subject.directDsn(first) })
+        await subject.sql(round(2))
+        wrong.push(...await exact(subject, 'the-connection-is-put-right'))
+        await subject.configure({ dsn: subject.directDsn(other) })
+        await asks(subject, 60_000)
+        await subject.follow(other)
+        await confirm(subject)
+        wrong.push(...await exact(subject, 'confirmed', 120_000))
+        ctx.check('server:and-follows-what-is-confirmed', !wrong.length, wrong.join(' || '))
+        await subject.prove()
+      } finally { await other.close() }
+    })
+  } finally { await first.close() }
+}
+
+/**
+ * A table was just copied, so its copy is ahead of the stream, and the
+ * address leads elsewhere before the stream has passed it. What that server
+ * says of its log is no reason to give the table up.
+ */
+const fenced = (ctx: Context) => pair(ctx, async (subject, primary) => {
+  const other = await stranger(subject, 960, 4, 'other')
+  try {
+    let open = () => {}
+    subject.proxy.streamPace = 1 << 30
+    subject.proxy.streamGate = new Promise<void>(resolve => { open = resolve })
+    await ctx.restart()
+    await until('the stream waits', async () => subject.proxy.heldStreams > 0, 30_000)
+    await subject.sql(round(2))
+    await subject.ask('/tables/a_side/resync')
+    await until('the copy landed', async () => (await subject.activity()).some(run => run.kind === 'resnapshot' && run.status === 'completed'), 60_000)
+    const before = await served(subject)
+    subject.proxy.leadTo(other.host, other.port)
+    subject.proxy.streamGate = undefined
+    open()
+    await asks(subject, 60_000)
+    const { faults } = await standsStill(subject, 15)
+    if (await served(subject) !== before) faults.push('serves something else')
+    ctx.check('server:a-fence-is-kept-until-the-server-is-known', !faults.length && !notLive(subject).length, `${faults.join(', ')} ${JSON.stringify(notLive(subject))}`)
+    const copied = await copies(subject)
+    subject.proxy.leadTo(primary.host, primary.port)
+    const wrong = await exact(subject, 'its-own-again')
+    const again = await copied()
+    ctx.check('server:and-nothing-is-copied-for-it', !wrong.length && !again.length, [...wrong, ...again].join(' || '))
+    await subject.prove()
+  } finally { await other.close() }
+})
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -590,6 +730,9 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-different-no-tables', area: 'operator', long: true, promise, run: ctx => different(ctx, 'no-tables') },
   { slug: 'server-different-no-database', area: 'operator', promise, run: ctx => different(ctx, 'no-database') },
   { slug: 'server-emptied', area: 'operator', promise, run: emptied },
+  { slug: 'server-copy-cut-short', area: 'operator', long: true, promise, run: cutShort },
+  { slug: 'server-same-name', area: 'operator', long: true, promise, run: sameName },
+  { slug: 'server-fence-kept', area: 'operator', promise, run: fenced },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },

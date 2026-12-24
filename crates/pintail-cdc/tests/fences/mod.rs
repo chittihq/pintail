@@ -1044,7 +1044,7 @@ impl Mirror {
     /// A forced full copy into the database.
     async fn copy_everything_again(&self) {
         self.metadata()
-            .begin_resnapshot(DATABASE_ID, NOW)
+            .begin_resnapshot(DATABASE_ID, None, NOW)
             .expect("begin the copy");
         self.copy_everything().await;
     }
@@ -1288,7 +1288,7 @@ impl Mirror {
     async fn copy_everything_while(&self, report: &ProbeReport, sql: String) {
         self.store_probe(report);
         self.metadata()
-            .begin_resnapshot(DATABASE_ID, NOW)
+            .begin_resnapshot(DATABASE_ID, None, NOW)
             .expect("begin the copy");
         let once = std::sync::Mutex::new(Some(sql));
         let container = self.mysql.name.clone();
@@ -2709,13 +2709,12 @@ async fn a_followed_name_stays_followed_when_a_table_is_renamed_in() {
     }
 }
 
-/// A database that is polled still has the position its stream had reached.
-/// What the source lacks of that keeps no table from being copied: nothing
-/// but a poll of some table would ever change the position, and where every
-/// table waits for its copy there is none to poll.
+/// A switch to polling answers no question about the source: its tables
+/// would replace the rows here as surely as a copy. The server an operator
+/// names is the one from then on, and no other is.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn a_polled_database_is_copied_from_whatever_its_source_has_executed() {
+async fn a_switch_to_polling_does_not_answer_for_the_source() {
     let mirror = Mirror::of("CREATE TABLE t (id INT PRIMARY KEY);").await;
     let metadata = mirror.metadata();
     let set = format!(
@@ -2725,16 +2724,32 @@ async fn a_polled_database_is_copied_from_whatever_its_source_has_executed() {
     metadata
         .upsert_snapshot_checkpoint(DATABASE_ID, "gtid", Some(&set), None, None, NOW)
         .expect("ahead of the source");
-    let behind = || async {
-        pintail_cdc::source_is_behind(&mirror.pool, &mirror.metadata_path, DATABASE_ID)
-            .await
-            .expect("asked")
+    let admit = async |confirmed: Option<&'static str>| {
+        let (pool, path) = (&mirror.pool, &mirror.metadata_path);
+        pintail_cdc::admit(pool, path, DATABASE_ID, "app", confirmed).await
     };
-    assert!(behind().await.is_some_and(|why| why.contains("lacks 9")));
-    metadata
-        .set_database_mode(DATABASE_ID, "polling", NOW)
-        .expect("polled");
-    assert_eq!(behind().await, None);
+    for mode in ["cdc", "polling"] {
+        metadata
+            .set_database_mode(DATABASE_ID, mode, NOW)
+            .expect("the mode");
+        let Ok(pintail_cdc::Admission::Stands(wait)) = admit(None).await else {
+            panic!("{mode}: it lacks nine transactions");
+        };
+        assert_eq!(wait.missing, 9, "{mode}: {wait}");
+    }
+    let refused = admit(Some("another")).await.expect_err("not that one");
+    assert!(
+        matches!(refused, CdcError::NotConfirmed { .. }),
+        "{refused}"
+    );
+    let uuid = mirror.source("SELECT @@server_uuid").trim().to_owned();
+    let uuid: &'static str = Box::leak(uuid.into_boxed_str());
+    let Ok(pintail_cdc::Admission::Passes(source)) = admit(Some(uuid)).await else {
+        panic!("the operator called it the right one");
+    };
+    assert_eq!(source.server(), Some(uuid));
+    let again = source.pool().get_conn().await;
+    drop(again.expect("it leads to that server"));
 }
 
 /// A table that is called `Report` here and `report` at a source with one

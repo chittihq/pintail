@@ -181,7 +181,7 @@ fn begin_resnapshot_clears_the_old_handoff_and_chunk_journal() {
         .expect("mark source");
 
     store
-        .begin_resnapshot("source", "2026-07-30T02:00:00Z")
+        .begin_resnapshot("source", None, "2026-07-30T02:00:00Z")
         .expect("begin fresh snapshot");
     assert!(
         store

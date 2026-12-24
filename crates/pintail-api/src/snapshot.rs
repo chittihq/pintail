@@ -30,9 +30,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ApiState, audit,
     auth::AuthPrincipal,
-    controls::CopyFailure,
+    controls::{CopyFailure, Unbegun},
     error::ApiError,
     events::ApiEvent,
+    source::NoSource,
     state::{JobClaim, Preempt, panic_point, run_job, spawn_job},
 };
 
@@ -166,6 +167,11 @@ const HANDOFF_BUDGET: Duration = Duration::from_secs(30);
 pub(crate) struct SnapshotRequest {
     #[serde(default)]
     force: bool,
+    /// What the server that is the right one calls itself, as the status
+    /// shows it. A copy from a server that is not known to be the one this
+    /// mirror is of begins with this word alone, and from no other.
+    #[serde(default)]
+    server: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -219,14 +225,16 @@ pub(crate) async fn start(
     principal.require_operator()?;
     principal.authorize_database(&database_id)?;
     crate::databases::load_database(&state, &principal, &database_id)?;
-    let force = payload.is_some_and(|Json(request)| request.force);
-    let run_id = begin_operator_snapshot(&state, &database_id, force).await?;
+    let (force, server) = payload
+        .map(|Json(request)| (request.force, request.server.filter(|_| request.force)))
+        .unwrap_or_default();
+    let run_id = begin_operator_snapshot(&state, &database_id, force, server.clone()).await?;
     audit::record(
         &state,
         &principal,
         "snapshot.start",
         Some(("database", &database_id)),
-        Some(serde_json::json!({"force": force})),
+        Some(serde_json::json!({"force": force, "server": server})),
     );
     Ok((
         StatusCode::ACCEPTED,
@@ -286,7 +294,7 @@ pub(crate) async fn reset(
         None,
     );
     claim.relabel("a full snapshot");
-    let run_id = start_snapshot_holding(&state, &database_id, true, claim)?;
+    let run_id = start_snapshot_holding(&state, &database_id, true, None, claim)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(AcceptedSnapshot {
@@ -378,7 +386,7 @@ pub(crate) fn resume_owed_copy(state: &ApiState, database: &DatabaseRecord) -> b
             "the full copy that did not finish",
         )
     };
-    match start_snapshot_holding(state, &database.id, true, claim) {
+    match start_snapshot_holding(state, &database.id, true, None, claim) {
         Ok(run_id) => state.publish(ApiEvent::database(
             resumed,
             &database.id,
@@ -405,7 +413,7 @@ pub(crate) fn begin_snapshot_job(
         state.require_current_source(database_id, "a copy of the missing tables")?;
     }
     let claim = state.acquire_automatic_job(database_id, "a full snapshot")?;
-    start_snapshot_holding(state, database_id, force, claim)
+    start_snapshot_holding(state, database_id, force, None, claim)
 }
 
 /// Starts a snapshot an operator asked for, behind at most the replication
@@ -414,16 +422,33 @@ pub(crate) async fn begin_operator_snapshot(
     state: &ApiState,
     database_id: &str,
     force: bool,
+    server: Option<String>,
 ) -> Result<String, ApiError> {
     state.require_replicated(database_id, "a snapshot")?;
-    if !force {
+    if force {
+        // The copy asks again, before it changes anything. Asked here as
+        // well, the refusal and what it takes reach whoever sent this.
+        let database = state
+            .metadata()?
+            .database(database_id)
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::not_found("database does not exist"))?;
+        match state.admitted_source(&database, server.as_deref()).await {
+            Ok(source) => {
+                let _ = source.disconnect().await;
+            }
+            // It may answer by the time the copy begins, or else that says so.
+            Err(NoSource::Failed(_)) => {}
+            Err(refused) => return Err(refused.refuses("a full snapshot")),
+        }
+    } else {
         state.require_current_source(database_id, "a copy of the missing tables")?;
     }
     let claim = state
         .acquire_operator_job(database_id, "a full snapshot", Preempt::Yield)
         .await?;
     forget_failed_copies(database_id);
-    start_snapshot_holding(state, database_id, force, claim)
+    start_snapshot_holding(state, database_id, force, server, claim)
 }
 
 /// Journals a snapshot run and detaches the worker, which holds the job slot
@@ -432,6 +457,7 @@ fn start_snapshot_holding(
     state: &ApiState,
     database_id: &str,
     force: bool,
+    server: Option<String>,
     claim: JobClaim,
 ) -> Result<String, ApiError> {
     let run_id = crate::state::random_identifier("run_", 16);
@@ -464,7 +490,8 @@ fn start_snapshot_holding(
     if let Err((error, _claim)) = spawn_job("snapshot", claim, move |claim| {
         let started = Instant::now();
         let copy = crate::controls::copied_as_it_is_by_now(&job_database_id, async || {
-            run_snapshot_job(&job_state, &job_database_id, &job_run_id, force).await
+            let server = server.as_deref();
+            run_snapshot_job(&job_state, &job_database_id, &job_run_id, force, server).await
         });
         let outcome = run_job(snapshot_runtime(), claim.signal().until_cancelled(copy))
             .unwrap_or_else(|error| Some(Err(error.into())));
@@ -563,6 +590,24 @@ pub(crate) fn finish_snapshot_job(
                 database_id,
                 format!("{mode} handoff is ready"),
             ));
+        }
+        // The guard did not let it begin: everything is as it was.
+        Some(Err(CopyFailure {
+            message: error,
+            unbegun: Some(Unbegun::Refused),
+            ..
+        })) => {
+            if let Ok(metadata) = state.metadata() {
+                let _ = metadata.finish_sync_run(run_id, "error", 0, 0, elapsed_ms, Some(&error));
+                // One that a restart had cut short is owed still.
+                if metadata.database(database_id).is_ok_and(|database| {
+                    database.is_some_and(|database| database.state == "snapshotting")
+                }) {
+                    let _ = leave_unfinished(&metadata, database_id, &error);
+                }
+            }
+            full_copy_failed(database_id);
+            state.publish(ApiEvent::database("snapshot.refused", database_id, error));
         }
         Some(Err(CopyFailure {
             message: error,
@@ -770,6 +815,7 @@ async fn run_snapshot_job(
     database_id: &str,
     run_id: &str,
     force: bool,
+    server: Option<&str>,
 ) -> SnapshotOutcome {
     panic_point("snapshot", database_id);
     let mut metadata = state.metadata().map_err(display)?;
@@ -777,19 +823,14 @@ async fn run_snapshot_job(
         .database(database_id)
         .map_err(display)?
         .ok_or_else(|| "database does not exist".to_owned())?;
-    let dsn = state
-        .decrypt_dsn(&database.encrypted_dsn)
-        .map_err(display)?;
-    let pool = crate::dsn::source_pool(&dsn).await?;
+    let source = state.admitted_source(&database, server).await?;
+    let pool = source.pool().clone();
     // A database that already handed off to replication keeps its copied
     // tables live. Without `force`, a snapshot here copies only the tables
     // whose copy never reached its end - a restart's leftovers - and any
     // table the source added since; walking the complete ones re-read the
     // whole source and turned them all pending while it did.
     let handed_off = !force && has_handed_off(&metadata, &database).map_err(display)?;
-    if handed_off {
-        crate::controls::refuse_older_source(state, database_id, &pool).await?;
-    }
     // A full snapshot can run MID-STREAM, so the stored probe can be older
     // than the source: a table created since it was taken is absent from it.
     // Snapshotting the stale list and then handing the stream a position
@@ -809,6 +850,7 @@ async fn run_snapshot_job(
             message: display(&error),
             source_unavailable: error.source_unavailable(),
             changed: false,
+            ..CopyFailure::default()
         })?;
     let probe = begun.found(report);
     if !handed_off {
@@ -878,7 +920,7 @@ async fn run_snapshot_job(
     let mut targets = Vec::with_capacity(sources.len());
     if !handed_off {
         metadata
-            .begin_resnapshot(database_id, &Utc::now().to_rfc3339())
+            .begin_resnapshot(database_id, source.server(), &Utc::now().to_rfc3339())
             .map_err(display)?;
         crate::supervisor::drop_cascade_plan(database_id);
     }

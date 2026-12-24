@@ -25,9 +25,11 @@ const ROTATE_EVENT: u8 = 0x04;
 const FORMAT_DESCRIPTION_EVENT: u8 = 0x0f;
 mod fence;
 mod gtid;
+mod guard;
+pub use guard::{Admission, Source, admit};
 mod head;
 mod lineage;
-pub use lineage::{SourceWait, source_is_behind};
+pub use lineage::{Doubt, SourceWait};
 mod inventory;
 use inventory::edit_stored_probe;
 pub use inventory::{
@@ -481,6 +483,17 @@ pub enum CdcError {
         /// Server explanation, normally error 1236.
         reason: String,
     },
+    /// Another server answers than the one an operator confirmed.
+    #[error(
+        "server {confirmed} was confirmed as the source, and server {answers} answers now: \
+         nothing was changed"
+    )]
+    NotConfirmed {
+        /// What the confirmed one calls itself.
+        confirmed: String,
+        /// What the one that answers does.
+        answers: String,
+    },
     /// `SQLite` control-plane failure.
     #[error("CDC metadata failed: {0}")]
     Metadata(#[from] anyhow::Error),
@@ -680,15 +693,7 @@ async fn run_cdc_inner(
             "cdc schema marks dropped db={database_id}: the stream moved without them"
         );
     }
-    mark_table_defaults(
-        pool,
-        &metadata,
-        database_id,
-        report,
-        &targets,
-        &blocked_targets,
-    )
-    .await?;
+    let mut defaults_marked = false;
     let checkpoint = metadata
         .snapshot_checkpoint(database_id)?
         .ok_or_else(|| CdcError::InvalidCheckpoint("snapshot position is absent".to_owned()))?;
@@ -866,23 +871,6 @@ async fn run_cdc_inner(
             [marks(CopyMark::Holds)?, marks(CopyMark::ReadTo)?]
         };
         drop_defaults_behind_copies(&metadata, database_id, &targets, &snapshot_fences)?;
-        if !(snapshot_fences.is_empty() && read_to.is_empty()) {
-            let end = source_log_end(pool, database_id, options.stream_stall, &position).await;
-            for (mark, marks) in [
-                (CopyMark::Holds, &mut snapshot_fences),
-                (CopyMark::ReadTo, &mut read_to),
-            ] {
-                recopy_where_the_fence_is_lost(
-                    &metadata,
-                    database_id,
-                    &targets,
-                    mark,
-                    marks,
-                    &mut blocked_targets,
-                    |fence| fence.lost(position.kind, end.as_ref()),
-                )?;
-            }
-        }
         // A full copy above may have left tables behind, flagged.
         blocked_targets.extend(
             metadata
@@ -962,6 +950,42 @@ async fn run_cdc_inner(
                 )?;
             };
         }
+        // What a table's copy holds is measured against the source's log,
+        // once that is known to be this mirror's.
+        let end_at_open;
+        // Where a statement of the log is looked up: at the server that sent it.
+        let source;
+        macro_rules! settle_fences {
+            () => {
+                if !std::mem::replace(&mut defaults_marked, true) {
+                    mark_table_defaults(
+                        source.pool(),
+                        &metadata,
+                        database_id,
+                        report,
+                        &targets,
+                        &blocked_targets,
+                    )
+                    .await?;
+                }
+                if !(snapshot_fences.is_empty() && read_to.is_empty()) {
+                    for (mark, marks) in [
+                        (CopyMark::Holds, &mut snapshot_fences),
+                        (CopyMark::ReadTo, &mut read_to),
+                    ] {
+                        recopy_where_the_fence_is_lost(
+                            &metadata,
+                            database_id,
+                            &targets,
+                            mark,
+                            marks,
+                            &mut blocked_targets,
+                            |fence| fence.lost(position.kind, end_at_open.as_ref()),
+                        )?;
+                    }
+                }
+            };
+        }
         // A source that accepts the connection and then answers nothing would
         // hold the open for good; past the stall bound it is a connection
         // failure like any other.
@@ -970,10 +994,11 @@ async fn run_cdc_inner(
             open_stream(
                 pool,
                 &metadata,
-                database_id,
+                (database_id, &report.database),
                 &position,
                 server_id,
                 options.blocking || follow_until.is_some(),
+                !(snapshot_fences.is_empty() && read_to.is_empty()),
             ),
         )
         .await
@@ -992,7 +1017,9 @@ async fn run_cdc_inner(
         });
         let mut stream = match opened {
             Ok(None) => stand_still!(),
-            Ok(Some((stream, server))) => {
+            Ok(Some((stream, server, end, from))) => {
+                source = from;
+                end_at_open = end;
                 stream_server = server.name;
                 stream_server_id = server.id;
                 stream_called = server.called;
@@ -1044,6 +1071,7 @@ async fn run_cdc_inner(
         let mirrored = Database::new(&report.database, server_names);
         let mut stream_error = None;
         let mut other_log = None;
+        let mut log_known = false;
         // MariaDB writes end_log_pos 0 on every event inside a transaction -
         // table maps and row events included - so those events take the last
         // real position read, which is the transaction's own GTID event. The
@@ -1997,7 +2025,7 @@ async fn run_cdc_inner(
                         // catalogue read, more than the stream's own state.
                         let before = target_indexes.clone();
                         Box::pin(apply_ddl_actions(
-                            pool,
+                            source.pool(),
                             metadata_path,
                             database_id,
                             report,
@@ -2049,23 +2077,25 @@ async fn run_cdc_inner(
                 // or tests. A checkpoint at 127 replays the whole binlog, and
                 // on an append-keyed table that duplicates every row.
                 EventData::FormatDescriptionEvent(_) => {
-                    let mut recognized = true;
-                    if matches!(position.kind, PositionKind::FilePosition) {
-                        let head = lineage::LogHead {
-                            file: position.file.clone(),
-                            begun: event.header().timestamp(),
-                            server: event.header().server_id(),
-                            sent_by: stream_server.clone(),
-                        };
-                        recognized = head.tells();
-                        if let Some(reason) = lineage::log_opened(&metadata, database_id, head)? {
-                            flush!();
-                            other_log = Some(CdcError::NeedsResync { reason });
-                            break;
-                        }
+                    let head = lineage::LogHead {
+                        file: position.file.clone(),
+                        begun: event.header().timestamp(),
+                        server: event.header().server_id(),
+                        sent_by: stream_server.clone(),
+                    };
+                    let tells = head.tells();
+                    if position.gtid_set.is_none()
+                        && let Some(why) = lineage::log_opened(&metadata, database_id, head)?
+                    {
+                        other_log = Some(why);
+                        break;
                     }
-                    if recognized {
-                        lineage::goes_on(&metadata, database_id, stream_called.as_deref())?;
+                    if tells || position.gtid_set.is_some() {
+                        guard::passed(&metadata, database_id, stream_called.as_deref())?;
+                    }
+                    // Only now is it known whose log this is.
+                    if !std::mem::replace(&mut log_known, true) {
+                        settle_fences!();
                     }
                 }
                 _ => {
@@ -2098,12 +2128,24 @@ async fn run_cdc_inner(
         // However the stream ended, the transactions it closed are stored
         // before anything rebuilds the position from the checkpoint.
         flush!();
-        if let Some(error) = other_log {
+        if let Some(why) = other_log {
+            guard::doubt_by_log(&metadata, database_id, stream_called.as_deref(), why)?;
             drop(stream);
-            position = recover!(error);
-            pending = PendingTransaction::default();
-            reconnect_attempts = 0;
-            continue;
+            stand_still!();
+        }
+        if !log_known
+            && matches!(position.kind, PositionKind::FilePosition)
+            && let Some(MysqlError::Server(error)) = &stream_error
+            && error.code == 1236
+        {
+            // It has a file of that name, which cannot be read from there.
+            let why = format!(
+                "its log cannot be read at {}:{}: {error}",
+                position.file, position.pos
+            );
+            guard::doubt_by_log(&metadata, database_id, stream_called.as_deref(), why)?;
+            drop(stream);
+            stand_still!();
         }
         if let Some(error) = stream_error {
             let lost_at = std::time::Instant::now();
@@ -2204,16 +2246,17 @@ impl AutoResnapshotContext<'_> {
     ) -> Result<Option<StreamPosition>, CdcError> {
         let metadata = &MetaStore::open(self.metadata_path)?;
         // Before anything is marked, emptied or retired.
-        if !lineage::may_be_copied_from(
+        let admission = admit(
             self.pool,
-            metadata,
+            self.metadata_path,
             self.database_id,
             &self.report.database,
+            None,
         )
-        .await?
-        {
+        .await?;
+        let Admission::Passes(source) = admission else {
             return Ok(None);
-        }
+        };
         metadata.mark_database_needs_resync(self.database_id, &error.to_string())?;
         if !self.enabled || *attempted {
             return Err(error);
@@ -2239,7 +2282,7 @@ impl AutoResnapshotContext<'_> {
         let owned_targets = std::mem::take(targets);
         let gone;
         (*targets, gone) = resnapshot_targets(
-            self.pool,
+            &source,
             self.metadata_path,
             self.database_id,
             self.report,
@@ -2353,13 +2396,14 @@ fn take_the_sources_spelling(
 /// has: those are retired and keep their rows.
 #[allow(clippy::too_many_lines)] // linear probe, reset, and copy sequence
 async fn resnapshot_targets(
-    pool: &Pool,
+    source: &Source,
     metadata_path: &Path,
     database_id: &str,
     report: &ProbeReport,
     targets: Vec<CdcTarget>,
     snapshot_options: SnapshotOptions,
 ) -> Result<(Vec<CdcTarget>, BTreeSet<usize>), CdcError> {
+    let pool = source.pool();
     let order = targets
         .iter()
         .enumerate()
@@ -2390,7 +2434,7 @@ async fn resnapshot_targets(
     store_recopys_probe(&metadata, database_id, &retired, &probed)?;
     // Before a store is emptied: from here on no table reads as whole, and a
     // database that was paused meanwhile keeps all of its rows.
-    metadata.begin_resnapshot(database_id, &Utc::now().to_rfc3339())?;
+    metadata.begin_resnapshot(database_id, source.server(), &Utc::now().to_rfc3339())?;
     let mut snapshot_targets = Vec::with_capacity(targets.len());
     for mut target in targets {
         if let Some(fresh) = find_source_table(refreshed, mirrored, &target.source.name) {
@@ -4381,7 +4425,7 @@ async fn connection_identity(connection: &mut mysql_async::Conn) -> Option<Strin
 }
 
 /// The server a connection reached.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct SourceServer {
     /// As [`connection_identity`] gives it.
     name: Option<String>,
@@ -5462,43 +5506,34 @@ async fn log_end_on(connection: &mut mysql_async::Conn) -> Option<SourceLogEnd> 
     None
 }
 
+/// A stream, the server that sends it, where its log ended before that, and
+/// the way to ask that server more.
+type OpenedStream = (BinlogStream, SourceServer, Option<SourceLogEnd>, Source);
+
+/// Opens the log at `position` on a server that passes the guard; `None`
+/// where it does not. With `end`, says where that log ends.
 async fn open_stream(
     pool: &Pool,
     metadata: &MetaStore,
-    database_id: &str,
+    (database_id, database): (&str, &str),
     position: &StreamPosition,
     server_id: u32,
     blocking: bool,
-) -> Result<Option<(BinlogStream, SourceServer)>, CdcError> {
+    end: bool,
+) -> Result<Option<OpenedStream>, CdcError> {
     let mut connection = pool.get_conn().await?;
     // The server this stream reads, asked on its own connection before the
     // dump starts: an end a mark carries counts only against it.
     // The server's number as well: the dump's first event carries the number
     // of the server that sends it, which may be another behind a proxy.
-    let server = server_identity(&mut connection).await;
-    if matches!(position.kind, PositionKind::FilePosition) {
-        let by_whom = lineage::Served::by(metadata, database_id, &server)?;
-        if by_whom == lineage::Served::ByAnother {
-            lineage::other_name(metadata, database_id, &server)?;
-            return Ok(None);
-        }
-        let logs = connection
-            .query::<mysql_async::Row, _>("SHOW BINARY LOGS")
-            .await?;
-        let available_size = logs.iter().find_map(|row| {
-            let file = row.get::<String, _>(0)?;
-            file.eq_ignore_ascii_case(&position.file)
-                .then(|| row.get::<u64, _>(1))
-                .flatten()
-        });
-        let retained = available_size.is_some_and(|size| position.pos <= size);
-        // Where the log can be read, it tells a server that was only moved
-        // from another one.
-        if by_whom == lineage::Served::PerhapsByAnother && !retained {
-            lineage::other_name(metadata, database_id, &server)?;
-            return Ok(None);
-        }
-        if !retained {
+    let known = guard::Known::of(metadata, database_id)?;
+    let purpose = guard::Purpose::Stream;
+    let (said, answer) = guard::ask(&mut connection, &known, database, purpose).await?;
+    guard::note(metadata, database_id, &known, &said, &answer)?;
+    match answer {
+        guard::Answer::Stands(_) => return Ok(None),
+        guard::Answer::Passes { retained: true } => {}
+        guard::Answer::Passes { retained: false } => {
             let reason = format!(
                 "binlog checkpoint {}:{} is no longer retained by the source",
                 position.file, position.pos
@@ -5506,25 +5541,20 @@ async fn open_stream(
             return Err(CdcError::NeedsResync { reason });
         }
     }
+    let end = if end {
+        log_end_on(&mut connection)
+            .await
+            .map(|end| end.seen_from(position))
+    } else {
+        None
+    };
+    let source = guard::bound(connection.opts(), said.server.called.clone());
     let request = position.request(server_id, blocking)?;
-    if let Some(applied) = &position.gtid_set
-        && !lineage::holds_history(
-            &mut connection,
-            metadata,
-            database_id,
-            &server,
-            applied,
-            position.without_effect.as_ref(),
-        )
-        .await?
-    {
-        return Ok(None);
-    }
     let stream = connection
         .get_binlog_stream(request)
         .await
         .map_err(CdcError::Mysql)?;
-    Ok(Some((stream, server)))
+    Ok(Some((stream, said.server, end, source)))
 }
 
 async fn reconnect_from_checkpoint(

@@ -1,35 +1,31 @@
-//! Whether the server that answers for the source is one the mirror's
-//! position belongs to.
+//! What is kept of a server whose transactions or log this mirror has read,
+//! and of the wait for one that lacks some of it.
 //!
 //! An address can come to lead to another server: its DSN was changed, a
-//! replica was promoted, a proxy moved. A replica of the same data is as good
-//! as the server before it, and nothing is copied again. A server that never
-//! had what the mirror holds is another source, and everything is.
+//! replica was promoted, a proxy moved. Where transactions have names a
+//! server is told by them: one that executed every transaction the mirror
+//! applied holds their data, as far as any replica of it could tell. A
+//! position by file and offset is one server's own. No other server can say
+//! where in its log that place would be, so there the log itself is
+//! recognised, by when its files were begun.
 //!
-//! Where transactions have names the two are told apart by them: a server
-//! that executed every transaction the mirror applied holds their data, as
-//! far as any replica of it could tell. One that lacks some may still get
-//! them, and nothing is read from it until it has: its rows would be another
-//! server's, or older than the ones here. A position by file and offset is
-//! one server's own. No other server can say where in its log that place
-//! would be, so there the log itself is recognised, by when its files were
-//! begun.
+//! What follows for the mirror is decided in one place: see [`crate::guard`].
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use mysql_async::{Conn, Pool, Row, prelude::Queryable as _};
+use mysql_async::{Conn, Row, prelude::Queryable as _};
 use pintail_meta::{MetaStore, SourceMark};
 use serde::{Deserialize, Serialize};
 
-use crate::{CdcError, SourceServer, gtid::MysqlGtidSet};
+use crate::{CdcError, gtid::MysqlGtidSet};
 
 /// How long a server may lack transactions the mirror holds, without getting
-/// any of them, before it is taken to have lost them.
-const LOST_AFTER: Duration = Duration::from_mins(1);
+/// any of them, before an operator is asked.
+pub(crate) const LOST_AFTER: Duration = Duration::from_mins(1);
 /// The same for a server that is set up to apply another one's log, whether
 /// or not it does so at the moment.
-const LOST_BY_A_REPLICA_AFTER: Duration = Duration::from_hours(1);
+pub(crate) const LOST_BY_A_REPLICA_AFTER: Duration = Duration::from_hours(1);
 /// The most that passes between two looks and counts as waited: the time the
 /// mirror was not running, or could not ask, says nothing of the server.
 const LOOK_COUNTS: Duration = Duration::from_secs(15);
@@ -37,8 +33,8 @@ const LOOK_COUNTS: Duration = Duration::from_secs(15);
 /// the position it would resume from.
 const HEADS: usize = 4;
 
-/// A mirror that reads nothing because its source lacks transactions it has
-/// applied, or is not the server it was read from.
+/// A mirror that takes nothing from the server that answers, as it lacks
+/// transactions applied here or is not the server this mirror is of.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SourceWait {
     /// What the server calls itself.
@@ -46,20 +42,25 @@ pub struct SourceWait {
     /// The server, or servers, that what is here came from.
     #[serde(default)]
     pub read_from: Option<String>,
-    /// When it was first seen to lack any.
+    /// Since when.
     pub since: DateTime<Utc>,
-    /// How many it lacks.
+    /// How many transactions it lacks, where that is why.
     pub missing: u64,
     /// Whether it holds them back for a semi-synchronous replica, for which
     /// it waits as long as it is set up to.
     pub acknowledging: bool,
-    /// When it is taken to have lost them, unless it gets one before.
-    /// `None` where it is waited for without end.
+    /// When an operator is asked, unless it gets one before. `None` where it
+    /// is waited for without end.
     pub lost_in: Option<Duration>,
-    /// What only an operator can settle. Nothing is copied from the server
-    /// before that.
+    /// What only an operator can settle.
     #[serde(default)]
     pub doubt: Option<Doubt>,
+    /// The position it is of. At another one it says nothing.
+    #[serde(default)]
+    pub(crate) at: String,
+    /// The log told this to a stream that had opened it.
+    #[serde(default)]
+    pub(crate) by_log: bool,
     /// When it was last asked.
     looked: DateTime<Utc>,
     /// How long it has got none of them, as far as it was asked.
@@ -69,13 +70,15 @@ pub struct SourceWait {
 }
 
 /// Why everything here would be replaced by what a server has that may not be
-/// the right one: an operator says so, with a forced snapshot, or puts the
-/// connection right.
+/// the right one, or not what it was.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Doubt {
     /// It is another server than the one this mirror was read from, as this
     /// says.
     AnotherServer(String),
+    /// It is the server this mirror was read from, by its name, and does not
+    /// have the history it had, as this says.
+    StartedOver(String),
     /// It shares a history with the mirror, lacks a part of it, and got none
     /// of that in the time it was given.
     Lost,
@@ -90,15 +93,52 @@ impl SourceWait {
     ///
     /// Returns an error when the control plane cannot be read.
     pub fn of(metadata: &MetaStore, database_id: &str) -> anyhow::Result<Option<Self>> {
-        // One an earlier release wrote says less, and is written anew.
         Ok(metadata
-            .source_mark(SourceMark::LacksSince, database_id)?
+            .source_wait(database_id)?
             .and_then(|stored| serde_json::from_str(&stored).ok()))
+    }
+
+    /// What an operator calls the server by to say that it is the right one.
+    /// `None` where that would not help: a server without tables is taken
+    /// over by a reset alone.
+    #[must_use]
+    pub fn confirmed_by(&self) -> Option<&str> {
+        (self.doubt != Some(Doubt::NoTables)).then_some(self.server.as_str())
+    }
+
+    /// The wait for an operator, at `now`, after what was `known`.
+    pub(crate) fn in_doubt(
+        known: Option<&Self>,
+        server: &str,
+        read_from: Option<String>,
+        doubt: Doubt,
+        at: &str,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            server: server.to_owned(),
+            read_from,
+            since: known.map_or(now, |known| known.since),
+            missing: 0,
+            acknowledging: false,
+            lost_in: None,
+            doubt: Some(doubt),
+            at: at.to_owned(),
+            by_log: false,
+            looked: now,
+            waited: Duration::ZERO,
+            fewest: u64::MAX,
+        }
+    }
+
+    /// The server was asked again, and nothing about it is new.
+    pub(crate) fn seen(&mut self, now: DateTime<Utc>) {
+        self.looked = now;
     }
 
     /// The wait after another look, at `now`, at a server that lacks
     /// `missing`.
-    fn go_on(
+    pub(crate) fn go_on(
         known: Option<Self>,
         server: &str,
         missing: u64,
@@ -114,6 +154,8 @@ impl SourceWait {
             acknowledging,
             lost_in: None,
             doubt: None,
+            at: String::new(),
+            by_log: false,
             looked: now,
             waited: Duration::ZERO,
             fewest: missing,
@@ -128,6 +170,7 @@ impl SourceWait {
         server.clone_into(&mut wait.server);
         wait.missing = missing;
         wait.acknowledging = acknowledging;
+        wait.by_log = false;
         wait.looked = now;
         wait.lost_in = (!acknowledging).then(|| patience.saturating_sub(wait.waited));
         // Its time is over. What it lacks is gone, or it is the wrong one.
@@ -138,6 +181,8 @@ impl SourceWait {
 
 impl std::fmt::Display for SourceWait {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const WRONG_ADDRESS: &str = "If the connection leads to the wrong server, correct it, \
+                                     and replication goes on by itself. ";
         let since = self.since.format("%Y-%m-%d %H:%M:%S UTC");
         let (server, missing) = (&self.server, self.missing);
         let here = self.read_from.as_deref().unwrap_or("unknown");
@@ -160,14 +205,27 @@ impl std::fmt::Display for SourceWait {
                     in_words(self.lost_in.unwrap_or_default())
                 )?;
             }
-            return formatter
-                .write_str("To copy everything from this server now, start a forced snapshot.");
+            return write!(
+                formatter,
+                "To copy everything from this server now, start a forced snapshot that names \
+                 {server} as the server."
+            );
         };
         match doubt {
+            Doubt::AnotherServer(why) if here == server.as_str() => write!(
+                formatter,
+                "this is a different server, though it calls itself {server} as the one does that \
+                 this mirror was read from: {why}. "
+            )?,
             Doubt::AnotherServer(why) => write!(
                 formatter,
                 "this is a different server. What is here was read from server {here}, and \
                  server {server} answers now: {why}. "
+            )?,
+            Doubt::StartedOver(why) => write!(
+                formatter,
+                "server {server} is the one this mirror was read from, but its history is not \
+                 the one it had: {why}. It was reset, or restored from a backup. "
             )?,
             Doubt::Lost => write!(
                 formatter,
@@ -183,11 +241,27 @@ impl std::fmt::Display for SourceWait {
         write!(
             formatter,
             "Nothing is read from it since {since}, and nothing here is replaced: queries are \
-             answered from the rows this mirror has. If the connection leads to the wrong \
-             server, correct it, and replication goes on by itself. If it is the right one, \
-             confirm that with a forced snapshot, which replaces every table here with what \
-             this server has."
-        )
+             answered from the rows this mirror has. "
+        )?;
+        match doubt {
+            Doubt::StartedOver(_) => write!(
+                formatter,
+                "To take over what it has now, start a forced snapshot that names {server} as \
+                 the server, which replaces every table here. Only if another server answered at \
+                 its address for a while, and it is back unchanged, save the connection again, \
+                 and replication goes on."
+            ),
+            Doubt::NoTables => write!(
+                formatter,
+                "{WRONG_ADDRESS}It also goes on once the tables are there. To take over the \
+                 empty database, reset this one."
+            ),
+            Doubt::AnotherServer(_) | Doubt::Lost => write!(
+                formatter,
+                "{WRONG_ADDRESS}If it is the right one, confirm that with a forced snapshot that \
+                 names {server} as the server, which replaces every table here with what it has."
+            ),
+        }
     }
 }
 
@@ -201,7 +275,7 @@ fn in_words(duration: Duration) -> String {
 
 /// Which of `applied` the server has not executed and the mirror needs it
 /// to: all but those `without_effect` that another server numbered.
-fn lacking(
+pub(crate) fn lacking(
     server: Option<&str>,
     applied: &MysqlGtidSet,
     executed: &MysqlGtidSet,
@@ -216,52 +290,8 @@ fn lacking(
     }
 }
 
-/// The server, or servers, that what is here came from, as far as is known.
-fn read_from(
-    metadata: &MetaStore,
-    database_id: &str,
-    applied: Option<&MysqlGtidSet>,
-) -> Result<Option<String>, CdcError> {
-    for mark in [SourceMark::ReadFrom, SourceMark::CopiedFrom] {
-        if let Some(server) = metadata.source_mark(mark, database_id)? {
-            return Ok(Some(server));
-        }
-    }
-    // Those that numbered the transactions: a release before kept no name.
-    Ok(applied.map(|applied| applied.servers().join(" or ")))
-}
-
-/// Notes that only an operator can say whether the server is the right one.
-/// Everything stays as it is until then: see [`Doubt`].
-fn doubt(
-    metadata: &MetaStore,
-    database_id: &str,
-    server: &str,
-    doubt: Doubt,
-    applied: Option<&MysqlGtidSet>,
-) -> Result<(), CdcError> {
-    let known = SourceWait::of(metadata, database_id)?;
-    let now = Utc::now();
-    let wait = SourceWait {
-        server: server.to_owned(),
-        read_from: read_from(metadata, database_id, applied)?,
-        since: known.as_ref().map_or(now, |known| known.since),
-        missing: match &doubt {
-            Doubt::NoTables => 0,
-            _ => applied.map_or(0, MysqlGtidSet::len),
-        },
-        acknowledging: false,
-        lost_in: None,
-        doubt: Some(doubt),
-        looked: now,
-        waited: Duration::ZERO,
-        fewest: u64::MAX,
-    };
-    keep(metadata, database_id, known.as_ref(), &wait)
-}
-
 /// Stores `wait`, and tells of it where it is news.
-fn keep(
+pub(crate) fn keep(
     metadata: &MetaStore,
     database_id: &str,
     known: Option<&SourceWait>,
@@ -269,7 +299,7 @@ fn keep(
 ) -> Result<(), CdcError> {
     let encoded =
         serde_json::to_string(wait).map_err(|error| CdcError::Decode(error.to_string()))?;
-    metadata.set_source_mark(SourceMark::LacksSince, database_id, Some(&encoded))?;
+    metadata.set_source_wait(database_id, Some(&encoded))?;
     let news = known.is_none_or(|known| {
         known.doubt.is_some() != wait.doubt.is_some() || known.server != wait.server
     });
@@ -289,230 +319,6 @@ fn keep(
     Ok(())
 }
 
-/// The stream is open on the server called `server`, and what it sends is
-/// the log this mirror is at.
-pub(crate) fn goes_on(
-    metadata: &MetaStore,
-    database_id: &str,
-    server: Option<&str>,
-) -> Result<(), CdcError> {
-    if metadata
-        .source_mark(SourceMark::LacksSince, database_id)?
-        .is_some()
-    {
-        metadata.set_source_mark(SourceMark::LacksSince, database_id, None)?;
-        pintail_log::log_info!(
-            "cdc db={database_id} the source, server {}, is the one this mirror is of: \
-             replication goes on",
-            server.unwrap_or("unknown")
-        );
-    }
-    if let Some(server) = server
-        && metadata
-            .source_mark(SourceMark::ReadFrom, database_id)?
-            .as_deref()
-            != Some(server)
-    {
-        metadata.set_source_mark(SourceMark::ReadFrom, database_id, Some(server))?;
-    }
-    Ok(())
-}
-
-/// Whether the server on `connection` executed every transaction in
-/// `applied` that the mirror needs it to have. `false` while it can still
-/// get them, and where an operator has to say what happens: the database is
-/// marked to wait.
-///
-/// # Errors
-///
-/// Returns an error when the server or the control plane cannot be read.
-pub(crate) async fn holds_history(
-    connection: &mut Conn,
-    metadata: &MetaStore,
-    database_id: &str,
-    server: &SourceServer,
-    applied: &MysqlGtidSet,
-    without_effect: Option<&MysqlGtidSet>,
-) -> Result<bool, CdcError> {
-    let name = server.name.as_deref();
-    let known = SourceWait::of(metadata, database_id)?;
-    let mut executed = executed_by(connection).await?;
-    if known.is_none() && !lacking(name, applied, &executed, without_effect).is_empty() {
-        // A source sends a transaction a moment before it counts it as
-        // executed.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        executed = executed_by(connection).await?;
-    }
-    let lacks = lacking(name, applied, &executed, without_effect);
-    let missing = lacks.len();
-    if missing == 0 {
-        // The wait ends once the stream sends its log: see [`goes_on`].
-        return Ok(true);
-    }
-    let name = name.unwrap_or("unknown");
-    if applied.missing_from(&executed) == applied.len() {
-        // Not one transaction in common: no replica, however late.
-        let why = format!(
-            "it never had any of the {} transactions this mirror holds",
-            applied.len()
-        );
-        let why = Doubt::AnotherServer(why);
-        doubt(metadata, database_id, name, why, Some(applied))?;
-        return Ok(false);
-    }
-    let acknowledging =
-        lacks.numbered_by(name, false).is_empty() && waits_for_acknowledgement(connection).await;
-    let patience = if applies_anothers_log(connection).await {
-        LOST_BY_A_REPLICA_AFTER
-    } else {
-        LOST_AFTER
-    };
-    let mut wait = SourceWait::go_on(
-        known.clone(),
-        name,
-        missing,
-        acknowledging,
-        patience,
-        Utc::now(),
-    );
-    wait.read_from = read_from(metadata, database_id, Some(applied))?;
-    keep(metadata, database_id, known.as_ref(), &wait)?;
-    Ok(false)
-}
-
-/// Whether everything here may be replaced by what the source has now that
-/// the place in its log is lost: it is the server this mirror was read from,
-/// or one that holds all of that, and it has tables. Where it may not the
-/// database is marked to wait, and says so.
-///
-/// # Errors
-///
-/// Returns an error when the server or the control plane cannot be read.
-pub(crate) async fn may_be_copied_from(
-    pool: &Pool,
-    metadata: &MetaStore,
-    database_id: &str,
-    database: &str,
-) -> Result<bool, CdcError> {
-    let mut connection = pool.get_conn().await?;
-    let server = crate::server_identity(&mut connection).await;
-    let checkpoint = metadata.snapshot_checkpoint(database_id)?;
-    let applied = checkpoint
-        .filter(|checkpoint| checkpoint.kind == "gtid")
-        .and_then(|checkpoint| checkpoint.gtid_set)
-        .map(|applied| MysqlGtidSet::parse(&applied))
-        .transpose()?;
-    let the_one = if let Some(applied) = &applied {
-        let idle = without_effect(metadata, database_id)?;
-        holds_history(
-            &mut connection,
-            metadata,
-            database_id,
-            &server,
-            applied,
-            idle.as_ref(),
-        )
-        .await?
-    } else {
-        let by_whom = Served::by(metadata, database_id, &server)?;
-        let another = matches!(by_whom, Served::ByAnother | Served::PerhapsByAnother);
-        if another {
-            other_name(metadata, database_id, &server)?;
-        }
-        !another
-    };
-    if !the_one {
-        return Ok(false);
-    }
-    let tables = connection
-        .exec_first::<u64, _, _>(
-            "SELECT COUNT(*) FROM information_schema.TABLES \
-             WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
-            (database,),
-        )
-        .await?;
-    if tables == Some(0) {
-        let name = server.called.as_deref().unwrap_or("unknown");
-        doubt(
-            metadata,
-            database_id,
-            name,
-            Doubt::NoTables,
-            applied.as_ref(),
-        )?;
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-/// Why no table of `database_id` may be copied or repaired from the server
-/// `pool` leads to at the moment: it lacks transactions the stream has
-/// applied and will not bring again, so what they changed would be lost.
-///
-/// # Errors
-///
-/// Returns an error when the server or the control plane cannot be read.
-pub async fn source_is_behind(
-    pool: &Pool,
-    metadata_path: &Path,
-    database_id: &str,
-) -> Result<Option<String>, CdcError> {
-    let position = {
-        let metadata = MetaStore::open(metadata_path)?;
-        // It reads tables, not the log the position is in, and may lead to
-        // any server it is pointed at.
-        if metadata.is_polled(database_id)? {
-            return Ok(None);
-        }
-        let idle = without_effect(&metadata, database_id)?;
-        metadata
-            .snapshot_checkpoint(database_id)?
-            .map(|checkpoint| {
-                (
-                    checkpoint.gtid_set.filter(|_| checkpoint.kind == "gtid"),
-                    idle,
-                )
-            })
-    };
-    let Some((applied, idle)) = position else {
-        return Ok(None);
-    };
-    let mut connection = pool.get_conn().await?;
-    let Some(server) = pintail_snapshot::server_name(&mut connection).await else {
-        return Ok(None);
-    };
-    let Some(applied) = applied else {
-        let now = SourceServer {
-            called: Some(server.clone()),
-            ..SourceServer::default()
-        };
-        let by_whom = Served::by(&MetaStore::open(metadata_path)?, database_id, &now)?;
-        let another = matches!(by_whom, Served::ByAnother | Served::PerhapsByAnother);
-        return Ok(another.then(|| {
-            format!(
-                "the source is a different server, {server}, than this mirror was read from: a \
-                 table read from it now would not fit the others. Correct the connection, or \
-                 copy the whole database with a forced snapshot"
-            )
-        }));
-    };
-    let applied = MysqlGtidSet::parse(&applied)?;
-    let mut missing = 0;
-    for wait in [Duration::ZERO, Duration::from_secs(1)] {
-        tokio::time::sleep(wait).await;
-        let executed = executed_by(&mut connection).await?;
-        missing = lacking(Some(&server), &applied, &executed, idle.as_ref()).len();
-        if missing == 0 {
-            return Ok(None);
-        }
-    }
-    Ok(Some(format!(
-        "the source, server {server}, lacks {missing} transactions this mirror has applied: a \
-         table read from it now would miss what they changed. Wait until it has them, or copy \
-         the whole database with a forced snapshot"
-    )))
-}
-
 /// The transactions the stream applied that changed nothing it mirrors, as
 /// far as they are kept: see [`SourceMark::WithoutEffect`].
 pub(crate) fn without_effect(
@@ -523,69 +329,6 @@ pub(crate) fn without_effect(
         .source_mark(SourceMark::WithoutEffect, database_id)?
         .map(|stored| MysqlGtidSet::parse(&stored))
         .transpose()
-}
-
-/// Whether the server that answers is the one this mirror was read from, by
-/// what the two call themselves.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Served {
-    /// It is.
-    ByTheSame,
-    /// It is not.
-    ByAnother,
-    /// It has another name, and one that can change: a server without a UUID
-    /// is known by the host it runs on. Its log tells, where it can be read.
-    PerhapsByAnother,
-    /// Nothing is kept of the server before.
-    ByWhoever,
-}
-
-impl Served {
-    pub(crate) fn by(
-        metadata: &MetaStore,
-        database_id: &str,
-        server: &SourceServer,
-    ) -> Result<Self, CdcError> {
-        let copied = metadata.source_mark(SourceMark::CopiedFrom, database_id)?;
-        let read = metadata.source_mark(SourceMark::ReadFrom, database_id)?;
-        let before = read.as_ref().or(copied.as_ref());
-        let (Some(before), Some(now)) = (before, &server.called) else {
-            return Ok(Self::ByWhoever);
-        };
-        let by_host = |name: &str| name.contains('/');
-        Ok(if before == now {
-            Self::ByTheSame
-        } else if by_host(before) && by_host(now) && copied.is_none() {
-            Self::PerhapsByAnother
-        } else {
-            // Of a copy whose log no stream has opened yet the name is all
-            // there is to tell.
-            Self::ByAnother
-        })
-    }
-}
-
-/// Notes that the source is a server of another name.
-pub(crate) fn other_name(
-    metadata: &MetaStore,
-    database_id: &str,
-    server: &SourceServer,
-) -> Result<(), CdcError> {
-    let why = "the place this mirror has reached in the log of the one says nothing in the \
-               other's";
-    another_server(metadata, database_id, server.called.as_deref(), why)
-}
-
-/// Notes that the source is another server, and `why` it is.
-pub(crate) fn another_server(
-    metadata: &MetaStore,
-    database_id: &str,
-    server: Option<&str>,
-    why: &str,
-) -> Result<(), CdcError> {
-    let server = server.unwrap_or("unknown");
-    let why = Doubt::AnotherServer(why.to_owned());
-    doubt(metadata, database_id, server, why, None)
 }
 
 /// The beginning of a log file.
@@ -674,9 +417,7 @@ pub(crate) fn log_opened(
             stored.heads.drain(..excess);
         }
     }
-    let encoded =
-        serde_json::to_string(&stored).map_err(|error| CdcError::Decode(error.to_string()))?;
-    metadata.set_source_mark(SourceMark::LogHeads, database_id, Some(&encoded))?;
+    write_heads(metadata, database_id, &stored)?;
     if stored.proven {
         // From here on the log speaks for itself. Until then the server the
         // copy was read from is all there is to know it by.
@@ -685,7 +426,14 @@ pub(crate) fn log_opened(
     Ok(None)
 }
 
-async fn executed_by(connection: &mut Conn) -> Result<MysqlGtidSet, CdcError> {
+fn write_heads(metadata: &MetaStore, database_id: &str, heads: &LogHeads) -> Result<(), CdcError> {
+    let encoded =
+        serde_json::to_string(heads).map_err(|error| CdcError::Decode(error.to_string()))?;
+    metadata.set_source_mark(SourceMark::LogHeads, database_id, Some(&encoded))?;
+    Ok(())
+}
+
+pub(crate) async fn executed_by(connection: &mut Conn) -> Result<MysqlGtidSet, CdcError> {
     let executed = connection
         .query_first::<String, _>("SELECT @@GLOBAL.gtid_executed")
         .await?
@@ -695,7 +443,7 @@ async fn executed_by(connection: &mut Conn) -> Result<MysqlGtidSet, CdcError> {
 
 /// Whether the server holds commits back until a semi-synchronous replica
 /// acknowledges them.
-async fn waits_for_acknowledgement(connection: &mut Conn) -> bool {
+pub(crate) async fn waits_for_acknowledgement(connection: &mut Conn) -> bool {
     connection
         .query::<(String, String), _>(
             "SHOW GLOBAL STATUS WHERE Variable_name IN \
@@ -708,7 +456,7 @@ async fn waits_for_acknowledgement(connection: &mut Conn) -> bool {
 /// Whether the server is set up to apply another server's log. One whose
 /// applier is stopped, for a backup or by an error, is as well; and so may be
 /// one that does not let this account ask.
-async fn applies_anothers_log(connection: &mut Conn) -> bool {
+pub(crate) async fn applies_anothers_log(connection: &mut Conn) -> bool {
     for query in ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"] {
         if let Ok(channels) = connection.query::<Row, _>(query).await {
             return !channels.is_empty();
@@ -724,8 +472,8 @@ mod tests {
     use chrono::{DateTime, Utc};
     use pintail_meta::{MetaStore, SourceMark};
 
-    use super::{Doubt, LOST_AFTER, Served, SourceWait};
-    use crate::{SourceServer, gtid::MysqlGtidSet};
+    use super::{Doubt, LOST_AFTER, SourceWait};
+    use crate::gtid::MysqlGtidSet;
 
     #[test]
     fn a_log_file_is_known_by_when_it_was_begun() {
@@ -861,46 +609,6 @@ mod tests {
     }
 
     const NOW: &str = "2026-12-23T00:00:00Z";
-
-    #[test]
-    fn a_server_is_known_by_its_name_until_its_log_can_tell() {
-        let directory = tempfile::tempdir().expect("directory");
-        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
-        metadata
-            .upsert_database("db", "shop", b"unused", NOW)
-            .expect("database");
-        let by = |called: Option<&str>| {
-            let server = SourceServer {
-                called: called.map(str::to_owned),
-                ..SourceServer::default()
-            };
-            Served::by(&metadata, "db", &server).expect("read")
-        };
-        let keep = |mark, name| {
-            metadata.set_source_mark(mark, "db", name).expect("a mark");
-        };
-        let (uuid, other) = (
-            "aaaaaaaa-0000-0000-0000-000000000001",
-            "bbbbbbbb-0000-0000-0000-000000000002",
-        );
-        let (host, moved) = ("one:3306/7", "two:3306/7");
-        assert_eq!(by(Some(uuid)), Served::ByWhoever, "nothing is kept");
-
-        keep(SourceMark::CopiedFrom, Some(host));
-        assert_eq!(by(Some(host)), Served::ByTheSame);
-        assert_eq!(by(Some(moved)), Served::ByAnother, "no log was opened yet");
-        keep(SourceMark::CopiedFrom, None);
-
-        keep(SourceMark::ReadFrom, Some(host));
-        assert_eq!(by(Some(moved)), Served::PerhapsByAnother);
-        assert_eq!(by(Some(uuid)), Served::ByAnother);
-        assert_eq!(by(None), Served::ByWhoever, "it does not say");
-
-        keep(SourceMark::ReadFrom, Some(uuid));
-        assert_eq!(by(Some(uuid)), Served::ByTheSame);
-        assert_eq!(by(Some(other)), Served::ByAnother);
-        assert_eq!(by(Some(host)), Served::ByAnother);
-    }
 
     #[test]
     fn a_wait_ends_in_a_question_and_any_progress_takes_it_back() {

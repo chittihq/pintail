@@ -99,7 +99,7 @@ fn a_retired_table_that_is_copied_again_is_no_longer_retired() {
     assert_eq!(row("resynced").orphaned_at, None);
 
     store
-        .begin_resnapshot("db-1", "2026-09-05T01:00:00Z")
+        .begin_resnapshot("db-1", None, "2026-09-05T01:00:00Z")
         .expect("a full copy");
     assert!(
         row("in_full").orphaned_at.is_some(),
@@ -521,7 +521,7 @@ fn interrupted_keyless_copy_retains_retry_intent_until_completion() {
     );
 
     store
-        .begin_resnapshot("db-1", "2026-09-05T01:00:00Z")
+        .begin_resnapshot("db-1", None, "2026-09-05T01:00:00Z")
         .unwrap();
     assert!(store.table_copy_pending("db-1", "audit").unwrap());
     store.complete_snapshot_table("db-1", "audit").unwrap();

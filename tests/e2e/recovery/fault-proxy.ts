@@ -100,5 +100,7 @@ export class FaultProxy {
   /** Drops every connection and refuses new ones until `restore`. */
   cut() { this.blocked = true; for (const socket of this.sockets) socket.destroy(); this.sockets.clear() }
   restore() { this.blocked = false }
+  /** From here on the address leads to another server, as after a change of a name or of a balancer. */
+  leadTo(host: string, port: number) { this.host = host; this.port = port; for (const socket of this.sockets) socket.destroy(); this.sockets.clear() }
   async close() { this.cut(); await new Promise<void>(resolve => this.server.close(() => resolve())) }
 }

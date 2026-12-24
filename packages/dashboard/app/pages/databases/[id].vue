@@ -112,17 +112,23 @@ async function saveReconcileInterval() {
 const resnapshotting = ref(false)
 
 /// Why nothing is read from the source, while that is so.
-const sourceWait = computed(() => database.value?.replication?.waiting_for_source)
+/// Read again every few seconds with the state of the copies; the list of
+/// databases is only read again when something happens.
+const sourceWait = computed(() => (snapshot.value ?? database.value)?.replication?.waiting_for_source)
 const confirmingSource = ref(false)
+/// The server the question was asked about: another may answer by the time it
+/// is answered, and the word is not for that one.
+const confirmed = ref<string>()
 
 /// A resnapshot is also the word that a server in doubt is the right one, so
 /// it is asked for by its name then.
 function askResnapshot() {
-  if (sourceWait.value?.needs_confirmation) confirmingSource.value = true
+  confirmed.value = sourceWait.value?.confirm
+  if (confirmed.value) confirmingSource.value = true
   else void resnapshot()
 }
 
-async function resnapshot() {
+async function resnapshot(server?: string) {
   if (!database.value || resnapshotting.value) return
   confirmingSource.value = false
   resnapshotting.value = true
@@ -130,7 +136,7 @@ async function resnapshot() {
     // Navigating to the snapshot tab is the "it started" signal, so it only
     // happens when the request actually succeeded - a failure used to land
     // there anyway, showing the OLD journal as if a new run were underway.
-    if (!(await forceSnapshot(database.value.id))) return
+    if (!(await forceSnapshot(database.value.id, server))) return
     detailTab.value = 'snapshot'
     await loadDatabaseDetail()
   } finally {
@@ -329,7 +335,7 @@ function describeTable(table: TableSummary) {
       <AlertTitle>{{ sourceWait.needs_confirmation ? 'Replication stopped: is this the right server?' : 'Replication stands still' }}</AlertTitle>
       <AlertDescription>
         <p class="first-letter:uppercase">{{ sourceWait.message }}</p>
-        <Button v-if="sourceWait.needs_confirmation" variant="outline" size="sm" class="mt-2" data-testid="confirm-source-open" @click="confirmingSource = true">This is the right server…</Button>
+        <Button v-if="sourceWait.confirm" variant="outline" size="sm" class="mt-2" data-testid="confirm-source-open" @click="askResnapshot">This is the right server…</Button>
       </AlertDescription>
     </Alert>
 
@@ -339,14 +345,14 @@ function describeTable(table: TableSummary) {
           <DialogTitle>Replace every table with this server's?</DialogTitle>
           <DialogDescription>
             Every table of {{ database.name }} is emptied and copied again from server
-            <span class="font-mono break-all">{{ sourceWait?.server }}</span>. The rows from server
+            <span class="font-mono break-all">{{ confirmed }}</span>. The rows from server
             <span class="font-mono break-all">{{ sourceWait?.read_from ?? 'unknown' }}</span> are gone then, and tables this
             server does not have are retired. If the connection leads to the wrong server, cancel and correct it in the settings instead.
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button variant="outline" @click="confirmingSource = false">Cancel</Button>
-          <Button variant="destructive" data-testid="confirm-source-copy" @click="resnapshot">Replace every table</Button>
+          <Button variant="destructive" data-testid="confirm-source-copy" @click="resnapshot(confirmed)">Replace every table</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

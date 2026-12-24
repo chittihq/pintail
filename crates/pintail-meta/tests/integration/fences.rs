@@ -69,7 +69,7 @@ fn a_full_copy_and_a_reset_drop_every_fence_of_the_database() {
         if reset {
             meta.reset_database_replication("db", NOW).unwrap();
         } else {
-            meta.begin_resnapshot("db", NOW).unwrap();
+            meta.begin_resnapshot("db", None, NOW).unwrap();
         }
         assert_eq!(meta.copy_mark(mark, "db", "orders").unwrap(), None);
         assert_eq!(

@@ -109,6 +109,9 @@ export interface ReplicationStatus {
     /// It does not go on by itself: an operator corrects the connection, or
     /// says with a forced snapshot that this is the right server.
     needs_confirmation: boolean
+    /// What a forced snapshot names as its `server` to confirm this one.
+    /// Absent where only a reset takes the database over.
+    confirm?: string
     message: string
   }
 }

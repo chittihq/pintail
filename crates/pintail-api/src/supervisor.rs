@@ -1,12 +1,11 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{Arc, LazyLock, Mutex, PoisonError},
     time::Duration,
 };
 
 use chrono::{DateTime, Utc};
-use mysql_async::Pool;
 use pintail_cdc::{CdcOptions, CdcTarget, RetiredTables, Watermark, run_cdc};
 use pintail_meta::{DatabaseRecord, MetaStore, TableRecord};
 use pintail_poll::{
@@ -268,7 +267,7 @@ async fn supervise_until_shutdown(
 /// Begins the full copy a restart cut short anew. It stays owed that way, and
 /// no table reads as whole, when the first attempt cannot reach the source.
 fn begin_anew(state: &ApiState, metadata: &MetaStore, database_id: &str) {
-    if let Err(error) = metadata.begin_resnapshot(database_id, &Utc::now().to_rfc3339()) {
+    if let Err(error) = metadata.begin_resnapshot(database_id, None, &Utc::now().to_rfc3339()) {
         state.publish(ApiEvent::database(
             "snapshot.resume_failed",
             database_id,
@@ -732,6 +731,32 @@ pub(crate) fn report_failed_cycle(
     }
 }
 
+/// Publishes that nothing is taken from the source any more, or is again: a
+/// page that is open reads the state when something happens.
+fn tell_of_the_wait(state: &ApiState, database_id: &str, wait: Option<&pintail_cdc::SourceWait>) {
+    static TOLD: Mutex<BTreeMap<String, (String, bool)>> = Mutex::new(BTreeMap::new());
+    let now = wait.map(|wait| (wait.server.clone(), wait.doubt.is_some()));
+    let mut told = TOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = match &now {
+        Some(now) => told.insert(database_id.to_owned(), now.clone()),
+        None => told.remove(database_id),
+    };
+    drop(told);
+    if before == now {
+        return;
+    }
+    let (kind, message) = match wait {
+        Some(wait) => ("replication.source_in_doubt", wait.to_string()),
+        None => (
+            "replication.source_known",
+            "the source is the one this mirror is of: replication goes on".to_owned(),
+        ),
+    };
+    state.publish(ApiEvent::database(kind, database_id, message));
+}
+
 /// What follows every cycle once its job slot is free again.
 fn after_cycle(state: &ApiState, database_id: &str, source_away: bool) {
     // Not while the source is away: a copy that then got the slot just as it
@@ -739,13 +764,16 @@ fn after_cycle(state: &ApiState, database_id: &str, source_away: bool) {
     // cycle that finds the source goes first, and the copies follow it.
     // Nor while it lacks transactions applied here: a table copied from it
     // would lose what they changed, for good.
-    let behind = state
+    let wait = state
         .metadata()
         .and_then(|metadata| {
             pintail_cdc::SourceWait::of(&metadata, database_id)
                 .map_err(crate::error::ApiError::internal)
         })
-        .is_ok_and(|wait| wait.is_some());
+        .ok()
+        .flatten();
+    tell_of_the_wait(state, database_id, wait.as_ref());
+    let behind = wait.is_some();
     let held = behind || source_away && OUTAGES.holds_copies(database_id);
     if !held {
         // A table CDC quarantined (needs_resync) stays frozen until recopied;
@@ -816,7 +844,6 @@ async fn run_cycle(
     let dsn = state
         .decrypt_dsn(&database.encrypted_dsn)
         .map_err(display)?;
-    let pool = crate::dsn::source_pool(&dsn).await?;
     // Recompute the mode the way the snapshot handoff would when 'auto'
     // cleared it; a successful cycle re-persists it via the replication
     // state below, so this heals the record too.
@@ -825,6 +852,7 @@ async fn run_cycle(
         .as_deref()
         .filter(|mode| matches!(*mode, "cdc" | "polling"))
         .unwrap_or_else(|| crate::snapshot::effective_mode(database, &report));
+    let pool = crate::dsn::source_pool(&dsn).await?;
     // Polling keeps its cursor by it; change capture asks once.
     let unsettled = effective == "cdc"
         && !crate::value_audit::asked_after_upgrade(
@@ -837,7 +865,12 @@ async fn run_cycle(
     } else {
         None
     };
-    if unsettled && let Some(defaults) = &defaults {
+    // Advice about the copies that were made, by the source they were made
+    // from.
+    if unsettled
+        && let Some(defaults) = &defaults
+        && state.admitted_source(database, None).await.is_ok()
+    {
         crate::value_audit::settle_after_upgrade(
             state.data_dir().map_err(display)?,
             &state.metadata().map_err(display)?,
@@ -972,22 +1005,14 @@ async fn run_cycle(
             // last checkpoint and the next cycle's first event.
             // It reads rows from the source, and may only read newer ones.
             if !waits_for_source {
-                finish_cascade_pass(
-                    state,
-                    &pool,
-                    &metadata_path,
-                    database,
-                    &report,
-                    &root,
-                    &records,
-                )
-                .await;
+                finish_cascade_pass(state, &metadata_path, database, &report, &root, &records)
+                    .await;
             }
             // The next cycle tries again; the stream itself did its work.
             if result
                 .as_ref()
                 .is_ok_and(|outcome| outcome.watermark == Watermark::Reached)
-                && let Err(error) = look_after_retired_tables(state, &pool, database).await
+                && let Err(error) = look_after_retired_tables(state, database).await
             {
                 pintail_log::log_warn!(
                     "supervisor cycle db={} could not look after its retired tables: {error}",
@@ -1714,7 +1739,6 @@ const CASCADE_PLAN_WAIT: Duration = Duration::from_millis(200);
 #[allow(clippy::too_many_lines)]
 async fn finish_cascade_pass(
     state: &ApiState,
-    pool: &Pool,
     metadata_path: &Path,
     database: &DatabaseRecord,
     report: &ProbeReport,
@@ -1740,6 +1764,18 @@ async fn finish_cascade_pass(
             return;
         }
         Ok(Ok(plan)) => plan,
+    };
+    // The stream has been closed since it was asked.
+    let source = match state.admitted_source(database, None).await {
+        Ok(source) => source,
+        Err(refused) => {
+            let failure = crate::controls::CopyFailure::from(refused);
+            pintail_log::log_warn!(
+                "cascade reconcile db={} is left to a later pass: {failure}",
+                database.id
+            );
+            return;
+        }
     };
     let names = plan.tables().join(", ");
     let targets = match open_targets(metadata_path, &database.id, root, report, records) {
@@ -1775,7 +1811,7 @@ async fn finish_cascade_pass(
     };
     let applying = std::time::Instant::now();
     match apply_cascade_plan(
-        pool,
+        source.pool(),
         metadata_path,
         &database.id,
         report,
@@ -1929,7 +1965,6 @@ fn take_tables_back(
 /// before this one kept nothing of what its probes had found.
 async fn look_after_retired_tables(
     state: &ApiState,
-    pool: &mysql_async::Pool,
     database: &DatabaseRecord,
 ) -> Result<(), String> {
     let begun = {
@@ -1941,8 +1976,12 @@ async fn look_after_retired_tables(
         }
         pintail_cdc::ProbeStart::now(&metadata, &database.id).map_err(display)?
     };
+    let source = state
+        .admitted_source(database, None)
+        .await
+        .map_err(crate::controls::CopyFailure::from)?;
     let shapes = pintail_probe::RowCounts::Estimated;
-    let report = pintail_probe::probe_with(pool, &database.name, shapes)
+    let report = pintail_probe::probe_with(source.pool(), &database.name, shapes)
         .await
         .map_err(display)?;
     looked(database);
@@ -2311,7 +2350,9 @@ mod tests {
                 .expect("copy");
         });
         empties(&mut metadata, "the whole database copied", &|metadata| {
-            metadata.begin_resnapshot("db-owed", NOW).expect("begin");
+            metadata
+                .begin_resnapshot("db-owed", None, NOW)
+                .expect("begin");
             for name in ["baskets", "basket_lines"] {
                 metadata
                     .complete_snapshot_table("db-owed", name)

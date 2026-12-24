@@ -447,13 +447,13 @@ async fn a_full_copy_neither_overwrites_a_pause_nor_strands_a_switch() {
     metadata
         .set_database_mode(&id, "paused", NOW)
         .expect("pause");
-    let begun = metadata.begin_resnapshot(&id, NOW);
+    let begun = metadata.begin_resnapshot(&id, None, NOW);
     assert!(begun.is_err(), "a paused database is left alone");
     assert_eq!(record(&metadata, &id).state, "paused");
     assert_eq!(metadata.tables(&id).expect("tables")[0].state, "streaming");
 
     metadata.set_database_mode(&id, "cdc", NOW).expect("resume");
-    metadata.begin_resnapshot(&id, NOW).expect("begin");
+    metadata.begin_resnapshot(&id, None, NOW).expect("begin");
     let started_on = record(&metadata, &id);
     metadata
         .set_database_mode(&id, "polling", NOW)
@@ -528,7 +528,7 @@ async fn a_cancelled_recovery_does_not_stop_the_database() {
         .upsert_snapshot_table(&id, "basket_lines", None, None)
         .expect("register");
     // Where a purge recovery stands while it copies.
-    metadata.begin_resnapshot(&id, NOW).expect("begin");
+    metadata.begin_resnapshot(&id, None, NOW).expect("begin");
     metadata
         .upsert_snapshot_checkpoint(&id, "gtid", Some("a:1-5"), None, None, NOW)
         .expect("position");
@@ -609,7 +609,7 @@ async fn a_database_that_never_ran_is_scheduled_once_it_has_a_position() {
         metadata
             .refresh_database_probe_json(&id, &report, NOW)
             .expect("the copy's own probe");
-        metadata.begin_resnapshot(&id, NOW).expect("begin");
+        metadata.begin_resnapshot(&id, None, NOW).expect("begin");
         metadata
             .insert_snapshot_checkpoint_if_absent(&id, "polling", None, None, None, NOW)
             .expect("position");
@@ -795,7 +795,7 @@ async fn a_copy_cut_short_by_a_restart_stays_owed_while_the_source_is_away() {
     metadata
         .mark_table_orphaned(&id, "coupons", "dropped", NOW)
         .expect("retain");
-    metadata.begin_resnapshot(&id, NOW).expect("begin");
+    metadata.begin_resnapshot(&id, None, NOW).expect("begin");
     metadata
         .insert_snapshot_checkpoint_if_absent(&id, "gtid", Some("a:1-5"), None, None, NOW)
         .expect("position");

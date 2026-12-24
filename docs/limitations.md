@@ -1345,37 +1345,37 @@ but may be wrong.
   numbering has been reset, is the way out. A MariaDB source has only the
   second way out, because MariaDB always replicates in file-position mode.
 
-- A source in GTID mode that has lost transactions the mirror holds, as after
-  a failover to a replica that had not received them, stops replication until
-  an operator decides. The mirror waits for them first: a minute in which the
-  server gets none of them, or an hour if it is set up to replicate from
-  another. A server that holds a commit back for a semi-synchronous replica is
-  waited for without end. Nothing is applied meanwhile, no table can be copied
-  or reconciled, and the tables answer with the rows they have. The status
-  says so in `waiting_for_source`, and a forced snapshot ends the wait by
-  copying the whole database from that server.
-- Replication stops the same way, at once, when the source is a different
-  server: one that shares no transaction with the mirror, or, by file and
-  offset, one with another UUID. The same goes for a server whose GTID history
-  was reset without setting `gtid_purged`, and for one that has no table in the
-  database once the mirror's position is purged. None of them is copied from
-  before a forced snapshot says that it is the right one.
-- By file and offset, a server without UUIDs, as every MariaDB, is known by its
-  host name, port, and `server_id`, and by when its log files were begun. A
-  different server is not noticed where all of the first three are the same and
-  the mirror's position is purged there. A server that was only moved to
-  another host asks for a forced snapshot if that position is purged.
-- A mirror that was last run by a release before 0.1.9 and replicates by file
-  and offset learns which server it is of when its stream next opens. If the
-  connection leads to a different server by then, that one is taken for it.
-- A polled database keeps no record of its server. It follows whatever the
-  connection leads to, which replaces its rows as the tables are polled and
-  reconciled. Only a database that is empty or missing there stops it.
-- A full copy that is cut short is continued from whatever server the
-  connection leads to by then.
+- A source in GTID mode that lacks transactions the mirror holds, as after a
+  failover to a replica that had not received them, is waited for: a minute in
+  which it gets none of them, or an hour if it is set up to replicate from
+  another server. After that replication stops until an operator decides. A
+  server that holds a commit back for a semi-synchronous replica is waited for
+  without end. Nothing is applied meanwhile, no table can be copied or
+  reconciled, and the tables answer with the rows they have. The status says so
+  in `waiting_for_source`.
+- Replication stops at once when the source is a different server, when the
+  history of its transactions or its log was started over, or when the mirror
+  would have to copy from a database that has no tables. A forced snapshot
+  that names the server the status shows (`{"force": true, "server": "..."}`)
+  copies everything from it. An empty database is taken over by a reset alone.
+- Without GTIDs, and while a database is polled, a server is known by its UUID,
+  or, where it has none, as every MariaDB, by its host name, port, and
+  `server_id`. So the mirror also asks after a failover to a complete replica,
+  and when a server without a UUID moves to another host; by file and offset
+  that goes unasked while its log still has the mirror's position.
+- A different server is not noticed where all of those are the same and, by
+  file and offset, the mirror's position is purged there. While a database is
+  polled, neither is a server that was restored or reset under its old name.
+- By file and offset, a log that was started over with `RESET BINARY LOGS`
+  cannot be told from another server's, and leads to the same question.
 - A server that has executed every transaction the mirror holds is taken to
-  hold its data. One whose data was changed without the binary log is not
-  noticed, nor one whose numbering was reset and has passed the mirror's since.
+  hold its data. That is wrong, and not noticed, where data was changed without
+  the binary log, and where numbers were given out again while the mirror did
+  not look: by a server that was restored with its binary logs and then wrote
+  past the mirror's position, or by a replica of a server that was reset.
+- A mirror that was last run by a release before 0.1.9, or restored from a
+  backup, has no record of its server. By file and offset, or while
+  it is polled, the first server that answers is taken for the one.
 - Transactions of a replica that is read for a while count as the mirror's
   history once one of them changed the mirrored database. Going back to a
   primary that never got them then makes the mirror wait for them, and ask in
@@ -1384,11 +1384,6 @@ but may be wrong.
 - A source's TLS certificate is checked only against public authorities. One
   signed by a private authority needs `verify_ca=false`, which also turns off
   the host name check.
-
-- In file-position mode, which every MariaDB source uses, any other server
-  behind the DSN stops the mirror until a forced snapshot copies everything
-  from it, a replica of the same data too: the position is an offset in the
-  former server's log and names no place in the new one's.
 
 - Every connection to a source is set to UTC and utf8mb4 and asked once whether
   it is. A proxy that keeps those settings for a new connection and loses them
