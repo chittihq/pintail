@@ -2231,11 +2231,18 @@ async fn of_rows_that_share_a_key_a_comparison_keeps_the_one_the_copy_kept() {
              CREATE TABLE blank (k ENUM('z','','a'), l INT, body VARCHAR(20), PRIMARY KEY (k, l));\
              INSERT INTO blank VALUES (0,1,'invalid'),(2,1,'empty'),(0,2,'invalid alone'),(3,1,'a');\
              CREATE TABLE flagged (k TINYINT(1), name VARCHAR(20), body VARCHAR(20), PRIMARY KEY (k, name));\
-             INSERT INTO flagged VALUES (1,'a','one'),(2,'a','two'),(-1,'b','minus'),(1,'b','one'),(0,'a','zero');",
+             INSERT INTO flagged VALUES (1,'a','one'),(2,'a','two'),(-1,'b','minus'),(1,'b','one'),(0,'a','zero');\
+             CREATE TABLE crowded (k TINYINT(1), name VARCHAR(20), body VARCHAR(20), PRIMARY KEY (k, name));\
+             INSERT INTO crowded VALUES (1,'a','one'),(1,'b','one'),(1,'c','one'),(2,'a','two'),(2,'b','two'),(3,'a','three'),(3,'d','three'),(0,'d','zero');",
         )
         .expect("schema");
     let wanted = [
         ("blank", vec!["a|1|a", "|1|empty", "|2|invalid alone"]),
+        // More rows can share a key here than a page has.
+        (
+            "crowded",
+            vec!["0|d|zero", "1|a|three", "1|b|two", "1|c|one", "1|d|three"],
+        ),
         ("flagged", vec!["0|a|zero", "1|a|two", "1|b|one"]),
         (
             "holed",
@@ -2254,7 +2261,7 @@ async fn of_rows_that_share_a_key_a_comparison_keeps_the_one_the_copy_kept() {
         &report,
         &metadata,
         workspace.path(),
-        &["blank", "flagged", "holed"],
+        &["blank", "crowded", "flagged", "holed"],
     );
     let mut wrong = Vec::new();
     for round in ["first", "second"] {
@@ -2270,7 +2277,10 @@ async fn of_rows_that_share_a_key_a_comparison_keeps_the_one_the_copy_kept() {
         .await
         .expect("comparison");
         for table in &compared.tables {
-            if round == "second" && table.ingested + table.tombstones > 0 {
+            if round == "second"
+                && table.table != "crowded"
+                && table.ingested + table.tombstones > 0
+            {
                 wrong.push(format!("{}: {} rows repaired", table.table, table.ingested));
             }
         }

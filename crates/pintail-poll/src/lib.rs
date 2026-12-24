@@ -915,7 +915,8 @@ fn tombstone_values(
 /// holds is refreshed with the source's row, one it no longer holds is
 /// tombstoned. Returns (refreshed, tombstoned) after ingesting both, and
 /// adds every key it wrote to `written` when given one. `before_tombstones`
-/// is called before a batch that holds any is stored.
+/// is called before a batch that holds any is stored. A key that rows of the
+/// source can share is left as it is where those have been `walked`.
 #[allow(clippy::too_many_arguments)]
 async fn repair_candidates(
     connection: &mut Conn,
@@ -926,6 +927,7 @@ async fn repair_candidates(
     version: u64,
     mut written: Option<&mut Vec<PrimaryKey>>,
     mut before_tombstones: Option<BeforeRepair<'_>>,
+    walked: bool,
 ) -> Result<(usize, usize), PollError> {
     let mut refreshed = 0;
     let mut tombstoned = 0;
@@ -967,16 +969,19 @@ async fn repair_candidates(
         );
         // One found by its key can have another after it in the source's
         // order that is the same row here.
+        let mut settled = BTreeSet::new();
         let shared = batch
             .iter()
             .filter(|key| present.contains_key(key) && may_be_shared(&columns, key))
             .collect::<Vec<_>>();
         if !shared.is_empty() {
             if holds_alike.is_none() {
-                holds_alike =
-                    Some(holds_rows_read_alike(connection, source_database, &source).await?);
+                let none = keys_read_alike(connection, source_database, &source, 0).await?;
+                holds_alike = Some(none.is_none());
             }
-            if holds_alike == Some(true) {
+            if holds_alike == Some(true) && walked {
+                settled.extend(shared.into_iter().cloned());
+            } else if holds_alike == Some(true) {
                 present.extend(
                     rows_read_alike(connection, source_database, &source, &shared, true, version)
                         .await?,
@@ -990,7 +995,9 @@ async fn repair_candidates(
             }
             if let Some(decoded) = present.remove(key) {
                 refreshed += 1;
-                repairs.push(decoded);
+                if !settled.contains(key) {
+                    repairs.push(decoded);
+                }
             } else {
                 tombstoned += 1;
                 repairs.push(StoredRow::new(
@@ -1248,13 +1255,9 @@ fn may_be_shared(columns: &[&SourceColumn], key: &PrimaryKey) -> bool {
         .any(|(column, part)| read_alike_condition(column, part).is_some())
 }
 
-/// Whether two rows of the source can be one here: it has a value now that
-/// reads as another does which it can have too.
-async fn holds_rows_read_alike(
-    connection: &mut Conn,
-    database: &str,
-    table: &SourceTable,
-) -> Result<bool, PollError> {
+/// Under each of these the source has a row that another can be one with here:
+/// it holds a value that reads as another does which it can hold too.
+fn read_alike_conditions(table: &SourceTable) -> Result<Vec<String>, PollError> {
     use pintail_types::KeyPart;
     let mut conditions = Vec::new();
     for column in key_columns(table)? {
@@ -1271,17 +1274,35 @@ async fn holds_rows_read_alike(
             conditions.extend(read_alike_condition(column, &part));
         }
     }
+    Ok(conditions)
+}
+
+/// The keys here of the source's rows that others can be one with, or `None`
+/// where there are more than `most` such rows.
+async fn keys_read_alike(
+    connection: &mut Conn,
+    database: &str,
+    table: &SourceTable,
+    most: usize,
+) -> Result<Option<BTreeSet<PrimaryKey>>, PollError> {
+    let conditions = read_alike_conditions(table)?;
     if conditions.is_empty() {
-        return Ok(false);
+        return Ok(Some(BTreeSet::new()));
     }
-    let found: Option<u8> = connection
-        .query_first(format!(
-            "SELECT 1 FROM {} WHERE {} LIMIT 1",
+    let rows: Vec<Row> = connection
+        .query(format!(
+            "SELECT {} FROM {} WHERE {} LIMIT {}",
+            key_projection(table),
             qualified(database, &table.name),
-            conditions.join(" OR ")
+            conditions.join(" OR "),
+            most.saturating_add(1)
         ))
         .await?;
-    Ok(found.is_some())
+    if rows.len() > most {
+        return Ok(None);
+    }
+    let keys = rows.into_iter().map(|row| decode_key(table, row));
+    keys.collect::<Result<_, _>>().map(Some)
 }
 
 /// Keys looked up at once by [`rows_read_alike`]: many source rows can answer
@@ -1643,8 +1664,10 @@ async fn reconcile_by_lookup(
         SourceWalk::open(connection, source_database, &source, key_columns(&source)?).await?;
     let columns = key_columns(&source)?;
     // The last of the rows that share a key stands, as in a copy, and they can
-    // be pages apart.
-    let alike = holds_rows_read_alike(connection, source_database, &source).await?;
+    // be pages apart. They are held to the end where they are no more than a
+    // page. Where they are more, each page is compared with what the ones
+    // before it left: rows that share a key can then be written in turns.
+    let alike = keys_read_alike(connection, source_database, &source, chunk_rows).await?;
     let mut shared = BTreeMap::new();
     let differs = |row: &StoredRow| -> Result<bool, PollError> {
         let stored = snapshot.get(row.key())?;
@@ -1665,16 +1688,30 @@ async fn reconcile_by_lookup(
             .await?;
         let fetched = rows.len();
         let mut mutations = Vec::new();
+        let mut on_page = BTreeMap::new();
         for row in rows {
             source_count = source_count
                 .checked_add(1)
                 .ok_or_else(|| PollError::Decode("source row count exceeds UInt64".to_owned()))?;
             last_key = Some(walk.place(&row, &places, source.columns.len()));
             let decoded = decode_row(&target.source, row, source_count, version, false)?;
-            if alike && may_be_shared(&columns, decoded.key()) {
-                shared.insert(decoded.key().clone(), decoded);
+            let held = match &alike {
+                Some(alike) => alike.contains(decoded.key()).then_some(&mut shared),
+                None => may_be_shared(&columns, decoded.key()).then_some(&mut on_page),
+            };
+            if let Some(held) = held {
+                held.insert(decoded.key().clone(), decoded);
             } else if differs(&decoded)? {
                 mutations.push(decoded);
+            }
+        }
+        if !on_page.is_empty() {
+            let now = target.store.snapshot();
+            for row in on_page.into_values() {
+                let stored = now.get(row.key())?;
+                if stored.is_none_or(|stored| stored.values() != row.values()) {
+                    mutations.push(row);
+                }
             }
         }
         if fetched < chunk_rows {
@@ -2822,6 +2859,7 @@ async fn tombstone_absent_keys(
             version,
             None,
             Some(&mut *before_repair),
+            true,
         )
         .await?;
         count += tombstoned;

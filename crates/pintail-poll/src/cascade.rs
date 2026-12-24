@@ -864,6 +864,7 @@ async fn apply_table(
                 version,
                 Some(&mut written),
                 None,
+                false,
             )
             .await?;
             let mut verified = u64::try_from(candidates.len()).unwrap_or(u64::MAX);

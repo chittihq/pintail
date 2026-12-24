@@ -917,6 +917,11 @@ stays readable as a list of things to fix.
 - An `ENUM` value that was not in the declaration reads as nothing, as a
   declared empty label does, and a `SET` with an empty member reads as one
   without it: rows of a table that differ only in that are one row here.
+- Where the source has more than 10,000 rows that such a key can share with
+  others, a full comparison under change capture of a table with text in its
+  key does not hold them together: rows with one key that lie pages apart are
+  written one after the other each time, and a reader can see the earlier one
+  until the page of the last is done.
 - MySQL finds the rows of one `ENUM` or `SET` value by a range, and the next
   value only by reading the key's index from its start. A copy or a full
   comparison of a table with such a column in its key does so once for each
