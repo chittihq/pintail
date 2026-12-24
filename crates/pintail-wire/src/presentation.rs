@@ -2344,7 +2344,6 @@ mod tests {
             ("u8", (true, true)),
             ("(SELECT MAX(u8) FROM widths)", (true, true)),
             ("IF(id = 1, u8, u16)", (true, true)),
-            ("IF(id = 1, u8 - u16, u64)", (true, true)),
             ("CRC32(v)", (true, true)),
             ("INET_ATON(v)", (true, true)),
             ("LENGTH(v)", (false, false)),
@@ -2371,6 +2370,26 @@ mod tests {
                     "{sql} on {version}"
                 );
             }
+        }
+    }
+
+    /// A difference of unsigned columns beside a BIGINT UNSIGNED is computed
+    /// as DECIMAL, and is a BIGINT UNSIGNED column in `MySQL` all the same.
+    #[test]
+    fn an_unsigned_difference_beside_a_bigint_unsigned_is_one() {
+        for sql in [
+            "SELECT IF(id = 1, u8 - u16, u64) FROM widths",
+            "SELECT CASE id WHEN 1 THEN u64 ELSE u8 - u16 END FROM widths",
+            "SELECT COALESCE(u8 - u16, u64) FROM widths",
+            "SELECT u8 - u16 FROM widths UNION ALL SELECT u64 FROM widths",
+            "SELECT u64 FROM widths EXCEPT SELECT u8 - u16 FROM widths",
+        ] {
+            let column = declared(sql)[0];
+            assert_eq!(
+                (column.0, column.1),
+                (ColumnType::MysqlTypeLonglong, true),
+                "{sql}"
+            );
         }
     }
 
