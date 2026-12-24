@@ -597,6 +597,43 @@ async function stranger(subject: Subject, id: number, rows: number, origin: stri
   return other
 }
 
+/**
+ * The primary is reset, or restored from a backup, under its old name, and
+ * goes on: each new transaction takes a number the mirror has already. That
+ * looks like a server that gets what it lacked, and it never gets that.
+ * `seen` is whether the mirror watches the numbers come back.
+ */
+const reset = (ctx: Context, seen: boolean) => pair(ctx, async (subject, primary, replica) => {
+  await promote(replica)
+  // Read before, so that the mirror knows the log it is in.
+  await ctx.restart()
+  await subject.sql(round(2))
+  const wrong = await exact(subject, 'level-again')
+  const copied = await copies(subject)
+  const before = await served(subject)
+  if (!seen) await ctx.stop()
+  await statement(primary, 'RESET BINARY LOGS AND GTIDS')
+  const write = async (from: number, count: number) => { for (let n = 0; n < count; n++) await statement(primary, `INSERT INTO ${subject.schema}.a_side VALUES(${20_000 + from + n},1,'after the reset')`) }
+  // The mirror holds some 220 transactions: up to less, then past them.
+  if (seen) { await write(0, 100); await asks(subject); await write(100, 400) } else { await write(0, 500); await ctx.start() }
+  const { message, confirm: name } = await asks(subject)
+  const { faults } = await standsStill(subject, 20)
+  await ctx.restart()
+  faults.push(...(await standsStill(subject, 10)).faults)
+  if (await served(subject) !== before) faults.push('serves something else')
+  const resync = await subject.api(`${subject.path}/tables/a_side/resync`, 'POST').then(() => 'accepted', String)
+  if (!resync.includes('409')) faults.push(`a copy of one table is ${resync}`)
+  const early = await copied()
+  ctx.check('server:numbers-given-out-again-are-no-progress', !faults.length && !early.length && !notLive(subject).length, [...faults, ...early, JSON.stringify(notLive(subject))].join(', '))
+  ctx.check('server:a-reset-is-not-called-another-server', /history is not the one it had/.test(message) && !/different server|wrong server/.test(message) && name === await uuid(primary), message)
+  await subject.follow(primary)
+  await confirm(subject)
+  wrong.push(...await exact(subject, 'confirmed'))
+  await subject.sql(round(3))
+  wrong.push(...await exact(subject, 'after-writes-there'))
+  ctx.check('server:a-reset-server-is-taken-over-once-confirmed', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
 
 
 /**
@@ -730,6 +767,8 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-different-no-tables', area: 'operator', long: true, promise, run: ctx => different(ctx, 'no-tables') },
   { slug: 'server-different-no-database', area: 'operator', promise, run: ctx => different(ctx, 'no-database') },
   { slug: 'server-emptied', area: 'operator', promise, run: emptied },
+  { slug: 'server-reset', area: 'operator', long: true, promise, run: ctx => reset(ctx, true) },
+  { slug: 'server-reset-unseen', area: 'operator', long: true, promise, run: ctx => reset(ctx, false) },
   { slug: 'server-copy-cut-short', area: 'operator', long: true, promise, run: cutShort },
   { slug: 'server-same-name', area: 'operator', long: true, promise, run: sameName },
   { slug: 'server-fence-kept', area: 'operator', promise, run: fenced },

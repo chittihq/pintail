@@ -2084,9 +2084,19 @@ async fn run_cdc_inner(
                         sent_by: stream_server.clone(),
                     };
                     let tells = head.tells();
-                    if position.gtid_set.is_none()
-                        && let Some(why) = lineage::log_opened(&metadata, database_id, head)?
-                    {
+                    if let Some(applied) = &position.gtid_set {
+                        let said =
+                            lineage::log_opened_by_name(&metadata, database_id, head.clone())?;
+                        if let lineage::Reopened::StartedOver { why, last } = said {
+                            let server = stream_called.as_deref();
+                            let last = last.as_deref();
+                            if guard::history_is_gone(pool, server, applied, last).await? {
+                                other_log = Some(why);
+                                break;
+                            }
+                            lineage::log_renumbered(&metadata, database_id, head)?;
+                        }
+                    } else if let Some(why) = lineage::log_opened(&metadata, database_id, head)? {
                         other_log = Some(why);
                         break;
                     }

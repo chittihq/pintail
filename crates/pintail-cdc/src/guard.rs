@@ -214,9 +214,9 @@ pub(crate) fn decide(known: &Known, said: &Said, purpose: Purpose, now: DateTime
     if let Some(wait) = &known.wait
         && wait.at == known.at
         && wait.server == said.name()
-        && wait.doubt.is_some()
-        && wait.by_log
-        && purpose == Purpose::Tables
+        && let Some(doubt) = &wait.doubt
+        && (matches!(doubt, Doubt::StartedOver(_)) && known.applied().is_some()
+            || wait.by_log && purpose == Purpose::Tables)
     {
         let mut wait = wait.clone();
         wait.seen(now);
@@ -270,6 +270,15 @@ fn transactions(
     }
     let own = lacks.numbered_by(said.name(), true);
     let acknowledging = said.acknowledging && own.len() == lacks.len();
+    if !own.is_empty() && !acknowledging {
+        // It cannot get back what it numbered itself. It gives the numbers
+        // out again, and each of them would look like one that arrived.
+        return Err(Unfit::Doubt(Doubt::StartedOver(format!(
+            "it lacks {} of the transactions it had numbered itself, and gives their numbers to \
+             others by now",
+            own.len()
+        ))));
+    }
     if applied.missing_from(executed) == applied.len() && !acknowledging {
         // Not one transaction in common: no replica, however late.
         return Err(Unfit::Doubt(Doubt::AnotherServer(format!(
@@ -473,6 +482,47 @@ pub(crate) fn doubt_by_log(
     keep(metadata, database_id, known.wait.as_ref(), &wait)
 }
 
+/// Whether the server called `server`, whose log was started over since this
+/// mirror read it - up to `last`, if it is back before that - means to have in its log what was applied from
+/// there. It does not where it was told that all of that is purged, as a
+/// log is started over without losing its history.
+///
+/// # Errors
+///
+/// Returns an error when the server cannot be asked, or another one answers.
+pub(crate) async fn history_is_gone(
+    pool: &Pool,
+    server: Option<&str>,
+    applied: &MysqlGtidSet,
+    last: Option<&str>,
+) -> Result<bool, CdcError> {
+    let mut connection = pool.get_conn().await?;
+    if server_identity(&mut connection).await.called.as_deref() != server {
+        return Err(CdcError::Mysql(
+            std::io::Error::other("another server answered than sends the log").into(),
+        ));
+    }
+    let purged = connection
+        .query_first::<String, _>("SELECT @@GLOBAL.gtid_purged")
+        .await?
+        .unwrap_or_default();
+    let executed = executed_by(&mut connection).await?;
+    let here = applied.minus(&applied.minus(&executed));
+    if here.minus(&MysqlGtidSet::parse(&purged)?).is_empty() {
+        return Ok(false);
+    }
+    let Some(last) = last else {
+        return Ok(true);
+    };
+    // A stream resumes some files back where the files are small.
+    Ok(!connection
+        .query::<mysql_async::Row, _>("SHOW BINARY LOGS")
+        .await?
+        .iter()
+        .filter_map(|row| row.get::<String, _>(0))
+        .any(|file| file.eq_ignore_ascii_case(last)))
+}
+
 /// A source that has passed the guard: every connection of its pool is one to
 /// the server that did. Only [`admit`] makes one, and a stream that has opened
 /// its log there.
@@ -665,6 +715,54 @@ mod tests {
             let mut older = known(None, after(&format!("{A}:1-100")));
             assert_eq!(answer(&mut older, &said(A, &more), purpose, 0), "passes");
         }
+    }
+
+    #[test]
+    fn numbers_that_come_back_are_no_progress() {
+        let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
+        for (at, last) in [(0, 900), (5, 950), (10, 999), (15, 1000), (20, 1200)] {
+            let now = said(A, &format!("{A}:1-{last}"));
+            for purpose in [Purpose::Stream, Purpose::Tables] {
+                assert_eq!(answer(&mut mirror, &now, purpose, at), "started over");
+            }
+        }
+        // Its position was taken away, or an operator saved the address anew.
+        mirror.wait = None;
+        let now = said(A, &format!("{A}:1-1200"));
+        assert_eq!(answer(&mut mirror, &now, Purpose::Stream, 30), "passes");
+        // A replica that never numbered them waits for them, and gets them.
+        let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
+        let late = |last: u32| said(B, &format!("{A}:1-{last}"));
+        assert_eq!(answer(&mut mirror, &late(900), Purpose::Stream, 0), "waits");
+        assert_eq!(
+            answer(&mut mirror, &late(950), Purpose::Stream, 50),
+            "waits"
+        );
+        assert_eq!(
+            answer(&mut mirror, &late(1000), Purpose::Stream, 99),
+            "passes"
+        );
+        // Held back for a replica's acknowledgement, they are only late.
+        let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
+        let mut held = said(A, &format!("{A}:1-999"));
+        held.acknowledging = true;
+        assert_eq!(answer(&mut mirror, &held, Purpose::Stream, 0), "waits");
+    }
+
+    #[test]
+    fn a_reset_server_is_not_called_another_one() {
+        let mut mirror = known(Some(A), after(&format!("{A}:1-100")));
+        let reset = said(A, "");
+        assert_eq!(
+            answer(&mut mirror, &reset, Purpose::Stream, 0),
+            "started over"
+        );
+        let text = mirror.wait.clone().expect("a wait").to_string();
+        assert!(!text.contains("different server"), "{text}");
+        assert!(!text.contains("wrong server"), "{text}");
+        let mut mirror = known(Some(A), after(&format!("{A}:1-100")));
+        let other = said(B, &format!("{B}:1-100"));
+        assert_eq!(answer(&mut mirror, &other, Purpose::Stream, 0), "another");
     }
 
     #[test]
