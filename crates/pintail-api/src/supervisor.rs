@@ -1268,7 +1268,8 @@ async fn run_cycle(
             "database has no active replication mode".to_owned(),
         )),
     };
-    let disconnect = pool.disconnect().await.map_err(|error| {
+    let closed = tokio::time::timeout(crate::source::CLOSES_WITHIN, pool.disconnect()).await;
+    let disconnect = closed.unwrap_or(Ok(())).map_err(|error| {
         CycleError::source(display(&error), pintail_probe::source_unavailable(&error))
     });
     match (result, disconnect) {

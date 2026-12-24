@@ -392,22 +392,32 @@ impl RetiredTables {
 
     fn among(rows: &Rows, known: &HereAgain) -> Self {
         let mut tables = Self::default();
-        // Of two names that differ in their letters only one is mirrored, and
-        // that is the one that is: the other waits until that goes.
-        let live = rows.values().filter(|row| row.orphaned_at.is_none());
-        let live = live
+        // Of names that differ only in their letters one is mirrored: the live
+        // one, or else that of the table that was retired last. The others
+        // wait until it goes.
+        let mut live = rows
+            .values()
+            .filter(|row| row.orphaned_at.is_none())
             .map(|row| in_any_case(&row.name))
             .collect::<BTreeSet<_>>();
-        for (name, row) in rows
+        let mut retired = rows
             .iter()
-            .filter(|(_, row)| waits_to_be_back(row) && !live.contains(&in_any_case(&row.name)))
-        {
+            .filter(|(_, row)| waits_to_be_back(row))
+            .collect::<Vec<_>>();
+        retired.sort_by(|(_, one), (_, other)| other.orphaned_at.cmp(&one.orphaned_at));
+        for (name, row) in retired {
+            if live.contains(&in_any_case(&row.name)) {
+                continue;
+            }
             if known.get(name) == row.orphaned_at.as_ref() {
+                live.insert(in_any_case(&row.name));
                 tables.here_again.push(row.name.clone());
             } else {
                 tables.away.push(row.name.clone());
             }
         }
+        tables.here_again.sort();
+        tables.away.sort();
         tables
     }
 }
@@ -761,6 +771,18 @@ mod tests {
             RetiredTables::of(&node.metadata, "db", stored.probe_json.as_deref()).expect("retired")
         };
         assert_eq!(look(), RetiredTables::default());
+        // Of two that are both retired and both there again the later one is.
+        for (at, back) in [
+            ("2026-12-22T00:00:01Z", "Gone"),
+            ("2020-01-01T00:00:00Z", "gone"),
+        ] {
+            node.metadata.remove_table("db", "Gone").expect("remove");
+            node.track("Gone");
+            node.metadata
+                .mark_table_orphaned_as_spelled("db", "Gone", "DROP TABLE", at)
+                .expect("retire");
+            assert_eq!(look().here_again, [back]);
+        }
         node.metadata.remove_table("db", "Gone").expect("remove");
         assert_eq!(look().here_again, ["gone"]);
     }

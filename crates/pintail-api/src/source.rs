@@ -49,8 +49,11 @@ pub(crate) fn in_words(error: String) -> String {
 /// Closes what a job asked the source through. A source that does not take
 /// the goodbye in time holds the job no longer for it.
 pub(crate) async fn close(source: Source) {
-    let _ = tokio::time::timeout(Duration::from_secs(5), source.disconnect()).await;
+    let _ = tokio::time::timeout(CLOSES_WITHIN, source.disconnect()).await;
 }
+
+/// How long a source may take to have its connections closed.
+pub(crate) const CLOSES_WITHIN: Duration = Duration::from_secs(5);
 
 /// Why a job has no source to read.
 pub(crate) enum NoSource {
