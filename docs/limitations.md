@@ -946,8 +946,10 @@ stays readable as a list of things to fix.
   every one of them had changed.
 - Rows can move to the end of a table faster than its cursor walk reads them.
   A full comparison that stops there goes on in the next cycles, and the
-  table does not count as current until one of them reaches the end. Rows
-  deleted meanwhile go when it does.
+  database does not read as caught up until then. The cycle that reaches the
+  end removes the rows deleted meanwhile, and compares all tables with a
+  cursor once more, which reads each of them whole again. Where that is cut
+  short too, the next chance is the next scheduled comparison.
 - Under polling `caught_up` says what the last cycle read. A row that changed
   while that cycle was still reading, in a table it had read before or in a
   part it had read of one compared by its checksums, comes with the next

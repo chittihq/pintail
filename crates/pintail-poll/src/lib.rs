@@ -176,12 +176,27 @@ pub struct TablePollOutcome {
     /// read them, and the rest is left to the next cycle, which goes on from
     /// where this one stopped.
     pub stopped_early: bool,
+    /// Whether the full comparison this cycle went on with was begun by an
+    /// earlier one.
+    pub in_pieces: bool,
     /// Source aggregate chunks checked during this cycle.
     pub chunks_scanned: usize,
     /// Mismatched chunks whose full rows were fetched.
     pub chunks_redumped: usize,
     /// Stale rows tombstoned by targeted secondary-UNIQUE lookups.
     pub unique_repairs: usize,
+}
+
+impl TablePollOutcome {
+    /// Adds what a later pass of the same cycle did.
+    fn add(&mut self, later: &Self) {
+        self.changed |= later.changed;
+        self.ingested += later.ingested;
+        self.tombstones += later.tombstones;
+        self.unique_repairs += later.unique_repairs;
+        self.source_count = later.source_count;
+        self.version = later.version;
+    }
 }
 
 /// Successful database polling cycle.
@@ -341,8 +356,29 @@ pub async fn run_poll_cycle(
         reconcile_tables: BTreeSet::new(),
         ..options.clone()
     };
-    let mut compared =
-        poll_every_table(pool, metadata_path, database_id, report, targets, options).await?;
+    let mut compared = poll_every_table(
+        pool,
+        metadata_path,
+        database_id,
+        report,
+        targets,
+        options,
+        false,
+    )
+    .await?;
+    if compared.tables.iter().any(|table| table.in_pieces)
+        && !compared.tables.iter().any(|table| table.stopped_early)
+    {
+        compared = compare_once_more(
+            pool,
+            metadata_path,
+            database_id,
+            report,
+            compared,
+            after.clone(),
+        )
+        .await?;
+    }
     if !compared.tables.iter().any(|table| table.compared_in_full) {
         return Ok(compared);
     }
@@ -365,6 +401,7 @@ pub async fn run_poll_cycle(
         report,
         targets,
         after.clone(),
+        false,
     )
     .await?;
     for table in &mut compared.tables {
@@ -404,12 +441,7 @@ pub async fn run_poll_cycle(
                     ) == (0, 0, 0));
         }
         table.stopped_early = outcome.stopped_early;
-        table.changed |= outcome.changed;
-        table.ingested += outcome.ingested;
-        table.tombstones += outcome.tombstones;
-        table.unique_repairs += outcome.unique_repairs;
-        table.source_count = outcome.source_count;
-        table.version = outcome.version;
+        table.add(outcome);
     }
     compared.gone.extend(next.gone);
     compared.targets = next.targets;
@@ -417,6 +449,61 @@ pub async fn run_poll_cycle(
     compared
         .targets
         .sort_by(|left, right| left.source.name.cmp(&right.source.name));
+    Ok(compared)
+}
+
+/// Compares every table with a cursor in full, where comparisons that took
+/// more than one cycle have all come to their ends.
+///
+/// The tables beside them were compared cycles ago, and nothing proves them
+/// current before the next comparison is due: without this the database read
+/// as behind for a whole interval more. What is cut short here is left at that:
+/// each table was compared once already, and two that take turns in moving
+/// would have the others compared without end.
+async fn compare_once_more(
+    pool: &Pool,
+    metadata_path: &Path,
+    database_id: &str,
+    report: &ProbeReport,
+    mut compared: PollResult,
+    options: PollOptions,
+) -> Result<PollResult, PollError> {
+    let by_cursor = |name: &str| {
+        let mut tables = compared.tables.iter();
+        tables.any(|table| table.table == name && table.strategy == PollStrategy::Cursor)
+    };
+    let (targets, others) = compared
+        .targets
+        .into_iter()
+        .partition::<Vec<_>, _>(|target| by_cursor(&target.source.name));
+    let options = PollOptions {
+        reconcile: true,
+        ..options
+    };
+    let once_more = poll_every_table(
+        pool,
+        metadata_path,
+        database_id,
+        report,
+        targets,
+        options,
+        true,
+    )
+    .await?;
+    for outcome in &once_more.tables {
+        for table in &mut compared.tables {
+            if table.table == outcome.table {
+                table.add(outcome);
+                if outcome.compared_in_full {
+                    (table.reconciled, table.compared_in_full) = (true, true);
+                    table.in_pieces = false;
+                }
+            }
+        }
+    }
+    compared.gone.extend(once_more.gone);
+    compared.targets = once_more.targets;
+    compared.targets.extend(others);
     Ok(compared)
 }
 
@@ -436,6 +523,8 @@ fn live_rows(target: &PollTarget) -> Result<u64, PollError> {
 }
 
 /// One pass over the tables (see [`run_poll_cycle`]).
+/// One pass over `targets`. A full comparison that it cuts short goes on in the
+/// next cycle, unless `at_once`.
 async fn poll_every_table(
     pool: &Pool,
     metadata_path: &Path,
@@ -443,6 +532,7 @@ async fn poll_every_table(
     report: &ProbeReport,
     mut targets: Vec<PollTarget>,
     options: PollOptions,
+    at_once: bool,
 ) -> Result<PollResult, PollError> {
     validate_configuration(report, &targets, &options)?;
     targets.sort_by(|left, right| left.source.name.cmp(&right.source.name));
@@ -458,6 +548,7 @@ async fn poll_every_table(
             &report.database,
             target,
             &options,
+            at_once,
         )
         .await;
         let outcome = match polled {
@@ -1636,6 +1727,7 @@ async fn poll_table(
     source_database: &str,
     target: &mut PollTarget,
     options: &PollOptions,
+    at_once: bool,
 ) -> Result<TablePollOutcome, PollError> {
     let previous = metadata.poll_state(database_id, &target.source.name)?;
     let cursor = select_cursor(&target.source, options)?;
@@ -1753,7 +1845,7 @@ async fn poll_table(
             stopped_early = reached.is_some();
             if let Some(reached) = reached {
                 token.maximum = reached;
-                token.comparing = reconcile_requested;
+                token.comparing = reconcile_requested && !at_once;
                 token_json = token.encode()?;
             }
             // An earlier release, started again on this directory, would read
@@ -1900,6 +1992,7 @@ async fn poll_table(
         compared_in_full: reconcile_requested && !stopped_early,
         verified: strategy != PollStrategy::Cursor,
         stopped_early,
+        in_pieces: goes_on,
         chunks_scanned: sync.chunks_scanned,
         chunks_redumped: sync.chunks_redumped,
         unique_repairs: sync.unique_repairs,

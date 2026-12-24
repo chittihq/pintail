@@ -1969,7 +1969,9 @@ async fn a_comparison_cut_short_goes_on_and_is_recorded_at_its_end() {
              CREATE TABLE moving (id INT PRIMARY KEY, updated_at DATETIME(6) NOT NULL);\
              INSERT INTO moving WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < {STILL})\
                SELECT n, '2026-01-01' + INTERVAL n SECOND FROM d;\
-             INSERT INTO moving VALUES (1001,NOW(6)),(1002,NOW(6)),(1003,NOW(6));"
+             INSERT INTO moving VALUES (1001,NOW(6)),(1002,NOW(6)),(1003,NOW(6));\
+             CREATE TABLE steady (id INT PRIMARY KEY, updated_at DATETIME(6) NOT NULL);\
+             INSERT INTO steady SELECT * FROM moving WHERE id < 10;"
         ))
         .expect("schema");
     let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
@@ -1980,7 +1982,7 @@ async fn a_comparison_cut_short_goes_on_and_is_recorded_at_its_end() {
     metadata
         .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
         .expect("register the source");
-    let mut targets = empty_targets(&report, &metadata, workspace.path(), &["moving"]);
+    let mut targets = empty_targets(&report, &metadata, workspace.path(), &["moving", "steady"]);
     let recorded = || {
         let state = metadata.poll_state(DATABASE_ID, "moving").expect("state");
         state.expect("polled").last_reconcile_at.is_some()
@@ -2033,7 +2035,7 @@ async fn a_comparison_cut_short_goes_on_and_is_recorded_at_its_end() {
             metadata
                 .begin_table_resnapshot(DATABASE_ID, "moving")
                 .expect("forget the state");
-            targets = empty_targets(&report, &metadata, &directory.keep(), &["moving"]);
+            targets = empty_targets(&report, &metadata, &directory.keep(), &["moving", "steady"]);
         }
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         targets
@@ -2042,15 +2044,13 @@ async fn a_comparison_cut_short_goes_on_and_is_recorded_at_its_end() {
     assert!(!recorded(), "no walk was cut short");
 
     // The source is quiet. Nobody asks for a comparison: the one begun goes on
-    // where it stopped, which is past the rows that never moved.
-    let before = statements(&mysql);
+    // where it stopped. The table beside it was compared cycles ago and is
+    // looked at once more, so that the database is known to be current.
     let polled = cycle(targets, false, 1).await.expect("poll");
-    let read = statements(&mysql) - before;
     let moving = outcome(&polled, "moving");
+    assert!(outcome(&polled, "steady").verified);
     assert!(moving.reconciled && moving.verified, "{moving:?}");
     assert!(recorded());
-    // Its keys are read once, a page each, and its rows not again.
-    assert!(read < STILL as u64 * 3 / 2, "{read} pages");
     assert_eq!(row_count(&polled.targets, "moving"), STILL + 3);
     pool.disconnect().await.expect("disconnect");
 }

@@ -3073,6 +3073,7 @@ mod tests {
                     compared_in_full: true,
                     verified,
                     stopped_early: false,
+                    in_pieces: false,
                     chunks_scanned: 0,
                     chunks_redumped: 0,
                     unique_repairs: 0,
