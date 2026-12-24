@@ -258,6 +258,10 @@ pub(crate) struct WaitingForSource {
     /// Another server that is known answers there as well, and a polled
     /// database goes on with that one.
     pub aside: bool,
+    /// What to call the server by to say that it has the same data, which is
+    /// asked of a polled database alone and copies nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_data: Option<String>,
     pub message: String,
 }
 
@@ -271,6 +275,7 @@ impl From<pintail_cdc::SourceWait> for WaitingForSource {
             needs_confirmation: wait.doubt.is_some(),
             confirm: wait.confirmed_by().map(str::to_owned),
             aside: wait.aside,
+            same_data: wait.same_data_on().map(str::to_owned),
             message: wait.to_string(),
         }
     }

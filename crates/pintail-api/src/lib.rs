@@ -299,6 +299,7 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route("/databases/{id}/test", post(test_connection))
         .route("/databases/{id}/probe", get(probe_database))
         .route("/databases/{id}/mode", post(set_mode))
+        .route("/databases/{id}/source", post(source::same_data))
         .route("/databases/{id}/status", get(database_status))
         .route(
             "/databases/{id}/upstream-tables",

@@ -7,7 +7,7 @@ import type { DlqRecord, QueryResponse, SnapshotStatus, TableSummary } from '@/t
 const route = useRoute()
 const router = useRouter()
 const { request } = usePintailApi()
-const { databases, databasesLoaded, statuses, deadLetters, error, loading, loadControlPlane, setMode, setReconcileInterval, forceSnapshot, resetDatabase, runTableAction, removeTable, discardDlq, retryDlq, tableProgress, seedTableProgress, sessionEpoch } = useControlPlane()
+const { databases, databasesLoaded, statuses, deadLetters, error, loading, loadControlPlane, setMode, setReconcileInterval, forceSnapshot, confirmSameData, resetDatabase, runTableAction, removeTable, discardDlq, retryDlq, tableProgress, seedTableProgress, sessionEpoch } = useControlPlane()
 
 const databaseId = computed(() => String(route.params.id))
 const database = computed(() => databases.value.find((item) => item.id === databaseId.value) ?? null)
@@ -126,6 +126,11 @@ function askResnapshot() {
   confirmed.value = sourceWait.value?.confirm
   if (confirmed.value) confirmingSource.value = true
   else void resnapshot()
+}
+
+/// The server that was shown: another may be in question by now.
+async function sameData(server: string) {
+  if (database.value && await confirmSameData(database.value.id, server)) await loadDatabaseDetail()
 }
 
 async function resnapshot(server?: string) {
@@ -343,10 +348,11 @@ function describeTable(table: TableSummary) {
 
     <Alert v-if="sourceWait" data-testid="waiting-for-source" variant="destructive" class="mb-4">
       <AlertTriangle />
-      <AlertTitle>{{ sourceWait.needs_confirmation ? 'Replication stopped: is this the right server?' : 'Replication stands still' }}</AlertTitle>
+      <AlertTitle>{{ sourceWait.aside ? 'One of the servers at this address is not known' : sourceWait.needs_confirmation ? 'Replication stopped: is this the right server?' : 'Replication stands still' }}</AlertTitle>
       <AlertDescription>
         <p class="first-letter:uppercase">{{ sourceWait.message }}</p>
         <Button v-if="sourceWait.confirm" variant="outline" size="sm" class="mt-2" data-testid="confirm-source-open" @click="askResnapshot">This is the right server…</Button>
+        <Button v-if="sourceWait.same_data" variant="outline" size="sm" class="mt-2 ml-2" data-testid="same-data" @click="sameData(sourceWait.same_data)">It has the same data</Button>
       </AlertDescription>
     </Alert>
 

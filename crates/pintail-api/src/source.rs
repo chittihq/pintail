@@ -9,13 +9,20 @@
 
 use std::time::Duration;
 
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+};
 use pintail_cdc::{Admission, Source, SourceWait};
 use pintail_meta::DatabaseRecord;
+use serde::Deserialize;
 
 use crate::{
-    ApiState,
+    ApiState, audit,
+    auth::AuthPrincipal,
     controls::{CopyFailure, Unbegun},
     error::ApiError,
+    events::ApiEvent,
 };
 
 /// How long the guard may take. A server that takes the connection and then
@@ -129,6 +136,52 @@ impl ApiState {
             })),
         }
     }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SourceRequest {
+    /// The server the status asks about, as it calls it there.
+    server: String,
+    /// It has the same data as the servers that are known.
+    same_data: bool,
+}
+
+/// An operator's word that a server a polled database asks about has the same
+/// data. It is polled like the others from then on, and nothing is copied.
+pub(crate) async fn same_data(
+    Extension(principal): Extension<AuthPrincipal>,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(request): Json<SourceRequest>,
+) -> Result<Json<crate::databases::DatabaseResponse>, ApiError> {
+    principal.require_operator()?;
+    principal.authorize_database(&id)?;
+    crate::databases::load_database(&state, &principal, &id)?;
+    let server = request.server;
+    if !request.same_data {
+        return Err(ApiError::bad_request(
+            "say same_data: true, or correct the connection if it is another server",
+        ));
+    }
+    if !pintail_cdc::same_data(&state.metadata()?, &id, &server).map_err(ApiError::internal)? {
+        return Err(ApiError::conflict(format!(
+            "this database does not ask whether server {server} has the same data: that is asked \
+             of the server its status names, and only while the database is polled"
+        )));
+    }
+    audit::record(
+        &state,
+        &principal,
+        "database.source_same_data",
+        Some(("database", &id)),
+        Some(serde_json::json!({"server": server})),
+    );
+    state.publish(ApiEvent::database(
+        "replication.source_known",
+        &id,
+        format!("server {server} has the same data, as an operator says, and is polled"),
+    ));
+    crate::databases::get(Extension(principal), State(state), Path(id)).await
 }
 
 #[cfg(test)]

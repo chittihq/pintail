@@ -26,7 +26,7 @@ const FORMAT_DESCRIPTION_EVENT: u8 = 0x0f;
 mod fence;
 mod gtid;
 mod guard;
-pub use guard::{Admission, Source, admit};
+pub use guard::{Admission, Source, admit, same_data};
 mod head;
 mod lineage;
 pub use lineage::{Doubt, SourceWait};

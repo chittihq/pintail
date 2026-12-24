@@ -36,6 +36,7 @@ const HEADS: usize = 4;
 /// A mirror that takes nothing from the server that answers, as it lacks
 /// transactions applied here or is not the server this mirror is of.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // each is one thing that is known of it
 pub struct SourceWait {
     /// What the server calls itself.
     pub server: String,
@@ -65,6 +66,10 @@ pub struct SourceWait {
     /// polled database goes on with that one meanwhile.
     #[serde(default)]
     pub aside: bool,
+    /// The database is polled, so an operator can say of a server in doubt that
+    /// it has the same data, and nothing is copied for it.
+    #[serde(default)]
+    pub(crate) polled: bool,
     /// When it was last asked.
     looked: DateTime<Utc>,
     /// How long it has got none of them, as far as it was asked.
@@ -115,6 +120,15 @@ impl SourceWait {
         (self.doubt != Some(Doubt::NoTables)).then_some(self.server.as_str())
     }
 
+    /// What an operator calls the server by to say that it has the same data.
+    /// `None` where that is not in question, or is not enough: a log is one
+    /// server's, and a server that was reset or is empty is not what it was.
+    #[must_use]
+    pub fn same_data_on(&self) -> Option<&str> {
+        let another = matches!(self.doubt, Some(Doubt::AnotherServer(_) | Doubt::Lost));
+        (self.polled && another).then_some(self.server.as_str())
+    }
+
     /// The wait for an operator, at `now`, after what was `known`.
     pub(crate) fn in_doubt(
         known: Option<&Self>,
@@ -135,6 +149,7 @@ impl SourceWait {
             at: at.to_owned(),
             by_log: false,
             aside: false,
+            polled: false,
             looked: now,
             waited: Duration::ZERO,
             fewest: u64::MAX,
@@ -173,6 +188,7 @@ impl SourceWait {
             at: String::new(),
             by_log: false,
             aside: false,
+            polled: false,
             looked: now,
             waited: Duration::ZERO,
             fewest: missing,
@@ -285,7 +301,17 @@ impl std::fmt::Display for SourceWait {
                 formatter,
                 "{WRONG_ADDRESS}If it is the right one, confirm that with a forced snapshot that \
                  names {server} as the server, which replaces every table here with what it has."
-            ),
+            )
+            .and_then(|()| {
+                if self.same_data_on().is_none() {
+                    return Ok(());
+                }
+                formatter.write_str(
+                    " If it has the same data, as another replica has or the same server in a \
+                     new container, say that instead: it is polled like the others then, and \
+                     nothing is copied.",
+                )
+            }),
         }
     }
 }

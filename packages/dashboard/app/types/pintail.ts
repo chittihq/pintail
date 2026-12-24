@@ -112,6 +112,12 @@ export interface ReplicationStatus {
     /// What a forced snapshot names as its `server` to confirm this one.
     /// Absent where only a reset takes the database over.
     confirm?: string
+    /// Another server that is known answers there too, and polling goes on
+    /// with that one.
+    aside: boolean
+    /// What to call the server by to say that it has the same data, which
+    /// copies nothing. Asked of a polled database alone.
+    same_data?: string
     message: string
   }
 }

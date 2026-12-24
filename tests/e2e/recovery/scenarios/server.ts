@@ -1120,6 +1120,71 @@ async function polledReplicas(ctx: Context) {
   } finally { for (const source of [primary, ...replicas]) await source.close() }
 }
 
+/** The mirror of a polled MariaDB, whose container can be made again behind the same address. Its host name is all that tells it from another, and changes each time. */
+async function inContainers(ctx: Context, body: (subject: Subject, source: Source, again: () => Promise<void>) => Promise<void>) {
+  const source = new Source(true, [], 'mariadb:11.4', 'mariadb-a')
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'polling', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.land()
+      await body(subject, source, async () => {
+        await source.recreate()
+        subject.proxy.leadTo(source.host, source.port)
+        await subject.follow(source)
+      })
+    })
+  } finally { await source.close() }
+}
+
+/**
+ * Without GTIDs nothing says whether a new name has the same data, so an
+ * operator is asked, once for each. The answer copies nothing and is kept.
+ */
+const sameData = (ctx: Context) => inContainers(ctx, async (subject, source, again) => {
+  const wrong: string[] = [], faults: string[] = []
+  const copied = await copies(subject)
+  const say = (server?: string) => subject.api(`${subject.path}/source`, 'POST', { server, same_data: true }).then(() => 'accepted', String)
+  if (await say('mariadb-a:3306/953') === 'accepted') faults.push('accepted what nobody had asked')
+  await again()
+  await subject.sql("INSERT INTO a_side VALUES(7001,1,'again'); DELETE FROM a_side WHERE id=11")
+  const wait = await asks(subject, 60_000)
+  faults.push(...(await standsStill(subject, 10)).faults)
+  if (!wait.same_data || !/same data/.test(wait.message)) faults.push(`does not offer it: ${JSON.stringify(wait)}`)
+  if (await say('another:3306/953') === 'accepted') faults.push('accepted for another server')
+  const answer = await say(wait.same_data)
+  if (answer !== 'accepted') faults.push(answer)
+  wrong.push(...await exact(subject, 'the-same-data'))
+  await ctx.restart()
+  await subject.sql("UPDATE a_side SET body='kept',seq=3 WHERE id=3")
+  wrong.push(...await exact(subject, 'after-a-restart'))
+  const early = await copied()
+  ctx.check('server:the-same-data-is-said-once-and-copies-nothing', !faults.length && !wrong.length && !early.length, [...faults, ...wrong, ...early].join(' || '))
+  // Another log, or another server, is no matter of the same data.
+  await again()
+  const next = await asks(subject, 60_000)
+  ctx.check('server:each-name-is-asked-about', next.server !== wait.server && !next.aside, JSON.stringify(next))
+  // Another connection leads to a server with other rows.
+  const other = await stranger(subject, 957, 3, 'other', [], 'mariadb:11.4')
+  try {
+    const before = await served(subject)
+    subject.proxy.among = [other, source]
+    await say(next.server)
+    const third = await asks(subject, 60_000)
+    await subject.sql("INSERT INTO a_side VALUES(7003,1,'beside')")
+    await Bun.sleep(15_000)
+    const { replication } = await subject.status()
+    const has = (await subject.replicaRows('SELECT body FROM a_side WHERE id=7003'))[0]?.[0]
+    ctx.check('server:the-known-one-is-polled-while-another-is-in-question', third.server.endsWith('/957') && Boolean(replication.waiting_for_source) && has === 'beside' && before !== await served(subject), `${JSON.stringify(replication.waiting_for_source)} ${has}`)
+    subject.proxy.among = []
+    await subject.configure({ dsn: subject.dsn() })
+    wrong.push(...await exact(subject, 'its-own-again'))
+    ctx.check('server:and-nothing-of-the-other-is-taken', !wrong.length, wrong.join(' || '))
+  } finally { await other.close() }
+  await subject.prove()
+})
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -1148,6 +1213,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-restarted-often', area: 'operator', long: true, promise, run: ctx => restartedOften(ctx) },
   { slug: 'server-restarted-often-mariadb', area: 'operator', long: true, promise, run: ctx => restartedOften(ctx, 'mariadb:11.4') },
   { slug: 'server-polled-replicas', area: 'operator', long: true, promise, run: polledReplicas },
+  { slug: 'server-same-data', area: 'operator', long: true, promise, run: sameData },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },

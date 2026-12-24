@@ -309,6 +309,7 @@ fn retention(logs: &[(String, u64)], file: &str, position: u64) -> Retention {
 pub(crate) fn decide(known: &Known, said: &Said, purpose: Purpose, now: DateTime<Utc>) -> Answer {
     let mut answer = judge(known, said, purpose, now);
     if let Answer::Stands(wait) = &mut answer {
+        wait.polled = known.polled && known.applied().is_none();
         let own = known.own_lacked(said);
         wait.own = if own.is_empty() {
             let before = known.wait.as_ref().filter(|wait| wait.at == known.at);
@@ -783,6 +784,33 @@ fn learned(
     Ok(())
 }
 
+/// An operator says that `server`, which a polled database asks about, has the
+/// same data as those that are known. It is polled like them from here on.
+///
+/// `Ok(false)` where that server is not in question, or not by its data.
+///
+/// # Errors
+///
+/// Returns an error when the control plane cannot be read or written.
+pub fn same_data(metadata: &MetaStore, database_id: &str, server: &str) -> Result<bool, CdcError> {
+    let known = Known::of(metadata, database_id)?;
+    let asked = known.wait.as_ref().and_then(SourceWait::same_data_on);
+    if !known.polled || known.applied().is_some() || asked != Some(server) {
+        return Ok(false);
+    }
+    if !known.knows(server) {
+        let mut polled = metadata.polled_source(database_id)?;
+        polled.also.push(server.to_owned());
+        metadata.set_polled_source(database_id, &polled)?;
+    }
+    metadata.set_source_wait(database_id, None)?;
+    pintail_log::log_info!(
+        "poll db={database_id} an operator says that server {server} has the same data: it is \
+         polled like the others"
+    );
+    Ok(true)
+}
+
 /// The server called `server` is the one this mirror is of: a wait is over,
 /// and its name is known from here on.
 pub(crate) fn passed(
@@ -933,9 +961,28 @@ pub async fn admit(
     confirmed: Option<&str>,
 ) -> Result<Admission, CdcError> {
     // No handle of the control plane is held while the server is asked.
-    let known = Known::of(&MetaStore::open(metadata_path)?, database_id)?;
+    let mut known = Known::of(&MetaStore::open(metadata_path)?, database_id)?;
     let mut connection = pool.get_conn().await?;
-    let (said, answer) = ask(&mut connection, &known, database, Purpose::Tables).await?;
+    let (mut said, mut answer) = ask(&mut connection, &known, database, Purpose::Tables).await?;
+    // Behind a balancer the next connection may lead to a server that is
+    // known. The one in question is noted, and keeps nobody from polling that.
+    let mut held = Vec::new();
+    while confirmed.is_none()
+        && known.polled
+        && matches!(answer, Answer::Stands(_))
+        && !known.knows(said.name())
+        && held.len() < 2
+    {
+        let metadata = MetaStore::open(metadata_path)?;
+        note(&metadata, database_id, &known, &said, &answer)?;
+        drop(metadata);
+        // Held, or the pool would hand out the same again.
+        let next = pool.get_conn().await?;
+        held.push(std::mem::replace(&mut connection, next));
+        known = Known::of(&MetaStore::open(metadata_path)?, database_id)?;
+        (said, answer) = ask(&mut connection, &known, database, Purpose::Tables).await?;
+    }
+    drop(held);
     if let Some(confirmed) = confirmed {
         if said.server.called.as_deref() != Some(confirmed) {
             return Err(CdcError::NotConfirmed {
@@ -970,9 +1017,30 @@ pub async fn admit(
     Ok(match answer {
         Answer::Stands(wait) => Admission::Stands(wait),
         Answer::Passes { .. } => {
-            Admission::Passes(bound(connection.opts(), said.server.called, &known.also()))
+            let source = bound(connection.opts(), said.server.called, &known.also());
+            if known.polled {
+                drop(connection);
+                reach(&source).await?;
+            }
+            Admission::Passes(source)
         }
     })
+}
+
+/// Has a connection to `source` ready in its pool. Behind a balancer that
+/// takes turns the next one leads to another server, and where that is one in
+/// question, each job would meet it again just after the guard had passed.
+async fn reach(source: &Source) -> Result<(), CdcError> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match source.pool.get_conn().await {
+            Ok(_) => return Ok(()),
+            // Another server refused, see `only_on`.
+            Err(MysqlError::Server(error)) if error.code == 1242 && tries < 5 => {}
+            Err(error) => return Err(CdcError::Mysql(error)),
+        }
+    }
 }
 
 /// A pool to the address of `opts` whose every connection fails unless the
@@ -1366,6 +1434,49 @@ mod tests {
             );
         }
         assert_eq!(answer(&mut mirror, &late, Purpose::Tables, 70), "lost");
+    }
+
+    #[test]
+    fn an_operator_says_that_a_server_has_the_same_data() {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        let now = "2026-12-24T00:00:00Z";
+        metadata
+            .upsert_database("db-1", "app", b"unused", now)
+            .expect("a database");
+        metadata
+            .upsert_snapshot_table("db-1", "t", None, None)
+            .expect("a table");
+        let mode = |mode: &str| {
+            metadata
+                .update_database_probe("db-1", "{}", mode, now)
+                .expect("the mode");
+        };
+        let ask = |server: &str| {
+            let known = Known::of(&metadata, "db-1").expect("known");
+            let mut now = said(server, "");
+            now.executed = None;
+            let answer = decide(&known, &now, Purpose::Tables, Utc::now());
+            note(&metadata, "db-1", &known, &now, &answer).expect("noted");
+            matches!(answer, Answer::Passes { .. })
+        };
+        let same = |server: &str| same_data(&metadata, "db-1", server).expect("stored");
+        mode("polling");
+        let (one, two, three) = ("one:3306/7", "two:3306/7", "three:3306/7");
+        assert!(ask(one));
+        assert!(!same(two), "nobody asked about it");
+        assert!(!ask(two));
+        assert!(!same(three), "the question is about another one");
+        assert!(ask(one), "and the known one is polled meanwhile");
+        assert!(same(two));
+        assert!(ask(two) && ask(one));
+        assert!(!ask(three), "each name is asked about");
+        // It is no word on whose log this is.
+        mode("cdc");
+        assert!(!ask(two));
+        assert!(!same(two));
+        let wait = SourceWait::of(&metadata, "db-1").expect("read");
+        assert_eq!(wait.expect("a wait").same_data_on(), None);
     }
 
     #[test]

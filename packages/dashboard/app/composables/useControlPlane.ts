@@ -550,6 +550,17 @@ export function useControlPlane() {
     return done
   }
 
+  /// Says that `server`, which a polled database asks about, has the same data.
+  async function confirmSameData(databaseId: string, server: string) {
+    const done = await mutate('Same data', () =>
+      request(`/databases/${databaseId}/source`, {
+        method: 'POST',
+        body: JSON.stringify({ server, same_data: true }),
+      }))
+    if (done) toast('The server is polled like the others')
+    return done
+  }
+
   async function runTableAction(databaseId: string, table: TableSummary, action: 'resync' | 'reconcile' | 'pause' | 'resume') {
     // Asked once: the server admits a table action behind at most the
     // running replication cycle, and a refusal names what holds the
@@ -671,6 +682,7 @@ export function useControlPlane() {
     setMode,
     setReconcileInterval,
     forceSnapshot,
+    confirmSameData,
     runTableAction,
     removeTable,
     tableProgress,
