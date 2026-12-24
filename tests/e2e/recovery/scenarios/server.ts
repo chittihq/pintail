@@ -895,6 +895,45 @@ async function withoutALog(ctx: Context) {
   } finally { await source.close() }
 }
 
+/**
+ * The server that sends the log is another than the one that answered the
+ * queries, as behind a proxy that parts them. It was not asked who it is, so
+ * nothing it sends is applied, and the cycle says why. Once one server does
+ * both, replication goes on. The server takes another number between the two
+ * here, which looks the same from this side.
+ */
+const parted = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await promote(replica)
+  const copied = await copies(subject)
+  await ctx.stop()
+  let open = () => {}
+  const split = async () => { subject.proxy.streamGate = new Promise<void>(resolve => { open = resolve }) }
+  const faults: string[] = []
+  await split()
+  await subject.sql(round(2))
+  let held = subject.proxy.heldStreams
+  await ctx.start()
+  const before = await served(subject)
+  for (const number of [1953, 953]) {
+    await until('a stream was asked for', async () => subject.proxy.heldStreams > held, 60_000)
+    held = subject.proxy.heldStreams
+    await statement(primary, `SET GLOBAL server_id=${number}`)
+    const release = open
+    await split()
+    release()
+    await Bun.sleep(3_000)
+    if (await served(subject) !== before) faults.push(`applied what ${number} sent`)
+  }
+  const said = (await subject.activity()).some(run => run.status === 'error' && /server_id 953 answers queries, and the one with server_id 1953 sends/.test(run.error ?? ''))
+  ctx.check('server:nothing-is-applied-from-a-server-that-was-not-asked', !faults.length && said, `${faults.join(', ')} ${said ? '' : 'and no error says so'}`)
+  subject.proxy.streamGate = undefined
+  open()
+  const wrong = await exact(subject, 'one-server-again')
+  const again = await copied()
+  ctx.check('server:goes-on-once-one-server-does-both', !wrong.length && !again.length, [...wrong, ...again].join(' || '))
+  await subject.prove()
+})
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -916,6 +955,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-other-name', area: 'operator', long: true, promise, run: otherName },
   { slug: 'server-purged-while-opening', area: 'operator', promise, run: purgedWhileOpening },
   { slug: 'server-without-a-log', area: 'operator', promise, run: withoutALog },
+  { slug: 'server-parted-by-a-proxy', area: 'operator', promise, run: parted },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },

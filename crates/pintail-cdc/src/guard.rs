@@ -455,7 +455,15 @@ async fn open_log(
         while let Some(event) = stream.next().await {
             let event = event?;
             match event.header().event_type_raw() {
-                ROTATE_EVENT => {}
+                // Made up by the server that sends the log.
+                ROTATE_EVENT => {
+                    let sends = event.header().server_id();
+                    if let Some(answers) = server.id
+                        && answers != sends
+                    {
+                        return Ok(Some(CdcError::SplitSource { answers, sends }));
+                    }
+                }
                 FORMAT_DESCRIPTION_EVENT => {
                     opened.head = Some(LogHead {
                         file: file.to_owned(),
@@ -467,10 +475,11 @@ async fn open_log(
                 _ => break,
             }
         }
-        Ok(())
+        Ok(None)
     };
     match tokio::time::timeout(OPENS_WITHIN, read).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some(split))) => return Err(split),
         Ok(Err(MysqlError::Server(error))) if error.code == 1236 => {
             opened.refused = Some(error.message);
         }

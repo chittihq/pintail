@@ -477,6 +477,19 @@ pub enum CdcError {
     /// `MySQL` protocol or server failure.
     #[error("MySQL CDC failed: {0}")]
     Mysql(#[from] MysqlError),
+    /// One server answers the queries and another sends the binary log.
+    #[error(
+        "the source is two servers: the one with server_id {answers} answers queries, and the \
+         one with server_id {sends} sends the binary log. A proxy that parts them stands \
+         between, and what the second sends cannot be checked by asking the first, so nothing \
+         of it was applied. Connect to one server, or let the proxy lead both to the same one"
+    )]
+    SplitSource {
+        /// The `server_id` of the server that was asked.
+        answers: u32,
+        /// The `server_id` of the server that sends the log.
+        sends: u32,
+    },
     /// A purged source position requires a fresh snapshot.
     #[error("CDC position requires resnapshot: {reason}")]
     NeedsResync {
@@ -1616,9 +1629,16 @@ async fn run_cdc_inner(
                         .contains(EventFlags::LOG_EVENT_ARTIFICIAL_F);
                     // Made up by the server that sends the stream, where the
                     // events after it carry the number of the one that wrote
-                    // them. Another than the one that answered, behind a
-                    // proxy: no end a mark carries counts on this stream.
-                    if artificial && stream_server_id != Some(event.header().server_id()) {
+                    // them. Another than the one that answered was never
+                    // asked who it is, and nothing it sends is applied.
+                    let sends = event.header().server_id();
+                    if artificial
+                        && let Some(answers) = stream_server_id
+                        && answers != sends
+                    {
+                        return Err(CdcError::SplitSource { answers, sends });
+                    }
+                    if artificial && stream_server_id.is_none() {
                         stream_server = None;
                         stream_called = None;
                     }
