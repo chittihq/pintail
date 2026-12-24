@@ -1230,6 +1230,7 @@ async fn remove_absent_table(
             ".removed-{}",
             Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ));
+        pintail_store::stop_merges_under(&directory);
         std::fs::rename(&directory, &retired).map_err(ApiError::internal)?;
         pintail_store::publish_changes_under(&directory);
         std::fs::remove_dir_all(&retired).map_err(ApiError::internal)?;

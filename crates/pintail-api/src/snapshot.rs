@@ -327,6 +327,7 @@ fn remove_stores(state: &ApiState, database_id: &str) -> Result<(), ApiError> {
         .join(database_id)
         .join("tables");
     if tables_dir.exists() {
+        pintail_store::stop_merges_under(&tables_dir);
         std::fs::remove_dir_all(&tables_dir).map_err(ApiError::internal)?;
         pintail_store::publish_changes_under(&tables_dir);
     }
@@ -1473,6 +1474,7 @@ pub(crate) fn open_tracked_store(
             // wholesale, so the data carries no information worth keeping:
             // rebuild the store around the source's current shape instead of
             // refusing forever.
+            pintail_store::stop_merges_under(&directory);
             std::fs::remove_dir_all(&directory).map_err(display)?;
             pintail_store::publish_changes_under(&directory);
             let version = match history.last() {

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod handover_tests;
 mod key_order;
 #[cfg(test)]
 mod key_shape_tests;
@@ -520,12 +522,18 @@ pub struct TableStore {
     staged_ids: std::ops::Range<u64>,
 }
 
-/// One background size-tier merge in flight.
-struct BackgroundMerge {
-    worker: std::thread::JoinHandle<()>,
+/// One background size-tier merge in flight. Dropped, it is stopped, and its
+/// thread waited for.
+pub(crate) struct BackgroundMerge {
+    /// Taken once it was waited for.
+    worker: Option<std::thread::JoinHandle<()>>,
     /// The outputs: one group for a merge, one per input for an upgrade.
     receiver: std::sync::mpsc::Receiver<Result<Vec<Vec<segment::SegmentMeta>>, StoreError>>,
+    /// Set to have it end early, with nothing to publish.
+    stop: Arc<std::sync::atomic::AtomicBool>,
     input_files: Vec<String>,
+    /// The segment IDs reserved for what it writes.
+    ids: std::ops::Range<u64>,
     /// The most inputs the rewrite holds open at one key.
     depth: usize,
     /// Set for the rewrite of old-format segments into the current format:
@@ -535,6 +543,34 @@ struct BackgroundMerge {
     for_fewer_files: bool,
     /// It is the upgrade of segments the planner asked to divide.
     divides: bool,
+}
+
+impl BackgroundMerge {
+    /// Asks it to end early.
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether its thread is done, so that nothing waits for it.
+    fn has_ended(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    /// Waits for its thread to end.
+    fn join(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for BackgroundMerge {
+    fn drop(&mut self) {
+        self.stop();
+        self.join();
+    }
 }
 
 /// The crash-consistency boundaries of one kind of background rewrite.
@@ -558,9 +594,10 @@ const UPGRADE_SITES: RewriteSites = RewriteSites {
 
 /// Segment IDs one background rewrite reserves through a manifest publish.
 const RESERVED_SEGMENT_IDS: u64 = 65_536;
+/// How often a wait for a merge looks whether it was asked to end.
+const STOP_NOTICED_WITHIN: std::time::Duration = std::time::Duration::from_millis(20);
 /// Segment file bytes one upgrade rewrites at most, unless its first segment
-/// alone is larger: a replication stream's tables wait for a rewrite they
-/// started before they close, so one is kept to a few seconds of work.
+/// alone is larger, so that one is a few seconds of work.
 const UPGRADE_GROUP_BYTES: u64 = 64 * 1024 * 1024;
 /// The same for segments written again in smaller blocks: this takes the
 /// place of a merge, which reads as much.
@@ -667,55 +704,80 @@ fn refuse_a_lost_manifest(
 
 impl Drop for TableStore {
     fn drop(&mut self) {
-        // Hold the writer lock (and input files) until output publication has
-        // stopped. Dropping a JoinHandle detaches it; a subsequent writer's
-        // orphan sweep must never race the old worker's temporary-file rename.
-        // A merge that finishes is published before the lock goes: a writer
-        // that closes with its merge thrown away, and whose successor starts
-        // the same merge again, never gets one done.
+        // Nobody waits for a merge of minutes to close a table: every other
+        // table of a replication stream closes with it, and its next cycle
+        // begins once they have. Where the lock stays with the process, the
+        // merge goes on under it, and the next writer takes it over.
+        //
+        // Elsewhere the lock is held until the merge has ended: a subsequent
+        // writer's orphan sweep must never race the old worker's
+        // temporary-file rename. One that finishes is published before the
+        // lock goes: a writer that closes with its merge thrown away, and
+        // whose successor starts the same merge again, never gets one done.
+        if self.publication.keeps_lock()
+            && !self.asked_to_yield()
+            && self
+                .background
+                .as_ref()
+                .is_some_and(|merge| !merge.has_ended())
+        {
+            self.publication.merge = self.background.take();
+        }
         self.settle_background_merge();
     }
 }
 
 impl TableStore {
-    fn discard_background_merge(&mut self) {
-        if let Some(merge) = self.background.take() {
-            let _ = merge.worker.join();
+    fn asked_to_yield(&self) -> bool {
+        self.merge_yield.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a merge or an upgrade of this table runs, one an earlier
+    /// writer of it started included. One that has ended is published first.
+    pub fn still_merging(&mut self) -> bool {
+        if self
+            .background
+            .as_ref()
+            .is_some_and(BackgroundMerge::has_ended)
+        {
+            self.settle_background_merge();
         }
+        self.background.is_some()
     }
 
     /// Waits for the merge in flight and publishes what it wrote. A merge
     /// asked to yield ends early with nothing to publish.
     fn settle_background_merge(&mut self) {
-        let Some(merge) = self.background.take() else {
+        let Some(mut merge) = self.background.take() else {
             return;
         };
-        let BackgroundMerge {
-            worker,
-            receiver,
-            input_files,
-            depth,
-            upgrade,
-            for_fewer_files,
-            divides,
-        } = merge;
-        let (inputs, is_upgrade) = (input_files.len(), upgrade.is_some() && !divides);
-        let outcome = receiver.recv();
-        let _ = worker.join();
+        let outcome = loop {
+            if self.asked_to_yield() {
+                merge.stop();
+            }
+            match merge.receiver.recv_timeout(STOP_NOTICED_WITHIN) {
+                Ok(outcome) => break Some(outcome),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        merge.join();
+        let (inputs, depth) = (merge.input_files.len(), merge.depth);
+        let is_upgrade = merge.upgrade.is_some() && !merge.divides;
         match outcome {
-            Ok(Ok(outputs)) => {
-                if let Err(error) =
-                    self.publish_merge(&input_files, outputs, upgrade, !for_fewer_files)
+            Some(Ok(outputs)) => {
+                let (upgrade, folds) = (merge.upgrade, !merge.for_fewer_files);
+                if let Err(error) = self.publish_merge(&merge.input_files, outputs, upgrade, folds)
                 {
                     self.note_failed_rewrite(&error, inputs, depth, is_upgrade);
                 } else {
                     let _ = self.reclaim_obsolete_segments();
                 }
             }
-            Ok(Err(error)) => {
+            Some(Err(error)) => {
                 self.note_failed_rewrite(&error, inputs, depth, is_upgrade);
             }
-            Err(_) => {
+            None => {
                 self.note_failed_rewrite(&thread_ended(), inputs, depth, is_upgrade);
             }
         }
@@ -820,7 +882,7 @@ impl TableStore {
         truncate_wal_on_flush: bool,
     ) -> Result<Option<Self>, StoreError> {
         let lock_path = directory.join(WRITER_LOCK_FILE);
-        let publication = Publisher::claim(directory, &lock_path, || {
+        let mut publication = Publisher::claim(directory, &lock_path, || {
             let writer_lock = open_lock(&lock_path)?;
             lock_writer(&writer_lock, "lock table writer")?;
             Ok(writer_lock)
@@ -845,7 +907,8 @@ impl TableStore {
         if collapse_identical_segments(directory, &mut manifest)? {
             changed = true;
         }
-        remove_orphan_segments(directory, &manifest)?;
+        let being_written = publication.merge.as_ref().map(|merge| merge.ids.clone());
+        remove_orphan_segments(directory, &manifest, &being_written.unwrap_or_default())?;
         let mut commit_version = manifest.committed_version;
         if options.transactional {
             // Rows after the last commit record were never acknowledged;
@@ -921,7 +984,8 @@ impl TableStore {
             opening.unchanged();
         }
 
-        Ok(Some(Self {
+        let background = publication.merge.take();
+        let mut opened = Self {
             publication,
             instance: STORE_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             directory: directory.to_path_buf(),
@@ -937,13 +1001,16 @@ impl TableStore {
             table_id,
             truncate_wal_on_flush,
             commit_version,
-            background: None,
+            background,
             last_background_error: None,
             merge_yield: Arc::default(),
             merges_behind: false,
             staged: Vec::new(),
             staged_ids: 0..0,
-        }))
+        };
+        // A table without writes may see nobody ask again before it closes.
+        opened.still_merging();
+        Ok(Some(opened))
     }
 
     /// The highest committed local-transaction version.
@@ -1620,8 +1687,9 @@ impl TableStore {
     /// cannot be published, or obsolete segments cannot be reclaimed.
     pub fn reset_for_resnapshot(&mut self) -> Result<(), StoreError> {
         // Old inputs must no longer be read when reclaimed, and a completed
-        // result must never be published into the new empty generation.
-        self.discard_background_merge();
+        // result must never be published into the new empty generation. This
+        // stops the merge and waits for it.
+        self.background = None;
         let _published = self.publication.publishing();
         self.wal.reset()?;
         let mut next_manifest = Manifest::empty(&self.schema);
@@ -2024,10 +2092,10 @@ impl TableStore {
                 return Ok(false);
             }
         };
-        let Some(merge) = self.background.take() else {
+        let Some(mut merge) = self.background.take() else {
             return Ok(false);
         };
-        let _ = merge.worker.join();
+        merge.join();
         let outputs = match outcome {
             Ok(outputs) => outputs,
             Err(error) => {
@@ -2316,7 +2384,8 @@ impl TableStore {
         let directory = self.directory.clone();
         let schema = self.schema.clone();
         let options = self.options;
-        let yield_flag = Arc::clone(&self.merge_yield);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(self.asked_to_yield()));
+        let yield_flag = Arc::clone(&stop);
         let (sender, receiver) = std::sync::mpsc::channel();
         let running = crate::maintenance::UpgradeRunning::start();
         // An upgrade is never behind: it paces itself under statements.
@@ -2356,9 +2425,11 @@ impl TableStore {
             })
             .map_err(|error| StoreError::io("spawn segment upgrade thread", error))?;
         self.background = Some(BackgroundMerge {
-            worker,
+            worker: Some(worker),
             receiver,
+            stop,
             input_files,
+            ids: id_base..id_base.saturating_add(RESERVED_SEGMENT_IDS),
             depth: 1,
             upgrade: Some(bytes),
             for_fewer_files: false,
@@ -2537,7 +2608,8 @@ impl TableStore {
         let directory = self.directory.clone();
         let schema = self.schema.clone();
         let options = self.options;
-        let yield_flag = Arc::clone(&self.merge_yield);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(self.asked_to_yield()));
+        let yield_flag = Arc::clone(&stop);
         let (sender, receiver) = std::sync::mpsc::channel();
         // Queued here, so the merge's bytes are pending from now; the
         // worker waits its turn among the other tables' merges.
@@ -2571,15 +2643,17 @@ impl TableStore {
                 };
                 drop(open_inputs);
                 drop(ticket);
-                // The owner joins this worker before releasing its writer
-                // lock; the next open may then sweep unpublished chunks.
+                // Whoever holds the table's writer lock holds this merge:
+                // the lock goes only after this thread.
                 let _ = sender.send(result.map(|outputs| vec![outputs]));
             })
             .map_err(|error| StoreError::io("spawn compaction thread", error))?;
         self.background = Some(BackgroundMerge {
-            worker,
+            worker: Some(worker),
             receiver,
+            stop,
             input_files,
+            ids: id_base..id_base.saturating_add(RESERVED_SEGMENT_IDS),
             depth: plan.open.inputs,
             upgrade: None,
             for_fewer_files: plan.for_fewer_files,
@@ -2916,22 +2990,21 @@ impl TableStore {
     /// Moves the table's directory to `new_directory`, keeping the writer
     /// open: the WAL and lock handles follow the directory, the manifest
     /// and segments are addressed relative to it from here on. A background
-    /// compaction in flight is collected first so no worker writes into the
-    /// old path. Snapshots taken before the move keep the old path and
+    /// compaction in flight is stopped first so no worker writes into the
+    /// old path; the next one is planned anew. Snapshots taken before the
+    /// move keep the old path and
     /// fail on their next read, so the caller moves at a quiet boundary (a
     /// DDL position in the stream).
     ///
     /// # Errors
     ///
-    /// Returns an error when a background merge fails to finish, the target
-    /// already exists, or the filesystem refuses the move.
+    /// Returns an error when the target already exists, or the filesystem
+    /// refuses the move.
     pub fn rename_directory(&mut self, new_directory: impl AsRef<Path>) -> Result<(), StoreError> {
-        while self.background.is_some() {
-            self.poll_background_merge()?;
-            if self.background.is_some() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+        if let Some(merge) = &self.background {
+            merge.stop();
         }
+        self.settle_background_merge();
         let new_directory = new_directory.as_ref();
         if new_directory.exists() {
             return Err(StoreError::io(
@@ -4591,7 +4664,17 @@ fn same_file_contents(left: &Path, right: &Path) -> Result<bool, StoreError> {
     }
 }
 
-fn remove_orphan_segments(directory: &Path, manifest: &Manifest) -> Result<(), StoreError> {
+/// Removes the segment files nothing names. Those with an ID of
+/// `being_written` are a running merge's: whole ones and one half written,
+/// which its publication names.
+fn remove_orphan_segments(
+    directory: &Path,
+    manifest: &Manifest,
+    being_written: &std::ops::Range<u64>,
+) -> Result<(), StoreError> {
+    let being_written = |file_name: &str| {
+        segment::id_in_name(file_name).is_some_and(|id| being_written.contains(&id))
+    };
     let pinned = pinned_manifests(directory);
     let mut live = manifest
         .segments
@@ -4621,7 +4704,7 @@ fn remove_orphan_segments(directory: &Path, manifest: &Manifest) -> Result<(), S
             && !live.contains(file_name);
         let interrupted_segment_write =
             file_name.starts_with(".segment-") && file_name.ends_with(".ptseg.tmp");
-        if orphan_segment || interrupted_segment_write {
+        if (orphan_segment || interrupted_segment_write) && !being_written(file_name) {
             segment::forget_cached_blocks(&path);
             std::fs::remove_file(&path).map_err(|error| {
                 StoreError::io(format!("remove orphan segment {}", path.display()), error)

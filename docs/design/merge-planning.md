@@ -40,6 +40,14 @@ against this page.
    comes round. It never goes to one whose merge still runs, and does not count
    as the table's turn. But for that deep table neither kind can take the place
    of the other, and nothing is owed.
+   No table waits for its merge to close. In the server, which keeps the lock
+   of every table it wrote, a merge that still runs when its writer closes goes
+   on under that lock, and the next writer takes it over: it leaves the files
+   the merge writes alone, starts none beside it, and publishes it once it is
+   done. Two tables of a database merge in their turn at a time and one for its
+   pile, whichever cycle started them. Whoever removes or replaces a table's
+   directory ends its merge first, and so does a stream asked to stop. Without
+   the lock a closing writer waits for the merge, as it always did.
 3. **A window folds the oldest changes first**, the lowest keys first among
    those as old, over as many bases as fit the row budget. Only the changes
    that reach the window count against it, with what has to be read for their
@@ -59,9 +67,8 @@ against this page.
    asks at most 2,048 segments and stops after 4,096 reads; one not asked yet,
    or that cannot be read, is not small. A table is planned at most twice in a
    cycle, for its turn and for its pile. What a chosen plan holds that was not
-   asked is read by the merge's own thread before it writes. That does not make
-   it free: a table that is closed at the end of a cycle waits for its merge.
-   But merges read side by side there, and a stop is noticed between two
+   asked is read by the merge's own thread before it writes.
+   Merges read side by side there, and a stop is noticed between two
    inputs. Such a merge takes the whole share of rule 6 until it knows them,
    and then gives back what it does not need. If its blocks turn out larger
    than that it ends there, and the next plan is cut: it reads what is still

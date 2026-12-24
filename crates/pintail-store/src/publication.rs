@@ -35,7 +35,10 @@ use std::{
     },
 };
 
-use crate::{StoreError, store::WRITER_LOCK_FILE};
+use crate::{
+    StoreError,
+    store::{BackgroundMerge, WRITER_LOCK_FILE},
+};
 
 /// Leases one process keeps at most. Each is an open file; past this the
 /// least recently released goes, and its table is walked until a writer
@@ -49,6 +52,10 @@ struct Entry {
     /// The table's writer lock, kept by the process while no writer is
     /// open, with when it was released for choosing which lease goes first.
     lease: Option<(File, u64)>,
+    /// The merge that ran when the last writer closed. It goes on under the
+    /// lease, which keeps every other writer from its inputs and its output,
+    /// and the writer that adopts the lease takes it over.
+    merge: Option<BackgroundMerge>,
     /// Names the run of the table's history this entry has vouched for
     /// without a break: set when the entry is made, and replaced whenever
     /// the files may have been swapped for another table's - see
@@ -217,6 +224,7 @@ pub(crate) fn lease_unwritten(directory: &Path) -> Option<u64> {
         writers: 0,
         generation,
         lease: Some((lock, generation)),
+        merge: None,
         lineage: 0,
     };
     entry.begin_lineage();
@@ -229,28 +237,59 @@ pub(crate) fn lease_unwritten(directory: &Path) -> Option<u64> {
         .and_then(|entry| entry.lease.as_ref().map(|_| entry.generation))
 }
 
-/// Records a change made to table files without their writer: a directory
-/// removed or replaced wholesale. Moves the generation of every table at or
-/// below `path`, and lets go of the lease on any that has no writer open,
-/// since the files it vouched for are gone.
-pub fn publish_changes_under(path: &Path) {
-    let path = std::fs::canonicalize(path)
+/// `path` as a writer spells it, also when its last part is gone.
+fn as_opened(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
         .ok()
         .or_else(|| {
             let parent = std::fs::canonicalize(path.parent()?).ok()?;
             Some(parent.join(path.file_name()?))
         })
-        .unwrap_or_else(|| path.to_path_buf());
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Ends the merges that closed writers left running for the tables at or
+/// below `path`, and returns when none of them writes there any more. For
+/// whoever is about to remove or replace those directories without their
+/// writers: a merge that went on would write into what comes in their place.
+/// What the merges wrote is swept at the next open, and they are planned
+/// again.
+pub fn stop_merges_under(path: &Path) {
+    let path = as_opened(path);
+    let left = registry_read()
+        .iter_mut()
+        .filter(|(directory, _)| directory.starts_with(&path))
+        .filter_map(|(_, entry)| entry.merge.take())
+        .collect::<Vec<_>>();
+    for merge in &left {
+        merge.stop();
+    }
+    // Waits for each, now that the registry is free again.
+    drop(left);
+}
+
+/// Records a change made to table files without their writer: a directory
+/// removed or replaced wholesale. Moves the generation of every table at or
+/// below `path`, and lets go of the lease on any that has no writer open,
+/// since the files it vouched for are gone. A merge still running there
+/// should have been ended before ([`stop_merges_under`]); it is now.
+pub fn publish_changes_under(path: &Path) {
+    let path = as_opened(path);
+    let mut left = Vec::new();
     registry().retain(|directory, entry| {
         if !directory.starts_with(&path) {
             return true;
         }
         entry.generation = next_generation();
         entry.begin_lineage();
+        if entry.writers == 0 {
+            left.extend(entry.merge.take());
+        }
         entry.writers > 0
     });
     crate::manifest::forget_under(&path);
     directories_changed();
+    drop(left);
 }
 
 /// A writer's claim on one table: it holds the table's writer lock for as
@@ -258,6 +297,14 @@ pub fn publish_changes_under(path: &Path) {
 pub(crate) struct Publisher {
     directory: Arc<Path>,
     lock: Option<File>,
+    /// The merge an earlier writer left running, until this one takes it,
+    /// and the one this writer leaves running. One nobody can take over ends
+    /// when this is dropped.
+    pub(crate) merge: Option<BackgroundMerge>,
+    /// Has the lock stay with the process when this writer closes, as
+    /// [`retain_writer_locks`] does for all of them.
+    #[cfg(test)]
+    pub(crate) keeps_lock: bool,
 }
 
 impl Publisher {
@@ -275,6 +322,8 @@ impl Publisher {
         lock: impl FnOnce() -> Result<File, StoreError>,
     ) -> Result<Self, StoreError> {
         let directory: Arc<Path> = Arc::from(directory);
+        // Ended once the registry is free: it was of a table that is gone.
+        let mut of_another_table = Vec::new();
         {
             let mut registry = registry();
             if let Some(entry) = registry.get_mut(directory.as_ref())
@@ -285,8 +334,12 @@ impl Publisher {
                     return Ok(Self {
                         directory,
                         lock: Some(leased),
+                        #[cfg(test)]
+                        keeps_lock: entry.merge.is_some(),
+                        merge: entry.merge.take(),
                     });
                 }
+                of_another_table.extend(entry.merge.take());
                 if entry.writers == 0 {
                     registry.remove(directory.as_ref());
                 } else {
@@ -310,6 +363,7 @@ impl Publisher {
                     return Err(error);
                 };
                 if !same_file(&leased, lock_path) {
+                    of_another_table.extend(entry.merge.take());
                     if entry.writers == 0 {
                         registry.remove(directory.as_ref());
                     } else {
@@ -321,6 +375,9 @@ impl Publisher {
                 return Ok(Self {
                     directory,
                     lock: Some(leased),
+                    #[cfg(test)]
+                    keeps_lock: entry.merge.is_some(),
+                    merge: entry.merge.take(),
                 });
             }
         };
@@ -338,7 +395,20 @@ impl Publisher {
         Ok(Self {
             directory,
             lock: Some(locked),
+            merge: None,
+            #[cfg(test)]
+            keeps_lock: false,
         })
+    }
+
+    /// Whether the lock stays with this process when this writer closes, so
+    /// that a merge may go on without one.
+    pub(crate) fn keeps_lock(&self) -> bool {
+        #[cfg(test)]
+        if self.keeps_lock {
+            return true;
+        }
+        self.lock.is_some() && RETAIN_LOCKS.load(Ordering::Relaxed)
     }
 
     /// Whether the lock held is still the one at `lock_path`, and so the
@@ -385,6 +455,9 @@ impl Publisher {
 
 impl Drop for Publisher {
     fn drop(&mut self) {
+        // Declared before the registry is taken, so that one nobody can take
+        // over is waited for after it is free again.
+        let mut merge = self.merge.take();
         let mut registry = registry();
         let Some(entry) = registry.get_mut(self.directory.as_ref()) else {
             return;
@@ -393,10 +466,12 @@ impl Drop for Publisher {
         if entry.writers > 0 {
             return;
         }
+        let keeps_lock = self.keeps_lock();
         match self.lock.take() {
             // Closing changes no file, so the generation stands.
-            Some(lock) if RETAIN_LOCKS.load(Ordering::Relaxed) => {
+            Some(lock) if keeps_lock => {
                 entry.lease = Some((lock, next_generation()));
+                entry.merge = merge.take();
                 evict_leases(&mut registry);
             }
             _ => {
@@ -408,7 +483,7 @@ impl Drop for Publisher {
 }
 
 /// Lets go of the leases released longest ago until at most [`MAX_LEASES`]
-/// remain.
+/// remain, or only those a merge runs under.
 fn evict_leases(registry: &mut HashMap<PathBuf, Entry>) {
     let leased = registry
         .values()
@@ -421,7 +496,7 @@ fn evict_leases(registry: &mut HashMap<PathBuf, Entry>) {
         .iter()
         .filter_map(|(directory, entry)| {
             let (_, since) = entry.lease.as_ref()?;
-            (entry.writers == 0).then(|| (*since, directory.clone()))
+            (entry.writers == 0 && entry.merge.is_none()).then(|| (*since, directory.clone()))
         })
         .collect::<Vec<_>>();
     released.sort_unstable();

@@ -138,6 +138,7 @@ impl LocalDatabase {
             .any(|other| other.state == "ready" && other.name.eq_ignore_ascii_case(table));
         let directory = table_directory(&self.tables_root, table);
         if !finished && directory.exists() {
+            pintail_store::stop_merges_under(&directory);
             std::fs::remove_dir_all(&directory).map_err(internal)?;
             pintail_store::publish_changes_under(&directory);
         }

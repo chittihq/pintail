@@ -1366,15 +1366,12 @@ stays readable as a list of things to fix.
   retries until the next flush makes the plan eligible again.
 - Size-tier merges run on a background thread by default
   (`background_compaction`); the ingest path only spawns them and publishes
-  their results, but a replication cycle ends only when the merges it started
-  have ended. A large one therefore holds back the changes of every table of
-  that database until it is done: replication lag that comes and goes. In
-  measurements that was 45 seconds while tens of thousands of small files of
-  one table were merged, and two to three and a half minutes for a fold of 8
-  million rows with 20 columns. At most one merge is in flight per table, an
-  explicit `compact()` defers while one runs, and a failed background merge is
-  recorded and retried by the next eligible pass. A merge that has begun still
-  cannot be cancelled mid-flight; its orphan chunks are swept at the next open.
+  their results. At most one merge is in flight per table, and three per
+  database are started at the end of a replication cycle: while two large
+  folds run, for minutes each, the other tables of that database wait for
+  their turn and collect small files. A schema change that renames a table, an
+  operator's action on the database and a restart of the server end a merge
+  that runs, and what it had done is done again.
 - A very wide table with random keys, beside hundreds of tables that change as
   often, is flushed more often than its changes can be folded. Its small files
   stay limited only as far as merges are left for it, and reads of it get

@@ -1384,6 +1384,13 @@ fn key_mode_tag(key_mode: KeyMode) -> u8 {
     }
 }
 
+/// The ID in the name of a segment's file, or of one half written.
+pub(crate) fn id_in_name(file_name: &str) -> Option<u64> {
+    let name = file_name.strip_prefix('.').unwrap_or(file_name);
+    let (id, _) = name.strip_prefix("segment-")?.split_once('.')?;
+    id.parse().ok()
+}
+
 pub(crate) fn write(
     directory: &Path,
     id: u64,

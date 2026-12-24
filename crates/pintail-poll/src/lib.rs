@@ -721,8 +721,7 @@ async fn has_tables(connection: &mut Conn, database: &str) -> Result<bool, PollE
 }
 
 /// Segment upgrades one finished polling cycle may start: each rewrites a
-/// bounded group of one table's segments, and the cycle's tables wait for
-/// it when they close.
+/// bounded group of one table's segments.
 const UPGRADES_STARTED_PER_CYCLE: usize = 1;
 
 /// Moves the segment-upgrade sweep forward at the end of a polling cycle,

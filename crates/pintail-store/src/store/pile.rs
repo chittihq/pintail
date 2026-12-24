@@ -27,8 +27,7 @@ use crate::segment::SegmentMeta;
 /// Small segments past which a table has a pile.
 pub(super) const BACKLOG_FILES: usize = 64;
 /// Files one merge takes at most, so that one pass over a table of very
-/// small files stays short: a replication stream waits at its end for the
-/// merges it started.
+/// small files stays short: no other pile of the database is merged beside it.
 pub(super) const MAX_FILES: usize = 2048;
 /// The weight of a segment that fills an output.
 pub(super) const FULL: u64 = 1 << 20;
@@ -37,7 +36,7 @@ pub(super) const FULL: u64 = 1 << 20;
 /// is taken again afterwards.
 const FINISHED: u64 = FULL / 8 * 5;
 /// Full segments one merge of a pile writes at most, however many files that
-/// takes: the stream waits for it when its tables close.
+/// takes: the other piles of the database wait for it.
 const PILE_OUTPUTS: u64 = 16;
 /// Small files a run holds at least for [`oldest_small_run`] to take it.
 const LEAST_RUN: usize = 16;

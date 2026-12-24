@@ -5503,6 +5503,7 @@ fn remove_generation_files(
         pintail_store::publish_changes_under(&retired);
     }
     if directory.exists() {
+        pintail_store::stop_merges_under(&directory);
         std::fs::remove_dir_all(&directory).map_err(|source| StoreError::Io {
             action: "remove a superseded table directory".to_owned(),
             source,
@@ -7608,15 +7609,16 @@ fn settle_paused_skips(
     Ok(())
 }
 
-/// Tables whose compaction one finished stream may start, taken in turn.
-/// Each merge is bounded by the store's per-pass row budget and runs on a
-/// thread of its own, so this is also how many such threads a stream leaves
-/// behind it.
-const MERGES_STARTED_PER_STREAM: usize = 2;
+/// Tables of one database that merge in their turn at a time. A stream that
+/// finished starts merges up to this many, and one that an earlier stream
+/// started and that still runs is among them: each merge is a thread of its
+/// own that outlives the stream, so without this every cycle of a few
+/// seconds would leave two more behind a merge of minutes.
+const MERGES_IN_TURN: usize = 2;
 
 /// Segment upgrades one finished stream may start, when it started no
-/// merge: each rewrites a bounded group of one table's segments, and the
-/// stream's tables wait for it when they close.
+/// merge and none runs: each rewrites a bounded group of one table's
+/// segments.
 const UPGRADES_STARTED_PER_STREAM: usize = 1;
 
 /// Which tables wait for the start kept for a pile, and since when, counted
@@ -7675,6 +7677,44 @@ fn merge_turns() -> &'static std::sync::Mutex<HashMap<PathBuf, u64>> {
     TURNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// What a merge that a stream started is for.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MergeFor {
+    /// The table's turn.
+    Turn,
+    /// Its pile of small files.
+    Pile,
+}
+
+/// The merges streams of this process started, by the directory of their
+/// table, until one looks and finds them done.
+fn merges_started() -> std::sync::MutexGuard<'static, HashMap<PathBuf, MergeFor>> {
+    static STARTED: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, MergeFor>>> =
+        std::sync::OnceLock::new();
+    STARTED
+        .get_or_init(std::sync::Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The merges an earlier stream started that still run, one for each of
+/// `targets`. One that is done is published.
+fn merges_still_running(targets: &mut [CdcTarget]) -> Vec<Option<MergeFor>> {
+    targets
+        .iter_mut()
+        .map(|target| {
+            let running = target.store.still_merging();
+            let mut started = merges_started();
+            if running {
+                started.get(target.store.directory()).copied()
+            } else {
+                started.remove(target.store.directory());
+                None
+            }
+        })
+        .collect()
+}
+
 /// What a merge that `act` may start left running, and `false` where it
 /// failed: unmerged segments still answer correctly, and the next stream tries
 /// again.
@@ -7693,14 +7733,18 @@ fn start_merge(
 
 /// Starts the merges a finished stream may start, and answers how many run.
 ///
-/// First [`MERGES_STARTED_PER_STREAM`] tables in turn, the one whose last merge
+/// First [`MERGES_IN_TURN`] tables in turn, the one whose last merge
 /// here is longest ago first, get the merge their segments call for: with
 /// enough tables whose rows change after every flush, any other order leaves
 /// some waiting for good. Beside those, one start is kept for a pile of small
 /// files, of the table where that merge removes the most. It only makes fewer
-/// files, so it is not the table's turn, and no table waits for it.
+/// files, so it is not the table's turn, and no table waits for it. What an
+/// earlier stream started and still runs keeps its place in either.
 fn start_merges(targets: &mut [CdcTarget], stop: Option<&CycleStop>) -> usize {
     let stopped = || stop.is_some_and(CycleStop::requested);
+    let still = merges_still_running(targets);
+    let of = |what: MergeFor| still.iter().filter(|merge| **merge == Some(what)).count();
+    let (mut in_their_turn, piles_merged) = (of(MergeFor::Turn), of(MergeFor::Pile));
     let mut in_turn = {
         let turns = merge_turns()
             .lock()
@@ -7708,6 +7752,7 @@ fn start_merges(targets: &mut [CdcTarget], stop: Option<&CycleStop>) -> usize {
         targets
             .iter()
             .enumerate()
+            .filter(|(index, _)| still[*index].is_none())
             .map(|(index, target)| {
                 let turn = turns.get(target.store.directory());
                 (turn.copied().unwrap_or(0), index)
@@ -7715,19 +7760,24 @@ fn start_merges(targets: &mut [CdcTarget], stop: Option<&CycleStop>) -> usize {
             .collect::<Vec<_>>()
     };
     in_turn.sort_unstable();
-    let mut running = 0;
     for (_, index) in in_turn {
-        if running >= MERGES_STARTED_PER_STREAM || stopped() {
+        if in_their_turn >= MERGES_IN_TURN || stopped() {
             break;
         }
         if start_merge(&mut targets[index], TableStore::maintain) {
-            running += 1;
+            in_their_turn += 1;
+            let directory = targets[index].store.directory().to_path_buf();
+            merges_started().insert(directory.clone(), MergeFor::Turn);
             let mut turns = merge_turns()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let turn = turns.values().max().map_or(1, |latest| latest + 1);
-            turns.insert(targets[index].store.directory().to_path_buf(), turn);
+            turns.insert(directory, turn);
         }
+    }
+    let running = in_their_turn + piles_merged;
+    if piles_merged > 0 {
+        return running;
     }
     let mut piles = targets
         .iter_mut()
@@ -7748,9 +7798,10 @@ fn start_merges(targets: &mut [CdcTarget], stop: Option<&CycleStop>) -> usize {
             break;
         }
         if start_merge(&mut targets[index], TableStore::merge_pile) {
-            waiting().served(targets[index].store.directory());
-            running += 1;
-            break;
+            let directory = targets[index].store.directory();
+            waiting().served(directory);
+            merges_started().insert(directory.to_path_buf(), MergeFor::Pile);
+            return running + 1;
         }
     }
     running
@@ -9810,6 +9861,88 @@ mod tests {
         drop(targets);
         let targets = small_targets(directory.path(), 10);
         assert_eq!(targets[9].store.segment_count(), 1);
+    }
+
+    const LONG_MERGE_DIRECTORY: &str = "PINTAIL_TEST_LONG_MERGE_DIRECTORY";
+
+    /// The cycles of a stream go on beside a merge that takes longer than
+    /// they do, as those of the server, which keeps the locks of its tables.
+    /// That is for the whole process, so this is one of its own.
+    #[test]
+    #[ignore = "child process that keeps its writer locks"]
+    fn cycles_beside_a_long_merge() {
+        let Some(directory) = std::env::var_os(LONG_MERGE_DIRECTORY) else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(directory);
+        pintail_store::retain_writer_locks();
+        let none = std::collections::BTreeSet::new();
+        let mut targets = small_targets(&directory, 12);
+        for (index, target) in targets.iter_mut().enumerate() {
+            // One merge at a time works, and the first is the long one.
+            let rows = if index == 0 { 400_000 } else { 10 };
+            for version in 1..=2 {
+                let rows = numbered(0..rows, version);
+                target.store.ingest_cdc(rows).expect("ingest");
+                target.store.flush().expect("flush");
+            }
+        }
+        super::maintain_targets(&mut targets, None, true, &none);
+        drop(targets);
+        let (mut most, mut beside_the_long_one, mut cycle) = (0, 0, 3);
+        loop {
+            let mut targets = small_targets(&directory, 12);
+            let long = targets[0].store.still_merging();
+            beside_the_long_one += usize::from(long);
+            if long {
+                let rows = numbered(0..10, cycle);
+                targets[11].store.ingest_cdc(rows).expect("ingest");
+                cycle += 1;
+            }
+            super::maintain_targets(&mut targets, None, true, &none);
+            let running = targets
+                .iter_mut()
+                .map(|target| usize::from(target.store.still_merging()))
+                .sum::<usize>();
+            most = most.max(running);
+            if running == 0 {
+                let merged = targets[0].store.snapshot().scan().expect("scan");
+                assert!(merged == numbered(0..400_000, 2), "{} rows", merged.len());
+                for (index, target) in targets.iter().enumerate().skip(1) {
+                    assert_eq!(target.store.segment_count(), 1, "table {index}");
+                }
+                let last = targets[11].store.snapshot().scan().expect("scan");
+                assert_eq!(last, numbered(0..10, cycle - 1));
+                break;
+            }
+            drop(targets);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        println!("{most} merges at most, {beside_the_long_one} cycles beside the long one");
+        assert!(beside_the_long_one >= 3, "{beside_the_long_one} cycles");
+        assert!(most <= super::MERGES_IN_TURN + 1, "{most} merges at once");
+    }
+
+    #[test]
+    fn a_long_merge_holds_up_no_cycle_and_collects_no_others() {
+        let directory = tempfile::tempdir().expect("directory");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "tests::cycles_beside_a_long_merge",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("PINTAIL_MERGE_THREADS", "1")
+            .env(LONG_MERGE_DIRECTORY, directory.path())
+            .output()
+            .expect("child");
+        let told = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && told.contains("cycles beside the long one"),
+            "{told}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// A table that writes one row over and over holds next to nothing in

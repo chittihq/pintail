@@ -22,8 +22,10 @@ fn dropping_store_keeps_writer_lock_until_background_output_finishes() {
         finished.send(()).unwrap();
     });
     table.background = Some(BackgroundMerge {
-        worker,
+        worker: Some(worker),
         receiver,
+        stop: Arc::default(),
+        ids: 0..0,
         input_files: Vec::new(),
         depth: 1,
         upgrade: None,
@@ -104,8 +106,10 @@ fn reset_discards_completed_unpublished_compaction_outputs() {
         ready.send(()).unwrap();
     });
     table.background = Some(BackgroundMerge {
-        worker,
+        worker: Some(worker),
         receiver,
+        stop: Arc::default(),
+        ids: 0..0,
         input_files: inputs
             .iter()
             .map(|segment| segment.file_name.clone())
@@ -4926,8 +4930,10 @@ mod piles {
             assert!(table.compaction_step().unwrap().is_some());
             let (sender, receiver) = std::sync::mpsc::channel();
             table.background = Some(BackgroundMerge {
-                worker: std::thread::spawn(move || drop(sender)),
+                worker: Some(std::thread::spawn(move || drop(sender))),
                 receiver,
+                stop: Arc::default(),
+                ids: 0..0,
                 input_files: Vec::new(),
                 depth: 1,
                 upgrade: None,
