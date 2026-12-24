@@ -149,7 +149,8 @@ async fn start_copy_transaction(
     pool: &Pool,
     options: TxOpts,
 ) -> Result<Transaction<'static>, mysql_async::Error> {
-    let mut transaction = pool.start_transaction(options).await?;
+    let begin = || pool.start_transaction(options.clone());
+    let mut transaction = pintail_probe::reaching(begin).await?;
     transaction
         .query_drop(format!(
             "SET SESSION lock_wait_timeout = {}",
@@ -157,6 +158,13 @@ async fn start_copy_transaction(
         ))
         .await?;
     Ok(transaction)
+}
+
+/// How many connections a copy with the default options reads through at
+/// once: one to coordinate, and two for each worker.
+#[must_use]
+pub fn copy_connections() -> usize {
+    1 + 2 * SnapshotOptions::default().workers
 }
 
 /// Whether a source error is the server giving up on a lock another
@@ -520,7 +528,7 @@ async fn run_snapshot_inner(
         )?;
     }
 
-    let mut coordinator = pool.get_conn().await?;
+    let mut coordinator = pintail_probe::connect(pool).await?;
     // Only now that the source answers: what there is may be all there will be.
     for target in &mut targets {
         start_over_where_read_by_text(&metadata, database_id, target)?;
@@ -959,7 +967,7 @@ async fn hold_table(
         ));
     }
     if origin.streamed {
-        let mut connection = origin.pool.get_conn().await?;
+        let mut connection = pintail_probe::connect(&origin.pool).await?;
         let now = capture_position(&mut connection, origin.flavor).await?;
         if now != origin.captured
             && let Some(now) = fence_at(&now)

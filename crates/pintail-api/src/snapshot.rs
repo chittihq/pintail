@@ -823,7 +823,7 @@ async fn run_snapshot_job(
         .database(database_id)
         .map_err(display)?
         .ok_or_else(|| "database does not exist".to_owned())?;
-    let source = state.admitted_source(&database, server).await?;
+    let source = state.admitted_for_a_copy(&database, server).await?;
     let pool = source.pool().clone();
     // A database that already handed off to replication keeps its copied
     // tables live. Without `force`, a snapshot here copies only the tables

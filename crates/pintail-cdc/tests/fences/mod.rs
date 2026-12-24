@@ -2726,7 +2726,7 @@ async fn a_switch_to_polling_does_not_answer_for_the_source() {
         .expect("ahead of the source");
     let admit = async |confirmed: Option<&'static str>| {
         let (pool, path) = (&mirror.pool, &mirror.metadata_path);
-        pintail_cdc::admit(pool, path, DATABASE_ID, "app", confirmed).await
+        pintail_cdc::admit(pool, path, DATABASE_ID, "app", confirmed, 1).await
     };
     for mode in ["cdc", "polling"] {
         metadata

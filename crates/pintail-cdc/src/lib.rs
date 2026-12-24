@@ -74,7 +74,8 @@ use pintail_probe::{
     ProbeReport, RowCounts, SourceFlavor, SourceTable, probe as probe_source, probe_with,
 };
 use pintail_snapshot::{
-    SnapshotError, SnapshotOptions, SnapshotPosition, SnapshotTarget, run_snapshot,
+    SnapshotError, SnapshotOptions, SnapshotPosition, SnapshotTarget, copy_connections,
+    run_snapshot,
 };
 use pintail_store::{StoreError, StoreOptions, TableStore};
 use pintail_types::{
@@ -2282,6 +2283,7 @@ impl AutoResnapshotContext<'_> {
             self.database_id,
             &self.report.database,
             None,
+            copy_connections(),
         ))
         .await?;
         let Admission::Passes(source) = admission else {
@@ -4418,7 +4420,7 @@ pub async fn record_table_charset(
 ) -> Result<(), CdcError> {
     // The default, the server and its log end, on one connection: behind
     // one address with several servers, three reads could reach three.
-    let Ok(mut connection) = pool.get_conn().await else {
+    let Ok(mut connection) = pintail_probe::connect(pool).await else {
         return Ok(());
     };
     let Some(charset) = table_charset_on(&mut connection, database, table).await else {
@@ -4552,7 +4554,7 @@ async fn mark_table_defaults(
         let mut marked = mark.is_some();
         if let Some(mark) = mark.filter(|mark| mark.contains(READ_BEFORE)) {
             if source.is_none() {
-                source = Some(match pool.get_conn().await {
+                source = Some(match pintail_probe::connect(pool).await {
                     Ok(mut connection) => match connection_identity(&mut connection).await {
                         Some(server) => log_end_on(&mut connection)
                             .await
@@ -4587,7 +4589,7 @@ async fn mark_table_defaults(
     if unmarked.is_empty() {
         return Ok(());
     }
-    let Ok(mut connection) = pool.get_conn().await else {
+    let Ok(mut connection) = pintail_probe::connect(pool).await else {
         return Ok(());
     };
     let Ok(rows) = connection
@@ -4684,7 +4686,7 @@ fn table_default_as_of(
 /// column a statement declares without one takes. `None` when it cannot be
 /// read; such a column is then not adopted in place.
 async fn table_charset(pool: &Pool, database: &str, table: &str) -> Option<String> {
-    let mut connection = pool.get_conn().await.ok()?;
+    let mut connection = pintail_probe::connect(pool).await.ok()?;
     table_charset_on(&mut connection, database, table).await
 }
 
@@ -5064,7 +5066,7 @@ async fn added_fill_context(
         let Some((sql, parameters)) = added_fill::source_conversion(column, &context) else {
             continue;
         };
-        let converted = match pool.get_conn().await {
+        let converted = match pintail_probe::connect(pool).await {
             Ok(mut connection) => connection
                 .exec_first::<MysqlValue, _, _>(sql, parameters)
                 .await
@@ -5503,7 +5505,7 @@ async fn source_log_end(
 }
 
 async fn read_source_log_end(pool: &Pool) -> Option<SourceLogEnd> {
-    let mut connection = pool.get_conn().await.ok()?;
+    let mut connection = pintail_probe::connect(pool).await.ok()?;
     log_end_on(&mut connection).await
 }
 
@@ -5551,7 +5553,7 @@ async fn open_stream(
     blocking: bool,
     end: bool,
 ) -> Result<Option<OpenedStream>, CdcError> {
-    let mut connection = pool.get_conn().await?;
+    let mut connection = pintail_probe::connect(pool).await?;
     // The server this stream reads, asked on its own connection before the
     // dump starts: an end a mark carries counts only against it.
     // The server's number as well: the dump's first event carries the number
@@ -5578,7 +5580,7 @@ async fn open_stream(
     } else {
         None
     };
-    let source = guard::bound(connection.opts(), said.server.called.clone(), &[], None);
+    let source = guard::bound(connection.opts(), said.server.called.clone());
     let request = position.request(server_id, blocking)?;
     let stream = connection
         .get_binlog_stream(request)

@@ -169,9 +169,10 @@ static RESET_REFUSED: std::sync::Once = std::sync::Once::new();
 /// pool does, because a server can be told to prepare the first and not the
 /// second. `None` when the source gives no connection for it, or it breaks:
 /// the next cycle asks again.
-pub(crate) async fn source_defaults(dsn: &str) -> Result<Option<SourceDefaults>, String> {
-    let plain = OptsBuilder::from_opts(source_opts(dsn)?).setup(Vec::<String>::new());
-    let Ok(mut connection) = Conn::new(plain).await else {
+pub(crate) async fn source_defaults(
+    source: &pintail_cdc::Source,
+) -> Result<Option<SourceDefaults>, String> {
+    let Ok(mut connection) = source.plain_connection().await else {
         return Ok(None);
     };
     let Some(fresh) = session_of(&mut connection).await else {

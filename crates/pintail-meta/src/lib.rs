@@ -3514,6 +3514,15 @@ impl MetaStore {
             .context("failed to clear source checkpoint")?;
         clear_cascade_queue(&transaction, database_id, None)?;
         fences::remove_all(&transaction, database_id)?;
+        // How far polling had come at one server says nothing of the rows that
+        // come from another.
+        transaction
+            .execute(
+                "UPDATE poll_states SET cursor_json = NULL, source_token_json = NULL \
+                 WHERE db_id = ?1",
+                [database_id],
+            )
+            .context("failed to reset the cursors")?;
         self.set_source_wait(database_id, None)?;
         if let Some(server) = server {
             fences::copied_from(self, database_id, server)?;

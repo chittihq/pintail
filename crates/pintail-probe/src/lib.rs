@@ -15,7 +15,7 @@ mod migration;
 
 use std::collections::BTreeMap;
 
-use mysql_async::{Pool, prelude::Queryable};
+use mysql_async::{Conn, Pool, prelude::Queryable};
 use pintail_types::{Column, DataType, KeyMode, SchemaError, TableNames, TableSchema};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -504,6 +504,40 @@ fn connection_lost(error: &std::io::Error) -> bool {
     }
 }
 
+/// How often an address is asked before it is given up that it leads to the
+/// server a pool is for. Behind ten servers that is still nearly certain.
+const REACHED_WITHIN: usize = 50;
+
+/// Opens what `open` does, again where another server than the one it is for
+/// answered. A pool for one server among several refuses the others with the
+/// error of a subquery that has two rows.
+///
+/// # Errors
+///
+/// Returns the last error, and any other at once.
+pub async fn reaching<T, F, Opening>(mut open: F) -> Result<T, mysql_async::Error>
+where
+    F: FnMut() -> Opening,
+    Opening: Future<Output = Result<T, mysql_async::Error>>,
+{
+    for _ in 1..REACHED_WITHIN {
+        match open().await {
+            Err(mysql_async::Error::Server(error)) if error.code == 1242 => {}
+            opened => return opened,
+        }
+    }
+    open().await
+}
+
+/// A connection of `pool`, to the server it is for: see [`reaching`].
+///
+/// # Errors
+///
+/// Returns an error when there is none.
+pub async fn connect(pool: &Pool) -> Result<Conn, mysql_async::Error> {
+    reaching(|| pool.get_conn()).await
+}
+
 /// Whether `error` says the source server went away or is not accepting
 /// connections yet: refused, reset or closed connections, and the server
 /// errors a restarting or overloaded server answers with. Such a failure says
@@ -659,7 +693,7 @@ async fn count_rows_within_budget(
             // still holds its own connection, so a pool sized at one - or a
             // server at max_connections - would leave this waiting forever and
             // defeat both budgets it exists to enforce.
-            match tokio::time::timeout(KILL_BUDGET, pool.get_conn()).await {
+            match tokio::time::timeout(KILL_BUDGET, connect(pool)).await {
                 Ok(Ok(mut killer)) => {
                     if let Err(error) = killer
                         .query_drop(format!("KILL QUERY {connection_id}"))
@@ -767,7 +801,7 @@ pub async fn probe_with(
             "database name cannot be empty".to_owned(),
         ));
     }
-    let mut connection = pool.get_conn().await?;
+    let mut connection = connect(pool).await?;
     let (version, version_comment, time_zone): (String, String, Option<String>) = connection
         .query_first("SELECT @@version, @@version_comment, @@global.time_zone")
         .await?
@@ -949,7 +983,7 @@ pub async fn table_creation_times(
     pool: &Pool,
     database: &str,
 ) -> Result<BTreeMap<String, Option<String>>, ProbeError> {
-    let mut connection = pool.get_conn().await?;
+    let mut connection = connect(pool).await?;
     let rows: Vec<(String, Option<String>)> = connection
         .exec(
             "SELECT TABLE_NAME, CAST(CREATE_TIME AS CHAR) FROM information_schema.TABLES \
@@ -972,7 +1006,7 @@ pub async fn probe_table_shape(
     table: &str,
     flavor: SourceFlavor,
 ) -> Result<Option<(SourceTable, Option<String>)>, ProbeError> {
-    let mut connection = pool.get_conn().await?;
+    let mut connection = connect(pool).await?;
     let listed: Option<(Option<String>, Option<String>)> = connection
         .exec_first(
             "SELECT ENGINE, CAST(CREATE_TIME AS CHAR) FROM information_schema.TABLES \

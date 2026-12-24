@@ -25,10 +25,13 @@ export class FaultProxy {
   heldStreams = 0
   /** While set, each new connection goes to the next of these, as behind a balancer. */
   among: { host: string; port: number }[] = []
+  /** To any of them, instead of by turns. */
+  random = false
   private turn = 0
   private server = createServer(client => {
     if (this.blocked) { client.destroy(); return }
-    const { host, port } = this.among.length ? this.among[this.turn++ % this.among.length] : { host: this.host, port: this.port }
+    const next = this.random ? Math.floor(Math.random() * this.among.length) : this.turn++ % this.among.length
+    const { host, port } = this.among.length ? this.among[next] : { host: this.host, port: this.port }
     const upstream = createConnection({ host, port })
     this.sockets.add(client); this.sockets.add(upstream)
     let paced = false

@@ -29,10 +29,16 @@ use crate::{
 /// says nothing would hold the job, or the request of an operator, for good.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
+/// Whether a connection was refused by the statement that lets it lead to no
+/// other server than the one that passed.
+pub(crate) fn met_another(error: &str) -> bool {
+    error.contains("Subquery returns more than 1 row")
+}
+
 /// What a failure of a source means. A connection to a server that did not
 /// pass is refused by a statement whose own error says nothing of that.
 pub(crate) fn in_words(error: String) -> String {
-    if !error.contains("Subquery returns more than 1 row") {
+    if !met_another(&error) {
         return error;
     }
     "another server answered at the source's address than the one this began with. Nothing was \
@@ -89,6 +95,26 @@ impl ApiState {
         database: &DatabaseRecord,
         confirmed: Option<&str>,
     ) -> Result<Source, NoSource> {
+        self.admitted_with(database, confirmed, 1).await
+    }
+
+    /// The same for a copy, which has all its connections before it empties
+    /// a table.
+    pub(crate) async fn admitted_for_a_copy(
+        &self,
+        database: &DatabaseRecord,
+        confirmed: Option<&str>,
+    ) -> Result<Source, NoSource> {
+        let connections = pintail_snapshot::copy_connections();
+        self.admitted_with(database, confirmed, connections).await
+    }
+
+    async fn admitted_with(
+        &self,
+        database: &DatabaseRecord,
+        confirmed: Option<&str>,
+        connections: usize,
+    ) -> Result<Source, NoSource> {
         let failed = |message: String| {
             NoSource::Failed(CopyFailure {
                 message,
@@ -106,8 +132,10 @@ impl ApiState {
             .to_path_buf();
         let asked = tokio::time::timeout(ANSWERS_WITHIN, async {
             let pool = crate::dsn::source_pool(&dsn).await.map_err(failed)?;
-            let admission =
-                pintail_cdc::admit(&pool, &path, &database.id, &database.name, confirmed).await;
+            let admission = {
+                let (id, name) = (&database.id, &database.name);
+                pintail_cdc::admit(&pool, &path, id, name, confirmed, connections).await
+            };
             let _ = pool.disconnect().await;
             Ok(admission)
         });

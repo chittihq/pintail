@@ -473,7 +473,7 @@ async fn run_table_resnapshot_job(
     // here and reopened once the fresh report is in hand.
     drop(metadata);
     let origin = state
-        .admitted_source(&database, None)
+        .admitted_for_a_copy(&database, None)
         .await
         .map_err(|refused| {
             let mut failure = CopyFailure::from(refused);
@@ -935,15 +935,12 @@ pub(crate) async fn run_reconcile_job(
         return Err("resume the database before reconciling a table".to_owned());
     }
     drop(metadata);
-    let dsn = state
-        .decrypt_dsn(&database.encrypted_dsn)
-        .map_err(display)?;
     let origin = state
         .admitted_source(&database, None)
         .await
         .map_err(CopyFailure::from)?;
     let pool = origin.pool().clone();
-    let defaults = crate::dsn::source_defaults(&dsn).await?;
+    let defaults = crate::dsn::source_defaults(&origin).await?;
     let report = refreshed_probe(state, database_id, &pool, &database.name, table_name).await?;
     let source = report
         .tables

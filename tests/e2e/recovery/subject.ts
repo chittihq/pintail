@@ -20,6 +20,7 @@ interface TableStatus { name: string; state: string; last_error?: string; resync
 export interface Status {
   state: string
   tables: TableStatus[]
+  effective_mode?: string | null
   replication: { any_host?: string; caught_up: boolean; watermark: string; last_cycle_seconds?: number; waiting_for_source?: { since: string; missing_transactions: number; server: string; read_from?: string; needs_confirmation: boolean; confirm?: string; aside: boolean; same_data?: string; message: string } }
 }
 export interface Run { id: string; kind: string; status: string; error?: string; rows: number }

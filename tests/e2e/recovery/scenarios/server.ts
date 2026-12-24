@@ -1220,6 +1220,72 @@ const anyHost = (ctx: Context) => inContainers(ctx, async (subject, source, agai
   await subject.prove()
 })
 
+/**
+ * An address that leads to several replicas, one of them far behind, while
+ * everything is polled, copied again, and one table is. Each job reads one
+ * server, or a table would be judged by the times another made it at, and a
+ * copy that hands over to change capture would miss what its other server did
+ * not have yet. No cycle and no copy fails for meeting the others.
+ */
+const balanced = (count: 2 | 3, random: boolean) => async (ctx: Context) => {
+  const primary = new Source(), replicas = [954, 955, 956].slice(0, count).map(id => new Source(false, [`--server-id=${id}`]))
+  try {
+    await Promise.all([primary, ...replicas].map(source => source.start()))
+    const subject = new Subject(ctx, 'int', 'polling', primary)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      for (const replica of replicas) { await replicate(primary, replica, true); await level(primary, replica) }
+      // Made at another time there, as each replica that was loaded by itself has it.
+      const late = replicas.at(-1)!
+      await statement(late, `SET sql_log_bin=0; ALTER TABLE ${subject.schema}.a_side ENGINE=InnoDB, FORCE; ALTER TABLE ${subject.schema}.m_subject ENGINE=InnoDB, FORCE; SET sql_log_bin=1`)
+      await subject.connectDatabase()
+      subject.proxy.leadTo(replicas[0].host, replicas[0].port)
+      await subject.ask('/snapshot', { force: false })
+      const wrong = await exact(subject, 'landed')
+      subject.proxy.among = replicas
+      subject.proxy.random = random
+      // Until each is known: a job that meets a new one is refused there.
+      await until('all are known', async () => (subject.meta(db => db.query("SELECT value FROM settings WHERE key='cdc.source_also.' || ?").get(subject.id)) as any)?.value.split('\n').length === count - 1, 60_000)
+      const seen = new Set((await subject.activity()).map(run => run.id))
+      const faults = new Set<string>()
+      const look = async () => {
+        const status = await subject.status()
+        if (status.replication.waiting_for_source) faults.add(status.replication.waiting_for_source.message)
+      }
+      const cycles = () => (subject.ctx.logLines(/supervisor cycle .*kind=polling/)).length
+      const before = cycles()
+      for (let n = 0; n < 99 && cycles() - before < 25; n++) { await subject.sql(`INSERT INTO a_side VALUES(${7000 + n},${n},'polled')`); await look(); await Bun.sleep(700) }
+      const polls = cycles() - before
+      const finished = async (path: string, body?: unknown) => {
+        const { run_id } = await subject.api<{ run_id: string }>(`${subject.path}${path}`, 'POST', body)
+        await until('the copy ends', async () => { await look(); return (await subject.activity()).some(run => run.id === run_id && run.status !== 'running') }, 90_000)
+      }
+      await statement(late, 'STOP REPLICA SQL_THREAD')
+      for (let n = 0; n < 6; n++) {
+        await subject.sql(`INSERT INTO a_side VALUES(${7100 + n},${n},'copied'); UPDATE m_subject SET seq=${n + 2} WHERE id=19`)
+        await finished('/snapshot', { force: true })
+        await finished('/tables/m_subject/resync')
+      }
+      const failed = (await subject.activity()).filter(run => !seen.has(run.id) && run.status === 'error').map(run => `${run.kind}: ${run.error?.slice(0, 200)}`)
+      const reports = subject.ctx.logLines(/replication\.error|source_in_doubt/).map(line => line.slice(0, 200))
+      const holes = subject.meta(db => db.query('SELECT name,state,last_error FROM tables WHERE db_id=? AND copy_complete=0').all(subject.id))
+      ctx.check('server:no-job-fails-for-meeting-another-replica', polls >= 25 && !faults.size && !failed.length && !reports.length && !holes.length, `${polls} polls; ${[...faults, ...failed.slice(0, 3), ...reports.slice(0, 2)].join(' || ')} ${JSON.stringify(holes)}`)
+      // To change capture, with one that is still behind.
+      await subject.configure({ mode: 'auto' })
+      await subject.sql("INSERT INTO a_side VALUES(7200,1,'handover'); UPDATE m_subject SET seq=99 WHERE id=20; DELETE FROM m_subject WHERE id=21")
+      await finished('/snapshot', { force: true })
+      await statement(late, 'START REPLICA SQL_THREAD')
+      await level(primary, late)
+      await until('it streams', async () => (await subject.status()).effective_mode === 'cdc', 90_000)
+      wrong.push(...await exact(subject, 'handed-over', 90_000))
+      await subject.sql(round(300).replace(/INSERT INTO k_notes.*/, ''))
+      wrong.push(...await exact(subject, 'streamed', 90_000))
+      ctx.check('server:a-handover-behind-a-balancer-loses-nothing', !wrong.length, wrong.join(' || '))
+      await subject.prove()
+    })
+  } finally { for (const source of [primary, ...replicas]) await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -1250,6 +1316,10 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-polled-replicas', area: 'operator', long: true, promise, run: polledReplicas },
   { slug: 'server-same-data', area: 'operator', long: true, promise, run: sameData },
   { slug: 'server-any-host', area: 'operator', long: true, promise, run: anyHost },
+  { slug: 'server-balanced-by-turns', area: 'operator', long: true, promise, run: balanced(2, false) },
+  { slug: 'server-balanced-three-by-turns', area: 'operator', long: true, promise, run: balanced(3, false) },
+  { slug: 'server-balanced-at-random', area: 'operator', long: true, promise, run: balanced(2, true) },
+  { slug: 'server-balanced-three-at-random', area: 'operator', long: true, promise, run: balanced(3, true) },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },

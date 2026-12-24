@@ -178,13 +178,10 @@ impl Known {
         lacking(name, needed, executed, self.without_effect.as_ref())
     }
 
-    /// The servers a job may read beside the one that passed. A copy for
-    /// change capture needs one point in one log, and gets one server.
-    fn also(&self) -> Vec<String> {
-        if !self.polled || self.applied().is_some() {
-            return Vec::new();
-        }
-        self.server.iter().chain(&self.also).cloned().collect()
+    /// How many connections a job has before it begins that reads through this
+    /// many: all, where the address is known to lead to several servers.
+    fn at_once(&self, connections: usize) -> usize {
+        if self.also.is_empty() { 1 } else { connections }
     }
 
     fn applied(&self) -> Option<&MysqlGtidSet> {
@@ -550,7 +547,7 @@ async fn open_log(
     file: &str,
     position: u64,
 ) -> Result<Opened, CdcError> {
-    let source = bound(connection.opts(), server.called.clone(), &[], None);
+    let source = bound(connection.opts(), server.called.clone());
     // A number of its own: a server ends the stream of a replica when
     // another of the same number comes.
     let number = generated_server_id(&format!("{file} {:?}", std::time::SystemTime::now()));
@@ -563,7 +560,7 @@ async fn open_log(
         refused: None,
     };
     let read = async {
-        let connection = source.pool.get_conn().await?;
+        let connection = pintail_probe::connect(&source.pool).await?;
         let mut stream = connection.get_binlog_stream(request).await?;
         // Up to the first event at the place: where that is in the middle of
         // one, the server finds out only when it reads it.
@@ -959,6 +956,7 @@ pub(crate) async fn history_is_gone(
 /// its log there.
 #[derive(Debug)]
 pub struct Source {
+    opts: Opts,
     pool: Pool,
     server: Option<String>,
 }
@@ -974,6 +972,19 @@ impl Source {
     #[must_use]
     pub fn server(&self) -> Option<&str> {
         self.server.as_deref()
+    }
+
+    /// A connection to the same server whose session is as it comes, without
+    /// what every other one is set up with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is none.
+    pub async fn plain_connection(&self) -> Result<Conn, mysql_async::Error> {
+        let only = self.server.iter().map(|name| only_on(name));
+        let opts = OptsBuilder::from_opts(self.opts.clone()).setup(only.collect::<Vec<_>>());
+        let opts = Opts::from(opts);
+        pintail_probe::reaching(|| Conn::new(opts.clone())).await
     }
 
     /// Closes the connections.
@@ -998,6 +1009,7 @@ pub enum Admission {
 /// Asks whether the tables of `database_id` may be read from the server that
 /// `pool` leads to, and what it says of them be acted on. `confirmed` is what
 /// an operator called the server that is the right one, whatever is known.
+/// `connections` is how many the job reads through at once.
 ///
 /// # Errors
 ///
@@ -1010,6 +1022,7 @@ pub async fn admit(
     database_id: &str,
     database: &str,
     confirmed: Option<&str>,
+    connections: usize,
 ) -> Result<Admission, CdcError> {
     // No handle of the control plane is held while the server is asked.
     let mut known = Known::of(&MetaStore::open(metadata_path)?, database_id)?;
@@ -1052,10 +1065,9 @@ pub async fn admit(
                 Utc::now(),
             ))));
         }
-        // The word is for one server, unless it was known before.
-        let also = known.knows(confirmed).then(|| known.also());
-        let also = also.unwrap_or_default();
-        let source = bound(connection.opts(), said.server.called, &also, None);
+        let source = bound(connection.opts(), said.server.called);
+        drop(connection);
+        reach(&source, known.at_once(connections)).await?;
         return Ok(Admission::Passes(source));
     }
     note(
@@ -1068,86 +1080,56 @@ pub async fn admit(
     Ok(match answer {
         Answer::Stands(wait) => Admission::Stands(wait),
         Answer::Passes { .. } => {
-            let any_host = known.any_host.as_deref();
-            let source = bound(
-                connection.opts(),
-                said.server.called,
-                &known.also(),
-                any_host,
-            );
-            if known.polled {
-                drop(connection);
-                reach(&source).await?;
-            }
+            let source = bound(connection.opts(), said.server.called);
+            drop(connection);
+            reach(&source, known.at_once(connections)).await?;
             Admission::Passes(source)
         }
     })
 }
 
-/// Has a connection to `source` ready in its pool. Behind a balancer that
-/// takes turns the next one leads to another server, and where that is one in
-/// question, each job would meet it again just after the guard had passed.
-async fn reach(source: &Source) -> Result<(), CdcError> {
-    let mut tries = 0;
-    loop {
-        tries += 1;
-        match source.pool.get_conn().await {
-            Ok(_) => return Ok(()),
-            // Another server refused, see `only_on`.
-            Err(MysqlError::Server(error)) if error.code == 1242 && tries < 5 => {}
-            Err(error) => return Err(CdcError::Mysql(error)),
-        }
+/// Has as many `connections` to `source` ready in its pool as a job reads
+/// through at once. Behind a balancer some of those it opens lead to another
+/// server and are refused, and a copy that finds that out after it emptied a
+/// table leaves it without rows.
+async fn reach(source: &Source, connections: usize) -> Result<(), CdcError> {
+    let mut held = Vec::with_capacity(connections);
+    while held.len() < connections {
+        held.push(pintail_probe::connect(&source.pool).await?);
     }
+    Ok(())
 }
 
 /// A pool to the address of `opts` whose every connection fails unless the
-/// server called `server`, or one of `also`, answers it. An address can lead to
-/// more than one.
-pub(crate) fn bound(
-    opts: &Opts,
-    server: Option<String>,
-    also: &[String],
-    any_host: Option<&str>,
-) -> Source {
+/// server called `server` answers it. An address can lead to more than one:
+/// [`pintail_probe::connect`] asks it again then.
+pub(crate) fn bound(opts: &Opts, server: Option<String>) -> Source {
     let pool = match &server {
         None => Pool::new(opts.clone()),
         Some(name) => {
             let mut setup = opts.setup().to_vec();
             // Run last to first.
-            setup.insert(0, only_on(name, also, any_host));
+            setup.insert(0, only_on(name));
             Pool::new(OptsBuilder::from_opts(opts.clone()).setup(setup))
         }
     };
-    Source { pool, server }
+    Source {
+        opts: opts.clone(),
+        pool,
+        server,
+    }
 }
 
-/// A statement that fails on any server but the one called `name` and those
-/// in `also`: a subquery of two rows is an error where it is evaluated, and
-/// only there.
-fn only_on(name: &str, also: &[String], any_host: Option<&str>) -> String {
-    let by_host = name.contains('/');
-    let this = if by_host {
+/// A statement that fails on any server but the one called `name`: a
+/// subquery of two rows is an error where it is evaluated, and only there.
+fn only_on(name: &str) -> String {
+    let this = if name.contains('/') {
         "CONCAT(@@hostname, ':', @@port, '/', @@server_id)"
     } else {
         "@@server_uuid"
     };
-    let quoted = |name: &str| {
-        let name = name.replace('\\', "\\\\").replace('\'', "''");
-        format!("'{name}'")
-    };
-    // Those of the other kind cannot be asked in the same way.
-    let alike = also.iter().filter(|also| also.contains('/') == by_host);
-    let names = std::iter::once(quoted(name)).chain(alike.map(|also| quoted(also)));
-    let names = names.collect::<Vec<_>>().join(", ");
-    let any_host = any_host
-        .filter(|_| by_host)
-        .map_or_else(String::new, |end| {
-            format!(
-                " OR CONCAT(':', @@port, '/', @@server_id) = {}",
-                quoted(end)
-            )
-        });
-    format!("SELECT IF({this} IN ({names}){any_host}, 1, (SELECT 1 UNION SELECT 2))")
+    let name = name.replace('\\', "\\\\").replace('\'', "''");
+    format!("SELECT IF({this} = '{name}', 1, (SELECT 1 UNION SELECT 2))")
 }
 
 #[cfg(test)]

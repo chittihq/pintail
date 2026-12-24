@@ -662,7 +662,7 @@ pub async fn apply_cascade_plan(
 ) -> Result<CdcReconcileResult, PollError> {
     targets.sort_by(|left, right| left.source.name.cmp(&right.source.name));
     let mut metadata = MetaStore::open(metadata_path)?;
-    let mut connection = pool.get_conn().await?;
+    let mut connection = pintail_probe::connect(pool).await?;
     let mut outcomes = Vec::with_capacity(plan.tables.len());
     // Which planned tables were planned with keys chained from which parent:
     // their parent's repair need not queue those keys for them again.

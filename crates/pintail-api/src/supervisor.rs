@@ -855,9 +855,10 @@ async fn run_cycle(
         .unwrap_or_else(|| crate::snapshot::effective_mode(database, &report));
     // A stream asks the guard itself, on the connection it reads and again
     // whenever it opens it. Polling has no other word for whose rows these are.
+    let mut origin = None;
     let pool = if effective == "polling" {
         match state.admitted_source(database, None).await {
-            Ok(source) => source.pool().clone(),
+            Ok(source) => origin.insert(source).pool().clone(),
             Err(NoSource::Stands(_)) => {
                 return Ok(CycleOutcome {
                     answered_at: Some(std::time::Instant::now()),
@@ -866,6 +867,18 @@ async fn run_cycle(
             }
             Err(refused) => {
                 let failure = crate::controls::CopyFailure::from(refused);
+                if crate::source::met_another(&failure.message) {
+                    // The address led to others all the time: the next cycle
+                    // asks again, and nothing is wrong with any of them.
+                    pintail_log::log_debug!(
+                        "poll db={} the server that was asked is not reached again",
+                        database.id
+                    );
+                    return Ok(CycleOutcome {
+                        answered_at: Some(std::time::Instant::now()),
+                        ..CycleOutcome::default()
+                    });
+                }
                 return Err(CycleError::source(
                     failure.message,
                     failure.source_unavailable,
@@ -882,17 +895,16 @@ async fn run_cycle(
             &database.id,
         )
         .map_err(display)?;
-    let defaults = if unsettled || effective == "polling" {
-        crate::dsn::source_defaults(&dsn).await?
-    } else {
-        None
+    if unsettled {
+        origin = state.admitted_source(database, None).await.ok();
+    }
+    let defaults = match &origin {
+        Some(origin) => crate::dsn::source_defaults(origin).await?,
+        None => None,
     };
     // Advice about the copies that were made, by the source they were made
     // from.
-    if unsettled
-        && let Some(defaults) = &defaults
-        && state.admitted_source(database, None).await.is_ok()
-    {
+    if unsettled && let Some(defaults) = &defaults {
         crate::value_audit::settle_after_upgrade(
             state.data_dir().map_err(display)?,
             &state.metadata().map_err(display)?,
@@ -1184,7 +1196,7 @@ async fn run_cycle(
                 let unavailable = |error: mysql_async::Error| {
                     CycleError::source(display(&error), pintail_probe::source_unavailable(&error))
                 };
-                drop(pool.get_conn().await.map_err(unavailable)?);
+                drop(pintail_probe::connect(&pool).await.map_err(unavailable)?);
                 pool.disconnect().await.map_err(unavailable)?;
                 return Ok(polled(&[], unread));
             }

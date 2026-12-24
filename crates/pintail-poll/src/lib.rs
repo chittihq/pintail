@@ -620,7 +620,7 @@ async fn poll_every_table(
     validate_configuration(report, &targets, &options)?;
     targets.sort_by(|left, right| left.source.name.cmp(&right.source.name));
     let mut metadata = MetaStore::open(metadata_path)?;
-    let mut connection = pool.get_conn().await?;
+    let mut connection = pintail_probe::connect(pool).await?;
     let mut outcomes = Vec::with_capacity(targets.len());
     let mut gone = Vec::new();
     for target in &mut targets {
@@ -814,7 +814,7 @@ pub async fn run_cdc_reconciliation(
     }
     targets.sort_by(|left, right| left.source.name.cmp(&right.source.name));
     let mut metadata = MetaStore::open(metadata_path)?;
-    let mut connection = pool.get_conn().await?;
+    let mut connection = pintail_probe::connect(pool).await?;
     let selected = targets
         .iter()
         .map(|target| target.source.name.clone())
