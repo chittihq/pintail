@@ -1058,6 +1058,24 @@ pub(crate) fn doubt_by_log(
     keep(metadata, database_id, known.wait.as_ref(), &wait)
 }
 
+/// Whether a look at a server's log that failed was answered by that server,
+/// with a refusal that it would repeat: the look says nothing then, and need not
+/// be made again. Not so where the server was too busy, going down or not
+/// reached behind its address, or where another one sent the log. That passes,
+/// and to take it for an answer would let a server pass for good whose log
+/// was started over. A limit on the account's own connections is a refusal:
+/// it stands for as long as the account has it.
+fn is_an_answer(error: &CdcError) -> bool {
+    /// Of a pool for one server among several: see [`only_on`].
+    const NOT_REACHED: u16 = 1242;
+    match error {
+        CdcError::Mysql(error @ MysqlError::Server(said)) => {
+            said.code != NOT_REACHED && !pintail_probe::source_unavailable(error)
+        }
+        _ => false,
+    }
+}
+
 /// Whether the server called `server`, whose log was started over since this
 /// mirror read it - up to `last`, if it is back before that - means to have in
 /// its log what was applied from there. It does not where it was told that all of
@@ -1090,7 +1108,7 @@ pub(crate) async fn history_is_gone(
         };
         let head = match opened {
             Ok(opened) => opened.and_then(|opened| opened.head),
-            Err(CdcError::Mysql(MysqlError::Server(_)) | CdcError::SplitSource { .. }) => None,
+            Err(error) if is_an_answer(&error) => None,
             Err(error) => return Err(error),
         };
         let another = head
@@ -1385,6 +1403,34 @@ mod tests {
                 known.wait = Some(*wait);
                 kind
             }
+        }
+    }
+
+    /// A look that failed for a moment is made again by the next cycle. One
+    /// that was refused is not, or an ordinary source would stand still.
+    #[test]
+    fn only_a_refusal_that_stands_answers_a_look_at_the_log() {
+        let server = |code| {
+            CdcError::Mysql(MysqlError::Server(mysql_async::ServerError {
+                code,
+                message: "server said so".to_owned(),
+                state: "HY000".to_owned(),
+            }))
+        };
+        // Too many connections, going down, killed, not reached.
+        for code in [1040, 1053, 1077, 1079, 1080, 1152, 1159, 1927, 3169, 1242] {
+            assert!(!is_an_answer(&server(code)), "{code}");
+        }
+        assert!(!is_an_answer(&CdcError::SplitSource {
+            answers: 1,
+            sends: 2
+        }));
+        let late = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(!is_an_answer(&CdcError::Mysql(late.into())));
+        // No right to read the log, the account's own limits, a server that
+        // sends no log at all.
+        for code in [1045, 1203, 1226, 1227, 1236, 1381] {
+            assert!(is_an_answer(&server(code)), "{code}");
         }
     }
 
