@@ -1536,6 +1536,24 @@ const unseenFile = (how: 'removed' | 'unlisted') => (ctx: Context) => pair(ctx, 
   await subject.prove()
 })
 
+/** The account may not ask where the log ends. The source still tells it which transactions it has, and a copy of one table is marked by those: rows written while it is made are there once. */
+const endNotTold = (ctx: Context) => pair(ctx, async (subject, primary) => {
+  await statement(primary, "REVOKE REPLICATION CLIENT ON *.* FROM 'pintail'@'%'")
+  const names = (n: number) => `INSERT INTO k_notes VALUES(${n},'round ${n}')`
+  await subject.sql(names(5))
+  await subject.ask('/tables/k_notes/resync')
+  for (let n = 6; n < 40; n++) { await subject.sql(names(n)); await Bun.sleep(50) }
+  const count = async () => (await subject.replicaRows('SELECT COUNT(*),COUNT(DISTINCT n) FROM k_notes'))[0]?.join('/')
+  const expected = (await subject.rows('SELECT COUNT(*),COUNT(DISTINCT n) FROM k_notes'))[0].join('/')
+  const arrived = await until('the copy and what came after it', async () => await count() === expected, 60_000).then(() => true, () => false)
+  const table = (await subject.status()).tables.find(table => table.name === 'k_notes')
+  ctx.check('server:a-table-is-copied-without-the-end-of-the-log', arrived, `${await count().catch(String)} for ${expected}: ${JSON.stringify(table)}`)
+  await statement(primary, "GRANT REPLICATION CLIENT ON *.* TO 'pintail'@'%'")
+  const wrong = await exact(subject, 'told-again')
+  ctx.check('server:and-is-right', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
 /** The source is killed while the commit hangs. Its log has the transaction, and it commits that as it starts; or it lost the end of the log, and gives the number to another: before the eyes of the mirror, or before it looks again. */
 const killedInCommit = (lost: false | 'watched' | 'unseen', compressed = false) => async (ctx: Context) => {
   const source = new Source(true, compressed ? ['--binlog-transaction-compression=ON'] : [])
@@ -1598,6 +1616,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-commit-hangs-and-purged', area: 'operator', long: true, collectReports: true, promise, run: hangsAndPurged },
   { slug: 'server-last-log-file-removed', area: 'operator', long: true, collectReports: true, promise, run: unseenFile('removed') },
   { slug: 'server-log-files-not-listed', area: 'operator', long: true, collectReports: true, promise, run: unseenFile('unlisted') },
+  { slug: 'server-log-end-not-told', area: 'operator', long: true, promise, run: endNotTold },
   { slug: 'server-killed-in-a-commit', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit(false) },
   { slug: 'server-killed-and-log-cut', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit('watched') },
   { slug: 'server-killed-and-log-cut-unseen', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit('unseen') },

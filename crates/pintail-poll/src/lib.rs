@@ -1134,7 +1134,10 @@ impl BeforeRepair<'_> {
                 .metadata
                 .queue_cascade_keys(repair.database_id, below)?;
         }
-        if let Some(place) = pintail_snapshot::source_place(connection, repair.flavor).await? {
+        let by_name =
+            pintail_snapshot::followed_by_name(repair.metadata, repair.database_id, repair.flavor)?;
+        let place = pintail_snapshot::source_place(connection, repair.flavor, by_name).await?;
+        if let Some(place) = place {
             repair.metadata.set_copy_mark(
                 CopyMark::ReadTo,
                 repair.database_id,

@@ -586,6 +586,7 @@ async fn run_snapshot_inner(
         &targets,
         &position,
         &captured_position,
+        report.server.flavor,
     ) {
         if globally_consistent {
             let _unlock = coordinator.query_drop("UNLOCK TABLES").await;
@@ -861,13 +862,14 @@ fn fence_targets(
     targets: &[SnapshotTarget],
     position: &SnapshotPosition,
     captured: &SnapshotPosition,
+    flavor: SourceFlavor,
 ) -> Result<(), SnapshotError> {
     // A polling database has no stream to hold back.
     if matches!(position, SnapshotPosition::Unavailable) {
         return Ok(());
     }
     let ahead = position != captured;
-    let fence = fence_at(captured);
+    let fence = fence_at(captured, followed_by_name(metadata, database_id, flavor)?);
     for target in targets {
         let name = &target.source.name;
         let resumed = metadata
@@ -969,8 +971,9 @@ async fn hold_table(
     if origin.streamed {
         let mut connection = pintail_probe::connect(&origin.pool).await?;
         let now = capture_position(&mut connection, origin.flavor).await?;
+        let by_name = followed_by_name(metadata, database_id, origin.flavor)?;
         if now != origin.captured
-            && let Some(now) = fence_at(&now)
+            && let Some(now) = fence_at(&now, by_name)
         {
             metadata.set_copy_mark(CopyMark::ReadTo, database_id, name, &now)?;
         }
@@ -979,21 +982,47 @@ async fn hold_table(
 }
 
 /// How far the source on `connection` has got, as a mark on a table whose
-/// rows were read before this. `None` where it names no position.
+/// rows were read before this, for a stream that is `by_name` or not
+/// ([`followed_by_name`]). `None` where the source names no position that
+/// counts there.
 ///
 /// # Errors
 ///
-/// Returns an error when the source's answer cannot be read.
+/// Returns an error when the source does not answer, or its answer cannot be
+/// read.
 pub async fn source_place(
     connection: &mut mysql_async::Conn,
     flavor: SourceFlavor,
+    by_name: bool,
 ) -> Result<Option<SnapshotFence>, SnapshotError> {
     let position = capture_position(connection, flavor).await?;
-    Ok(fence_at(&position))
+    Ok(fence_at(&position, by_name))
+}
+
+/// Whether the database is followed by the names of transactions, which then
+/// are all that its marks are compared by.
+///
+/// # Errors
+///
+/// Returns an error when the metadata cannot be read.
+pub fn followed_by_name(
+    metadata: &MetaStore,
+    database_id: &str,
+    flavor: SourceFlavor,
+) -> Result<bool, SnapshotError> {
+    let checkpoint = metadata.snapshot_checkpoint(database_id)?;
+    Ok(flavor == SourceFlavor::Mysql
+        && checkpoint.is_some_and(|checkpoint| checkpoint.kind == "gtid"))
 }
 
 /// The position as a mark on a table's copy, where the source names one.
-fn fence_at(position: &SnapshotPosition) -> Option<SnapshotFence> {
+///
+/// An account that may not ask where the log ends is still told which
+/// transactions the source has. For a stream `by_name` they are enough, and
+/// the mark is of no file: every release that knows the names goes by them
+/// alone, and a stream by file and offset is never given such a mark.
+fn fence_at(position: &SnapshotPosition, by_name: bool) -> Option<SnapshotFence> {
+    let named = |set: &str| Some(set.split_whitespace().collect());
     match position {
         SnapshotPosition::Gtid {
             set,
@@ -1002,7 +1031,12 @@ fn fence_at(position: &SnapshotPosition) -> Option<SnapshotFence> {
         } => Some(SnapshotFence {
             file: file.clone(),
             position: *position,
-            gtid_set: Some(set.split_whitespace().collect()),
+            gtid_set: named(set),
+        }),
+        SnapshotPosition::Gtid { set, .. } if by_name => Some(SnapshotFence {
+            file: String::new(),
+            position: 0,
+            gtid_set: named(set),
         }),
         SnapshotPosition::FilePosition { file, position } => Some(SnapshotFence {
             file: file.clone(),

@@ -120,9 +120,14 @@ impl Fence {
                 })
                 .then_some("which is not in the source's log"),
         }?;
+        // A source that did not say where its log ended named transactions.
+        let at = if self.file.is_empty() {
+            "at a place without a log file".to_owned()
+        } else {
+            format!("at {}:{}", self.file, self.pos)
+        };
         Some(format!(
-            "its copy was read at {}:{}, {why}: which changes it holds is not known",
-            self.file, self.pos
+            "its copy was read {at}, {why}: which changes it holds is not known"
         ))
     }
 }
@@ -235,7 +240,14 @@ mod tests {
 
     #[test]
     fn with_names_files_and_offsets_say_nothing() {
-        let fence = fence("binlog.000462", 30508, Some("1-9"));
+        // Nor does a mark lack anything that has neither: its source did not
+        // say where the log ended.
+        for (file, pos) in [("binlog.000462", 30508), ("", 0)] {
+            goes_by_names(&fence(file, pos, Some("1-9")));
+        }
+    }
+
+    fn goes_by_names(fence: &Fence) {
         let event = |sequence| GtidIdentity {
             sid: [0xaa; 16],
             tag: None,

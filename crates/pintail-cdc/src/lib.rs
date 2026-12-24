@@ -7033,7 +7033,9 @@ fn log_order(file: &str, pos: u64) -> (usize, &str, u64) {
 }
 
 /// Where in its source's log a copy was read, to be kept and handed to
-/// [`copy_passed`]. `None` when the source did not say.
+/// [`copy_passed`]. `None` when the source did not say. The transactions are
+/// enough where they have names that can be compared: an account that may not
+/// ask where the log ends is told those all the same.
 #[must_use]
 pub fn copy_place(captured: &SnapshotPosition) -> Option<String> {
     let (gtid_set, file, pos) = match captured {
@@ -7041,8 +7043,11 @@ pub fn copy_place(captured: &SnapshotPosition) -> Option<String> {
             set,
             file: Some(file),
             position: Some(pos),
-        } => (Some(set), file, pos),
-        SnapshotPosition::FilePosition { file, position } => (None, file, position),
+        } => (Some(set), Some(file), Some(pos)),
+        SnapshotPosition::Gtid { set, .. } if MysqlGtidSet::parse(set).is_ok() => {
+            (Some(set), None, None)
+        }
+        SnapshotPosition::FilePosition { file, position } => (None, Some(file), Some(position)),
         SnapshotPosition::Gtid { .. } | SnapshotPosition::Unavailable => return None,
     };
     Some(json!({"file": file, "pos": pos, "gtid_set": gtid_set}).to_string())
@@ -8414,6 +8419,20 @@ mod tests {
             );
         }
         assert!(super::copy_place(&super::SnapshotPosition::Unavailable).is_none());
+        // An account that is not told where the log ends.
+        let unplaced = |set: &str| {
+            super::copy_place(&super::SnapshotPosition::Gtid {
+                set: set.to_owned(),
+                file: None,
+                position: None,
+            })
+        };
+        let named = unplaced(&format!("{SERVER}:1-9")).expect("the names are a place");
+        for (applied, passed) in [(Some("1-8"), false), (Some("1-9"), true), (None, false)] {
+            let stream = read("bin.000009", 500, applied);
+            assert_eq!(super::copy_passed(&named, &stream), passed, "{applied:?}");
+        }
+        assert!(unplaced("0-1-9").is_none(), "MariaDB's cannot be compared");
         assert!(!super::copy_passed("?", &read("bin.000001", 4, None)));
     }
 

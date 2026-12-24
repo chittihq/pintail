@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, fmt::Write as _, path::PathBuf};
 use pintail_cdc::{Own, ProbeStart, store_live_probe};
 use pintail_poll::{CdcReconcileScope, PollTarget, run_cdc_reconciliation};
 use pintail_snapshot::{
-    SnapshotError, SnapshotProgress, SnapshotResult, run_snapshot_with_progress,
+    SnapshotError, SnapshotPosition, SnapshotProgress, SnapshotResult, run_snapshot_with_progress,
 };
 
 use super::{
@@ -189,22 +189,22 @@ impl Mirror {
         self.store_probe(report);
         let copied = self.copy(report, &[table]).await?;
         let metadata = self.metadata();
-        let (pintail_snapshot::SnapshotPosition::Gtid {
-            file: Some(file),
-            position: Some(position),
-            ..
+        match &copied.captured_position {
+            SnapshotPosition::Gtid {
+                file: Some(file),
+                position: Some(position),
+                ..
+            }
+            | SnapshotPosition::FilePosition { file, position } => metadata
+                .set_setting(
+                    &pintail_cdc::snapshot_fence_key(DATABASE_ID, table),
+                    &format!("{file}:{position}"),
+                )
+                .expect("fence"),
+            // The copy recorded what the source did say.
+            SnapshotPosition::Gtid { .. } => {}
+            SnapshotPosition::Unavailable => panic!("the source named no position"),
         }
-        | pintail_snapshot::SnapshotPosition::FilePosition { file, position }) =
-            &copied.captured_position
-        else {
-            panic!("the source named no position");
-        };
-        metadata
-            .set_setting(
-                &pintail_cdc::snapshot_fence_key(DATABASE_ID, table),
-                &format!("{file}:{position}"),
-            )
-            .expect("fence");
         metadata
             .finish_table_resnapshot(DATABASE_ID, table, "streaming")
             .expect("finish the copy");
@@ -1636,9 +1636,25 @@ async fn a_table_renamed_while_it_waits_to_be_copied_is_not_taken_for_another() 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_repair_that_read_the_table_that_took_the_name_costs_a_copy() {
+    repairs_behind_a_swap(true).await;
+}
+
+/// The same for an account that may not ask where the log ends. The source
+/// tells it which transactions it has, and a stream by their names needs no
+/// more, for a repair as for the copy that follows.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn so_does_one_of_an_account_that_may_not_ask_for_the_log() {
+    repairs_behind_a_swap(false).await;
+}
+
+async fn repairs_behind_a_swap(told: bool) {
     let mirror =
         Mirror::of("CREATE TABLE cart (id INT PRIMARY KEY); INSERT INTO cart VALUES (1),(2),(3);")
             .await;
+    if !told {
+        mirror.source("REVOKE REPLICATION CLIENT ON *.* FROM 'pintail'@'%';");
+    }
     for (prefix, full) in [("a", false), ("b", true)] {
         let (line, spare) = (format!("{prefix}_line"), format!("{prefix}_spare"));
         let table = |name: &str| {

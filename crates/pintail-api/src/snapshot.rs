@@ -16,7 +16,7 @@ use axum::{
 use chrono::Utc;
 use mysql_async::Pool;
 use pintail_cdc::{CdcOptions, CdcTarget, run_cdc};
-use pintail_meta::{DatabaseRecord, MetaStore, SnapshotChunkStatus, TableRecord};
+use pintail_meta::{CopyMark, DatabaseRecord, MetaStore, SnapshotChunkStatus, TableRecord};
 use pintail_poll::{PollOptions, PollTarget, run_poll_cycle};
 use pintail_probe::{ProbeReport, RecommendedMode, RowCounts, probe_with};
 use pintail_snapshot::{
@@ -1158,6 +1158,13 @@ pub(crate) fn fence_table_after_copy(
             ..
         }
         | SnapshotPosition::FilePosition { file, position } => Some((file.clone(), *position)),
+        // The copy itself has recorded the names of the transactions, before
+        // it read a row, if the stream had not come as far.
+        SnapshotPosition::Gtid { set, .. }
+            if copied_by_name(metadata, database_id, table_name, set).map_err(display)? =>
+        {
+            return Ok(());
+        }
         SnapshotPosition::Gtid { .. } | SnapshotPosition::Unavailable => None,
     };
     match fence {
@@ -1174,6 +1181,23 @@ pub(crate) fn fence_table_after_copy(
         ),
         None => Ok(()),
     }
+}
+
+/// Whether the stream knows by the names of transactions what a copy holds of
+/// a source that had those of `set`: from the copy's mark, or because it is to
+/// go on right there.
+fn copied_by_name(
+    metadata: &MetaStore,
+    database_id: &str,
+    table_name: &str,
+    set: &str,
+) -> anyhow::Result<bool> {
+    let mark = metadata.copy_mark(CopyMark::Holds, database_id, table_name)?;
+    if mark.is_some_and(|mark| mark.gtid_set.is_some()) {
+        return Ok(true);
+    }
+    let checkpoint = metadata.snapshot_checkpoint(database_id)?;
+    Ok(checkpoint.is_some_and(|at| at.kind == "gtid" && at.gtid_set.as_deref() == Some(set)))
 }
 
 /// Accounts for the cascades around tables that were just copied together
@@ -1664,7 +1688,7 @@ fn display(error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::{fence_table_after_copy, has_handed_off, summarize_names};
-    use pintail_meta::MetaStore;
+    use pintail_meta::{CopyMark, MetaStore};
     use pintail_snapshot::SnapshotPosition;
 
     /// A copy under a new spelling is the same table's where the source has
@@ -1918,6 +1942,18 @@ mod tests {
         let refused = fence_table_after_copy(&metadata, "db-1", "orders", &unplaced, true)
             .expect_err("a CDC table cannot be fenced without a position");
         assert!(refused.contains("cannot be fenced"), "{refused}");
+        // One the copy could mark by the names of the transactions is.
+        let mark = pintail_meta::SnapshotFence {
+            file: String::new(),
+            position: 0,
+            gtid_set: Some("aaaa:1-9".to_owned()),
+        };
+        metadata
+            .set_copy_mark(CopyMark::Holds, "db-1", "items", &mark)
+            .expect("mark");
+        fence_table_after_copy(&metadata, "db-1", "Items", &unplaced, true).expect("fenced");
+        let kept = metadata.copy_mark(CopyMark::Holds, "db-1", "items");
+        assert_eq!(kept.expect("read"), Some(mark));
         fence_table_after_copy(
             &metadata,
             "db-1",
