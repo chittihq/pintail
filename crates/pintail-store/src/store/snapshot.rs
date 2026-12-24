@@ -2,11 +2,13 @@
 //! taken from them.
 
 use std::{
+    cmp::Ordering,
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicUsize},
 };
 
+use super::merge_inputs::MergeInputs;
 use super::scan::{
     ProjectedRow, ProjectedScan, ProjectedScanStream, ScanPart, ScanStats,
     bound_range_is_searchable, columns_to_rows,
@@ -22,7 +24,7 @@ use pintail_types::{PrimaryKey, StoredRow, TableSchema};
 use crate::{
     StoreError,
     manifest::{self, Manifest},
-    memtable::{Memtable, MemtableRows},
+    memtable::{self, Memtable, MemtableRows},
     segment,
 };
 
@@ -49,6 +51,55 @@ pub struct TableSnapshot {
     /// Bytes the replayed memtable holds, so whoever keeps this snapshot
     /// resident can charge it to a budget.
     pub(super) estimated_bytes: usize,
+}
+
+/// The visible rows of a [`TableSnapshot`]; see
+/// [`TableSnapshot::visible_rows`].
+pub struct VisibleRows<'a> {
+    segments: MergeInputs<'a>,
+    /// The segments' next row, a deleted one too.
+    segment_row: Option<StoredRow>,
+    memtable: std::iter::Peekable<memtable::Range<'a>>,
+}
+
+impl VisibleRows<'_> {
+    /// The next row, or `None` after the last.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a corrupt segment or a filesystem failure.
+    pub fn next_row(&mut self) -> Result<Option<StoredRow>, StoreError> {
+        loop {
+            let place = match (&self.segment_row, self.memtable.peek()) {
+                (None, None) => return Ok(None),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(stored), Some((recent, _))) => stored.key().cmp(recent),
+            };
+            let stored = if place.is_le() {
+                std::mem::replace(&mut self.segment_row, self.segments.next_winner()?)
+            } else {
+                None
+            };
+            let recent = place.is_ge().then(|| self.memtable.next()).flatten();
+            let row = match (stored, recent) {
+                // Of equal versions the memtable's was written later.
+                (Some(stored), Some((_, recent))) if stored.version() > recent.version() => stored,
+                (_, Some((_, recent))) => recent.clone(),
+                (Some(stored), None) => stored,
+                (None, None) => continue,
+            };
+            if !row.is_deleted() {
+                return Ok(Some(row));
+            }
+        }
+    }
+
+    /// The blocks of rows decoded so far, all columns of one as one.
+    #[must_use]
+    pub fn blocks_decoded(&self) -> usize {
+        self.segments.blocks_decoded()
+    }
 }
 
 /// Where an open of a table can be interrupted by a test.
@@ -707,6 +758,28 @@ impl TableSnapshot {
             .into_values()
             .filter(|row| !row.is_deleted())
             .collect())
+    }
+
+    /// The visible rows in key order, one at a time, each with its key.
+    ///
+    /// Every block is decoded once, however large it is, and one block is
+    /// held of each segment that reaches the key being read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a corrupt segment or a filesystem failure.
+    pub fn visible_rows(&self) -> Result<VisibleRows<'_>, StoreError> {
+        let mut segments = MergeInputs::new(
+            &self.directory,
+            &self.schema,
+            self.manifest.segments.clone(),
+            None,
+        )?;
+        Ok(VisibleRows {
+            segment_row: segments.next_winner()?,
+            segments,
+            memtable: self.memtable.iter().peekable(),
+        })
     }
 
     /// Returns one visible primary/unique key using footer range and bloom

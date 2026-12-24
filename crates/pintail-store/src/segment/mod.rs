@@ -1933,6 +1933,8 @@ pub(crate) struct SegmentRowStream {
     remaining_rows: usize,
     next_physical_index: usize,
     buffered_rows: std::vec::IntoIter<StoredRow>,
+    /// Blocks of rows decoded so far, all columns of one as one.
+    pub(crate) blocks_decoded: usize,
 }
 
 pub(crate) struct SegmentRowHeader {
@@ -2184,6 +2186,7 @@ impl SegmentRowStream {
             remaining_rows,
             next_physical_index: 0,
             buffered_rows: Vec::new().into_iter(),
+            blocks_decoded: 0,
         })
     }
 
@@ -2288,6 +2291,7 @@ impl SegmentRowStream {
     }
 
     fn refill(&mut self) -> Result<(), StoreError> {
+        self.blocks_decoded += 1;
         let mut keys = None;
         let mut versions = None;
         let mut tombstones = None;

@@ -2589,74 +2589,35 @@ struct HeldRows {
     kept: Vec<u32>,
     text: String,
     #[cfg(test)]
-    steps: usize,
+    blocks: usize,
 }
 
 impl HeldRows {
-    /// The numbers looked through in the first step.
-    const FIRST_STEP: u64 = 50_000;
-
-    /// The memory the rows of one step may take.
-    const STEP_BYTES: usize = 64 * 1024 * 1024;
-
-    /// Reads the rows in steps of their numbers. A copy and a poll number rows
-    /// one after the other; a row that came with the change stream has its
-    /// place there for a number, and the next transaction's is millions
-    /// further on. So a step is as wide as the rows it found allow, and each
-    /// one past nothing is twice as wide as the one before.
+    /// Reads the rows as they are stored, a block at a time. Their numbers say
+    /// nothing about how many there are or how large: a copy and a poll number
+    /// rows one after the other, and a row that came with the change stream
+    /// has its place there for a number, millions past the one before.
     fn read(snapshot: &pintail_store::TableSnapshot) -> Result<Self, PollError> {
         let mut held = Self {
             rows: Vec::new(),
             kept: Vec::new(),
             text: String::new(),
             #[cfg(test)]
-            steps: 0,
+            blocks: 0,
         };
-        let number = |key: &PrimaryKey| match key.parts() {
-            [pintail_types::KeyPart::UInt64(id)] => Ok(*id),
-            _ => Err(PollError::Decode(
-                "a row of a table without a key has no number".to_owned(),
-            )),
-        };
-        let key = |id| PrimaryKey::new(vec![pintail_types::KeyPart::UInt64(id)]);
-        let column_ids = column_ids_of(snapshot);
-        let mut next = match snapshot.key_bounds() {
-            Some((first, last)) => Some((number(&first)?, number(&last)?)),
-            None => None,
-        };
-        let mut step = Self::FIRST_STEP;
-        while let Some((from, last)) = next {
-            #[cfg(test)]
-            {
-                held.steps += 1;
-            }
-            let through = from.saturating_add(step - 1).min(last);
-            let limit = if step == 1 {
-                usize::MAX
-            } else {
-                Self::STEP_BYTES
+        let mut rows = snapshot.visible_rows()?;
+        while let Some(row) = rows.next_row()? {
+            let [pintail_types::KeyPart::UInt64(id)] = row.key().parts() else {
+                return Err(PollError::Decode(
+                    "a row of a table without a key has no number".to_owned(),
+                ));
             };
-            let read = snapshot.scan_projected_range_bounded(
-                &key(from)?,
-                &key(through)?,
-                &column_ids,
-                limit,
-            );
-            let read = match read {
-                Err(StoreError::MemoryLimitExceeded { .. }) if step > 1 => {
-                    step /= 2;
-                    continue;
-                }
-                read => read?,
-            };
-            if read.retained_bytes() < Self::STEP_BYTES / 8 {
-                step = step.saturating_mul(2);
-            }
-            for row in read.into_rows() {
-                let hash = Self::hash(&mut held.text, row.values());
-                held.rows.push((hash, number(row.key())?));
-            }
-            next = (through < last).then(|| (through + 1, last));
+            let hash = Self::hash(&mut held.text, row.values());
+            held.rows.push((hash, *id));
+        }
+        #[cfg(test)]
+        {
+            held.blocks = rows.blocks_decoded();
         }
         held.rows.sort_unstable();
         held.kept = vec![0; held.rows.len()];
@@ -3312,7 +3273,7 @@ mod tests {
     /// The change stream numbers a row by its place in the log, which is
     /// millions past the one before it and more in the next file.
     #[test]
-    fn rows_that_are_far_apart_are_read_in_few_steps() {
+    fn rows_that_are_far_apart_are_read_once() {
         let directory = tempfile::tempdir().expect("directory");
         let table = note_table();
         let mut store = TableStore::open(
@@ -3335,10 +3296,40 @@ mod tests {
         });
         store.bulk_ingest_snapshot(rows.collect()).expect("rows");
         let held = HeldRows::read(&store.snapshot()).expect("read");
-        assert!(held.steps < 80, "{} steps", held.steps);
+        assert!(held.blocks < 80, "{} blocks", held.blocks);
         let mut left = held.left().collect::<Vec<_>>();
         left.sort_unstable();
         assert_eq!(left, ids);
+    }
+
+    /// Each block is read once, whatever it holds: one of the first size is
+    /// 24 MB, one of the second 100 KB for each of its rows.
+    #[test]
+    fn wide_rows_are_read_a_block_at_a_time() {
+        for (bytes, rows, most) in [(1_500, 40_000_u64, 3), (100_000, 400, 10)] {
+            let directory = tempfile::tempdir().expect("directory");
+            let mut store = TableStore::open(
+                directory.path(),
+                note_table().table_schema().expect("schema"),
+                StoreOptions::default(),
+            )
+            .expect("store");
+            let row = |id| {
+                let key = PrimaryKey::new(vec![KeyPart::UInt64(id)]).expect("key");
+                let note = format!("{id} {}", "x".repeat(bytes));
+                StoredRow::new(key, vec![Value::Utf8(note)], 1, false)
+            };
+            store
+                .bulk_ingest_snapshot((0..rows).map(row).collect())
+                .expect("rows");
+            let held = HeldRows::read(&store.snapshot()).expect("read");
+            assert!(
+                held.blocks <= most,
+                "{} blocks were read for {rows} rows of {bytes} bytes",
+                held.blocks
+            );
+            assert_eq!(held.left().count() as u64, rows);
+        }
     }
 
     fn note_table() -> SourceTable {

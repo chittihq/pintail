@@ -3472,6 +3472,60 @@ mod piles {
         table.snapshot().scan().unwrap()
     }
 
+    /// Whoever reads the rows one by one decodes each block once: a large
+    /// one an older build wrote, the small ones of today, and those of
+    /// segments that lie over each other.
+    #[test]
+    fn rows_read_one_by_one_decode_each_block_once() {
+        let blocks = |table: &TableStore| {
+            let segments = table.manifest.segments.iter();
+            segments
+                .map(|meta| {
+                    let of = segment::block_rows(&table.directory, meta, &table.schema).unwrap();
+                    usize::try_from(meta.row_count).unwrap().div_ceil(of)
+                })
+                .sum::<usize>()
+        };
+        for body in [10, 1_000, 100_000] {
+            let rows = if body == 100_000 { 700 } else { 20_000 };
+            let written = |keys: std::ops::Range<u64>, step, version| {
+                keys.step_by(step)
+                    .map(|id| wide_row(id, &"x".repeat(body), version, version > 1 && id % 6 == 0))
+                    .collect::<Vec<_>>()
+            };
+            let segments = [
+                written(0..rows, 1, 1),
+                written(0..rows, 3, 2),
+                written(rows..rows + 100, 1, 1),
+            ];
+            let mut of_an_older_build = 0;
+            for undivided in [true, false] {
+                let limit = &super::super::merge_inputs::TEST_LIMIT;
+                let widest = if undivided { usize::MAX } else { 0 };
+                limit.store(widest, std::sync::atomic::Ordering::Relaxed);
+                let directory = tempfile::tempdir().unwrap();
+                let options = StoreOptions {
+                    compaction_fan_in: 1_000,
+                    memtable_bytes: usize::MAX,
+                    ..inline_merges()
+                };
+                let mut table = table_of(directory.path(), options, &segments);
+                table.ingest(written(50..60, 1, 3)).unwrap();
+                let snapshot = table.snapshot();
+                let mut visible = snapshot.visible_rows().unwrap();
+                let read = std::iter::from_fn(|| visible.next_row().unwrap()).collect::<Vec<_>>();
+                let what = format!("rows of {body} bytes, undivided {undivided}");
+                assert_eq!(visible.blocks_decoded(), blocks(&table), "{what}");
+                assert!(read == snapshot.scan().unwrap(), "{what}");
+                if undivided {
+                    of_an_older_build = blocks(&table);
+                } else if body == 100_000 {
+                    assert!(blocks(&table) > of_an_older_build, "{what}");
+                }
+            }
+        }
+    }
+
     fn undivided_in(table: &TableStore) -> usize {
         let segments = table.manifest.segments.iter();
         segments

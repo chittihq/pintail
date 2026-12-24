@@ -246,6 +246,8 @@ pub(super) struct MergeInputs<'a> {
     waiting: Vec<(usize, segment::SegmentMeta)>,
     /// Inputs being read, in the order of their places.
     open: Vec<OpenInput>,
+    /// Blocks decoded of the inputs closed already.
+    closed_blocks: usize,
     #[cfg(test)]
     pub(super) most_open: usize,
 }
@@ -272,6 +274,7 @@ impl<'a> MergeInputs<'a> {
             schema,
             waiting,
             open: Vec::new(),
+            closed_blocks: 0,
             #[cfg(test)]
             most_open: 0,
         })
@@ -299,11 +302,23 @@ impl<'a> MergeInputs<'a> {
         if ended {
             // An input is closed with its last row: its decoded block and
             // its file handles go here, not when the merge ends.
-            self.open.retain(|input| input.head.is_some());
+            let closed_blocks = &mut self.closed_blocks;
+            self.open.retain(|input| {
+                if input.head.is_none() {
+                    *closed_blocks += input.stream.blocks_decoded;
+                }
+                input.head.is_some()
+            });
         }
         winner
             .map(Some)
             .ok_or_else(|| StoreError::FormatLimit("compaction minimum has no winning row".into()))
+    }
+
+    /// Blocks decoded so far.
+    pub(super) fn blocks_decoded(&self) -> usize {
+        let open = self.open.iter().map(|input| input.stream.blocks_decoded);
+        self.closed_blocks + open.sum::<usize>()
     }
 
     /// Opens every waiting input that can hold the next key, and answers

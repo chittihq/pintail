@@ -58,10 +58,16 @@ fn written(batches: &[Vec<StoredRow>]) -> Vec<StoredRow> {
     rows.into_values().filter(|row| !row.is_deleted()).collect()
 }
 
+fn visible(snapshot: &TableSnapshot) -> Vec<StoredRow> {
+    let mut rows = snapshot.visible_rows().unwrap();
+    std::iter::from_fn(|| rows.next_row().unwrap()).collect()
+}
+
 /// Reads the table every way it can be read.
 fn assert_reads(table: &TableStore, expected: &[StoredRow], state: &str) {
     let snapshot = table.snapshot();
     assert_eq!(snapshot.scan().unwrap(), expected, "scan {state}");
+    assert_eq!(visible(&snapshot), expected, "row by row {state}");
     let Some((start, end)) = snapshot.key_bounds() else {
         assert!(expected.is_empty(), "no key bounds {state}");
         return;
@@ -622,6 +628,7 @@ fn planned_merges_never_change_what_a_table_answers() {
                 let expected = model.values().filter(|row| !row.is_deleted());
                 let expected = expected.cloned().collect::<Vec<_>>();
                 assert_eq!(table.snapshot().scan().unwrap(), expected, "{what}");
+                assert_eq!(visible(&table.snapshot()), expected, "{what}");
                 let still = large_bases(&table, &[]);
                 for base in bases {
                     assert!(still.contains(&base), "{base} is no base any more: {what}");
