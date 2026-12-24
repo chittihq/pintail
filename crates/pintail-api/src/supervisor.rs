@@ -22,6 +22,7 @@ use crate::{
     events::ApiEvent,
     outage::{CycleOutcome, IncompleteTables, OUTAGES, checkpoint_age},
     snapshot::table_directory,
+    source::NoSource,
     state::{JobClaim, JobSignal, panic_point, run_job, spawn_job},
 };
 
@@ -852,7 +853,28 @@ async fn run_cycle(
         .as_deref()
         .filter(|mode| matches!(*mode, "cdc" | "polling"))
         .unwrap_or_else(|| crate::snapshot::effective_mode(database, &report));
-    let pool = crate::dsn::source_pool(&dsn).await?;
+    // A stream asks the guard itself, on the connection it reads and again
+    // whenever it opens it. Polling has no other word for whose rows these are.
+    let pool = if effective == "polling" {
+        match state.admitted_source(database, None).await {
+            Ok(source) => source.pool().clone(),
+            Err(NoSource::Stands(_)) => {
+                return Ok(CycleOutcome {
+                    answered_at: Some(std::time::Instant::now()),
+                    ..CycleOutcome::default()
+                });
+            }
+            Err(refused) => {
+                let failure = crate::controls::CopyFailure::from(refused);
+                return Err(CycleError::source(
+                    failure.message,
+                    failure.source_unavailable,
+                ));
+            }
+        }
+    } else {
+        crate::dsn::source_pool(&dsn).await?
+    };
     // Polling keeps its cursor by it; change capture asks once.
     let unsettled = effective == "cdc"
         && !crate::value_audit::asked_after_upgrade(

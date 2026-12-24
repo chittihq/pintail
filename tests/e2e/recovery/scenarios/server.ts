@@ -635,6 +635,33 @@ const reset = (ctx: Context, seen: boolean) => pair(ctx, async (subject, primary
   await subject.prove()
 })
 
+/** The same mistake with a database that is polled: its rows would be replaced one poll after the other, and a table that is not there retired. */
+async function strangerPolled(ctx: Context) {
+  const subject = new Subject(ctx, 'int', 'polling')
+  await withSubject(ctx, subject, async () => {
+    await subject.seed()
+    await subject.land()
+    const other = await stranger(subject, 957, 3, 'other')
+    try {
+      await statement(other, `DROP TABLE ${subject.schema}.b_doomed, ${subject.schema}.z_tail`)
+      const copied = await copies(subject)
+      const before = await served(subject)
+      await subject.configure({ dsn: subject.directDsn(other) })
+      const wait = await asks(subject, 60_000)
+      const { faults } = await standsStill(subject, 30)
+      await ctx.restart()
+      faults.push(...(await standsStill(subject, 10)).faults)
+      if (await served(subject) !== before) faults.push('serves something else')
+      const retired = subject.meta(db => db.query("SELECT name FROM tables WHERE db_id=? AND (orphaned_at IS NOT NULL OR copy_complete=0)").all(subject.id)) as unknown[]
+      ctx.check('server:a-polled-database-asks-too', wait.message.includes('this is a different server') && !faults.length && !retired.length && !(await copied()).length, `${wait.message} ${faults.join(', ')} ${JSON.stringify(retired)}`)
+      await subject.sql("INSERT INTO a_side VALUES(7000,1,'meanwhile'); UPDATE a_side SET body='meanwhile',seq=9 WHERE id=3")
+      await subject.configure({ dsn: subject.directDsn(ctx.source) })
+      const wrong = await exact(subject, 'the-connection-is-put-right')
+      ctx.check('server:a-polled-database-goes-on-with-its-own', !wrong.length, wrong.join(' || '))
+      await subject.prove()
+    } finally { await other.close() }
+  })
+}
 
 /**
  * A copy of everything from a server that was confirmed is cut short, and by
@@ -769,6 +796,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-emptied', area: 'operator', promise, run: emptied },
   { slug: 'server-reset', area: 'operator', long: true, promise, run: ctx => reset(ctx, true) },
   { slug: 'server-reset-unseen', area: 'operator', long: true, promise, run: ctx => reset(ctx, false) },
+  { slug: 'server-different-polled', area: 'operator', long: true, promise, run: strangerPolled },
   { slug: 'server-copy-cut-short', area: 'operator', long: true, promise, run: cutShort },
   { slug: 'server-same-name', area: 'operator', long: true, promise, run: sameName },
   { slug: 'server-fence-kept', area: 'operator', promise, run: fenced },
