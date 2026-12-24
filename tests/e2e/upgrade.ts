@@ -20,7 +20,7 @@
 ///      before the upgrade - must converge on MySQL.
 ///
 /// Run with: bun run upgrade.ts
-///   PINTAIL_UPGRADE_FROM=0.1.7,0.1.8-rc4   released images to upgrade from
+///   PINTAIL_UPGRADE_FROM=0.1.7,0.1.8-rc4,0.1.8   released images to upgrade from
 ///   PINTAIL_UPGRADE_STOPS=term,kill        how the origin ends
 ///   PINTAIL_UPGRADE_IMAGE=<tag>            use a built image, do not build
 ///   PINTAIL_UPGRADE_ROWS=60000             rows in the bulk table
@@ -33,7 +33,7 @@ import { command, docker, dockerHost, publishedPort } from './lib'
 const repository = resolve(import.meta.dir, '..', '..')
 const IMAGE = 'ghcr.io/chittihq/pintail'
 const nonce = `${process.pid.toString(36)}${Date.now().toString(36).slice(-4)}`
-const ORIGINS = (process.env.PINTAIL_UPGRADE_FROM ?? '0.1.7,0.1.8-rc4').split(',')
+const ORIGINS = (process.env.PINTAIL_UPGRADE_FROM ?? '0.1.7,0.1.8-rc4,0.1.8').split(',')
 const STOPS = (process.env.PINTAIL_UPGRADE_STOPS ?? 'term,kill').split(',') as Stop[]
 const KEEP = process.env.PINTAIL_UPGRADE_KEEP === '1'
 const OUT = resolve(process.env.PINTAIL_UPGRADE_OUT ?? join(repository, 'validate-out', 'upgrade'))
