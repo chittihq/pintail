@@ -26,8 +26,12 @@ jobs:
       # changed dependency of the engine leaves behind.
       - name: Lock files outside the workspace
         run: |
-          for crate in fuzz experiments/query-reuse; do
-            cargo metadata --locked --format-version 1 --manifest-path "$crate/Cargo.toml" > /dev/null
+          git ls-files '*Cargo.lock' | while read -r lock; do
+            manifest="${lock%Cargo.lock}Cargo.toml"
+            # Evidence of a run keeps the lock file it was made with.
+            [ -f "$manifest" ] || continue
+            echo "$lock"
+            cargo metadata --locked --format-version 1 --manifest-path "$manifest" > /dev/null
           done
       - run: bun install --frozen-lockfile
         working-directory: packages/dashboard
