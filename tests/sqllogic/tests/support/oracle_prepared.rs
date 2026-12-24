@@ -66,7 +66,7 @@ const MANY_ROWS: usize = 6_000;
 /// How the statements come out: with `MySQL`'s rows, of those streamed, of
 /// those under another type, answered only here, refused. A change in either
 /// direction is looked at and pinned again.
-pub const PINNED: [usize; 5] = [6_413, 866, 514, 95, 1_154];
+pub const PINNED: [usize; 5] = [6_878, 866, 482, 47, 1_468];
 
 /// One statement of the sweep, with the parameters it is prepared with.
 pub struct Case {
@@ -370,6 +370,55 @@ fn arithmetic(cases: &mut Vec<String>) {
         "SELECT x FROM (SELECT u8 - u16 AS x FROM widths) d",
     ] {
         cases.push(sql.to_owned());
+    }
+}
+
+/// One narrow side without a sign takes it from the whole result, below zero
+/// and above, whatever the other side is.
+fn one_unsigned_side(cases: &mut Vec<String>) {
+    let sides = INTEGERS.map(|column| format!("{{t}}{column}"));
+    for side in sides.into_iter().chain(WHOLE.map(str::to_owned)) {
+        let (all, one) = (side.replace("{t}", ""), side.replace("{t}", "d."));
+        for (first, second) in [(all.as_str(), "u16"), ("u8", all.as_str())] {
+            for operator in ["+", "-", "*"] {
+                cases.push(format!(
+                    "SELECT {first} {operator} {second} AS x FROM widths WHERE id < 3"
+                ));
+            }
+        }
+        cases.push(format!(
+            "SELECT {one} - w.u16 AS x FROM (SELECT * FROM widths) d \
+             JOIN widths w ON w.id = d.id"
+        ));
+    }
+    for operator in ["+", "-", "*"] {
+        for sql in [
+            "SELECT COUNT(*) {o} u16 AS x FROM widths WHERE id < 3 GROUP BY id, u16",
+            "SELECT u16 {o} COUNT(v) AS x FROM widths WHERE id < 3 GROUP BY id, u16",
+            "SELECT COUNT(*) + 1 {o} u16 AS x FROM widths WHERE id < 3 GROUP BY id, u16",
+            "SELECT COUNT(*) OVER () {o} u16 AS x FROM widths WHERE id < 3",
+            "SELECT (SELECT COUNT(*) FROM widths) {o} u16 AS x FROM widths WHERE id < 3",
+            "SELECT d.c {o} w.u16 AS x FROM (SELECT COUNT(*) AS c FROM widths) d \
+             JOIN widths w ON w.id < 3",
+        ] {
+            cases.push(sql.replace("{o}", operator));
+        }
+    }
+}
+
+/// The winner of a FLOAT or DOUBLE and an exact number is a DOUBLE.
+fn extremes(cases: &mut Vec<String>) {
+    for function in ["GREATEST", "LEAST"] {
+        for (float, exact) in ["f", "d"].iter().flat_map(|float| {
+            ["n", "1.50", "s8", "s64", "u64", "9007199254740993"].map(|exact| (*float, exact))
+        }) {
+            cases.push(format!(
+                "SELECT {function}({float}, {exact}) AS x FROM widths"
+            ));
+            cases.push(format!(
+                "SELECT {function}({exact}, {float}) AS x FROM widths"
+            ));
+        }
     }
 }
 
@@ -721,6 +770,8 @@ pub fn cases() -> Vec<Case> {
         (Area::Expression, stored),
         (Area::Expression, arithmetic),
         (Area::Expression, differences),
+        (Area::Expression, one_unsigned_side),
+        (Area::Expression, extremes),
         (Area::Expression, windows),
         (Area::Recursion, recursion),
         (Area::Streamed, streamed),

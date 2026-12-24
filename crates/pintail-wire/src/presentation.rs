@@ -797,14 +797,14 @@ fn expression(
             if integer(&column)
                 && matches!(op, BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply)
             {
-                // The sum's own type is UNSIGNED beside one BIGINT UNSIGNED,
-                // and a difference is signed under NO_UNSIGNED_SUBTRACTION.
+                // One side without a sign takes it from the result, and a
+                // difference is signed under NO_UNSIGNED_SUBTRACTION.
                 let signed = *op == BinaryOp::Subtract
                     && pintail_sql::session_parse_mode().no_unsigned_subtraction;
                 column.colflags.set(
                     ColumnFlags::UNSIGNED_FLAG,
                     expr.data_type == Some(DataType::UInt64)
-                        || !signed && unsigned(&left) && unsigned(&right),
+                        || !signed && (unsigned(&left) || unsigned(&right)),
                 );
                 let digits = if *op == BinaryOp::Multiply {
                     left_precision.saturating_add(right_precision)
@@ -2311,7 +2311,11 @@ mod tests {
             ("SELECT u64 * 1 FROM widths", true),
             ("SELECT u64 - 0 FROM widths", true),
             ("SELECT u8 - u8 FROM widths", true),
-            ("SELECT u8 - 5 FROM widths", false),
+            ("SELECT u8 - 5 FROM widths", true),
+            ("SELECT 5 - u8 FROM widths", true),
+            ("SELECT LENGTH(v) - u8 FROM widths", true),
+            ("SELECT COUNT(*) + u8 FROM widths GROUP BY u8", true),
+            ("SELECT id - 5 FROM widths", false),
             ("SELECT ANY_VALUE(u8) FROM widths GROUP BY id", true),
             ("SELECT ANY_VALUE(u64) FROM widths GROUP BY id", true),
             (
