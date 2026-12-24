@@ -94,6 +94,13 @@ key.
   is compared and copied right. With change capture a full comparison could
   remove live rows or never end, and with negative numbers a table of more than
   100,000 rows could not be copied at all.
+- Behind an address that leads to several servers, a copy, a comparison or a
+  polling cycle reads from one of them from its beginning to its end. A copy
+  could take its position from one server and rows from another that lagged, and
+  what was missing there never came.
+- A source that takes a connection and then says nothing counts as out of reach
+  after half a minute when a job begins. It could hold the database's only job
+  slot, and every action of an operator behind it, for good.
 - Tagged GTIDs of MySQL 8.3 and later (`SET gtid_next = 'AUTOMATIC:tag'`) no
   longer stop change capture.
 - With GTIDs, a source transaction of more than 16.7 million row changes that
@@ -151,8 +158,8 @@ key.
   `LENGTH(a) - LENGTH(b)` and `UNIX_TIMESTAMP(a) - UNIX_TIMESTAMP(b)` below zero
   are answered instead of refused as out of range.
 - A set operation of a signed integer column and an unsigned one narrower than
-  BIGINT no longer fails with "vector requires Int64". A truth value united with a `TINYINT` is a `TINYINT`;
-  every number but 0 read as 1.
+  BIGINT no longer fails with "vector requires Int64". A truth value united
+  with a `TINYINT` is a `TINYINT`; every number but 0 read as 1.
 - A prepared `LIMIT ?` or `OFFSET ?` is declared as the number it is. mysql2
   3.25 sent a number as a DOUBLE otherwise, which was refused with error 1210.
 - A `?` inside a string or a quoted name in an executable comment (`/*! ... */`)
