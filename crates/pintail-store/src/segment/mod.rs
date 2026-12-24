@@ -1653,8 +1653,8 @@ fn write_columns(
 fn wide_block_bytes() -> usize {
     crate::store::decoded_of_one() / 8
 }
-/// What the blocks of such a segment hold at most, 8 MB, unless one row is
-/// larger.
+/// What the blocks of such a segment hold at most, 8 MB, or its widest row
+/// and as much again, up to 8 MB of others.
 fn divided_block_bytes() -> usize {
     crate::store::decoded_of_one() / 32
 }
@@ -1676,9 +1676,12 @@ fn divide_into_blocks(rows: &[StoredRow], block_rows: usize) -> (usize, Decoded)
     let mut held = decoded(block_rows);
     if held.block > wide_block_bytes() {
         // One very large row is a block of its own size, and no reason to
-        // leave the others in blocks of a few rows.
+        // leave the others in blocks of a few rows. Where every row is as
+        // large, two in a block would halve the layers one merge can hold.
         let widest = bytes.iter().copied().max().unwrap_or(0);
-        let most = divided_block_bytes().max(widest.saturating_mul(2));
+        let few = divided_block_bytes();
+        let beside_the_widest = widest.saturating_add(widest.min(few));
+        let most = few.max(beside_the_widest);
         // At least once: that is how a divided one is known.
         while block_rows > 1 {
             block_rows /= 2;

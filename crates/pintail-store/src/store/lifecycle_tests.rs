@@ -3995,6 +3995,9 @@ mod piles {
             beside > 30 * megabyte && beside <= 61 * megabyte,
             "{beside}"
         );
+        // Where every row is large each is a block, not two of them.
+        let alone = largest(&[20 * megabyte; 4]);
+        assert!(alone <= 21 * megabyte, "{alone}");
     }
 
     /// Segments of wide rows are full by their bytes, long before they are by
