@@ -1057,54 +1057,56 @@ async fn reconcile_cdc_target(
         }
         Ok(())
     };
-    let (ingested, tombstone_count, source_count) =
-        if merges(connection, source_database, &target.source).await? {
-            let by_truth = holds_other_numbers(connection, source_database, &target.source).await?;
-            let mut merged = None;
-            if !by_truth {
-                merged = reconcile_by_merge(
-                    connection,
-                    source_database,
-                    target,
-                    &snapshot,
-                    version,
-                    chunk_rows,
-                    false,
-                    &mut before_repair,
-                )
-                .await?;
-            }
-            if merged.is_none() {
-                // Again from the start, above whatever a merge wrote before it
-                // came to another number.
-                let snapshot = target.store.snapshot();
-                version = repair_version(&snapshot, &target.store, durable_version)?;
-                merged = reconcile_by_merge(
-                    connection,
-                    source_database,
-                    target,
-                    &snapshot,
-                    version,
-                    chunk_rows,
-                    true,
-                    &mut before_repair,
-                )
-                .await?;
-            }
-            merged
-                .ok_or_else(|| PollError::Decode("a comparison by key was given up".to_owned()))?
-        } else {
-            reconcile_by_lookup(
+    let (ingested, tombstone_count, source_count) = if let Some(walk) =
+        merges(connection, source_database, &target.source).await?
+    {
+        let by_truth = holds_other_numbers(connection, source_database, &target.source).await?;
+        let mut merged = None;
+        if !by_truth {
+            merged = reconcile_by_merge(
                 connection,
                 source_database,
                 target,
+                &walk,
                 &snapshot,
                 version,
                 chunk_rows,
+                false,
                 &mut before_repair,
             )
-            .await?
-        };
+            .await?;
+        }
+        if merged.is_none() {
+            // Again from the start, above whatever a merge wrote before it
+            // came to another number.
+            let snapshot = target.store.snapshot();
+            version = repair_version(&snapshot, &target.store, durable_version)?;
+            merged = reconcile_by_merge(
+                connection,
+                source_database,
+                target,
+                &walk,
+                &snapshot,
+                version,
+                chunk_rows,
+                true,
+                &mut before_repair,
+            )
+            .await?;
+        }
+        merged.ok_or_else(|| PollError::Decode("a comparison by key was given up".to_owned()))?
+    } else {
+        reconcile_by_lookup(
+            connection,
+            source_database,
+            target,
+            &snapshot,
+            version,
+            chunk_rows,
+            &mut before_repair,
+        )
+        .await?
+    };
     // Whatever was counted: a comparison by lookup also writes rows it found
     // unchanged at first and changed when it verified their keys.
     make_durable(&mut target.store)?;
@@ -1130,18 +1132,20 @@ async fn reconcile_cdc_target(
     })
 }
 
-/// Whether the table's key is ordered alike on both sides (see
-/// [`keys_order_like_mysql`]) and is still of the types it was probed with.
+/// The walk to compare the table by a merge with, if its key is ordered alike
+/// on both sides (see [`keys_order_like_mysql`]) and is still of the types it
+/// was probed with. The merge goes by this walk and by no other: it ends where
+/// the key is not declared as it is here any more.
 async fn merges(
     connection: &mut Conn,
     database: &str,
     table: &SourceTable,
-) -> Result<bool, PollError> {
+) -> Result<Option<SourceWalk>, PollError> {
     if !keys_order_like_mysql(table) {
-        return Ok(false);
+        return Ok(None);
     }
     let walk = SourceWalk::open(connection, database, table, key_columns(table)?).await?;
-    Ok(walk.as_probed(table))
+    Ok(walk.as_probed(table).then_some(walk))
 }
 
 /// Whether `MySQL`'s `ORDER BY` over the key and the replica's key order
@@ -1504,6 +1508,7 @@ async fn reconcile_by_merge(
     connection: &mut Conn,
     source_database: &str,
     target: &mut PollTarget,
+    walk: &SourceWalk,
     snapshot: &pintail_store::TableSnapshot,
     version: u64,
     chunk_rows: usize,
@@ -1522,8 +1527,6 @@ async fn reconcile_by_merge(
         order.splice(0..0, columns.iter().cloned());
     }
     let order = format!(" ORDER BY {}", order.join(","));
-    let walk =
-        SourceWalk::open(connection, source_database, &source, key_columns(&source)?).await?;
     let mut replica = ReplicaCursor::open(snapshot, &source)?;
     let mut ingested = 0;
     let mut tombstones = 0;
@@ -1585,8 +1588,9 @@ async fn reconcile_by_merge(
                 let parts = parts.collect::<Vec<_>>();
                 let same = columns.iter().map(|column| format!("{column} = ?"));
                 let same = same.collect::<Vec<_>>().join(" AND ");
+                let mut transaction = connection.start_transaction(TxOpts::default()).await?;
                 let rows = fetch_rows_page(
-                    connection,
+                    &mut transaction,
                     source_database,
                     &source,
                     &format!(" WHERE {same}"),
@@ -1596,6 +1600,8 @@ async fn reconcile_by_merge(
                     0,
                 )
                 .await?;
+                walk.still(&mut transaction).await?;
+                transaction.commit().await?;
                 let Some(row) = rows.into_iter().next_back() else {
                     // Gone since; the walk goes on after it.
                     last_key = Some(parts);
@@ -1857,14 +1863,15 @@ async fn poll_table(
     let streamed = if read_otherwise
         && strategy != PollStrategy::AppendRebuild
         && soft_delete.is_none()
-        && merges(connection, source_database, &target.source).await?
         && !flags_in_key(&target.source).contains(&true)
+        && let Some(walk) = merges(connection, source_database, &target.source).await?
     {
         let snapshot = target.store.snapshot();
         reconcile_by_merge(
             connection,
             source_database,
             target,
+            &walk,
             &snapshot,
             version,
             options.chunk_rows,

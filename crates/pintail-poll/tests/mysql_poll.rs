@@ -2412,6 +2412,101 @@ async fn a_comparison_in_pieces_proves_nothing_and_is_not_forgotten() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// A key that the source declares anew after it was looked at and before the
+/// comparison that goes by that look has read a row costs no row.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_key_declared_anew_before_the_first_page_costs_no_row() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let rows =
+        "WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM d WHERE n < 1999) SELECT";
+    mysql
+        .query_batch(&format!(
+            "SET SESSION cte_max_recursion_depth = 10000;\
+             CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE parts (k VARBINARY(8) NOT NULL, n INT NOT NULL, sold TINYINT(1) NOT NULL,\
+               PRIMARY KEY (k, n, sold));\
+             INSERT INTO parts {rows} ELT(1 + n DIV 1000, 'a', 'b'), n, 0 FROM d;"
+        ))
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let compare = |targets| {
+        run_cdc_reconciliation(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            CdcReconcileScope::Full,
+            100,
+        )
+    };
+    let targets = empty_targets(&report, &metadata, workspace.path(), &["parts"]);
+    let copied = compare(targets).await.expect("a first comparison");
+    assert_eq!(row_count(&copied.targets, "parts"), 2_000);
+
+    let root = format!(
+        "mysql://root:pintail-root@{}:{}/app",
+        dsn_host(&mysql.host),
+        mysql.port
+    );
+    let connect = || async { mysql_async::Conn::from_url(&root).await.expect("root") };
+    let (mut reader, mut alterer, mut watcher) =
+        (connect().await, connect().await, connect().await);
+    // The change waits for this reader, and whoever reads the table next waits
+    // for the change. The declaration can be looked at meanwhile.
+    reader
+        .query_drop("START TRANSACTION; SELECT * FROM parts LIMIT 1")
+        .await
+        .expect("a reader");
+    let waiting = async |watcher: &mut mysql_async::Conn, threads: u64| {
+        for _ in 0..2_000 {
+            let found: Option<u64> = watcher
+                .query_first(
+                    "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                     WHERE STATE = 'Waiting for table metadata lock'",
+                )
+                .await
+                .expect("threads");
+            if found == Some(threads) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("{threads} threads never waited");
+    };
+    let altering = async {
+        alterer
+            .query_drop("ALTER TABLE parts MODIFY k ENUM('b','a') NOT NULL")
+            .await
+            .expect("alter");
+    };
+    let comparing = async {
+        waiting(&mut watcher, 1).await;
+        let mut watching = connect().await;
+        let (compared, ()) = tokio::join!(compare(copied.targets), async {
+            waiting(&mut watching, 2).await;
+            reader.query_drop("COMMIT").await.expect("commit");
+        });
+        compared.map(|compared| row_count(&compared.targets, "parts"))
+    };
+    let ((), compared) = tokio::join!(altering, comparing);
+    let error = compared.expect_err("a comparison by the earlier declaration");
+    assert!(error.to_string().contains("changed the key"), "{error}");
+    let targets = empty_targets(&report, &metadata, workspace.path(), &["parts"]);
+    assert_eq!(row_count(&targets, "parts"), 2_000);
+    let compared = compare(targets).await.expect("the next one");
+    assert_eq!(row_count(&compared.targets, "parts"), 2_000);
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn options(reconcile: bool) -> PollOptions {
     PollOptions {
         chunk_rows: 2,
