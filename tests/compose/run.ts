@@ -69,6 +69,15 @@ async function command(args: string[], options: { env?: Record<string, string>; 
 
 const docker = (...args: string[]) => command(['docker', ...args], { quiet: true })
 
+/** Builds the image with its steps shown as they run: on a slow host it takes over half an hour, and a gate that hears nothing for that long takes it for stuck. */
+async function buildImage(tag: string) {
+  const child = Bun.spawn(['docker', 'build', '--progress=plain', '--build-arg', `PINTAIL_PGO=${PGO}`, '--tag', tag, repository], {
+    cwd: repository, stdin: 'ignore', stdout: 'inherit', stderr: 'inherit',
+  })
+  const status = await child.exited
+  if (status !== 0) throw new Error(`docker build of ${tag} failed with ${status}`)
+}
+
 function composeEnv(imageTag: string): Record<string, string> {
   return {
     PINTAIL_VERSION: imageTag,
@@ -291,7 +300,7 @@ async function main() {
 
   log(`building ${image} on the docker host from the working tree (PINTAIL_PGO=${PGO})`)
   const buildStarted = Date.now()
-  await docker('build', '--build-arg', `PINTAIL_PGO=${PGO}`, '--tag', image, repository)
+  await buildImage(image)
   log(`image built in ${Math.round((Date.now() - buildStarted) / 1000)} s`)
 
   log(`starting the MySQL source ${MYSQL_NAME}`)
