@@ -119,6 +119,10 @@ key.
   not taken in by themselves or a list leaves its new name out, when it is
   renamed twice, replaced and renamed, or when the process ends between a rename
   and the copy that follows it.
+- A new table that the source was altering or replacing just as its `CREATE` was
+  read could be left out of the mirror without an error. This concerns MariaDB
+  sources, and `MyISAM` tables on MySQL. Its name is kept now, and the table is
+  copied after the next look at the source's tables.
 - A `DROP` or a rename of a table that waits for its copy is applied to it. A
   copy made after a table was dropped and made again is kept when the stream
   reads the `CREATE`, and is not wiped and made again.
