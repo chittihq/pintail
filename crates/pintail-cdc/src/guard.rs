@@ -577,7 +577,10 @@ async fn open_log(
         while let Some(event) = stream.next().await {
             let event = event?;
             match event.header().event_type_raw() {
-                // Made up by the server that sends the log.
+                // The one that opens a stream is made up by the server that
+                // sends the log. Any after that leads to the next file, and
+                // may carry the number of the server that wrote it.
+                ROTATE_EVENT if opened.head.is_some() => break,
                 ROTATE_EVENT => {
                     let sends = event.header().server_id();
                     if let Some(answers) = server.id

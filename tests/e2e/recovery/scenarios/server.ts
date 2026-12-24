@@ -1234,6 +1234,8 @@ const balanced = (count: 2 | 3, random: boolean) => async (ctx: Context) => {
     const subject = new Subject(ctx, 'int', 'polling', primary)
     await withSubject(ctx, subject, async () => {
       await subject.seed()
+      // As clones have it: change capture would wait at the others for what one had numbered itself.
+      for (const replica of replicas) await statement(replica, 'RESET BINARY LOGS AND GTIDS')
       for (const replica of replicas) { await replicate(primary, replica, true); await level(primary, replica) }
       // Made at another time there, as each replica that was loaded by itself has it.
       const late = replicas.at(-1)!
@@ -1286,6 +1288,46 @@ const balanced = (count: 2 | 3, random: boolean) => async (ctx: Context) => {
   } finally { for (const source of [primary, ...replicas]) await source.close() }
 }
 
+/**
+ * The source goes on to its next log file, by a rotation or because it was
+ * killed, and writes nothing there. The mirror stands at the end of the file
+ * before, and its jobs open that one: it is the server it was.
+ */
+const idleRotation = (image?: string) => async (ctx: Context) => {
+  const source = new Source(true, image ? [] : byFile, image)
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.land()
+      await ctx.restart()
+      await subject.sql("INSERT INTO a_side VALUES(7001,1,'last')")
+      const wrong = await exact(subject, 'level')
+      const faults: string[] = []
+      for (const [how, next] of [['rotated', () => statement(source, 'FLUSH BINARY LOGS')], ['killed', async () => { await source.killServer(); await source.startServer() }]] as const) {
+        await next()
+        await subject.follow(source)
+        for (const [suffix, method, body] of [['/probe', 'GET', undefined], ['/tables/a_side/resync', 'POST', undefined], ['/snapshot', 'POST', { force: true }]] as const) {
+          const before = new Set((await subject.activity()).map(run => run.id))
+          let answer = ''
+          // A cycle that still waits for the source to be back holds the slot, or cannot ask it.
+          await until(`${how} ${suffix}`, async () => { answer = await subject.api(`${subject.path}${suffix}`, method, body).then(() => 'accepted', String); return !/HTTP 503|is running|holds/.test(answer) }, 60_000)
+          if (answer !== 'accepted') faults.push(`${how} ${suffix}: ${answer}`)
+          else if (method === 'POST') await until(`${how} ${suffix} ends`, async () => (await subject.activity()).some(run => !before.has(run.id) && /snapshot/.test(run.kind) && run.status !== 'running'), 60_000)
+        }
+        const { waiting_for_source: wait } = (await subject.status()).replication
+        if (wait) faults.push(`${how}: ${wait.message}`)
+        wrong.push(...await exact(subject, how))
+        await subject.sql(`UPDATE a_side SET body='${how}',seq=5 WHERE id=3`)
+        wrong.push(...await exact(subject, `after-${how}`))
+      }
+      ctx.check('server:the-next-log-file-is-no-other-server', !faults.length && !wrong.length, [...faults, ...wrong].join(' || '))
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -1316,6 +1358,8 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-polled-replicas', area: 'operator', long: true, promise, run: polledReplicas },
   { slug: 'server-same-data', area: 'operator', long: true, promise, run: sameData },
   { slug: 'server-any-host', area: 'operator', long: true, promise, run: anyHost },
+  { slug: 'server-idle-rotation', area: 'operator', long: true, promise, run: idleRotation() },
+  { slug: 'server-idle-rotation-mariadb', area: 'operator', long: true, promise, run: idleRotation('mariadb:11.4') },
   { slug: 'server-balanced-by-turns', area: 'operator', long: true, promise, run: balanced(2, false) },
   { slug: 'server-balanced-three-by-turns', area: 'operator', long: true, promise, run: balanced(3, false) },
   { slug: 'server-balanced-at-random', area: 'operator', long: true, promise, run: balanced(2, true) },
