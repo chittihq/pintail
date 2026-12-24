@@ -1,6 +1,8 @@
 //! Renaming a tracked table moves every row the metadata store keys by its
 //! name, in one transaction, and refuses a name already tracked.
-use pintail_meta::{CopyMark, MetaStore, SnapshotFence, TableRename};
+use pintail_meta::{
+    CopyMark, MetaStore, PollChunkStateUpdate, PollStateUpdate, SnapshotFence, TableRename,
+};
 
 const NOW: &str = "2026-09-07T00:00:00Z";
 const RENAME: TableRename<'static> = TableRename {
@@ -402,5 +404,63 @@ fn a_name_finds_a_row_in_other_letters_unless_the_source_tells_case_apart() {
             .unwrap();
         assert_eq!(row("report").as_deref(), Some("report"));
         assert_eq!(row("Report").as_deref(), Some("Report"));
+    }
+}
+
+/// What polling keeps of a table is kept beside the row its name means. The
+/// probe may spell it in other letters than the row; where the source tells
+/// `Report` and `report` apart, a new copy of the one leaves the other alone.
+#[test]
+fn what_polling_keeps_of_a_table_follows_the_one_name_rule() {
+    let update = |version| PollStateUpdate {
+        cursor_column: Some("at"),
+        cursor_json: Some("1"),
+        source_token_json: Some("{}"),
+        source_count: 1,
+        version,
+        reconciled: true,
+    };
+    let chunk = [PollChunkStateUpdate {
+        chunk_id: "0",
+        source_count: 1,
+        source_checksum: "a",
+        replica_checksum: "b",
+    }];
+    for (setting, apart) in [("0", true), ("1", false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+        meta.upsert_database("db", "shop", b"unused", NOW).unwrap();
+        let probe = format!(r#"{{"variables":{{"lower_case_table_names":"{setting}"}}}}"#);
+        meta.update_database_probe("db", &probe, "polling", NOW)
+            .unwrap();
+        meta.upsert_snapshot_table("db", "Report", None, None)
+            .unwrap();
+        if apart {
+            meta.upsert_snapshot_table("db", "report", None, None)
+                .unwrap();
+        }
+        meta.commit_poll_state_with_chunks("db", "Report", &update(1), &chunk, NOW)
+            .unwrap();
+        meta.commit_poll_state_with_chunks("db", "report", &update(2), &chunk, NOW)
+            .unwrap();
+        let state = |meta: &MetaStore, name| meta.poll_state("db", name).unwrap().unwrap();
+        assert_eq!(state(&meta, "report").version, 2);
+        assert_eq!(state(&meta, "Report").version, if apart { 1 } else { 2 });
+        let compared = meta.table("db", "Report").unwrap().unwrap();
+        assert!(compared.last_reconcile_at.is_some());
+        meta.commit_cdc_reconciliation("db", "report", 1, 3, NOW)
+            .unwrap();
+        assert_eq!(state(&meta, "Report").version, if apart { 1 } else { 3 });
+
+        // One is copied anew, and then replaced by another table of its name.
+        meta.begin_table_resnapshot("db", "report").unwrap();
+        let kept = state(&meta, "Report").cursor_json.is_some();
+        assert_eq!(kept, apart, "{setting}");
+        meta.supersede_table_generation("db", "report", false)
+            .unwrap();
+        assert_eq!(meta.poll_state("db", "Report").unwrap().is_some(), apart);
+        let chunks = meta.poll_chunk_states("db", "Report").unwrap();
+        assert_eq!(chunks.len(), usize::from(apart));
+        assert!(meta.poll_state("db", "report").unwrap().is_none());
     }
 }

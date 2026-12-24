@@ -481,6 +481,24 @@ pub(crate) const NAMED: &str = "name = ?2 COLLATE NOCASE AND (name = ?2 OR COALE
        THEN json_extract(probe_json, '$.variables.lower_case_table_names') END \
      FROM databases WHERE id = ?1), '') != '0')";
 
+/// The name of the row that `name` means (see [`NAMED`]), its own spelling
+/// first, or `name` itself where there is none. What is kept beside a row
+/// refers to it by this.
+fn stored_name(connection: &rusqlite::Connection, database_id: &str, name: &str) -> Result<String> {
+    let stored = connection
+        .query_row(
+            &format!(
+                "SELECT name FROM tables WHERE db_id = ?1 AND {NAMED} \
+                 ORDER BY name = ?2 DESC LIMIT 1"
+            ),
+            (database_id, name),
+            |row| row.get(0),
+        )
+        .optional()
+        .with_context(|| format!("failed to look up the row of {database_id}.{name}"))?;
+    Ok(stored.unwrap_or_else(|| name.to_owned()))
+}
+
 /// [`MetaStore::follow_name`], in the caller's transaction.
 fn follow_name(
     connection: &rusqlite::Connection,
@@ -1491,6 +1509,7 @@ impl MetaStore {
             i64,
             Option<String>,
         );
+        let table_name = &stored_name(&self.connection, database_id, table_name)?;
         let raw: Option<RawPollState> = self
             .connection
             .query_row(
@@ -1545,6 +1564,7 @@ impl MetaStore {
         database_id: &str,
         table_name: &str,
     ) -> Result<Vec<PollChunkStateRecord>> {
+        let table_name = &stored_name(&self.connection, database_id, table_name)?;
         let mut statement = self
             .connection
             .prepare(
@@ -1635,6 +1655,7 @@ impl MetaStore {
             .connection
             .transaction()
             .context("failed to begin CDC reconciliation checkpoint")?;
+        let table_name = &stored_name(&transaction, database_id, table_name)?;
         transaction
             .execute(
                 "INSERT INTO poll_states (\
@@ -1676,6 +1697,7 @@ impl MetaStore {
             .connection
             .transaction()
             .context("failed to begin polling checkpoint")?;
+        let table_name = &stored_name(&transaction, database_id, table_name)?;
         if let Some(chunks) = chunks {
             transaction
                 .execute(
@@ -2589,8 +2611,11 @@ impl MetaStore {
         transaction
             .execute(
                 "UPDATE poll_states SET cursor_json = NULL, source_token_json = NULL \
-                 WHERE db_id = ?1 AND table_name = ?2 COLLATE NOCASE",
-                (database_id, table_name),
+                 WHERE db_id = ?1 AND table_name = ?2",
+                (
+                    database_id,
+                    stored_name(&transaction, database_id, table_name)?,
+                ),
             )
             .with_context(|| format!("failed to reset the cursor of {database_id}.{table_name}"))?;
         transaction
@@ -3362,7 +3387,8 @@ impl MetaStore {
             transaction
                 .execute(
                     &format!(
-                        "DELETE FROM {table} WHERE db_id = ?1 AND table_name = ?2 COLLATE NOCASE"
+                        "DELETE FROM {table} WHERE db_id = ?1 AND table_name IN (\
+                           SELECT name FROM tables WHERE db_id = ?1 AND {NAMED})"
                     ),
                     (database_id, &name),
                 )
