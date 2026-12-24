@@ -377,7 +377,7 @@ fn numeric_and_temporal_edges_follow_mysql() {
         pintail_types::Value::Null,
         "past 3001-01-18 23:59:59"
     );
-    assert_eq!(row[7], pintail_types::Value::UInt64(0));
+    assert_eq!(row[7], pintail_types::Value::Int64(0));
     assert_eq!(row[8], pintail_types::Value::float64(std::f64::consts::PI));
 }
 

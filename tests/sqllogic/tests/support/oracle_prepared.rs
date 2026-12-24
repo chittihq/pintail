@@ -66,7 +66,7 @@ const MANY_ROWS: usize = 6_000;
 /// How the statements come out: with `MySQL`'s rows, of those streamed, of
 /// those under another type, answered only here, refused. A change in either
 /// direction is looked at and pinned again.
-pub const PINNED: [usize; 5] = [5_866, 863, 460, 13, 926];
+pub const PINNED: [usize; 5] = [6_351, 863, 514, 79, 1_090];
 
 /// One statement of the sweep, with the parameters it is prepared with.
 pub struct Case {
@@ -373,6 +373,171 @@ fn arithmetic(cases: &mut Vec<String>) {
     }
 }
 
+/// Every kind of expression that is a whole number, of the table `{t}`.
+const WHOLE: [&str; 84] = [
+    "{t}b1",
+    "{t}b8",
+    "YEAR({t}dt)",
+    "EXTRACT(YEAR FROM {t}dt)",
+    "EXTRACT(YEAR_MONTH FROM {t}dt)",
+    "EXTRACT(MONTH FROM {t}dt)",
+    "EXTRACT(HOUR FROM {t}ts)",
+    "EXTRACT(DAY_MICROSECOND FROM {t}ts)",
+    "MONTH({t}dt)",
+    "DAYOFMONTH({t}dt)",
+    "DAYOFYEAR({t}dt)",
+    "DAYOFWEEK({t}dt)",
+    "WEEKDAY({t}dt)",
+    "WEEK({t}dt)",
+    "WEEKOFYEAR({t}dt)",
+    "YEARWEEK({t}dt)",
+    "QUARTER({t}dt)",
+    "HOUR({t}tm)",
+    "MINUTE({t}tm)",
+    "SECOND({t}tm)",
+    "MICROSECOND({t}ts)",
+    "TO_DAYS({t}dt)",
+    "TO_SECONDS({t}dt)",
+    "UNIX_TIMESTAMP({t}dt)",
+    "DATEDIFF({t}dt, '2024-01-01')",
+    "TIMESTAMPDIFF(DAY, '2024-01-01', {t}dt)",
+    "TIME_TO_SEC({t}tm)",
+    "PERIOD_ADD(202401, {t}id)",
+    "PERIOD_DIFF(202401, 202400 + {t}id)",
+    "LENGTH({t}v)",
+    "LENGTH({t}bl)",
+    "CHAR_LENGTH({t}v)",
+    "BIT_LENGTH({t}v)",
+    "ASCII({t}v)",
+    "ORD({t}v)",
+    "LOCATE('7', {t}v)",
+    "INSTR({t}v, 'x')",
+    "FIELD({t}v, '17', 'x')",
+    "FIND_IN_SET({t}v, '17,x')",
+    "STRCMP({t}v, '2')",
+    "REGEXP_INSTR({t}v, '7')",
+    "CRC32({t}v)",
+    "BIT_COUNT({t}u8)",
+    "BIT_COUNT({t}s8)",
+    "INET_ATON(CONCAT('10.0.0.', {t}id))",
+    "JSON_LENGTH(CONCAT('[', {t}id, ']'))",
+    "INTERVAL({t}id, 1, 2)",
+    "ISNULL({t}v)",
+    "({t}id = 2)",
+    "ABS({t}s16)",
+    "ABS({t}u16)",
+    "SIGN({t}s8)",
+    "SIGN({t}u8)",
+    "CEIL({t}n)",
+    "FLOOR({t}u8)",
+    "ROUND({t}s8)",
+    "ROUND({t}u8)",
+    "TRUNCATE({t}u8, 0)",
+    "MOD({t}u8, 4)",
+    "MOD({t}s8, 4)",
+    "({t}u8 DIV 2)",
+    "({t}s8 DIV 2)",
+    "-{t}s8",
+    "({t}u8 | 1)",
+    "({t}s8 & 3)",
+    "({t}u8 >> 1)",
+    "({t}u8 + 1)",
+    "({t}u8 + {t}u16)",
+    "({t}u8 * 2)",
+    "CAST({t}u8 AS SIGNED)",
+    "CAST({t}id AS UNSIGNED)",
+    "CAST({t}dt AS SIGNED)",
+    "CAST({t}dt AS UNSIGNED)",
+    "CAST({t}id AS YEAR)",
+    "IF({t}id = 1, {t}u8, {t}u16)",
+    "IF({t}id = 1, {t}u8, 0)",
+    "CASE {t}id WHEN 1 THEN {t}u8 WHEN 2 THEN {t}u16 END",
+    "IFNULL({t}u8, {t}u16)",
+    "COALESCE({t}u8, 0)",
+    "NULLIF({t}u8, 300)",
+    "GREATEST({t}u8, {t}u16)",
+    "LEAST({t}u8, {t}s8)",
+    "(SELECT MAX(u8) FROM widths w WHERE w.id = {t}id)",
+    "(SELECT COUNT(*) FROM widths w WHERE w.id <= {t}id)",
+];
+
+/// Everything that is a whole number, on either side of a subtraction that
+/// goes below zero. `MySQL` refuses it where one side has no sign, so a sign
+/// that is missing here refuses a statement `MySQL` answers.
+fn differences(cases: &mut Vec<String>) {
+    let columns = INTEGERS.iter().map(|column| format!("{{t}}{column}"));
+    for expression in columns.chain(WHOLE.map(str::to_owned)) {
+        let of = |table: &str| expression.replace("{t}", table);
+        let (a, b) = (of("a."), of("b."));
+        cases.push(format!(
+            "SELECT {a} - {b} AS x FROM widths a JOIN widths b ON b.id = 3 - a.id"
+        ));
+        cases.push(format!(
+            "SELECT EXTRACT(YEAR FROM a.dt) - {b} AS x FROM widths a JOIN widths b \
+             ON b.id = 3 - a.id"
+        ));
+        cases.push(format!(
+            "SELECT p.x - q.x AS x FROM (SELECT id, {a} AS x FROM widths a WHERE id < 3) p \
+             JOIN (SELECT DISTINCT id, {b} AS x FROM widths b WHERE id < 3) q ON q.id = 3 - p.id"
+        ));
+        for apart in ["0 - {e}", "{e} - 9000000000000000"] {
+            cases.push(format!(
+                "SELECT {} AS x FROM widths a WHERE id = 1",
+                apart.replace("{e}", &a)
+            ));
+        }
+        if !expression.starts_with("(SELECT") {
+            cases.push(format!(
+                "SELECT MIN({a}) - MAX({a}) AS x FROM widths a WHERE id < 3"
+            ));
+            cases.push(format!(
+                "SELECT LAG({a}) OVER (ORDER BY id) - {a} AS x FROM widths a WHERE id < 3"
+            ));
+        }
+    }
+    for aggregate in [
+        "COUNT(*)",
+        "COUNT(DISTINCT id)",
+        "SUM(u8)",
+        "AVG(u8)",
+        "BIT_AND(u8)",
+        "BIT_OR(u8)",
+        "BIT_XOR(u8)",
+        "ANY_VALUE(id)",
+        "MAX(b8)",
+        "ROW_NUMBER() OVER (ORDER BY id)",
+        "RANK() OVER (ORDER BY id)",
+        "DENSE_RANK() OVER (ORDER BY id)",
+        "NTILE(2) OVER (ORDER BY id)",
+        "COUNT(*) OVER (ORDER BY id)",
+        "SUM(id) OVER (ORDER BY id)",
+    ] {
+        cases.push(format!(
+            "SELECT {aggregate} - 99999 AS x FROM widths WHERE id = 1"
+        ));
+        cases.push(format!(
+            "SELECT 0 - {aggregate} AS x FROM widths WHERE id = 1"
+        ));
+        cases.push(format!(
+            "SELECT {aggregate} - ({aggregate} + 1) AS x FROM widths WHERE id = 1"
+        ));
+    }
+    let both = "FROM widths a JOIN widths b ON b.id = 3 - a.id";
+    for sql in [
+        "SELECT YEAR(a.dt) - a.y {both}",
+        "SELECT a.y - YEAR(b.dt) {both}",
+        "SELECT a.u8 - b.u16 {both} UNION ALL SELECT u8 FROM widths",
+        "SELECT a.u8 - b.u16 {both} INTERSECT SELECT a.u8 - b.u16 {both}",
+        "SELECT a.u8 - b.u16 {both} EXCEPT SELECT u8 FROM widths",
+        "SELECT IF(1, a.u8 - b.u16, a.u8) {both}",
+        "SELECT CASE WHEN 1 THEN a.u8 - b.u16 ELSE a.u8 END {both}",
+        "SELECT IF(a.u8 > b.u16, a.u8 - b.u16, 0) {both}",
+        "SELECT (SELECT a.u8 - b.u16 FROM widths a JOIN widths b ON a.id = 2 AND b.id = 1)",
+    ] {
+        cases.push(sql.replace("{both}", both));
+    }
+}
+
 /// Window functions that hand on a value or a default.
 fn windows(cases: &mut Vec<String>) {
     for left in INTEGERS {
@@ -514,6 +679,7 @@ pub fn cases() -> Vec<Case> {
         (Area::Expression, choices),
         (Area::Expression, stored),
         (Area::Expression, arithmetic),
+        (Area::Expression, differences),
         (Area::Expression, windows),
         (Area::Recursion, recursion),
         (Area::Streamed, streamed),
@@ -700,9 +866,11 @@ fn refusal_allowed(case: &Case, message: &str, theirs: &Outcome) -> bool {
                 || (message.contains("out of range")
                     && (matches!(theirs, Err(Failure::Refused(_))) || message.contains("'abs(")))
         }
-        // A difference of unsigned columns below zero.
+        // A number past its type, such as a difference of unsigned columns
+        // below zero, and only where MySQL refuses it.
         Area::Expression | Area::Streamed => {
-            message.contains("BIGINT UNSIGNED value is out of range")
+            (message.contains("value is out of range")
+                || message.contains("numeric expression overflow"))
                 && matches!(theirs, Err(Failure::Refused(theirs)) if theirs.contains("1690"))
         }
         Area::Parameters => false,

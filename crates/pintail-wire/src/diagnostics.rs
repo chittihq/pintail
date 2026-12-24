@@ -152,6 +152,14 @@ pub(super) async fn select_into(
     }
     let count = output.rows.len();
     if let Some(row) = output.rows.into_values().into_iter().next() {
+        if let Some((kind, message)) = output
+            .fields
+            .iter()
+            .zip(&row)
+            .find_map(|(field, value)| super::below_zero(field, value))
+        {
+            return error(&mut session, kind, &message);
+        }
         let mut variables = (*session.user_variables).clone();
         for ((name, value), field) in targets.into_iter().zip(row).zip(output.fields) {
             variables.insert(name, super::user_variable_literal(value, field.data_type));
@@ -271,7 +279,7 @@ pub(super) mod tests {
             result.rows[0],
             vec![
                 pintail_types::Value::Utf8("2003-03-30 01:00:00".into()),
-                pintail_types::Value::UInt64(1_048_978_800)
+                pintail_types::Value::Int64(1_048_978_800)
             ]
         );
     }
@@ -2024,7 +2032,7 @@ pub(super) mod tests {
             .execute("SELECT UNIX_TIMESTAMP('2015-11-13 23:59:59+02:00')")
             .await
             .unwrap();
-        assert_eq!(epoch.rows[0][0], Value::UInt64(1_447_451_999));
+        assert_eq!(epoch.rows[0][0], Value::Int64(1_447_451_999));
     }
 
     #[tokio::test]

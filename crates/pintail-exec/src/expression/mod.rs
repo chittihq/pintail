@@ -3078,6 +3078,12 @@ fn evaluate_eager_scalar_typed(
     }
 }
 
+/// The answer of a function that counts, positions or numbers: a BIGINT with
+/// a sign, as `MySQL` types it, so that a difference of two may be negative.
+fn counted(count: u64) -> Value {
+    Value::Int64(i64::try_from(count).unwrap_or(i64::MAX))
+}
+
 /// The NULL `STR_TO_DATE` answers for input its format does not read, with
 /// `MySQL`'s warning 1411.
 fn unmatched_str_to_date(text: &str) -> Value {
@@ -3307,7 +3313,7 @@ fn evaluate_eager_scalar_inner(
                 .chars()
                 .next()
                 .map_or_else(Vec::new, |first| charset.encode(&first.to_string()));
-            Ok(Value::UInt64(bytes.iter().fold(0_u64, |total, byte| {
+            Ok(counted(bytes.iter().fold(0_u64, |total, byte| {
                 total.wrapping_mul(256).wrapping_add(u64::from(*byte))
             })))
         }
@@ -3556,12 +3562,12 @@ fn evaluate_eager_scalar_inner(
         // makes CHAR_LENGTH the same count. Routing them through the text
         // coercion demanded valid UTF-8 of arbitrary bytes (found by the
         // geometry byte-contract corpus query).
-        ScalarFunction::Length => Ok(Value::UInt64(match &values[0] {
+        ScalarFunction::Length => Ok(counted(match &values[0] {
             Value::Binary(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             other => u64::try_from(scalar_string(other)?.len())
                 .map_err(|_| ExecError::NumericOverflow)?,
         })),
-        ScalarFunction::CharLength => Ok(Value::UInt64(match &values[0] {
+        ScalarFunction::CharLength => Ok(counted(match &values[0] {
             Value::Binary(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             other => u64::try_from(scalar_string(other)?.chars().count())
                 .map_err(|_| ExecError::NumericOverflow)?,
@@ -3640,7 +3646,7 @@ fn evaluate_eager_scalar_inner(
                 .map(saturating_argument)
                 .transpose()?
                 .unwrap_or(1);
-            Ok(Value::UInt64(locate_collated(
+            Ok(counted(locate_collated(
                 &needle, &haystack, start, binary, collation,
             )))
         }
@@ -4296,7 +4302,7 @@ fn evaluate_eager_scalar_inner(
             let text = if binary { byte_text } else { scalar_string };
             let haystack = text(&values[0])?;
             let needle = text(&values[1])?;
-            Ok(Value::UInt64(locate_collated(
+            Ok(counted(locate_collated(
                 &needle, &haystack, 1, binary, collation,
             )))
         }
@@ -4316,33 +4322,33 @@ fn evaluate_eager_scalar_inner(
                     .position(|entry| entry == needle)
                     .map_or(0, |index| index as u64 + 1)
             };
-            Ok(Value::UInt64(position))
+            Ok(counted(position))
         }
         ScalarFunction::FindInSet => {
             let needle = scalar_string(&values[0])?;
             let list = scalar_string(&values[1])?;
             if needle.contains(',') {
-                return Ok(Value::UInt64(0));
+                return Ok(counted(0));
             }
             let position = list
                 .split(',')
                 .position(|entry| compare_utf8_mysql(entry, &needle, collation) == Ordering::Equal)
                 .map_or(0, |index| index as u64 + 1);
-            Ok(Value::UInt64(if list.is_empty() { 0 } else { position }))
+            Ok(counted(if list.is_empty() { 0 } else { position }))
         }
-        ScalarFunction::Ascii => Ok(Value::UInt64(match &values[0] {
+        ScalarFunction::Ascii => Ok(counted(match &values[0] {
             Value::Binary(bytes) => bytes.first().copied().map_or(0, u64::from),
             value => scalar_string(value)?.bytes().next().map_or(0, u64::from),
         })),
         ScalarFunction::Ord => {
             let text = scalar_string(&values[0])?;
             let Some(first) = text.chars().next() else {
-                return Ok(Value::UInt64(0));
+                return Ok(counted(0));
             };
             // MySQL: the leading character's bytes read big-endian.
             let mut buffer = [0_u8; 4];
             let encoded = first.encode_utf8(&mut buffer).as_bytes();
-            Ok(Value::UInt64(encoded.iter().fold(0_u64, |total, byte| {
+            Ok(counted(encoded.iter().fold(0_u64, |total, byte| {
                 total.wrapping_mul(256).wrapping_add(u64::from(*byte))
             })))
         }
@@ -4389,12 +4395,11 @@ fn evaluate_eager_scalar_inner(
             value => Ok(bit_pattern(value)?.map_or(Value::Null, |bits| Value::UInt64(!bits))),
         },
         ScalarFunction::BitCount => match &values[0] {
-            Value::Binary(bytes) => Ok(Value::UInt64(
+            Value::Binary(bytes) => Ok(counted(
                 bytes.iter().map(|byte| u64::from(byte.count_ones())).sum(),
             )),
-            value => Ok(bit_pattern(value)?.map_or(Value::Null, |bits| {
-                Value::UInt64(u64::from(bits.count_ones()))
-            })),
+            value => Ok(bit_pattern(value)?
+                .map_or(Value::Null, |bits| counted(u64::from(bits.count_ones())))),
         },
         ScalarFunction::Crc32 => {
             let input = match &values[0] {
@@ -4570,7 +4575,7 @@ fn evaluate_eager_scalar_inner(
         }
         ScalarFunction::Field => {
             if matches!(values[0], Value::Null) {
-                return Ok(Value::UInt64(0));
+                return Ok(counted(0));
             }
             let needle = scalar_string(&values[0])?;
             for (index, value) in values[1..].iter().enumerate() {
@@ -4578,10 +4583,10 @@ fn evaluate_eager_scalar_inner(
                     && compare_utf8_mysql(&scalar_string(value)?, &needle, collation)
                         == Ordering::Equal
                 {
-                    return Ok(Value::UInt64(index as u64 + 1));
+                    return Ok(counted(index as u64 + 1));
                 }
             }
-            Ok(Value::UInt64(0))
+            Ok(counted(0))
         }
         ScalarFunction::Format => {
             // MySQL rounds the decimal text half away from zero: FORMAT(4.55, 1)
@@ -5407,7 +5412,7 @@ fn evaluate_eager_scalar_inner(
                 Some(mode) => u32::try_from(mysql_i64(mode)?.rem_euclid(8)).unwrap_or(0),
                 None => 0,
             };
-            Ok(Value::UInt64(mysql_yearweek(value, mode)))
+            Ok(counted(mysql_yearweek(value, mode)))
         }
         ScalarFunction::PeriodAdd | ScalarFunction::PeriodDiff => {
             period_arithmetic(function, values, argument_types)
@@ -5779,7 +5784,7 @@ fn evaluate_eager_scalar_inner(
                 Some(1) => true,
                 Some(_) => return Err(ExecError::InvalidExpressionType),
             };
-            Ok(Value::UInt64(found.map_or(0, |found| {
+            Ok(counted(found.map_or(0, |found| {
                 let at = if after { found.end() } else { found.start() };
                 text[..at].chars().count() as u64 + 1
             })))

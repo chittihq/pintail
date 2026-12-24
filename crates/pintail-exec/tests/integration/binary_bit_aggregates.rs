@@ -73,6 +73,7 @@ fn query(sql: &str) -> Result<Vec<Vec<String>>, pintail_exec::ExecError> {
                     .map(|column| match column.value(row).unwrap() {
                         Value::Utf8(text) => text.clone(),
                         Value::UInt64(number) => number.to_string(),
+                        Value::Int64(number) => number.to_string(),
                         value => format!("{value:?}"),
                     })
                     .collect(),

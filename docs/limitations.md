@@ -238,9 +238,16 @@ stays readable as a list of things to fix.
   narrower than BIGINT UNSIGNED (`u + 1` over an INT UNSIGNED column) are
   typed BIGINT where `MySQL` types them BIGINT UNSIGNED. A negative result
   is answered (`u - 5` where `u` is 3) where `MySQL` refuses it with error
-  1690; of two unsigned columns (`u - v`) it is refused as a column of the
-  result, and answered where a WHERE or an aggregate reads it, and a product of two INT UNSIGNED columns past 9223372036854775807
-  is refused where `MySQL` answers it.
+  1690. Of two unsigned sides (`u - v`) it is refused where it is a column
+  of the result, also through `UNION`, `INTERSECT` and `EXCEPT` with another
+  unsigned column, `IF` and `CASE` of unsigned branches, a scalar subquery,
+  `SELECT ... INTO @x` and `SET @x = (SELECT ...)`. It is answered where
+  something else reads it: a WHERE, ORDER BY or aggregate, another operator or
+  function (`-(u - v)`, `ABS(u - v)`, `CONCAT(u - v)`), a signed column or
+  number beside it in a set operation, `IFNULL` or `CASE`, `@x := u - v`, and
+  a derived table's row that the query around it leaves out. A product of two
+  INT UNSIGNED columns past 9223372036854775807 is refused where `MySQL`
+  answers it.
 - `a OR b` and an aggregate's `CASE WHEN a AND b THEN ... END` compute `b`
   for rows `a` has decided, and a derived table's columns are computed for
   rows the query around it filters out. Where `b` is BIGINT UNSIGNED

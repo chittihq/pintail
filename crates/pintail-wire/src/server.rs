@@ -2380,7 +2380,8 @@ impl Backend {
     ) -> Result<(), QueryError> {
         for (name, expression) in assignments {
             let output = Backend::execute(self, &format!("SELECT {expression}")).await?;
-            let data_type = output.fields.first().and_then(|field| field.data_type);
+            let field = output.fields.into_iter().next();
+            let data_type = field.as_ref().and_then(|field| field.data_type);
             let value = output
                 .rows
                 .into_values()
@@ -2388,6 +2389,12 @@ impl Backend {
                 .next()
                 .and_then(|row| row.into_iter().next())
                 .unwrap_or(Value::Null);
+            if let Some((_, message)) = field.and_then(|field| below_zero(&field, &value)) {
+                return Err(QueryError::Rejected {
+                    rejection: SqlRejection::OutOfRange,
+                    message,
+                });
+            }
             let mut session = self
                 .session
                 .lock()
@@ -3974,6 +3981,11 @@ fn unsigned_refusal(column: &Column, name: &str, value: &Value) -> Option<(Error
             format!("BIGINT UNSIGNED value is out of range in '{name}'"),
         )
     })
+}
+
+/// [`unsigned_refusal`] of a value that is stored and not sent.
+fn below_zero(field: &QueryField, value: &Value) -> Option<(ErrorKind, String)> {
+    unsigned_refusal(field.wire_column.as_ref()?, &field.name, value)
 }
 
 /// Writes one value as a text-protocol cell, straight into the row: the

@@ -120,21 +120,21 @@ pub(super) fn packed_text(
             ))
         }
         (ScalarFunction::Length | ScalarFunction::CharLength, [])
-            if declared.storage_type() == DataType::UInt64 =>
+            if declared == DataType::Int64 =>
         {
             let bytes = function == ScalarFunction::Length;
             let (_, validity) = text_of(column)?;
             let lengths = each_text(column, |text| {
-                u64::try_from(if bytes {
+                i64::try_from(if bytes {
                     text.len()
                 } else {
                     text.chars().count()
                 })
-                .unwrap_or(u64::MAX)
+                .unwrap_or(i64::MAX)
             })?;
             Some(ColumnVector::from_typed(
                 declared,
-                TypedValues::UInt64(lengths.iter().map(|length| length.unwrap_or(0)).collect()),
+                TypedValues::Int64(lengths.iter().map(|length| length.unwrap_or(0)).collect()),
                 validity.clone(),
             ))
         }
@@ -353,9 +353,9 @@ mod tests {
                 scalar(
                     ScalarFunction::Length,
                     vec![CompiledExpr::Column(0)],
-                    DataType::UInt64,
+                    DataType::Int64,
                 ),
-                DataType::UInt64,
+                DataType::Int64,
             ),
         ] {
             assert!(
@@ -381,8 +381,8 @@ mod tests {
         for (function, declared) in [
             (ScalarFunction::Upper, DataType::Utf8),
             (ScalarFunction::Lower, DataType::Utf8),
-            (ScalarFunction::Length, DataType::UInt64),
-            (ScalarFunction::CharLength, DataType::UInt64),
+            (ScalarFunction::Length, DataType::Int64),
+            (ScalarFunction::CharLength, DataType::Int64),
         ] {
             let expression = scalar(function, vec![column()], declared);
             assert!(

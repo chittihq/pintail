@@ -1574,7 +1574,7 @@ fn statement_time_literal(function: ScalarFunction, now: StatementNow) -> Option
         }
         ScalarFunction::UtcDate => Some(Value::Utf8(now.utc.format("%Y-%m-%d").to_string())),
         ScalarFunction::UtcTime => Some(Value::Utf8(now.utc.format("%H:%M:%S").to_string())),
-        ScalarFunction::UnixTimestamp => Some(Value::UInt64(u64::try_from(now.unix).unwrap_or(0))),
+        ScalarFunction::UnixTimestamp => Some(Value::Int64(now.unix.max(0))),
         _ => None,
     }
 }
@@ -1995,7 +1995,31 @@ fn capture_scalar_session(function: ScalarFunction, args: &mut Vec<BoundExpr>) {
     }
 }
 
+/// `EXTRACT(YEAR FROM x)` as the `YEAR(x)` it computes: how the two differ is
+/// only declared, and the result has been declared by now.
+fn undeclared(mut expr: BoundExpr) -> BoundExpr {
+    if let BoundExprKind::Scalar {
+        function: ScalarFunction::PackedDateParts { .. },
+        args,
+    } = &mut expr.kind
+        && let [
+            BoundExpr {
+                kind:
+                    BoundExprKind::Scalar {
+                        function: ScalarFunction::DatePart(_),
+                        ..
+                    },
+                ..
+            },
+        ] = args.as_slice()
+    {
+        return args.remove(0);
+    }
+    expr
+}
+
 fn fold_expr(expr: BoundExpr) -> BoundExpr {
+    let expr = undeclared(expr);
     // Keep exact-decimal arithmetic as a tree. The executor evaluates a
     // chain as one reduced rational so enclosing operations see MySQL's
     // unrounded division intermediates. Folding the inner node here would
@@ -4904,6 +4928,22 @@ mod tests {
             .bind(&statement)
             .expect("bind");
         Optimizer::optimize(LogicalPlanner::plan(query))
+    }
+
+    /// `EXTRACT(YEAR FROM x)` is only declared otherwise, so it is read and
+    /// pruned by the way `YEAR(x)` is.
+    #[test]
+    fn an_extracted_year_is_planned_as_the_year() {
+        let plan = |year: &str| {
+            format!(
+                "{:?}",
+                optimized(&format!(
+                    "SELECT {year}, COUNT(*) FROM events WHERE {year} > 2020 GROUP BY {year}"
+                ))
+            )
+            .replace(&format!("{year:?}"), "year")
+        };
+        assert_eq!(plan("EXTRACT(YEAR FROM name)"), plan("YEAR(name)"));
     }
 
     /// Two `RAND()` conjuncts that bind alike are still two draws: sinking

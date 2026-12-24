@@ -3807,7 +3807,6 @@ pub(super) fn bind_scalar(
     // where they are read, at evaluation, rather than by turning away every
     // operand that merely has a binary type.
     let (data_type, nullable) = match function {
-        ScalarFunction::EncodedOrd(_) => (Some(DataType::UInt64), args[0].nullable),
         // A spatial answer is NULL for a NULL argument, and otherwise only
         // where the function says so (an index past the end, say).
         ScalarFunction::Spatial(spatial) => (Some(spatial.result_type()), true),
@@ -3884,7 +3883,7 @@ pub(super) fn bind_scalar(
             args.iter().any(|argument| argument.nullable),
         ),
         ScalarFunction::Length | ScalarFunction::CharLength | ScalarFunction::Locate => (
-            Some(DataType::UInt64),
+            Some(DataType::Int64),
             args.iter().any(|argument| argument.nullable),
         ),
         ScalarFunction::Like { .. }
@@ -3946,7 +3945,8 @@ pub(super) fn bind_scalar(
                 args[0].nullable,
             )
         }
-        ScalarFunction::Ceil { decimal: true }
+        ScalarFunction::EncodedOrd(_)
+        | ScalarFunction::Ceil { decimal: true }
         | ScalarFunction::Floor { decimal: true }
         | ScalarFunction::Sign
         | ScalarFunction::JsonDepth | ScalarFunction::ExtractTime { .. } | ScalarFunction::ExtractMicros { .. } | ScalarFunction::PackedDateParts { .. } => (Some(DataType::Int64), args[0].nullable),
@@ -4153,13 +4153,16 @@ pub(super) fn bind_scalar(
         ScalarFunction::Rand | ScalarFunction::Pi | ScalarFunction::RandSeeded => {
             (Some(DataType::Float64), false)
         }
+        // Never negative, but signed as MySQL types them: a difference of two
+        // may be below zero, which it is not of BIGINT UNSIGNED numbers.
         ScalarFunction::Instr
         | ScalarFunction::FindInSet
         | ScalarFunction::Ascii
         | ScalarFunction::Ord
         | ScalarFunction::Field
-        | ScalarFunction::YearWeek => (
-            Some(DataType::UInt64),
+        | ScalarFunction::YearWeek
+        | ScalarFunction::RegexpInstr => (
+            Some(DataType::Int64),
             args.iter().any(|argument| argument.nullable),
         ),
         // Signed, as MySQL types them: a difference of two day counts can
@@ -4190,17 +4193,14 @@ pub(super) fn bind_scalar(
         ScalarFunction::IntervalQuantity(unit) if unit.counts_microseconds() => {
             (Some(DataType::Utf8), true)
         }
-        ScalarFunction::JsonValid
+        ScalarFunction::BitCount
+        | ScalarFunction::JsonValid
         | ScalarFunction::JsonLength
         | ScalarFunction::IntervalQuantity(_) => (Some(DataType::Int64), true),
         ScalarFunction::JsonContains | ScalarFunction::JsonContainsPath => {
             (Some(DataType::Int64), true)
         }
-        ScalarFunction::BitCount | ScalarFunction::Crc32 | ScalarFunction::InetAton => (Some(DataType::UInt64), true),
-        ScalarFunction::RegexpInstr => (
-            Some(DataType::UInt64),
-            args.iter().any(|argument| argument.nullable),
-        ),
+        ScalarFunction::Crc32 | ScalarFunction::InetAton => (Some(DataType::UInt64), true),
         ScalarFunction::RegexpReplace => (
             Some(DataType::Utf8),
             args.iter().any(|argument| argument.nullable),
@@ -4276,7 +4276,7 @@ pub(super) fn bind_scalar(
         ),
         ScalarFunction::UnixTimestamp => {
             let scale = args.first().map_or(0, |argument| unix_argument_precision(argument, true));
-            (Some(if scale == 0 { DataType::UInt64 } else { DataType::Decimal { precision: 20, scale } }),
+            (Some(if scale == 0 { DataType::Int64 } else { DataType::Decimal { precision: 20, scale } }),
                 args.iter().any(|argument| argument.nullable))
         }
         ScalarFunction::DateDiff => (

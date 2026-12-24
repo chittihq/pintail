@@ -217,13 +217,12 @@ fn unite(column: &mut Column, right: &Column, ints: (u8, u8), unified: Option<Da
             column.column_length = 22;
             column.decimals = 31;
         }
-        Some(unified) => {
+        Some(_) => {
             let ranks = integer_rank(&left, ints.0).zip(integer_rank(right, ints.1));
             let Some((left_rank, right_rank)) = ranks else {
                 return;
             };
-            let unsigned_result =
-                unsigned(&left) && unsigned(right) && unified.storage_type() == DataType::UInt64;
+            let unsigned_result = unsigned(&left) && unsigned(right);
             let rank = match (unsigned(&left), unsigned(right)) {
                 (true, false) if left_rank >= right_rank => left_rank + 1,
                 (false, true) if right_rank >= left_rank => right_rank + 1,
@@ -887,6 +886,15 @@ fn expression(
                 {
                     column = first.unwrap().clone();
                 }
+                // 8.0 casts to a YEAR with a sign.
+                ScalarFunction::Cast(DataType::Year)
+                | ScalarFunction::DeclaredCast {
+                    target: DataType::Year,
+                    ..
+                } if mysql80(facts) => {
+                    column.column_length = 5;
+                    column.colflags.set(ColumnFlags::UNSIGNED_FLAG, false);
+                }
                 ScalarFunction::Collate { .. } => {
                     if let Some(first) = first {
                         column = first.clone();
@@ -1134,6 +1142,18 @@ fn expression(
                         .map(|input| input.column_length)
                         .max()
                         .unwrap_or(column.column_length);
+                    // A difference of unsigned columns has its values as
+                    // signed numbers, and is refused below zero all the same.
+                    let mut branches = args
+                        .iter()
+                        .zip(&inputs)
+                        .skip(1)
+                        .filter(|(arg, _)| !is_null_literal(arg))
+                        .map(|(_, input)| integer(input) && unsigned(input))
+                        .peekable();
+                    if integer(&column) && branches.peek().is_some() && branches.all(|is| is) {
+                        column.colflags |= ColumnFlags::UNSIGNED_FLAG;
+                    }
                 }
                 ScalarFunction::DateFormat => {
                     if let Some(BoundExpr {
@@ -1207,6 +1227,11 @@ fn expression(
                 column.coltype = presented.coltype;
                 column.column_length = presented.column_length;
                 column.decimals = presented.decimals;
+            } else if integer(&column)
+                && projected(inner, 0, catalog, facts)
+                    .is_some_and(|value| unsigned(&value) && integer(&value))
+            {
+                column.colflags |= ColumnFlags::UNSIGNED_FLAG;
             }
         }
         _ => {}
@@ -1974,6 +1999,11 @@ mod tests {
     /// `sql` over one table of every integer width, large enough that a
     /// grouped join of it folds before the join.
     fn declared(sql: &str) -> Vec<(ColumnType, bool, u32)> {
+        declared_on("8.4.13", sql)
+    }
+
+    /// [`declared`], of a source of `version`.
+    fn declared_on(version: &str, sql: &str) -> Vec<(ColumnType, bool, u32)> {
         use pintail_catalog::{DatabaseEntry, DatabaseId, TableEntry, TableId};
         use pintail_types::{Column as SchemaColumn, TableSchema};
         let typed = [
@@ -2044,6 +2074,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect(),
+            server_version: Some(version.to_owned()),
             ..Default::default()
         };
         let statement = pintail_sql::parse_statement(sql).unwrap();
@@ -2285,6 +2316,48 @@ mod tests {
         pintail_sql::with_parse_mode(mode, || {
             assert!(!declared("SELECT u8 - u8 FROM widths")[0].1);
         });
+    }
+
+    /// Whether a difference of two of it is declared UNSIGNED, and so
+    /// refused below zero, measured against `MySQL` 8.0 and 8.4.
+    #[test]
+    fn a_difference_has_a_sign_where_mysql_gives_it_one() {
+        // Whether it is unsigned on 8.0, and on 8.4.
+        for (sides, unsigned) in [
+            ("YEAR(v)", (false, true)),
+            ("CAST(v AS YEAR)", (false, true)),
+            ("EXTRACT(YEAR FROM v)", (false, false)),
+            ("y", (true, true)),
+            ("u8", (true, true)),
+            ("(SELECT MAX(u8) FROM widths)", (true, true)),
+            ("IF(id = 1, u8, u16)", (true, true)),
+            ("CRC32(v)", (true, true)),
+            ("INET_ATON(v)", (true, true)),
+            ("LENGTH(v)", (false, false)),
+            ("CHAR_LENGTH(v)", (false, false)),
+            ("LOCATE('a', v)", (false, false)),
+            ("INSTR(v, 'a')", (false, false)),
+            ("FIND_IN_SET(v, 'a')", (false, false)),
+            ("FIELD(v, 'a')", (false, false)),
+            ("ASCII(v)", (false, false)),
+            ("ORD(v)", (false, false)),
+            ("BIT_COUNT(u64)", (false, false)),
+            ("REGEXP_INSTR(v, 'a')", (false, false)),
+            ("YEARWEEK(v)", (false, false)),
+            ("DATEDIFF(v, v)", (false, false)),
+            ("COUNT(*)", (false, false)),
+            ("MAX(LENGTH(v))", (false, false)),
+        ] {
+            let sql = format!("SELECT {sides} - {sides} FROM widths");
+            for (version, unsigned) in [("8.0.46", unsigned.0), ("8.4.13", unsigned.1)] {
+                let column = declared_on(version, &sql)[0];
+                assert_eq!(
+                    (column.0, column.1),
+                    (ColumnType::MysqlTypeLonglong, unsigned),
+                    "{sql} on {version}"
+                );
+            }
+        }
     }
 
     /// `COUNT` is BIGINT in `MySQL` 8.4, never unsigned, and stays so where

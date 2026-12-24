@@ -497,7 +497,7 @@ pub(super) fn unix_timestamp_column(
     };
     let declared = data_type?;
     match declared {
-        DataType::UInt64 if fsp == 0 => {}
+        DataType::Int64 if fsp == 0 => {}
         DataType::Decimal { scale, .. } if scale == fsp && (1..=6).contains(&fsp) => {}
         _ => return None,
     }
@@ -566,12 +566,7 @@ pub(super) fn unix_timestamp_column(
             .saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
     });
     let typed = if fsp == 0 {
-        TypedValues::UInt64(
-            answers
-                .into_iter()
-                .map(|answer| u64::try_from(answer).unwrap_or(0))
-                .collect(),
-        )
+        TypedValues::Int64(answers)
     } else {
         TypedValues::Decimal128 {
             values: crate::batch::DecimalUnits::Narrow(answers),
@@ -2453,7 +2448,7 @@ mod tests {
         for fsp in [0_u8, 3, 6] {
             let data_type = DataType::DateTime64 { fsp };
             let declared = match fsp {
-                0 => DataType::UInt64,
+                0 => DataType::Int64,
                 scale => DataType::Decimal {
                     precision: 20,
                     scale,
@@ -2528,11 +2523,11 @@ mod tests {
                 CompiledExpr::Column(0),
                 CompiledExpr::Literal(Value::Utf8("+05:30".to_owned())),
             ],
-            DataType::UInt64,
+            DataType::Int64,
         );
         let batch = batch(temporal_from(&ORDINARY, Some(0)));
         let _ = crate::counters::take_exec_counters();
-        let _ = agrees_with_rows(&elsewhere, &batch, DataType::UInt64);
+        let _ = agrees_with_rows(&elsewhere, &batch, DataType::Int64);
         assert_eq!(crate::counters::take_exec_counters().instants_read, 0);
     }
 

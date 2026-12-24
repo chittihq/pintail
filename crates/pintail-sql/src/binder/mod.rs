@@ -3440,8 +3440,6 @@ fn unify_union_layout(left: &mut BoundQuery, right: &mut BoundQuery) -> Result<(
         ));
     }
     for index in 0..left.projection.len() {
-        sign_counting_function(&mut left.projection[index].expr);
-        sign_counting_function(&mut right.projection[index].expr);
         let left_expr = &left.projection[index].expr;
         let right_expr = &right.projection[index].expr;
         let mut unified = unify_union_types(left_expr.data_type, right_expr.data_type);
@@ -3652,34 +3650,6 @@ fn holds_clamped_year(query: &BoundQuery, index: usize) -> bool {
             .iter()
             .chain(query.set_ops.iter().map(|(_, branch)| branch))
             .any(|branch| holds_clamped_year(branch, index))
-}
-
-/// Reads a function `MySQL` types BIGINT, and Pintail BIGINT UNSIGNED since
-/// it is never negative, as the signed number it is there: beside a signed
-/// branch the column is then an integer and not a DECIMAL.
-fn sign_counting_function(expression: &mut BoundExpr) {
-    if expression.data_type == Some(DataType::UInt64)
-        && matches!(
-            expression.kind,
-            BoundExprKind::Scalar {
-                function: ScalarFunction::Length
-                    | ScalarFunction::CharLength
-                    | ScalarFunction::Locate
-                    | ScalarFunction::Instr
-                    | ScalarFunction::FindInSet
-                    | ScalarFunction::Ascii
-                    | ScalarFunction::Ord
-                    | ScalarFunction::EncodedOrd(_)
-                    | ScalarFunction::Field
-                    | ScalarFunction::YearWeek
-                    | ScalarFunction::BitCount
-                    | ScalarFunction::RegexpInstr,
-                ..
-            }
-        )
-    {
-        wrap_in_cast(expression, DataType::Int64);
-    }
 }
 
 /// Makes a set operation's text column plain text. `MySQL` types the column
@@ -4950,6 +4920,14 @@ fn bind_expr_inner(
                 }
                 _ => return Err(BindError::UnsupportedExpression(expr.to_string())),
             };
+            // The number YEAR() gives, but signed: MySQL 8.4 types YEAR()
+            // without a sign, and refuses a difference of two below zero
+            // which it answers of two EXTRACT(YEAR FROM ...).
+            if part == DatePart::Year {
+                let operand = bind_expr_inner(inner, tables, aggregates, windows, subqueries)?;
+                let year = bind_scalar(ScalarFunction::DatePart(part), vec![operand])?;
+                return bind_scalar(ScalarFunction::PackedDateParts { width: 5 }, vec![year]);
+            }
             bind_scalar(
                 if matches!(part, DatePart::Hour | DatePart::Minute | DatePart::Second) {
                     ScalarFunction::ExtractTime {
@@ -14620,7 +14598,7 @@ mod tests {
             ),
             (
                 "SELECT UNIX_TIMESTAMP(_binary'2001-01-01 00:00:00')",
-                DataType::UInt64,
+                DataType::Int64,
             ),
             (
                 "SELECT UNIX_TIMESTAMP(_binary'2001-01-01 00:00:00.25')",
