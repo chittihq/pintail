@@ -801,6 +801,110 @@ fn a_table_written_between_any_two_merges_is_folded() {
     }
 }
 
+/// Layers of changes over a base, each with a block as large as one of an
+/// ordinary table may be, so that one merge holds the base and a few of them.
+/// The flushes of every turn can always be merged with each other, and
+/// cheaper: the base is folded all the same.
+#[test]
+fn a_base_under_many_layers_is_folded_while_flushes_go_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = StoreOptions {
+        background_compaction: false,
+        ..options(1_000)
+    };
+    let mut table = TableStore::open(directory.path(), schema(KeyMode::Primary), options).unwrap();
+    let mut model = BTreeMap::<u64, StoredRow>::new();
+    let mut version = 0;
+    let mut write = |table: &mut TableStore, ids: &mut dyn Iterator<Item = u64>, body: &str| {
+        version += 1;
+        for id in ids {
+            let row = row(id, body, version, version > 1 && id % 9 == 8);
+            apply_latest_by_id(&mut model, &row);
+            table.memtable.apply(&row);
+        }
+        table.last_sequence += 1;
+        table.flush().unwrap();
+        let live = model.values().filter(|row| !row.is_deleted());
+        live.cloned().collect::<Vec<_>>()
+    };
+    let body = "wide ".repeat(100);
+    write(&mut table, &mut (0..200), &body);
+    for _ in 0..20 {
+        write(&mut table, &mut (0..200), &body);
+    }
+    let sizes = table.manifest.segments.iter();
+    let block = sizes.map(|meta| meta.known_decoded().unwrap().block).max();
+    let limit = block.unwrap() * 8 + 1_000;
+    merge_inputs::TEST_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+    let mut folded_after = None;
+    for turn in 0..40 {
+        write(&mut table, &mut (0..200).step_by(61), "a flush");
+        let expected = write(&mut table, &mut (7..200).step_by(61), "a flush");
+        if let Some(plan) = table.compaction_step().unwrap() {
+            table.merge_inline(&plan).unwrap();
+            assert_eq!(table.snapshot().scan().unwrap(), expected, "turn {turn}");
+        }
+        let mut segments = table.manifest.segments.iter();
+        if folded_after.is_none() && segments.all(|meta| meta.max_version > 21) {
+            folded_after = Some(turn);
+        }
+    }
+    merge_inputs::TEST_LIMIT.store(0, std::sync::atomic::Ordering::Relaxed);
+    let files = table.segment_count();
+    assert!(
+        folded_after.is_some_and(|turn| turn < 10),
+        "folded after {folded_after:?}, {files} files"
+    );
+}
+
+/// A base with a single row as large as all a merge may hold cannot be merged
+/// with two layers of changes. It is folded with one, the oldest, though more
+/// come before every turn.
+#[test]
+fn a_base_with_one_huge_row_is_folded_while_flushes_go_on() {
+    let limit = 100_000;
+    merge_inputs::TEST_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+    let directory = tempfile::tempdir().unwrap();
+    let options = StoreOptions {
+        background_compaction: false,
+        ..options(1_000)
+    };
+    let mut table = TableStore::open(directory.path(), schema(KeyMode::Primary), options).unwrap();
+    let huge = "x".repeat(limit + 10_000);
+    let mut rows = (0..100)
+        .map(|id| row(id, "copied", 1, false))
+        .collect::<Vec<_>>();
+    rows[50] = row(50, &huge, 1, false);
+    let mut model = BTreeMap::<u64, StoredRow>::new();
+    let mut write = |table: &mut TableStore, rows: Vec<StoredRow>| {
+        for row in &rows {
+            apply_latest_by_id(&mut model, row);
+        }
+        table.ingest(rows).unwrap();
+        table.flush().unwrap();
+        let live = model.values().filter(|row| !row.is_deleted());
+        live.cloned().collect::<Vec<_>>()
+    };
+    write(&mut table, rows);
+    let mut folds = 0;
+    for turn in 1..=20 {
+        for part in 0..2 {
+            let ids = (0..100).step_by(7).filter(|id| *id != 50);
+            let version = turn * 2 + part;
+            let rows = ids.map(|id| row(id, "a flush", version, id % 5 == part));
+            let expected = write(&mut table, rows.collect());
+            assert_eq!(table.snapshot().scan().unwrap(), expected, "turn {turn}");
+        }
+        let plan = table.compaction_step().unwrap().unwrap();
+        let base = |index: &usize| table.manifest.segments[*index].row_count > 50;
+        folds += usize::from(plan.indices.iter().any(base));
+        table.merge_inline(&plan).unwrap();
+    }
+    merge_inputs::TEST_LIMIT.store(0, std::sync::atomic::Ordering::Relaxed);
+    let files = table.segment_count();
+    assert!(folds > 5, "{folds} folds in 20 turns, {files} files");
+}
+
 /// The files of the segments that fill at least half an output, are not among
 /// `inputs` and lie under everything that shares keys with them.
 fn large_bases(table: &TableStore, inputs: &[usize]) -> Vec<String> {

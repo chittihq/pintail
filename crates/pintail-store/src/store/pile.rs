@@ -76,6 +76,8 @@ struct Learned {
     retry_at: Option<Instant>,
     /// The last merge ended because its inputs were larger than one may hold.
     too_large: bool,
+    /// Merges cut down to fit that took changes alone since the last fold.
+    without_a_fold: u32,
 }
 
 impl Learned {
@@ -88,6 +90,9 @@ impl Learned {
     }
 }
 
+/// Merges of changes alone after which a table that has to be cut folds. One
+/// or two make a few layers of many, and spare the bases a rewrite.
+const CUTS_WITHOUT_A_FOLD: u32 = 2;
 /// How long a merge that failed for want of descriptors or memory keeps the
 /// table's merges narrower.
 const NARROWED_FOR: Duration = Duration::from_mins(10);
@@ -119,6 +124,20 @@ pub(super) fn note_too_large(directory: &Path) {
 
 pub(super) fn was_too_large(directory: &Path) -> bool {
     with_learned(directory, |table| table.too_large)
+}
+
+/// Records a merge cut down to changes alone, or one that folds.
+pub(super) fn note_cut(directory: &Path, folds: bool) {
+    with_learned(directory, |table| {
+        table.without_a_fold = if folds { 0 } else { table.without_a_fold + 1 };
+    });
+}
+
+/// Whether the next merge of the table that is cut has to fold.
+pub(super) fn owes_a_fold(directory: &Path) -> bool {
+    with_learned(directory, |table| {
+        table.without_a_fold >= CUTS_WITHOUT_A_FOLD
+    })
 }
 
 /// Records a merge that was thrown away because its output would have changed

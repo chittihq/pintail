@@ -94,8 +94,6 @@ const MAX_WIDENED_FAN_IN: usize = 64;
 /// takes one or two, one of many blocks some for each of them.
 const ASKED_PER_PLAN: usize = 2048;
 const READS_PER_PLAN: usize = 2 * ASKED_PER_PLAN;
-/// Merges a cut looks at for one that leaves every base a base.
-const OFFERS_WEIGHED: usize = 16;
 static PROJECTED_SCAN_POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
 
 /// Threads available to decode projected column chunks.
@@ -2659,6 +2657,7 @@ impl TableStore {
             for_fewer_files: plan.for_fewer_files,
             divides: false,
         });
+        plan.note_begun(&self.directory);
         Ok(())
     }
 
@@ -2877,6 +2876,7 @@ impl TableStore {
             readers: Arc::downgrade(&previous),
             paths: retired_paths,
         });
+        plan.note_begun(&self.directory);
         pintail_log::log_debug!(
             "pintail store compaction merged {} of {} segments into {output_rows} rows, tombstones {}",
             plan.indices.len(),
@@ -3336,25 +3336,22 @@ impl TableStore {
         }
         // A fold goes on with its oldest changes when these hold half of the
         // rows to fold. A few of many are merged with each other first, or
-        // the bases would be written again for little: unless that would cut
-        // the changes at every base folded before, into as many files or
-        // more. A table that gets new changes between any two merges would
-        // merge those for ever and never fold.
+        // the bases would be written again for little: but only twice. A table
+        // that gets new changes between any two merges, or changes of the
+        // same rows, would merge those for ever and never fold.
         let oldest = self.oldest_changes(&plan.bases, &changes, most_open);
         let half = self.rows_of(&changes) / 2;
         let enough = oldest
             .as_ref()
-            .is_some_and(|oldest| self.rows_of(oldest) >= half);
-        let merged = if enough {
+            .is_some_and(|oldest| self.rows_of(oldest) >= half)
+            || pile::owes_a_fold(&self.directory);
+        let merged = if enough && oldest.is_some() {
             None
         } else {
             self.layers_that_fit(&changes, most_open)
         };
-        let clean = merged
-            .as_ref()
-            .is_some_and(|taken| self.bases_beside(taken).is_empty());
         if let Some(oldest) = oldest
-            && !clean
+            && merged.is_none()
         {
             plan.indices = [&plan.bases[..], &oldest].concat();
             plan.indices.sort_unstable();
@@ -3380,6 +3377,7 @@ impl TableStore {
         plan.indices = taken;
         plan.bases = Vec::new();
         plan.beside = Vec::new();
+        plan.changes_alone = true;
         plan.catching_up = false;
         self.weigh(plan)?;
         Ok(true)
@@ -3472,8 +3470,7 @@ impl TableStore {
     /// whatever they hold.
     ///
     /// Never a merge that would carry a row past one of the same version, as
-    /// it would past a base left out: `None` when there is no other. One that
-    /// leaves every base a base comes first, if a cheap one does.
+    /// it would past a base left out: `None` when there is no other.
     fn layers_that_fit(&self, indices: &[usize], most_open: usize) -> Option<Vec<usize>> {
         let segments = &self.manifest.segments;
         // Where each layer starts, and the largest block in it.
@@ -3527,15 +3524,9 @@ impl TableStore {
             }
         }
         offers.sort_unstable();
-        let mut tieless = offers
+        offers
             .iter()
-            .filter(|(_, _, taken)| passed_by(segments, taken).is_empty());
-        let cheapest = tieless.next()?;
-        std::iter::once(cheapest)
-            .chain(tieless.take(OFFERS_WEIGHED))
-            .take_while(|(fewer, _, _)| *fewer == cheapest.0)
-            .find(|(_, _, taken)| self.bases_beside(taken).is_empty())
-            .or(Some(cheapest))
+            .find(|(_, _, taken)| passed_by(segments, taken).is_empty())
             .map(|(_, _, taken)| taken.to_vec())
     }
 
@@ -4112,6 +4103,7 @@ impl OverBases {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent facts of one merge
 #[derive(Debug, Default)]
 struct CompactionPlan {
     indices: Vec<usize>,
@@ -4137,10 +4129,21 @@ struct CompactionPlan {
     waiting: usize,
     /// The bases a merge of one key range or of a whole cluster folds.
     bases: Vec<usize>,
+    /// The merge was cut down to changes and leaves the bases under them.
+    changes_alone: bool,
     /// The bases of its cluster on both sides of the range.
     beside: Vec<usize>,
     /// What the merge holds open at one key.
     open: Open,
+}
+
+impl CompactionPlan {
+    /// Counts the merges cut down to changes since the last fold.
+    fn note_begun(&self, directory: &Path) {
+        if self.changes_alone || !self.bases.is_empty() {
+            pile::note_cut(directory, !self.changes_alone);
+        }
+    }
 }
 
 /// The bases a merge leaves out, for its outputs to keep off.

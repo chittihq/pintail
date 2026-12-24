@@ -82,14 +82,14 @@ against this page.
    never by part of the bases. A fold keeps its bases and its oldest changes,
    as many as fit, when these hold half of the rows to fold; the rest is newer
    than all that is written, and lies over it. Otherwise changes are merged
-   with each other, those that write the fewest rows for each layer gone, if no
-   full base left out has to be kept off by cutting the output there. If one
-   has, the oldest changes are folded all the same, however few. Only where no
-   fold is possible either, because older and newer changes over the base
-   cannot be told apart by their versions, are they merged and the output cut
-   at those bases. Two layers, bases and changes, or changes and changes, are
-   always allowed however many segments lie side by side in them, and count as
-   256 MB, so no merge waits until no other runs.
+   with each other, those that write the fewest rows for each layer gone. That
+   happens twice at most before a fold: a table with new changes between any
+   two merges, or with changes of the same rows, would merge those for ever.
+   Where no fold is possible, because older and newer changes over the
+   base cannot be told apart by their versions, they are merged all the same.
+   Such an output is cut at every full base it has to keep off. Two layers,
+   bases and changes, or changes and changes, are always allowed however
+   many segments lie side by side in them, and count as 256 MB, so no merge waits until no other runs.
 7. **A block of wide rows is small.** Where 16,384 rows would take more than 32
    MB, a block holds 8 MB of rows, at least one row. Older builds read and
    rewrite such segments; the format has always named the block size. Segments
@@ -137,7 +137,8 @@ against this page.
 - A cut merge turns two or more layers into one, and its blocks obey rule 7,
   so the next holds more layers. After the first rewrite of old wide blocks,
   30 layers fit at once. The changes it leaves merged become the oldest and
-  the largest, so a fold follows however many flushes come between two merges.
+  the largest; and every third cut merge at the latest folds, however many
+  flushes come between two.
 - The whole table is merged only when the changes over a single base outweigh
   the row budget, or when it has fewer than two bases. What has to be read
   with a window for its ties counts as well.
