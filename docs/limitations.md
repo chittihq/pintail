@@ -1449,6 +1449,11 @@ but may be wrong.
   server that was reset and has given its lost numbers out again is not noticed
   either where its log cannot tell: the last file the mirror read was purged or
   cannot be opened, or the new log has not come to a file of that name yet.
+- While a database is polled, an answer that a server has the same data can
+  meet a poll that is just storing what it found. The status can then go on
+  showing the question for up to ten minutes, though it is answered. In rare
+  cases the answer itself is lost, and the server is asked about again: give
+  the answer once more. Polling by the servers known before goes on.
 - A mirror that was last run by a release before 0.1.9, or restored from a
   backup made by one, has no record of its server. By file and offset, or while
   it is polled, the first server that answers is taken for the one.
