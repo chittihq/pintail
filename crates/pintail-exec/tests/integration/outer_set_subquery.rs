@@ -464,6 +464,57 @@ fn the_first_row_of_an_ordering_over_a_join_answers_every_row_at_once() {
     assert_eq!(sets, 1);
 }
 
+/// A disjunction beside the outer equality keeps its parentheses in the
+/// form: written out as text and read again, `a AND (b OR c)` became
+/// `a AND b OR c`, and every row `c` holds for answered every parcel.
+#[test]
+fn the_first_row_of_an_ordering_keeps_a_disjunction_in_its_condition() {
+    let fixture = fixture(PARCELS);
+    let (rows, _, sets) = run(
+        &fixture,
+        "SELECT p.id, \
+           (SELECT s.id FROM scans s INNER JOIN zones z ON z.id = s.zone_id \
+             WHERE s.parcel_id = p.id AND (s.ok = 1 OR s.zone_id + z.id = 4) \
+             ORDER BY s.id LIMIT 1) AS earliest \
+         FROM parcels p ORDER BY p.id",
+    );
+    assert_eq!(rows.len() as u64, PARCELS);
+    for row in &rows {
+        let parcel: u64 = row[0].parse().expect("id");
+        let earliest = (1..=SCANS).find(|k| {
+            let (owner, ok, zone) = scan(*k);
+            owner == parcel && (ok == Some(1) || zone == 2)
+        });
+        assert_eq!(row[1], nullable(earliest), "parcel {parcel}");
+    }
+    assert_eq!(sets, 1);
+}
+
+/// The same where the outer row is read in the disjunction, which then goes
+/// into the condition the first table is joined on.
+#[test]
+fn the_first_row_of_an_ordering_keeps_a_disjunction_over_the_outer_row() {
+    let fixture = fixture(PARCELS);
+    let (rows, _, sets) = run(
+        &fixture,
+        "SELECT p.id, \
+           (SELECT s.id FROM scans s INNER JOIN zones z ON z.id = s.zone_id \
+             WHERE s.parcel_id = p.id AND (s.ok = 1 OR s.zone_id = p.id % 3) \
+             ORDER BY s.id LIMIT 1) AS earliest \
+         FROM parcels p ORDER BY p.id",
+    );
+    assert_eq!(rows.len() as u64, PARCELS);
+    for row in &rows {
+        let parcel: u64 = row[0].parse().expect("id");
+        let earliest = (1..=SCANS).find(|k| {
+            let (owner, ok, zone) = scan(*k);
+            owner == parcel && (ok == Some(1) || zone == parcel % 3)
+        });
+        assert_eq!(row[1], nullable(earliest), "parcel {parcel}");
+    }
+    assert_eq!(sets, 1);
+}
+
 #[test]
 fn a_subquery_with_nothing_to_join_the_outer_rows_on_stays_per_row() {
     let fixture = fixture(60);
