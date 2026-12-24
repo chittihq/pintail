@@ -1,3 +1,4 @@
+mod beside;
 #[cfg(test)]
 mod handover_tests;
 mod key_order;

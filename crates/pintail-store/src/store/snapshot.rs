@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, atomic::AtomicUsize},
 };
 
+use super::beside::{Span, least_beside};
 use super::merge_inputs::MergeInputs;
 use super::scan::{
     ProjectedRow, ProjectedScan, ProjectedScanStream, ScanPart, ScanStats,
@@ -917,16 +918,17 @@ impl TableSnapshot {
                     .any(|(_, row)| row.version() <= meta.max_version)
         };
         let segments = &self.manifest.segments;
+        let spans = segments.iter().map(|meta| Span {
+            low: &meta.min_key,
+            high: &meta.max_key,
+            rank: meta.min_version,
+        });
+        let oldest_beside = least_beside(&spans.collect::<Vec<_>>());
         segments
             .iter()
-            .enumerate()
-            .map(|(index, meta)| {
-                segments.iter().enumerate().all(|(other_index, other)| {
-                    other_index == index
-                        || other.max_key < meta.min_key
-                        || other.min_key > meta.max_key
-                        || other.min_version > meta.max_version
-                }) && !memtable_shadowed(meta)
+            .zip(oldest_beside)
+            .map(|(meta, oldest)| {
+                oldest.is_none_or(|oldest| oldest > meta.max_version) && !memtable_shadowed(meta)
             })
             .collect()
     }
@@ -1279,46 +1281,35 @@ impl TableSnapshot {
     ) -> Option<(Vec<segment::SegmentMeta>, super::layer::LayerRows)> {
         let mut by_age = cluster.iter().collect::<Vec<_>>();
         by_age.sort_by_key(|meta| (meta.min_version, meta.max_version, meta.scan_place()));
-        let overlap = |left: &segment::SegmentMeta, right: &segment::SegmentMeta| {
-            left.min_key <= right.max_key && left.max_key >= right.min_key
-        };
-        // Whether no row of `base` wins over one of `over` for the same key:
-        // of equal versions a read takes the later segment's.
-        let lies_over = |over: &segment::SegmentMeta, base: &segment::SegmentMeta| {
-            over.min_version > base.max_version
-                || (over.min_version == base.max_version && over.scan_place() > base.scan_place())
-        };
-        // Oldest first, so of two segments of one version that overlap the
-        // first is the base and the other lies over it.
+        // No row of a base wins over one of another segment for the same key
+        // when the oldest of those it overlaps lies over it: of equal versions
+        // a read takes the later segment's. So no two bases overlap, and what
+        // is no base is at least as new as every base it reaches.
+        let spans = by_age.iter().map(|meta| Span {
+            low: &meta.min_key,
+            high: &meta.max_key,
+            rank: (meta.min_version, meta.scan_place()),
+        });
+        let oldest_beside = least_beside(&spans.collect::<Vec<_>>());
         let mut bases: Vec<segment::SegmentMeta> = Vec::new();
         let mut newer: Vec<segment::SegmentMeta> = Vec::new();
-        for (index, meta) in by_age.iter().enumerate() {
-            let under_everything = by_age.iter().enumerate().all(|(other_index, other)| {
-                other_index == index || !overlap(meta, other) || lies_over(other, meta)
-            });
+        for (meta, oldest) in by_age.iter().zip(oldest_beside) {
+            let under_everything =
+                oldest.is_none_or(|oldest| oldest > (meta.max_version, meta.scan_place()));
             if meta.unique_keys
                 && *start <= meta.min_key
                 && meta.max_key <= *end
                 && under_everything
-                && bases.iter().all(|base| !overlap(base, meta))
             {
                 bases.push((*meta).clone());
             } else {
                 newer.push((*meta).clone());
             }
         }
-        // A segment left out of the bases must be at least as new as every
-        // base it overlaps; one that is not would lose to the base it is
-        // read over.
-        let sound = newer.iter().all(|meta| {
-            bases
-                .iter()
-                .all(|base| !overlap(base, meta) || lies_over(meta, base))
-        });
         // Their index resolves equal versions by their order.
         newer.sort_by_key(segment::SegmentMeta::scan_place);
         let newer_rows = newer.iter().map(|meta| meta.row_count).sum::<u64>();
-        if bases.is_empty() || !sound {
+        if bases.is_empty() {
             log_unlayered_cluster(&by_age);
             return None;
         }
