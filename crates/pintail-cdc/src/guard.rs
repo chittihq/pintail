@@ -849,15 +849,33 @@ pub(crate) fn note(
     said: &Said,
     answer: &Answer,
 ) -> Result<(), CdcError> {
-    match answer {
-        // An operator can have said since it was asked that it is known.
-        Answer::Stands(_)
-            if known.polled
-                && !known.knows(said.name())
-                && Known::of(metadata, database_id)?.knows(said.name()) =>
-        {
-            Ok(())
+    metadata.in_one_step(|| {
+        if !known.polled {
+            return noted(metadata, database_id, known, said, answer);
         }
+        // An operator can have said something of the servers since this one
+        // was asked, and says it in a step of his own.
+        let now = Known::of(metadata, database_id)?;
+        #[cfg(test)]
+        tests::meanwhile();
+        if matches!(answer, Answer::Stands(_))
+            && !known.knows(said.name())
+            && now.knows(said.name())
+        {
+            return Ok(());
+        }
+        noted(metadata, database_id, &now, said, answer)
+    })
+}
+
+fn noted(
+    metadata: &MetaStore,
+    database_id: &str,
+    known: &Known,
+    said: &Said,
+    answer: &Answer,
+) -> Result<(), CdcError> {
+    match answer {
         Answer::Stands(wait) => keep(metadata, database_id, known.wait.as_ref(), wait),
         Answer::Passes { .. } => {
             // A place in a log is the server's own until the log has shown it,
@@ -956,22 +974,28 @@ pub fn any_host(
     database_id: &str,
     server: Option<&str>,
 ) -> Result<bool, CdcError> {
-    let known = Known::of(metadata, database_id)?;
-    let mut polled = metadata.polled_source(database_id)?;
-    polled.any_host = match server {
-        None => None,
-        Some(server) => {
-            let end = without_host(server);
-            if end.is_none() || !known.polled || !known.knows(server) {
-                return Ok(false);
+    let stored = metadata.in_one_step(|| {
+        let known = Known::of(metadata, database_id)?;
+        let mut polled = metadata.polled_source(database_id)?;
+        polled.any_host = match server {
+            None => None,
+            Some(server) => {
+                let end = without_host(server);
+                if end.is_none() || !known.polled || !known.knows(server) {
+                    return Ok(false);
+                }
+                end.map(str::to_owned)
             }
-            end.map(str::to_owned)
-        }
-    };
-    metadata.set_polled_source(database_id, &polled)?;
+        };
+        metadata.set_polled_source(database_id, &polled)?;
+        Ok::<_, CdcError>(true)
+    })?;
+    if !stored {
+        return Ok(false);
+    }
     pintail_log::log_info!(
         "poll db={database_id} the host name of the source {}",
-        if polled.any_host.is_some() {
+        if server.is_some() {
             "does not count any more"
         } else {
             "counts"
@@ -989,24 +1013,30 @@ pub fn any_host(
 ///
 /// Returns an error when the control plane cannot be read or written.
 pub fn same_data(metadata: &MetaStore, database_id: &str, server: &str) -> Result<bool, CdcError> {
-    let known = Known::of(metadata, database_id)?;
-    let asked = known.wait.as_ref().and_then(SourceWait::same_data_on);
-    if !known.polled || known.applied().is_some() || asked != Some(server) {
+    let stored = metadata.in_one_step(|| {
+        let known = Known::of(metadata, database_id)?;
+        let asked = known.wait.as_ref().and_then(SourceWait::same_data_on);
+        if !known.polled || known.applied().is_some() || asked != Some(server) {
+            return Ok(false);
+        }
+        let mut polled = metadata.polled_source(database_id)?;
+        if !known.knows(server) {
+            polled.also.push(server.to_owned());
+        }
+        // It has a history of its own, by which it is judged from here on. Of one
+        // without any only its name is left to go by, until it has one.
+        if let Some(has) = known.wait.as_ref().and_then(|wait| wait.has.as_ref()) {
+            let has = MysqlGtidSet::parse(has)?;
+            let seen = known.seen.clone().unwrap_or_default();
+            polled.seen = (!has.is_empty()).then(|| seen.and(&has).to_string());
+        }
+        metadata.set_polled_source(database_id, &polled)?;
+        metadata.set_source_wait(database_id, None)?;
+        Ok::<_, CdcError>(true)
+    })?;
+    if !stored {
         return Ok(false);
     }
-    let mut polled = metadata.polled_source(database_id)?;
-    if !known.knows(server) {
-        polled.also.push(server.to_owned());
-    }
-    // It has a history of its own, by which it is judged from here on. Of one
-    // without any only its name is left to go by, until it has one.
-    if let Some(has) = known.wait.as_ref().and_then(|wait| wait.has.as_ref()) {
-        let has = MysqlGtidSet::parse(has)?;
-        let seen = known.seen.clone().unwrap_or_default();
-        polled.seen = (!has.is_empty()).then(|| seen.and(&has).to_string());
-    }
-    metadata.set_polled_source(database_id, &polled)?;
-    metadata.set_source_wait(database_id, None)?;
     pintail_log::log_info!(
         "poll db={database_id} an operator says that server {server} has the same data: it is \
          polled like the others"
@@ -1044,18 +1074,20 @@ pub(crate) fn doubt_by_log(
     server: Option<&str>,
     why: String,
 ) -> Result<(), CdcError> {
-    let known = Known::of(metadata, database_id)?;
-    let doubt = by_its_log(&known, server, why);
-    let mut wait = SourceWait::in_doubt(
-        known.wait.as_ref(),
-        server.unwrap_or("unknown"),
-        known.read_from(),
-        doubt,
-        &known.at,
-        Utc::now(),
-    );
-    wait.by_log = true;
-    keep(metadata, database_id, known.wait.as_ref(), &wait)
+    metadata.in_one_step(|| {
+        let known = Known::of(metadata, database_id)?;
+        let doubt = by_its_log(&known, server, why);
+        let mut wait = SourceWait::in_doubt(
+            known.wait.as_ref(),
+            server.unwrap_or("unknown"),
+            known.read_from(),
+            doubt,
+            &known.at,
+            Utc::now(),
+        );
+        wait.by_log = true;
+        keep(metadata, database_id, known.wait.as_ref(), &wait)
+    })
 }
 
 /// Whether a look at a server's log that failed was answered by that server,
@@ -1968,6 +2000,74 @@ mod tests {
         assert!(passes(C, &format!("{C}:1")) && passes(C, &format!("{C}:1-7")));
         // It had one by then, and lost it.
         assert!(!passes(C, ""));
+    }
+
+    thread_local! {
+        static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// What a test has another do between the reading and the writing of a
+    /// [`note`].
+    pub(super) fn meanwhile() {
+        if let Some(act) = MEANWHILE.take() {
+            act();
+        }
+    }
+
+    /// An operator answers just as a poll stores what follows from the server
+    /// it asked: the one in question, or the known one beside it. Whichever is
+    /// first, the question is over then and the answer is kept.
+    #[test]
+    fn an_answer_beside_a_poll_ends_the_question() {
+        const C: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        for asks in [C, A] {
+            let directory = tempfile::tempdir().expect("directory");
+            let path = directory.path().join("meta.db");
+            let metadata = MetaStore::open(&path).expect("open");
+            let now = "2026-12-24T00:00:00Z";
+            metadata
+                .upsert_database("db-1", "app", b"unused", now)
+                .expect("a database");
+            metadata
+                .update_database_probe("db-1", "{}", "polling", now)
+                .expect("the mode");
+            metadata
+                .upsert_snapshot_table("db-1", "t", None, None)
+                .expect("a table");
+            let poll = |server: &str, executed: &str| {
+                let known = Known::of(&metadata, "db-1").expect("known");
+                let now = said(server, executed);
+                let answer = decide(&known, &now, Purpose::Tables, Utc::now());
+                note(&metadata, "db-1", &known, &now, &answer).expect("noted");
+            };
+            poll(A, &format!("{A}:1-9"));
+            poll(C, "");
+            let (says, said) = std::sync::mpsc::channel();
+            MEANWHILE.set(Some(Box::new(move || {
+                let answers = std::thread::spawn(move || {
+                    let metadata = MetaStore::open(&path).expect("open");
+                    same_data(&metadata, "db-1", C).expect("stored")
+                });
+                // It is through by now, or waits for the poll to be.
+                for _ in 0..100 {
+                    if answers.is_finished() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                says.send(answers).expect("sent");
+            })));
+            let more = if asks == A {
+                format!("{A}:1-12")
+            } else {
+                String::new()
+            };
+            poll(asks, &more);
+            assert!(said.recv().expect("asked").join().expect("answered"));
+            assert_eq!(metadata.source_wait("db-1").expect("read"), None, "{asks}");
+            assert!(Known::of(&metadata, "db-1").expect("known").knows(C));
+        }
     }
 
     #[test]

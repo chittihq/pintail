@@ -514,6 +514,27 @@ impl MetaStore {
         Ok(())
     }
 
+    /// Does `work`, which reads what is known of the source and writes what
+    /// follows, in one step: nobody writes in between, and none of it is
+    /// stored where it fails. What `work` calls begins no transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `work`, and one when the control plane is not to
+    /// be had or cannot commit.
+    pub fn in_one_step<T, E: From<anyhow::Error>>(
+        &self,
+        work: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let step = self
+            .connection
+            .unchecked_transaction()
+            .context("failed to begin a step")?;
+        let done = work()?;
+        step.commit().context("failed to commit a step")?;
+        Ok(done)
+    }
+
     /// Why nothing is taken from the server that answers, as the guard
     /// stored it.
     ///
