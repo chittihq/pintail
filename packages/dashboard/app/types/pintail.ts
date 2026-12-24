@@ -120,6 +120,9 @@ export interface ReplicationStatus {
     same_data?: string
     message: string
   }
+  /// Any host with this port and server_id is taken for the source, as an
+  /// operator chose for a server without a UUID.
+  any_host?: string
 }
 
 /// Where a source table stands against the catalog: `missing` is an

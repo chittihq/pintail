@@ -236,6 +236,11 @@ pub(crate) struct ReplicationStatus {
     /// lacks transactions that are applied here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for_source: Option<WaitingForSource>,
+    /// A polled database takes any host with this port and `server_id` for
+    /// its source, as an operator chose. Another server with the two is not
+    /// noticed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub any_host: Option<String>,
 }
 
 /// Why replication stands still, since when, and what ends that.
@@ -307,6 +312,7 @@ impl ReplicationStatus {
             checkpoint_age(metadata, &database.id)?,
             Instant::now(),
         );
+        status.any_host = metadata.polled_source(&database.id)?.any_host;
         if database.mode != "paused" {
             status.waiting_for_source =
                 pintail_cdc::SourceWait::of(metadata, &database.id)?.map(Into::into);
@@ -611,6 +617,7 @@ impl Outages {
             backlog_transactions: backlog(watermark),
             last_cycle_seconds: last.map(|last| since(last.at)),
             waiting_for_source: None,
+            any_host: None,
         }
     }
 }

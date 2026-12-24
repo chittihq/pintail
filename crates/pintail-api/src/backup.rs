@@ -1030,6 +1030,8 @@ fn register_restore(
     let polled = PolledSource {
         also: control.source_also.clone(),
         seen: control.source_seen.clone(),
+        // That was for the connection it had.
+        any_host: None,
     };
     metadata.set_polled_source(database_id, &polled)?;
     for mark in SourceMark::ALL {
@@ -1392,6 +1394,7 @@ mod segment_check_tests {
         let several = PolledSource {
             also: vec!["mariadb-1:3306/2".to_owned(), "mariadb-2:3306/3".to_owned()],
             seen: Some("0-1-5".to_owned()),
+            any_host: None,
         };
         for server in [None, Some("mariadb-0:3306/1")] {
             if let Some(server) = server {

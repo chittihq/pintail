@@ -141,9 +141,18 @@ impl ApiState {
 #[derive(Deserialize)]
 pub(crate) struct SourceRequest {
     /// The server the status asks about, as it calls it there.
-    server: String,
+    #[serde(default)]
+    server: Option<String>,
     /// It has the same data as the servers that are known.
+    #[serde(default)]
     same_data: bool,
+    /// Whether a server with the same port and `server_id` is taken for it
+    /// whatever its host is called: the choice for a container that has
+    /// another name each time it is made. From then on another server with
+    /// the two behind this address is not noticed. `false` ends it, and so
+    /// does saving the connection again.
+    #[serde(default)]
+    any_host: Option<bool>,
 }
 
 /// An operator's word that a server a polled database asks about has the same
@@ -157,16 +166,40 @@ pub(crate) async fn same_data(
     principal.require_operator()?;
     principal.authorize_database(&id)?;
     crate::databases::load_database(&state, &principal, &id)?;
-    let server = request.server;
-    if !request.same_data {
+    let SourceRequest {
+        server,
+        same_data,
+        any_host,
+    } = request;
+    if !same_data && any_host.is_none() {
         return Err(ApiError::bad_request(
-            "say same_data: true, or correct the connection if it is another server",
+            "say same_data: true of the server the status names, or any_host",
         ));
     }
-    if !pintail_cdc::same_data(&state.metadata()?, &id, &server).map_err(ApiError::internal)? {
+    let metadata = state.metadata()?;
+    let named = server.as_deref();
+    if (same_data || any_host == Some(true)) && named.is_none() {
+        return Err(ApiError::bad_request("name the server this is about"));
+    }
+    if any_host == Some(true) && named.and_then(pintail_cdc::without_host).is_none() {
+        return Err(ApiError::conflict(
+            "this server has a UUID, by which it is known on any host: any_host is for one \
+             without, as every MariaDB",
+        ));
+    }
+    let server = named.unwrap_or_default();
+    if same_data && !pintail_cdc::same_data(&metadata, &id, server).map_err(ApiError::internal)? {
         return Err(ApiError::conflict(format!(
             "this database does not ask whether server {server} has the same data: that is asked \
              of the server its status names, and only while the database is polled"
+        )));
+    }
+    if let Some(any_host) = any_host
+        && !pintail_cdc::any_host(&metadata, &id, any_host.then_some(server))
+            .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::conflict(format!(
+            "server {server} is not one this database is polled from"
         )));
     }
     audit::record(
@@ -174,13 +207,19 @@ pub(crate) async fn same_data(
         &principal,
         "database.source_same_data",
         Some(("database", &id)),
-        Some(serde_json::json!({"server": server})),
+        Some(serde_json::json!({
+            "server": named,
+            "same_data": same_data,
+            "any_host": any_host,
+        })),
     );
-    state.publish(ApiEvent::database(
-        "replication.source_known",
-        &id,
-        format!("server {server} has the same data, as an operator says, and is polled"),
-    ));
+    if same_data {
+        state.publish(ApiEvent::database(
+            "replication.source_known",
+            &id,
+            format!("server {server} has the same data, as an operator says, and is polled"),
+        ));
+    }
     crate::databases::get(Extension(principal), State(state), Path(id)).await
 }
 

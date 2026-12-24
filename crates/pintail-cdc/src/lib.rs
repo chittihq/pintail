@@ -26,7 +26,7 @@ const FORMAT_DESCRIPTION_EVENT: u8 = 0x0f;
 mod fence;
 mod gtid;
 mod guard;
-pub use guard::{Admission, Source, admit, same_data};
+pub use guard::{Admission, Source, admit, any_host, same_data, without_host};
 mod head;
 mod lineage;
 pub use lineage::{Doubt, SourceWait};
@@ -1004,7 +1004,7 @@ async fn run_cdc_inner(
         // failure like any other.
         let opened = tokio::time::timeout(
             options.stream_stall,
-            open_stream(
+            Box::pin(open_stream(
                 pool,
                 &metadata,
                 (database_id, &report.database),
@@ -1012,7 +1012,7 @@ async fn run_cdc_inner(
                 server_id,
                 options.blocking || follow_until.is_some(),
                 !(snapshot_fences.is_empty() && read_to.is_empty()),
-            ),
+            )),
         )
         .await
         .unwrap_or_else(|_| {
@@ -2276,13 +2276,13 @@ impl AutoResnapshotContext<'_> {
     ) -> Result<Option<StreamPosition>, CdcError> {
         let metadata = &MetaStore::open(self.metadata_path)?;
         // Before anything is marked, emptied or retired.
-        let admission = admit(
+        let admission = Box::pin(admit(
             self.pool,
             self.metadata_path,
             self.database_id,
             &self.report.database,
             None,
-        )
+        ))
         .await?;
         let Admission::Passes(source) = admission else {
             return Ok(None);
@@ -5578,7 +5578,7 @@ async fn open_stream(
     } else {
         None
     };
-    let source = guard::bound(connection.opts(), said.server.called.clone(), &[]);
+    let source = guard::bound(connection.opts(), said.server.called.clone(), &[], None);
     let request = position.request(server_id, blocking)?;
     let stream = connection
         .get_binlog_stream(request)

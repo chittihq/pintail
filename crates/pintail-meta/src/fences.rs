@@ -121,6 +121,10 @@ pub struct PolledSource {
     /// all the same stays: a new server then lacks it and is asked about once,
     /// and the known ones are not judged by it.
     pub seen: Option<String>,
+    /// The port and `server_id` by which a server without a UUID is known
+    /// whatever its host is called, as `:3306/1`, once an operator chose that
+    /// for the connection as it is saved.
+    pub any_host: Option<String>,
 }
 
 pub(crate) fn source_also_key(database_id: &str) -> String {
@@ -129,6 +133,10 @@ pub(crate) fn source_also_key(database_id: &str) -> String {
 
 pub(crate) fn source_seen_key(database_id: &str) -> String {
     format!("cdc.source_seen.{database_id}")
+}
+
+pub(crate) fn source_any_host_key(database_id: &str) -> String {
+    format!("cdc.source_any_host.{database_id}")
 }
 
 /// A copy of everything begins from `server`. What was seen before is not
@@ -142,6 +150,7 @@ pub(crate) fn copied_from(metadata: &MetaStore, database_id: &str, server: &str)
             polled.also.extend(before);
         } else {
             polled.also.clear();
+            polled.any_host = None;
         }
     }
     polled.seen = None;
@@ -460,6 +469,7 @@ impl MetaStore {
                 .map(str::to_owned)
                 .collect(),
             seen: self.setting(&source_seen_key(database_id))?,
+            any_host: self.setting(&source_any_host_key(database_id))?,
         })
     }
 
@@ -473,6 +483,7 @@ impl MetaStore {
         for (key, value) in [
             (source_also_key(database_id), also.as_ref()),
             (source_seen_key(database_id), polled.seen.as_ref()),
+            (source_any_host_key(database_id), polled.any_host.as_ref()),
         ] {
             match value {
                 Some(value) => self.set_setting(&key, value)?,

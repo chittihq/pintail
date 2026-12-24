@@ -74,6 +74,8 @@ pub(crate) struct Known {
     /// where the database is polled.
     also: Vec<String>,
     seen: Option<MysqlGtidSet>,
+    /// The end of the name of one whose host name does not count.
+    any_host: Option<String>,
     /// Whether the database is polled.
     polled: bool,
     /// How the file of a place by file and offset began, where a stream has
@@ -136,6 +138,7 @@ impl Known {
             place,
             begun,
             also: polled.also,
+            any_host: polled.any_host,
             seen,
             polled: is_polled,
             at,
@@ -150,7 +153,9 @@ impl Known {
 
     /// Whether the server called `name` is one of those the rows here are of.
     fn knows(&self, name: &str) -> bool {
-        self.server.as_deref() == Some(name) || self.also.iter().any(|also| also == name)
+        self.server.as_deref() == Some(name)
+            || self.also.iter().any(|also| also == name)
+            || self.any_host.is_some() && self.any_host.as_deref() == without_host(name)
     }
 
     /// What a server has to have executed: what was applied here, or was
@@ -545,7 +550,7 @@ async fn open_log(
     file: &str,
     position: u64,
 ) -> Result<Opened, CdcError> {
-    let source = bound(connection.opts(), server.called.clone(), &[]);
+    let source = bound(connection.opts(), server.called.clone(), &[], None);
     // A number of its own: a server ends the stream of a replica when
     // another of the same number comes.
     let number = generated_server_id(&format!("{file} {:?}", std::time::SystemTime::now()));
@@ -784,6 +789,52 @@ fn learned(
     Ok(())
 }
 
+/// What the name of a server without a UUID says beside its host: `:3306/1`.
+/// `None` of a server that has one.
+#[must_use]
+pub fn without_host(name: &str) -> Option<&str> {
+    let end = name.find(':')?;
+    name.contains('/').then(|| &name[end..])
+}
+
+/// An operator says that a polled database is to take any host with the port
+/// and the `server_id` of `server` for the one it is of, for as long as the
+/// connection is not saved again; or, with `None`, that it no longer is.
+///
+/// `Ok(false)` where `server` has a UUID, which says more, or is not known.
+///
+/// # Errors
+///
+/// Returns an error when the control plane cannot be read or written.
+pub fn any_host(
+    metadata: &MetaStore,
+    database_id: &str,
+    server: Option<&str>,
+) -> Result<bool, CdcError> {
+    let known = Known::of(metadata, database_id)?;
+    let mut polled = metadata.polled_source(database_id)?;
+    polled.any_host = match server {
+        None => None,
+        Some(server) => {
+            let end = without_host(server);
+            if end.is_none() || !known.polled || !known.knows(server) {
+                return Ok(false);
+            }
+            end.map(str::to_owned)
+        }
+    };
+    metadata.set_polled_source(database_id, &polled)?;
+    pintail_log::log_info!(
+        "poll db={database_id} the host name of the source {}",
+        if polled.any_host.is_some() {
+            "does not count any more"
+        } else {
+            "counts"
+        }
+    );
+    Ok(true)
+}
+
 /// An operator says that `server`, which a polled database asks about, has the
 /// same data as those that are known. It is polled like them from here on.
 ///
@@ -1004,7 +1055,7 @@ pub async fn admit(
         // The word is for one server, unless it was known before.
         let also = known.knows(confirmed).then(|| known.also());
         let also = also.unwrap_or_default();
-        let source = bound(connection.opts(), said.server.called, &also);
+        let source = bound(connection.opts(), said.server.called, &also, None);
         return Ok(Admission::Passes(source));
     }
     note(
@@ -1017,7 +1068,13 @@ pub async fn admit(
     Ok(match answer {
         Answer::Stands(wait) => Admission::Stands(wait),
         Answer::Passes { .. } => {
-            let source = bound(connection.opts(), said.server.called, &known.also());
+            let any_host = known.any_host.as_deref();
+            let source = bound(
+                connection.opts(),
+                said.server.called,
+                &known.also(),
+                any_host,
+            );
             if known.polled {
                 drop(connection);
                 reach(&source).await?;
@@ -1046,13 +1103,18 @@ async fn reach(source: &Source) -> Result<(), CdcError> {
 /// A pool to the address of `opts` whose every connection fails unless the
 /// server called `server`, or one of `also`, answers it. An address can lead to
 /// more than one.
-pub(crate) fn bound(opts: &Opts, server: Option<String>, also: &[String]) -> Source {
+pub(crate) fn bound(
+    opts: &Opts,
+    server: Option<String>,
+    also: &[String],
+    any_host: Option<&str>,
+) -> Source {
     let pool = match &server {
         None => Pool::new(opts.clone()),
         Some(name) => {
             let mut setup = opts.setup().to_vec();
             // Run last to first.
-            setup.insert(0, only_on(name, also));
+            setup.insert(0, only_on(name, also, any_host));
             Pool::new(OptsBuilder::from_opts(opts.clone()).setup(setup))
         }
     };
@@ -1062,7 +1124,7 @@ pub(crate) fn bound(opts: &Opts, server: Option<String>, also: &[String]) -> Sou
 /// A statement that fails on any server but the one called `name` and those
 /// in `also`: a subquery of two rows is an error where it is evaluated, and
 /// only there.
-fn only_on(name: &str, also: &[String]) -> String {
+fn only_on(name: &str, also: &[String], any_host: Option<&str>) -> String {
     let by_host = name.contains('/');
     let this = if by_host {
         "CONCAT(@@hostname, ':', @@port, '/', @@server_id)"
@@ -1077,7 +1139,15 @@ fn only_on(name: &str, also: &[String]) -> String {
     let alike = also.iter().filter(|also| also.contains('/') == by_host);
     let names = std::iter::once(quoted(name)).chain(alike.map(|also| quoted(also)));
     let names = names.collect::<Vec<_>>().join(", ");
-    format!("SELECT IF({this} IN ({names}), 1, (SELECT 1 UNION SELECT 2))")
+    let any_host = any_host
+        .filter(|_| by_host)
+        .map_or_else(String::new, |end| {
+            format!(
+                " OR CONCAT(':', @@port, '/', @@server_id) = {}",
+                quoted(end)
+            )
+        });
+    format!("SELECT IF({this} IN ({names}){any_host}, 1, (SELECT 1 UNION SELECT 2))")
 }
 
 #[cfg(test)]
@@ -1094,6 +1164,7 @@ mod tests {
             place,
             also: Vec::new(),
             seen: None,
+            any_host: None,
             polled: false,
             begun: None,
             at: "here".to_owned(),
@@ -1471,6 +1542,15 @@ mod tests {
         assert!(same(two));
         assert!(ask(two) && ask(one));
         assert!(!ask(three), "each name is asked about");
+        // Nor by its host any more, once that was chosen beside it.
+        assert!(!any_host(&metadata, "db-1", Some(three)).expect("read"));
+        assert!(!any_host(&metadata, "db-1", Some(A)).expect("read"));
+        assert!(any_host(&metadata, "db-1", Some(two)).expect("stored"));
+        assert!(ask(three) && ask("four:3306/7"));
+        assert!(!ask("four:3306/8") && !ask("four:3307/7"));
+        assert!(any_host(&metadata, "db-1", None).expect("stored"));
+        assert!(!ask("four:3306/7") && ask(two));
+        assert!(any_host(&metadata, "db-1", Some(two)).expect("stored"));
         // It is no word on whose log this is.
         mode("cdc");
         assert!(!ask(two));

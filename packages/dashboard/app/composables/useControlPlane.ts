@@ -551,14 +551,21 @@ export function useControlPlane() {
   }
 
   /// Says that `server`, which a polled database asks about, has the same data.
-  async function confirmSameData(databaseId: string, server: string) {
+  /// `anyHost` is the choice that its host name does not count any more.
+  async function confirmSameData(databaseId: string, server: string, anyHost: boolean) {
     const done = await mutate('Same data', () =>
       request(`/databases/${databaseId}/source`, {
         method: 'POST',
-        body: JSON.stringify({ server, same_data: true }),
+        body: JSON.stringify({ server, same_data: true, ...(anyHost ? { any_host: true } : {}) }),
       }))
     if (done) toast('The server is polled like the others')
     return done
+  }
+
+  /// The host name of a source without a UUID counts again.
+  function endAnyHost(databaseId: string) {
+    return mutate('Source', () =>
+      request(`/databases/${databaseId}/source`, { method: 'POST', body: JSON.stringify({ any_host: false }) }))
   }
 
   async function runTableAction(databaseId: string, table: TableSummary, action: 'resync' | 'reconcile' | 'pause' | 'resume') {
@@ -683,6 +690,7 @@ export function useControlPlane() {
     setReconcileInterval,
     forceSnapshot,
     confirmSameData,
+    endAnyHost,
     runTableAction,
     removeTable,
     tableProgress,

@@ -1125,6 +1125,8 @@ impl MetaStore {
             // How long the server before lacked transactions says nothing of
             // the one the new address leads to.
             self.set_source_wait(id, None)?;
+            // Nor does it lead where any host was to be the right one.
+            self.delete_setting(&crate::fences::source_any_host_key(id))?;
         }
         Ok(())
     }
@@ -1534,6 +1536,7 @@ impl MetaStore {
             crate::fences::source_wait_key(id),
             crate::fences::source_also_key(id),
             crate::fences::source_seen_key(id),
+            crate::fences::source_any_host_key(id),
         ] {
             transaction
                 .execute("DELETE FROM settings WHERE key = ?1", [&key])

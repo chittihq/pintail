@@ -7,7 +7,7 @@ import type { DlqRecord, QueryResponse, SnapshotStatus, TableSummary } from '@/t
 const route = useRoute()
 const router = useRouter()
 const { request } = usePintailApi()
-const { databases, databasesLoaded, statuses, deadLetters, error, loading, loadControlPlane, setMode, setReconcileInterval, forceSnapshot, confirmSameData, resetDatabase, runTableAction, removeTable, discardDlq, retryDlq, tableProgress, seedTableProgress, sessionEpoch } = useControlPlane()
+const { databases, databasesLoaded, statuses, deadLetters, error, loading, loadControlPlane, setMode, setReconcileInterval, forceSnapshot, confirmSameData, endAnyHost, resetDatabase, runTableAction, removeTable, discardDlq, retryDlq, tableProgress, seedTableProgress, sessionEpoch } = useControlPlane()
 
 const databaseId = computed(() => String(route.params.id))
 const database = computed(() => databases.value.find((item) => item.id === databaseId.value) ?? null)
@@ -115,6 +115,7 @@ const resnapshotting = ref(false)
 /// Read again every few seconds with the state of the copies; the list of
 /// databases is only read again when something happens.
 const sourceWait = computed(() => (snapshot.value ?? database.value)?.replication?.waiting_for_source)
+const anyHostOf = computed(() => (snapshot.value ?? database.value)?.replication?.any_host)
 const confirmingSource = ref(false)
 /// The server the question was asked about: another may answer by the time it
 /// is answered, and the word is not for that one.
@@ -128,9 +129,26 @@ function askResnapshot() {
   else void resnapshot()
 }
 
-/// The server that was shown: another may be in question by now.
-async function sameData(server: string) {
-  if (database.value && await confirmSameData(database.value.id, server)) await loadDatabaseDetail()
+const sayingSameData = ref(false)
+/// Off each time it is asked: it is a choice of its own.
+const anyHost = ref(false)
+
+function askSameData() {
+  // Another may be in question by the time it is answered.
+  confirmed.value = sourceWait.value?.same_data
+  anyHost.value = false
+  sayingSameData.value = Boolean(confirmed.value)
+}
+
+async function sameData() {
+  if (!database.value || !confirmed.value) return
+  if (!(await confirmSameData(database.value.id, confirmed.value, anyHost.value))) return
+  sayingSameData.value = false
+  await loadDatabaseDetail()
+}
+
+async function hostCountsAgain() {
+  if (database.value && await endAnyHost(database.value.id)) await loadDatabaseDetail()
 }
 
 async function resnapshot(server?: string) {
@@ -352,7 +370,7 @@ function describeTable(table: TableSummary) {
       <AlertDescription>
         <p class="first-letter:uppercase">{{ sourceWait.message }}</p>
         <Button v-if="sourceWait.confirm" variant="outline" size="sm" class="mt-2" data-testid="confirm-source-open" @click="askResnapshot">This is the right server…</Button>
-        <Button v-if="sourceWait.same_data" variant="outline" size="sm" class="mt-2 ml-2" data-testid="same-data" @click="sameData(sourceWait.same_data)">It has the same data</Button>
+        <Button v-if="sourceWait.same_data" variant="outline" size="sm" class="mt-2 ml-2" data-testid="same-data" @click="askSameData">It has the same data…</Button>
       </AlertDescription>
     </Alert>
 
@@ -373,6 +391,37 @@ function describeTable(table: TableSummary) {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+
+    <Dialog v-model:open="sayingSameData">
+      <DialogContent data-testid="same-data-dialog">
+        <DialogHeader>
+          <DialogTitle>Does it have the same data?</DialogTitle>
+          <DialogDescription>
+            Server <span class="font-mono break-all">{{ confirmed }}</span> is polled like the ones {{ database.name }} is read
+            from, and nothing is copied. If its rows are others, they replace the ones here with the next polls.
+          </DialogDescription>
+        </DialogHeader>
+        <label v-if="confirmed?.includes('/')" class="flex items-start gap-2 text-sm">
+          <Checkbox v-model="anyHost" data-testid="any-host" class="mt-0.5" />
+          <span>
+            Its host name changes, as a container's does: accept any. From then on Pintail does not notice another MariaDB with
+            the same port and server_id behind this address, until the connection is saved again.
+          </span>
+        </label>
+        <DialogFooter>
+          <Button variant="outline" @click="sayingSameData = false">Cancel</Button>
+          <Button data-testid="same-data-confirm" @click="sameData">It has the same data</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <Alert v-if="anyHostOf" data-testid="any-host-on" class="mb-4">
+      <AlertTriangle />
+      <AlertDescription>
+        <p>Any host with port and server_id <span class="font-mono">{{ anyHostOf }}</span> is taken for this source. Another MariaDB with the same two behind this address is not noticed.</p>
+        <Button variant="outline" size="sm" class="mt-2" data-testid="any-host-end" @click="hostCountsAgain">Let the host name count again</Button>
+      </AlertDescription>
+    </Alert>
 
     <Alert v-if="modeOf(database) === 'polling'" variant="destructive" class="mb-4">
       <AlertTriangle />

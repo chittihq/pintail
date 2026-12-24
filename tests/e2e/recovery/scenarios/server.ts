@@ -1185,6 +1185,41 @@ const sameData = (ctx: Context) => inContainers(ctx, async (subject, source, aga
   await subject.prove()
 })
 
+/**
+ * That any host name may answer is a choice of its own. Then a container is
+ * made again without a question, and a server with another number is asked
+ * about still. It ends when the connection is saved again.
+ */
+const anyHost = (ctx: Context) => inContainers(ctx, async (subject, source, again) => {
+  const wrong: string[] = [], faults: string[] = []
+  const copied = await copies(subject)
+  const say = (body: object) => subject.api(`${subject.path}/source`, 'POST', body).then(() => 'accepted', String)
+  await again()
+  const { same_data: server } = await asks(subject, 60_000)
+  if (await say({ server, any_host: true }) === 'accepted') faults.push('accepted for a server that is not known')
+  const answer = await say({ server, same_data: true, any_host: true })
+  if (answer !== 'accepted') faults.push(answer)
+  for (const n of [1, 2]) {
+    await again()
+    await subject.sql(`INSERT INTO a_side VALUES(${7000 + n},${n},'container ${n}')`)
+    wrong.push(...await exact(subject, `container-${n}`))
+    if (n === 1) await ctx.restart()
+  }
+  const { waiting_for_source: wait, any_host: on } = (await subject.status()).replication
+  if (wait) faults.push(wait.message)
+  if (on !== ':3306/953') faults.push(`the status says ${on}`)
+  const early = await copied()
+  ctx.check('server:a-container-goes-on-under-any-host', !faults.length && !wrong.length && !early.length, [...faults, ...wrong, ...early].join(' || '))
+  await subject.configure({ dsn: subject.dsn() })
+  if ((await subject.status()).replication.any_host) faults.push('it is on for another connection')
+  // The name it has now was never said to have the same data.
+  const asked = await asks(subject, 60_000)
+  await say({ server: asked.server, same_data: true })
+  wrong.push(...await exact(subject, 'said-again'))
+  ctx.check('server:until-the-connection-is-saved', !faults.length && !wrong.length, [...faults, ...wrong].join(' || '))
+  await subject.prove()
+})
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -1214,6 +1249,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-restarted-often-mariadb', area: 'operator', long: true, promise, run: ctx => restartedOften(ctx, 'mariadb:11.4') },
   { slug: 'server-polled-replicas', area: 'operator', long: true, promise, run: polledReplicas },
   { slug: 'server-same-data', area: 'operator', long: true, promise, run: sameData },
+  { slug: 'server-any-host', area: 'operator', long: true, promise, run: anyHost },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },
