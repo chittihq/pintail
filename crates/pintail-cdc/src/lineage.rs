@@ -388,7 +388,7 @@ pub(crate) fn without_effect(
 }
 
 /// The beginning of a log file.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct LogHead {
     pub(crate) file: String,
     /// When its first event was written, in Unix seconds.
@@ -511,7 +511,7 @@ pub(crate) enum Reopened {
     /// This server's log was started over since it was read: why, and the
     /// last file that was read. That is all right where the server knows the
     /// transactions in it to be purged, and not where it means to have them.
-    StartedOver { why: String, last: Option<String> },
+    StartedOver { why: String, last: Option<LogHead> },
 }
 
 /// The same as [`log_opened`] for a stream by the names of transactions,
@@ -530,8 +530,7 @@ pub(crate) fn log_opened_by_name(
         .and_then(|stored| serde_json::from_str::<LogHeads>(&stored).ok())
         .unwrap_or_default();
     let of_this = |head: &&LogHead| head.sent_by == opened.sent_by;
-    let last = stored.heads.iter().rfind(of_this);
-    let last = last.map(|head| head.file.clone()).unwrap_or_default();
+    let last = stored.heads.iter().rfind(of_this).cloned();
     let known = stored
         .heads
         .iter()
@@ -561,11 +560,9 @@ pub(crate) fn log_opened_by_name(
             .min()
             .is_some_and(|first| crate::log_order(&opened.file, 0) < first);
         if before_all {
-            let why = format!("its log went back from {last} to {}", opened.file);
-            return Ok(Reopened::StartedOver {
-                why,
-                last: Some(last),
-            });
+            let from = last.as_ref().map_or("", |last| last.file.as_str());
+            let why = format!("its log went back from {from} to {}", opened.file);
+            return Ok(Reopened::StartedOver { why, last });
         }
         stored.heads.push(opened);
         let excess = stored.heads.len().saturating_sub(HEADS);
@@ -711,7 +708,9 @@ mod tests {
             let said = log_opened_by_name(&metadata, "db-1", head(file, begun, sent_by));
             match said.expect("read and written") {
                 Reopened::Fine => "fine".to_owned(),
-                Reopened::StartedOver { last, .. } => last.unwrap_or_else(|| "anew".to_owned()),
+                Reopened::StartedOver { last, .. } => {
+                    last.map_or_else(|| "anew".to_owned(), |last| last.file)
+                }
             }
         };
         assert_eq!(open("bin.000007", 100, "a"), "fine");

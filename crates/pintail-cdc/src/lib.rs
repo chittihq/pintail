@@ -2124,7 +2124,7 @@ async fn run_cdc_inner(
                             lineage::log_opened_by_name(&metadata, database_id, head.clone())?;
                         if let lineage::Reopened::StartedOver { why, last } = said {
                             let server = stream_called.as_deref();
-                            let last = last.as_deref();
+                            let last = last.as_ref();
                             if guard::history_is_gone(pool, server, applied, last).await? {
                                 other_log = Some(why);
                                 break;

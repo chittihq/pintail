@@ -605,8 +605,9 @@ async function stranger(subject: Subject, id: number, rows: number, origin: stri
  * goes on: each new transaction takes a number the mirror has already. That
  * looks like a server that gets what it lacked, and it never gets that.
  * `seen` is whether the mirror watches the numbers come back.
+ * `rotated` is whether its log has come to the same file names again.
  */
-const reset = (ctx: Context, seen: boolean) => pair(ctx, async (subject, primary, replica) => {
+const reset = (ctx: Context, seen: boolean, rotated = false) => pair(ctx, async (subject, primary, replica) => {
   await promote(replica)
   // Read before, so that the mirror knows the log it is in.
   await ctx.restart()
@@ -618,7 +619,12 @@ const reset = (ctx: Context, seen: boolean) => pair(ctx, async (subject, primary
   await statement(primary, 'RESET BINARY LOGS AND GTIDS')
   const write = async (from: number, count: number) => { for (let n = 0; n < count; n++) await statement(primary, `INSERT INTO ${subject.schema}.a_side VALUES(${20_000 + from + n},1,'after the reset')`) }
   // The mirror holds some 220 transactions: up to less, then past them.
-  if (seen) { await write(0, 100); await asks(subject); await write(100, 400) } else { await write(0, 500); await ctx.start() }
+  if (seen) { await write(0, 100); await asks(subject); await write(100, 400) } else {
+    await write(0, 500)
+    // Up to files of the names the mirror knows, begun at another time.
+    for (let n = 0; rotated && n < 6; n++) { await statement(primary, 'FLUSH BINARY LOGS'); await write(1_000 + n, 1) }
+    await ctx.start()
+  }
   const { message, confirm: name } = await asks(subject)
   const { faults } = await standsStill(subject, 20)
   await ctx.restart()
@@ -1360,6 +1366,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-any-host', area: 'operator', long: true, promise, run: anyHost },
   { slug: 'server-idle-rotation', area: 'operator', long: true, promise, run: idleRotation() },
   { slug: 'server-idle-rotation-mariadb', area: 'operator', long: true, promise, run: idleRotation('mariadb:11.4') },
+  { slug: 'server-reset-and-rotated', area: 'operator', long: true, promise, run: ctx => reset(ctx, false, true) },
   { slug: 'server-balanced-by-turns', area: 'operator', long: true, promise, run: balanced(2, false) },
   { slug: 'server-balanced-three-by-turns', area: 'operator', long: true, promise, run: balanced(3, false) },
   { slug: 'server-balanced-at-random', area: 'operator', long: true, promise, run: balanced(2, true) },

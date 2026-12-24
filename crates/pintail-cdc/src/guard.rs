@@ -926,8 +926,8 @@ pub(crate) fn doubt_by_log(
 }
 
 /// Whether the server called `server`, whose log was started over since this
-/// mirror read it - up to `last`, if it is back before that - means to have in its log what was applied from
-/// there. It does not where it was told that all of that is purged, as a
+/// mirror read it - up to `last`, if it is back before that - means to have in
+/// its log what was applied from there. It does not where it was told that all of that is purged, as a
 /// log is started over without losing its history.
 ///
 /// # Errors
@@ -937,10 +937,11 @@ pub(crate) async fn history_is_gone(
     pool: &Pool,
     server: Option<&str>,
     applied: &MysqlGtidSet,
-    last: Option<&str>,
+    last: Option<&LogHead>,
 ) -> Result<bool, CdcError> {
     let mut connection = pool.get_conn().await?;
-    if server_identity(&mut connection).await.called.as_deref() != server {
+    let asked = server_identity(&mut connection).await;
+    if asked.called.as_deref() != server {
         return Err(CdcError::Mysql(
             std::io::Error::other("another server answered than sends the log").into(),
         ));
@@ -964,13 +965,18 @@ pub(crate) async fn history_is_gone(
     let Some(last) = last else {
         return Ok(true);
     };
-    // A stream resumes some files back where the files are small.
-    Ok(!connection
-        .query::<mysql_async::Row, _>("SHOW BINARY LOGS")
+    // A stream resumes some files back where the files are small. The file is
+    // there then, and began when it did: a log that was started over comes to
+    // the same name again.
+    if !log_files(&mut connection)
         .await?
         .iter()
-        .filter_map(|row| row.get::<String, _>(0))
-        .any(|file| file.eq_ignore_ascii_case(last)))
+        .any(|(file, _)| file.eq_ignore_ascii_case(&last.file))
+    {
+        return Ok(true);
+    }
+    let opened = open_log(&connection, &asked, &last.file, 4).await?;
+    Ok(!opened.head.is_some_and(|head| head.is(last)))
 }
 
 /// A source that has passed the guard: every connection of its pool is one to
