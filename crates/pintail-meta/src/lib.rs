@@ -51,7 +51,9 @@ const CURRENT_SCHEMA_VERSION: u32 = 26;
 /// keeps its trailing zero bytes.
 /// 2: the copy itself reads its source in UTC and utf8mb4, whatever the
 /// server's own defaults are.
-pub const COPY_GENERATION: u32 = 2;
+/// 3: the copy goes from page to page of an ENUM or a SET key in the order the
+/// source has.
+pub const COPY_GENERATION: u32 = 3;
 
 /// Counts the commits this process's stores have made: see
 /// [`write_generation`].
@@ -2578,7 +2580,10 @@ impl MetaStore {
         transaction
             .execute(
                 "DELETE FROM snapshot_chunks WHERE db_id = ?1 AND table_name = ?2",
-                (database_id, table_name),
+                (
+                    database_id,
+                    stored_name(&transaction, database_id, table_name)?,
+                ),
             )
             .with_context(|| {
                 format!("failed to clear the chunk journal for {database_id}.{table_name}")

@@ -464,3 +464,29 @@ fn what_polling_keeps_of_a_table_follows_the_one_name_rule() {
         assert!(meta.poll_state("db", "report").unwrap().is_none());
     }
 }
+
+/// How far a copy came is forgotten when the table is copied anew, whatever
+/// letters it is asked for in, and not that of another table.
+#[test]
+fn a_new_copy_forgets_the_pages_of_the_row_its_name_means() {
+    for (setting, apart) in [("0", true), ("1", false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let meta = MetaStore::open(&directory.path().join("meta.db")).unwrap();
+        meta.upsert_database("db", "shop", b"unused", NOW).unwrap();
+        let probe = format!(r#"{{"variables":{{"lower_case_table_names":"{setting}"}}}}"#);
+        meta.update_database_probe("db", &probe, "cdc", NOW)
+            .unwrap();
+        for name in ["Report", "report"]
+            .into_iter()
+            .take(1 + usize::from(apart))
+        {
+            meta.upsert_snapshot_table("db", name, None, None).unwrap();
+            meta.start_snapshot_chunk("db", name, "0", None, None)
+                .unwrap();
+        }
+        meta.begin_table_resnapshot("db", "report").unwrap();
+        let pages = |name| meta.snapshot_chunks("db", name).unwrap().len();
+        assert_eq!(pages("Report"), usize::from(apart), "{setting}");
+        assert_eq!(pages("report"), 0, "{setting}");
+    }
+}

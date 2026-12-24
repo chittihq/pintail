@@ -40,9 +40,10 @@
 //! A fourth are rows a copy passed over. Before 0.1.9 a copy asked for the
 //! next page of a table with an ENUM or a SET in its key by the label's text,
 //! where the source sorts by its place in the declaration. The copy's journal
-//! says where its pages ended, and that such a release wrote it; a table is a
-//! candidate when a page ended on a label with another after it in the
-//! declaration that is not after it as text.
+//! says where its pages ended; a table such a release copied is a candidate
+//! when a page ended on a label with another after it in the declaration that
+//! is not after it as text. Which of its declarations it was copied under is
+//! not recorded, so any it has had counts.
 
 use std::path::Path;
 
@@ -66,6 +67,9 @@ const DECODED_RIGHT: u32 = 1;
 
 /// The copy generation from which a source is read in UTC and utf8mb4.
 const READ_RIGHT: u32 = 2;
+
+/// The copy generation from which a copy passes over no label of a key.
+const PAGED_IN_ORDER: u32 = 3;
 
 /// One decoding defect a column's declared type exposed it to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -292,6 +296,18 @@ pub(crate) fn suspect_tables(
         if !may_hold_wrong_values(&table) {
             continue;
         }
+        let probed = |probe: &mut Option<Option<ProbeReport>>| {
+            let report = probe.get_or_insert_with(|| {
+                let json = database.probe_json.as_deref();
+                json.and_then(|json| serde_json::from_str(json).ok())
+            });
+            report.as_ref().and_then(|report| {
+                let mut tables = report.tables.iter();
+                tables
+                    .find(|source| report.names().same(&source.name, &table.name))
+                    .map(|source| source.columns.clone())
+            })
+        };
         let directory = crate::snapshot::table_directory(&root, &table.name);
         let history = metadata.schema_history(&database.id, &table.name)?;
         let mut affected = unfilled_columns_read_as_null(&history, &directory);
@@ -304,24 +320,23 @@ pub(crate) fn suspect_tables(
                 Some(Vec::new())
             }
             Some(record) => serde_json::from_str::<Vec<SourceColumn>>(&record.columns_json).ok(),
-            None => probe
-                .get_or_insert_with(|| {
-                    database
-                        .probe_json
-                        .as_deref()
-                        .and_then(|json| serde_json::from_str(json).ok())
-                })
-                .as_ref()
-                .and_then(|report| {
-                    report
-                        .tables
-                        .iter()
-                        .find(|source| report.names().same(&source.name, &table.name))
-                        .map(|source| source.columns.clone())
-                }),
+            None => probed(&mut probe),
         };
         let columns = columns.unwrap_or_default();
-        affected.extend(labels_passed_over(metadata, &table, &history)?);
+        if table.copy_generation < PAGED_IN_ORDER {
+            // The status page asks this on every refresh: only what names such
+            // a type is decoded.
+            let mut declared = history
+                .iter()
+                .map(|record| record.columns_json.as_str())
+                .filter(|json| json.contains("\"enum\"") || json.contains("\"set\""))
+                .filter_map(|json| serde_json::from_str::<Vec<SourceColumn>>(json).ok())
+                .collect::<Vec<_>>();
+            if history.is_empty() {
+                declared.extend(probed(&mut probe));
+            }
+            affected.extend(labels_passed_over(metadata, &table, &declared)?);
+        }
         affected.extend(columns_copied_in(&recorded, &columns));
         let streamed = columns
             .into_iter()
@@ -353,29 +368,20 @@ pub(crate) fn suspect_tables(
 }
 
 /// The ENUM and SET columns of the table's key under which its copy can have
-/// passed rows over.
+/// passed rows over, under any of the declarations it has had.
 fn labels_passed_over(
     metadata: &MetaStore,
     table: &TableRecord,
-    history: &[pintail_meta::SchemaHistoryRecord],
+    declared: &[Vec<SourceColumn>],
 ) -> anyhow::Result<Vec<AffectedColumn>> {
-    // The declaration it was copied under. The status page asks this on every
-    // refresh: the journal is read for the few tables that can be meant.
-    let Some(first) = history.first().filter(|first| {
-        first.columns_json.contains("\"enum\"") || first.columns_json.contains("\"set\"")
-    }) else {
-        return Ok(Vec::new());
-    };
     let key = table.primary_key_json.as_deref();
-    let key = key.and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
-    let columns = serde_json::from_str::<Vec<SourceColumn>>(&first.columns_json).ok();
-    let (Some(key), Some(columns)) = (key, columns) else {
+    let Some(key) = key.and_then(|json| serde_json::from_str::<Vec<String>>(json).ok()) else {
         return Ok(Vec::new());
     };
-    let labelled = key
+    let labelled = declared
         .iter()
-        .enumerate()
-        .filter_map(|(at, name)| {
+        .flat_map(|columns| key.iter().enumerate().map(move |key| (columns, key)))
+        .filter_map(|(columns, (at, name))| {
             let mut columns = columns.iter();
             let column = columns.find(|column| column.name.eq_ignore_ascii_case(name))?;
             let kind = column.mysql_data_type.to_ascii_lowercase();
@@ -400,7 +406,7 @@ fn labels_passed_over(
         .filter_map(|chunk| chunk.hi_key_json.as_deref())
         .filter_map(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok())
         .collect::<Vec<_>>();
-    let passed = |at: usize, kind: &str, labels: &[String]| {
+    let passed = |at: usize, column: &SourceColumn, kind: &str, labels: &[String]| {
         ends.iter().any(|end| {
             // With its number beside it the copy went by that.
             let label = end.get(at).filter(|value| value.get("number").is_none());
@@ -410,24 +416,31 @@ fn labels_passed_over(
                     // Members with one another sort by no text.
                     return labels.len() > 1;
                 }
+                let collation = column.collation.as_deref();
                 labels
                     .iter()
                     .position(|declared| hex(declared) == label)
                     .is_some_and(|at| {
                         let (label, after) = (&labels[at], &labels[at + 1..]);
-                        after.iter().any(|later| !surely_after(later, label))
+                        after
+                            .iter()
+                            .any(|later| !surely_after(later, label, collation))
                     })
             })
         })
     };
-    Ok(labelled
-        .iter()
-        .filter(|(at, _, kind, labels)| passed(*at, kind, labels))
-        .map(|(_, column, ..)| AffectedColumn {
-            name: column.name.clone(),
-            defect: ValueDefect::RowsPassedOver,
-        })
-        .collect())
+    let mut affected = Vec::<AffectedColumn>::new();
+    for (at, column, kind, labels) in &labelled {
+        if affected.iter().all(|other| other.name != column.name)
+            && passed(*at, column, kind, labels)
+        {
+            affected.push(AffectedColumn {
+                name: column.name.clone(),
+                defect: ValueDefect::RowsPassedOver,
+            });
+        }
+    }
+    Ok(affected)
 }
 
 /// Text as the copy's journal has it.
@@ -439,22 +452,40 @@ fn hex(text: &str) -> String {
     })
 }
 
-/// Whether `label` sorts after `other` as text, whatever the collation: it
-/// goes on where the other ends, or has the greater letter or digit in the
-/// first place where they differ.
-fn surely_after(label: &str, other: &str) -> bool {
-    let mut others = other.chars();
-    for one in label.chars() {
-        let Some(two) = others.next() else {
-            return true;
+/// Whether `label` sorts after `other` as text: it goes on where the other
+/// ends, or has the greater letter or digit in the first place where they
+/// differ. A binary collation has the capital letters before all others, and
+/// where none is known both orders have to say so.
+fn surely_after(label: &str, other: &str, collation: Option<&str>) -> bool {
+    let after = |binary: bool| {
+        let same = |one: char, two: char| {
+            if binary {
+                one == two
+            } else {
+                one.eq_ignore_ascii_case(&two)
+            }
         };
-        if !one.eq_ignore_ascii_case(&two) {
-            return one.is_ascii_alphanumeric()
-                && two.is_ascii_alphanumeric()
-                && one.to_ascii_lowercase() > two.to_ascii_lowercase();
+        let mut others = other.chars();
+        for one in label.chars() {
+            let Some(two) = others.next() else {
+                return true;
+            };
+            if !same(one, two) {
+                return one.is_ascii_alphanumeric()
+                    && two.is_ascii_alphanumeric()
+                    && if binary {
+                        one > two
+                    } else {
+                        one.to_ascii_lowercase() > two.to_ascii_lowercase()
+                    };
+            }
         }
+        false
+    };
+    match collation.map(str::to_ascii_lowercase) {
+        Some(name) => after(name == "binary" || name.ends_with("_bin")),
+        None => after(true) && after(false),
     }
-    false
 }
 
 fn mentions_affected_type(columns_json: &str) -> bool {
@@ -740,6 +771,58 @@ mod tests {
                 .unwrap();
         }
 
+        fn open_metadata(&self) -> MetaStore {
+            MetaStore::open(&self.directory.path().join("pintail-meta.db")).unwrap()
+        }
+
+        /// The journal of a copy whose pages ended on these labels of `k`,
+        /// the last of them not full, and its end.
+        fn copied_in_pages(&self, table: &str, ends: &[&str], number: bool) {
+            self.metadata
+                .upsert_snapshot_table(DB, table, Some(r#"["k","id"]"#), None)
+                .unwrap();
+            for (at, end) in ends.iter().enumerate() {
+                let mut metadata = self.open_metadata();
+                let chunk = format!("chunk-{at:020}");
+                let number = if number { r#","number":1"# } else { "" };
+                let end = format!(r#"[{{"bytes_hex":"{}"{number}}},{{"int":7}}]"#, hex(end));
+                metadata
+                    .start_snapshot_chunk(DB, table, &chunk, None, Some(&end))
+                    .unwrap();
+                metadata
+                    .complete_snapshot_chunk(DB, table, &chunk, u64::from(at + 1 < ends.len()) + 1)
+                    .unwrap();
+            }
+            self.metadata.complete_snapshot_table(DB, table).unwrap();
+        }
+
+        fn copied_by_an_older_binary(&self, table: &str) {
+            let path = self.directory.path().join("pintail-meta.db");
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .execute(
+                    "UPDATE tables SET copy_generation = 2 WHERE db_id = ?1 AND name = ?2",
+                    (DB, table),
+                )
+                .unwrap();
+        }
+
+        /// A table whose schema was recorded by no binary, only probed.
+        fn forget_history(&self, table: &str, columns: &[SourceColumn]) {
+            let path = self.directory.path().join("pintail-meta.db");
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .execute("DELETE FROM schema_history WHERE table_name = ?1", [table])
+                .unwrap();
+            let mut report = crate::supervisor::baskets("CASCADE");
+            table.clone_into(&mut report.tables[0].name);
+            report.tables[0].columns = columns.to_vec();
+            let report = serde_json::to_string(&report).unwrap();
+            self.metadata
+                .update_database_probe(DB, &report, "cdc", "2026-10-04T00:00:00Z")
+                .unwrap();
+        }
+
         fn open(&self, table: &str) -> TableStore {
             let schema =
                 TableSchema::new(1, vec![Column::new(1, "id", DataType::UInt64, false)]).unwrap();
@@ -841,61 +924,110 @@ mod tests {
     #[test]
     fn tables_whose_copy_passed_labels_over_are_advised() {
         let fixture = Fixture::new();
-        let open = || MetaStore::open(&fixture.directory.path().join("pintail-meta.db")).unwrap();
         let ordered = "enum('draft','open','shut')";
         let unordered = "enum('open','draft','shut')";
-        for (name, declared, ends, number) in [
+        for (name, declared, collation, ends, number) in [
             (
                 "alphabetical",
                 ordered,
+                "utf8mb4_0900_ai_ci",
                 vec!["draft", "open", "shut"],
                 false,
             ),
-            ("one_page", unordered, vec!["shut"], false),
-            ("ends_late", unordered, vec!["shut", "shut"], false),
-            ("lacking", unordered, vec!["open", "shut"], false),
-            ("by_number", unordered, vec!["open", "shut"], true),
-            ("members", "set('a','b')", vec!["a", "a,b"], false),
-            ("other_signs", "enum('a_b','ab')", vec!["a_b", "ab"], false),
+            ("one_page", unordered, "", vec!["shut"], false),
+            ("ends_late", unordered, "", vec!["shut", "shut"], false),
+            ("lacking", unordered, "", vec!["open", "shut"], false),
+            ("by_number", unordered, "", vec!["open", "shut"], true),
+            ("members", "set('a','b')", "", vec!["a", "a,b"], false),
+            (
+                "other_signs",
+                "enum('a_b','ab')",
+                "",
+                vec!["a_b", "ab"],
+                false,
+            ),
+            (
+                "capitals",
+                "enum('open','Shut')",
+                "utf8mb4_general_ci",
+                vec!["open", "Shut"],
+                false,
+            ),
+            (
+                "capitals_first",
+                "enum('open','Shut')",
+                "utf8mb4_0900_bin",
+                vec!["open", "Shut"],
+                false,
+            ),
         ] {
             let kind = &declared[..declared.find('(').unwrap()];
-            fixture.copy(
-                name,
-                &[
-                    column(1, "id", "bigint", "bigint"),
-                    column(2, "k", kind, declared),
-                ],
-            );
-            fixture
-                .metadata
-                .upsert_snapshot_table(DB, name, Some(r#"["k","id"]"#), None)
-                .unwrap();
-            for (at, end) in ends.iter().enumerate() {
-                let mut metadata = open();
-                let chunk = format!("chunk-{at:020}");
-                let number = if number { r#","number":1"# } else { "" };
-                let end = format!(r#"[{{"bytes_hex":"{}"{number}}},{{"int":7}}]"#, hex(end));
-                metadata
-                    .start_snapshot_chunk(DB, name, &chunk, None, Some(&end))
-                    .unwrap();
-                metadata
-                    .complete_snapshot_chunk(DB, name, &chunk, u64::from(at + 1 < ends.len()) + 1)
-                    .unwrap();
-            }
-            fixture.metadata.complete_snapshot_table(DB, name).unwrap();
+            let mut k = column(2, "k", kind, declared);
+            k.collation = (!collation.is_empty()).then(|| collation.to_owned());
+            fixture.copy(name, &[column(1, "id", "bigint", "bigint"), k]);
+            fixture.copied_in_pages(name, &ends, number);
+            fixture.copied_by_an_older_binary(name);
         }
         let suspects = fixture.suspects();
         let named = suspects
             .iter()
             .map(|suspect| suspect.table.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(named, ["lacking", "members", "other_signs"]);
+        assert_eq!(
+            named,
+            ["capitals_first", "lacking", "members", "other_signs"]
+        );
         assert_eq!(suspects[0].advice().reason, "copy_passed_rows_over");
         assert!(suspects[0].warning().contains("older than 0.1.9"));
         assert_eq!(
             warn_at_startup(fixture.directory.path(), &fixture.metadata),
-            3
+            4
         );
+    }
+
+    /// The key's declaration may have changed before an older binary copied
+    /// the table again, or since; a table without a recorded history has its
+    /// probe. Whatever it was, a copy by this binary ends the advice, also of
+    /// a key that is no list of labels any more and has no numbers to show.
+    #[test]
+    fn a_copy_that_passed_labels_over_is_advised_until_the_next_one() {
+        let labels = "enum('open','draft')";
+        let text = "varchar(20)";
+        for declared in [&[labels, text][..], &[labels], &[text, labels], &[]] {
+            let fixture = Fixture::new();
+            let columns = |k: &str| {
+                let kind = &k[..k.find('(').unwrap()];
+                vec![column(1, "id", "bigint", "bigint"), column(2, "k", kind, k)]
+            };
+            fixture.copy("jobs", &columns(declared.first().unwrap_or(&labels)));
+            let recorded = |version: usize, k: &str| {
+                fixture
+                    .open_metadata()
+                    .record_schema_history(
+                        DB,
+                        "jobs",
+                        u32::try_from(version).unwrap(),
+                        None,
+                        &serde_json::to_string(&columns(k)).unwrap(),
+                        "2026-10-04T00:00:00Z",
+                    )
+                    .unwrap();
+            };
+            for (at, k) in declared.iter().enumerate().skip(1) {
+                recorded(at + 1, k);
+            }
+            if declared.is_empty() {
+                fixture.forget_history("jobs", &columns(labels));
+            }
+            fixture.copied_in_pages("jobs", &["open", "open"], false);
+            fixture.copied_by_an_older_binary("jobs");
+            assert_eq!(fixture.suspects().len(), 1, "{declared:?}");
+
+            let numbered = declared.last() != Some(&text);
+            fixture.metadata.begin_table_resnapshot(DB, "jobs").unwrap();
+            fixture.copied_in_pages("jobs", &["open", "open"], numbered);
+            assert!(fixture.suspects().is_empty(), "{declared:?}");
+        }
     }
 
     /// The source is asked once after the upgrade. A table this binary
