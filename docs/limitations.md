@@ -1374,7 +1374,7 @@ but may be wrong.
   not look: by a server that was restored with its binary logs and then wrote
   past the mirror's position, or by a replica of a server that was reset.
 - A mirror that was last run by a release before 0.1.9, or restored from a
-  backup, has no record of its server. By file and offset, or while
+  backup made by one, has no record of its server. By file and offset, or while
   it is polled, the first server that answers is taken for the one.
 - Transactions of a replica that is read for a while count as the mirror's
   history once one of them changed the mirrored database. Going back to a

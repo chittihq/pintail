@@ -133,6 +133,11 @@ struct ControlPlane {
     database: ControlDatabase,
     tables: Vec<ControlTable>,
     checkpoint: Option<ControlCheckpoint>,
+    /// What the server the rows came from calls itself: a restored database
+    /// asks before it goes on with another. Absent in a backup made by a
+    /// release before 0.1.9.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_server: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -934,6 +939,9 @@ fn control_plane(
             binlog_file: checkpoint.binlog_file.clone(),
             binlog_pos: checkpoint.binlog_pos,
         }),
+        source_server: metadata
+            .source_server(&database.id)
+            .map_err(ApiError::internal)?,
     })
 }
 
@@ -991,6 +999,9 @@ fn register_restore(
         now: &Utc::now().to_rfc3339(),
         workspace_id: Some(workspace_id),
     })?;
+    if let Some(server) = &control.source_server {
+        metadata.set_source_server(database_id, server)?;
+    }
     Ok(())
 }
 
@@ -1331,6 +1342,44 @@ mod segment_check_tests {
             })
             .expect("configuration");
         state
+    }
+
+    /// A restored database asks before it goes on with another server than
+    /// the one its rows came from.
+    #[test]
+    fn a_backup_carries_the_name_of_the_source() {
+        let data = tempfile::tempdir().expect("data directory");
+        let state = configured(data.path(), "http://127.0.0.1:1");
+        let metadata = state.metadata().expect("metadata");
+        metadata
+            .create_workspace("workspace", "stock", "stock", "2026-12-24T00:00:00Z")
+            .expect("a workspace");
+        for server in [None, Some("mariadb-0:3306/1")] {
+            if let Some(server) = server {
+                metadata
+                    .set_source_server(DATABASE, server)
+                    .expect("its server");
+            }
+            let database = metadata.database(DATABASE).expect("read").expect("there");
+            let tables = metadata.tables(DATABASE).expect("tables");
+            let control = control_plane(&metadata, &database, &tables, None);
+            let manifest = serde_json::to_string(&control.expect("control plane")).expect("json");
+            // A manifest from before 0.1.9 has no such entry.
+            assert_eq!(manifest.contains("source_server"), server.is_some());
+            let control = serde_json::from_str(&manifest).expect("read");
+            let restored = format!("restored-{}", server.is_some());
+            register_restore(
+                &metadata,
+                &restored,
+                &restored,
+                "workspace",
+                &control,
+                "2026-12-24T00:00:00Z",
+            )
+            .expect("restored");
+            let of = metadata.source_server(&restored).expect("read");
+            assert_eq!(of.as_deref(), server);
+        }
     }
 
     /// The process holds the table's lock from the first check of its
