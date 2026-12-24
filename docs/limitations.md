@@ -1390,14 +1390,29 @@ but may be wrong.
   would have to copy from a database that has no tables. A forced snapshot
   that names the server the status shows (`{"force": true, "server": "..."}`)
   copies everything from it. An empty database is taken over by a reset alone.
-- Without GTIDs, and while a database is polled, a server is known by its UUID,
-  or, where it has none, as every MariaDB, by its host name, port, and
-  `server_id`. So the mirror also asks after a failover to a complete replica,
-  and when a server without a UUID moves to another host; by file and offset
-  that goes unasked while its log still has the mirror's position.
+- Without GTIDs a server is known by its UUID, or, where it has none, as every
+  MariaDB, by its host name, port, and `server_id`. By file and offset the
+  mirror therefore asks after a failover to a complete replica. A server
+  without a UUID that moves to another host is recognised by its log, where
+  that still has the mirror's position.
 - A different server is not noticed where all of those are the same and, by
-  file and offset, the mirror's position is purged there. While a database is
-  polled, neither is a server that was restored or reset under its old name.
+  file and offset, the mirror's position is purged there.
+- A polled database takes a server with a new name for a replica of the same
+  data only by GTIDs. Without them it asks once for each name, and an operator
+  answers that it has the same data or has everything copied from it. A MariaDB
+  container has a new host name each time it is made, so it is asked about each
+  time, unless the operator chose that any host name may answer. After that
+  choice another MariaDB with the same port and `server_id` behind the address
+  is not noticed; both have the same defaults everywhere.
+- Servers a polled database knows may lag behind each other, and each poll
+  shows the one it met: rows can go back to an older state for a while. One
+  that was restored or reset under its old name is noticed only with GTIDs.
+- Behind a proxy that leads queries to one server and binary logs to another
+  the mirror reads no log and reports the two servers as an error.
+- A former primary that comes back as a replica is waited for while its
+  replication status lists what it received. A replica that forgot that list,
+  as after a restart with `relay_log_recovery`, is taken for one that gave the
+  numbers out again, and an operator is asked.
 - By file and offset, a log that was started over with `RESET BINARY LOGS`
   cannot be told from another server's, and leads to the same question.
 - A server that has executed every transaction the mirror holds is taken to
@@ -1408,6 +1423,8 @@ but may be wrong.
 - A mirror that was last run by a release before 0.1.9, or restored from a
   backup made by one, has no record of its server. By file and offset, or while
   it is polled, the first server that answers is taken for the one.
+- By file and offset, releases before 0.1.9 could lose rows after the source
+  had restarted. An upgrade does not bring them back: a forced snapshot does.
 - Transactions of a replica that is read for a while count as the mirror's
   history once one of them changed the mirrored database. Going back to a
   primary that never got them then makes the mirror wait for them, and ask in
