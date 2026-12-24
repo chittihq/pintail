@@ -818,6 +818,51 @@ async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
     assert_eq!(shapes(beside.expect("probe")), expected);
 }
 
+/// A server that needs longer than it is given says so, and gets longer the
+/// next time: whoever waits for it asks for the same again, and would never
+/// come past it otherwise. Nothing is left running there meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_source_that_is_slow_to_say_what_its_tables_are_gets_the_time() {
+    let columns = (0..60).fold(String::new(), |mut list, n| {
+        write!(list, "c{n} INT, ").expect("write to a string");
+        list
+    });
+    let tables = (0..150).fold(String::new(), |mut sql, n| {
+        write!(sql, "CREATE TABLE wide_{n} ({columns} id INT PRIMARY KEY);").expect("a string");
+        sql
+    });
+    for (image, client) in [("mysql:8.4", "mysql"), ("mariadb:11", "mariadb")] {
+        let arguments = [
+            "--server-id=313",
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+        ];
+        let source =
+            MysqlContainer::start_variant(&format!("slow-{client}"), image, client, &arguments)
+                .unwrap_or_else(|error| panic!("{error}"));
+        let line = "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1);";
+        let mirror = Mirror::on(source, line).await;
+        mirror.source(&format!("SET sql_log_bin = 0; {tables}"));
+        pintail_probe::give_shapes("app", std::time::Duration::from_millis(1));
+        mirror.source("ALTER TABLE line ADD INDEX again (id);");
+        let mut cut_off = 0;
+        while let Err(error) = mirror.try_cycle().await {
+            let said = error.to_string();
+            assert!(said.contains("was still at it"), "{image}: {said}");
+            cut_off += 1;
+            assert!(cut_off < 12, "{image}: {said}");
+        }
+        assert!(cut_off > 0, "{image} was not slow");
+        mirror.assert_exact("line");
+        let running = mirror.source(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+             WHERE USER = 'pintail' AND INFO LIKE '%information_schema%';",
+        );
+        assert_eq!(running.trim(), "0", "{image}");
+    }
+}
+
 /// A source without a binary log has no position, and neither has one for an
 /// account that may not ask. Both say so, and are copied.
 #[tokio::test(flavor = "multi_thread")]

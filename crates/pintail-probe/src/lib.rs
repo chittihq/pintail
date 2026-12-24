@@ -13,7 +13,14 @@
 )]
 mod migration;
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use mysql_async::{Conn, Pool, prelude::Queryable};
 use pintail_types::{Column, DataType, KeyMode, SchemaError, TableNames, TableSchema};
@@ -838,7 +845,7 @@ pub async fn probe_with(
     database: &str,
     counts: RowCounts,
 ) -> Result<ProbeReport, ProbeError> {
-    probe_but(pool, database, counts, Vec::new()).await
+    probe_but(pool, database, counts, Vec::new(), None).await
 }
 
 /// [`probe_with`], but for the columns and keys of the tables `known`: those
@@ -849,17 +856,27 @@ async fn probe_but(
     database: &str,
     counts: RowCounts,
     known: Vec<SourceTable>,
+    pace: Option<&Pace>,
 ) -> Result<ProbeReport, ProbeError> {
+    let heard = || {
+        if let Some(pace) = pace {
+            pace.heard();
+        }
+    };
     if database.is_empty() {
         return Err(ProbeError::InvalidMetadata(
             "database name cannot be empty".to_owned(),
         ));
     }
     let mut connection = connect(pool).await?;
+    if let Some(pace) = pace {
+        end_statements_after(&mut connection, pace.limit).await?;
+    }
     let (version, version_comment, time_zone): (String, String, Option<String>) = connection
         .query_first("SELECT @@version, @@version_comment, @@global.time_zone")
         .await?
         .ok_or_else(|| ProbeError::InvalidMetadata("server identity query was empty".to_owned()))?;
+    heard();
     let flavor = if version.to_ascii_lowercase().contains("mariadb")
         || version_comment.to_ascii_lowercase().contains("mariadb")
     {
@@ -897,6 +914,7 @@ async fn probe_but(
             (database,),
         )
         .await?;
+    heard();
     // A counting probe's cost scales with table count, not schema size: each
     // table below issues its own column, index, foreign-key and key-usage
     // queries, as near as can be to its count. A measured 82-table source
@@ -927,7 +945,9 @@ async fn probe_but(
     };
     let mut catalogue = match counts {
         RowCounts::Exact => None,
-        RowCounts::Estimated => Some(read_catalogue(&mut connection, database, &shapes_of).await?),
+        RowCounts::Estimated => {
+            Some(read_catalogue(&mut connection, database, &shapes_of, pace).await?)
+        }
     };
     let mut counting_spent = std::time::Duration::ZERO;
     let mut tables = Vec::with_capacity(raw_tables.len());
@@ -1047,14 +1067,104 @@ async fn probe_but(
     })
 }
 
-/// How long a source may take to say what its tables look like. Long enough
-/// for thousands of tables on a server that opens each for it: a probe that a
-/// stream waits for is made again when it is cut off.
-const SHAPES_WITHIN: std::time::Duration = std::time::Duration::from_mins(2);
+/// How long a source may work on one statement about its tables' shapes, at
+/// first. Enough for thousands of tables on a server that opens each for it.
+const SHAPES_WITHIN: Duration = Duration::from_mins(2);
+
+/// And at most, once it has shown that it needs more.
+const SHAPES_WITHIN_AT_MOST: Duration = Duration::from_hours(2);
+
+/// How long after its own limit a server may be to say that it reached it.
+const LIMIT_REPORTED_WITHIN: Duration = Duration::from_secs(5);
+
+/// The limit by database, where the first one was too short.
+static LONGER: LazyLock<Mutex<BTreeMap<String, Duration>>> = LazyLock::new(Mutex::default);
+
+fn longer() -> MutexGuard<'static, BTreeMap<String, Duration>> {
+    LONGER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sets how long [`probe_shapes`] gives a statement about `database`.
+#[doc(hidden)]
+pub fn give_shapes(database: &str, limit: Duration) {
+    longer().insert(database.to_owned(), limit);
+}
+
+/// What tells a source that is slow from one that is silent: the server ends
+/// each statement at `limit` and says so. One that says nothing for longer than
+/// that has not got the statement, or its answer does not get here.
+struct Pace {
+    limit: Duration,
+    answers: AtomicUsize,
+}
+
+impl Pace {
+    fn of(limit: Duration) -> Self {
+        Self {
+            limit,
+            answers: AtomicUsize::new(0),
+        }
+    }
+
+    fn heard(&self) {
+        self.answers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What `asked` comes to, or `None` once the source has been silent.
+    async fn keeps<T>(&self, asked: impl Future<Output = T>) -> Option<T> {
+        let mut asked = std::pin::pin!(asked);
+        loop {
+            let before = self.answers.load(Ordering::Relaxed);
+            let silence = self.limit.saturating_add(LIMIT_REPORTED_WITHIN);
+            if let Ok(answer) = tokio::time::timeout(silence, &mut asked).await {
+                return Some(answer);
+            }
+            if self.answers.load(Ordering::Relaxed) == before {
+                return None;
+            }
+        }
+    }
+}
+
+/// Has the server end each statement of this session after `limit`, so that
+/// none runs on there for nobody. The two servers call it by other names, and
+/// neither reads the other's: `MySQL` runs the text of the first comment, and
+/// `MariaDB` that of the second. The pool restores what was set.
+async fn end_statements_after(
+    connection: &mut Conn,
+    limit: Duration,
+) -> Result<(), mysql_async::Error> {
+    let set = format!(
+        "SET /*!50708 max_execution_time = {}, */ /*M!100101 max_statement_time = {}, */ \
+         sql_mode = @@sql_mode",
+        limit.as_millis(),
+        limit.as_secs_f64(),
+    );
+    match connection.query_drop(set).await {
+        // It goes without then, and the silence is all that counts.
+        Err(error) if is_an_answer(&error) => Ok(()),
+        set => set,
+    }
+}
+
+/// Whether the server ended a statement at its limit: 3024 is `MySQL`'s way to
+/// say it, and 1969 `MariaDB`'s.
+fn out_of_time(error: &ProbeError) -> bool {
+    matches!(error, ProbeError::Mysql(mysql_async::Error::Server(said)) if matches!(said.code, 1969 | 3024))
+}
+
+fn not_in_time(why: String) -> ProbeError {
+    let error = std::io::Error::new(std::io::ErrorKind::TimedOut, why);
+    ProbeError::Mysql(error.into())
+}
 
 /// Probes one database without counting rows, for whoever cannot go on before
 /// the source has answered. One that takes the connection and then says
 /// nothing would hold them there for good.
+///
+/// A source that is only slow has to come through, however long it takes: it
+/// is asked again by whoever was cut off, for the same. So each time that the
+/// server says it was still at it, it is given four times as long the next.
 ///
 /// The columns and keys of the tables `known` are taken as they are given.
 /// They cost the source the most to say, by the number of all columns.
@@ -1067,14 +1177,23 @@ pub async fn probe_shapes(
     database: &str,
     known: Vec<SourceTable>,
 ) -> Result<ProbeReport, ProbeError> {
-    let asked = probe_but(pool, database, RowCounts::Estimated, known);
-    tokio::time::timeout(SHAPES_WITHIN, asked)
-        .await
-        .unwrap_or_else(|_| {
-            let why = "the source did not say in time what its tables look like";
-            let error = std::io::Error::new(std::io::ErrorKind::TimedOut, why);
-            Err(ProbeError::Mysql(error.into()))
-        })
+    let limit = longer().get(database).copied().unwrap_or(SHAPES_WITHIN);
+    let pace = Pace::of(limit);
+    let asked = probe_but(pool, database, RowCounts::Estimated, known, Some(&pace));
+    match pace.keeps(asked).await {
+        None => Err(not_in_time(
+            "the source did not say in time what its tables look like".to_owned(),
+        )),
+        Some(Err(error)) if out_of_time(&error) => {
+            let next = limit.saturating_mul(4).min(SHAPES_WITHIN_AT_MOST);
+            give_shapes(database, next);
+            Err(not_in_time(format!(
+                "the source was still at it after {limit:?} when asked what its tables look \
+                 like; it is given {next:?} the next time"
+            )))
+        }
+        Some(answer) => answer,
+    }
 }
 
 /// When each table of a database was created, as the source tells it. A
@@ -1162,7 +1281,7 @@ async fn probe_table(
     rows_are_exact: bool,
     flavor: SourceFlavor,
 ) -> Result<Option<SourceTable>, ProbeError> {
-    let raw = read_catalogue(connection, database, &Shapes::One(&table))
+    let raw = read_catalogue(connection, database, &Shapes::One(&table), None)
         .await?
         .remove(&table)
         .unwrap_or_default();
@@ -1197,6 +1316,7 @@ async fn read_catalogue(
     connection: &mut mysql_async::Conn,
     database: &str,
     shapes: &Shapes<'_>,
+    pace: Option<&Pace>,
 ) -> Result<BTreeMap<String, RawTable>, ProbeError> {
     type IndexRow = (String, String, u8, u32, Option<String>, Option<u64>);
     type RuleRow = (
@@ -1207,6 +1327,11 @@ async fn read_catalogue(
         Option<String>,
         Option<String>,
     );
+    let heard = || {
+        if let Some(pace) = pace {
+            pace.heard();
+        }
+    };
     // Which tables the columns and keys are read of, and the foreign keys.
     let one_of = |count: usize| match count {
         0 => "AND 1 = 0".to_owned(),
@@ -1239,6 +1364,7 @@ async fn read_catalogue(
             values(&asked),
         )
         .await?;
+    heard();
     for (table, column) in raw_columns(columns)? {
         tables.entry(table).or_default().columns.push(column);
     }
@@ -1254,6 +1380,7 @@ async fn read_catalogue(
             values(&asked),
         )
         .await?;
+    heard();
     for (table, name, non_unique, sequence, column, prefix_length) in indexes {
         if let Some(column) = column {
             tables
@@ -1281,6 +1408,7 @@ async fn read_catalogue(
             parameters(),
         )
         .await?;
+    heard();
     for (table, name, delete_rule, update_rule, unique, referenced) in rules {
         tables.entry(table).or_default().cascade_rules.push((
             name,
@@ -1302,6 +1430,7 @@ async fn read_catalogue(
             parameters(),
         )
         .await?;
+    heard();
     for (table, constraint, column, referenced) in members {
         tables
             .entry(table)
@@ -2173,6 +2302,26 @@ fn widening_compatible(
 
 #[cfg(test)]
 mod tests {
+    /// Six answers in nine minutes are from a source that is slow. One that
+    /// stops answering is not waited for.
+    #[tokio::test(start_paused = true)]
+    async fn a_source_is_silent_once_it_owes_an_answer_for_too_long() {
+        use super::{Duration, Pace};
+        for (then, comes) in [(90, true), (600, false)] {
+            let pace = Pace::of(Duration::from_mins(2));
+            let asked = async {
+                for _ in 0..6 {
+                    tokio::time::sleep(Duration::from_secs(90)).await;
+                    pace.heard();
+                }
+                tokio::time::sleep(Duration::from_secs(then)).await;
+            };
+            let began = tokio::time::Instant::now();
+            assert_eq!(pace.keeps(asked).await.is_some(), comes);
+            assert!(began.elapsed() < Duration::from_mins(15));
+        }
+    }
+
     use super::{
         COUNT_BUDGET, COUNT_TOTAL_BUDGET, KILL_BUDGET, RawColumn, RawIndexPart, RecommendedMode,
         SourceColumn, SourceFlavor, SourceKey, SourceTable, choose_key, derive_capabilities,
