@@ -702,6 +702,37 @@ mod tests {
             .count()
     }
 
+    /// A look at the source that finds nothing new leaves every cached plan:
+    /// readers go by the signature. One that finds something does not.
+    #[test]
+    fn a_probe_that_finds_nothing_new_has_no_reader_look_again() {
+        let node = live();
+        node.store(&node.probe(ALL));
+        let signature = || node.metadata.replica_signature("db").expect("signature");
+        let before = signature();
+        let read = || node.metadata.database("db").expect("read").expect("row");
+        let json = read().probe_json;
+        node.store(&node.probe(ALL));
+        assert_ne!(read().probe_json, json, "when it was read is kept");
+        assert_eq!(signature(), before);
+        let mut found = report(ALL);
+        found.tables[0].estimated_rows = Some(7);
+        node.store(&node.begun().found(found));
+        assert_ne!(signature(), before);
+        // With what stands behind the note, too.
+        node.store(&node.probe(ALL));
+        assert_eq!(signature(), before);
+        node.metadata
+            .mark_table_orphaned("db", "gone", "DROP TABLE", NOW)
+            .expect("retire");
+        let retired = signature();
+        node.store(&node.probe(ALL));
+        let here_again = signature();
+        assert_ne!(here_again, retired);
+        node.store(&node.probe(ALL));
+        assert_eq!(signature(), here_again);
+    }
+
     #[test]
     fn a_probe_beside_the_stream_keeps_no_table_whose_drop_is_read() {
         let read = |metadata: &MetaStore, _| read_the_drop(metadata, "dropped");

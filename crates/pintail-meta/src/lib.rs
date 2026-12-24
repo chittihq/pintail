@@ -483,6 +483,19 @@ pub(crate) const NAMED: &str = "name = ?2 COLLATE NOCASE AND (name = ?2 OR COALE
        THEN json_extract(probe_json, '$.variables.lower_case_table_names') END \
      FROM databases WHERE id = ?1), '') != '0')";
 
+/// A stored probe around the note of when it was read, which `pintail-cdc`
+/// keeps behind the report: each later look at the source moves that, whether
+/// it found anything new or not. Inside a string of the report its quotes
+/// would be escaped.
+fn without_when_it_was_read(probe: &[u8]) -> (&[u8], &[u8]) {
+    const NOTE: &[u8] = b",\"read\":{\"process\":\"";
+    let Some(at) = probe.windows(NOTE.len()).rposition(|part| part == NOTE) else {
+        return (probe, &[]);
+    };
+    let end = probe[at..].iter().position(|byte| *byte == b'}');
+    (&probe[..at], end.map_or(&[], |end| &probe[at + end + 1..]))
+}
+
 /// The name of the row that `name` means (see [`NAMED`]), its own spelling
 /// first, or `name` itself where there is none. What is kept beside a row
 /// refers to it by this.
@@ -972,6 +985,11 @@ impl MetaStore {
                         ValueRef::Null => feed(b"\x00"),
                         ValueRef::Integer(value) => feed(&value.to_le_bytes()),
                         ValueRef::Real(value) => feed(&value.to_bits().to_le_bytes()),
+                        ValueRef::Text(text) if name == "probe_json" => {
+                            let (report, rest) = without_when_it_was_read(text);
+                            feed(report);
+                            feed(rest);
+                        }
                         ValueRef::Text(text) => feed(text),
                         ValueRef::Blob(blob) => feed(blob),
                     }
