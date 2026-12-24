@@ -284,6 +284,36 @@ async function advised(ctx: Context) {
 }
 
 /**
+ * An earlier release copied two tables with labels in their keys, in more than
+ * one page. It asked for the next page by the label's text: what does the one
+ * lack whose labels are not in the order of the alphabet, and is it named?
+ */
+async function labelsPassedOver(ctx: Context) {
+  const subject = new Subject(ctx, 'int', 'cdc')
+  await withSubject(ctx, subject, async () => {
+    const rows = 'WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM d WHERE n<239999) SELECT 1+n DIV 120000,n FROM d'
+    await subject.seedWith(`SET cte_max_recursion_depth=300000; CREATE TABLE k_state(k ENUM('open','closed') NOT NULL, id INT NOT NULL, PRIMARY KEY(k,id)); INSERT INTO k_state ${rows};
+      CREATE TABLE k_sorted(k ENUM('closed','open') NOT NULL, id INT NOT NULL, PRIMARY KEY(k,id)); INSERT INTO k_sorted ${rows}`)
+    await subject.connectDatabase()
+    await subject.ask('/snapshot', { force: false })
+    await until('the earlier release streams', async () => (await subject.status()).state === 'streaming', 120_000)
+    const held = async (table: string) => Number((await subject.replicaRows(`SELECT COUNT(*) FROM ${table}`))[0][0])
+    const lacking = await held('k_state')
+    ctx.check('session:the-earlier-release-passed-rows-over', lacking < 240_000, `${lacking} of 240000`)
+    await ctx.stop()
+    await ctx.upgrade()
+    const advice = async () => (await subject.status()).tables.filter(t => t.resync_advised).map(t => `${t.name}(${t.resync_advised!.reason})`).join()
+    await until('the advice is given', async () => !!await advice(), 30_000).catch(() => {})
+    const given = [await advice(), String(await held('k_sorted'))]
+    await subject.ask('/tables/k_state/resync')
+    await until('the table is copied', async () => await held('k_state').catch(() => 0) === 240_000, 120_000).catch(() => {})
+    const after = [String(await held('k_state')), await advice()]
+    ctx.check('session:a-table-that-lacks-rows-is-named-until-it-is-copied', given.join() === 'k_state(copy_passed_rows_over),240000' && after.join() === '240000,',
+      `had ${lacking}, advised ${given.join(' ')}, after the resync ${after.join(' ')}`)
+  })
+}
+
+/**
  * Polling, and an earlier release had finished its first copy: every table is
  * compared in full once. The comparison is held at its third page while rows
  * are inserted, changed and deleted on both sides of it. A database that reads
@@ -430,6 +460,7 @@ const upgrades: Scenario[] = !process.env.PINTAIL_RECOVERY_EARLIER ? [] : (['cdc
   run: (ctx: Context) => takenOver(ctx, mode, key) }))).concat((['cdc', 'polling'] as const).map(mode => ({
   slug: `session-upgrade-table-created-${mode === 'cdc' ? 'cdc' : 'poll'}`, area: 'operator' as const, promise, earlier: true, long: true,
   run: (ctx: Context) => takenOver(ctx, mode, 'id', true) })), [{ slug: 'session-upgrade-after-first-copy', area: 'operator', promise, earlier: true, long: true, run: advised },
+  { slug: 'session-upgrade-labels-passed-over', area: 'operator', promise: 'crates/pintail-api/src/value_audit.rs: a table whose copy passed rows over is named', earlier: true, long: true, run: labelsPassedOver },
   { slug: 'session-upgrade-compared-while-writing', area: 'operator', promise, earlier: true, long: true, run: comparedWhileWriting }])
 
 export const sessionScenarios: Scenario[] = [...upgrades,
