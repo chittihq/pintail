@@ -1366,6 +1366,64 @@ async function silent(ctx: Context) {
   } finally { await source.close() }
 }
 
+/** A failover on this release, back to the earlier one with more written there, and up again. Going back in place has to work, whatever this release noted about the source. */
+const goneBackAndUp = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  const copied = await copies(subject)
+  await promote(replica)
+  await pointAt(subject, replica)
+  await subject.sql(round(2))
+  const wrong = await exact(subject, 'on-this-release')
+  const early = await copied()
+  ctx.check('server:the-failover-copies-nothing', !early.length, early.join(', '))
+  await ctx.goBack()
+  await subject.sql(round(3))
+  wrong.push(...await exact(subject, 'gone-back', 120_000))
+  await copied()
+  await subject.sql("ALTER TABLE a_side ADD COLUMN extra INT DEFAULT 5; UPDATE a_side SET extra=7,body='back' WHERE id IN (3,4,5)")
+  wrong.push(...await exact(subject, 'gone-back-and-altered'))
+  await ctx.upgrade()
+  await subject.sql("INSERT INTO a_side VALUES(9300,1,'up',1); UPDATE a_side SET body='up' WHERE id IN (3,4); DELETE FROM a_side WHERE id=5; INSERT INTO k_notes VALUES(30,'up')")
+  wrong.push(...await exact(subject, 'up-again'))
+  const up = await copied()
+  ctx.check('server:nothing-is-lost-by-going-back', !wrong.length, wrong.join(' || '))
+  ctx.check('server:up-again-copies-nothing', !up.length, up.join(', '))
+  await subject.prove()
+})
+
+/** The same while polled, with two replicas behind the address, which the earlier release does not tell apart. */
+async function polledBackAndUp(ctx: Context) {
+  const primary = new Source(), replicas = [954, 955].map(id => new Source(false, [`--server-id=${id}`]))
+  try {
+    await Promise.all([primary, ...replicas].map(source => source.start()))
+    const subject = new Subject(ctx, 'int', 'polling', primary)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      for (const replica of replicas) { await replicate(primary, replica, true); await level(primary, replica) }
+      await subject.connectDatabase()
+      subject.proxy.leadTo(replicas[0].host, replicas[0].port)
+      await subject.ask('/snapshot', { force: false })
+      const wrong = await exact(subject, 'landed')
+      const copied = await copies(subject)
+      subject.proxy.among = replicas
+      await subject.sql("INSERT INTO a_side VALUES(7001,1,'new')")
+      wrong.push(...await exact(subject, 'on-this-release'))
+      await until('both are known', async () => subject.meta(db => db.query("SELECT 1 FROM settings WHERE key='cdc.source_also.' || ?").get(subject.id)) !== null, 60_000)
+      await ctx.goBack()
+      await subject.sql("INSERT INTO a_side VALUES(7002,1,'back'); UPDATE a_side SET body='back',seq=2 WHERE id=3")
+      wrong.push(...await exact(subject, 'gone-back', 120_000))
+      await ctx.upgrade()
+      await subject.sql("INSERT INTO a_side VALUES(7003,1,'up'); DELETE FROM a_side WHERE id=12")
+      wrong.push(...await exact(subject, 'up-again', 120_000))
+      const { waiting_for_source: wait } = (await subject.status()).replication
+      const again = await copied()
+      ctx.check('server:nothing-is-lost-by-going-back', !wrong.length, wrong.join(' || '))
+      ctx.check('server:up-again-asks-and-copies-nothing', !wait && !again.length, [...again, wait?.message ?? ''].join(' || '))
+      await subject.prove()
+    })
+  } finally { for (const source of [primary, ...replicas]) await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -1410,4 +1468,8 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-tables-back-after-a-drop', area: 'operator', promise, run: ctx => backAgain(ctx, 'drop') },
   { slug: 'server-other-by-file', area: 'operator', promise, run: ctx => byPosition(ctx) },
   { slug: 'server-other-mariadb', area: 'operator', long: true, promise, run: ctx => byPosition(ctx, 'mariadb:11.4') },
+  ...!process.env.PINTAIL_RECOVERY_EARLIER ? [] : [
+    { slug: 'server-back-and-up', area: 'operator' as const, long: true, promise, run: goneBackAndUp },
+    { slug: 'server-back-and-up-polled', area: 'operator' as const, long: true, promise, run: polledBackAndUp },
+  ],
 ]

@@ -335,6 +335,10 @@ export class Context {
   async upgrade() {
     await this.stop(); this.earlier = undefined; this.restartCount++; await this.start()
   }
+  /** Puts the earlier release PINTAIL_RECOVERY_EARLIER names in the place of the build under test. */
+  async goBack() {
+    await this.stop(); this.earlier = process.env.PINTAIL_RECOVERY_EARLIER; this.restartCount++; await this.start()
+  }
   async restart(failpoint = '') { await this.stop(); this.restartCount++; await this.start(failpoint) }
   /** What `start` runs, if it is not the build under test. */
   private earlier?: string
