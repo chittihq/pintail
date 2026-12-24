@@ -818,6 +818,56 @@ async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
     assert_eq!(shapes(beside.expect("probe")), expected);
 }
 
+/// A source without a binary log has no position, and neither has one for an
+/// account that may not ask. Both say so, and are copied.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires mysql:8.4, mysql:5.7 and mariadb:11 on the configured Docker host"]
+async fn a_source_without_a_log_is_copied_all_the_same() {
+    for (image, client, arguments) in [
+        ("mysql:8.4", "mysql", &["--skip-log-bin"][..]),
+        ("mysql:5.7", "mysql", &[]),
+        ("mariadb:11", "mariadb", &[]),
+        (
+            "mysql:5.7",
+            "mysql",
+            &["--server-id=314", "--log-bin=mysql-bin"],
+        ),
+        ("mariadb:11", "mariadb", &["--log-bin=mysql-bin"]),
+    ] {
+        let source = MysqlContainer::start_variant("no-log", image, client, arguments)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let line = "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1),(2);";
+        let mut mirror = Mirror::on(source, line).await;
+        if arguments
+            .iter()
+            .any(|argument| argument.starts_with("--log-bin"))
+        {
+            let right = if client == "mariadb" {
+                "BINLOG MONITOR"
+            } else {
+                "REPLICATION CLIENT"
+            };
+            mirror.revoke(right);
+        }
+        let metadata = mirror.metadata();
+        metadata
+            .begin_resnapshot(DATABASE_ID, None, NOW)
+            .expect("begin");
+        let _absent = std::fs::remove_dir_all(&mirror.root);
+        let report = mirror.probe().await;
+        let copied = mirror.copy(&report, &["line"]).await.expect(image);
+        assert!(copied.failed.is_empty(), "{image}");
+        let position = copied.captured_position;
+        drop(copied.targets);
+        assert!(
+            matches!(position, SnapshotPosition::Unavailable)
+                || matches!(&position, SnapshotPosition::Gtid { file: None, .. }),
+            "{image} {arguments:?}: {position:?}"
+        );
+        assert_eq!(mirror.mirrored("line"), ["1", "2"], "{image}");
+    }
+}
+
 /// Tables that a statement is not about are not read again for it, and are
 /// stored as they are known. `MariaDB` keeps a virtual column from the log, so
 /// one that was added shows in nothing but the count of columns, and the rows
@@ -1593,6 +1643,13 @@ impl Mirror {
 }
 
 impl Mirror {
+    /// Takes a right from the mirror's account. A connection keeps the ones it
+    /// was opened with, so there are new ones from here on.
+    fn revoke(&mut self, right: &str) {
+        self.source(&format!("REVOKE {right} ON *.* FROM 'pintail'@'%';"));
+        self.pool = super::source_pool(Opts::from_url(&self.mysql.dsn()).expect("DSN"));
+    }
+
     /// The source behind a relay, and a pool that goes through it.
     fn relayed(&self) -> (Relay, Pool) {
         let relay = Relay::start(&self.mysql);
@@ -1735,11 +1792,11 @@ async fn so_does_one_of_an_account_that_may_not_ask_for_the_log() {
 }
 
 async fn repairs_behind_a_swap(told: bool) {
-    let mirror =
+    let mut mirror =
         Mirror::of("CREATE TABLE cart (id INT PRIMARY KEY); INSERT INTO cart VALUES (1),(2),(3);")
             .await;
     if !told {
-        mirror.source("REVOKE REPLICATION CLIENT ON *.* FROM 'pintail'@'%';");
+        mirror.revoke("REPLICATION CLIENT");
     }
     for (prefix, full) in [("a", false), ("b", true)] {
         let (line, spare) = (format!("{prefix}_line"), format!("{prefix}_spare"));

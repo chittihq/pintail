@@ -1073,9 +1073,10 @@ stays readable as a list of things to fix.
   columns, while the mirror was behind, and a repair of it falls into that
   time, it takes the other table's rows and removes rows that one lacks. The
   table answers with them until the stream reads the rename, and is copied
-  again then. An account without `REPLICATION CLIENT` gets no such copy: the source does
-  not say how far its log had got. This concerns children of cascading foreign
-  keys, and a table compared by hand.
+  again then. There is no such copy for a source that is followed by file and
+  offset once its account has lost `REPLICATION CLIENT`: without that right it
+  is not told how far the log had got. This concerns children of cascading
+  foreign keys, and a table compared by hand.
 - The cascade pass learns of parent changes from the parent's own row
   events. A parent change the stream did not follow - while the parent
   table was quarantined, paused or being copied, or before the stream
