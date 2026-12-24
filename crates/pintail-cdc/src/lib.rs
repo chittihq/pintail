@@ -2125,7 +2125,11 @@ async fn run_cdc_inner(
                         if let lineage::Reopened::StartedOver { why, last } = said {
                             let server = stream_called.as_deref();
                             let last = last.as_ref();
-                            if guard::history_is_gone(pool, server, applied, last).await? {
+                            if Box::pin(in_time(guard::history_is_gone(
+                                pool, server, applied, last,
+                            )))
+                            .await?
+                            {
                                 other_log = Some(why);
                                 break;
                             }
@@ -2277,14 +2281,14 @@ impl AutoResnapshotContext<'_> {
     ) -> Result<Option<StreamPosition>, CdcError> {
         let metadata = &MetaStore::open(self.metadata_path)?;
         // Before anything is marked, emptied or retired.
-        let admission = Box::pin(admit(
+        let admission = Box::pin(in_time(admit(
             self.pool,
             self.metadata_path,
             self.database_id,
             &self.report.database,
             None,
             copy_connections(),
-        ))
+        )))
         .await?;
         let Admission::Passes(source) = admission else {
             return Ok(None);
@@ -5541,6 +5545,21 @@ async fn log_end_on(connection: &mut mysql_async::Conn) -> Option<SourceLogEnd> 
 /// A stream, the server that sends it, where its log ended before that, and
 /// the way to ask that server more.
 type OpenedStream = (BinlogStream, SourceServer, Option<SourceLogEnd>, Source);
+
+/// How long a server may take to answer the guard inside a cycle. One that
+/// takes the connection and says nothing would hold the job's slot for good.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(30);
+
+/// What the source answers, or that it did not in time.
+async fn in_time<T>(asked: impl Future<Output = Result<T, CdcError>>) -> Result<T, CdcError> {
+    tokio::time::timeout(ANSWERS_WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| {
+            let why = "the source did not say in time which server it is";
+            let error = std::io::Error::new(std::io::ErrorKind::TimedOut, why);
+            Err(CdcError::Mysql(error.into()))
+        })
+}
 
 /// Opens the log at `position` on a server that passes the guard; `None`
 /// where it does not. With `end`, says where that log ends.

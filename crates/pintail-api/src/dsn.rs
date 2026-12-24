@@ -164,6 +164,10 @@ async fn check_session(pool: &Pool) -> Result<(), String> {
 /// Said once: it is asked again with every polling cycle.
 static RESET_REFUSED: std::sync::Once = std::sync::Once::new();
 
+/// How long the source may take to say it. After that the next cycle asks
+/// again, as where it gives no connection.
+const DEFAULTS_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// What a session has that nobody set up, as every one was before 0.1.8:
 /// asked of a connection of its own, as it comes and again after the reset a
 /// pool does, because a server can be told to prepare the first and not the
@@ -172,6 +176,12 @@ static RESET_REFUSED: std::sync::Once = std::sync::Once::new();
 pub(crate) async fn source_defaults(
     source: &pintail_cdc::Source,
 ) -> Result<Option<SourceDefaults>, String> {
+    tokio::time::timeout(DEFAULTS_WITHIN, defaults_of(source))
+        .await
+        .unwrap_or(Ok(None))
+}
+
+async fn defaults_of(source: &pintail_cdc::Source) -> Result<Option<SourceDefaults>, String> {
     let Ok(mut connection) = source.plain_connection().await else {
         return Ok(None);
     };

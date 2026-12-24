@@ -1334,6 +1334,38 @@ const idleRotation = (image?: string) => async (ctx: Context) => {
   } finally { await source.close() }
 }
 
+/** The source takes the connection and says nothing more, just as the mirror asks it after a purge. The cycle ends, and the next one that is answered goes on. */
+async function silent(ctx: Context) {
+  const source = new Source(false, byFile)
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.land()
+      await subject.sql("INSERT INTO a_side VALUES(7001,1,'last')")
+      const wrong = await exact(subject, 'level')
+      await ctx.stop()
+      await subject.sql("INSERT INTO a_side VALUES(7002,1,'purged'); FLUSH BINARY LOGS; FLUSH BINARY LOGS")
+      const [logs] = await source.root.query({ sql: 'SHOW BINARY LOGS', rowsAsArray: true })
+      await statement(source, `PURGE BINARY LOGS TO '${(logs as unknown[][]).at(-1)![0]}'`)
+      let asked = 0, speak = () => {}
+      const spoken = new Promise<void>(resolve => { speak = resolve })
+      // The first is the stream's own look, which finds the place gone.
+      subject.proxy.onExecute = sql => /SHOW BINARY LOGS/.test(sql) && ++asked > 1 ? spoken : 'forward'
+      await ctx.start()
+      await until('the guard asks again', async () => asked > 1, 60_000)
+      await until('the cycle ends', async () => (await subject.activity()).some(run => run.kind === 'cdc' && run.status === 'error'), 60_000).catch(error => { wrong.push(String(error)) })
+      ctx.check('server:a-silent-source-ends-the-cycle', !wrong.length, wrong.join(' || '))
+      subject.proxy.onExecute = () => 'forward'
+      speak()
+      wrong.push(...await exact(subject, 'it-speaks-again', 120_000))
+      ctx.check('server:and-the-next-goes-on', !wrong.length, wrong.join(' || '))
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -1367,6 +1399,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-idle-rotation', area: 'operator', long: true, promise, run: idleRotation() },
   { slug: 'server-idle-rotation-mariadb', area: 'operator', long: true, promise, run: idleRotation('mariadb:11.4') },
   { slug: 'server-reset-and-rotated', area: 'operator', long: true, promise, run: ctx => reset(ctx, false, true) },
+  { slug: 'server-silent-after-a-purge', area: 'operator', long: true, promise, run: silent },
   { slug: 'server-balanced-by-turns', area: 'operator', long: true, promise, run: balanced(2, false) },
   { slug: 'server-balanced-three-by-turns', area: 'operator', long: true, promise, run: balanced(3, false) },
   { slug: 'server-balanced-at-random', area: 'operator', long: true, promise, run: balanced(2, true) },
