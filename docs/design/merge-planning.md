@@ -154,6 +154,10 @@ against this page.
   rows not folded in 5,000 cycles. With 100 columns beside 460 more files come
   between two turns than all its merges take: 1,900 after 4,000 cycles, and
   39,000 rows not folded, half as many as arrived.
+  And with 400 columns beside 230, where every fourth flush holds only new
+  keys, hardly anything is folded: such a flush is a base as new as the changes
+  around it, a cut fold takes all bases, and what is left out then does not lie
+  over all that would be written.
 
 ## The findings of the sixth review
 

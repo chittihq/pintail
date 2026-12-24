@@ -1377,7 +1377,8 @@ stays readable as a list of things to fix.
   holds 79 files of a table with 100 columns open, and 20 with 400. Its files
   and its changes not yet folded then grow, and reads of it get slower. In a
   simulation with a flush a cycle this happened with 100 columns beside 460
-  busy tables, and not with 200 or 400 columns beside 230.
+  busy tables, and with 400 beside 230 when every fourth flush held only new
+  rows; not with 400 beside 230 when all changed old rows, nor with 200.
 - Segment consolidation of disjoint key ranges waits for the live segment count
   to reach `compaction_file_pressure` (16 by default), so below that threshold
   an append-only table accumulates one segment per memtable flush.
