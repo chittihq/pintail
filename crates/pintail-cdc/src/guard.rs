@@ -312,6 +312,7 @@ pub(crate) fn decide(known: &Known, said: &Said, purpose: Purpose, now: DateTime
     let mut answer = judge(known, said, purpose, now);
     if let Answer::Stands(wait) = &mut answer {
         wait.polled = known.polled && known.applied().is_none();
+        wait.has = said.executed.as_ref().map(ToString::to_string);
         let own = known.own_lacked(said);
         wait.own = if own.is_empty() {
             let before = known.wait.as_ref().filter(|wait| wait.at == known.at);
@@ -365,7 +366,12 @@ fn judge(known: &Known, said: &Said, purpose: Purpose, now: DateTime<Utc>) -> An
                 let executed = said.executed.as_ref();
                 match &known.seen {
                     // By transactions, as where a log is read.
-                    Some(seen) if executed.is_some_and(|executed| !executed.is_empty()) => {
+                    // A known one with an empty history lost it.
+                    Some(seen)
+                        if executed.is_some_and(|executed| {
+                            known.knows(called) || !executed.is_empty()
+                        }) =>
+                    {
                         match transactions(known, said, seen, now) {
                             Ok(()) => {}
                             Err(Unfit::Doubt(doubt)) => return stands(doubt),
@@ -421,10 +427,14 @@ fn transactions(
             own.and(&anew).len()
         ))));
     }
-    if lacks.is_empty() {
+    let nothing_in_common = applied.missing_from(executed) == applied.len();
+    // Of a server a polled database knows, what it lacks of the others' does
+    // not count. That it has none of it says that it follows another now.
+    let elsewhere = known.applied().is_none() && nothing_in_common;
+    if lacks.is_empty() && !elsewhere {
         return Ok(());
     }
-    if own.is_empty() && applied.missing_from(executed) == applied.len() && !acknowledging {
+    if own.is_empty() && nothing_in_common && !acknowledging {
         // Not one transaction in common: no replica, however late.
         return Err(Unfit::Doubt(Doubt::AnotherServer(format!(
             "it never had any of the {} transactions this mirror holds",
@@ -846,11 +856,20 @@ pub fn same_data(metadata: &MetaStore, database_id: &str, server: &str) -> Resul
     if !known.polled || known.applied().is_some() || asked != Some(server) {
         return Ok(false);
     }
+    let mut polled = metadata.polled_source(database_id)?;
     if !known.knows(server) {
-        let mut polled = metadata.polled_source(database_id)?;
         polled.also.push(server.to_owned());
-        metadata.set_polled_source(database_id, &polled)?;
     }
+    // It has a history of its own, by which it is judged from here on.
+    let wait = known.wait.as_ref();
+    if let Some(has) = wait
+        .and_then(|wait| wait.has.as_ref())
+        .filter(|has| !has.is_empty())
+    {
+        let seen = known.seen.clone().unwrap_or_default();
+        polled.seen = Some(seen.and(&MysqlGtidSet::parse(has)?).to_string());
+    }
+    metadata.set_polled_source(database_id, &polled)?;
     metadata.set_source_wait(database_id, None)?;
     pintail_log::log_info!(
         "poll db={database_id} an operator says that server {server} has the same data: it is \
@@ -1459,6 +1478,18 @@ mod tests {
             let late = said(B, &format!("{P}:1-{last}"));
             assert_eq!(answer(&mut mirror, &late, Purpose::Tables, at), "passes");
         }
+        // One that was wiped, or made a replica of something else.
+        for now in ["", "dddddddd-dddd-dddd-dddd-dddddddddddd:1-500"] {
+            let mut mirror = polled(&[A, B], &format!("{P}:1-1000"));
+            let now = said(B, now);
+            assert_eq!(answer(&mut mirror, &now, Purpose::Tables, 0), "another");
+        }
+        let mut mirror = polled(&[A], &format!("{A}:1-1000"));
+        let wiped = said(A, "");
+        assert_eq!(
+            answer(&mut mirror, &wiped, Purpose::Tables, 0),
+            "started over"
+        );
         // One that lacks what it numbered itself is not what it was.
         let reset = said(A, &format!("{P}:1-1000,{A}:1"));
         assert_eq!(
@@ -1539,6 +1570,33 @@ mod tests {
         assert!(!same(two));
         let wait = SourceWait::of(&metadata, "db-1").expect("read");
         assert_eq!(wait.expect("a wait").same_data_on(), None);
+    }
+
+    #[test]
+    fn a_server_with_a_history_of_its_own_is_asked_about_once() {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        let now = "2026-12-24T00:00:00Z";
+        metadata
+            .upsert_database("db-1", "app", b"unused", now)
+            .expect("a database");
+        metadata
+            .update_database_probe("db-1", "{}", "polling", now)
+            .expect("the mode");
+        metadata
+            .upsert_snapshot_table("db-1", "t", None, None)
+            .expect("a table");
+        let passes = |server: &str, executed: &str| {
+            let known = Known::of(&metadata, "db-1").expect("known");
+            let now = said(server, executed);
+            let answer = decide(&known, &now, Purpose::Tables, Utc::now());
+            note(&metadata, "db-1", &known, &now, &answer).expect("noted");
+            matches!(answer, Answer::Passes { .. })
+        };
+        let (a, b) = (format!("{A}:1-9"), format!("{B}:1-9"));
+        assert!(passes(A, &a) && !passes(B, &b));
+        assert!(same_data(&metadata, "db-1", B).expect("stored"));
+        assert!(passes(A, &a) && passes(B, &b) && passes(A, &a));
     }
 
     #[test]

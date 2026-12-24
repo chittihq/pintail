@@ -74,6 +74,9 @@ pub struct SourceWait {
     looked: DateTime<Utc>,
     /// How long it has got none of them, as far as it was asked.
     waited: Duration,
+    /// The transactions the server had executed, where a polled database asks.
+    #[serde(default)]
+    pub(crate) has: Option<String>,
     /// The fewest it has lacked.
     fewest: u64,
     /// The server that lacked transactions it had numbered itself, and all of
@@ -154,6 +157,7 @@ impl SourceWait {
             waited: Duration::ZERO,
             fewest: u64::MAX,
             own: None,
+            has: None,
         }
     }
 
@@ -193,6 +197,7 @@ impl SourceWait {
             waited: Duration::ZERO,
             fewest: missing,
             own: None,
+            has: None,
         });
         if missing < wait.fewest {
             wait.fewest = missing;
