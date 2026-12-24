@@ -212,6 +212,24 @@ impl SourceTable {
             && *source_column_count == other.source_column_count
     }
 
+    /// This table with the columns and keys that `shape` has of it: what
+    /// [`probe_shapes`] takes as it is given and does not read.
+    #[must_use]
+    pub fn in_shape_of(self, shape: &Self) -> Self {
+        let of_a_key = |warning: &&String| warning.starts_with(OF_A_FOREIGN_KEY);
+        let own = self.warnings.iter().filter(of_a_key);
+        let given = shape.warnings.iter().filter(|warning| !of_a_key(warning));
+        Self {
+            warnings: own.chain(given).cloned().collect(),
+            columns: shape.columns.clone(),
+            key: shape.key.clone(),
+            unique_keys: shape.unique_keys.clone(),
+            secondary_indexes: shape.secondary_indexes.clone(),
+            source_column_count: shape.source_column_count,
+            ..self
+        }
+    }
+
     /// Builds the logical Pintail schema discovered by the probe.
     ///
     /// # Errors

@@ -86,6 +86,16 @@ impl ProbeStart {
             start: self,
             ended: count(),
             report,
+            given: BTreeSet::new(),
+        }
+    }
+
+    /// The same of a probe that was given the columns and keys of the tables
+    /// `known`, and did not read them.
+    pub(crate) fn found_beside(self, known: &[SourceTable], report: ProbeReport) -> TakenProbe {
+        TakenProbe {
+            given: known.iter().map(|table| table.name.clone()).collect(),
+            ..self.found(report)
         }
     }
 }
@@ -95,6 +105,8 @@ pub struct TakenProbe {
     start: ProbeStart,
     ended: u64,
     pub report: ProbeReport,
+    /// The tables whose columns and keys it was given: they are older than it.
+    given: BTreeSet<String>,
 }
 
 impl TakenProbe {
@@ -218,6 +230,9 @@ fn mark_missed(table: &mut SourceTable) {
 /// - The probe shows a name nobody tracks: it enters, and may be copied ahead
 ///   of the stream. The CREATE or RENAME that brings the name later finds
 ///   that copy, which is of a place past it.
+/// - The probe was given its columns and keys, as the statement it was taken
+///   for is about another table: those stay as they are stored. A probe that
+///   did read them can have been stored since they were taken from there.
 /// - The table was retired since the probe began: left out. What the probe saw
 ///   is the table that is gone, and its DROP is not read again.
 ///
@@ -277,7 +292,17 @@ fn merged(
             read: Some(span),
             here_again,
         },
-        Some(known) => {
+        Some(mut known) => {
+            // Not read for this probe, but as they were stored when its cycle
+            // began. Whatever is stored of them by now is no older.
+            for table in &mut report.tables {
+                if fresh.given.contains(&table.name)
+                    && let Some(shape) = listed(names, &mut known.report.tables, &table.name)
+                    && !missed(shape)
+                {
+                    *table = table.clone().in_shape_of(shape);
+                }
+            }
             let same = known.read.as_ref().filter(|read| read.process == *PROCESS);
             let earlier = same.is_some_and(|read| span.begun < read.begun);
             let together =
@@ -1132,6 +1157,31 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(more, ["read"]);
+    }
+
+    /// A cycle takes a table from the report it began with, for a probe that is
+    /// taken long after another one read it.
+    #[test]
+    fn a_shape_that_was_not_read_does_not_replace_one_that_was() {
+        let node = live();
+        let known = report(ALL).tables;
+        let mut read = report(ALL);
+        read.tables[0].key.columns = vec!["code".to_owned()];
+        read.tables[0].source_column_count = 7;
+        node.store(&node.begun().found(read));
+        let mut beside = report(ALL);
+        for table in &mut beside.tables[..2] {
+            table.requires_reconciliation = true;
+            table.unique_keys = vec![vec!["now".to_owned()]];
+        }
+        let given = [known[0].clone()];
+        node.store(&node.begun().found_beside(&given, beside));
+        let kept = node.entry("stays").expect("listed");
+        assert_eq!(kept.key.columns, ["code"]);
+        assert_eq!((kept.source_column_count, kept.unique_keys.len()), (7, 0));
+        assert!(kept.requires_reconciliation, "its foreign keys are read");
+        let read = node.entry("dropped").expect("listed");
+        assert_eq!(read.unique_keys.len(), 1, "this one was read");
     }
 
     /// What a statement can change of a table without a column of the mirror's.

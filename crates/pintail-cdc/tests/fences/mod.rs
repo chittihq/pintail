@@ -865,6 +865,45 @@ async fn a_statement_beside_a_table_leaves_its_count_of_columns_alone() {
     assert_eq!(mirror.mirrored("counted"), ["1\t1", "3\t7", "4\t7"]);
 }
 
+/// A probe can be stored while a cycle runs. What it read of a table is newer
+/// than the report that cycle began with, and a statement the cycle then reads
+/// about another table leaves it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_statement_beside_a_table_leaves_what_was_read_of_it_since() {
+    let mirror = Mirror::of(
+        "CREATE TABLE read_since (id INT PRIMARY KEY, a INT); INSERT INTO read_since VALUES (1,1);\
+         CREATE TABLE beside (id INT PRIMARY KEY, a INT); INSERT INTO beside VALUES (1,1);",
+    )
+    .await;
+    let (began_with, targets) = mirror.open();
+    // Not in the log, so that nothing but a probe can say it.
+    mirror.source("SET sql_log_bin = 0; ALTER TABLE read_since ADD INDEX by_a (a);");
+    let metadata = mirror.metadata();
+    let begun = ProbeStart::now(&metadata, DATABASE_ID).expect("begun");
+    let read = begun.found(mirror.probe().await);
+    store_live_probe(&metadata, DATABASE_ID, &read, Own::None).expect("store the probe");
+    mirror.source("ALTER TABLE beside ADD INDEX by_a (a);");
+    let options = CdcOptions {
+        blocking: false,
+        ..CdcOptions::default()
+    };
+    let cycle = run_cdc(
+        &mirror.pool,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        &began_with,
+        targets,
+        options,
+    );
+    Box::pin(cycle).await.expect("catch-up");
+    let (stored, _) = mirror.open_matching(|_| false);
+    for table in &stored.tables {
+        assert_eq!(table.secondary_indexes.len(), 1, "of {}", table.name);
+    }
+    assert_eq!(stored.tables.len(), 2);
+}
+
 /// A column that is dropped goes from the indexes it was in. The mirror says so
 /// from the statement on, and not from the next one that has the source looked
 /// at.
