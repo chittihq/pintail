@@ -972,15 +972,20 @@ async fn run_cdc_inner(
         macro_rules! settle_fences {
             () => {
                 if !std::mem::replace(&mut defaults_marked, true) {
-                    mark_table_defaults(
+                    let log = log_base_name(&position.file);
+                    let marked = mark_table_defaults(
                         source.pool(),
                         &metadata,
                         database_id,
                         report,
                         &targets,
                         &blocked_targets,
-                    )
-                    .await?;
+                        stream_server.as_deref().map(|server| (server, log)),
+                    );
+                    // The marks can wait for another cycle; the stream is open.
+                    if let Ok(marked) = tokio::time::timeout(ANSWERS_WITHIN, marked).await {
+                        marked?;
+                    }
                 }
                 if !(snapshot_fences.is_empty() && read_to.is_empty()) {
                     for (mark, marks) in [
@@ -1102,6 +1107,7 @@ async fn run_cdc_inner(
         macro_rules! end_catch_up {
             () => {
                 close_stream(stream, database_id, options.stream_stall).await?;
+                close_source(source, options.stream_stall).await;
                 // An operator who asked for the slot is not made to wait for
                 // an answer from the source.
                 if follow_until.is_some()
@@ -1554,6 +1560,7 @@ async fn run_cdc_inner(
                 let Some(next) = arrived else {
                     phases.read += waiting.elapsed();
                     close_stream(stream, database_id, options.stream_stall).await?;
+                    close_source(source, options.stream_stall).await;
                     pintail_log::log_debug!(
                         "cdc cycle done db={database_id} events={events_read} commits={commits} \
                          mutations={mutations} pos={}:{} {phases} followed=true",
@@ -2177,6 +2184,7 @@ async fn run_cdc_inner(
         // However the stream ended, the transactions it closed are stored
         // before anything rebuilds the position from the checkpoint.
         flush!();
+        close_source(source, options.stream_stall).await;
         if let Some(why) = other_log {
             guard::doubt_by_log(&metadata, database_id, stream_called.as_deref(), why)?;
             drop(stream);
@@ -4537,6 +4545,9 @@ fn log_base_name(file: &str) -> &str {
 /// read, are copied rather than judged; the stream reads every default
 /// change past the checkpoint, so past the end the mark holds. A table
 /// without a complete copy is left to the copy, which records its own.
+///
+/// `read` is the server the stream reads and the base name of its log. Only a
+/// table without a mark has the source asked for more.
 async fn mark_table_defaults(
     pool: &Pool,
     metadata: &MetaStore,
@@ -4544,11 +4555,9 @@ async fn mark_table_defaults(
     report: &ProbeReport,
     targets: &[CdcTarget],
     blocked: &BTreeSet<usize>,
+    read: Option<(&str, &str)>,
 ) -> Result<(), CdcError> {
     let incomplete = metadata.tables_without_complete_copy(database_id)?;
-    // The server and its log, asked once per pass, and only when a mark
-    // carries an end.
-    let mut source: Option<Option<(String, String)>> = None;
     let mut unmarked = Vec::new();
     for (index, target) in targets.iter().enumerate() {
         let name = &target.source.name;
@@ -4557,26 +4566,10 @@ async fn mark_table_defaults(
         let mark = metadata.generation_mark(database_id, name, GenerationMark::TableCharset)?;
         let mut marked = mark.is_some();
         if let Some(mark) = mark.filter(|mark| mark.contains(READ_BEFORE)) {
-            if source.is_none() {
-                source = Some(match pintail_probe::connect(pool).await {
-                    Ok(mut connection) => match connection_identity(&mut connection).await {
-                        Some(server) => log_end_on(&mut connection)
-                            .await
-                            .map(|end| (server, log_base_name(&end.file).to_owned())),
-                        None => None,
-                    },
-                    Err(_) => None,
-                });
-            }
             // An end another server wrote, or another log, cannot be
             // ordered against what this pass reads: the mark goes.
-            let same = mark_end_source(&mark).is_some_and(|(writer, base)| {
-                source
-                    .as_ref()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|(server, log)| server == writer && log == base)
-            });
-            if !same {
+            let end = mark_end_source(&mark);
+            if end.is_none() || end != read {
                 metadata.delete_setting(&GenerationMark::TableCharset.key(database_id, name))?;
                 marked = false;
             }
@@ -5442,6 +5435,12 @@ async fn close_stream(
         );
         Ok(())
     }
+}
+
+/// Closes what was opened beside a stream. A connection that is only dropped
+/// counts at the source as aborted; one that does not close in time is.
+async fn close_source(source: Source, within: Duration) {
+    let _ = tokio::time::timeout(within, source.disconnect()).await;
 }
 
 /// Whether the event is the first of a source transaction: its GTID, named

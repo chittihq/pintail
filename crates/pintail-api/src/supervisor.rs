@@ -913,6 +913,9 @@ async fn run_cycle(
         )
         .map_err(display)?;
     }
+    if unsettled && let Some(origin) = origin {
+        crate::source::close(origin).await;
+    }
     let result = match effective {
         "cdc" => {
             let includes = decode_names(database.include_tables.as_deref())?;
@@ -1844,7 +1847,7 @@ async fn finish_cascade_pass(
         }
     };
     let applying = std::time::Instant::now();
-    match apply_cascade_plan(
+    let applied = apply_cascade_plan(
         source.pool(),
         metadata_path,
         &database.id,
@@ -1853,8 +1856,9 @@ async fn finish_cascade_pass(
         plan,
         10_000,
     )
-    .await
-    {
+    .await;
+    crate::source::close(source).await;
+    match applied {
         Ok(outcome) => {
             let applied_ms = elapsed_ms(applying);
             // What the pass cost and found, per table: the interval is a
@@ -2015,9 +2019,9 @@ async fn look_after_retired_tables(
         .await
         .map_err(crate::controls::CopyFailure::from)?;
     let shapes = pintail_probe::RowCounts::Estimated;
-    let report = pintail_probe::probe_with(source.pool(), &database.name, shapes)
-        .await
-        .map_err(display)?;
+    let report = pintail_probe::probe_with(source.pool(), &database.name, shapes).await;
+    crate::source::close(source).await;
+    let report = report.map_err(display)?;
     looked(database);
     let probe = begun.found(report);
     let metadata = state.metadata().map_err(display)?;

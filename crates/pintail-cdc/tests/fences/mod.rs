@@ -784,6 +784,100 @@ async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
     assert!(asked < 20, "{asked} statements for 64 tables");
 }
 
+/// A cycle with nothing to read takes one connection to the source, and one
+/// that follows its stream for a while a second, which asks where the log
+/// ends. Every connection is closed in due form, also after a statement that
+/// the source was asked about: one that is just gone counts as aborted there.
+/// Each cycle runs as the job it is, on a runtime that ends with it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_cycle_opens_few_connections_and_leaves_none_behind() {
+    use mysql_async::prelude::Queryable as _;
+
+    const CYCLES: u64 = 20;
+    let tables = ["a", "b", "c"].map(|name| {
+        format!("CREATE TABLE {name} (id INT PRIMARY KEY); INSERT INTO {name} VALUES (1);")
+    });
+    let mirror = Mirror::of(&tables.concat()).await;
+    let cycles = |count, follow| {
+        for _ in 0..count {
+            let (report, targets) = mirror.open();
+            let cycle = async |report: ProbeReport, targets| {
+                let pool = super::source_pool(Opts::from_url(&mirror.mysql.dsn()).expect("DSN"));
+                let options = CdcOptions {
+                    blocking: false,
+                    follow,
+                    ..CdcOptions::default()
+                };
+                let path = &mirror.metadata_path;
+                let cycle = run_cdc(&pool, path, DATABASE_ID, &report, targets, options);
+                Box::pin(cycle).await.expect("cycle");
+                pool.disconnect().await.expect("disconnect");
+            };
+            std::thread::scope(|threads| {
+                threads.spawn(move || {
+                    let mut runtime = tokio::runtime::Builder::new_current_thread();
+                    let runtime = runtime.enable_all().build().expect("runtime");
+                    runtime.block_on(cycle(report, targets));
+                });
+            });
+        }
+    };
+    // The first marks what the later ones find marked.
+    cycles(1, None);
+    let mut asking = mirror.pool.get_conn().await.expect("connection");
+    let mut threads = None;
+    // Once the source has seen the end of every connection but those that
+    // were there the first time: only then has it counted them.
+    let mut counted = async || {
+        for _ in 0..400 {
+            let rows: BTreeMap<String, u64> = asking
+                .query_iter(
+                    "SHOW GLOBAL STATUS WHERE Variable_name IN \
+                     ('Aborted_clients', 'Connections', 'Threads_connected')",
+                )
+                .await
+                .expect("status")
+                .collect_and_drop::<(String, u64)>()
+                .await
+                .expect("rows")
+                .into_iter()
+                .collect();
+            if rows["Threads_connected"] <= *threads.get_or_insert(rows["Threads_connected"]) {
+                return (rows["Connections"], rows["Aborted_clients"]);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the source still has connections open");
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let before = counted().await;
+    cycles(CYCLES, None);
+    let idle = counted().await;
+    assert_eq!(
+        (idle.0 - before.0, idle.1 - before.1),
+        (CYCLES, 0),
+        "connections of {CYCLES} cycles, and those aborted"
+    );
+    mirror.source("ALTER TABLE a ADD COLUMN note INT;");
+    let (_, aborted) = counted().await;
+    cycles(1, None);
+    let (connections, after) = counted().await;
+    assert_eq!(after, aborted, "aborted by one with a statement");
+    // The source sees the end of a stream it holds open only when it next
+    // writes to it, so what those cycles leave is not counted here.
+    cycles(CYCLES, Some(std::time::Duration::from_millis(50)));
+    let followed = mirror
+        .source("SHOW GLOBAL STATUS LIKE 'Connections';")
+        .split_whitespace()
+        .last()
+        .and_then(|count| count.parse::<u64>().ok())
+        .expect("a count");
+    // One of them asks for the count.
+    assert_eq!(followed - connections, 2 * CYCLES + 1, "of followed ones");
+    mirror.assert_exact("a");
+}
+
 /// `App` and `app` are two databases on a server that tells case apart.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
