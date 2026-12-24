@@ -748,6 +748,7 @@ async function mysqlColdQuery(sql: string): Promise<unknown[][]> {
     })
     return rows as unknown as unknown[][]
   }
+  const watch = watchMysqlRead()
   try {
     return await run()
   } catch (error) {
@@ -756,8 +757,40 @@ async function mysqlColdQuery(sql: string): Promise<unknown[][]> {
     mysqlConnection?.destroy()
     mysqlConnection = await waitForMysql(mysqlEndpoint.host, mysqlEndpoint.port, 240)
     await mysqlConnection.query('USE benchmark_db')
-    return run()
+    return await run()
+  } finally {
+    clearInterval(watch)
   }
+}
+
+/// Shows that a cold query is at work: some take MySQL over twenty minutes,
+/// and the gate takes a benchmark that says nothing for that long for stuck.
+/// Only rows read since the last look count, so one that is stuck stays
+/// silent, and the gate still ends it.
+function watchMysqlRead(): ReturnType<typeof setInterval> {
+  let before: number | undefined
+  let asking = false
+  return setInterval(async () => {
+    if (asking || !mysqlEndpoint) return
+    asking = true
+    let connection: mysql.Connection | undefined
+    try {
+      connection = await waitForMysql(mysqlEndpoint.host, mysqlEndpoint.port, 5)
+      const [rows] = await connection.query<mysql.RowDataPacket[]>(
+        "SHOW GLOBAL STATUS LIKE 'Innodb_rows_read'",
+      )
+      const read = Number(rows[0]?.Value)
+      if (before !== undefined && read > before) {
+        log(`  MySQL read ${(read - before).toLocaleString('en-US')} rows since the last look`)
+      }
+      before = read
+    } catch {
+      // The query itself reports what is wrong with its server.
+    } finally {
+      connection?.destroy()
+      asking = false
+    }
+  }, 120_000)
 }
 
 /// A query function reaching Pintail over its MySQL wire protocol rather
