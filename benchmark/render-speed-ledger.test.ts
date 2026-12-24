@@ -44,6 +44,21 @@ test('a corpus run counts only the cases both engines answered', () => {
   expect(() => proseFigure('latest.nothing', [measured], () => rows)).toThrow('no figure')
 })
 
+test('a run is quoted with and without its LATERAL statements, and two runs over the cases they share', () => {
+  const before = run('a,f,2000,1000,1,ok,ok,ok,1,equal,equal,SELECT 1')
+  const after = run(
+    'a,f,3000,2000,1,ok,ok,ok,1,equal,equal,SELECT 1',
+    'b,f,8000,500,1,ok,ok,ok,1,equal,equal,"SELECT 2 FROM t, LATERAL (SELECT 3) d"',
+    'c,f,9000,,1,ok,timeout,ok,1,n/a,n/a,"SELECT 2 FROM t, lateral (SELECT 4) d"',
+  )
+  const runs = [corpusRun(before, 'old', '2026-12-22', 's'), corpusRun(after, 'new', '2026-12-24', 's')]
+  const quoted = (key: string) => proseFigure(key, runs, (commit) => (commit === 'old' ? before : after))
+  expect(['lateral', 'lateralBoth', 'lateralPintail', 'lateralMysql', 'otherRatio'].map((name) => quoted(`latest.${name}`))).toEqual(
+    ['2', '1', '8.0', '0.5', '1.500'])
+  expect([quoted('old..latest.ratioFrom'), quoted('old..latest.ratioTo')]).toEqual(['2.00', '1.50'])
+  expect([quoted('old..latest.threeShared'), quoted('old..latest.threeTo')]).toEqual(['1', '3000.00'])
+})
+
 test('a statement listed twice pairs with its own occurrence', () => {
   const before = run('a,f,1,1,1,ok,ok,ok,1,equal,equal,S', 'a,g,2,1,1,ok,ok,ok,1,equal,equal,S')
   const after = run('a,f,3,1,1,ok,ok,ok,1,equal,equal,S', 'a,g,4,1,1,ok,ok,ok,1,equal,equal,S', 'b,g,5,1,1,ok,ok,ok,1,equal,equal,S')

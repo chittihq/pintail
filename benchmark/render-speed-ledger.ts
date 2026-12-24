@@ -256,13 +256,21 @@ export function proseFigure(key: string, corpus: CorpusRun[], rowsOf: (commit: s
     const [before, after] = [rows(pair[1]), rows(pair[2])]
     const shared = pairCases(before, after).filter((entry) => bothAnswered(entry).length === 2)
     const seconds = (side: 0 | 1, engine: string) => round(sum(shared.map((entry) => ms(entry[side], engine))) / 1000, 1)
+    const all = shared.filter((entry) => entry.every((row) => ok(row, 'clickhouse')))
+    const ofClickhouse = (side: 0 | 1) =>
+      (sum(all.map((entry) => ms(entry[side], 'pintail'))) / sum(all.map((entry) => ms(entry[side], 'clickhouse')))).toFixed(2)
     const figures: Record<string, () => string> = {
+      threeShared: () => count(all.length),
+      threeFrom: () => ofClickhouse(0),
+      threeTo: () => ofClickhouse(1),
       added: () => count(after.length - before.length),
       shared: () => count(shared.length),
       pintailFrom: () => seconds(0, 'pintail').toFixed(1),
       pintailTo: () => seconds(1, 'pintail').toFixed(1),
       mysqlFrom: () => seconds(0, 'mysql').toFixed(1),
       mysqlTo: () => seconds(1, 'mysql').toFixed(1),
+      ratioFrom: () => (seconds(0, 'pintail') / seconds(0, 'mysql')).toFixed(2),
+      ratioTo: () => (seconds(1, 'pintail') / seconds(1, 'mysql')).toFixed(2),
     }
     if (figures[metric]) return figures[metric]()
   } else {
@@ -270,6 +278,12 @@ export function proseFigure(key: string, corpus: CorpusRun[], rowsOf: (commit: s
     const of = () => rows(run!.commit)
     const status = (name: string) => count(of().filter((row) => row.pintail_status === name).length)
     const parity = (name: string) => count(of().filter((row) => row.pintail_parity === name).length)
+    // A LATERAL table runs once per distinct outer row, so a few statements
+    // can hold most of a run's time: the prose quotes a run with and without.
+    const lateral = (row: CsvRow) => /\bLATERAL\b/i.test(row.sql)
+    const time = (engine: string, only: (row: CsvRow) => boolean) =>
+      sum(bothAnswered(of()).filter(only).map((row) => ms(row, engine))) / 1000
+    const others = (row: CsvRow) => !lateral(row)
     const figures: Record<string, () => string> = {
       cases: () => count(run!.ch.total),
       both: () => count(run!.cases),
@@ -286,6 +300,11 @@ export function proseFigure(key: string, corpus: CorpusRun[], rowsOf: (commit: s
       notCompared: () => parity('not-comparable'),
       ratio: () => run!.ratio.toFixed(3),
       pintail: () => run!.pintail_s.toFixed(1),
+      lateral: () => count(of().filter(lateral).length),
+      lateralBoth: () => count(bothAnswered(of()).filter(lateral).length),
+      lateralPintail: () => time('pintail', lateral).toFixed(1),
+      lateralMysql: () => time('mysql', lateral).toFixed(1),
+      otherRatio: () => (time('pintail', others) / time('mysql', others)).toFixed(3),
       threePintail: () => run!.three.pintail_s.toFixed(1),
       threeClickhouse: () => run!.three.clickhouse_s.toFixed(1),
     }
