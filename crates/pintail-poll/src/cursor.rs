@@ -73,12 +73,22 @@ pub(crate) struct ProbeToken {
     /// A full comparison stopped at `maximum` before the table's end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) comparing: bool,
+    /// Since a comparison of this table took more than one cycle, the tables
+    /// with a cursor have not been compared together (see
+    /// `run_poll_cycle`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) once_more: bool,
 }
 
 /// UTC and utf8mb4, as [`ProbeToken::session`] records it.
 pub(crate) const SESSION: &str = "utc,utf8mb4";
 
 impl ProbeToken {
+    /// The token a table's state has, if it was read in this session.
+    pub(crate) fn of_state(state: &pintail_meta::PollStateRecord) -> Option<Self> {
+        Self::of_this_session(state.source_token_json.as_deref()?)
+    }
+
     /// The token `json` holds, if it was read in the session of this release.
     pub(crate) fn of_this_session(json: &str) -> Option<Self> {
         serde_json::from_str::<Self>(json)

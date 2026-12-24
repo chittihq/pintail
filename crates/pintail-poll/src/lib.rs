@@ -368,9 +368,11 @@ pub async fn run_poll_cycle(
         false,
     )
     .await?;
-    if compared.tables.iter().any(|table| table.in_pieces)
-        && !compared.tables.iter().any(|table| table.stopped_early)
-    {
+    let owed = OnceMore::of(metadata_path, database_id, &compared)?;
+    let whole = |table: &TablePollOutcome| table.compared_in_full && !table.in_pieces;
+    let mut by_cursor = compared.tables.iter();
+    let short = by_cursor.any(|table| table.strategy == PollStrategy::Cursor && !whole(table));
+    if owed.now() && short {
         compared = compare_once_more(
             pool,
             metadata_path,
@@ -381,9 +383,87 @@ pub async fn run_poll_cycle(
         )
         .await?;
     }
-    if !compared.tables.iter().any(|table| table.compared_in_full) {
-        return Ok(compared);
+    if compared.tables.iter().any(|table| table.compared_in_full) {
+        compared = poll_after_comparison(pool, metadata_path, database_id, report, compared, after)
+            .await?;
     }
+    // Not before: a pass that failed is made up for by the next cycle.
+    if owed.now() {
+        owed.settle(metadata_path, database_id)?;
+    }
+    Ok(compared)
+}
+
+/// The tables whose comparisons took more than one cycle, since when the
+/// tables with a cursor have not been compared together.
+struct OnceMore {
+    tables: Vec<String>,
+    /// One of them, or another, is not at its end yet.
+    under_way: bool,
+}
+
+impl OnceMore {
+    fn of(
+        metadata_path: &Path,
+        database_id: &str,
+        compared: &PollResult,
+    ) -> Result<Self, PollError> {
+        let metadata = MetaStore::open(metadata_path)?;
+        let mut owed = Self {
+            tables: Vec::new(),
+            under_way: false,
+        };
+        for table in &compared.tables {
+            let state = metadata.poll_state(database_id, &table.table)?;
+            let Some(token) = state.as_ref().and_then(ProbeToken::of_state) else {
+                continue;
+            };
+            owed.under_way |= token.comparing;
+            if token.once_more {
+                owed.tables.push(table.table.clone());
+            }
+        }
+        Ok(owed)
+    }
+
+    /// Whether they are to be compared in this cycle.
+    fn now(&self) -> bool {
+        !self.tables.is_empty() && !self.under_way
+    }
+
+    fn settle(&self, metadata_path: &Path, database_id: &str) -> Result<(), PollError> {
+        let mut metadata = MetaStore::open(metadata_path)?;
+        for table in &self.tables {
+            let Some(state) = metadata.poll_state(database_id, table)? else {
+                continue;
+            };
+            let Some(mut token) = ProbeToken::of_state(&state) else {
+                continue;
+            };
+            token.once_more = false;
+            let update = PollStateUpdate {
+                cursor_column: state.cursor_column.as_deref(),
+                cursor_json: state.cursor_json.as_deref(),
+                source_token_json: Some(&token.encode()?),
+                source_count: state.source_count,
+                version: state.version,
+                reconciled: false,
+            };
+            metadata.commit_poll_state(database_id, table, &update, &Utc::now().to_rfc3339())?;
+        }
+        Ok(())
+    }
+}
+
+/// The ordinary cycle that follows one with full comparisons.
+async fn poll_after_comparison(
+    pool: &Pool,
+    metadata_path: &Path,
+    database_id: &str,
+    report: &ProbeReport,
+    mut compared: PollResult,
+    after: PollOptions,
+) -> Result<PollResult, PollError> {
     // Not those that are gone, nor one whose comparison is not at its end: it
     // goes on in the next cycle, which is followed by one like this then.
     let (gone, targets) = compared
@@ -459,9 +539,10 @@ pub async fn run_poll_cycle(
 ///
 /// The tables beside them were compared cycles ago, and nothing proves them
 /// current before the next comparison is due: without this the database read
-/// as behind for a whole interval more. What is cut short here is left at that:
-/// each table was compared once already, and two that take turns in moving
-/// would have the others compared without end.
+/// as behind for a whole interval more. It stays owed until it was done, where
+/// this cycle fails. What is cut short here is left at that: each table was
+/// compared once already, and two that take turns in moving would have the
+/// others compared without end.
 async fn compare_once_more(
     pool: &Pool,
     metadata_path: &Path,
@@ -498,7 +579,7 @@ async fn compare_once_more(
                 table.add(outcome);
                 if outcome.compared_in_full {
                     (table.reconciled, table.compared_in_full) = (true, true);
-                    table.in_pieces = false;
+                    (table.in_pieces, table.stopped_early) = (false, false);
                 }
             }
         }
@@ -1806,16 +1887,14 @@ async fn poll_table(
     };
     let mut token =
         cheap_probe(connection, source_database, &target.source, cursor.as_ref()).await?;
+    let previous_token = previous.as_ref().and_then(ProbeToken::of_state);
+    token.once_more = previous_token.as_ref().is_some_and(|token| token.once_more);
     let mut token_json = token.encode()?;
     let token_changed = options.force
         || previous
             .as_ref()
             .and_then(|state| state.source_token_json.as_deref())
             != Some(token_json.as_str());
-    let previous_token = previous
-        .as_ref()
-        .and_then(|state| state.source_token_json.as_deref())
-        .and_then(ProbeToken::of_this_session);
     // What an earlier release read in other defaults may be stored wrong,
     // and its cursor names another moment here. One full comparison settles
     // both; it is recorded only when it is done.
@@ -1916,6 +1995,7 @@ async fn poll_table(
             if let Some(reached) = reached {
                 token.maximum = reached;
                 token.comparing = reconcile_requested && !at_once;
+                token.once_more |= token.comparing;
                 token_json = token.encode()?;
             }
             // An earlier release, started again on this directory, would read
@@ -2151,6 +2231,7 @@ async fn cheap_probe(
         maximum: maximum.into(),
         session: Some(SESSION.to_owned()),
         comparing: false,
+        once_more: false,
     })
 }
 
@@ -2167,7 +2248,7 @@ pub fn comparison_under_way(
 ) -> Result<bool, PollError> {
     Ok(metadata
         .poll_state(database_id, table)?
-        .and_then(|state| ProbeToken::of_this_session(state.source_token_json.as_deref()?))
+        .and_then(|state| ProbeToken::of_state(&state))
         .is_some_and(|token| token.comparing))
 }
 

@@ -2507,6 +2507,159 @@ async fn a_key_declared_anew_before_the_first_page_costs_no_row() {
     pool.disconnect().await.expect("disconnect");
 }
 
+/// Where a comparison took more than one cycle the tables beside it are
+/// compared once more at its end, and the database is known to be current
+/// then: also after one that stopped among the rows without a cursor, beside a
+/// table that moves on, and when the first try at it failed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn the_comparison_once_more_is_owed_until_it_is_done() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    mysql
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE undated (id INT PRIMARY KEY, n INT, at DATETIME(6));\
+             INSERT INTO undated VALUES (1,0,NULL),(2,0,NULL),(3,0,'2026-01-01');\
+             CREATE TABLE steady (id INT PRIMARY KEY, n INT, updated_at DATETIME(6) NOT NULL);\
+             INSERT INTO steady VALUES (1,0,'2026-01-01'),(2,0,'2026-01-02'),(3,0,'2026-01-03');\
+             CREATE TABLE busy LIKE steady; INSERT INTO busy SELECT * FROM steady;",
+        )
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let mut metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+        .expect("register the source");
+    let names = ["busy", "steady", "undated"];
+    let cycle = |targets, reconcile| {
+        let options = PollOptions {
+            chunk_rows: 1,
+            reconcile,
+            source_defaults_agree: true,
+            cursor_overrides: [("undated".to_owned(), "at".to_owned())].into(),
+            ..PollOptions::default()
+        };
+        run_poll_cycle(
+            &pool,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            options,
+        )
+    };
+    // As the first cycle leaves it that cuts the table's comparison short.
+    let cut_short = |metadata: &mut MetaStore, name: &str, from_the_start: bool| {
+        let state = metadata.poll_state(DATABASE_ID, name).expect("state");
+        let state = state.expect("a polled table");
+        let token = state.source_token_json.expect("a token");
+        let mut token = serde_json::from_str::<serde_json::Value>(&token).expect("JSON");
+        token["comparing"] = true.into();
+        token["once_more"] = true.into();
+        if from_the_start {
+            token["maximum"] = serde_json::json!({"type": "null"});
+        }
+        let cursor = state.cursor_json.filter(|_| !from_the_start);
+        let update = pintail_meta::PollStateUpdate {
+            cursor_column: state.cursor_column.as_deref(),
+            cursor_json: cursor.as_deref(),
+            source_token_json: Some(&token.to_string()),
+            source_count: state.source_count,
+            version: state.version,
+            reconciled: false,
+        };
+        metadata
+            .commit_poll_state(DATABASE_ID, name, &update, "2026-07-01T00:00:00Z")
+            .expect("commit");
+    };
+    let owed = |metadata: &MetaStore| {
+        names.iter().any(|name| {
+            let state = metadata.poll_state(DATABASE_ID, name).expect("state");
+            let token = state.and_then(|state| state.source_token_json);
+            token.is_some_and(|token| token.contains("once_more"))
+        })
+    };
+    let targets = empty_targets(&report, &metadata, workspace.path(), &names);
+    let mut targets = cycle(targets, true).await.expect("poll").targets;
+    let mut wrong = Vec::new();
+
+    cut_short(&mut metadata, "undated", true);
+    let polled = cycle(targets, false).await.expect("poll");
+    if !(polled.tables.iter().all(|table| table.verified)) {
+        wrong.push(format!("without a cursor: {:?}", polled.tables));
+    }
+    if owed(&metadata) {
+        wrong.push("done and still owed".to_owned());
+    }
+    // And is not repeated.
+    let polled = cycle(polled.targets, false).await.expect("poll");
+    assert!(!polled.tables.iter().any(|table| table.compared_in_full));
+    targets = polled.targets;
+
+    let root = format!(
+        "mysql://root:pintail-root@{}:{}/app",
+        dsn_host(&mysql.host),
+        mysql.port
+    );
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let writer = async {
+        let mut connection = mysql_async::Conn::from_url(&root).await.expect("root");
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            connection
+                .query_drop("UPDATE busy SET updated_at = NOW(6)")
+                .await
+                .expect("a change");
+        }
+        connection.disconnect().await.expect("disconnect");
+    };
+    let reading = async {
+        let mut behind = 0;
+        for _ in 0..20 {
+            cut_short(&mut metadata, "steady", false);
+            let polled = cycle(targets, false).await.expect("poll");
+            behind += usize::from(!outcome(&polled, "undated").verified);
+            targets = polled.targets;
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        (targets, behind)
+    };
+    let ((targets, behind), ()) = tokio::join!(reading, writer);
+    if behind > 0 {
+        wrong.push(format!("beside a table that moves on: {behind} of 20"));
+    }
+
+    // A row far behind the cursor, which only a comparison reads, is not what
+    // the column was probed as.
+    mysql
+        .query_batch(
+            "ALTER TABLE steady MODIFY n VARCHAR(8); UPDATE steady SET n = 'many' WHERE id = 1;",
+        )
+        .expect("break it");
+    let polled = cycle(targets, false).await.expect("no row it reads broke");
+    cut_short(&mut metadata, "undated", false);
+    let targets = polled.targets;
+    let failed = cycle(targets, false).await;
+    assert!(failed.is_err(), "the comparison was to fail");
+    drop(failed);
+    mysql
+        .query_batch("UPDATE steady SET n = '0' WHERE id = 1; ALTER TABLE steady MODIFY n INT;")
+        .expect("mend it");
+    let targets = empty_targets(&report, &metadata, workspace.path(), &names);
+    let polled = cycle(targets, false).await.expect("poll");
+    if !(polled.tables.iter().all(|table| table.verified)) {
+        wrong.push(format!("after one that failed: {:?}", polled.tables));
+    }
+    if owed(&metadata) {
+        wrong.push("done and still owed".to_owned());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    pool.disconnect().await.expect("disconnect");
+}
+
 fn options(reconcile: bool) -> PollOptions {
     PollOptions {
         chunk_rows: 2,
