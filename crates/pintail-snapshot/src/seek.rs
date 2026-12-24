@@ -38,6 +38,14 @@ impl<'a> Walk<'a> {
             .collect()
     }
 
+    /// Which of the walk's columns those numbers are of.
+    #[must_use]
+    pub fn numbered(&self) -> Vec<usize> {
+        (0..self.columns.len())
+            .filter(|at| sorts_by_number(self.columns[*at]))
+            .collect()
+    }
+
     /// Where `row` stands in the walk: its values of the walk's columns,
     /// which are at `places` in it, and the numbers after its first `width`.
     #[must_use]

@@ -737,6 +737,104 @@ async fn other_numbers_gone_before_a_copy_goes_on_take_no_row_with_them() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// A copy that a release before 0.1.9 left unfinished went by the labels'
+/// text: its journal has no number beside them, and it may have passed over
+/// rows. It starts over.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_copy_that_went_by_the_text_of_labels_starts_over() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let rows = "(SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 80)";
+    mysql
+        .query_batch(&format!(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT ALL ON *.* TO 'pintail'@'%';\
+             CREATE TABLE ranked (k ENUM('c','a','b','d'), l INT, PRIMARY KEY (k, l));\
+             INSERT INTO ranked SELECT 1 + n DIV 20, n FROM {rows} AS d;\
+             CREATE TABLE picked (l INT, k SET('y','x'), PRIMARY KEY (l, k));\
+             INSERT INTO picked SELECT n DIV 4, n % 4 FROM {rows} AS d;"
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("snapshot DSN"));
+    let report = probe(&pool, "app").await.expect("probe source");
+    let workspace = tempfile::tempdir().expect("snapshot workspace");
+    let metadata_path = workspace.path().join("pintail-meta.db");
+    let mut metadata = MetaStore::open(&metadata_path).expect("metadata");
+    metadata
+        .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-30T00:00:00Z")
+        .expect("register database");
+    let mut wrong = Vec::new();
+    for source in &report.tables {
+        let name = &source.name;
+        let directory = workspace.path().join(name);
+        let copy = |max_new_chunks| {
+            run_snapshot(
+                &pool,
+                &metadata_path,
+                DATABASE_ID,
+                &report,
+                vec![target(source, &directory)],
+                SnapshotOptions {
+                    workers: 1,
+                    chunk_rows: 7,
+                    max_new_chunks,
+                    ..SnapshotOptions::default()
+                },
+            )
+        };
+        assert!(copy(Some(2)).await.is_err(), "{name}: was not cut short");
+        // The journal as such a release has it: the key's values alone.
+        let chunks = metadata.snapshot_chunks(DATABASE_ID, name).expect("chunks");
+        metadata
+            .forget_snapshot_chunks(DATABASE_ID, name)
+            .expect("forget");
+        for chunk in chunks {
+            let plain = |json: Option<String>| {
+                let mut values: Vec<serde_json::Value> =
+                    serde_json::from_str(&json?).expect("a cursor");
+                values.truncate(2);
+                for value in &mut values {
+                    value.as_object_mut().expect("a value").remove("number");
+                }
+                Some(serde_json::to_string(&values).expect("encode"))
+            };
+            let (from, mut to) = (plain(chunk.lo_key_json), plain(chunk.hi_key_json));
+            if name == "ranked" && chunk.chunk_id.ends_with('1') {
+                // After 'c' it asked for what is past it as text: the 'd' rows.
+                to = Some(r#"[{"bytes_hex":"64"},{"int":62}]"#.to_owned());
+            }
+            metadata
+                .start_snapshot_chunk(
+                    DATABASE_ID,
+                    name,
+                    &chunk.chunk_id,
+                    from.as_deref(),
+                    to.as_deref(),
+                )
+                .expect("start");
+            metadata
+                .complete_snapshot_chunk(DATABASE_ID, name, &chunk.chunk_id, chunk.rows)
+                .expect("complete");
+        }
+        mysql
+            .query_batch(&format!("DELETE FROM {name} WHERE l = 1;"))
+            .expect("delete a row it has");
+        let copied = copy(None).await.expect("copy");
+        let held = copied.targets[0].store().snapshot().scan().expect("scan");
+        let there = mysql
+            .query_batch(&format!("SELECT COUNT(*) FROM {name};"))
+            .expect("count");
+        if held.len().to_string() != there.trim() || copied.tables[0].rows != held.len() as u64 {
+            wrong.push(format!(
+                "{name}: {} of {} rows, {:?}",
+                held.len(),
+                there.trim(),
+                copied.tables[0]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// Tables whose key the source sorts by a number and gives as something else,
 /// and how each is shown. An invalid ENUM value is the number 0 and reads as
 /// nothing, as a declared empty label does; a SET has both without a mode.

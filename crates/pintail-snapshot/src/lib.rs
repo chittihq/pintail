@@ -509,6 +509,9 @@ async fn run_snapshot_inner(
     }
 
     let metadata = MetaStore::open(metadata_path)?;
+    for target in &mut targets {
+        start_over_where_read_by_text(&metadata, database_id, target)?;
+    }
     for target in &targets {
         let key_json = serde_json::to_string(&target.source.key.columns)
             .map_err(|error| anyhow::anyhow!("serialize snapshot key: {error}"))?;
@@ -782,6 +785,57 @@ async fn run_snapshot_inner(
         tables: table_outcomes,
         failed,
         targets: populated,
+    })
+}
+
+/// Forgets a copy that an earlier release left unfinished under an ENUM or a
+/// SET. It went on from the label as text, which is not the order the source
+/// has, and may have passed over rows already: the pages it has are not a
+/// part of the table that a copy can go on from.
+fn start_over_where_read_by_text(
+    metadata: &MetaStore,
+    database_id: &str,
+    target: &mut SnapshotTarget,
+) -> Result<(), SnapshotError> {
+    let name = &target.source.name;
+    let numbered = numbered_keys(&target.source);
+    let by_text = metadata
+        .snapshot_chunks(database_id, name)?
+        .iter()
+        .filter(|chunk| chunk.status == SnapshotChunkStatus::Completed)
+        .any(|chunk| pages_went_by_text(chunk.hi_key_json.as_deref(), &numbered));
+    if by_text {
+        pintail_log::log_warn!(
+            "snapshot table db={database_id} table={name} starts over: an earlier release copied \
+             a part of it in the order of its labels' text"
+        );
+        target
+            .store
+            .bulk_ingest_snapshot_covering(Vec::new(), (Bound::Unbounded, Bound::Unbounded))?;
+        metadata.forget_snapshot_chunks(database_id, name)?;
+    }
+    Ok(())
+}
+
+/// The places in a table's key of the columns the source sorts by a number
+/// and shows as text.
+fn numbered_keys(source: &SourceTable) -> Vec<usize> {
+    let column = |name: &String| {
+        let mut columns = source.columns.iter();
+        columns.find(|column| column.name.eq_ignore_ascii_case(name))
+    };
+    Walk::new(source.key.columns.iter().filter_map(column).collect()).numbered()
+}
+
+/// Whether the journaled end of a chunk lacks the numbers a walk goes on by.
+/// Releases before 0.1.9 did not have them.
+fn pages_went_by_text(end: Option<&str>, numbered: &[usize]) -> bool {
+    let Some(Ok(end)) = end.map(serde_json::from_str::<Vec<serde_json::Value>>) else {
+        return false;
+    };
+    numbered.iter().any(|at| {
+        end.get(*at)
+            .is_some_and(|value| !value.is_null() && value.get(NUMBER).is_none())
     })
 }
 
@@ -1110,6 +1164,7 @@ async fn snapshot_table(
             .map(|index| &source.columns[*index])
             .collect(),
     );
+    let numbered = walk.numbered();
     // A copy taken up again goes by what is there now, and the chunks it has
     // may hold rows with numbers that have gone since.
     let ordered = !(holds_other_numbers(transaction, &target.source, &qualified_table).await?
@@ -1123,7 +1178,8 @@ async fn snapshot_table(
     loop {
         let chunk_id = format!("chunk-{page:020}");
         if let Some(record) = completed.get(&chunk_id)
-            && let JournalResume::Skip(next) = journal_cursor(record, key_indices.is_empty())?
+            && let JournalResume::Skip(next) =
+                journal_cursor(record, key_indices.is_empty(), &numbered)?
         {
             skipped_chunks += 1;
             cursor = next;
@@ -1197,11 +1253,11 @@ async fn snapshot_table(
             let chunk_reserved = reserve_snapshot_chunk(newly_completed, options.max_new_chunks)?;
             let lo_json = cursor
                 .as_ref()
-                .map(|values| cursor_json(values))
+                .map(|values| cursor_json(values, &numbered))
                 .transpose()?;
             let hi_json = next_cursor
                 .as_ref()
-                .map(|values| cursor_json(values))
+                .map(|values| cursor_json(values, &numbered))
                 .transpose()?;
             metadata.start_snapshot_chunk(
                 database_id,
@@ -1429,20 +1485,36 @@ enum JournalResume {
 fn journal_cursor(
     record: &pintail_meta::SnapshotChunkRecord,
     keyless: bool,
+    numbered: &[usize],
 ) -> Result<JournalResume, SnapshotError> {
     if keyless {
         return Ok(JournalResume::Skip(None));
     }
     match record.hi_key_json.as_deref() {
-        Some(json) => Ok(JournalResume::Skip(Some(cursor_from_json(json)?))),
+        Some(json) => Ok(JournalResume::Skip(Some(cursor_from_json(json, numbered)?))),
         None => Ok(JournalResume::Reread),
     }
 }
 
-fn cursor_from_json(json: &str) -> Result<Vec<MysqlValue>, SnapshotError> {
+/// What a value in the journal has beside itself where the source sorts it by
+/// a number. A release before 0.1.9 reads the first of the two and is not
+/// disturbed by it.
+const NUMBER: &str = "number";
+
+/// The reverse of [`cursor_json`]: the values, and then their numbers.
+fn cursor_from_json(json: &str, numbered: &[usize]) -> Result<Vec<MysqlValue>, SnapshotError> {
     let values: Vec<serde_json::Value> = serde_json::from_str(json)
         .map_err(|error| SnapshotError::Metadata(anyhow::anyhow!("snapshot cursor: {error}")))?;
-    values.iter().map(json_mysql_value).collect()
+    let mut cursor = values
+        .iter()
+        .map(json_mysql_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    cursor.extend(numbered.iter().map(|at| {
+        let number = values.get(*at).and_then(|value| value.get(NUMBER));
+        let number = number.and_then(serde_json::Value::as_u64);
+        number.map_or(MysqlValue::NULL, MysqlValue::UInt)
+    }));
+    Ok(cursor)
 }
 
 fn json_mysql_value(value: &serde_json::Value) -> Result<MysqlValue, SnapshotError> {
@@ -2137,8 +2209,21 @@ fn preserve_handoff_position(
     }
 }
 
-fn cursor_json(values: &[MysqlValue]) -> Result<String, SnapshotError> {
-    let values = values.iter().map(mysql_value_json).collect::<Vec<_>>();
+/// Where a walk stands, for the journal: its values, each with its number
+/// where it has one, which come after all of them.
+fn cursor_json(values: &[MysqlValue], numbered: &[usize]) -> Result<String, SnapshotError> {
+    let (values, numbers) = values.split_at(values.len() - numbered.len());
+    let mut values = values.iter().map(mysql_value_json).collect::<Vec<_>>();
+    for (at, number) in numbered.iter().zip(numbers) {
+        let number = match number {
+            MysqlValue::UInt(number) => *number,
+            MysqlValue::Int(number) => number.cast_unsigned(),
+            _ => continue,
+        };
+        if let Some(serde_json::Value::Object(value)) = values.get_mut(*at) {
+            value.insert(NUMBER.to_owned(), number.into());
+        }
+    }
     serde_json::to_string(&values).map_err(|error| SnapshotError::Metadata(anyhow::anyhow!(error)))
 }
 
@@ -2239,10 +2324,33 @@ pub(crate) mod tests {
             MysqlValue::Date(2026, 9, 5, 7, 55, 45, 123_456),
             MysqlValue::Time(true, 3, 4, 5, 6, 7),
         ];
-        let json = super::cursor_json(&values).expect("encode");
-        assert_eq!(super::cursor_from_json(&json).expect("decode"), values);
-        assert!(super::cursor_from_json("[{\"kind\":1}]").is_err());
-        assert!(super::cursor_from_json("[{\"bytes_hex\":\"abc\"}]").is_err());
+        let json = super::cursor_json(&values, &[]).expect("encode");
+        assert_eq!(super::cursor_from_json(&json, &[]).expect("decode"), values);
+        assert!(super::cursor_from_json("[{\"kind\":1}]", &[]).is_err());
+        assert!(super::cursor_from_json("[{\"bytes_hex\":\"abc\"}]", &[]).is_err());
+    }
+
+    /// An earlier release takes the first entry of a value for the value.
+    #[test]
+    fn a_label_is_journaled_with_its_number_beside_it() {
+        let text = |value: &str| MysqlValue::Bytes(value.into());
+        let cursor = [text("b"), MysqlValue::Int(7), MysqlValue::NULL];
+        let cursor = [&cursor[..], &[MysqlValue::UInt(2), MysqlValue::NULL]].concat();
+        let json = super::cursor_json(&cursor, &[0, 2]).expect("encode");
+        assert_eq!(json, r#"[{"bytes_hex":"62","number":2},{"int":7},null]"#);
+        assert_eq!(
+            super::cursor_from_json(&json, &[0, 2]).expect("decode"),
+            cursor
+        );
+        assert_eq!(
+            super::cursor_from_json(&json, &[]).expect("decode"),
+            cursor[..3]
+        );
+        assert!(!super::pages_went_by_text(Some(&json), &[0, 2]));
+        let earlier = r#"[{"bytes_hex":"62"},{"int":7},null]"#;
+        assert!(super::pages_went_by_text(Some(earlier), &[0, 2]));
+        assert!(!super::pages_went_by_text(Some(earlier), &[2]));
+        assert!(!super::pages_went_by_text(None, &[0]));
     }
 
     #[test]
@@ -2255,19 +2363,19 @@ pub(crate) mod tests {
             rows: 100_000,
         };
         assert_eq!(
-            super::journal_cursor(&record, false).expect("cursor"),
+            super::journal_cursor(&record, false, &[]).expect("cursor"),
             super::JournalResume::Skip(Some(vec![MysqlValue::Int(400_000)]))
         );
         // Offset paging carries no cursor; the page number is the resume.
         assert_eq!(
-            super::journal_cursor(&record, true).expect("cursor"),
+            super::journal_cursor(&record, true, &[]).expect("cursor"),
             super::JournalResume::Skip(None)
         );
         // A keyed chunk without an upper key has to be read again.
         let mut bare = record;
         bare.hi_key_json = None;
         assert_eq!(
-            super::journal_cursor(&bare, false).expect("cursor"),
+            super::journal_cursor(&bare, false, &[]).expect("cursor"),
             super::JournalResume::Reread
         );
     }

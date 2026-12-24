@@ -3561,6 +3561,23 @@ impl MetaStore {
         Ok(chunks)
     }
 
+    /// Forgets how far the copy of one table has come: it starts over.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the chunk journal cannot be written.
+    pub fn forget_snapshot_chunks(&self, database_id: &str, table_name: &str) -> Result<()> {
+        self.connection
+            .execute(
+                "DELETE FROM snapshot_chunks WHERE db_id = ?1 AND table_name = ?2",
+                (database_id, table_name),
+            )
+            .with_context(|| {
+                format!("failed to clear the chunk journal for {database_id}.{table_name}")
+            })?;
+        Ok(())
+    }
+
     /// Marks a chunk running, resetting a prior failed/interrupted attempt.
     ///
     /// # Errors
