@@ -7678,7 +7678,7 @@ fn merge_turns() -> &'static std::sync::Mutex<HashMap<PathBuf, u64>> {
 }
 
 /// What a merge that a stream started is for.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MergeFor {
     /// The table's turn.
     Turn,
@@ -7687,9 +7687,12 @@ enum MergeFor {
 }
 
 /// The merges streams of this process started, by the directory of their
-/// table, until one looks and finds them done.
-fn merges_started() -> std::sync::MutexGuard<'static, HashMap<PathBuf, MergeFor>> {
-    static STARTED: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, MergeFor>>> =
+/// table: which one, and what for.
+type MergesStarted = HashMap<PathBuf, (u64, MergeFor)>;
+
+/// Those not yet looked at and found done.
+fn merges_started() -> std::sync::MutexGuard<'static, MergesStarted> {
+    static STARTED: std::sync::OnceLock<std::sync::Mutex<MergesStarted>> =
         std::sync::OnceLock::new();
     STARTED
         .get_or_init(std::sync::Mutex::default)
@@ -7697,20 +7700,30 @@ fn merges_started() -> std::sync::MutexGuard<'static, HashMap<PathBuf, MergeFor>
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Records the merge that was just started on `target`.
+fn note_started(target: &mut CdcTarget, what: MergeFor) {
+    if let Some(merge) = target.store.running_merge() {
+        let directory = target.store.directory().to_path_buf();
+        merges_started().insert(directory, (merge, what));
+    }
+}
+
 /// The merges an earlier stream started that still run, one for each of
-/// `targets`. One that is done is published.
+/// `targets`. One that is done is published. Another that a flush started
+/// after it, as it does on a busy table, is not one of them: it would keep
+/// the place for good.
 fn merges_still_running(targets: &mut [CdcTarget]) -> Vec<Option<MergeFor>> {
     targets
         .iter_mut()
         .map(|target| {
-            let running = target.store.still_merging();
+            let running = target.store.running_merge();
             let mut started = merges_started();
-            if running {
-                started.get(target.store.directory()).copied()
-            } else {
-                started.remove(target.store.directory());
-                None
+            let (merge, what) = *started.get(target.store.directory())?;
+            if running == Some(merge) {
+                return Some(what);
             }
+            started.remove(target.store.directory());
+            None
         })
         .collect()
 }
@@ -7767,7 +7780,7 @@ fn start_merges(targets: &mut [CdcTarget], stop: Option<&CycleStop>) -> usize {
         if start_merge(&mut targets[index], TableStore::maintain) {
             in_their_turn += 1;
             let directory = targets[index].store.directory().to_path_buf();
-            merges_started().insert(directory.clone(), MergeFor::Turn);
+            note_started(&mut targets[index], MergeFor::Turn);
             let mut turns = merge_turns()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7798,9 +7811,8 @@ fn start_merges(targets: &mut [CdcTarget], stop: Option<&CycleStop>) -> usize {
             break;
         }
         if start_merge(&mut targets[index], TableStore::merge_pile) {
-            let directory = targets[index].store.directory();
-            waiting().served(directory);
-            merges_started().insert(directory.to_path_buf(), MergeFor::Pile);
+            waiting().served(targets[index].store.directory());
+            note_started(&mut targets[index], MergeFor::Pile);
             return running + 1;
         }
     }
@@ -9861,6 +9873,58 @@ mod tests {
         drop(targets);
         let targets = small_targets(directory.path(), 10);
         assert_eq!(targets[9].store.segment_count(), 1);
+    }
+
+    /// A busy table: the merge a stream started on it for its pile is done, and
+    /// a flush has started the next one. That one does not hold the place of
+    /// the first, so the pile of another table is merged beside it.
+    #[test]
+    fn a_merge_a_flush_started_does_not_keep_the_place_of_an_earlier_one() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut targets = small_targets(directory.path(), 4);
+        let write = |target: &mut CdcTarget, ids: std::ops::Range<i64>, version| {
+            target
+                .store
+                .ingest_cdc(numbered(ids, version))
+                .expect("ingest");
+            target.store.flush().expect("flush");
+        };
+        for part in 0..80 {
+            write(&mut targets[0], part * 10..part * 10 + 10, 1);
+        }
+        let none = std::collections::BTreeSet::new();
+        // As its pile: with two turns taken by others there is no other way.
+        for table in [1, 2] {
+            write(&mut targets[table], 0..10, 1);
+            write(&mut targets[table], 0..10, 2);
+        }
+        super::maintain_targets(&mut targets[1..], None, true, &none);
+        assert!(super::start_merge(&mut targets[0], TableStore::merge_pile));
+        super::note_started(&mut targets[0], super::MergeFor::Pile);
+        for target in &mut targets[..3] {
+            while target.store.still_merging() {
+                std::thread::yield_now();
+            }
+        }
+
+        // Long enough to run until this test has looked at it.
+        write(&mut targets[0], 0..300_000, 5);
+        write(&mut targets[0], 0..300_000, 6);
+        targets[0].store.maintain().expect("maintain");
+        for table in [1, 2] {
+            write(&mut targets[table], 0..10, 3);
+        }
+        for part in 0..80 {
+            write(&mut targets[3], part * 10..part * 10 + 10, 1);
+        }
+        // Both turns go to the tables before the last, whose pile is left.
+        super::merge_turns()
+            .lock()
+            .expect("turns")
+            .insert(targets[3].store.directory().to_path_buf(), u64::MAX / 2);
+        assert_eq!(super::merges_still_running(&mut targets), [None; 4]);
+        super::maintain_targets(&mut targets, None, true, &none);
+        assert_eq!(targets[3].store.pile_files().expect("files"), 0);
     }
 
     const LONG_MERGE_DIRECTORY: &str = "PINTAIL_TEST_LONG_MERGE_DIRECTORY";

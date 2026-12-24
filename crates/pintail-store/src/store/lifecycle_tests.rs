@@ -25,6 +25,7 @@ fn dropping_store_keeps_writer_lock_until_background_output_finishes() {
         worker: Some(worker),
         receiver,
         stop: Arc::default(),
+        number: 0,
         ids: 0..0,
         input_files: Vec::new(),
         depth: 1,
@@ -109,6 +110,7 @@ fn reset_discards_completed_unpublished_compaction_outputs() {
         worker: Some(worker),
         receiver,
         stop: Arc::default(),
+        number: 0,
         ids: 0..0,
         input_files: inputs
             .iter()
@@ -5025,6 +5027,7 @@ mod piles {
                 worker: Some(std::thread::spawn(move || drop(sender))),
                 receiver,
                 stop: Arc::default(),
+                number: 0,
                 ids: 0..0,
                 input_files: Vec::new(),
                 depth: 1,

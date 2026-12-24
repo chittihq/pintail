@@ -531,6 +531,8 @@ pub(crate) struct BackgroundMerge {
     /// Set to have it end early, with nothing to publish.
     stop: Arc<std::sync::atomic::AtomicBool>,
     input_files: Vec<String>,
+    /// Tells it from every other merge of this process.
+    number: u64,
     /// The segment IDs reserved for what it writes.
     ids: std::ops::Range<u64>,
     /// The most inputs the rewrite holds open at one key.
@@ -545,6 +547,12 @@ pub(crate) struct BackgroundMerge {
 }
 
 impl BackgroundMerge {
+    /// The number of a merge about to start.
+    fn next_number() -> u64 {
+        static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Asks it to end early.
     pub(crate) fn stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -734,6 +742,12 @@ impl TableStore {
     /// Whether a merge or an upgrade of this table runs, one an earlier
     /// writer of it started included. One that has ended is published first.
     pub fn still_merging(&mut self) -> bool {
+        self.running_merge().is_some()
+    }
+
+    /// Which merge or upgrade of this table runs, if any: a number no other
+    /// one of this process has. One that has ended is published first.
+    pub fn running_merge(&mut self) -> Option<u64> {
         if self
             .background
             .as_ref()
@@ -741,7 +755,7 @@ impl TableStore {
         {
             self.settle_background_merge();
         }
-        self.background.is_some()
+        self.background.as_ref().map(|merge| merge.number)
     }
 
     /// Waits for the merge in flight and publishes what it wrote. A merge
@@ -2428,6 +2442,7 @@ impl TableStore {
             receiver,
             stop,
             input_files,
+            number: BackgroundMerge::next_number(),
             ids: id_base..id_base.saturating_add(RESERVED_SEGMENT_IDS),
             depth: 1,
             upgrade: Some(bytes),
@@ -2652,6 +2667,7 @@ impl TableStore {
             receiver,
             stop,
             input_files,
+            number: BackgroundMerge::next_number(),
             ids: id_base..id_base.saturating_add(RESERVED_SEGMENT_IDS),
             depth: plan.open.inputs,
             upgrade: None,
