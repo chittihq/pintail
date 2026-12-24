@@ -10,12 +10,16 @@
 ///   bun run benchmark/render-speed-ledger.ts --check
 ///   bun run benchmark/render-speed-ledger.ts --release v0.1.8 [--dry-run]
 ///     [--bench-commit <c>] [--corpus-commit <c>] [--replace]
+///     [--only analytical|corpus]
 ///   bun run benchmark/render-speed-ledger.ts --fill
 ///
 /// `--release` takes the newest commits that changed the two artifacts,
 /// unless told otherwise, and appends one analytical column and one corpus
 /// run. Earlier columns keep their bytes. `--replace` overwrites the last
 /// column instead, when it already carries that release's name.
+///
+/// `--only` adds one of the two, for a release that has no complete run of
+/// the other yet. The half not named is left as it is, with `--replace` too.
 ///
 /// The prose is written by hand. A figure in it that comes from the data
 /// sits in `<span data-n="key">`, and both modes fail when it disagrees with
@@ -377,40 +381,54 @@ function main() {
       if (git('status', '--porcelain', '--', path)) throw new Error(`${path} is not committed: bank it first`)
       return git('log', '-1', '--abbrev=8', '--format=%h', '--', path).trim()
     }
-    const benchCommit = banked(RESULTS, '--bench-commit')
-    const corpusCommit = banked(CORPUS_CSV, '--corpus-commit')
-    if (bench.cols.at(-1)!.release === release) {
-      if (!args.includes('--replace')) throw new Error(`the page already ends with ${release}: pass --replace`)
-      bench.cols.pop()
-      engine.pop()
-      for (const row of bench.rows) row.cells.pop()
-      corpus.pop()
-    }
-    const artifact = artifactOf(benchCommit)
-    const same = bench.cols.find(
-      (column) => !PAGE_ONLY.has(column.release) &&
-        artifactOf(ARTIFACT_COMMIT[column.release] ?? column.commit).generatedAt === artifact.generatedAt,
-    )
-    if (same) throw new Error(`${RESULTS} at ${benchCommit} is the run ${same.release} already shows`)
-    const csv = parseCsv(git('show', `${corpusCommit}:${CORPUS_CSV}`))
-    const measured = csv[0].measured_at
-    const shown = corpus.find((run) => rowsOf(run.commit)[0].measured_at === measured)
-    if (shown) throw new Error(`${CORPUS_CSV} at ${corpusCommit} is the run ${shown.commit} already shows`)
+    const only = option('--only')
+    if (args.includes('--only') && only !== 'analytical' && only !== 'corpus')
+      throw new Error('--only takes analytical or corpus')
+    const replace = args.includes('--replace')
+    const last = bench.cols.at(-1)!.release === release
+    if (only === 'corpus' && !last) throw new Error(`the page does not end with ${release}: add its analytical column first`)
+    if (only !== 'corpus' && last && !replace) throw new Error(`the page already ends with ${release}: pass --replace`)
+    // A run no newer than the column before this one is an earlier release's.
+    if (only !== 'analytical' && last && replace && corpus.at(-1)!.date <= bench.cols.at(-2)!.date)
+      throw new Error(`the page has no corpus run of ${release} to replace: use --only`)
 
-    const column = benchColumn(artifact, names)
-    bench.cols.push({ release, date: artifact.generatedAt.slice(0, 10), commit: benchCommit })
-    bench.rows.forEach((row, index) => row.cells.push(column.cells[index]))
-    engine.push(column.engine)
-    const subject = git('log', '-1', '--format=%s', corpusCommit).trim()
-    corpus.push(corpusRun(csv, corpusCommit, measured.slice(0, 10), subject))
-    csvs.set(corpusCommit, csv)
-    html = withConstant(html, 'BENCH', bench)
-    html = withConstant(html, 'ENGINE', engine)
-    html = withConstant(html, 'CORPUS', corpus)
-    html = withConstant(html, 'FIRST_FAMILIES', familyTimes(atScale(rowsOf(corpus[0].commit))))
-    html = withConstant(html, 'CASES', caseTable(csv))
+    if (only !== 'corpus') {
+      const benchCommit = banked(RESULTS, '--bench-commit')
+      if (last) {
+        bench.cols.pop()
+        engine.pop()
+        for (const row of bench.rows) row.cells.pop()
+      }
+      const artifact = artifactOf(benchCommit)
+      const same = bench.cols.find(
+        (column) => !PAGE_ONLY.has(column.release) &&
+          artifactOf(ARTIFACT_COMMIT[column.release] ?? column.commit).generatedAt === artifact.generatedAt,
+      )
+      if (same) throw new Error(`${RESULTS} at ${benchCommit} is the run ${same.release} already shows`)
+      const column = benchColumn(artifact, names)
+      bench.cols.push({ release, date: artifact.generatedAt.slice(0, 10), commit: benchCommit })
+      bench.rows.forEach((row, index) => row.cells.push(column.cells[index]))
+      engine.push(column.engine)
+      html = withConstant(html, 'BENCH', bench)
+      html = withConstant(html, 'ENGINE', engine)
+      console.log(`${release}: analytical run ${benchCommit}`)
+    }
+    if (only !== 'analytical') {
+      const corpusCommit = banked(CORPUS_CSV, '--corpus-commit')
+      if (last && replace) corpus.pop()
+      const csv = parseCsv(git('show', `${corpusCommit}:${CORPUS_CSV}`))
+      const measured = csv[0].measured_at
+      const shown = corpus.find((run) => rowsOf(run.commit)[0].measured_at === measured)
+      if (shown) throw new Error(`${CORPUS_CSV} at ${corpusCommit} is the run ${shown.commit} already shows`)
+      const subject = git('log', '-1', '--format=%s', corpusCommit).trim()
+      corpus.push(corpusRun(csv, corpusCommit, measured.slice(0, 10), subject))
+      csvs.set(corpusCommit, csv)
+      html = withConstant(html, 'CORPUS', corpus)
+      html = withConstant(html, 'FIRST_FAMILIES', familyTimes(atScale(rowsOf(corpus[0].commit))))
+      html = withConstant(html, 'CASES', caseTable(csv))
+      console.log(`${release}: corpus run ${corpusCommit} (measured at ${csv[0].commit})`)
+    }
     if (!args.includes('--dry-run')) writeFileSync(pagePath, html)
-    console.log(`${release}: analytical run ${benchCommit}, corpus run ${corpusCommit} (measured at ${csv[0].commit})`)
   }
 
   if (fill) {

@@ -153,6 +153,11 @@ bun run benchmark/run-corpus.ts --scales 1,10000
 bun run benchmark/render-speed-ledger.ts --release v0.1.8
 ```
 
+`run-corpus.ts` reads whatever case list `validate-out/oracle-outcomes.json`
+holds, an old one included: check that the count it prints is the release's
+own. Without a complete corpus run, `--only analytical` adds the column
+alone, and `--only corpus` adds the run later.
+
 The last command appends the column, then lists each figure of the prose
 the new data makes stale, with its new value. Rewrite those, and
 `--check` passes. A figure quoted in the prose sits in
