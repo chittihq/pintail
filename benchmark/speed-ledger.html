@@ -86,6 +86,7 @@ th[role=button]:hover{color:var(--ink)}
 .b-diff{background:var(--ch-soft);color:var(--ch)}
 #changes th.q{white-space:normal}
 #changes td:nth-child(4){white-space:normal;min-width:170px}
+#changes tr.grp td{background:var(--rail)}
 #changes tr.grp th{background:var(--rail);color:var(--muted);font-family:var(--mono);font-size:.7rem;border-right:0}
 @media (max-width:560px){ th.q,td.q{min-width:150px} td.sql{max-width:260px} }
 </style>
@@ -130,7 +131,7 @@ th[role=button]:hover{color:var(--ink)}
   <div class="scroller"><table id="changes">
     <thead><tr><th class="q">Change</th><th>Before</th><th>After</th><th>Measured</th><th>Source</th></tr></thead>
     <tbody>
-      <tr class="grp"><th class="q" colspan="5" scope="colgroup">0.1.8, after the last candidate</th></tr>
+      <tr class="grp"><th class="q">0.1.8, after the last candidate</th><td colspan="4"></td></tr>
       <tr><th class="q"><code>AND</code>/<code>OR</code> filters as packed masks (TPC-H Q7)</th><td>853 ms</td><td><span class="ms">278 ms</span></td><td>SF1, 8 vCPU</td><td>packed-truth-filters.md</td></tr>
       <tr><th class="q">The condition an <code>OR</code> implies for each joined table (Q7)</th><td>314 ms</td><td><span class="ms">43 ms</span></td><td>SF1, 8 vCPU</td><td>or-implied-filters.md</td></tr>
       <tr><th class="q">A join&rsquo;s keys handed to the scan on its other side (Q8)</th><td>198 ms</td><td><span class="ms">54 ms</span></td><td>SF1, 8 vCPU</td><td>probe-membership.md</td></tr>
@@ -149,13 +150,13 @@ th[role=button]:hover{color:var(--ink)}
       <tr><th class="q">Grouped <code>COUNT</code> with a derived table on the right</th><td>5.5 s</td><td><span class="ms">0.15 s</span></td><td>against rc4; 8 vCPU</td><td>CHANGELOG.md</td></tr>
       <tr><th class="q">A poll that finds 15,000 changed rows of 4.5 KB</th><td>over 4 min</td><td><span class="ms">2.8 s</span></td><td>against rc4; one run each, 8 vCPU</td><td>CHANGELOG.md</td></tr>
       <tr><th class="q">Planning a merge over 800 overlapping small files</th><td>52 s</td><td><span class="ms">under 0.1 s</span></td><td>one run each, 8 vCPU</td><td>CHANGELOG.md</td></tr>
-      <tr class="grp"><th class="q" colspan="5" scope="colgroup">0.1.8-rc5</th></tr>
+      <tr class="grp"><th class="q">0.1.8-rc5</th><td colspan="4"></td></tr>
       <tr><th class="q">Decimal products under an aggregate (TPC-H Q1), three changes together</th><td>3,353 ms</td><td><span class="ms">136 ms</span></td><td>SF1, 16 vCPU</td><td>tpch-sf1-xlarge.md</td></tr>
       <tr><th class="q">Sums of computed decimals without a <code>GROUP BY</code></th><td>3,229 ms</td><td><span class="ms">778 ms</span></td><td>SF1, 8 vCPU</td><td>fused-computed-projection.md</td></tr>
       <tr><th class="q">A prepared text lookup on wide rows, no longer run when prepared</th><td>15.6 s</td><td><span class="ms">10 ms</span></td><td>against rc4; 10M rows, 8 vCPU</td><td>point-lookup-replay.md</td></tr>
       <tr><th class="q">A one-row write beside an open snapshot of a 60 MB memtable</th><td>60 ms</td><td><span class="ms">0.08 ms</span></td><td>in process, 8 vCPU</td><td>memtable-copy-on-write.md</td></tr>
       <tr><th class="q">First copy of six tables, 3.6M rows</th><td>4.66 s</td><td><span class="ms">3.63 s</span></td><td>8 vCPU</td><td>snapshot-job-runtime.md</td></tr>
-      <tr class="grp"><th class="q" colspan="5" scope="colgroup">0.1.8-rc4</th></tr>
+      <tr class="grp"><th class="q">0.1.8-rc4</th><td colspan="4"></td></tr>
       <tr><th class="q">Range count on a DECIMAL column against a decimal literal</th><td>3.7 s</td><td><span class="ms">6 ms</span></td><td>20M rows, 8 vCPU</td><td>decimal-literal-filters.md</td></tr>
       <tr><th class="q">First 100 rows from a moment, in time order</th><td>185 ms</td><td><span class="ms">33 ms</span></td><td>20M rows, 8 vCPU</td><td>limited-sort-ordered-input.md</td></tr>
       <tr><th class="q">Join on a DECIMAL range, no equality</th><td>8,436 ms</td><td><span class="ms">12.4 ms</span></td><td>3,000 rows a side, in process, 8 vCPU</td><td>inequality-join-search.md</td></tr>
@@ -172,7 +173,7 @@ th[role=button]:hover{color:var(--ink)}
       <tr><th class="q">Four JSON functions of one document</th><td>952 ms</td><td><span class="ms">642 ms</span></td><td>400,000 rows, in process, 8 vCPU</td><td>per-row-lanes.md</td></tr>
       <tr><th class="q">TIME functions of a TIME column</th><td>1,281 ms</td><td><span class="ms">798 ms</span></td><td>400,000 rows, in process, 8 vCPU</td><td>per-row-lanes.md</td></tr>
       <tr><th class="q">A window that spills to disk</th><td>2,240 ms</td><td><span class="ms">1,417 ms</span></td><td>400,000 rows, in process, 8 vCPU</td><td>per-row-lanes.md</td></tr>
-      <tr class="grp"><th class="q" colspan="5" scope="colgroup">0.1.8-rc3</th></tr>
+      <tr class="grp"><th class="q">0.1.8-rc3</th><td colspan="4"></td></tr>
       <tr><th class="q">Long scan rounds: filtered count (Q2)</th><td>1.94 ms</td><td><span class="ms">1.45 ms</span></td><td>20M rows, 8 vCPU</td><td>query-path-overhead.md</td></tr>
       <tr><th class="q">Long scan rounds: top 10 spenders (Q6)</th><td>44.2 ms</td><td><span class="ms">33.1 ms</span></td><td>20M rows, 8 vCPU</td><td>query-path-overhead.md</td></tr>
       <tr><th class="q">Full-table <code>COUNT(*)</code> (Q1), sent back to back</th><td>0.112 ms</td><td><span class="ms">0.085 ms</span></td><td>20M rows, 8 vCPU</td><td>query-path-overhead.md</td></tr>
@@ -187,7 +188,7 @@ th[role=button]:hover{color:var(--ink)}
       <tr><th class="q">A backlog of 2.69M row changes, from start to match</th><td>11.96 s</td><td><span class="ms">8.60 s</span></td><td>8 vCPU</td><td>ingest-overhead.md</td></tr>
       <tr><th class="q">Rows left stale by a foreign-key cascade, median time</th><td>375 s</td><td><span class="ms">25 s</span></td><td>600 s interval, 8 vCPU</td><td>fk-cascade-drift.md</td></tr>
       <tr><th class="q">A cascade repair pass over 10M child rows</th><td>135.5 s</td><td><span class="ms">1.5 s</span></td><td>1% repaired, 8 vCPU</td><td>fk-cascade-drift.md</td></tr>
-      <tr class="grp"><th class="q" colspan="5" scope="colgroup">Slower than before</th></tr>
+      <tr class="grp"><th class="q">Slower than before</th><td colspan="4"></td></tr>
       <tr><th class="q">A selective list joined back by id, in a mix of five shapes</th><td>1.0 s</td><td><span class="ms behind">4.9 s</span></td><td>dev before 0.1.8 against rc4; 24M rows, 8 clients, 8 vCPU, 4 GB</td><td>scan-pool-wait.md</td></tr>
       <tr><th class="q"><code>UNION</code> of one text column, 100,000 rows a branch</th><td>6.6 ms</td><td><span class="ms behind">19.2 ms</span></td><td>since rc3; dev before 0.1.8 against rc2, 8 vCPU</td><td>corpus-rc2-to-0.1.8.md</td></tr>
       <tr><th class="q"><code>COUNT</code> over a <code>UNION ALL</code> of that column</th><td>5.7 ms</td><td><span class="ms behind">15.0 ms</span></td><td>since rc3; dev before 0.1.8 against rc2, 8 vCPU</td><td>corpus-rc2-to-0.1.8.md</td></tr>
@@ -408,16 +409,16 @@ const ems=v=>v==null?"—":(v<10?v.toFixed(1):Math.round(v).toLocaleString())+" 
 
 /* ratio chart: two series */
 (function(){
-  const W=900,H=250,L=54,R=16,T=18,B=46,ns="http://www.w3.org/2000/svg";
+  const W=900,H=250,L=54,R=28,T=34,B=46,ns="http://www.w3.org/2000/svg";
   const my=CORPUS.map(c=>c.ratio),ch=CORPUS.map(c=>c.three.vs_ch);
-  const maxR=Math.max(...my,...ch),minR=1;
+  const maxR=Math.max(...my,...ch),minR=0;
   const x=i=>L+(W-L-R)*(CORPUS.length===1?0:i/(CORPUS.length-1));
   const y=r=>T+(H-T-B)*(1-(r-minR)/(maxR-minR||1));
   const mk=(n,a)=>{const e=document.createElementNS(ns,n);for(const k in a)e.setAttribute(k,a[k]);return e;};
   const svg=document.createElementNS(ns,"svg");
   svg.setAttribute("viewBox",`0 0 ${W} ${H}`);svg.setAttribute("role","img");
   svg.setAttribute("aria-label",`Pintail relative to MySQL fell from ${my[0]} to ${my[my.length-1]} times, and relative to ClickHouse from ${ch[0]} to ${ch[ch.length-1]} times`);
-  for(let v=1;v<=Math.ceil(maxR);v++){
+  for(let v=0;v<=Math.floor(maxR);v++){
     svg.appendChild(mk("line",{x1:L,x2:W-R,y1:y(v),y2:y(v),stroke:"var(--hair)","stroke-width":1}));
     const tx=mk("text",{x:L-10,y:y(v)+4,"text-anchor":"end",fill:"var(--muted)","font-size":11,"font-family":"var(--mono)"});
     tx.textContent=v+"×";svg.appendChild(tx);
@@ -438,9 +439,9 @@ const ems=v=>v==null?"—":(v<10?v.toFixed(1):Math.round(v).toLocaleString())+" 
     const t=mk("text",{x:x(i),y:H-3,"text-anchor":"middle",fill:"var(--muted)","font-size":9.5,"font-family":"var(--mono)"});
     t.textContent=c.date.slice(5);svg.appendChild(t);
   });
-  const key=mk("text",{x:W-R,y:T+4,"text-anchor":"end","font-size":10.5,"font-family":"var(--mono)",fill:"var(--gain)"});
+  const key=mk("text",{x:W-R,y:T-22,"text-anchor":"end","font-size":10.5,"font-family":"var(--mono)",fill:"var(--gain)"});
   key.textContent="vs MySQL";svg.appendChild(key);
-  const key2=mk("text",{x:W-R,y:T+18,"text-anchor":"end","font-size":10.5,"font-family":"var(--mono)",fill:"var(--ch)"});
+  const key2=mk("text",{x:W-R,y:T-8,"text-anchor":"end","font-size":10.5,"font-family":"var(--mono)",fill:"var(--ch)"});
   key2.textContent="vs ClickHouse";svg.appendChild(key2);
   document.getElementById("chart").appendChild(svg);
 })();
