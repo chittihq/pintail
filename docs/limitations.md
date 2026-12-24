@@ -1406,9 +1406,17 @@ but may be wrong.
   time, unless the operator chose that any host name may answer. After that
   choice another MariaDB with the same port and `server_id` behind the address
   is not noticed; both have the same defaults everywhere.
-- Servers a polled database knows may lag behind each other, and each poll
-  shows the one it met: rows can go back to an older state for a while. One
-  that was restored or reset under its old name is noticed only with GTIDs.
+- Servers a polled database knows may lag behind each other. A poll of one that
+  lags can bring back older versions of rows, which stay until the next
+  reconciliation. One that was restored or reset under its old name is noticed
+  only with GTIDs.
+- Where several servers that a polled database does not know answer at one
+  address, the server it asks about can change between two looks at the status,
+  and an answer that names the one before is refused. The connection has to lead
+  to one of them directly while the question is answered.
+- A forced snapshot that names a server fails where a balancer leads its
+  connection to another one. With strict turns that can happen every time; the
+  connection has to lead to that server directly for the copy.
 - Behind a proxy that leads queries to one server and binary logs to another
   the mirror reads no log and reports the two servers as an error.
 - A former primary that comes back as a replica is waited for while its
