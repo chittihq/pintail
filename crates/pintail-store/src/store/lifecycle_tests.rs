@@ -4789,6 +4789,55 @@ mod piles {
         }
     }
 
+    /// A table so wide that a merge holds few of its files open, beside so
+    /// many others that more than its pile's merges take arrive between two
+    /// of its turns: every turn finds a deep pile, and its changes are folded
+    /// all the same.
+    #[test]
+    fn a_deep_table_that_always_has_a_pile_is_folded() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            max_compaction_rows: 500,
+            max_compaction_input_rows: 3_000,
+            ..inline_merges()
+        };
+        let bases = (0..4)
+            .map(|n| small_rows(n * 500..n * 500 + 500, 1))
+            .collect::<Vec<_>>();
+        let mut table = table_of(directory.path(), options, &bases);
+        let (mut folds, mut most) = (0, Vec::new());
+        for cycle in 0..3_600_u64 {
+            let rows = (0..5).map(|key| small_row((cycle * 7_919 + key * 397) % 2_000, cycle + 2));
+            table.ingest(rows.collect()).unwrap();
+            table.flush().unwrap();
+            if cycle % 10 == 9 {
+                // Eight open, as of a table with a thousand columns.
+                super::super::pile::note_failure(directory.path(), 16, true);
+                table.merge_pile().unwrap();
+            }
+            if cycle % 150 == 149 {
+                super::super::pile::note_failure(directory.path(), 16, true);
+                let is_base =
+                    |index: &usize| super::super::pile::is_base(&table.manifest.segments, *index);
+                let plan = table.compaction_step().unwrap().unwrap();
+                folds += usize::from(plan.indices.iter().any(is_base));
+                table.compact().unwrap();
+            }
+            table.reclaim_obsolete_segments().unwrap();
+            if cycle % 1_200 == 0 {
+                most.push(0);
+            }
+            let rows = table.manifest.segments.iter().map(|meta| meta.row_count);
+            let unfolded = rows.sum::<u64>().saturating_sub(2_000);
+            *most.last_mut().unwrap() = unfolded.max(*most.last().unwrap());
+        }
+        let files = table.segment_count();
+        let told = format!("{folds} folds, rows not folded {most:?}, {files} files");
+        assert!(folds >= 8, "{told}");
+        assert!(most[2] <= most[1] + most[1] / 2, "{told}");
+        assert_eq!(table.snapshot().scan().unwrap().len(), 2_000);
+    }
+
     /// The check that a merge folds no segment into only some of those it
     /// lies over gives the answer its definition does.
     #[test]

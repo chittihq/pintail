@@ -1372,17 +1372,12 @@ stays readable as a list of things to fix.
   their turn and collect small files. A schema change that renames a table, an
   operator's action on the database and a restart of the server end a merge
   that runs, and what it had done is done again.
-- A very wide table with random keys, beside hundreds of tables that change as
-  often, is flushed more often than its changes can be folded. Its small files
-  stay limited only as far as merges are left for it, and reads of it get
-  slower. In a simulation with a flush a cycle this began at 400 columns beside
-  230 busy tables and at 100 columns beside 460.
-- Changes can stay unfolded over a part of a table while small flushes to the
-  same keys go on. It takes many earlier changes over that part whose blocks
-  together are more than the 256 MB one merge may hold, though none is large
-  enough to be divided first (rows of about 2 to 4 KB), or a single row of
-  about 250 MB. Answers are right, but that part is read row by row and its
-  deletes keep their space, until a merge comes with no new flush before it.
+- A wide table with random keys, beside hundreds of tables that change as
+  often, can be flushed more often than its merges take files away: a merge
+  holds 79 files of a table with 100 columns open, and 20 with 400. Its files
+  and its changes not yet folded then grow, and reads of it get slower. In a
+  simulation with a flush a cycle this happened with 100 columns beside 460
+  busy tables, and not with 200 or 400 columns beside 230.
 - Segment consolidation of disjoint key ranges waits for the live segment count
   to reach `compaction_file_pressure` (16 by default), so below that threshold
   an append-only table accumulates one segment per memtable flush.

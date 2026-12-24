@@ -33,10 +33,10 @@ against this page.
    they lie over, or a few of one size with each other first, as before this
    page. It does the second only once before a fold: not while changes at least
    as large already wait under them. A table that lies deeper than one merge
-   may hold open, with more than 128 small segments, gives its turn to its
-   pile. Beside those, one start is kept for a pile, and that merge only makes
-   fewer files. It goes to the table with the most small files times the starts
-   it has waited for, so the largest pile gets the most of them and every pile
+   may hold open, with more than 2,048 small segments, gives its turn to its
+   pile, because a fold weighs each against all. Beside those, one start is
+   kept for a pile, and that merge only makes fewer files. It goes to the
+   table with the most small files times the starts it has waited for, so the largest pile gets the most of them and every pile
    comes round. It never goes to one whose merge still runs, and does not count
    as the table's turn. But for that deep table neither kind can take the place
    of the other, and nothing is owed.
@@ -91,8 +91,9 @@ against this page.
    bases and changes, or changes and changes, are always allowed however
    many segments lie side by side in them, and count as 256 MB, so no merge waits until no other runs.
 7. **A block of wide rows is small.** Where 16,384 rows would take more than 32
-   MB, a block holds 8 MB of rows, at least one row. Older builds read and
-   rewrite such segments; the format has always named the block size. Segments
+   MB, a block holds 8 MB of rows; with a row wider than that, the row and at
+   most 8 MB beside it. Older builds read and rewrite such
+   segments; the format has always named the block size. Segments
    an older build wrote have larger blocks, 256 MB with rows of 16 KB, and no
    order of merges folds a table of them while every merge is cut around them.
    So a plan that does not fit and has some of more than 64 MB merges nothing:
@@ -144,13 +145,15 @@ against this page.
   with a window for its ties counts as well.
 - Turns go round, so a table with changes is folded once per round, however
   many others have piles, unless it is deeper than one merge may hold open
-  with more than 128 small segments each time. A pile's claim grows with every
-  flush and with every start another table gets.
-- That is not cured: a very wide table beside hundreds that are as busy. A
+  with more than 2,048 small segments each time. A pile's claim grows with
+  every flush and with every start another table gets.
+- That has a limit: a very wide table beside hundreds that are as busy. A
   merge of 100 columns holds 79 inputs, one of 400 columns 20. In a simulation
-  with random keys, a flush a cycle and tables beside it that all have piles,
-  nothing was folded in 6,000 cycles with 100 columns beside 460 tables, nor in
-  5,000 with 400 beside 230.
+  with random keys, a flush of 20 rows a cycle and tables beside it that all
+  have piles, 400 columns beside 230 tables level off at 380 files and 11,000
+  rows not folded in 5,000 cycles. With 100 columns beside 460 more files come
+  between two turns than all its merges take: 1,900 after 4,000 cycles, and
+  39,000 rows not folded, half as many as arrived.
 
 ## The findings of the sixth review
 

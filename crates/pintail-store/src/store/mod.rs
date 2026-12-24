@@ -3058,8 +3058,11 @@ impl TableStore {
             return Ok(None);
         }
         // The merges below weigh each segment against all the others. A table
-        // with a large pile that lies deeper than one merge may hold open gets
-        // fewer of them first.
+        // with more small ones than that is worth, deeper than one merge may
+        // hold open, gets fewer of them first. Any other is folded in its turn
+        // however many it has: of a very wide table a merge holds so few open
+        // that beside hundreds of others there is a pile again by every turn,
+        // and a fold takes as many away as a merge of the pile.
         let weights = self.weights();
         let everything = (0..weights.len()).collect::<Vec<_>>();
         if self.open_for(&everything).inputs > most_open
@@ -3067,7 +3070,7 @@ impl TableStore {
                 &self.manifest.segments,
                 &weights,
                 most_open,
-                2 * pile::BACKLOG_FILES,
+                pile::MAX_FILES,
             )
         {
             return self.plan_of_pile(indices).map(Some);
