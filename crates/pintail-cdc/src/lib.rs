@@ -2618,9 +2618,10 @@ async fn apply_ddl_actions(
         options,
         &actions,
     )?;
+    let known = tables_beside(report, targets, target_indexes, blocked_targets, &actions);
     let begun = ProbeStart::now(metadata, database_id)?;
     let mut probed = begun.found(if looks {
-        probe_shapes(pool, &report.database).await?
+        probe_shapes(pool, &report.database, known.clone()).await?
     } else {
         // Nobody asks it for a table. One who did would be told that there is
         // none, which costs a copy and adopts nothing.
@@ -3637,7 +3638,8 @@ async fn apply_ddl_actions(
                         // the rows a cascade took there before the new copy
                         // are looked for by the keys known from here.
                         let begun = ProbeStart::now(metadata, database_id)?;
-                        probed = begun.found(probe_shapes(pool, &report.database).await?);
+                        probed =
+                            begun.found(probe_shapes(pool, &report.database, known.clone()).await?);
                         refreshed = probed.report.clone();
                         queue.push_front(DdlAction::Create {
                             table,
@@ -3788,6 +3790,51 @@ fn takes_a_look(
         }
     }
     Ok(false)
+}
+
+/// The followed tables a statement is not about, as the stored probe `report`
+/// has them. Their columns and keys are not read again for it: only their own
+/// statements change those, and the stream reads each. What a probe shows of
+/// one is even too new where such a statement is still ahead.
+///
+/// Not one that is held or waits for a copy, and not one whose statement the
+/// report does not know yet.
+fn tables_beside(
+    report: &ProbeReport,
+    targets: &[CdcTarget],
+    target_indexes: &BTreeMap<String, usize>,
+    blocked_targets: &BTreeSet<usize>,
+    actions: &[DdlAction],
+) -> Vec<SourceTable> {
+    let mut named = BTreeSet::new();
+    for action in actions {
+        match action {
+            DdlAction::Alter { table, kind } => {
+                named.insert(in_any_case(table));
+                if let AlterKind::RenameTable { new_name } = kind {
+                    named.insert(in_any_case(new_name));
+                }
+            }
+            DdlAction::Truncate { table }
+            | DdlAction::Drop { table }
+            | DdlAction::Create { table, .. } => {
+                named.insert(in_any_case(table));
+            }
+            DdlAction::DropDatabase => return Vec::new(),
+        }
+    }
+    let beside = report.tables.iter().filter(|shown| {
+        let name = in_any_case(&shown.name);
+        let open = target_indexes.get(&name);
+        open.is_some_and(|index| {
+            let open = &targets[*index].source;
+            !named.contains(&name)
+                && !blocked_targets.contains(index)
+                && shown.name == open.name
+                && inventory::is_as_shown(shown, open)
+        })
+    });
+    beside.cloned().collect()
 }
 
 const fn renames_a_table(action: &DdlAction) -> bool {

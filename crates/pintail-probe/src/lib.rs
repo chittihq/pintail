@@ -156,6 +156,9 @@ pub struct SourceTable {
 /// rule, referenced unique-constraint name, referenced table.
 type CascadeRuleRow = (String, String, String, Option<String>, Option<String>);
 
+/// A foreign key's name, one of its columns, and the column that one refers to.
+type ForeignKeyMember = (String, String, Option<String>);
+
 /// One foreign-key constraint captured from the source.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
 pub struct SourceForeignKey {
@@ -790,11 +793,22 @@ pub async fn probe(pool: &Pool, database: &str) -> Result<ProbeReport, ProbeErro
 /// # Errors
 ///
 /// Returns a protocol error or rejects inconsistent source metadata.
-#[allow(clippy::too_many_lines)] // one linear walk: identity, then table by table
 pub async fn probe_with(
     pool: &Pool,
     database: &str,
     counts: RowCounts,
+) -> Result<ProbeReport, ProbeError> {
+    probe_but(pool, database, counts, Vec::new()).await
+}
+
+/// [`probe_with`], but for the columns and keys of the tables `known`: those
+/// are as they are given, and the source is not asked.
+#[allow(clippy::too_many_lines)] // one linear walk: identity, then table by table
+async fn probe_but(
+    pool: &Pool,
+    database: &str,
+    counts: RowCounts,
+    known: Vec<SourceTable>,
 ) -> Result<ProbeReport, ProbeError> {
     if database.is_empty() {
         return Err(ProbeError::InvalidMetadata(
@@ -853,13 +867,27 @@ pub async fn probe_with(
     let started = std::time::Instant::now();
     let total = raw_tables.len();
     pintail_log::log_info!("probe start db={database} tables={total}");
-    // One that does not count runs for every schema statement of the stream,
-    // which waits for it, and reads all tables' shapes in one go. All of
-    // them, whatever the statement names: the foreign keys that lead to a
+    // One that does not count runs for the schema statements of the stream,
+    // which waits for it, and reads the shapes in one go. The foreign keys are
+    // read of all tables, whatever is known of them: those that lead to a
     // table are other tables' own.
+    let mut known = known
+        .into_iter()
+        .map(|table| (table.name.clone(), table))
+        .collect::<BTreeMap<_, _>>();
+    let asked = raw_tables
+        .iter()
+        .map(|(name, ..)| name.as_str())
+        .filter(|name| !known.contains_key(*name))
+        .collect::<Vec<_>>();
+    let shapes_of = if known.is_empty() || asked.len() > NAMED_AT_ONCE {
+        Shapes::All
+    } else {
+        Shapes::Of(&asked)
+    };
     let mut catalogue = match counts {
         RowCounts::Exact => None,
-        RowCounts::Estimated => Some(read_catalogue(&mut connection, database, None).await?),
+        RowCounts::Estimated => Some(read_catalogue(&mut connection, database, &shapes_of).await?),
     };
     let mut counting_spent = std::time::Duration::ZERO;
     let mut tables = Vec::with_capacity(raw_tables.len());
@@ -889,7 +917,15 @@ pub async fn probe_with(
         let probed = match &mut catalogue {
             Some(catalogue) => {
                 let raw = catalogue.remove(&name).unwrap_or_default();
-                table_from(name, engine, rows, counted.is_some(), flavor, raw)?
+                match known.remove(&name) {
+                    Some(table) => Some(SourceTable {
+                        engine,
+                        estimated_rows: rows,
+                        rows_are_exact: false,
+                        ..with_foreign_keys(table, &raw.cascade_rules, &raw.members)
+                    }),
+                    None => table_from(name, engine, rows, counted.is_some(), flavor, raw)?,
+                }
             }
             None => {
                 probe_table(
@@ -980,11 +1016,18 @@ const SHAPES_WITHIN: std::time::Duration = std::time::Duration::from_mins(2);
 /// the source has answered. One that takes the connection and then says
 /// nothing would hold them there for good.
 ///
+/// The columns and keys of the tables `known` are taken as they are given.
+/// They cost the source the most to say, by the number of all columns.
+///
 /// # Errors
 ///
 /// As [`probe_with`], and when the source does not answer in time.
-pub async fn probe_shapes(pool: &Pool, database: &str) -> Result<ProbeReport, ProbeError> {
-    let asked = probe_with(pool, database, RowCounts::Estimated);
+pub async fn probe_shapes(
+    pool: &Pool,
+    database: &str,
+    known: Vec<SourceTable>,
+) -> Result<ProbeReport, ProbeError> {
+    let asked = probe_but(pool, database, RowCounts::Estimated, known);
     tokio::time::timeout(SHAPES_WITHIN, asked)
         .await
         .unwrap_or_else(|_| {
@@ -1079,7 +1122,7 @@ async fn probe_table(
     rows_are_exact: bool,
     flavor: SourceFlavor,
 ) -> Result<Option<SourceTable>, ProbeError> {
-    let raw = read_catalogue(connection, database, Some(&table))
+    let raw = read_catalogue(connection, database, &Shapes::One(&table))
         .await?
         .remove(&table)
         .unwrap_or_default();
@@ -1092,9 +1135,20 @@ struct RawTable {
     columns: Vec<RawColumn>,
     index_parts: Vec<RawIndexPart>,
     cascade_rules: Vec<CascadeRuleRow>,
-    /// Constraint, column and referenced column of each foreign key member.
-    members: Vec<(String, String, Option<String>)>,
+    members: Vec<ForeignKeyMember>,
 }
+
+/// Whose columns and keys to read.
+enum Shapes<'a> {
+    All,
+    /// Of this table alone, its foreign keys too.
+    One(&'a str),
+    /// Of these. The foreign keys are read of all.
+    Of(&'a [&'a str]),
+}
+
+/// How many tables are asked about by name before all are read in one go.
+const NAMED_AT_ONCE: usize = 100;
 
 /// Reads the catalogue of one table, or in as many statements that of every
 /// table of the database, by the tables' names.
@@ -1102,7 +1156,7 @@ struct RawTable {
 async fn read_catalogue(
     connection: &mut mysql_async::Conn,
     database: &str,
-    table: Option<&str>,
+    shapes: &Shapes<'_>,
 ) -> Result<BTreeMap<String, RawTable>, ProbeError> {
     type IndexRow = (String, String, u8, u32, Option<String>, Option<u64>);
     type RuleRow = (
@@ -1113,17 +1167,23 @@ async fn read_catalogue(
         Option<String>,
         Option<String>,
     );
-    let of_table = if table.is_some() {
-        "AND TABLE_NAME = ?"
-    } else {
-        ""
+    // Which tables the columns and keys are read of, and the foreign keys.
+    let one_of = |count: usize| match count {
+        0 => "AND 1 = 0".to_owned(),
+        count => format!("AND TABLE_NAME IN ({})", vec!["?"; count].join(",")),
     };
-    let parameters = || {
-        std::iter::once(database)
-            .chain(table)
-            .map(mysql_async::Value::from)
+    let (of_shape, asked, of_table, table) = match shapes {
+        Shapes::All => (String::new(), Vec::new(), "", None),
+        Shapes::One(name) => (one_of(1), vec![*name], "AND TABLE_NAME = ?", Some(*name)),
+        Shapes::Of(names) => (one_of(names.len()), names.to_vec(), "", None),
+    };
+    let values = |tables: &[&str]| {
+        std::iter::once(&database)
+            .chain(tables)
+            .map(|name| mysql_async::Value::from(*name))
             .collect::<Vec<_>>()
     };
+    let parameters = || values(table.as_slice());
     let mut tables = BTreeMap::<String, RawTable>::new();
     let columns: Vec<mysql_async::Row> = connection
         .exec(
@@ -1133,10 +1193,10 @@ async fn read_catalogue(
                         CHARACTER_SET_NAME, COLLATION_NAME, EXTRA, GENERATION_EXPRESSION, \
                         COLUMN_DEFAULT, TABLE_NAME \
                  FROM information_schema.COLUMNS \
-                 WHERE TABLE_SCHEMA = ? {of_table} \
+                 WHERE TABLE_SCHEMA = ? {of_shape} \
                  ORDER BY TABLE_NAME, ORDINAL_POSITION"
             ),
-            parameters(),
+            values(&asked),
         )
         .await?;
     for (table, column) in raw_columns(columns)? {
@@ -1147,11 +1207,11 @@ async fn read_catalogue(
             format!(
                 "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART \
                  FROM information_schema.STATISTICS \
-                 WHERE TABLE_SCHEMA = ? {of_table} \
+                 WHERE TABLE_SCHEMA = ? {of_shape} \
                  ORDER BY TABLE_NAME, CASE WHEN INDEX_NAME = 'PRIMARY' THEN 0 ELSE 1 END, \
                           INDEX_NAME, SEQ_IN_INDEX"
             ),
-            parameters(),
+            values(&asked),
         )
         .await?;
     for (table, name, non_unique, sequence, column, prefix_length) in indexes {
@@ -1284,7 +1344,7 @@ fn table_from(
         columns: raw_columns,
         index_parts,
         cascade_rules,
-        members: member_rows,
+        members,
     } = raw;
     if raw_columns.is_empty() {
         return Ok(None);
@@ -1292,42 +1352,8 @@ fn table_from(
     let key = choose_key(&raw_columns, &index_parts);
     let unique_keys = usable_unique_keys(&raw_columns, &index_parts);
     let secondary = secondary_indexes(&index_parts);
-    let foreign_keys = cascade_rules
-        .iter()
-        .filter_map(
-            |(name, delete_rule, update_rule, unique_constraint, referenced_table)| {
-                let referenced_table = referenced_table.clone()?;
-                let mut columns = Vec::new();
-                let mut referenced_columns = Vec::new();
-                for (member, column, referenced) in &member_rows {
-                    if member == name {
-                        columns.push(column.clone());
-                        referenced_columns.push(referenced.clone()?);
-                    }
-                }
-                (!columns.is_empty()).then(|| SourceForeignKey {
-                    name: name.clone(),
-                    columns,
-                    referenced_table,
-                    referenced_columns,
-                    unique_constraint_name: unique_constraint.clone(),
-                    update_rule: update_rule.clone(),
-                    delete_rule: delete_rule.clone(),
-                })
-            },
-        )
-        .collect::<Vec<_>>();
-
     let mut columns = Vec::with_capacity(raw_columns.len());
     let mut warnings = Vec::new();
-    for (constraint, delete_rule, update_rule, _, _) in &cascade_rules {
-        if invisible_fk_rule(delete_rule) || invisible_fk_rule(update_rule) {
-            warnings.push(format!(
-                "foreign key {constraint} uses DELETE {delete_rule}/UPDATE {update_rule}; \
-                 scheduling primary-key reconciliation because cascades are absent from row binlogs"
-            ));
-        }
-    }
     let source_column_count = u32::try_from(raw_columns.len()).unwrap_or(u32::MAX);
     for raw in raw_columns {
         let (generated, generated_stored) = generated_flags(&raw.generation_expression, &raw.extra);
@@ -1389,7 +1415,7 @@ fn table_from(
         )));
     }
 
-    Ok(Some(SourceTable {
+    let shape = SourceTable {
         name: table,
         engine,
         estimated_rows,
@@ -1397,16 +1423,66 @@ fn table_from(
         columns,
         key,
         unique_keys,
-        requires_reconciliation: cascade_rules
-            .iter()
-            .any(|(_, delete_rule, update_rule, _, _)| {
-                invisible_fk_rule(delete_rule) || invisible_fk_rule(update_rule)
-            }),
-        foreign_keys,
+        requires_reconciliation: false,
+        foreign_keys: Vec::new(),
         secondary_indexes: secondary,
         warnings,
         source_column_count,
-    }))
+    };
+    Ok(Some(with_foreign_keys(shape, &cascade_rules, &members)))
+}
+
+/// How each warning about a foreign key begins, and no other one.
+const OF_A_FOREIGN_KEY: &str = "foreign key ";
+
+/// `table` with the foreign keys the catalogue has of it, and what is said of
+/// them, in place of those it had.
+fn with_foreign_keys(
+    mut table: SourceTable,
+    rules: &[CascadeRuleRow],
+    members: &[ForeignKeyMember],
+) -> SourceTable {
+    let foreign_keys = rules.iter().filter_map(
+        |(name, delete_rule, update_rule, unique_constraint, referenced_table)| {
+            let referenced_table = referenced_table.clone()?;
+            let mut columns = Vec::new();
+            let mut referenced_columns = Vec::new();
+            for (member, column, referenced) in members {
+                if member == name {
+                    columns.push(column.clone());
+                    referenced_columns.push(referenced.clone()?);
+                }
+            }
+            (!columns.is_empty()).then(|| SourceForeignKey {
+                name: name.clone(),
+                columns,
+                referenced_table,
+                referenced_columns,
+                unique_constraint_name: unique_constraint.clone(),
+                update_rule: update_rule.clone(),
+                delete_rule: delete_rule.clone(),
+            })
+        },
+    );
+    table.foreign_keys = foreign_keys.collect();
+    let unseen = rules
+        .iter()
+        .filter(|(_, delete_rule, update_rule, _, _)| {
+            invisible_fk_rule(delete_rule) || invisible_fk_rule(update_rule)
+        })
+        .map(|(constraint, delete_rule, update_rule, _, _)| {
+            format!(
+                "{OF_A_FOREIGN_KEY}{constraint} uses DELETE {delete_rule}/UPDATE {update_rule}; \
+                 scheduling primary-key reconciliation because cascades are absent from row binlogs"
+            )
+        })
+        .collect::<Vec<_>>();
+    table.requires_reconciliation = !unseen.is_empty();
+    table
+        .warnings
+        .retain(|warning| !warning.starts_with(OF_A_FOREIGN_KEY));
+    table.warnings.splice(0..0, unseen);
+    table
 }
 
 fn derive_capabilities(

@@ -736,7 +736,7 @@ async fn a_name_typed_in_other_letters_finds_its_rows() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
-    use pintail_probe::{RowCounts, probe_with};
+    use pintail_probe::{RowCounts, probe_shapes, probe_with};
     let mut many = String::new();
     for n in 0..60 {
         write!(
@@ -782,6 +782,26 @@ async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
     assert_eq!(one_by_one.len(), 64);
     assert_eq!(shapes(at_once), one_by_one);
     assert!(asked < 20, "{asked} statements for 64 tables");
+
+    // Beside tables that are known only the others are described, and the
+    // foreign keys of all: a statement does not change another table's
+    // columns, and it does what a cascade does to its rows.
+    mirror.source(
+        "ALTER TABLE m5 ADD COLUMN c INT; DROP TABLE m8; CREATE TABLE late (id INT PRIMARY KEY);\
+         ALTER TABLE m9 ADD CONSTRAINT down FOREIGN KEY (b) REFERENCES m7 (b) ON DELETE CASCADE;\
+         ALTER TABLE line DROP FOREIGN KEY up;",
+    );
+    let mut known = one_by_one;
+    known.retain(|table| table.name != "m5");
+    let as_given = |tables: &mut Vec<pintail_probe::SourceTable>| {
+        let table = tables.iter_mut().find(|table| table.name == "m3");
+        table.expect("m3").columns[1].name = "as given".to_owned();
+    };
+    as_given(&mut known);
+    let beside = probe_shapes(&mirror.pool, "app", known).await;
+    let mut expected = shapes(mirror.probe().await);
+    as_given(&mut expected);
+    assert_eq!(shapes(beside.expect("probe")), expected);
 }
 
 /// The stream waits while the source says what its tables look like. It asks

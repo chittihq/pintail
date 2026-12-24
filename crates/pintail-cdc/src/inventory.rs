@@ -15,7 +15,7 @@ use std::{
 
 use chrono::Utc;
 use pintail_meta::{MetaStore, TableRecord};
-use pintail_probe::{ProbeReport, SourceTable};
+use pintail_probe::{ProbeReport, SourceColumn, SourceTable};
 use pintail_types::{TableNames, in_any_case};
 use serde::{Deserialize, Serialize};
 
@@ -159,6 +159,29 @@ fn missed(table: &SourceTable) -> bool {
         .warnings
         .iter()
         .any(|note| note == NOT_IN_LATEST_PROBE)
+}
+
+/// Whether a probe read `shown` as the stream has the table `open`, so that no
+/// statement read since is about its columns or keys. One that the last probe
+/// did not find does not count: another may have the name by now.
+pub(crate) fn is_as_shown(shown: &SourceTable, open: &SourceTable) -> bool {
+    let same = |one: &SourceColumn, other: &SourceColumn| {
+        // What only the mirror knows of a column.
+        let mut one = one.clone();
+        one.id = other.id;
+        one.absent_fill.clone_from(&other.absent_fill);
+        one == *other
+    };
+    !missed(shown)
+        && shown.key == open.key
+        && shown.unique_keys == open.unique_keys
+        && shown.secondary_indexes == open.secondary_indexes
+        && shown.columns.len() == open.columns.len()
+        && shown
+            .columns
+            .iter()
+            .zip(&open.columns)
+            .all(|(one, other)| same(one, other))
 }
 
 fn mark_missed(table: &mut SourceTable) {

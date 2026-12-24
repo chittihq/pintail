@@ -2069,7 +2069,7 @@ async fn look_at_character_sets(state: &ApiState, database: &DatabaseRecord) -> 
         .admitted_source(database, None)
         .await
         .map_err(crate::controls::CopyFailure::from)?;
-    let report = pintail_probe::probe_shapes(source.pool(), &database.name).await;
+    let report = pintail_probe::probe_shapes(source.pool(), &database.name, Vec::new()).await;
     crate::source::close(source).await;
     let report = report.map_err(display)?;
     let metadata = state.metadata().map_err(display)?;
