@@ -124,11 +124,12 @@ export function oracleEvidenceFromLedger(ledger: string, corpus: string, commit:
   if (!expected || run.expectedCases !== expected || !Array.isArray(run.cases) || run.cases.length !== expected) throw new Error('Oracle evidence is not a complete fixed corpus')
   const names = new Set<string>()
   // A reviewed known failure (the oracle ledger) is part of a complete run but
-  // proves no coverage, so it is checked and then left out of the case list.
+  // proves no coverage, so it is checked and then left out of the case list. Nor
+  // does an older server's run of a statement held to what 8.4 answers.
   const rows = run.cases as { name: string; sql: string; ordered: boolean; status: string }[]
   const cases = rows.filter((row) => {
     if (typeof row.name !== 'string' || !row.name || typeof row.sql !== 'string' || !row.sql || typeof row.ordered !== 'boolean' ||
-        (row.status !== 'PASS' && row.status !== 'KNOWN_FAILURE')) throw new Error('Oracle case lacks SQL or PASS result')
+        !['PASS', 'KNOWN_FAILURE', 'HELD_TO_8_4'].includes(row.status)) throw new Error('Oracle case lacks SQL or PASS result')
     if (names.has(row.name)) throw new Error('Duplicate oracle case name')
     names.add(row.name)
     return row.status === 'PASS'

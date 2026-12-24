@@ -57,6 +57,10 @@ pub fn older(mysql: &MysqlContainer) -> Result<bool, String> {
     before_84(&mysql.query_batch("SELECT VERSION();")?)
 }
 
+/// The status of a case whose answer is 8.4's, and not that of the server it
+/// ran beside.
+pub const HELD: &str = "HELD_TO_8_4";
+
 pub fn changed(case: &OracleCase) -> Option<&'static Changed> {
     CHANGED.iter().find(|changed| changed.sql == case.sql)
 }

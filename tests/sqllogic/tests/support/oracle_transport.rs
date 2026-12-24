@@ -354,6 +354,56 @@ pub fn export_inventory(cases: &[OracleCase]) -> Result<(), String> {
     Ok(())
 }
 
+fn passes(outcome: &serde_json::Value) -> bool {
+    outcome["status"] == "PASS" || outcome["status"] == super::oracle_versions::HELD
+}
+
+/// The verdict of a run: of every case one outcome, in the cases' order.
+fn verdict(cases: &[OracleCase], outcomes: &[serde_json::Value]) -> Result<&'static str, String> {
+    let ids = outcomes.iter().map(|outcome| outcome["id"].as_str());
+    if !ids.eq(cases
+        .iter()
+        .map(|case| Some(case_id(case)))
+        .collect::<Vec<_>>()
+        .iter()
+        .map(Option::as_deref))
+    {
+        return Err(format!(
+            "{} outcomes are not those of the {} cases",
+            outcomes.len(),
+            cases.len()
+        ));
+    }
+    Ok(if outcomes.iter().all(passes) {
+        "PASS"
+    } else {
+        "FAIL"
+    })
+}
+
+#[test]
+fn a_run_that_lacks_an_outcome_has_no_verdict() {
+    let case = |sql: &str| OracleCase {
+        sql_mode: "",
+        family: "",
+        sql: sql.to_owned(),
+        ordered: true,
+    };
+    let cases = [case("SELECT 1"), case("SELECT 2")];
+    let outcome = |index: usize, status: &str| serde_json::json!({"id": case_id(&cases[index]), "status": status});
+    let held = super::oracle_versions::HELD;
+    assert_eq!(
+        verdict(&cases, &[outcome(0, "PASS"), outcome(1, held)]),
+        Ok("PASS")
+    );
+    assert_eq!(
+        verdict(&cases, &[outcome(0, "MYSQL_CHANGED"), outcome(1, "PASS")]),
+        Ok("FAIL")
+    );
+    assert!(verdict(&cases, &[outcome(1, "PASS")]).is_err());
+    assert!(verdict(&cases, &[outcome(1, "PASS"), outcome(0, "PASS")]).is_err());
+}
+
 pub fn write_outcomes(
     mysql: &MysqlContainer,
     cases: &[OracleCase],
@@ -365,9 +415,10 @@ pub fn write_outcomes(
             env!("CARGO_MANIFEST_DIR")
         )
     });
+    let verdict = verdict(cases, outcomes)?;
     let mut families = BTreeMap::<&str, [usize; 2]>::new();
     for (case, outcome) in cases.iter().zip(outcomes) {
-        families.entry(case.family).or_default()[usize::from(outcome["status"] != "PASS")] += 1;
+        families.entry(case.family).or_default()[usize::from(!passes(outcome))] += 1;
     }
     let mut report = inventory(cases);
     report["provenance"] = provenance(mysql)?;
@@ -375,11 +426,7 @@ pub fn write_outcomes(
     report["familiesPassFail"] = serde_json::json!(families);
     report["image"] = serde_json::json!(mysql.image);
     report["version"] = serde_json::json!(mysql.query_batch("SELECT VERSION();")?.trim());
-    report["verdict"] = serde_json::json!(if outcomes.iter().all(|o| o["status"] == "PASS") {
-        "PASS"
-    } else {
-        "FAIL"
-    });
+    report["verdict"] = serde_json::json!(verdict);
     report["commit"] = serde_json::json!(
         Command::new("git")
             .args(["rev-parse", "HEAD"])

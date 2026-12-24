@@ -521,6 +521,7 @@ fn run_oracle() -> Result<(), String> {
     let mut listed = BTreeSet::new();
     let mut warnings = Vec::new();
     let mut known_failed = BTreeSet::new();
+    let mut held_to_84 = BTreeSet::new();
     let mut failures = Vec::new();
     let mut outcomes = Vec::new();
     for (index, (case, expected)) in cases.iter().zip(&mysql_results).enumerate() {
@@ -536,12 +537,15 @@ fn run_oracle() -> Result<(), String> {
         let expected = &match changed.map(|changed| changed.expected(case, expected, older)) {
             Some(Ok(answer)) => answer,
             Some(Err(error)) => {
+                outcomes.push(serde_json::json!({"id":oracle_transport::case_id(case),"family":case.family,"sql":case.sql,"status":"MYSQL_CHANGED","error":error}));
                 failures.push(error);
                 continue;
             }
             None => expected.clone(),
         };
-        if let Some(changed) = changed.filter(|_| older) {
+        let held = changed.filter(|_| older);
+        if let Some(changed) = held {
+            held_to_84.insert(oracle_transport::case_id(case));
             println!("held to MySQL 8.4, {}: {}", changed.reason, case.sql);
         }
         assert!(
@@ -571,6 +575,7 @@ fn run_oracle() -> Result<(), String> {
         outcomes.push(serde_json::json!({
             "id": id, "family": case.family, "sql": case.sql,
             "status": match (pass, entry.is_some()) {
+                (true, false) if held.is_some() => oracle_versions::HELD,
                 (true, false) => "PASS",
                 (false, false) => "FAIL",
                 (false, true) => "KNOWN_FAILURE",
@@ -616,12 +621,19 @@ fn run_oracle() -> Result<(), String> {
     }
     oracle_transport::write_outcomes(&mysql, &cases, &outcomes)?;
     if failures.is_empty() {
-        export_oracle_evidence(&mysql, &cases, &known_failed, evidence.as_ref())?;
+        export_oracle_evidence(
+            &mysql,
+            &cases,
+            &known_failed,
+            &held_to_84,
+            evidence.as_ref(),
+        )?;
         println!(
-            "{} of {EXPECTED_CASES} generated and hand-written queries matched {}; {} reviewed known failure(s) warned",
-            EXPECTED_CASES - warnings.len(),
+            "{} of {EXPECTED_CASES} generated and hand-written queries matched {}; {} reviewed known failure(s) warned, {} held to MySQL 8.4",
+            EXPECTED_CASES - warnings.len() - held_to_84.len(),
             mysql.image,
-            warnings.len()
+            warnings.len(),
+            held_to_84.len()
         );
         Ok(())
     } else {
@@ -717,6 +729,7 @@ fn export_oracle_evidence(
     mysql: &MysqlContainer,
     cases: &[OracleCase],
     known_failed: &BTreeSet<String>,
+    held_to_84: &BTreeSet<String>,
     evidence: Option<&(String, OracleRunProvenance)>,
 ) -> Result<(), String> {
     let Some((path, provenance)) = evidence else {
@@ -742,8 +755,13 @@ fn export_oracle_evidence(
             "name": format!("{index:04}:{}", case.family),
             "sql": case.sql,
             "ordered": case.ordered,
-            // A reviewed known failure is recorded as one, never as a pass.
-            "status": if known_failed.contains(&oracle_transport::case_id(case)) { "KNOWN_FAILURE" } else { "PASS" },
+            // A reviewed known failure is recorded as one, never as a pass,
+            // and so is an answer that is not this server's.
+            "status": match oracle_transport::case_id(case) {
+                id if known_failed.contains(&id) => "KNOWN_FAILURE",
+                id if held_to_84.contains(&id) => oracle_versions::HELD,
+                _ => "PASS",
+            },
         })).collect::<Vec<_>>(),
     });
     let text = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
