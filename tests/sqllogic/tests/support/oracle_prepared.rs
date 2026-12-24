@@ -16,9 +16,12 @@
 //! answer to preparing a statement declares what executing it does; character
 //! sets other than utf8mb4; display widths (`INT(8)`), which `MySQL` 8.4
 //! does not report; columns of `BOOLEAN`, `TIMESTAMP`, `JSON`, `SET`,
-//! `TEXT` and spatial types; choices between types other than integers; BIT
-//! beside FLOAT, and MIN, MAX and ROLLUP of BIT, which are documented
-//! limitations.
+//! `CHAR`, `BINARY`, `TEXT`, unsigned `DECIMAL` and `FLOAT`, and spatial
+//! types; recursion, arithmetic and parameters beside anything but the
+//! integers; choices and window defaults between two types
+//! of which none is an integer or a BIT; FLOAT beside MEDIUMINT, ROLLUP over
+//! BIT, and `IF` and `CASE` over BITs alone or a BIT beside a signed
+//! integer or a DECIMAL, which are documented limitations.
 
 use std::collections::BTreeMap;
 
@@ -63,7 +66,7 @@ const MANY_ROWS: usize = 6_000;
 /// How the statements come out: with `MySQL`'s rows, of those streamed, of
 /// those under another type, answered only here, refused. A change in either
 /// direction is looked at and pinned again.
-pub const PINNED: [usize; 5] = [4_517, 499, 304, 13, 922];
+pub const PINNED: [usize; 5] = [5_865, 863, 460, 13, 922];
 
 /// One statement of the sweep, with the parameters it is prepared with.
 pub struct Case {
@@ -96,10 +99,9 @@ fn set_operations(cases: &mut Vec<String>) {
     let columns = BITS.iter().chain(&INTEGERS).chain(&OTHERS);
     for left in columns.clone() {
         for right in columns.clone() {
-            // A FLOAT beside a BIT is a DOUBLE in MySQL and a FLOAT here,
-            // and beside a MEDIUMINT the other way round: a documented
-            // limitation that shows in the digits.
-            let apart = |other: &&str| BITS.contains(other) || other.ends_with("24");
+            // A FLOAT beside a MEDIUMINT is a FLOAT in MySQL and a DOUBLE
+            // here, a documented limitation that shows in the digits.
+            let apart = |other: &&str| other.ends_with("24");
             if [left, right].contains(&&"f") && [left, right].into_iter().any(apart) {
                 continue;
             }
@@ -146,6 +148,75 @@ fn set_operations(cases: &mut Vec<String>) {
     }
 }
 
+/// Whether `right` is a number beside which a chosen BIT is one too: any but
+/// a signed integer and a DECIMAL. Beside those `MySQL` 8.4 sends the BIT's
+/// bytes under a DECIMAL column, those past 127 converted to utf8 and cut,
+/// and Pintail the bytes as they are.
+fn bit_stays_number(right: &str) -> bool {
+    BITS.contains(&right) || right.starts_with('u') || ["y", "f", "d", "1e0"].contains(&right)
+}
+
+/// Every function that hands on one of several values, over a BIT beside
+/// each other type.
+fn bits(cases: &mut Vec<String>) {
+    let text = ["dt", "ts", "tm", "v", "e", "bl", "'x'"];
+    let others = BITS.iter().chain(&INTEGERS).chain(&["f", "d", "n"]);
+    let others = others.chain(&text).chain(&WRITTEN).chain(&["1e0"]);
+    for bit in BITS {
+        for other in others.clone() {
+            for (left, right) in [(bit, *other), (*other, bit)] {
+                cases.push(format!(
+                    "SELECT LAG({left}, 1, {right}) OVER (ORDER BY id), \
+                     LEAD({left}, 1, {right}) OVER (ORDER BY id) FROM widths"
+                ));
+                cases.push(format!(
+                    "SELECT IFNULL({left}, {right}), COALESCE({left}, NULL, {right}), \
+                     LEAST({left}, {right}) FROM widths"
+                ));
+                // Those beside a DATETIME are text in MySQL and a DATETIME
+                // here, whose zero a client spells in its own way.
+                if *other != "ts" {
+                    cases.push(format!(
+                        "SELECT GREATEST({left}, {right}), NULLIF({left}, {right}) FROM widths"
+                    ));
+                }
+                // Of BITs alone each is as wide as its own in MySQL, a byte
+                // past 127 converted to utf8, and as wide as the widest
+                // here, a documented limitation.
+                if (bit_stays_number(other) && !BITS.contains(other)) || text.contains(other) {
+                    cases.push(format!(
+                        "SELECT IF(id = 1, {left}, {right}), \
+                         CASE id WHEN 1 THEN {left} ELSE {right} END FROM widths"
+                    ));
+                }
+            }
+        }
+        for expression in [
+            "LAG({c}) OVER (ORDER BY id), FIRST_VALUE({c}) OVER (ORDER BY id)",
+            "LAST_VALUE({c}) OVER (ORDER BY id), NTH_VALUE({c}, 1) OVER (ORDER BY id)",
+            "MIN({c}) OVER (ORDER BY id), MAX({c}) OVER (ORDER BY id)",
+            "SUM({c}) OVER (ORDER BY id), AVG({c}) OVER (ORDER BY id)",
+            "MIN({c}), MAX({c}), ANY_VALUE({c}), SUM({c}), MIN(NULLIF({c}, 5))",
+            "{c} + 0, {c} | 1, ~{c}, {c} DIV 1, {c} % 3",
+        ] {
+            let expression = expression.replace("{c}", bit);
+            cases.push(format!("SELECT {expression} FROM widths"));
+        }
+        for sql in [
+            "SELECT id, MIN({c}), MAX({c}) FROM widths GROUP BY id",
+            "SELECT id, MIN({c}) FROM widths GROUP BY id WITH ROLLUP",
+            "SELECT x FROM (SELECT MIN({c}) AS x FROM widths GROUP BY id) d",
+            "SELECT x FROM (SELECT NULLIF({c}, 5) AS x FROM widths) d",
+            "SELECT NULLIF({c}, 5) AS x, COUNT(*) FROM widths GROUP BY x",
+            "SELECT IF(id = 1, {c}, b1) AS x, COUNT(*) FROM widths GROUP BY x",
+            "SELECT DISTINCT NULLIF({c}, 5), IF(id = 1, {c}, b1) FROM widths",
+            "SELECT {c}, COUNT(*) FROM widths GROUP BY {c}",
+        ] {
+            cases.push(sql.replace("{c}", bit));
+        }
+    }
+}
+
 /// A value chosen among several is any of them.
 fn choices(cases: &mut Vec<String>) {
     for left in INTEGERS {
@@ -181,8 +252,8 @@ fn choices(cases: &mut Vec<String>) {
 
 /// Rows `MySQL` copies, whose integers it stores under a type of its own.
 fn stored(cases: &mut Vec<String>) {
-    // A copied BIT key and the MIN of a BIT are a number or bytes by turns;
-    // the documented limitation, not another value.
+    // A BIT key of a rollup is a number or bytes by turns; the documented
+    // limitation, not another value.
     for column in INTEGERS.iter().chain(&OTHERS) {
         cases.push(format!(
             "SELECT {column}, COUNT(*) FROM widths GROUP BY {column} WITH ROLLUP"
@@ -353,6 +424,28 @@ fn streamed(cases: &mut Vec<String>) {
              SELECT n FROM c WHERE n < -1000000000000000000000) SELECT n FROM c"
         ));
     }
+    for bit in BITS {
+        for other in BITS
+            .iter()
+            .chain(&["u8", "s8", "u64", "y", "f", "n", "300", "v", "dt"])
+        {
+            for (left, right) in [(bit, *other), (*other, bit)] {
+                cases.push(format!(
+                    "SELECT LAG({left}, 1, {right}) OVER (PARTITION BY many.m ORDER BY id) {both}"
+                ));
+                cases.push(format!(
+                    "SELECT IFNULL({left}, {right}), GREATEST({left}, {right}) {both}"
+                ));
+                cases.push(format!("SELECT NULLIF({left}, {right}) {both}"));
+                if bit_stays_number(other) && !BITS.contains(other) || ["v", "dt"].contains(other) {
+                    cases.push(format!("SELECT IF(id = 1, {left}, {right}) {both}"));
+                }
+            }
+        }
+        cases.push(format!(
+            "SELECT MIN({bit}), ANY_VALUE({bit}) {both} GROUP BY id, many.m"
+        ));
+    }
     for column in OTHERS {
         cases.push(format!("SELECT {column} {both}"));
         cases.push(format!(
@@ -412,6 +505,7 @@ pub fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for (area, generate) in [
         (Area::SetOperation, set_operations as fn(&mut Vec<String>)),
+        (Area::Expression, bits),
         (Area::Expression, choices),
         (Area::Expression, stored),
         (Area::Expression, arithmetic),

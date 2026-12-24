@@ -339,6 +339,42 @@ fn base(expr: &BoundExpr) -> Column {
     column
 }
 
+/// Declares `column` as text where the values it takes one of are text and
+/// the bytes of a BIT: they are carried as bytes, and are a string to the
+/// client all the same. Beside a BINARY string they are bytes for it too.
+fn text_beside_bits(column: &mut Column, values: &[&BoundExpr]) {
+    /// Whether `value` holds a BIT's bytes, text, and other bytes.
+    fn holds(value: &BoundExpr) -> [bool; 3] {
+        let of = |values: &[BoundExpr]| {
+            values.iter().map(holds).fold([false; 3], |all, one| {
+                [all[0] || one[0], all[1] || one[1], all[2] || one[2]]
+            })
+        };
+        if let BoundExprKind::Scalar { function, args } = &value.kind {
+            match function {
+                ScalarFunction::BitBytes(_) => return [true, false, false],
+                ScalarFunction::If => return of(&args[1..]),
+                ScalarFunction::Cast(DataType::Binary)
+                | ScalarFunction::Coalesce
+                | ScalarFunction::Greatest { .. }
+                | ScalarFunction::Least { .. } => return of(args),
+                _ => {}
+            }
+        }
+        let is = |data_type| value.data_type == Some(data_type);
+        [false, is(DataType::Utf8), is(DataType::Binary)]
+    }
+    let all = values.iter().map(|value| holds(value));
+    let any = |index: usize| all.clone().any(|one| one[index]);
+    if any(0) && any(1) && !any(2) {
+        column.coltype = ColumnType::MysqlTypeVarString;
+        column.character_set = 224;
+        column.decimals = 31;
+        let flags = column.colflags.bits() & !(16 | 128);
+        set_flags(column, flags);
+    }
+}
+
 fn set_flags(column: &mut Column, flags: u16) {
     column.colflags = ColumnFlags::from_bits(flags);
 }
@@ -618,8 +654,9 @@ fn expression(
                 column.column_length = u32::MAX;
                 column.colflags |= ColumnFlags::from_bits(16 | 128);
             }
-            if reference.bit_width.is_some() {
+            if let Some(width) = reference.bit_width {
                 column.colflags |= ColumnFlags::UNSIGNED_FLAG;
+                column.column_length = u32::from(width);
             }
         }
         BoundExprKind::GroupKey(index) => {
@@ -700,6 +737,13 @@ fn expression(
                         }
                         // The rows are stored to answer the window.
                         stored_integer(&mut column, given);
+                        if let WindowFunction::Offset {
+                            default: Some(default),
+                            ..
+                        } = &window.function
+                        {
+                            text_beside_bits(&mut column, &[expr, default]);
+                        }
                         if column.coltype == ColumnType::MysqlTypeString {
                             column.coltype = ColumnType::MysqlTypeVarString;
                         }
@@ -1105,6 +1149,16 @@ fn expression(
                     column.column_length = 1;
                 }
                 _ => {}
+            }
+            if matches!(
+                function,
+                ScalarFunction::If
+                    | ScalarFunction::Coalesce
+                    | ScalarFunction::Greatest { .. }
+                    | ScalarFunction::Least { .. }
+            ) {
+                let taken = usize::from(*function == ScalarFunction::If);
+                text_beside_bits(&mut column, &args[taken..].iter().collect::<Vec<_>>());
             }
             if !matches!(
                 function,
@@ -1944,6 +1998,10 @@ mod tests {
             ("u32", DataType::UInt32, "int unsigned"),
             ("u64", DataType::UInt64, "bigint unsigned"),
             ("y", DataType::Year, "year"),
+            ("b8", DataType::UInt64, "bit(8)"),
+            ("b64", DataType::UInt64, "bit(64)"),
+            ("f", DataType::Float32, "float"),
+            ("v", DataType::Utf8, "varchar(20)"),
         ];
         let schema = TableSchema::new(
             1,
@@ -1951,7 +2009,9 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, (name, data_type, _))| {
+                    let bits = name.strip_prefix('b').and_then(|bits| bits.parse().ok());
                     SchemaColumn::new(u32::try_from(index).unwrap(), *name, *data_type, index > 0)
+                        .with_bit_width(bits)
                 })
                 .collect(),
         )
@@ -2161,6 +2221,41 @@ mod tests {
             let (coltype, unsigned, _) = declared(&sql)[0];
             assert_eq!((coltype, unsigned), expected, "{sql}");
         }
+    }
+
+    /// A BIT is a number in the rows a window stores, its own bytes where
+    /// one value is handed on as it is, and a string beside a string.
+    #[test]
+    fn a_bit_is_declared_by_what_stands_beside_it() {
+        use ColumnType::{
+            MysqlTypeBit as Bit, MysqlTypeDouble as Double, MysqlTypeLong as Int,
+            MysqlTypeLonglong as Big, MysqlTypeNewdecimal as Dec, MysqlTypeVarString as Text,
+        };
+        for (item, expected) in [
+            ("LAG(b8) OVER (ORDER BY id)", Int),
+            ("LAG(b8, 1, b64) OVER (ORDER BY id)", Big),
+            ("LAG(u8, 1, b64) OVER (ORDER BY id)", Big),
+            ("LAG(b8, 1, 300) OVER (ORDER BY id)", Dec),
+            ("LAG(b8, 1, 'x') OVER (ORDER BY id)", Text),
+            ("LAG(f, 1, b8) OVER (ORDER BY id)", Double),
+            ("MIN(b8) OVER (ORDER BY id)", Int),
+            ("MIN(b8)", Bit),
+            ("NULLIF(b8, 5)", Bit),
+            ("DISTINCT NULLIF(b8, 5)", Big),
+            ("IFNULL(b8, v)", Text),
+            ("GREATEST(v, b8)", Text),
+            ("IF(id = 1, b8, v)", Text),
+            ("IF(id = 1, b8, y)", Big),
+            ("IFNULL(f, b8)", Double),
+            ("IF(id = 1, f, b8)", Double),
+        ] {
+            let sql = format!("SELECT {item} FROM widths");
+            assert_eq!(declared(&sql)[0].0, expected, "{sql}");
+        }
+        assert_eq!(
+            declared("SELECT f FROM widths UNION ALL SELECT b8 FROM widths")[0].0,
+            Double
+        );
     }
 
     /// A value past the signed range has nowhere to go in a signed BIGINT.

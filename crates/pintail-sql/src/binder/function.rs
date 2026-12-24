@@ -434,6 +434,12 @@ pub(super) fn bind_window_function(
             }) => *count,
             Some(_) => return Err(BindError::UnsupportedExpression(function.to_string())),
         };
+        if bound.len() == 3 {
+            // The offset is a number, and no value of the column.
+            let count = bound.remove(1);
+            bound = bits_beside_text(ScalarFunction::Coalesce, bound);
+            bound.insert(1, count);
+        }
         let value_type = if let Some(default) = bound.get(2) {
             conditional_result_type(&[bound[0].clone(), default.clone()])?
         } else {
@@ -3039,11 +3045,61 @@ fn bit_branches_as_bytes(args: &mut [BoundExpr]) {
     }
 }
 
+/// The values one of which a function hands on, as it reads them where a
+/// BIT is among them. Beside a string, a date or a time the result is a
+/// string, and the BIT's part of it is the bytes it holds, not the digits
+/// of its number. Beside numbers it is the number.
+fn bits_beside_text(function: ScalarFunction, mut args: Vec<BoundExpr>) -> Vec<BoundExpr> {
+    let first = usize::from(function == ScalarFunction::If);
+    let extreme = matches!(
+        function,
+        ScalarFunction::Greatest { .. } | ScalarFunction::Least { .. }
+    );
+    let typed = || {
+        args.iter()
+            .skip(first)
+            .filter(|value| value.data_type.is_some())
+    };
+    let bits = |value: &BoundExpr| value.bit_width().is_some();
+    if !typed().any(bits) || typed().all(|value| bits(value) || is_number(value)) {
+        return args;
+    }
+    // GREATEST beside a date looks for the latest date.
+    if matches!(function, ScalarFunction::Greatest { .. })
+        && typed().any(|value| {
+            matches!(
+                value.data_type,
+                Some(DataType::Date32 | DataType::DateTime64 { .. })
+            )
+        })
+    {
+        return args;
+    }
+    for value in args.iter_mut().skip(first) {
+        if let Some(width) = value.bit_width() {
+            *value = crate::text_charset::wrap(
+                value.clone(),
+                ScalarFunction::BitBytes(width.div_ceil(8)),
+                DataType::Binary,
+            );
+            continue;
+        }
+        if super::temporal(value) || extreme && is_number(value) {
+            *value = super::cast_to(value.clone(), DataType::Utf8);
+        }
+        // An extreme is found among bytes then.
+        if extreme && value.data_type == Some(DataType::Utf8) {
+            *value = super::cast_to(value.clone(), DataType::Binary);
+        }
+    }
+    args
+}
+
 /// A select item that chooses between a BIT value and a number, as it is
 /// printed. The choice is a number to everything that computes with it,
 /// but printed, its BIT branch is the bytes the value holds and not the
-/// digits of the number - except beside an unsigned integer, where it
-/// stays the number.
+/// digits of the number - except beside an unsigned integer or a double,
+/// where it stays the number.
 pub(super) fn bit_choice_as_printed(expr: BoundExpr) -> BoundExpr {
     let BoundExprKind::Scalar {
         function: ScalarFunction::If,
@@ -3057,15 +3113,23 @@ pub(super) fn bit_choice_as_printed(expr: BoundExpr) -> BoundExpr {
     let unsigned = |value: &BoundExpr| {
         matches!(
             value.data_type,
-            Some(DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
+            Some(
+                DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Year
+            )
         )
     };
-    if !(args.iter().skip(1).filter(typed).any(bits)
-        && args
-            .iter()
-            .skip(1)
-            .filter(typed)
-            .any(|value| !bits(value) && !unsigned(value)))
+    let double = matches!(expr.data_type, Some(DataType::Float32 | DataType::Float64));
+    if double
+        || !(args.iter().skip(1).filter(typed).any(bits)
+            && args
+                .iter()
+                .skip(1)
+                .filter(typed)
+                .any(|value| !bits(value) && !unsigned(value)))
     {
         return expr;
     }
@@ -3579,25 +3643,21 @@ pub(super) fn bind_scalar(
                 condition.clone(),
             )));
         }
-        // Beside a string, a date or a time a BIT value is chosen as its
-        // bytes: the result is a string, and the BIT's part of it is the
-        // bytes it holds, not the digits of its number. Beside a number
-        // the result is a number and the BIT value is the integer it
-        // holds - what arithmetic, a cast and an aggregate over the choice
-        // read. (A select item prints such a choice; see
-        // `bit_choice_as_printed`.)
-        let bits = |value: &BoundExpr| value.bit_width().is_some();
-        let typed = |value: &&BoundExpr| value.data_type.is_some();
-        if args.iter().skip(1).filter(typed).any(bits)
-            && args
-                .iter()
-                .skip(1)
-                .filter(typed)
-                .any(|value| !bits(value) && !is_number(value))
-        {
-            bit_branches_as_bytes(&mut args);
-        }
         args
+    } else {
+        args
+    };
+    // Beside a number an IF's BIT is the integer it holds - what arithmetic,
+    // a cast and an aggregate over the choice read. (A select item prints
+    // such a choice; see `bit_choice_as_printed`.)
+    let args = if matches!(
+        function,
+        ScalarFunction::If
+            | ScalarFunction::Coalesce
+            | ScalarFunction::Greatest { .. }
+            | ScalarFunction::Least { .. }
+    ) {
+        bits_beside_text(function, args)
     } else {
         args
     };
@@ -4791,7 +4851,10 @@ fn common_result_type(args: &[BoundExpr]) -> Result<Option<DataType>, BindError>
             .iter()
             .any(|data_type| matches!(data_type, DataType::Float32 | DataType::Float64))
         {
-            Ok(Some(if super::float_stays_single(&types) {
+            // A BIT beside a FLOAT makes it a DOUBLE.
+            let single = super::float_stays_single(&types)
+                && args.iter().all(|value| value.bit_width().is_none());
+            Ok(Some(if single {
                 DataType::Float32
             } else {
                 DataType::Float64

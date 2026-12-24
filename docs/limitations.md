@@ -517,22 +517,33 @@ stays readable as a list of things to fix.
   repaired on read, because the positional text is also how a DECIMAL
   member of that size is stored, so resync a table whose documents hold
   such doubles.
-- A set operation of a `FLOAT` column and a `BIT` column is a FLOAT, where
-  MySQL makes it a DOUBLE, and one of a `FLOAT` and a `MEDIUMINT` column a
-  DOUBLE, where MySQL makes it a FLOAT. A `LEAST` or `GREATEST` that is a
+- A set operation of a `FLOAT` and a `MEDIUMINT` column is a DOUBLE, where
+  MySQL makes it a FLOAT. A `LEAST` or `GREATEST` that is a
   FLOAT prints a whole number it takes from an integer column with every
   digit, where MySQL prints a FLOAT with six (`-8388610` for `-8388608`).
-- `MIN` and `MAX` of a `BIT` column answer its number, where MySQL answers
-  its bytes, and a `BIT` key of `GROUP BY ... WITH ROLLUP` its bytes where
-  MySQL answers the number once it copies the rows (under `ORDER BY`, in a
-  derived table); `ANY_VALUE` of one answers the number in both.
+- A `BIT` key of `GROUP BY ... WITH ROLLUP` answers its bytes where MySQL
+  answers the number once it copies the rows (under `ORDER BY`, in a
+  derived table). `GROUP_CONCAT` of a `BIT` column joins the digits of its
+  numbers, where MySQL joins its bytes unless it sorts them or takes them
+  `DISTINCT`, and is refused where it joins a `BIT` value past 127 with
+  another column. A string function over `MIN` or `MAX` of a `BIT` column
+  reads the digits, where MySQL reads the bytes, and a scalar subquery
+  over a `BIT` column answers the number, where MySQL answers the bytes.
+- `IFNULL`, `COALESCE`, `GREATEST` and `LEAST` over `BIT` values alone are
+  declared BIGINT UNSIGNED, where MySQL declares a `BIT` and sends the
+  digits of the number under it. `NULLIF` compares a `BIT` value with a
+  hexadecimal literal as a number read from its characters. `GREATEST` of a
+  `BIT` value and a date, and `NULLIF` of a date and a `BIT` value, are
+  declared as the date, where MySQL declares them text.
 - `IF` and `CASE` over `BIT` values of different widths answer every value
   at the widest width (`0x0032` for a `BIT(8)` value beside a `BIT(16)`
-  one), where MySQL answers each at its own. Grouped by, such an
-  expression shows its bytes, where MySQL shows the number.
+  one), where MySQL answers each at its own and converts a byte past 127
+  to utf8.
 - `IF` and `CASE` choosing between a `BIT` value and a number are a
-  number wherever they are computed with, and the select item prints the
-  BIT branch as its bytes, as MySQL does. A string function over such a
+  number wherever they are computed with, and beside a signed integer or a
+  DECIMAL the select item prints the BIT branch as its bytes, as MySQL does,
+  under a BLOB column where MySQL declares a DECIMAL and cuts bytes past
+  127. A string function over such a
   choice (`CONCAT(IF(c, n, b), '')`) reads the BIT branch as the digits
   of its number, where MySQL reads its bytes.
 - `GROUP BY ... WITH ROLLUP` is refused beside `SELECT DISTINCT` and

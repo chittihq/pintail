@@ -3444,7 +3444,14 @@ fn unify_union_layout(left: &mut BoundQuery, right: &mut BoundQuery) -> Result<(
         sign_counting_function(&mut right.projection[index].expr);
         let left_expr = &left.projection[index].expr;
         let right_expr = &right.projection[index].expr;
-        let Some(unified) = unify_union_types(left_expr.data_type, right_expr.data_type) else {
+        let mut unified = unify_union_types(left_expr.data_type, right_expr.data_type);
+        // A BIT beside a FLOAT makes it a DOUBLE.
+        if unified == Some(Some(DataType::Float32))
+            && (left.output_bit_width(index).is_some() || right.output_bit_width(index).is_some())
+        {
+            unified = Some(Some(DataType::Float64));
+        }
+        let Some(unified) = unified else {
             return Err(BindError::IncompatibleSetOperation(format!(
                 "UNION ALL column {} has types {:?} and {:?}",
                 index + 1,

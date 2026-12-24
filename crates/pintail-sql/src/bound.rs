@@ -632,6 +632,11 @@ impl BoundExpr {
                 let first = widths.next()??;
                 widths.try_fold(first, |widest, width| Some(widest.max(width?)))
             }
+            // NULLIF answers its first value as it is.
+            BoundExprKind::Scalar {
+                function: ScalarFunction::NullIf,
+                args,
+            } => args.first()?.bit_width(),
             _ => None,
         }
     }
@@ -2596,7 +2601,24 @@ impl BoundQuery {
     #[must_use]
     pub fn result_bit_width(&self, expr: &BoundExpr) -> Option<u8> {
         match &expr.kind {
-            BoundExprKind::GroupKey(index) => self.result_bit_width(self.group_by.get(*index)?),
+            // A computed key is stored as its number.
+            BoundExprKind::GroupKey(index) => match self.group_by.get(*index)? {
+                key if matches!(key.kind, BoundExprKind::Column(_)) => key.bit_width(),
+                _ => None,
+            },
+            // MIN and MAX answer one of the values; as a window they answer
+            // from the stored rows, a number.
+            BoundExprKind::Aggregate(index) => {
+                let aggregate = self
+                    .aggregates
+                    .get(index.checked_sub(self.group_by.len())?)?;
+                matches!(
+                    aggregate.function,
+                    AggregateFunction::Minimum | AggregateFunction::Maximum
+                )
+                .then(|| aggregate.expr.as_ref()?.bit_width())?
+            }
+            BoundExprKind::Scalar { .. } if self.distinct => None,
             _ => expr.bit_width(),
         }
     }
