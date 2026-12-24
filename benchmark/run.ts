@@ -259,6 +259,19 @@ async function docker(...args: string[]) {
   return command(['docker', ...args], { quiet: true })
 }
 
+/// Builds the image with its steps shown as they run. From an empty cache the
+/// profile-guided build takes over half an hour, and a gate that hears nothing
+/// for that long takes the benchmark for stuck.
+async function buildImage(tag: string) {
+  const child = Bun.spawn(['docker', 'build', '--progress=plain', '--tag', tag, repository], {
+    stdin: 'ignore',
+    stdout: 'inherit',
+    stderr: 'inherit',
+  })
+  const status = await child.exited
+  if (status !== 0) throw new Error(`docker build of ${tag} failed with ${status}`)
+}
+
 async function dockerHost(): Promise<string> {
   let endpoint = process.env.DOCKER_HOST?.trim()
   if (!endpoint) {
@@ -1879,7 +1892,7 @@ async function main() {
       log(`using the prebuilt pintail image ${prebuiltPintailImage}`)
     } else {
       log('building the pintail image on the docker host (same host + limits as MySQL/ClickHouse)')
-      await docker('build', '--tag', pintailImage, repository)
+      await buildImage(pintailImage)
     }
     await docker(
       'run',
