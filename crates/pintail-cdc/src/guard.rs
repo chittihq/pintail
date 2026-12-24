@@ -248,8 +248,8 @@ pub(crate) struct Said {
     executed: Option<MysqlGtidSet>,
     /// Those it numbered itself and lacked at any look, when it was asked now.
     lacked: MysqlGtidSet,
-    /// Those it has numbered and not finished committing.
-    owned: MysqlGtidSet,
+    /// Those it has numbered and not finished committing, where it says so.
+    owned: Option<MysqlGtidSet>,
     /// Whether it holds commits back for a semi-synchronous replica.
     acknowledging: bool,
     /// Whether its log is the one this mirror has read, up to where that
@@ -273,10 +273,15 @@ impl Said {
 
     /// Whether the transactions `own`, which it numbered itself and lacks, are
     /// ones it has not finished committing. It sends a transaction once that
-    /// is in its log, and a disk that stalls can keep it there for long.
+    /// is in its log, and a disk that stalls can keep it there for long. A
+    /// session holds the number all that time: one that is in the log and that
+    /// nobody holds was lost. The log alone counts where it does not tell.
     fn commits(&self, own: &MysqlGtidSet) -> bool {
-        self.log
-            .unwrap_or_else(|| own.minus(&self.owned).is_empty())
+        self.log != Some(false)
+            && self
+                .owned
+                .as_ref()
+                .map_or(self.log.is_some(), |owned| own.minus(owned).is_empty())
     }
 }
 
@@ -287,6 +292,13 @@ pub(crate) struct Opened {
     head: Option<LogHead>,
     /// Why it cannot be read from the place, though there is such a file.
     refused: Option<String>,
+}
+
+impl Opened {
+    fn lacks_the_file(&self) -> bool {
+        let why = self.refused.as_deref().unwrap_or_default();
+        why.contains("Could not find first log")
+    }
 }
 
 /// What follows.
@@ -352,12 +364,11 @@ pub(crate) fn decide(known: &Known, said: &Said, purpose: Purpose, now: DateTime
         } else {
             before.and_then(|wait| wait.own.clone())
         };
-        // What the log says counts for all of them, whatever came before.
         wait.only_late = if of_this {
             let before = known.own_lacked_before(said.name()).is_empty() || known.was_only_late();
             let lacks = known.lacks(said).numbered_by(said.name(), true);
-            said.log
-                .unwrap_or(before && (said.acknowledging || said.commits(&lacks)))
+            let held = said.acknowledging && said.log != Some(false);
+            before && (held || said.commits(&lacks))
         } else {
             known.was_only_late()
         };
@@ -459,20 +470,22 @@ fn transactions(
     // numbers out again, and each of them would look like one that arrived.
     // A primary that was replaced gets them back as a replica, from the one
     // that took its place, and says which it got from there.
-    // The log tells whether it had lost them. Where that cannot be asked, one
-    // that was only late with them, for a moment or by a commit that hung, is
-    // taken at its word.
+    // One that was only late with them, for a moment or by a commit that hung,
+    // can have lost them since: its log tells.
     let before = known.own_lacked_before(said.name());
     let nothing = MysqlGtidSet::default();
     let received = said.upstream.received.as_ref();
-    let anew = before
-        .and(&said.lacked)
+    let doubted = !known.was_only_late() || said.log == Some(false);
+    let between = if said.log == Some(false) {
+        &said.lacked
+    } else {
+        &nothing
+    };
+    let anew = if doubted { &before } else { &nothing }
+        .and(between)
         .minus(&own)
         .minus(received.unwrap_or(&nothing));
-    let given_out_again = match said.log {
-        Some(same) => !same && !anew.is_empty(),
-        None => !known.was_only_late() && !anew.minus(&said.lacked.minus(&before)).is_empty(),
-    };
+    let given_out_again = !anew.is_empty();
     if given_out_again || !own.is_empty() && !acknowledging && !commits && received.is_none() {
         return Err(Unfit::Doubt(Doubt::StartedOver(format!(
             "it lacks, or lacked, {} of the transactions it had numbered itself, and gives their \
@@ -678,7 +691,7 @@ async fn open_log(
 /// reaches as far. One that was started over has another file of that name, or
 /// none, and one that lost its end in a crash a shorter one.
 async fn still_has(
-    connection: &Conn,
+    connection: &mut Conn,
     known: &Known,
     server: &SourceServer,
 ) -> Result<Option<bool>, CdcError> {
@@ -696,6 +709,14 @@ async fn still_has(
         return Ok(None);
     };
     match open_log(connection, server, file, *position).await {
+        Ok(opened) if opened.lacks_the_file() => {
+            // Purged, it says nothing. Where the account may not ask for the
+            // files, nor does this.
+            let logs = log_files(connection).await.unwrap_or_default();
+            let another =
+                !logs.is_empty() && retention(&logs, file, *position) == Retention::Another;
+            Ok(another.then_some(false))
+        }
         Ok(opened) => Ok(speaks_for(read, &opened)),
         // An account that may not read it here is told nothing.
         Err(CdcError::Mysql(MysqlError::Server(_))) => Ok(None),
@@ -713,10 +734,7 @@ fn speaks_for(read: &LogHead, opened: &Opened) -> Option<bool> {
     }
     match &opened.refused {
         None => opened.head.as_ref().map(|_| true),
-        Some(why) => ["> file size", "Could not find first log"]
-            .iter()
-            .any(|gone| why.contains(gone))
-            .then_some(false),
+        Some(why) => why.contains("> file size").then_some(false),
     }
 }
 
@@ -1393,12 +1411,13 @@ mod tests {
         );
         // The commit hangs, and the log or the server itself says so: a wait
         // without an end, that ends with the commit.
+        // (only the log counts where the server does not say what it holds)
         for (log, owned) in [(Some(true), ""), (None, "1000"), (Some(true), "1000")] {
             let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
             let mut late = said(A, &format!("{A}:1-999"));
             late.log = log;
             if !owned.is_empty() {
-                late.owned = MysqlGtidSet::parse(&format!("{A}:{owned}")).expect("a set");
+                late.owned = Some(MysqlGtidSet::parse(&format!("{A}:{owned}")).expect("a set"));
             }
             for at in [0, 60, 7200] {
                 for purpose in [Purpose::Stream, Purpose::Tables] {
@@ -1408,27 +1427,25 @@ mod tests {
             let done = said(A, &format!("{A}:1-1000"));
             assert_eq!(answer(&mut mirror, &done, Purpose::Stream, 9000), "passes");
         }
-        // The same took a doubt before the log was asked. That ends as well.
+        // In the log, and nobody commits it: a data directory that was
+        // restored beside the log files it had. It has lost them, also when
+        // the numbers are there again.
         let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
-        let mut now = said(A, &format!("{A}:1-999"));
-        assert_eq!(
-            answer(&mut mirror, &now, Purpose::Stream, 0),
-            "started over"
-        );
-        now.log = Some(true);
-        assert_eq!(answer(&mut mirror, &now, Purpose::Stream, 5), "waits");
-        let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
-        now.log = None;
-        answer(&mut mirror, &now, Purpose::Stream, 0);
-        let mut done = said(A, &format!("{A}:1-1000"));
-        done.log = Some(true);
-        assert_eq!(answer(&mut mirror, &done, Purpose::Stream, 9), "passes");
+        for last in [999, 1000] {
+            let mut now = said(A, &format!("{A}:1-{last}"));
+            now.log = Some(true);
+            now.owned = Some(MysqlGtidSet::default());
+            assert_eq!(
+                answer(&mut mirror, &now, Purpose::Stream, 0),
+                "started over"
+            );
+        }
         // A log that was started over, or is shorter, says what it is, though
         // the number is given out again in this very moment.
         let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
         let mut again = said(A, &format!("{A}:1-999"));
         again.log = Some(false);
-        again.owned = MysqlGtidSet::parse(&format!("{A}:1000")).expect("a set");
+        again.owned = Some(MysqlGtidSet::parse(&format!("{A}:1000")).expect("a set"));
         for acknowledging in [false, true] {
             again.acknowledging = acknowledging;
             assert_eq!(
@@ -1453,7 +1470,7 @@ mod tests {
             let mut late = said(A, &format!("{A}:1-999"));
             late.log = log;
             if !owned.is_empty() {
-                late.owned = MysqlGtidSet::parse(&format!("{A}:{owned}")).expect("a set");
+                late.owned = Some(MysqlGtidSet::parse(&format!("{A}:{owned}")).expect("a set"));
             }
             assert_eq!(answer(&mut mirror, &late, Purpose::Stream, 0), "waits");
             let mut lost = said(A, &format!("{A}:1-1000"));
@@ -1509,7 +1526,7 @@ mod tests {
             (opened(Some(7), None), Some(true)),
             (opened(Some(8), None), Some(false)),
             (opened(None, Some(longer)), Some(false)),
-            (opened(None, Some(gone)), Some(false)),
+            (opened(None, Some(gone)), None),
             (opened(None, Some("Could not open log file")), None),
             (opened(Some(7), Some("log event entry exceeded")), None),
             (opened(None, None), None),

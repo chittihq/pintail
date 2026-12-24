@@ -1443,7 +1443,7 @@ async function hang(subject: Subject, source: Source, ctx: Context, unread = fal
   const commit = writer.query("INSERT INTO a_side VALUES(9100,1,REPEAT('hangs',8))").catch(() => {})
   await until('the mirror has it', async () => (await subject.replicaRows('SELECT COUNT(*) FROM a_side WHERE id=9100'))[0][0] === '1', 30_000)
   // Neither the files nor the log itself: only what its sessions hold is left to ask.
-  if (unread) await statement(source, "REVOKE REPLICATION CLIENT, REPLICATION SLAVE ON *.* FROM 'pintail'@'%'")
+  if (unread) await statement(source, "SET sql_log_bin=0; REVOKE REPLICATION CLIENT, REPLICATION SLAVE ON *.* FROM 'pintail'@'%'; SET sql_log_bin=1")
   const { faults, message } = await standsStill(subject, 25)
   const wait = (await subject.status()).replication.waiting_for_source
   if (wait?.needs_confirmation !== false) faults.push('asks an operator')
@@ -1457,7 +1457,7 @@ const hangs = (ctx: Context, unread = false) => pair(ctx, async (subject, primar
   await ctx.restart()
   const copied = await copies(subject)
   const { commit, writer } = await hang(subject, primary, ctx, unread)
-  if (unread) await statement(primary, "GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%'")
+  if (unread) await statement(primary, "SET sql_log_bin=0; GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%'; SET sql_log_bin=1")
   await statement(primary, 'SET GLOBAL rpl_semi_sync_source_enabled=OFF')
   await commit
   writer.destroy()

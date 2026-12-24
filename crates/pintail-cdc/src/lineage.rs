@@ -682,14 +682,14 @@ pub(crate) async fn executed_by(connection: &mut Conn) -> Result<MysqlGtidSet, C
 
 /// The transactions that sessions of the server hold: numbered, and not
 /// executed yet.
-pub(crate) async fn owned_by(connection: &mut Conn) -> Result<MysqlGtidSet, CdcError> {
+pub(crate) async fn owned_by(connection: &mut Conn) -> Result<Option<MysqlGtidSet>, CdcError> {
     match connection
         .query_first::<String, _>("SELECT @@GLOBAL.gtid_owned")
         .await
     {
-        Ok(owned) => Ok(MysqlGtidSet::parse_owned(&owned.unwrap_or_default())),
+        Ok(owned) => Ok(owned.map(|owned| MysqlGtidSet::parse_owned(&owned))),
         // It says nothing for or against a server that does not tell.
-        Err(MysqlError::Server(_)) => Ok(MysqlGtidSet::default()),
+        Err(MysqlError::Server(_)) => Ok(None),
         Err(error) => Err(CdcError::Mysql(error)),
     }
 }
