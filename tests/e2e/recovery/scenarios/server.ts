@@ -1266,7 +1266,13 @@ const balanced = (count: 2 | 3, random: boolean, limits = '') => async (ctx: Con
       }
       const cycles = () => (subject.ctx.logLines(/supervisor cycle .*kind=polling/)).length
       const before = cycles()
-      for (let n = 0; n < 99 && cycles() - before < 25; n++) { await subject.sql(`INSERT INTO a_side VALUES(${7000 + n},${n},'polled')`); await look(); await Bun.sleep(700) }
+      // Each checksums the large table, as its times differ from server to server. One that hangs is a fault, and one that takes long is not.
+      let last = Date.now()
+      for (let n = 0, seen = 0; seen < 25; n++) {
+        await subject.sql(`INSERT INTO a_side VALUES(${8000 + n},${n},'polled')`); await look(); await Bun.sleep(700)
+        if (cycles() - before > seen) { seen = cycles() - before; last = Date.now() }
+        if (Date.now() - last > 60_000) { faults.add(`no poll ended within a minute after ${seen}`); break }
+      }
       const polls = cycles() - before
       const finished = async (path: string, body?: unknown) => {
         const { run_id } = await subject.api<{ run_id: string }>(`${subject.path}${path}`, 'POST', body)
