@@ -25,14 +25,19 @@ export class FaultProxy {
   heldStreams = 0
   /** Names that statements ask the server for and it is made not to know, as where it does not tell. */
   hidden: string[] = []
-  /** While set, each new connection goes to the next of these, as behind a balancer. */
+  /**
+   * While set, each new connection goes to the next of these, as behind a
+   * balancer. It has others to serve, so each sixth turn is followed by one of
+   * theirs: a poll opens six or eight connections, and where nobody else came
+   * it would ask the same one of two each time.
+   */
   among: { host: string; port: number }[] = []
   /** To any of them, instead of by turns. */
   random = false
   private turn = 0
   private server = createServer(client => {
     if (this.blocked) { client.destroy(); return }
-    const next = this.random ? Math.floor(Math.random() * this.among.length) : this.turn++ % this.among.length
+    const next = this.random ? Math.floor(Math.random() * this.among.length) : (this.turn + Math.floor(this.turn++ / 6)) % this.among.length
     const { host, port } = this.among.length ? this.among[next] : { host: this.host, port: this.port }
     const upstream = createConnection({ host, port })
     this.sockets.add(client); this.sockets.add(upstream)
