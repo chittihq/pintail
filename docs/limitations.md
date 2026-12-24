@@ -247,7 +247,8 @@ stays readable as a list of things to fix.
   something else reads it: a WHERE, ORDER BY or aggregate, another operator or
   function (`-(u - v)`, `ABS(u - v)`, `CONCAT(u - v)`), a signed column or
   number beside it in a set operation, `IFNULL` or `CASE`, `@x := u - v`, and
-  a derived table's row that the query around it leaves out. A product of two
+  a row that the query around a derived table, INTERSECT or EXCEPT leaves
+  out. A product of two
   INT UNSIGNED columns past 9223372036854775807 is refused where `MySQL`
   answers it.
 - `a OR b` and an aggregate's `CASE WHEN a AND b THEN ... END` compute `b`

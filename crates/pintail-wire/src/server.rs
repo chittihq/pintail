@@ -3956,6 +3956,14 @@ fn text_fits(field: &QueryField, cell: &Cell<'_>) -> bool {
     let number = match cell {
         Cell::Unsigned(number) | Cell::Value(Value::UInt64(number)) => i128::from(*number),
         Cell::Signed(number) | Cell::Value(Value::Int64(number)) => i128::from(*number),
+        Cell::Text(digits) => match below_zero_digits(digits) {
+            Some(number) => number,
+            None => return true,
+        },
+        Cell::Value(Value::Utf8(digits)) => match below_zero_digits(digits.as_bytes()) {
+            Some(number) => number,
+            None => return true,
+        },
         _ => return true,
     };
     field.wire_column.as_ref().is_none_or(|column| {
@@ -3965,6 +3973,15 @@ fn text_fits(field: &QueryField, cell: &Cell<'_>) -> bool {
             !below_unsigned(column, number)
         }
     })
+}
+
+/// The number `text` is, where it is a whole one below zero: a DECIMAL's
+/// value travels as its digits.
+fn below_zero_digits(text: &[u8]) -> Option<i128> {
+    if text.first() != Some(&b'-') {
+        return None;
+    }
+    std::str::from_utf8(text).ok()?.parse().ok()
 }
 
 /// Whether `number` is negative under a declaration without a sign that a
@@ -3982,10 +3999,12 @@ fn below_unsigned(column: &Column, number: i128) -> bool {
 /// The error `MySQL` ends a statement with whose `column` would hold `value`
 /// below zero without a sign.
 fn unsigned_refusal(column: &Column, name: &str, value: &Value) -> Option<(ErrorKind, String)> {
-    let Value::Int64(number) = value else {
-        return None;
+    let number = match value {
+        Value::Int64(number) => i128::from(*number),
+        Value::Utf8(digits) => below_zero_digits(digits.as_bytes())?,
+        _ => return None,
     };
-    below_unsigned(column, i128::from(*number)).then(|| {
+    below_unsigned(column, number).then(|| {
         (
             ErrorKind::ErDataOutOfRange,
             format!("BIGINT UNSIGNED value is out of range in '{name}'"),

@@ -66,7 +66,7 @@ const MANY_ROWS: usize = 6_000;
 /// How the statements come out: with `MySQL`'s rows, of those streamed, of
 /// those under another type, answered only here, refused. A change in either
 /// direction is looked at and pinned again.
-pub const PINNED: [usize; 5] = [6_351, 863, 514, 79, 1_090];
+pub const PINNED: [usize; 5] = [6_413, 866, 514, 95, 1_154];
 
 /// One statement of the sweep, with the parameters it is prepared with.
 pub struct Case {
@@ -522,7 +522,33 @@ fn differences(cases: &mut Vec<String>) {
             "SELECT {aggregate} - ({aggregate} + 1) AS x FROM widths WHERE id = 1"
         ));
     }
+    // Beside a BIGINT UNSIGNED the two are computed as DECIMAL.
     let both = "FROM widths a JOIN widths b ON b.id = 3 - a.id";
+    for wide in ["a.u64", "CAST(a.id AS UNSIGNED)", "CRC32(a.v)", "a.b8"] {
+        for narrow in ["a.u8 - b.u16", "a.u16 - a.u8", "a.y - b.y"] {
+            for sql in [
+                "SELECT {n} AS x {both} UNION ALL SELECT {w} {both}",
+                "SELECT {w} AS x {both} UNION SELECT {n} {both}",
+                "SELECT {n} AS x {both} INTERSECT SELECT {w} {both}",
+                "SELECT {w} AS x {both} EXCEPT SELECT {n} {both}",
+                "SELECT x FROM (SELECT {n} AS x {both} UNION ALL SELECT {w} {both}) d",
+                "SELECT IF(a.id < 3, {n}, {w}) {both}",
+                "SELECT IF(a.id > 3, {n}, {w}) {both}",
+                "SELECT CASE WHEN a.id < 3 THEN {n} ELSE {w} END {both}",
+                "SELECT COALESCE({n}, {w}) {both}",
+                "SELECT IFNULL({w}, {n}) {both}",
+                "SELECT LEAST({n}, {w}), GREATEST({n}, {w}) {both}",
+                "SELECT NULLIF({n}, {w}) {both}",
+            ] {
+                // IF and CASE hand on a BIT as its bytes, as documented.
+                if wide == "a.b8" && (sql.contains("IF(a") || sql.contains("CASE")) {
+                    continue;
+                }
+                let sql = sql.replace("{n}", narrow).replace("{w}", wide);
+                cases.push(sql.replace("{both}", both));
+            }
+        }
+    }
     for sql in [
         "SELECT YEAR(a.dt) - a.y {both}",
         "SELECT a.y - YEAR(b.dt) {both}",
@@ -559,6 +585,21 @@ fn windows(cases: &mut Vec<String>) {
 /// Results past what is held whole before it is sent.
 fn streamed(cases: &mut Vec<String>) {
     let both = "FROM widths CROSS JOIN many";
+    for expression in [
+        "COALESCE(u8 - u16, u64)",
+        "LEAST(u8 - u16, u64)",
+        "IF(id < 3, u8 - u16, u64)",
+        "COALESCE(u16 - u8, u64)",
+        "IF(id < 3, u16 - u8, u64)",
+    ] {
+        cases.push(format!("SELECT {expression} {both}"));
+    }
+    cases.push(format!(
+        "SELECT u8 - u16 AS x {both} UNION ALL SELECT u64 {both}"
+    ));
+    cases.push(format!(
+        "SELECT u16 - u8 AS x {both} UNION ALL SELECT u64 {both}"
+    ));
     for left in INTEGERS {
         for right in INTEGERS {
             cases.push(format!("SELECT IFNULL({left}, {right}) {both}"));

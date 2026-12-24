@@ -199,8 +199,15 @@ fn unite(column: &mut Column, right: &Column, ints: (u8, u8), unified: Option<Da
     );
     let numeric =
         |column: &Column| integer(column) || column.coltype == ColumnType::MysqlTypeNewdecimal;
+    // The values are DECIMAL where one side is a difference, which is computed
+    // with a sign, and the other BIGINT UNSIGNED. Neither side has a sign.
+    let whole_unsigned = [&left, right]
+        .into_iter()
+        .all(|side| integer(side) && unsigned(side));
     match unified {
-        Some(DataType::Decimal { scale, .. }) if numeric(&left) && numeric(right) => {
+        Some(DataType::Decimal { scale, .. })
+            if numeric(&left) && numeric(right) && !whole_unsigned =>
+        {
             let whole = |column: &Column| {
                 precision(column).saturating_sub(u32::from(column.decimals.min(30)))
             };
@@ -1151,7 +1158,13 @@ fn expression(
                         .filter(|(arg, _)| !is_null_literal(arg))
                         .map(|(_, input)| integer(input) && unsigned(input))
                         .peekable();
-                    if integer(&column) && branches.peek().is_some() && branches.all(|is| is) {
+                    let whole = integer(&column)
+                        || column.coltype == ColumnType::MysqlTypeNewdecimal
+                            && column.decimals == 0;
+                    if whole && branches.peek().is_some() && branches.all(|is| is) {
+                        if !integer(&column) {
+                            column.coltype = ColumnType::MysqlTypeLonglong;
+                        }
                         column.colflags |= ColumnFlags::UNSIGNED_FLAG;
                     }
                 }
@@ -2331,6 +2344,7 @@ mod tests {
             ("u8", (true, true)),
             ("(SELECT MAX(u8) FROM widths)", (true, true)),
             ("IF(id = 1, u8, u16)", (true, true)),
+            ("IF(id = 1, u8 - u16, u64)", (true, true)),
             ("CRC32(v)", (true, true)),
             ("INET_ATON(v)", (true, true)),
             ("LENGTH(v)", (false, false)),
