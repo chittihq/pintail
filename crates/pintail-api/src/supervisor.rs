@@ -1056,7 +1056,7 @@ async fn run_cycle(
                         database.id
                     );
                 }
-                if let Err(error) = look_at_character_sets(state, database).await {
+                if let Err(error) = look_at_character_sets(state, database, report.names()).await {
                     pintail_log::log_warn!(
                         "supervisor cycle db={} could not compare the character sets of its \
                          tables: {error}",
@@ -2056,8 +2056,12 @@ async fn look_after_retired_tables(
 /// Finds the tables whose text the stream reads in another character set than
 /// the source has them in, once in the life of the process: see
 /// [`crate::stream_charsets`].
-async fn look_at_character_sets(state: &ApiState, database: &DatabaseRecord) -> Result<(), String> {
-    use crate::stream_charsets::{Due, asked, reached};
+async fn look_at_character_sets(
+    state: &ApiState,
+    database: &DatabaseRecord,
+    names: pintail_types::TableNames,
+) -> Result<(), String> {
+    use crate::stream_charsets::{Due, asked, not_answered, reached};
     let data_dir = state.data_dir().map_err(display)?;
     {
         let metadata = state.metadata().map_err(display)?;
@@ -2065,15 +2069,20 @@ async fn look_at_character_sets(state: &ApiState, database: &DatabaseRecord) -> 
             return Ok(());
         }
     }
-    let source = state
-        .admitted_source(database, None)
+    let shown = async {
+        let source = state
+            .admitted_source(database, None)
+            .await
+            .map_err(crate::controls::CopyFailure::from)?;
+        let shown = pintail_probe::character_sets(source.pool(), &database.name).await;
+        crate::source::close(source).await;
+        shown.map_err(display)
+    };
+    let shown = shown
         .await
-        .map_err(crate::controls::CopyFailure::from)?;
-    let report = pintail_probe::probe_shapes(source.pool(), &database.name, Vec::new()).await;
-    crate::source::close(source).await;
-    let report = report.map_err(display)?;
+        .inspect_err(|_| not_answered(data_dir, &database.id))?;
     let metadata = state.metadata().map_err(display)?;
-    asked(data_dir, &metadata, &database.id, &report).map_err(display)
+    asked(data_dir, &metadata, &database.id, names, shown).map_err(display)
 }
 
 fn reconciliation_due<'a>(

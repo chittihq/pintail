@@ -388,7 +388,7 @@ pub(crate) fn suspect_tables(
             affected.splice(0..0, streamed);
         }
         let garbled =
-            crate::stream_charsets::read_wrong(data_dir, &database.id, &table.name, history.last());
+            crate::stream_charsets::read_wrong(data_dir, &database.id, &table.name, &history);
         affected.extend(garbled.into_iter().map(|name| AffectedColumn {
             name,
             defect: ValueDefect::StreamedInOtherCharset,
@@ -1145,45 +1145,66 @@ mod tests {
     /// only for a table whose recorded schema no statement has changed since.
     #[test]
     fn a_table_read_in_another_character_set_is_advised_once_the_stream_has_come_past() {
-        use crate::stream_charsets::{Due, asked, forget, reached};
+        use crate::stream_charsets::{Due, asked, forget, not_answered, reached};
         let fixture = Fixture::new();
         let declared = |name: &str, set: &str| {
             let mut column = column(2, name, "varchar", "varchar(40)");
             column.character_set = Some(set.to_owned());
             column
         };
-        let mut report = crate::supervisor::baskets("CASCADE");
-        let shape = report.tables.swap_remove(0);
-        report.tables.clear();
-        for (name, stored, shown) in [
+        let mut shown = Vec::new();
+        for (name, stored, now) in [
             ("garbled", "latin1", "utf8mb4"),
             ("ahead", "latin1", "utf8mb4"),
+            ("to_and_fro", "latin1", "utf8mb4"),
+            ("made_again", "latin1", "utf8mb4"),
             ("renamed_set", "utf8", "utf8mb3"),
             ("part_of_it", "ascii", "utf8mb4"),
             ("same", "latin1", "latin1"),
         ] {
             let plain = declared("plain", "latin1");
-            fixture.copy(name, &[declared("body", stored), plain.clone()]);
-            let mut table = shape.clone();
-            name.clone_into(&mut table.name);
-            table.columns = vec![declared("BODY", shown), plain];
-            report.tables.push(table);
+            fixture.copy(name, &[declared("body", stored), plain]);
+            for (column, set) in [("BODY", now), ("plain", "latin1")] {
+                shown.push((name.to_owned(), column.to_owned(), set.to_owned()));
+            }
         }
         let path = fixture.directory.path();
         let database = fixture.metadata.database(DB).unwrap().unwrap();
         let reached = || reached(path, &fixture.metadata, &database).unwrap();
         assert_eq!(reached(), Due::Ask);
-        asked(path, &fixture.metadata, DB, &report).unwrap();
+        not_answered(path, DB);
+        assert_eq!(reached(), Due::Nothing, "a source that did not answer");
+        forget(DB);
+        let names = pintail_types::TableNames::default();
+        asked(path, &fixture.metadata, DB, names, shown).unwrap();
         assert!(fixture.suspects().is_empty(), "the stream has yet to come");
-        // The statement that converted this one was still to be read.
-        let columns = serde_json::to_string(&[declared("body", "utf8mb4")]).unwrap();
-        let recorded = |table: &str| {
+        let next = |table: &str, version: u32, columns: &[SourceColumn]| {
+            let columns = serde_json::to_string(columns).unwrap();
+            let at = format!("2026-10-04T00:00:0{version}Z");
             fixture
                 .open_metadata()
-                .record_schema_history(DB, table, 2, None, &columns, "2026-10-04T00:00:00Z")
+                .record_schema_history(DB, table, version, None, &columns, &at)
                 .unwrap();
         };
-        recorded("ahead");
+        // A TRUNCATE begins a new version of the same columns, and a column
+        // that is added is no other one's.
+        let same = [declared("body", "latin1"), declared("plain", "latin1")];
+        next("garbled", 2, &same);
+        // The statement that converted this one was still to be read.
+        let converted = [declared("body", "utf8mb4")];
+        next("ahead", 2, &converted);
+        next("to_and_fro", 2, &converted);
+        next("to_and_fro", 3, &same);
+        // Another table by the name, which the source does have in latin1.
+        fixture
+            .metadata
+            .supersede_table_generation(DB, "made_again", false)
+            .unwrap();
+        next("made_again", 1, &same);
+        fixture
+            .metadata
+            .complete_snapshot_table(DB, "made_again")
+            .unwrap();
         assert_eq!(reached(), Due::Nothing);
         let suspects = fixture.suspects();
         assert_eq!(suspects.len(), 1, "{suspects:?}");
@@ -1195,8 +1216,12 @@ mod tests {
             "streamed_in_another_character_set"
         );
         assert!(suspects[0].warning().contains("is stored garbled"));
+        next("garbled", 3, &same);
+        let more = [&same[..], &[declared("more", "utf8mb4")]].concat();
+        next("garbled", 4, &more);
+        assert_eq!(fixture.suspects().len(), 1, "it is read as before");
         // As its copy does.
-        recorded("garbled");
+        next("garbled", 5, &converted);
         assert!(fixture.suspects().is_empty());
         assert_eq!(reached(), Due::Nothing, "once in a process");
         forget(DB);

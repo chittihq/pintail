@@ -946,7 +946,8 @@ stays readable as a list of things to fix.
   to the candidates of 0.1.8 or where the statement was kept out of the binary
   log, stores new text garbled until it is resynced. Under change capture such
   tables are named in the log and in their status (`resync_advised`), but only
-  once the mirror has caught up twice since its start. A table that differs in
+  once the mirror has caught up twice since its start, which it does not know of
+  itself where the account lacks `REPLICATION CLIENT`. A table that differs in
   its collation alone is not named, and one that was renamed since the source
   was asked not before the next start.
 - `binlog_row_metadata` may be MINIMAL or absent (MySQL 5.7, MariaDB): column

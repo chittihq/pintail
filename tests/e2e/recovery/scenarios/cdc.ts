@@ -133,7 +133,60 @@ async function cascadeBeforeItIsQueued(ctx: Context) {
   ctx.check('cascade:not-caught-up-before-it-is-queued', wrong.length === 0, `${wrong.length}/${samples}: ${wrong[0] ?? ''}`)
 }
 
+/**
+ * The source is asked once which character sets its tables are in, when the
+ * stream is level. One that does not answer holds the stream for seconds, and
+ * is left alone. What it says counts when the stream has come past it: a
+ * conversion made while it was asked is still to be read, and is no finding.
+ */
+async function characterSetsAsked(ctx: Context) {
+  const proxy = ctx.proxy!
+  const question = /CHARACTER_SET_NAME IS NOT NULL/
+  const table = (name: string) => `CREATE TABLE ${name}(id BIGINT PRIMARY KEY,body VARCHAR(20),kind ENUM('a','b')) CHARACTER SET latin1; INSERT INTO ${name} VALUES(1,'one','a');`
+  await ctx.stopChurn()
+  await ctx.sql(table('set_unseen') + table('set_late') + table('set_kept') + "CREATE TABLE set_label(id BIGINT PRIMARY KEY,kind ENUM('a','b')) CHARACTER SET latin1")
+  await ctx.converge('tables')
+  const arrives = async (id: number, within: number) => {
+    await ctx.sql(`INSERT INTO set_kept VALUES(${id},'row','b')`)
+    return until(`row ${id}`, async () => (await ctx.replicaRows(`SELECT id FROM set_kept WHERE id=${id}`)).length === 1, within).then(() => true, () => false)
+  }
+  proxy.holdOnQuery(question)
+  await ctx.restart()
+  await until('the source is asked', async () => !!proxy.heldQuery)
+  const passed = await arrives(2, 45_000)
+  proxy.holdOnQuery(question)
+  const next = await arrives(3, 20_000)
+  await Bun.sleep(12_000)
+  ctx.check('charsets:no-answer-does-not-hold-the-stream', passed && next && !proxy.heldQuery, `${passed} ${next} ${proxy.heldQuery}`)
+
+  await ctx.restart()
+  await until('the source is asked again', async () => !!proxy.heldQuery)
+  await ctx.sql(`SET sql_log_bin=0; ALTER TABLE set_unseen CONVERT TO CHARACTER SET utf8mb4; ALTER TABLE set_label CONVERT TO CHARACTER SET utf8mb4; SET sql_log_bin=1;
+    ALTER TABLE set_late CONVERT TO CHARACTER SET utf8mb4`)
+  const advised = async () => (await ctx.status()).tables.filter(table => (table as { resync_advised?: unknown }).resync_advised).map(table => table.name).join()
+  const seen = new Set<string>()
+  const watch = async (ms: number) => { for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(100)) seen.add(await advised()) }
+  // The stream reads the conversion next, and is kept at it for a while.
+  proxy.releaseQuery()
+  proxy.holdOnQuery(/information_schema\.STATISTICS/)
+  await until('the stream has come to the conversion', async () => !!proxy.heldQuery)
+  await watch(4_000)
+  ctx.check('charsets:nothing-while-a-conversion-is-still-read', [...seen].join() === '', JSON.stringify([...seen]))
+  proxy.releaseQuery()
+  await until('the finding', async () => { seen.add(await advised()); return seen.size > 1 }, 60_000)
+  await ctx.sql("TRUNCATE TABLE set_unseen; INSERT INTO set_unseen VALUES(5,'five','a')")
+  await until('the TRUNCATE is read', async () => (await ctx.replicaRows('SELECT id FROM set_unseen')).map(String).join() === '5')
+  seen.delete('')
+  await watch(8_000)
+  ctx.check('charsets:only-what-the-stream-will-not-read-itself', [...seen].join(' ') === 'set_unseen', JSON.stringify([...seen]))
+  // In the log this time, so the stream records it.
+  await ctx.sql('ALTER TABLE set_unseen CONVERT TO CHARACTER SET utf8mb4; ALTER TABLE set_label CONVERT TO CHARACTER SET utf8mb4')
+  await until('nothing is left to advise', async () => await advised() === '', 60_000)
+  await ctx.startChurn()
+}
+
 export const cdcScenarios: Scenario[] = [
+  { slug: 'cdc-character-sets-asked', area: 'cdc', proxy: true, promise: 'crates/pintail-api/src/stream_charsets.rs: a difference counts once the stream has read up to it', run: characterSetsAsked },
   { slug: 'cdc-cascade-queued-first', area: 'cdc', promise: 'crates/pintail-cdc/src/lib.rs: a stale child is queued before its parent goes', run: cascadeQueuedFirst },
   { slug: 'cdc-cascade-before-it-is-queued', area: 'cdc', promise: 'crates/pintail-api/src/outage.rs: caught up needs every repair done', run: cascadeBeforeItIsQueued },
   { slug: 'cdc-cascade-awaiting-repair', area: 'cdc', promise: 'crates/pintail-api/src/outage.rs: queued cascade repairs are outstanding', run: cascadeAwaitingRepair },

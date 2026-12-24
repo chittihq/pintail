@@ -1196,6 +1196,41 @@ pub async fn probe_shapes(
     }
 }
 
+/// How long the source may take over [`character_sets`]: a stream waits.
+const CHARACTER_SETS_WITHIN: Duration = Duration::from_secs(10);
+
+/// The character set of each column of text, by table and column. Not of an
+/// `ENUM` or a `SET`: those have one too, and are numbers to a stream.
+///
+/// # Errors
+///
+/// Returns an error when the source does not answer, or not within seconds.
+pub async fn character_sets(
+    pool: &Pool,
+    database: &str,
+) -> Result<Vec<(String, String, String)>, ProbeError> {
+    let pace = Pace::of(CHARACTER_SETS_WITHIN);
+    let asked = async {
+        let mut connection = connect(pool).await?;
+        end_statements_after(&mut connection, pace.limit).await?;
+        connection
+            .exec(
+                "SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_SET_NAME \
+                 FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? AND CHARACTER_SET_NAME IS NOT NULL \
+                   AND DATA_TYPE NOT IN ('enum', 'set')",
+                (database,),
+            )
+            .await
+    };
+    match pace.keeps(asked).await {
+        Some(answer) => Ok(answer?),
+        None => Err(not_in_time(
+            "the source did not say in time which character sets its columns have".to_owned(),
+        )),
+    }
+}
+
 /// When each table of a database was created, as the source tells it. A
 /// rename keeps it, so it tells two tables of one shape apart, unless they
 /// were made in the same second. The source's own number for a table takes
