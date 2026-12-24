@@ -66,7 +66,8 @@ pub(crate) struct Known {
     at: String,
     without_effect: Option<MysqlGtidSet>,
     wait: Option<SourceWait>,
-    /// Whether there is a table that would be retired.
+    /// Whether there is a table that would be replaced or retired. A database
+    /// that was only probed has none, and nothing to ask about.
     has_tables: bool,
 }
 
@@ -235,6 +236,7 @@ pub(crate) fn decide(known: &Known, said: &Said, purpose: Purpose, now: DateTime
         Place::Nowhere => {
             if let (Some(before), Some(now)) = (&known.server, &said.server.called)
                 && before != now
+                && known.has_tables
             {
                 return stands(Doubt::AnotherServer(
                     "it is not the one the rows here were copied from".to_owned(),
@@ -839,6 +841,29 @@ mod tests {
             assert_eq!(ask(Some(A), A), "passes");
             assert_eq!(ask(Some(A), B), "another");
             assert_eq!(ask(None, B), "passes", "the first there is");
+            let mut probed = known(Some(A), Place::Nowhere);
+            probed.has_tables = false;
+            assert_eq!(answer(&mut probed, &said(B, ""), purpose, 0), "passes");
+        }
+    }
+
+    #[test]
+    fn a_polled_database_has_no_place_in_a_log() {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        let now = "2026-12-24T00:00:00Z";
+        metadata
+            .upsert_database("db-1", "app", b"unused", now)
+            .expect("a database");
+        metadata
+            .upsert_snapshot_checkpoint("db-1", "filepos", None, Some("bin.000007"), Some(500), now)
+            .expect("a position");
+        for (mode, there) in [("cdc", true), ("polling", false)] {
+            metadata
+                .update_database_probe("db-1", "{}", mode, now)
+                .expect("the mode");
+            let known = Known::of(&metadata, "db-1").expect("known");
+            assert_eq!(matches!(known.place, Place::Log { .. }), there, "{mode}");
         }
     }
 
