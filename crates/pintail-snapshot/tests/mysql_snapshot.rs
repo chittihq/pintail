@@ -742,6 +742,7 @@ async fn other_numbers_gone_before_a_copy_goes_on_take_no_row_with_them() {
 /// rows. It starts over.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
 async fn a_copy_that_went_by_the_text_of_labels_starts_over() {
     let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
     let rows = "(SELECT ROW_NUMBER() OVER () - 1 AS n FROM information_schema.COLLATIONS LIMIT 80)";
@@ -818,8 +819,44 @@ async fn a_copy_that_went_by_the_text_of_labels_starts_over() {
         mysql
             .query_batch(&format!("DELETE FROM {name} WHERE l = 1;"))
             .expect("delete a row it has");
+        // A source that does not answer takes nothing from it, and once its
+        // rows are gone it is no whole table, whatever it was before.
+        metadata
+            .complete_snapshot_table(DATABASE_ID, name)
+            .expect("one that was whole");
+        let rows = || {
+            let target = target(source, &directory);
+            target.store().snapshot().scan().expect("scan").len()
+        };
+        let before = rows();
+        let nowhere = Pool::new(
+            Opts::from_url("mysql://pintail:pintail@127.0.0.1:1/app").expect("an address"),
+        );
+        let options = SnapshotOptions::default();
+        let targets = vec![target(source, &directory)];
+        let refused = run_snapshot(
+            &nowhere,
+            &metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            options,
+        );
+        assert!(refused.await.is_err(), "{name}: nothing answers there");
+        if rows() != before {
+            wrong.push(format!("{name}: {} of {before} rows left", rows()));
+        }
+        assert!(copy(Some(1)).await.is_err(), "{name}: was not cut short");
+        let tracked = || metadata.table(DATABASE_ID, name).expect("read");
+        if tracked().expect("a table").copy_complete {
+            wrong.push(format!("{name}: whole with {} rows", rows()));
+        }
         let copied = copy(None).await.expect("copy");
         let held = copied.targets[0].store().snapshot().scan().expect("scan");
+        let synced = tracked().expect("a table").rows_synced;
+        if synced != held.len() as u64 {
+            wrong.push(format!("{name}: {synced} rows counted of {}", held.len()));
+        }
         let there = mysql
             .query_batch(&format!("SELECT COUNT(*) FROM {name};"))
             .expect("count");

@@ -509,9 +509,6 @@ async fn run_snapshot_inner(
     }
 
     let metadata = MetaStore::open(metadata_path)?;
-    for target in &mut targets {
-        start_over_where_read_by_text(&metadata, database_id, target)?;
-    }
     for target in &targets {
         let key_json = serde_json::to_string(&target.source.key.columns)
             .map_err(|error| anyhow::anyhow!("serialize snapshot key: {error}"))?;
@@ -524,6 +521,10 @@ async fn run_snapshot_inner(
     }
 
     let mut coordinator = pool.get_conn().await?;
+    // Only now that the source answers: what there is may be all there will be.
+    for target in &mut targets {
+        start_over_where_read_by_text(&metadata, database_id, target)?;
+    }
     let (globally_consistent, consistency_warning) = match acquire_global_read_lock(
         &mut coordinator,
     )
@@ -809,6 +810,7 @@ fn start_over_where_read_by_text(
             "snapshot table db={database_id} table={name} starts over: an earlier release copied \
              a part of it in the order of its labels' text"
         );
+        metadata.start_table_copy_over(database_id, name)?;
         target
             .store
             .bulk_ingest_snapshot_covering(Vec::new(), (Bound::Unbounded, Bound::Unbounded))?;

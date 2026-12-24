@@ -158,7 +158,7 @@ mod tests {
     /// list has to go through the guard, or to say here why it need not.
     #[test]
     fn nothing_goes_round_the_guard() {
-        let steps: [(&str, &[&str]); 10] = [
+        let steps: [(&str, &[&str]); 11] = [
             (
                 "source_pool(",
                 &[
@@ -203,6 +203,7 @@ mod tests {
                 // had copied of the table.
                 &["pintail-snapshot/lib.rs x1"],
             ),
+            (".start_table_copy_over(", &["pintail-snapshot/lib.rs x1"]),
             (
                 "recopy_where_the_fence_is_lost(",
                 &["pintail-cdc/lib.rs x1"],

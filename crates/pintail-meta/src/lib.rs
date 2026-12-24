@@ -3622,6 +3622,23 @@ impl MetaStore {
         Ok(chunks)
     }
 
+    /// Takes back that the copy of one table is whole, or a part of it is
+    /// here: its rows are about to be removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table's state cannot be written.
+    pub fn start_table_copy_over(&self, database_id: &str, table_name: &str) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE tables SET rows_synced = 0, copy_complete = 0, copy_pending = 1 \
+                 WHERE db_id = ?1 AND name = ?2",
+                (database_id, table_name),
+            )
+            .with_context(|| format!("failed to start {database_id}.{table_name} over"))?;
+        Ok(())
+    }
+
     /// Forgets how far the copy of one table has come: it starts over.
     ///
     /// # Errors
