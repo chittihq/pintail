@@ -3125,7 +3125,7 @@ async fn apply_ddl_actions(
                     continue;
                 }
                 targets[index].source = source;
-                store_source_column_count(metadata, database_id, &targets[index].source)?;
+                store_keys_and_count(metadata, database_id, &targets[index].source)?;
             }
             DdlAction::Alter {
                 table,
@@ -3258,7 +3258,7 @@ async fn apply_ddl_actions(
                     );
                 }
                 targets[index].source = source;
-                store_source_column_count(metadata, database_id, &targets[index].source)?;
+                store_keys_and_count(metadata, database_id, &targets[index].source)?;
             }
             DdlAction::Alter {
                 table,
@@ -4992,23 +4992,34 @@ pub fn freeze_first_generation(
 /// change the stream adopted in place. A server whose row images leave some
 /// columns out places the others by that count, and the next cycle opens
 /// the table from the stored probe: with the count from before the change,
-/// it could place no row and copied the table. Only the count is written,
-/// from the stream's own statement.
-fn store_source_column_count(
+/// it could place no row and copied the table.
+///
+/// And its keys: a column that is dropped goes from the indexes it was in. The
+/// mirror says from the stored ones which a table has. The columns are not
+/// written, which the recorded history has.
+fn store_keys_and_count(
     metadata: &MetaStore,
     database_id: &str,
     source: &SourceTable,
 ) -> Result<(), CdcError> {
     edit_stored_probe(metadata, database_id, |report| {
         let names = report.names();
-        let stored = report
-            .tables
-            .iter_mut()
-            .find(|table| names.same(&table.name, &source.name))
-            .filter(|table| table.source_column_count != source.source_column_count);
-        stored
-            .map(|table| table.source_column_count = source.source_column_count)
-            .is_some()
+        let mut tables = report.tables.iter_mut();
+        let Some(table) = tables.find(|table| names.same(&table.name, &source.name)) else {
+            return false;
+        };
+        let now = SourceTable {
+            name: table.name.clone(),
+            engine: table.engine.clone(),
+            estimated_rows: table.estimated_rows,
+            rows_are_exact: table.rows_are_exact,
+            columns: table.columns.clone(),
+            warnings: table.warnings.clone(),
+            ..source.clone()
+        };
+        let changed = now != *table;
+        *table = now;
+        changed
     })
 }
 
@@ -5274,7 +5285,7 @@ fn apply_column_change(
     }
     log_added_fills(database_id, &name, &fills);
     targets[index].source = source;
-    store_source_column_count(metadata, database_id, &targets[index].source)?;
+    store_keys_and_count(metadata, database_id, &targets[index].source)?;
     Ok(())
 }
 

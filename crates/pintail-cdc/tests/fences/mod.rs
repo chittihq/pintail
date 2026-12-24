@@ -804,6 +804,33 @@ async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
     assert_eq!(shapes(beside.expect("probe")), expected);
 }
 
+/// A column that is dropped goes from the indexes it was in. The mirror says so
+/// from the statement on, and not from the next one that has the source looked
+/// at.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn an_index_loses_the_column_that_is_dropped() {
+    let mirror = Mirror::of(
+        "CREATE TABLE line (id INT PRIMARY KEY, a INT, b INT, c INT, KEY both_of (a, b), \
+           UNIQUE KEY all_of (a, b, c)); INSERT INTO line VALUES (1,1,1,1);",
+    )
+    .await;
+    // One cycle for each: read together, the first would not find the table
+    // that it left.
+    for clause in ["DROP COLUMN b", "DROP COLUMN c"] {
+        mirror.source(&format!("ALTER TABLE line {clause};"));
+        mirror.cycle().await;
+        mirror.assert_exact("line");
+        let line = |report: ProbeReport| {
+            let mut tables = report.tables.into_iter();
+            let table = tables.find(|table| table.name == "line").expect("line");
+            (table.unique_keys, table.secondary_indexes)
+        };
+        let source = line(mirror.probe().await);
+        assert_eq!(line(mirror.open().0), source, "{clause}");
+    }
+}
+
 /// The stream waits while the source says what its tables look like. It asks
 /// only at a statement that needs to know. Each look asks for the account's
 /// rights once, and nothing else in a cycle does.
