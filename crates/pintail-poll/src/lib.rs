@@ -177,7 +177,9 @@ pub struct TablePollOutcome {
     /// where this one stopped.
     pub stopped_early: bool,
     /// Whether the full comparison this cycle went on with was begun by an
-    /// earlier one.
+    /// earlier one. What changed meanwhile behind the place it had come to,
+    /// without moving its cursor past that, it has not seen: its end makes no
+    /// table known to be current.
     pub in_pieces: bool,
     /// Source aggregate chunks checked during this cycle.
     pub chunks_scanned: usize,
@@ -419,7 +421,7 @@ pub async fn run_poll_cycle(
                 && (outcome.ingested, outcome.tombstones) == (0, 0);
             // Rows the source marks as deleted are counted there and not kept
             // here, so the two counts say nothing about such a table.
-            table.verified = !outcome.stopped_early
+            table.verified = !(outcome.stopped_early || table.in_pieces)
                 && if option_for_table(&after.soft_delete_columns, &table.table).is_some() {
                     still
                 } else {
@@ -1763,14 +1765,17 @@ async fn poll_table(
         );
     }
     // A comparison that its walk did not bring to the end goes on from there,
-    // asked for again or not. Started over each time it might never end.
+    // asked for again or not. Started over each time it might never end. One
+    // that stopped among the rows without a cursor has no place to go on from
+    // and begins again.
+    let goes_on = previous_token.as_ref().is_some_and(|token| token.comparing);
     let resumed = match (&cursor, &previous_token) {
-        (Some(cursor), Some(token)) if token.comparing => {
+        (Some(cursor), Some(token)) if goes_on => {
             previous_cursor(previous.as_ref(), Some(token), cursor)?
         }
         _ => None,
     };
-    let goes_on = resumed.is_some();
+    let in_pieces = resumed.is_some();
     let reconcile_requested = goes_on
         || read_otherwise
         || options.reconcile
@@ -1992,7 +1997,7 @@ async fn poll_table(
         compared_in_full: reconcile_requested && !stopped_early,
         verified: strategy != PollStrategy::Cursor,
         stopped_early,
-        in_pieces: goes_on,
+        in_pieces,
         chunks_scanned: sync.chunks_scanned,
         chunks_redumped: sync.chunks_redumped,
         unique_repairs: sync.unique_repairs,

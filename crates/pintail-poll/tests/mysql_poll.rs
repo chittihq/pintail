@@ -1985,7 +1985,7 @@ async fn a_comparison_cut_short_goes_on_and_is_recorded_at_its_end() {
     let mut targets = empty_targets(&report, &metadata, workspace.path(), &["moving", "steady"]);
     let recorded = || {
         let state = metadata.poll_state(DATABASE_ID, "moving").expect("state");
-        state.expect("polled").last_reconcile_at.is_some()
+        state.and_then(|state| state.last_reconcile_at)
     };
     let cycle = |targets, reconcile, chunk_rows| {
         let options = PollOptions {
@@ -2021,14 +2021,16 @@ async fn a_comparison_cut_short_goes_on_and_is_recorded_at_its_end() {
     };
     let reading = async {
         for _ in 0..30 {
+            // A walk that got to the end before this one has left its time.
+            let before = recorded();
             let polled = cycle(targets, true, 1).await.expect("poll");
             let moving = outcome(&polled, "moving").clone();
             targets = polled.targets;
             if moving.stopped_early {
                 assert!(!moving.verified, "{moving:?}");
                 assert!(!moving.reconciled, "{moving:?}");
-                assert!(!recorded(), "recorded as compared when it was not");
-                break;
+                assert_eq!(recorded(), before, "recorded as compared when it was not");
+                return (targets, before);
             }
             // It got to the end this time: begin with nothing recorded again.
             let directory = tempfile::tempdir_in(workspace.path()).expect("directory");
@@ -2037,11 +2039,14 @@ async fn a_comparison_cut_short_goes_on_and_is_recorded_at_its_end() {
                 .expect("forget the state");
             targets = empty_targets(&report, &metadata, &directory.keep(), &["moving", "steady"]);
         }
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        targets
+        panic!("no walk was cut short");
     };
-    let (targets, ()) = tokio::join!(reading, writer);
-    assert!(!recorded(), "no walk was cut short");
+    let reading = async {
+        let read = reading.await;
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        read
+    };
+    let ((targets, before), ()) = tokio::join!(reading, writer);
 
     // The source is quiet. Nobody asks for a comparison: the one begun goes on
     // where it stopped. The table beside it was compared cycles ago and is
@@ -2050,7 +2055,7 @@ async fn a_comparison_cut_short_goes_on_and_is_recorded_at_its_end() {
     let moving = outcome(&polled, "moving");
     assert!(outcome(&polled, "steady").verified);
     assert!(moving.reconciled && moving.verified, "{moving:?}");
-    assert!(recorded());
+    assert_ne!(recorded(), before);
     assert_eq!(row_count(&polled.targets, "moving"), STILL + 3);
     pool.disconnect().await.expect("disconnect");
 }
@@ -2274,6 +2279,122 @@ async fn of_rows_that_share_a_key_a_comparison_keeps_the_one_the_copy_kept() {
             if held != *rows {
                 wrong.push(format!("{round} {name}: {held:?}"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    pool.disconnect().await.expect("disconnect");
+}
+
+/// A comparison that was cut short goes on in another cycle, and what changed
+/// meanwhile behind the place it had come to it does not see. It is no proof
+/// of the table then. One that was cut short among the rows whose cursor is
+/// NULL has no such place, and is not forgotten.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_comparison_in_pieces_proves_nothing_and_is_not_forgotten() {
+    let mysql = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let rows =
+        "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < 300) SELECT";
+    mysql
+        .query_batch(&format!(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; GRANT SELECT ON *.* TO 'pintail'@'%';\
+             CREATE TABLE moving (id INT PRIMARY KEY, n INT, updated_at DATETIME(6) NOT NULL);\
+             INSERT INTO moving {rows} n, 0, '2026-01-01' + INTERVAL n SECOND FROM d;\
+             INSERT INTO moving VALUES (1001,0,NOW(6)),(1002,0,NOW(6)),(1003,0,NOW(6));\
+             CREATE TABLE undated (id INT AUTO_INCREMENT PRIMARY KEY, n INT, at DATETIME(6));\
+             INSERT INTO undated (n) {rows} 0 FROM d;"
+        ))
+        .expect("schema");
+    let pool = Pool::new(Opts::from_url(&mysql.dsn()).expect("DSN"));
+    let report = probe(&pool, "app").await.expect("probe");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = format!(
+        "mysql://root:pintail-root@{}:{}/app",
+        dsn_host(&mysql.host),
+        mysql.port
+    );
+    let mut wrong = Vec::new();
+    for (name, change) in [
+        (
+            "moving",
+            "UPDATE moving SET updated_at = NOW(6) WHERE id > 1000",
+        ),
+        (
+            // As many as the walk needs to be cut short, and no more: the keys
+            // are read to their end.
+            "undated",
+            "INSERT INTO undated (n) SELECT 0 FROM undated \
+             WHERE id <= 4 AND (SELECT MAX(id) FROM undated) < 3000",
+        ),
+    ] {
+        let metadata_path = workspace.path().join(format!("{name}.db"));
+        let metadata = MetaStore::open(&metadata_path).expect("metadata");
+        metadata
+            .upsert_database(DATABASE_ID, "app", b"dsn", "2026-07-01T00:00:00Z")
+            .expect("register the source");
+        let cycle = |targets, reconcile, chunk_rows| {
+            let options = PollOptions {
+                chunk_rows,
+                reconcile,
+                source_defaults_agree: true,
+                cursor_overrides: [("undated".to_owned(), "at".to_owned())].into(),
+                ..PollOptions::default()
+            };
+            run_poll_cycle(
+                &pool,
+                &metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                options,
+            )
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let writer = async {
+            let mut connection = mysql_async::Conn::from_url(&root).await.expect("root");
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                connection.query_drop(change).await.expect("a change");
+            }
+            connection.disconnect().await.expect("disconnect");
+        };
+        let reading = async {
+            let mut cut = None;
+            for _ in 0..30 {
+                let directory = tempfile::tempdir_in(workspace.path()).expect("directory");
+                let targets = empty_targets(&report, &metadata, &directory.keep(), &[name]);
+                let polled = cycle(targets, true, 1).await.expect("poll");
+                if outcome(&polled, name).stopped_early {
+                    cut = Some(polled.targets);
+                    break;
+                }
+                metadata
+                    .begin_table_resnapshot(DATABASE_ID, name)
+                    .expect("forget the state");
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            cut
+        };
+        let (cut, ()) = tokio::join!(reading, writer);
+        let targets = cut.expect("no walk was cut short");
+        // Read already, and its cursor stays where it is.
+        mysql
+            .query_batch(&format!("UPDATE {name} SET n = 7 WHERE id = 5;"))
+            .expect("a change behind the walk");
+        let polled = cycle(targets, false, 10_000).await.expect("poll");
+        let ended = outcome(&polled, name);
+        if !ended.reconciled {
+            wrong.push(format!("{name}: was forgotten, {ended:?}"));
+        }
+        let right = table(&polled.targets, name)
+            .store()
+            .snapshot()
+            .scan()
+            .expect("scan")
+            .iter()
+            .any(|row| row.values()[1] == Value::Int64(7));
+        if ended.verified && !right {
+            wrong.push(format!("{name}: verified with a row that is not right"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
