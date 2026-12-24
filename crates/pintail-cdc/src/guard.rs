@@ -211,22 +211,23 @@ impl Known {
             .unwrap_or_default()
     }
 
-    /// The same after what it `said` now. Held back for a semi-synchronous
-    /// replica they are not lacking, only late.
+    /// The same after what it `said` now, late ones with the rest: a server
+    /// that has them in its log now can lose the end of it before it commits
+    /// them.
     fn own_lacked(&self, said: &Said) -> MysqlGtidSet {
         let before = self.own_lacked_before(said.name());
         let (Some(applied), Some(executed)) = (self.needed(), &said.executed) else {
             return before;
         };
-        if said.log == Some(true) {
-            // Whatever it lacked is in its log, as it was read from there.
-            return MysqlGtidSet::default();
-        }
-        let own = applied.minus(executed).numbered_by(said.name(), true);
-        if said.acknowledging && said.log.is_none() || said.commits(&own) {
-            return before;
-        }
-        before.and(&own)
+        before.and(&applied.minus(executed).numbered_by(said.name(), true))
+    }
+
+    /// Whether the server had all of [`Self::own_lacked_before`] when it was
+    /// last asked, and was only late with them.
+    fn was_only_late(&self) -> bool {
+        self.wait
+            .as_ref()
+            .is_some_and(|wait| wait.at == self.at && wait.only_late)
     }
 
     /// Where what is here came from, as far as is known. A release before
@@ -245,6 +246,8 @@ pub(crate) struct Said {
     pub(crate) server: SourceServer,
     /// The transactions it has executed, where they have names.
     executed: Option<MysqlGtidSet>,
+    /// Those it numbered itself and lacked at any look, when it was asked now.
+    lacked: MysqlGtidSet,
     /// Those it has numbered and not finished committing.
     owned: MysqlGtidSet,
     /// Whether it holds commits back for a semi-synchronous replica.
@@ -342,13 +345,21 @@ pub(crate) fn decide(known: &Known, said: &Said, purpose: Purpose, now: DateTime
         wait.polled = known.polled && known.applied().is_none();
         wait.has = said.executed.as_ref().map(ToString::to_string);
         let own = known.own_lacked(said);
-        wait.own = if own.is_empty() {
-            let before = known.wait.as_ref().filter(|wait| wait.at == known.at);
-            before
-                .and_then(|wait| wait.own.clone())
-                .filter(|(of, _)| of != said.name() || said.log != Some(true))
-        } else {
+        let of_this = !own.is_empty();
+        let before = known.wait.as_ref().filter(|wait| wait.at == known.at);
+        wait.own = if of_this {
             Some((said.name().to_owned(), own.to_string()))
+        } else {
+            before.and_then(|wait| wait.own.clone())
+        };
+        // What the log says counts for all of them, whatever came before.
+        wait.only_late = if of_this {
+            let before = known.own_lacked_before(said.name()).is_empty() || known.was_only_late();
+            let lacks = known.lacks(said).numbered_by(said.name(), true);
+            said.log
+                .unwrap_or(before && (said.acknowledging || said.commits(&lacks)))
+        } else {
+            known.was_only_late()
         };
     }
     answer
@@ -446,14 +457,22 @@ fn transactions(
     let commits = said.commits(&own);
     // It cannot get back by itself what it numbered itself. It gives the
     // numbers out again, and each of them would look like one that arrived.
-    // Only where its log still has them it has not lost them.
     // A primary that was replaced gets them back as a replica, from the one
     // that took its place, and says which it got from there.
-    let arrived = known.own_lacked_before(said.name()).minus(&own);
+    // The log tells whether it had lost them. Where that cannot be asked, one
+    // that was only late with them, for a moment or by a commit that hung, is
+    // taken at its word.
+    let before = known.own_lacked_before(said.name());
     let nothing = MysqlGtidSet::default();
     let received = said.upstream.received.as_ref();
-    let anew = arrived.minus(received.unwrap_or(&nothing));
-    let given_out_again = !anew.is_empty() && said.log != Some(true);
+    let anew = before
+        .and(&said.lacked)
+        .minus(&own)
+        .minus(received.unwrap_or(&nothing));
+    let given_out_again = match said.log {
+        Some(same) => !same && !anew.is_empty(),
+        None => !known.was_only_late() && !anew.minus(&said.lacked.minus(&before)).is_empty(),
+    };
     if given_out_again || !own.is_empty() && !acknowledging && !commits && received.is_none() {
         return Err(Unfit::Doubt(Doubt::StartedOver(format!(
             "it lacks, or lacked, {} of the transactions it had numbered itself, and gives their \
@@ -734,8 +753,10 @@ pub(crate) async fn ask(
                 let executed = executed_by(connection).await?;
                 said.executed = Some(executed);
                 let lacks = known.lacks(&said);
+                let own_now = lacks.numbered_by(said.name(), true);
+                said.lacked = said.lacked.and(&own_now);
                 if lacks.is_empty() {
-                    if !known.own_lacked_before(said.name()).is_empty() {
+                    if !known.own_lacked(&said).and(&said.lacked).is_empty() {
                         // Where it has them from.
                         said.upstream = upstream(connection).await?;
                     }
@@ -745,7 +766,7 @@ pub(crate) async fn ask(
                 // A source sends a transaction a moment before it counts it
                 // as executed, and commits it a moment after the replica it
                 // waited for has answered.
-                let own = !lacks.numbered_by(said.name(), true).is_empty();
+                let own = !own_now.is_empty();
                 let sure = known.wait.is_some()
                     && !own
                     && applied.missing_from(said.executed.as_ref().unwrap_or(applied))
@@ -760,8 +781,8 @@ pub(crate) async fn ask(
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            let own = known.lacks(&said).numbered_by(said.name(), true);
-            if !own.is_empty() || !known.own_lacked_before(said.name()).is_empty() {
+            // Also of those that have arrived: it may have lost them first.
+            if !known.own_lacked(&said).and(&said.lacked).is_empty() {
                 said.log = Box::pin(still_has(connection, known, &said.server)).await?;
             }
             if polled && said.upstream.received.is_none() {
@@ -1420,6 +1441,47 @@ mod tests {
         let mut held = said(A, &format!("{A}:1-999"));
         held.acknowledging = true;
         assert_eq!(answer(&mut mirror, &held, Purpose::Stream, 0), "waits");
+    }
+
+    #[test]
+    fn numbers_that_were_late_are_looked_for_in_the_log_when_they_arrive() {
+        // It was only late, crashed, lost the end of its log and gave the
+        // number to another before it was asked again; and the same between
+        // two looks at it.
+        for (log, owned) in [(Some(true), ""), (None, "1000")] {
+            let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
+            let mut late = said(A, &format!("{A}:1-999"));
+            late.log = log;
+            if !owned.is_empty() {
+                late.owned = MysqlGtidSet::parse(&format!("{A}:{owned}")).expect("a set");
+            }
+            assert_eq!(answer(&mut mirror, &late, Purpose::Stream, 0), "waits");
+            let mut lost = said(A, &format!("{A}:1-1000"));
+            lost.log = Some(false);
+            for at in [5, 10] {
+                assert_eq!(
+                    answer(&mut mirror, &lost, Purpose::Stream, at),
+                    "started over"
+                );
+            }
+            // The log cannot be asked any more: that takes no doubt back.
+            lost.log = None;
+            assert_eq!(
+                answer(&mut mirror, &lost, Purpose::Stream, 15),
+                "started over"
+            );
+        }
+        for (log, expected) in [
+            (Some(true), "passes"),
+            (None, "passes"),
+            (Some(false), "started over"),
+        ] {
+            let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
+            let mut now = said(A, &format!("{A}:1-1000"));
+            now.lacked = MysqlGtidSet::parse(&format!("{A}:999-1000")).expect("a set");
+            now.log = log;
+            assert_eq!(answer(&mut mirror, &now, Purpose::Stream, 0), expected);
+        }
     }
 
     fn replica_that_got(received: &str) -> Upstream {

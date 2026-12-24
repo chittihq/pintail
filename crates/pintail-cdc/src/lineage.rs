@@ -90,6 +90,9 @@ pub struct SourceWait {
     /// server that answers in between says nothing of them.
     #[serde(default)]
     pub(crate) own: Option<(String, String)>,
+    /// It had all of those when it was asked last, and was only late with them.
+    #[serde(default)]
+    pub(crate) only_late: bool,
 }
 
 /// Why everything here would be replaced by what a server has that may not be
@@ -165,6 +168,7 @@ impl SourceWait {
             waited: Duration::ZERO,
             fewest: u64::MAX,
             own: None,
+            only_late: false,
             has: None,
         }
     }
@@ -207,6 +211,7 @@ impl SourceWait {
             waited: Duration::ZERO,
             fewest: missing,
             own: None,
+            only_late: false,
             has: None,
         });
         if missing < wait.fewest {

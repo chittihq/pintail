@@ -1440,7 +1440,7 @@ async function hang(subject: Subject, source: Source, ctx: Context, unread = fal
   const [[log]] = await source.root.query({ sql: 'SHOW BINARY LOG STATUS', rowsAsArray: true }) as any
   const writer = await source.connect(subject.schema)
   writer.on('error', () => {})
-  const commit = writer.query("INSERT INTO a_side VALUES(9100,1,'hangs')").catch(() => {})
+  const commit = writer.query("INSERT INTO a_side VALUES(9100,1,REPEAT('hangs',8))").catch(() => {})
   await until('the mirror has it', async () => (await subject.replicaRows('SELECT COUNT(*) FROM a_side WHERE id=9100'))[0][0] === '1', 30_000)
   // Neither the files nor the log itself: only what its sessions hold is left to ask.
   if (unread) await statement(source, "REVOKE REPLICATION CLIENT, REPLICATION SLAVE ON *.* FROM 'pintail'@'%'")
@@ -1468,9 +1468,9 @@ const hangs = (ctx: Context, unread = false) => pair(ctx, async (subject, primar
   await subject.prove()
 })
 
-/** The source is killed while the commit hangs. Its log has the transaction, and it commits that as it starts; or it lost the end of the log, and gives the number to another. */
-const killedInCommit = (lost: boolean) => async (ctx: Context) => {
-  const source = new Source(true)
+/** The source is killed while the commit hangs. Its log has the transaction, and it commits that as it starts; or it lost the end of the log, and gives the number to another: before the eyes of the mirror, or before it looks again. */
+const killedInCommit = (lost: false | 'watched' | 'unseen', compressed = false) => async (ctx: Context) => {
+  const source = new Source(true, compressed ? ['--binlog-transaction-compression=ON'] : [])
   try {
     await source.start()
     const subject = new Subject(ctx, 'int', 'cdc', source)
@@ -1485,25 +1485,33 @@ const killedInCommit = (lost: boolean) => async (ctx: Context) => {
       const before = await served(subject)
       await source.killServer()
       writer.destroy()
+      if (lost === 'unseen') subject.proxy.cut()
       if (lost) await docker('run', '--rm', '--volumes-from', source.name, '--entrypoint', 'truncate', 'mysql:8.4', '-s', position, `/var/lib/mysql/${file}`)
       await source.startServer()
       await subject.follow(source)
       const kept = await value(source, `SELECT COUNT(*) FROM ${subject.schema}.a_side WHERE id=9100`)
       ctx.check('server:the-fixture-is-what-it-says', String(kept) === (lost ? '0' : '1'), `${kept} rows after the crash`)
       if (lost) {
-        await asks(subject, 90_000)
         // The number the mirror has goes to another transaction.
-        await subject.sql(plain(2))
+        if (lost === 'unseen') { await subject.sql(plain(2)); subject.proxy.restore() }
+        await asks(subject, 90_000)
+        if (lost === 'watched') await subject.sql(plain(2))
         const { faults, message } = await standsStill(subject, 20)
         const wait = (await subject.status()).replication.waiting_for_source
         const early = await copied()
-        ctx.check('server:a-lost-end-of-the-log-is-asked-about', wait?.needs_confirmation === true && /history is not the one it had/.test(message) && !faults.length && !early.length && await served(subject) === before, [...faults, ...early, message].join(' || '))
+        ctx.check('server:a-lost-end-of-the-log-is-asked-about', wait?.needs_confirmation === true && /history is not the one it had/.test(message) && !faults.length && !early.length && (await served(subject)) === before, [...faults, ...early, message].join(' || '))
         await confirm(subject)
-      } else await subject.sql(plain(2))
+      } else {
+        await subject.sql(plain(2))
+        wrong.push(...await exact(subject, 'recovered', 90_000))
+        await source.restartServer()
+        await subject.follow(source)
+        await subject.sql(plain(3))
+      }
       wrong.push(...await exact(subject, 'after-the-crash', 90_000))
       const again = lost ? [] : await copied()
       const asked = ctx.reports.filter(report => report.level === 'error').map(report => report.message.slice(0, 200))
-      ctx.check('server:the-right-rows-after-the-crash', !wrong.length && !again.length && (lost || !asked.length), [...wrong, ...again, ...lost ? [] : asked].join(' || '))
+      ctx.check('server:the-right-rows-after-the-crash', !wrong.length && !again.length && (Boolean(lost) || !asked.length), [...wrong, ...again, ...lost ? [] : asked].join(' || '))
       await subject.prove()
     })
   } finally { await source.close() }
@@ -1520,7 +1528,9 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-commit-hangs', area: 'operator', long: true, collectReports: true, promise, run: ctx => hangs(ctx) },
   { slug: 'server-commit-hangs-unread', area: 'operator', long: true, collectReports: true, promise, run: ctx => hangs(ctx, true) },
   { slug: 'server-killed-in-a-commit', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit(false) },
-  { slug: 'server-killed-and-log-cut', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit(true) },
+  { slug: 'server-killed-and-log-cut', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit('watched') },
+  { slug: 'server-killed-and-log-cut-unseen', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit('unseen') },
+  { slug: 'server-killed-in-a-compressed-commit', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit(false, true) },
   { slug: 'server-different', area: 'operator', long: true, promise, run: ctx => different(ctx, 'rows') },
   { slug: 'server-different-no-tables', area: 'operator', long: true, promise, run: ctx => different(ctx, 'no-tables') },
   { slug: 'server-different-no-database', area: 'operator', promise, run: ctx => different(ctx, 'no-database') },
