@@ -28,7 +28,7 @@ export class FaultProxy {
   private turn = 0
   private server = createServer(client => {
     if (this.blocked) { client.destroy(); return }
-    const { host, port } = this.among.length ? this.among[this.turn++ % this.among.length] : this
+    const { host, port } = this.among.length ? this.among[this.turn++ % this.among.length] : { host: this.host, port: this.port }
     const upstream = createConnection({ host, port })
     this.sockets.add(client); this.sockets.add(upstream)
     let paced = false
