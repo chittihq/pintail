@@ -1002,3 +1002,42 @@ async fn a_cancelled_cycle_keeps_its_slot_while_a_thread_of_it_still_writes() {
     assert!(written.load(Ordering::Acquire), "before the thread is done");
     drop(claim);
 }
+
+/// A source that takes the connection and says nothing: the operator is
+/// answered all the same, and nothing here is touched.
+#[tokio::test]
+async fn a_source_that_says_nothing_holds_no_request() {
+    let node = Node::new().await;
+    let id = streaming(&node, "cdc").await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen");
+    let port = silent.local_addr().expect("its address").port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok(connection) = silent.accept().await {
+            held.push(connection);
+        }
+    });
+    let dsn = format!("mysql://pintail:secret@127.0.0.1:{port}/shop");
+    let dsn = node.state.encrypt_dsn(&dsn).expect("DSN");
+    let metadata = node.metadata();
+    metadata
+        .upsert_database(&id, "cdc", &dsn, NOW)
+        .expect("DSN");
+    let path = format!("/api/databases/{id}/snapshot");
+    let body = Some(r#"{"force":true}"#);
+    let asked = node.call("POST", &path, Some(&node.admin), body);
+    let (status, answer) = tokio::time::timeout(Duration::from_secs(20), asked)
+        .await
+        .expect("answered in time");
+    // The copy itself asks again, and fails by itself.
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    wait_until_free(&node, &id).await;
+    let run = &metadata.sync_runs(Some(&id), 1).expect("runs")[0];
+    assert_eq!(run.status, "error");
+    let error = run.error.as_deref().unwrap_or_default();
+    assert!(error.contains("did not say within"), "{error}");
+    let table = &metadata.tables(&id).expect("tables")[0];
+    assert!(table.copy_complete, "{table:?}");
+}

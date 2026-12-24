@@ -7,6 +7,8 @@
 //! empties, retires, marks or stores: one more has to be written down here,
 //! with the reason why it needs no guard.
 
+use std::time::Duration;
+
 use pintail_cdc::{Admission, Source, SourceWait};
 use pintail_meta::DatabaseRecord;
 
@@ -15,6 +17,10 @@ use crate::{
     controls::{CopyFailure, Unbegun},
     error::ApiError,
 };
+
+/// How long the guard may take. A server that takes the connection and then
+/// says nothing would hold the job, or the request of an operator, for good.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 /// Why a job has no source to read.
 pub(crate) enum NoSource {
@@ -80,10 +86,24 @@ impl ApiState {
             .metadata_path()
             .map_err(|error| failed(error.to_string()))?
             .to_path_buf();
-        let pool = crate::dsn::source_pool(&dsn).await.map_err(failed)?;
-        let admission =
-            pintail_cdc::admit(&pool, &path, &database.id, &database.name, confirmed).await;
-        let _ = pool.disconnect().await;
+        let asked = tokio::time::timeout(ANSWERS_WITHIN, async {
+            let pool = crate::dsn::source_pool(&dsn).await.map_err(failed)?;
+            let admission =
+                pintail_cdc::admit(&pool, &path, &database.id, &database.name, confirmed).await;
+            let _ = pool.disconnect().await;
+            Ok(admission)
+        });
+        let Ok(admission) = asked.await else {
+            return Err(NoSource::Failed(CopyFailure {
+                message: format!(
+                    "the source did not say within {} seconds which server it is",
+                    ANSWERS_WITHIN.as_secs()
+                ),
+                source_unavailable: true,
+                ..CopyFailure::default()
+            }));
+        };
+        let admission = admission?;
         match admission {
             Ok(Admission::Passes(source)) => Ok(source),
             Ok(Admission::Stands(wait)) => Err(NoSource::Stands(wait)),
