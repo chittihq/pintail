@@ -645,6 +645,13 @@ fn a_narrowed_order_limit_is_not_filled_from_outside_its_bound() {
             .expect("change batch");
     }
     fixture.check_order_limits("extremes moved, in the memtable");
+    // The rows read in vain are read again, and warn once.
+    let sql = "SELECT id, amount / 0 AS x FROM events ORDER BY amount, id LIMIT 25";
+    let _ = pintail_exec::take_session_division_warnings();
+    let whole = fixture.run(sql, false);
+    let warned = pintail_exec::take_session_division_warnings();
+    assert_eq!(fixture.run(sql, true), whole);
+    assert_eq!(pintail_exec::take_session_division_warnings(), warned);
     fixture.events.flush().expect("flush");
     fixture.check_order_limits("extremes moved, flushed");
 }

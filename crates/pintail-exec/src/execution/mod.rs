@@ -7170,6 +7170,7 @@ impl PullOperator {
                             .expect("initialized above")
                             .next_batch(column_types, memory);
                     }
+                    let raised = fallback.is_some().then(StatementWarnings::held);
                     let mut sorted = build_sort(input, keys, *top_k, trim_to, memory, *collation)?;
                     if let Some(key) = memo_key {
                         sorted = sort::keep_settled_top_k(key, sorted, memory);
@@ -7182,6 +7183,10 @@ impl PullOperator {
                         if top_k.is_some_and(|k| !narrowed.proves(&sorted, k)) {
                             sorted.release(memory);
                             drop(sorted);
+                            // The rows are read again, and warn again.
+                            if let Some(raised) = raised {
+                                raised.restore();
+                            }
                             sorted = build_sort(
                                 &mut narrowed.unnarrowed,
                                 keys,
