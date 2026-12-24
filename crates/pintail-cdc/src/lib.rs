@@ -70,9 +70,7 @@ use pintail_meta::{
     CascadeKeyRecord, CdcApplyIntent, CopyMark, GenerationMark, MetaStore, SOURCE_LACKS_TABLE,
     SnapshotCheckpointRecord, SourceMark, TableRecord, TableRename,
 };
-use pintail_probe::{
-    ProbeReport, RowCounts, SourceFlavor, SourceTable, probe as probe_source, probe_with,
-};
+use pintail_probe::{ProbeReport, SourceFlavor, SourceTable, probe as probe_source, probe_shapes};
 use pintail_snapshot::{
     SnapshotError, SnapshotOptions, SnapshotPosition, SnapshotTarget, copy_connections,
     run_snapshot,
@@ -2613,7 +2611,7 @@ async fn apply_ddl_actions(
     // Only the tables' shapes are wanted: an exact count would scan every
     // table on the source for each DDL statement, holding the stream with it.
     let begun = ProbeStart::now(metadata, database_id)?;
-    let mut probed = begun.found(probe_with(pool, &report.database, RowCounts::Estimated).await?);
+    let mut probed = begun.found(probe_shapes(pool, &report.database).await?);
     let mut refreshed = probed.report.clone();
     // How often the copy of a new table was refused by this statement, as the
     // source had changed the table since the probe.
@@ -2722,15 +2720,12 @@ async fn apply_ddl_actions(
                 {
                     continue;
                 }
-                let fills = added_fill_context(
-                    pool,
-                    &targets[index].source,
-                    &source,
-                    statement,
-                    clock,
-                    every_column_tracked,
-                )
-                .await;
+                let fills = said_in_time("what a default is", async {
+                    let tracked = &targets[index].source;
+                    let every = every_column_tracked;
+                    Ok(added_fill_context(pool, tracked, &source, statement, clock, every).await)
+                })
+                .await?;
                 apply_column_change(
                     metadata,
                     database_id,
@@ -3625,8 +3620,7 @@ async fn apply_ddl_actions(
                         // the rows a cascade took there before the new copy
                         // are looked for by the keys known from here.
                         let begun = ProbeStart::now(metadata, database_id)?;
-                        probed = begun
-                            .found(probe_with(pool, &report.database, RowCounts::Estimated).await?);
+                        probed = begun.found(probe_shapes(pool, &report.database).await?);
                         refreshed = probed.report.clone();
                         queue.push_front(DdlAction::Create {
                             table,
@@ -4452,16 +4446,16 @@ pub async fn record_table_charset(
 ) -> Result<(), CdcError> {
     // The default, the server and its log end, on one connection: behind
     // one address with several servers, three reads could reach three.
-    let Ok(mut connection) = pintail_probe::connect(pool).await else {
+    let asked = async {
+        let mut connection = pintail_probe::connect(pool).await.ok()?;
+        let charset = table_charset_on(&mut connection, database, table).await?;
+        Some((charset, mark_end_on(&mut connection).await?))
+    };
+    // One that says nothing for this long is as one that cannot say.
+    let said = tokio::time::timeout(ANSWERS_WITHIN, asked).await;
+    let Some((charset, end)) = said.ok().flatten() else {
         return Ok(());
     };
-    let Some(charset) = table_charset_on(&mut connection, database, table).await else {
-        return Ok(());
-    };
-    let Some(end) = mark_end_on(&mut connection).await else {
-        return Ok(());
-    };
-    drop(connection);
     // A mark counts only beside the record that the marks follow the
     // stream; written first, so that it never vouches for older ones.
     metadata.follow_generation_marks(database_id)?;
@@ -4754,9 +4748,11 @@ async fn refuse_unless_statement_left(
         ddl::TableDefault::Unknown => None,
     };
     let default_known = known.is_some();
-    let charset = match known {
-        Some(charset) => Some(charset),
-        None => table_charset(pool, database, &probed.name).await,
+    let charset = if default_known {
+        known
+    } else {
+        let asked = async { Ok(table_charset(pool, database, &probed.name).await) };
+        said_in_time("which character set a table has", asked).await?
     };
     let context = shape::Context {
         every_column_tracked,
@@ -5565,16 +5561,25 @@ async fn log_end_on(connection: &mut mysql_async::Conn) -> Option<SourceLogEnd> 
 /// the way to ask that server more.
 type OpenedStream = (BinlogStream, SourceServer, Option<SourceLogEnd>, Source);
 
-/// How long a server may take to answer the guard inside a cycle. One that
-/// takes the connection and says nothing would hold the job's slot for good.
+/// How long a server may take to answer the guard inside a cycle, or a
+/// question about one table that a schema statement waits for. One that takes
+/// the connection and says nothing would hold the job's slot for good.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(30);
 
 /// What the source answers, or that it did not in time.
 async fn in_time<T>(asked: impl Future<Output = Result<T, CdcError>>) -> Result<T, CdcError> {
+    said_in_time("which server it is", asked).await
+}
+
+/// The same for the question `what`.
+async fn said_in_time<T>(
+    what: &str,
+    asked: impl Future<Output = Result<T, CdcError>>,
+) -> Result<T, CdcError> {
     tokio::time::timeout(ANSWERS_WITHIN, asked)
         .await
         .unwrap_or_else(|_| {
-            let why = "the source did not say in time which server it is";
+            let why = format!("the source did not say in time {what}");
             let error = std::io::Error::new(std::io::ErrorKind::TimedOut, why);
             Err(CdcError::Mysql(error.into()))
         })

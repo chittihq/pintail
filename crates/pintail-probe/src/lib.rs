@@ -971,6 +971,29 @@ pub async fn probe_with(
     })
 }
 
+/// How long a source may take to say what its tables look like. Long enough
+/// for thousands of tables on a server that opens each for it: a probe that a
+/// stream waits for is made again when it is cut off.
+const SHAPES_WITHIN: std::time::Duration = std::time::Duration::from_mins(2);
+
+/// Probes one database without counting rows, for whoever cannot go on before
+/// the source has answered. One that takes the connection and then says
+/// nothing would hold them there for good.
+///
+/// # Errors
+///
+/// As [`probe_with`], and when the source does not answer in time.
+pub async fn probe_shapes(pool: &Pool, database: &str) -> Result<ProbeReport, ProbeError> {
+    let asked = probe_with(pool, database, RowCounts::Estimated);
+    tokio::time::timeout(SHAPES_WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| {
+            let why = "the source did not say in time what its tables look like";
+            let error = std::io::Error::new(std::io::ErrorKind::TimedOut, why);
+            Err(ProbeError::Mysql(error.into()))
+        })
+}
+
 /// When each table of a database was created, as the source tells it. A
 /// rename keeps it, so it tells two tables of one shape apart, unless they
 /// were made in the same second. The source's own number for a table takes
