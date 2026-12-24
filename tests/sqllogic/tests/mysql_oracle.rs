@@ -6119,7 +6119,13 @@ fn engine_error_cases() -> Vec<OracleCase> {
                     id IN ((SELECT 1) + 1, 7), id IN (((SELECT 1)), 2), \
                     (id, 1) IN (((SELECT 1), 1), (2, 2)), \
                     (id, 1) NOT IN (((SELECT MIN(id) FROM users), (SELECT 1)), (2, 1)), \
-                    (id, NULL) IN (((SELECT 7), 4), (ASCII('p'), 4), (3, 7)) \
+                    (id, NULL) IN (((SELECT 7), 4), (ASCII('p'), 4), (3, 7)), \
+                    id IN ((SELECT 1) + 1), id NOT IN (((SELECT 1) * 2)), \
+                    (id, user_id) IN ((SELECT id, user_id FROM orders p WHERE p.id = 1) \
+                                      UNION SELECT id, user_id FROM orders q WHERE q.id = 2), \
+                    (id, user_id) IN ((SELECT id, user_id FROM orders p) \
+                                      EXCEPT SELECT id, user_id FROM orders q WHERE q.id > 1), \
+                    id IN ((SELECT id FROM orders p WHERE p.id < 3) ORDER BY id, id) \
              FROM orders WHERE id IN ((SELECT MIN(p.id) FROM orders p WHERE p.user_id = orders.user_id), \
                                       2, 3) ORDER BY id",
         ),

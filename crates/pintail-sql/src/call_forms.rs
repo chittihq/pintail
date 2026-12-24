@@ -305,9 +305,12 @@ fn list_opening_with_a_subquery(
         return;
     };
     // The first comma after the subquery ends the member, or, inside one of
-    // the parentheses the member opened with, makes it a row.
+    // the parentheses the member opened with, makes it a row. What goes on as
+    // a query does, `(SELECT ...) UNION SELECT a, b`, is the subquery `IN`
+    // reads, and its commas are its own.
     let mut around = start - (at + 3);
     let mut within = 0_usize;
+    let mut computed = false;
     for position in subquery_end + 1..end {
         match token(position) {
             Some(Token::LParen) => within += 1,
@@ -320,10 +323,19 @@ fn list_opening_with_a_subquery(
                 }
                 return;
             }
-            _ => {}
+            Some(word) if within == 0 && is_any_word(word, &QUERY_TAILS) => return,
+            _ => computed = true,
         }
     }
+    // One member, which is not the subquery alone.
+    if computed {
+        edits.before(significant[at + 2], [word_token("COALESCE"), Token::LParen]);
+        edits.after(significant[end - 1], [Token::RParen]);
+    }
 }
+
+/// What follows a query in parentheses that is a part of a larger one.
+const QUERY_TAILS: [&str; 5] = ["UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT"];
 
 /// The clock functions the grammar reads only with parentheses.
 const UTC_CLOCKS: [&str; 3] = ["UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP"];
@@ -674,8 +686,33 @@ mod tests {
             ),
             ("SELECT a IN ((SELECT 1))", "SELECT a IN ((SELECT 1))"),
             (
-                "SELECT a IN (((SELECT 1) UNION (SELECT 1)), 0)",
-                "SELECT a IN (COALESCE(((SELECT 1) UNION (SELECT 1))), 0)",
+                "SELECT a IN ((SELECT 1) + 1)",
+                "SELECT a IN (COALESCE((SELECT 1) + 1))",
+            ),
+            (
+                "SELECT a IN (((SELECT 1) * f(2, 3)))",
+                "SELECT a IN (COALESCE(((SELECT 1) * f(2, 3))))",
+            ),
+            ("SELECT a IN (((SELECT 1)))", "SELECT a IN (((SELECT 1)))"),
+            (
+                "SELECT (a, b) IN ((SELECT 1, 2) UNION SELECT 3, 4)",
+                "SELECT (a, b) IN ((SELECT 1, 2) UNION SELECT 3, 4)",
+            ),
+            (
+                "SELECT (a, b) IN ((SELECT 1, 2) INTERSECT SELECT 3, 4)",
+                "SELECT (a, b) IN ((SELECT 1, 2) INTERSECT SELECT 3, 4)",
+            ),
+            (
+                "SELECT (a, b) IN ((SELECT 1, 2) EXCEPT SELECT 3, 4 ORDER BY 1, 2)",
+                "SELECT (a, b) IN ((SELECT 1, 2) EXCEPT SELECT 3, 4 ORDER BY 1, 2)",
+            ),
+            (
+                "SELECT a IN ((SELECT 1) ORDER BY 1, 1)",
+                "SELECT a IN ((SELECT 1) ORDER BY 1, 1)",
+            ),
+            (
+                "SELECT a IN ((SELECT 1) LIMIT 1, 2)",
+                "SELECT a IN ((SELECT 1) LIMIT 1, 2)",
             ),
             (
                 "SELECT (a, b) IN (((SELECT 1), 2), (3, 4))",
