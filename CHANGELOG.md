@@ -66,7 +66,7 @@ key.
   `NULLIF`, `MIN` and `MAX` of a `BIT` are a `BIT`, and the key of a
   `WITH ROLLUP` that is sorted or read from a derived table is an INT.
 - A schema statement in the stream reads the source's catalogue once for the
-  whole database instead of four times for each table. For 173 tables on one
+  whole database instead of four times for each table. With many tables on one
   host that took 0.06 s instead of 0.3 s, and it saves the round trips on a
   network. The stream waits for it.
 
