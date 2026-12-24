@@ -1024,6 +1024,46 @@ async function restarted(ctx: Context, image?: string) {
   } finally { await source.close() }
 }
 
+/**
+ * The same with short logs that begin alike, restarted three times, the last
+ * time while the mirror is down. An offset of the new file is then the
+ * beginning of an event in the old one, so a mirror that names the wrong file
+ * is not refused there: it reads on, and what it skipped is missing for good
+ * once the next rotation has put the position right.
+ */
+async function restartedOften(ctx: Context, image?: string) {
+  const source = new Source(true, image ? [] : byFile, image)
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.land()
+      let n = 0
+      // Of one size each time, for the offsets to meet.
+      const write = async () => { n++; await subject.sql(`INSERT INTO a_side VALUES(${9000 + n},${n},'w${n}'); UPDATE a_side SET body='w${n}',seq=${n} WHERE id=${20 + n}; DELETE FROM a_side WHERE id=${60 + n}`) }
+      const again = async (how: () => Promise<void>) => { await how(); await subject.follow(source) }
+      const wrong: string[] = []
+      await write(); wrong.push(...await exact(subject, 'level'))
+      await again(() => source.restartServer())
+      await write(); await Bun.sleep(12_000)
+      await again(async () => { await source.killServer(); await source.startServer() })
+      await write(); await Bun.sleep(12_000)
+      await ctx.stop()
+      await write()
+      await again(() => source.restartServer())
+      await write()
+      await ctx.start(); await Bun.sleep(12_000)
+      await write(); await Bun.sleep(12_000)
+      await subject.sql('FLUSH BINARY LOGS')
+      await write()
+      wrong.push(...await exact(subject, 'after-the-next-rotation', 120_000))
+      ctx.check('server:restarts-lose-nothing', !wrong.length, wrong.join(' || '))
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -1049,6 +1089,8 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-former-primary', area: 'operator', long: true, promise, run: former },
   { slug: 'server-restarted-by-file', area: 'operator', long: true, promise, run: ctx => restarted(ctx) },
   { slug: 'server-restarted-mariadb', area: 'operator', long: true, promise, run: ctx => restarted(ctx, 'mariadb:11.4') },
+  { slug: 'server-restarted-often', area: 'operator', long: true, promise, run: ctx => restartedOften(ctx) },
+  { slug: 'server-restarted-often-mariadb', area: 'operator', long: true, promise, run: ctx => restartedOften(ctx, 'mariadb:11.4') },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },
