@@ -91,6 +91,9 @@ impl Known {
             {
                 Place::Transactions(applied)
             }
+            // A database that is polled by now still has the place its stream
+            // had reached, in a log that may not be kept any more.
+            Some(_) if metadata.is_polled(database_id)? => Place::Nowhere,
             Some(checkpoint) => Place::Log {
                 file: checkpoint.binlog_file.unwrap_or_default(),
                 position: checkpoint.binlog_pos.unwrap_or_default(),
