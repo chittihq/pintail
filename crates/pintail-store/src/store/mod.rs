@@ -2466,8 +2466,9 @@ impl TableStore {
 
     /// One pass of the segment-upgrade sweep over the tables of a
     /// replication cycle, whichever way the cycle replicates: starts an
-    /// upgrade ([`Self::start_segment_upgrade`]) on up to `limit` of
-    /// `stores`, taken in the order given, and answers how many now run.
+    /// upgrade ([`Self::start_segment_upgrade`]) on some of `stores`, taken
+    /// in the order given, until `limit` of them have one running, those an
+    /// earlier pass started included. Answers how many it started.
     ///
     /// A table with nothing old, a merge of its own to run, or no room on
     /// its volume is passed over. So is one whose upgrade failed to start:
@@ -2478,9 +2479,14 @@ impl TableStore {
         limit: usize,
         mut deferred: impl FnMut(&Self, &StoreError),
     ) -> usize {
+        let mut stores = stores.into_iter().collect::<Vec<_>>();
+        let running = stores
+            .iter_mut()
+            .map(|store| usize::from(store.upgrade_runs()))
+            .sum::<usize>();
         let mut started = 0;
         for store in stores {
-            if started >= limit {
+            if running + started >= limit {
                 break;
             }
             match store.start_segment_upgrade() {
@@ -2490,6 +2496,15 @@ impl TableStore {
             }
         }
         started
+    }
+
+    /// Whether an upgrade of this table's segments runs.
+    fn upgrade_runs(&mut self) -> bool {
+        self.still_merging()
+            && self
+                .background
+                .as_ref()
+                .is_some_and(|merge| merge.upgrade.is_some())
     }
 
     /// Starts a size-tier merge on a background thread. The thread reads

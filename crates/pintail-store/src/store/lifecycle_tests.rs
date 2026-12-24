@@ -2382,6 +2382,31 @@ mod mixed_segment_versions {
         );
     }
 
+    /// An upgrade can outlive the cycle that started it. The next cycles start
+    /// none beside it, or slow ones would add up to one for every table.
+    #[test]
+    fn a_sweep_pass_counts_the_upgrades_still_running() {
+        let directories = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [mut older, mut oldest] =
+            [0, 1].map(|n| settled_table_from_an_earlier_build(directories[n].path()));
+        let slots = (0..crate::maintenance::merge_threads())
+            .map(|_| {
+                let mut ticket = crate::maintenance::MergeTicket::queue(0, false);
+                assert!(ticket.admit(&std::sync::atomic::AtomicBool::new(false)));
+                ticket
+            })
+            .collect::<Vec<_>>();
+        let mut pass =
+            || TableStore::start_segment_upgrades([&mut older, &mut oldest], 1, |_, _| {});
+        assert_eq!([pass(), pass(), pass()], [1, 0, 0]);
+        drop(slots);
+        while pass() == 0 {
+            std::thread::yield_now();
+        }
+        oldest.settle_background_merge();
+        assert_eq!([&older, &oldest].map(old_segments), [0, 0]);
+    }
+
     #[test]
     fn readers_keep_a_consistent_snapshot_while_an_upgrade_runs_and_publishes() {
         let directory = tempfile::tempdir().unwrap();
