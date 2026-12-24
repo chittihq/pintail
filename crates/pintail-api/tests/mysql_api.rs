@@ -1516,6 +1516,137 @@ async fn a_retired_table_that_is_copied_again_is_followed_again() {
     let _ = supervisor.await;
 }
 
+/// A table converted to another character set in a way that its recorded
+/// schema does not know, as under an old release or here past the binary log,
+/// has new text stored garbled. The table status names it and its columns, and
+/// no table that the stream converted itself, until a resync puts it right.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)]
+async fn a_table_read_in_the_character_set_it_had_is_named_until_it_is_resynced() {
+    let mysql = MysqlContainer::start_with_binlog(true).unwrap_or_else(|error| panic!("{error}"));
+    let source = |sql: &str| {
+        mysql
+            .query_batch(&format!("SET NAMES utf8mb4; {sql}"))
+            .unwrap_or_else(|error| panic!("{error}"));
+    };
+    let table = |name: &str| {
+        format!(
+            "CREATE TABLE {name} (id INT PRIMARY KEY, body VARCHAR(20), \
+               fixed VARCHAR(20) CHARACTER SET ascii) CHARACTER SET latin1;\
+             INSERT INTO {name} VALUES (1, 'caf\u{e9}', 'a');"
+        )
+    };
+    source(&format!(
+        "CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail';\
+         GRANT SELECT, RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%';\
+         {}{}{}",
+        table("past_the_log"),
+        table("in_the_log"),
+        table("left_alone"),
+    ));
+    let data = tempfile::tempdir().expect("API data directory");
+    let metadata_path = data.path().join("pintail-meta.db");
+    let state = pintail_api::ApiState::new(
+        data.path(),
+        &metadata_path,
+        b"test-jwt-secret-with-enough-entropy",
+        &"42".repeat(32),
+    )
+    .expect("configured API state");
+    let app = pintail_api::router_with_state(state.clone());
+    let setup = json!({"email": "admin@example.com", "password": "correct horse battery"});
+    let setup = request(&app, Method::POST, "/api/auth/setup", None, Some(setup)).await;
+    let setup = json_response(setup).await;
+    let authorization = format!("Bearer {}", setup["token"].as_str().expect("setup token"));
+    let send = |method: Method, path: String, body: Option<Value>| {
+        let (app, authorization) = (&app, &authorization);
+        async move {
+            let answer = request(app, method, &path, Some(authorization), body).await;
+            assert!(answer.status().is_success(), "{path}: {}", answer.status());
+            json_response(answer).await
+        }
+    };
+    let body = json!({"name": "analytics", "dsn": mysql.dsn(), "mode": "cdc"});
+    let created = send(Method::POST, "/api/databases".to_owned(), Some(body)).await;
+    let database_id = created["id"].as_str().expect("database ID").to_owned();
+    let path = format!("/api/databases/{database_id}");
+    send(Method::GET, format!("{path}/probe"), None).await;
+    let copy = |what: &'static str, body: Option<Value>| {
+        let (send, path, database_id) = (&send, &path, &database_id);
+        let (app, authorization) = (&app, &authorization);
+        async move {
+            let run = send(Method::POST, format!("{path}{what}"), body).await;
+            let run = run["run_id"].as_str().expect("run");
+            wait_for_run(app, authorization, database_id, run, "completed").await;
+        }
+    };
+    copy("/snapshot", Some(json!({"force": false}))).await;
+    wait_for_database_state(data.path(), &database_id, "streaming").await;
+    // One conversion the log has, still to be read when the source is asked.
+    source(
+        "SET sql_log_bin = 0; ALTER TABLE past_the_log CONVERT TO CHARACTER SET utf8mb4;\
+         SET sql_log_bin = 1; ALTER TABLE in_the_log CONVERT TO CHARACTER SET utf8mb4;\
+         INSERT INTO past_the_log VALUES (2, 'caf\u{e9}', 'a');\
+         INSERT INTO in_the_log VALUES (2, 'caf\u{e9}', 'a');\
+         INSERT INTO left_alone VALUES (2, 'caf\u{e9}', 'a');",
+    );
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let supervisor = pintail_api::spawn_supervisor(state, shutdown.subscribe());
+    let advice = || {
+        let (send, path) = (&send, &path);
+        async move {
+            let status = send(Method::GET, format!("{path}/snapshot/status"), None).await;
+            let tables = status["tables"].as_array().expect("tables").iter();
+            tables
+                .filter(|table| !table["resync_advised"].is_null())
+                .map(|table| (table["name"].clone(), table["resync_advised"].clone()))
+                .collect::<Vec<_>>()
+        }
+    };
+    let garbled = json!({
+        "reason": "streamed_in_another_character_set",
+        "columns": [{"name": "body", "defect": "streamed_in_other_charset"}],
+    });
+    let text = |table: &'static str, id: u32| {
+        let (send, database_id) = (&send, &database_id);
+        async move {
+            let sql = format!("SELECT body FROM {table} WHERE id = {id}");
+            let body = json!({"db": database_id, "sql": sql});
+            send(Method::POST, "/api/query".to_owned(), Some(body)).await["rows"][0][0].clone()
+        }
+    };
+    let mut named = Vec::new();
+    for _ in 0..600 {
+        named = advice().await;
+        if !named.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(named, [(json!("past_the_log"), garbled)]);
+    assert_ne!(text("past_the_log", 2).await, json!("caf\u{e9}"));
+    for table in ["in_the_log", "left_alone"] {
+        assert_eq!(text(table, 2).await, json!("caf\u{e9}"), "{table}");
+    }
+
+    copy("/tables/past_the_log/resync", None).await;
+    assert!(advice().await.is_empty(), "after its resync");
+    source("INSERT INTO past_the_log VALUES (3, 'caf\u{e9}', 'a');");
+    let mut read = json!(null);
+    for _ in 0..200 {
+        read = text("past_the_log", 3).await;
+        if !read.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(read, json!("caf\u{e9}"));
+    assert_eq!(text("past_the_log", 2).await, json!("caf\u{e9}"));
+    shutdown.send(()).expect("stop");
+    let _ = supervisor.await;
+}
+
 /// The upstream-tables view names a table the catalog lost as missing and
 /// one outside the include list as not included; adding the latter copies
 /// both, the supervisor repairs a lost row on its own, and a table the

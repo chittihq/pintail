@@ -44,6 +44,11 @@
 //! when a page ended on a label with another after it in the declaration that
 //! is not after it as text. Which of its declarations it was copied under is
 //! not recorded, so any it has had counts.
+//!
+//! A fifth goes on: a stream that reads the text of a table in another
+//! character set than the source writes it in ([`crate::stream_charsets`]).
+//! The source has to be asked for it, so no start names it, but the first
+//! cycles after it do.
 
 use std::path::Path;
 
@@ -88,6 +93,9 @@ pub(crate) enum ValueDefect {
     CopiedInServerCharset,
     /// Rows under labels of the key that the copy passed over.
     RowsPassedOver,
+    /// Text that the stream reads in another character set than the source
+    /// writes it in: see [`crate::stream_charsets`].
+    StreamedInOtherCharset,
 }
 
 impl ValueDefect {
@@ -115,7 +123,7 @@ impl ValueDefect {
             Self::BinaryTrailingZeros => "BINARY(n)",
             Self::NotNullReadAsNull => "NOT NULL, added in place",
             Self::CopiedInServerZone => "TIMESTAMP",
-            Self::CopiedInServerCharset => "text",
+            Self::CopiedInServerCharset | Self::StreamedInOtherCharset => "text",
             Self::RowsPassedOver => "ENUM or SET, in the key",
         }
     }
@@ -124,7 +132,7 @@ impl ValueDefect {
         match self {
             Self::NegativeMediumint => "a negative signed MEDIUMINT was stored 16777216 too high",
             Self::BinaryTrailingZeros => "a BINARY(n) value lost its trailing zero bytes",
-            Self::NotNullReadAsNull | Self::RowsPassedOver => "",
+            Self::NotNullReadAsNull | Self::RowsPassedOver | Self::StreamedInOtherCharset => "",
             Self::CopiedInServerZone => {
                 "a TIMESTAMP was stored in the source's time zone instead of UTC"
             }
@@ -174,9 +182,13 @@ impl SuspectTable {
             .columns
             .iter()
             .all(|column| column.defect == ValueDefect::RowsPassedOver);
+        let garbled =
+            |column: &AffectedColumn| column.defect == ValueDefect::StreamedInOtherCharset;
         ResyncAdvice {
             reason: match (streamed, unfilled, copied) {
                 _ if passed_over => "copy_passed_rows_over",
+                _ if self.columns.iter().all(garbled) => "streamed_in_another_character_set",
+                _ if self.columns.iter().any(garbled) => "values_stored_wrong_before_upgrade",
                 (true, false, false) => "stream_values_before_decoder_fixes",
                 (false, false, true) => "copied_in_the_sources_own_defaults",
                 (false, _, false) => "added_column_read_as_null",
@@ -242,6 +254,17 @@ impl SuspectTable {
                  passed over rows under some labels of its key: they are missing here"
             ));
         }
+        if self
+            .columns
+            .iter()
+            .any(|column| column.defect == ValueDefect::StreamedInOtherCharset)
+        {
+            causes.push(format!(
+                "the source converted it to another character set and the change was not \
+                 recorded here, as by a binary older than {FILL_RECORDED_IN}: text written since \
+                 is stored garbled, and goes on being so"
+            ));
+        }
         format!(
             "replication.resync_advised database={} ({}) table={} columns={columns}: {}. \
              Resync this table to repair it: its Resync action in the dashboard, or \
@@ -253,6 +276,16 @@ impl SuspectTable {
             self.database_id,
             self.table,
         )
+    }
+
+    /// Logs the warning, where it is about text in another character set. The
+    /// others were said at startup.
+    pub(crate) fn warn_of_character_sets(mut self) {
+        self.columns
+            .retain(|column| column.defect == ValueDefect::StreamedInOtherCharset);
+        if !self.columns.is_empty() {
+            pintail_log::log_warn!("{}", self.warning());
+        }
     }
 }
 
@@ -354,6 +387,12 @@ pub(crate) fn suspect_tables(
         {
             affected.splice(0..0, streamed);
         }
+        let garbled =
+            crate::stream_charsets::read_wrong(data_dir, &database.id, &table.name, history.last());
+        affected.extend(garbled.into_iter().map(|name| AffectedColumn {
+            name,
+            defect: ValueDefect::StreamedInOtherCharset,
+        }));
         if affected.is_empty() {
             continue;
         }
@@ -1100,6 +1139,67 @@ mod tests {
             warn_at_startup(fixture.directory.path(), &fixture.metadata),
             0
         );
+    }
+
+    /// What the source shows counts once the stream has read up to there, and
+    /// only for a table whose recorded schema no statement has changed since.
+    #[test]
+    fn a_table_read_in_another_character_set_is_advised_once_the_stream_has_come_past() {
+        use crate::stream_charsets::{Due, asked, forget, reached};
+        let fixture = Fixture::new();
+        let declared = |name: &str, set: &str| {
+            let mut column = column(2, name, "varchar", "varchar(40)");
+            column.character_set = Some(set.to_owned());
+            column
+        };
+        let mut report = crate::supervisor::baskets("CASCADE");
+        let shape = report.tables.swap_remove(0);
+        report.tables.clear();
+        for (name, stored, shown) in [
+            ("garbled", "latin1", "utf8mb4"),
+            ("ahead", "latin1", "utf8mb4"),
+            ("renamed_set", "utf8", "utf8mb3"),
+            ("part_of_it", "ascii", "utf8mb4"),
+            ("same", "latin1", "latin1"),
+        ] {
+            let plain = declared("plain", "latin1");
+            fixture.copy(name, &[declared("body", stored), plain.clone()]);
+            let mut table = shape.clone();
+            name.clone_into(&mut table.name);
+            table.columns = vec![declared("BODY", shown), plain];
+            report.tables.push(table);
+        }
+        let path = fixture.directory.path();
+        let database = fixture.metadata.database(DB).unwrap().unwrap();
+        let reached = || reached(path, &fixture.metadata, &database).unwrap();
+        assert_eq!(reached(), Due::Ask);
+        asked(path, &fixture.metadata, DB, &report).unwrap();
+        assert!(fixture.suspects().is_empty(), "the stream has yet to come");
+        // The statement that converted this one was still to be read.
+        let columns = serde_json::to_string(&[declared("body", "utf8mb4")]).unwrap();
+        let recorded = |table: &str| {
+            fixture
+                .open_metadata()
+                .record_schema_history(DB, table, 2, None, &columns, "2026-10-04T00:00:00Z")
+                .unwrap();
+        };
+        recorded("ahead");
+        assert_eq!(reached(), Due::Nothing);
+        let suspects = fixture.suspects();
+        assert_eq!(suspects.len(), 1, "{suspects:?}");
+        assert_eq!(suspects[0].table, "garbled");
+        assert_eq!(suspects[0].columns.len(), 1);
+        assert_eq!(suspects[0].columns[0].name, "body");
+        assert_eq!(
+            suspects[0].advice().reason,
+            "streamed_in_another_character_set"
+        );
+        assert!(suspects[0].warning().contains("is stored garbled"));
+        // As its copy does.
+        recorded("garbled");
+        assert!(fixture.suspects().is_empty());
+        assert_eq!(reached(), Due::Nothing, "once in a process");
+        forget(DB);
     }
 
     #[test]

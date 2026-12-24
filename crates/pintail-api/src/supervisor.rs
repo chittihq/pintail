@@ -1049,12 +1049,20 @@ async fn run_cycle(
             if result
                 .as_ref()
                 .is_ok_and(|outcome| outcome.watermark == Watermark::Reached)
-                && let Err(error) = look_after_retired_tables(state, database).await
             {
-                pintail_log::log_warn!(
-                    "supervisor cycle db={} could not look after its retired tables: {error}",
-                    database.id
-                );
+                if let Err(error) = look_after_retired_tables(state, database).await {
+                    pintail_log::log_warn!(
+                        "supervisor cycle db={} could not look after its retired tables: {error}",
+                        database.id
+                    );
+                }
+                if let Err(error) = look_at_character_sets(state, database).await {
+                    pintail_log::log_warn!(
+                        "supervisor cycle db={} could not compare the character sets of its \
+                         tables: {error}",
+                        database.id
+                    );
+                }
             }
             result
         }
@@ -1534,6 +1542,7 @@ fn settle_plan(database_id: &str, report: &ProbeReport, streamed: Option<(bool, 
 /// planned is not applied.
 pub(crate) fn forget_replication(database_id: &str) {
     crate::snapshot::forget_failed_copies(database_id);
+    crate::stream_charsets::forget(database_id);
     OUTAGES.forget(database_id);
     crate::controls::forget_copy_outages(database_id);
     drop_cascade_plan(database_id);
@@ -2042,6 +2051,29 @@ async fn look_after_retired_tables(
     let metadata = state.metadata().map_err(display)?;
     pintail_cdc::store_live_probe(&metadata, &database.id, &probe, pintail_cdc::Own::None)
         .map_err(display)
+}
+
+/// Finds the tables whose text the stream reads in another character set than
+/// the source has them in, once in the life of the process: see
+/// [`crate::stream_charsets`].
+async fn look_at_character_sets(state: &ApiState, database: &DatabaseRecord) -> Result<(), String> {
+    use crate::stream_charsets::{Due, asked, reached};
+    let data_dir = state.data_dir().map_err(display)?;
+    {
+        let metadata = state.metadata().map_err(display)?;
+        if reached(data_dir, &metadata, database).map_err(display)? == Due::Nothing {
+            return Ok(());
+        }
+    }
+    let source = state
+        .admitted_source(database, None)
+        .await
+        .map_err(crate::controls::CopyFailure::from)?;
+    let report = pintail_probe::probe_shapes(source.pool(), &database.name).await;
+    crate::source::close(source).await;
+    let report = report.map_err(display)?;
+    let metadata = state.metadata().map_err(display)?;
+    asked(data_dir, &metadata, &database.id, &report).map_err(display)
 }
 
 fn reconciliation_due<'a>(

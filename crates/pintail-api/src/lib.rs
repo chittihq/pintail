@@ -44,6 +44,7 @@ mod snapshot;
 mod source;
 mod state;
 mod storage;
+mod stream_charsets;
 mod supervisor;
 #[cfg(test)]
 mod test_support;
