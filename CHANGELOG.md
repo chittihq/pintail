@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A table with an `ENUM` or a `SET` in its key is copied and compared whole
+  whatever the order of its labels. Up to now the next page was asked for by
+  the label's text, where the source sorts by its place in the declaration:
+  a copy of more than 100,000 rows could pass over all rows under some labels,
+  and a polled comparison of more than 10,000 rows could miss them too. The
+  tables an earlier release copied keep that gap. Under change capture those
+  it can have happened to are named in the log and in their status
+  (`resync_advised`): resync them after the upgrade, not before. Polled tables
+  are put right by their next full comparison, and a copy that the upgrade
+  cuts short starts over.
+
 ## [0.1.8] - 2026-12-23
 
 Everything in 0.1.8-rc1 through rc5, plus the changes below. The full

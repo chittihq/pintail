@@ -36,6 +36,13 @@
 //! it is not utf8mb4 a copied text can hold `?` for what the set lacks. The
 //! source is asked once after the upgrade; polling compares its tables in
 //! full by itself, so only change capture is advised.
+//!
+//! A fourth are rows a copy passed over. Before 0.1.9 a copy asked for the
+//! next page of a table with an ENUM or a SET in its key by the label's text,
+//! where the source sorts by its place in the declaration. The copy's journal
+//! says where its pages ended, and that such a release wrote it; a table is a
+//! candidate when a page ended on a label with another after it in the
+//! declaration that is not after it as text.
 
 use std::path::Path;
 
@@ -49,6 +56,10 @@ const FIXED_IN: &str = "0.1.7-rc3";
 /// The release whose binary first records the fill of a column added in
 /// place.
 const FILL_RECORDED_IN: &str = "0.1.8";
+
+/// The release whose binary first copies a table with labels in its key in the
+/// order its source has.
+const PAGED_IN_ORDER_IN: &str = "0.1.9";
 
 /// The copy generation from which a stream's values are decoded right.
 const DECODED_RIGHT: u32 = 1;
@@ -71,6 +82,8 @@ pub(crate) enum ValueDefect {
     CopiedInServerZone,
     /// Text copied in the source's own character set.
     CopiedInServerCharset,
+    /// Rows under labels of the key that the copy passed over.
+    RowsPassedOver,
 }
 
 impl ValueDefect {
@@ -99,6 +112,7 @@ impl ValueDefect {
             Self::NotNullReadAsNull => "NOT NULL, added in place",
             Self::CopiedInServerZone => "TIMESTAMP",
             Self::CopiedInServerCharset => "text",
+            Self::RowsPassedOver => "ENUM or SET, in the key",
         }
     }
 
@@ -106,7 +120,7 @@ impl ValueDefect {
         match self {
             Self::NegativeMediumint => "a negative signed MEDIUMINT was stored 16777216 too high",
             Self::BinaryTrailingZeros => "a BINARY(n) value lost its trailing zero bytes",
-            Self::NotNullReadAsNull => "",
+            Self::NotNullReadAsNull | Self::RowsPassedOver => "",
             Self::CopiedInServerZone => {
                 "a TIMESTAMP was stored in the source's time zone instead of UTC"
             }
@@ -152,8 +166,13 @@ impl SuspectTable {
             .columns
             .iter()
             .any(|column| column.defect == ValueDefect::NotNullReadAsNull);
+        let passed_over = self
+            .columns
+            .iter()
+            .all(|column| column.defect == ValueDefect::RowsPassedOver);
         ResyncAdvice {
             reason: match (streamed, unfilled, copied) {
+                _ if passed_over => "copy_passed_rows_over",
                 (true, false, false) => "stream_values_before_decoder_fixes",
                 (false, false, true) => "copied_in_the_sources_own_defaults",
                 (false, _, false) => "added_column_read_as_null",
@@ -207,6 +226,16 @@ impl SuspectTable {
                  hold the type's implicit value there (0, the empty string, the zero date), \
                  but a binary older than {FILL_RECORDED_IN} recorded no fill for it and they \
                  read NULL"
+            ));
+        }
+        if self
+            .columns
+            .iter()
+            .any(|column| column.defect == ValueDefect::RowsPassedOver)
+        {
+            causes.push(format!(
+                "a binary older than {PAGED_IN_ORDER_IN} copied it in several pages and can have \
+                 passed over rows under some labels of its key: they are missing here"
             ));
         }
         format!(
@@ -292,6 +321,7 @@ pub(crate) fn suspect_tables(
                 }),
         };
         let columns = columns.unwrap_or_default();
+        affected.extend(labels_passed_over(metadata, &table, &history)?);
         affected.extend(columns_copied_in(&recorded, &columns));
         let streamed = columns
             .into_iter()
@@ -320,6 +350,111 @@ pub(crate) fn suspect_tables(
         });
     }
     Ok(suspects)
+}
+
+/// The ENUM and SET columns of the table's key under which its copy can have
+/// passed rows over.
+fn labels_passed_over(
+    metadata: &MetaStore,
+    table: &TableRecord,
+    history: &[pintail_meta::SchemaHistoryRecord],
+) -> anyhow::Result<Vec<AffectedColumn>> {
+    // The declaration it was copied under. The status page asks this on every
+    // refresh: the journal is read for the few tables that can be meant.
+    let Some(first) = history.first().filter(|first| {
+        first.columns_json.contains("\"enum\"") || first.columns_json.contains("\"set\"")
+    }) else {
+        return Ok(Vec::new());
+    };
+    let key = table.primary_key_json.as_deref();
+    let key = key.and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
+    let columns = serde_json::from_str::<Vec<SourceColumn>>(&first.columns_json).ok();
+    let (Some(key), Some(columns)) = (key, columns) else {
+        return Ok(Vec::new());
+    };
+    let labelled = key
+        .iter()
+        .enumerate()
+        .filter_map(|(at, name)| {
+            let mut columns = columns.iter();
+            let column = columns.find(|column| column.name.eq_ignore_ascii_case(name))?;
+            let kind = column.mysql_data_type.to_ascii_lowercase();
+            let labels = matches!(kind.as_str(), "enum" | "set")
+                .then(|| pintail_types::declaration_labels(&column.mysql_column_type, &kind))??;
+            Some((at, column, kind, labels))
+        })
+        .collect::<Vec<_>>();
+    if labelled.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut chunks = metadata.snapshot_chunks(&table.database_id, &table.name)?;
+    // Nothing was asked for after a last page that was not full.
+    let full = match chunks.as_slice() {
+        [] => return Ok(Vec::new()),
+        [_] => pintail_snapshot::SnapshotOptions::default().chunk_rows as u64,
+        [first, ..] => first.rows,
+    };
+    chunks.pop_if(|last| last.rows < full);
+    let ends = chunks
+        .iter()
+        .filter_map(|chunk| chunk.hi_key_json.as_deref())
+        .filter_map(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok())
+        .collect::<Vec<_>>();
+    let passed = |at: usize, kind: &str, labels: &[String]| {
+        ends.iter().any(|end| {
+            // With its number beside it the copy went by that.
+            let label = end.get(at).filter(|value| value.get("number").is_none());
+            let label = label.and_then(|value| value.get("bytes_hex")?.as_str());
+            label.is_some_and(|label| {
+                if kind == "set" {
+                    // Members with one another sort by no text.
+                    return labels.len() > 1;
+                }
+                labels
+                    .iter()
+                    .position(|declared| hex(declared) == label)
+                    .is_some_and(|at| {
+                        let (label, after) = (&labels[at], &labels[at + 1..]);
+                        after.iter().any(|later| !surely_after(later, label))
+                    })
+            })
+        })
+    };
+    Ok(labelled
+        .iter()
+        .filter(|(at, _, kind, labels)| passed(*at, kind, labels))
+        .map(|(_, column, ..)| AffectedColumn {
+            name: column.name.clone(),
+            defect: ValueDefect::RowsPassedOver,
+        })
+        .collect())
+}
+
+/// Text as the copy's journal has it.
+fn hex(text: &str) -> String {
+    use std::fmt::Write as _;
+    text.bytes().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
+/// Whether `label` sorts after `other` as text, whatever the collation: it
+/// goes on where the other ends, or has the greater letter or digit in the
+/// first place where they differ.
+fn surely_after(label: &str, other: &str) -> bool {
+    let mut others = other.chars();
+    for one in label.chars() {
+        let Some(two) = others.next() else {
+            return true;
+        };
+        if !one.eq_ignore_ascii_case(&two) {
+            return one.is_ascii_alphanumeric()
+                && two.is_ascii_alphanumeric()
+                && one.to_ascii_lowercase() > two.to_ascii_lowercase();
+        }
+    }
+    false
 }
 
 fn mentions_affected_type(columns_json: &str) -> bool {
@@ -697,6 +832,69 @@ mod tests {
         assert_eq!(
             warn_at_startup(fixture.directory.path(), &fixture.metadata),
             0
+        );
+    }
+
+    /// A table is named when its copy asked for the page after a label that
+    /// another one follows in the declaration and not in the alphabet. Not
+    /// every table with labels in its key is.
+    #[test]
+    fn tables_whose_copy_passed_labels_over_are_advised() {
+        let fixture = Fixture::new();
+        let open = || MetaStore::open(&fixture.directory.path().join("pintail-meta.db")).unwrap();
+        let ordered = "enum('draft','open','shut')";
+        let unordered = "enum('open','draft','shut')";
+        for (name, declared, ends, number) in [
+            (
+                "alphabetical",
+                ordered,
+                vec!["draft", "open", "shut"],
+                false,
+            ),
+            ("one_page", unordered, vec!["shut"], false),
+            ("ends_late", unordered, vec!["shut", "shut"], false),
+            ("lacking", unordered, vec!["open", "shut"], false),
+            ("by_number", unordered, vec!["open", "shut"], true),
+            ("members", "set('a','b')", vec!["a", "a,b"], false),
+            ("other_signs", "enum('a_b','ab')", vec!["a_b", "ab"], false),
+        ] {
+            let kind = &declared[..declared.find('(').unwrap()];
+            fixture.copy(
+                name,
+                &[
+                    column(1, "id", "bigint", "bigint"),
+                    column(2, "k", kind, declared),
+                ],
+            );
+            fixture
+                .metadata
+                .upsert_snapshot_table(DB, name, Some(r#"["k","id"]"#), None)
+                .unwrap();
+            for (at, end) in ends.iter().enumerate() {
+                let mut metadata = open();
+                let chunk = format!("chunk-{at:020}");
+                let number = if number { r#","number":1"# } else { "" };
+                let end = format!(r#"[{{"bytes_hex":"{}"{number}}},{{"int":7}}]"#, hex(end));
+                metadata
+                    .start_snapshot_chunk(DB, name, &chunk, None, Some(&end))
+                    .unwrap();
+                metadata
+                    .complete_snapshot_chunk(DB, name, &chunk, u64::from(at + 1 < ends.len()) + 1)
+                    .unwrap();
+            }
+            fixture.metadata.complete_snapshot_table(DB, name).unwrap();
+        }
+        let suspects = fixture.suspects();
+        let named = suspects
+            .iter()
+            .map(|suspect| suspect.table.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(named, ["lacking", "members", "other_signs"]);
+        assert_eq!(suspects[0].advice().reason, "copy_passed_rows_over");
+        assert!(suspects[0].warning().contains("older than 0.1.9"));
+        assert_eq!(
+            warn_at_startup(fixture.directory.path(), &fixture.metadata),
+            3
         );
     }
 

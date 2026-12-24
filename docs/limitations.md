@@ -923,6 +923,16 @@ stays readable as a list of things to fix.
   value, or for each page where a page holds several: a copy of a million rows
   in 100 pages examined 4.5 million under an `ENUM` of 6 labels, and 51.5
   million under a `SET` with 4,096 values in use.
+- A table with an `ENUM` or a `SET` in its key that a release before 0.1.9
+  copied with more than 100,000 rows can lack rows, and goes on lacking them
+  after the upgrade: the copy asked for the next page by the label's text,
+  where the source sorts by its place in the declaration. Under change capture
+  the tables this can have happened to are named in the log at each start and
+  in their status (`resync_advised`), by where the pages of their copies ended;
+  a resync puts them right and ends the advice. Some of them lack nothing:
+  whether the source had rows under the labels in question is not known here.
+  Under polling the next full comparison brings the rows. A copy that was cut
+  short by the upgrade starts over.
 - An `ENUM`, `SET` or `BIT` column named as a table's cursor is not used as
   one: the table is compared by its checksums in every cycle.
 - Outside strict mode MySQL takes an `ENUM` or `SET` whose labels are equal

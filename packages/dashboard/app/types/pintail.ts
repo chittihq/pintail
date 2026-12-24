@@ -233,10 +233,11 @@ export interface SnapshotStatus {
     total_chunks: number
     last_error: string | null
     /// Present when rows change capture applied under an earlier binary may
-    /// hold values decoded wrong; a resync of the table clears it.
+    /// hold values decoded wrong, or its copy may lack rows; a resync of the
+    /// table clears it.
     resync_advised?: {
       reason: string
-      columns: Array<{ name: string, defect: 'negative_mediumint' | 'binary_trailing_zeros' | 'not_null_read_as_null' }>
+      columns: Array<{ name: string, defect: 'negative_mediumint' | 'binary_trailing_zeros' | 'not_null_read_as_null' | 'copied_in_server_zone' | 'copied_in_server_charset' | 'rows_passed_over' }>
     }
   }>
 }
