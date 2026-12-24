@@ -219,7 +219,8 @@ impl Known {
         let (Some(applied), Some(executed)) = (self.needed(), &said.executed) else {
             return before;
         };
-        before.and(&applied.minus(executed).numbered_by(said.name(), true))
+        let own = applied.minus(executed).numbered_by(said.name(), true);
+        before.and(&said.lacked).and(&own)
     }
 
     /// Whether the server had all of [`Self::own_lacked_before`] when it was
@@ -277,11 +278,9 @@ impl Said {
     /// session holds the number all that time: one that is in the log and that
     /// nobody holds was lost. The log alone counts where it does not tell.
     fn commits(&self, own: &MysqlGtidSet) -> bool {
+        let held = |owned: &MysqlGtidSet| own.minus(owned).is_empty();
         self.log != Some(false)
-            && self
-                .owned
-                .as_ref()
-                .map_or(self.log.is_some(), |owned| own.minus(owned).is_empty())
+            && (own.is_empty() || self.owned.as_ref().map_or(self.log.is_some(), held))
     }
 }
 
@@ -774,7 +773,7 @@ pub(crate) async fn ask(
                 let own_now = lacks.numbered_by(said.name(), true);
                 said.lacked = said.lacked.and(&own_now);
                 if lacks.is_empty() {
-                    if !known.own_lacked(&said).and(&said.lacked).is_empty() {
+                    if !known.own_lacked(&said).is_empty() {
                         // Where it has them from.
                         said.upstream = upstream(connection).await?;
                     }
@@ -800,7 +799,7 @@ pub(crate) async fn ask(
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             // Also of those that have arrived: it may have lost them first.
-            if !known.own_lacked(&said).and(&said.lacked).is_empty() {
+            if !known.own_lacked(&said).is_empty() {
                 said.log = Box::pin(still_has(connection, known, &said.server)).await?;
             }
             if polled && said.upstream.received.is_none() {
@@ -1053,9 +1052,9 @@ pub(crate) fn doubt_by_log(
 
 /// Whether the server called `server`, whose log was started over since this
 /// mirror read it - up to `last`, if it is back before that - means to have in
-/// its log what was applied from there. It does not where it was told that all of that is purged, as a
-/// log is started over without losing its history.
-/// With `further` its log goes on after `last`, which may have been purged.
+/// its log what was applied from there. It does not where it was told that all of
+/// that is purged, as a log is started over without losing its history.
+/// With `further` its log goes on after `last`, and that has to begin otherwise.
 ///
 /// # Errors
 ///
@@ -1074,6 +1073,25 @@ pub(crate) async fn history_is_gone(
             std::io::Error::other("another server answered than sends the log").into(),
         ));
     }
+    // This look is one more than the stream needs, so nothing but what it finds
+    // stops it: a file that was purged, removed, or is not shown is no reason.
+    if further {
+        let opened = match last {
+            Some(last) => open_log(&connection, &asked, &last.file, 4).await.map(Some),
+            None => Ok(None),
+        };
+        let head = match opened {
+            Ok(opened) => opened.and_then(|opened| opened.head),
+            Err(CdcError::Mysql(MysqlError::Server(_)) | CdcError::SplitSource { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        let another = head
+            .filter(LogHead::tells)
+            .is_some_and(|head| last.is_some_and(|last| !head.is(last)));
+        if !another {
+            return Ok(false);
+        }
+    }
     let purged = connection
         .query_first::<String, _>("SELECT @@GLOBAL.gtid_purged")
         .await?
@@ -1090,7 +1108,7 @@ pub(crate) async fn history_is_gone(
     if here.minus(&elsewhere).is_empty() {
         return Ok(false);
     }
-    let Some(last) = last else {
+    let Some(last) = last.filter(|_| !further) else {
         return Ok(true);
     };
     // A stream resumes some files back where the files are small. The file is
@@ -1101,7 +1119,7 @@ pub(crate) async fn history_is_gone(
         .iter()
         .any(|(file, _)| file.eq_ignore_ascii_case(&last.file))
     {
-        return Ok(!further);
+        return Ok(true);
     }
     let opened = open_log(&connection, &asked, &last.file, 4).await?;
     Ok(!opened.head.is_some_and(|head| head.is(last)))
@@ -1498,6 +1516,12 @@ mod tests {
             now.lacked = MysqlGtidSet::parse(&format!("{A}:999-1000")).expect("a set");
             now.log = log;
             assert_eq!(answer(&mut mirror, &now, Purpose::Stream, 0), expected);
+            // It lacks nothing the next time, and that takes nothing back.
+            now.lacked = MysqlGtidSet::default();
+            for log in [log, None] {
+                now.log = log;
+                assert_eq!(answer(&mut mirror, &now, Purpose::Stream, 5), expected);
+            }
         }
     }
 

@@ -1424,8 +1424,10 @@ but may be wrong.
   hold its data. That is wrong, and not noticed, where data was changed without
   the binary log, and where numbers were given out again while the mirror did
   not look: by a server that was restored with its binary logs and then wrote
-  past the mirror's position, by one that was reset and has purged the last log
-  file the mirror read, or by a replica of a server that was reset.
+  past the mirror's position, or by a replica of a server that was reset. A
+  server that was reset and has given its lost numbers out again is not noticed
+  either where its log cannot tell: the last file the mirror read was purged or
+  cannot be opened, or the new log has not come to a file of that name yet.
 - A mirror that was last run by a release before 0.1.9, or restored from a
   backup made by one, has no record of its server. By file and offset, or while
   it is polled, the first server that answers is taken for the one.

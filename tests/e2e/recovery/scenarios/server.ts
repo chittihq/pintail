@@ -1468,6 +1468,67 @@ const hangs = (ctx: Context, unread = false) => pair(ctx, async (subject, primar
   await subject.prove()
 })
 
+/** The commit ends and the file it is in is purged before the mirror looks again: the log cannot say any more that it is the same transaction. */
+const hangsAndPurged = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await promote(replica)
+  await ctx.restart()
+  const copied = await copies(subject)
+  const { commit, writer, file } = await hang(subject, primary, ctx)
+  // The server ends no file while a commit in it hangs, so none can be purged before.
+  const flusher = await primary.connect()
+  flusher.on('error', () => {})
+  let ended = false
+  const flush = flusher.query('FLUSH BINARY LOGS').then(() => { ended = true })
+  await Bun.sleep(5_000)
+  console.log(`FLUSH ended while the commit hung: ${ended}`)
+  subject.proxy.cut()
+  await statement(primary, 'SET GLOBAL rpl_semi_sync_source_enabled=OFF')
+  await commit; await flush
+  writer.destroy(); flusher.destroy()
+  const names = async () => ((await primary.root.query({ sql: 'SHOW BINARY LOGS', rowsAsArray: true }))[0] as unknown[][]).map(row => String(row[0]))
+  await statement(primary, `PURGE BINARY LOGS TO '${(await names()).at(-1)}'`)
+  ctx.check('server:the-file-is-purged', !(await names()).includes(file), (await names()).join(', '))
+  subject.proxy.restore()
+  const wrong = await exact(subject, 'committed-and-purged')
+  await subject.sql(round(2))
+  wrong.push(...await exact(subject, 'goes-on'))
+  const again = await copied()
+  const asked = ctx.reports.filter(report => report.level === 'error').map(report => report.message.slice(0, 200))
+  ctx.check('server:a-purge-is-no-reset', !again.length && !wrong.length && !asked.length, [...again, ...wrong, ...asked].join(' || '))
+  await subject.prove()
+})
+
+/** The log goes on in another file while the mirror is stopped, and the last one it read cannot be looked at: somebody removed it from the disk, where the server still lists it, or the account may not ask any more. The stream needs neither. */
+const unseenFile = (how: 'removed' | 'unlisted') => (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await promote(replica)
+  // Opened twice, a file is known by its beginning.
+  await ctx.restart()
+  await subject.sql(round(2))
+  const wrong = await exact(subject, 'level')
+  const copied = await copies(subject)
+  await ctx.stop()
+  const names = async () => ((await primary.root.query({ sql: 'SHOW BINARY LOGS', rowsAsArray: true }))[0] as unknown[][]).map(row => String(row[0]))
+  const last = (await names()).at(-1)!
+  await statement(primary, 'FLUSH BINARY LOGS')
+  if (how === 'removed') await docker('exec', primary.name, 'rm', `/var/lib/mysql/${last}`)
+  else await statement(primary, "REVOKE REPLICATION CLIENT ON *.* FROM 'pintail'@'%'")
+  ctx.check('server:the-file-is-still-listed', (await names()).includes(last), (await names()).join(', '))
+  await subject.sql(round(3))
+  await ctx.start()
+  if (how === 'unlisted') {
+    // It goes on without the right. Only where the log ends it is not told, so it never says that it is level.
+    const arrived = await until('the changes arrive', async () => (await subject.replicaRows('SELECT body FROM a_side WHERE id=3'))[0]?.[0] === 'round 3', 60_000).then(() => true, () => false)
+    ctx.check('server:the-stream-needs-no-list-of-files', arrived)
+    await statement(primary, "GRANT REPLICATION CLIENT ON *.* TO 'pintail'@'%'")
+  }
+  wrong.push(...await exact(subject, 'goes-on'))
+  const again = await copied()
+  const wait = (await subject.status()).replication.waiting_for_source
+  const told = ctx.reports.filter(report => report.level === 'error').map(report => report.message.slice(0, 200))
+  ctx.check('server:a-file-that-is-not-shown-stops-nothing', !wrong.length && !again.length && !wait && !told.length, [...wrong, ...again, ...told, wait?.message ?? ''].join(' || '))
+  await subject.prove()
+})
+
 /** The source is killed while the commit hangs. Its log has the transaction, and it commits that as it starts; or it lost the end of the log, and gives the number to another: before the eyes of the mirror, or before it looks again. */
 const killedInCommit = (lost: false | 'watched' | 'unseen', compressed = false) => async (ctx: Context) => {
   const source = new Source(true, compressed ? ['--binlog-transaction-compression=ON'] : [])
@@ -1527,6 +1588,9 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-commit-held-back', area: 'operator', long: true, promise, run: held },
   { slug: 'server-commit-hangs', area: 'operator', long: true, collectReports: true, promise, run: ctx => hangs(ctx) },
   { slug: 'server-commit-hangs-unread', area: 'operator', long: true, collectReports: true, promise, run: ctx => hangs(ctx, true) },
+  { slug: 'server-commit-hangs-and-purged', area: 'operator', long: true, collectReports: true, promise, run: hangsAndPurged },
+  { slug: 'server-last-log-file-removed', area: 'operator', long: true, collectReports: true, promise, run: unseenFile('removed') },
+  { slug: 'server-log-files-not-listed', area: 'operator', long: true, collectReports: true, promise, run: unseenFile('unlisted') },
   { slug: 'server-killed-in-a-commit', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit(false) },
   { slug: 'server-killed-and-log-cut', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit('watched') },
   { slug: 'server-killed-and-log-cut-unseen', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit('unseen') },
