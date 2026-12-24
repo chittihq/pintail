@@ -326,3 +326,70 @@ fn merges_that_outlive_their_writers_change_no_answer() {
     }
     assert!(taken_over > 100, "{taken_over} merges taken over");
 }
+
+/// While a merge that was asked to stop is still writing, its table keeps its
+/// lock and the merge: a writer that opens the table then finds it. And all
+/// are asked before one is waited for.
+#[test]
+fn a_merge_asked_to_stop_keeps_its_table_until_it_has() {
+    for replaced in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut held = Vec::new();
+        let mut stops = Vec::new();
+        for name in ["one", "other"] {
+            let mut table = open(&root.path().join(name));
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let writing = Arc::new(());
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            table.background = Some(BackgroundMerge {
+                writes: Arc::downgrade(&writing),
+                // In the middle of a file, where it does not look at `stop`.
+                worker: Some(std::thread::spawn(move || {
+                    let _ = released.recv();
+                    let _ = sender.send(Err(merge_yielded()));
+                    drop(writing);
+                })),
+                receiver,
+                stop: Arc::clone(&stop),
+                input_files: Vec::new(),
+                number: 0,
+                ids: 1_000..2_000,
+                depth: 1,
+                upgrade: None,
+                for_fewer_files: false,
+                divides: false,
+            });
+            held.push(release);
+            stops.push(stop);
+        }
+        let path = root.path().to_path_buf();
+        let stopping = std::thread::spawn(move || {
+            if replaced {
+                crate::publish_changes_under(&path);
+            } else {
+                crate::stop_merges_under(&path);
+            }
+        });
+        while !stops
+            .iter()
+            .all(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            std::thread::yield_now();
+        }
+        let half = root
+            .path()
+            .join("one/.segment-00000000000000001500.ptseg.tmp");
+        std::fs::write(&half, b"half").unwrap();
+        let mut table = open(&root.path().join("one"));
+        assert!(table.still_merging(), "replaced {replaced}");
+        assert!(half.exists(), "not swept from under it");
+        drop(table);
+        assert!(!stopping.is_finished(), "it still writes");
+        drop(held);
+        stopping.join().unwrap();
+        let mut table = open(&root.path().join("one"));
+        assert!(!table.still_merging());
+        assert!(!half.exists());
+    }
+}

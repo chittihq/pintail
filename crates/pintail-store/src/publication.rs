@@ -248,24 +248,43 @@ fn as_opened(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+/// How often a wait for merges looks whether they have ended.
+const LOOKED_AT_EVERY: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// Ends the merges that closed writers left running for the tables at or
 /// below `path`, and returns when none of them writes there any more. For
 /// whoever is about to remove or replace those directories without their
 /// writers: a merge that went on would write into what comes in their place.
 /// What the merges wrote is swept at the next open, and they are planned
 /// again.
+///
+/// Until they have ended they stay where they are, with the table's lock: a
+/// writer that opens the table meanwhile finds its merge, and leaves the
+/// files that one is still writing alone.
 pub fn stop_merges_under(path: &Path) {
     let path = as_opened(path);
-    let left = registry_read()
-        .iter_mut()
-        .filter(|(directory, _)| directory.starts_with(&path))
-        .filter_map(|(_, entry)| entry.merge.take())
-        .collect::<Vec<_>>();
-    for merge in &left {
-        merge.stop();
+    let left = |registry: &mut HashMap<PathBuf, Entry>, act: &mut dyn FnMut(&mut Entry)| {
+        let below = registry
+            .iter_mut()
+            .filter(|(directory, _)| directory.starts_with(&path));
+        below.for_each(|(_, entry)| act(entry));
+    };
+    // All are asked before the first is waited for.
+    let mut writing = Vec::new();
+    left(&mut registry_read(), &mut |entry| {
+        if let Some(merge) = &entry.merge {
+            merge.stop();
+            writing.push(merge.writes());
+        }
+    });
+    while writing.iter().any(|merge| merge.strong_count() > 0) {
+        std::thread::sleep(LOOKED_AT_EVERY);
     }
-    // Waits for each, now that the registry is free again.
-    drop(left);
+    let mut ended = Vec::new();
+    left(&mut registry_read(), &mut |entry| {
+        let done = |merge: &mut BackgroundMerge| merge.writes().strong_count() == 0;
+        ended.extend(entry.merge.take_if(done));
+    });
 }
 
 /// Records a change made to table files without their writer: a directory
@@ -274,6 +293,7 @@ pub fn stop_merges_under(path: &Path) {
 /// since the files it vouched for are gone. A merge still running there
 /// should have been ended before ([`stop_merges_under`]); it is now.
 pub fn publish_changes_under(path: &Path) {
+    stop_merges_under(path);
     let path = as_opened(path);
     let mut left = Vec::new();
     registry().retain(|directory, entry| {

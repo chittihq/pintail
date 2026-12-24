@@ -530,6 +530,8 @@ pub(crate) struct BackgroundMerge {
     receiver: std::sync::mpsc::Receiver<Result<Vec<Vec<segment::SegmentMeta>>, StoreError>>,
     /// Set to have it end early, with nothing to publish.
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Alive while its thread may write.
+    writes: std::sync::Weak<()>,
     input_files: Vec<String>,
     /// Tells it from every other merge of this process.
     number: u64,
@@ -556,6 +558,12 @@ impl BackgroundMerge {
     /// Asks it to end early.
     pub(crate) fn stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Something that is there for as long as its thread may write, whoever
+    /// has taken the merge over meanwhile.
+    pub(crate) fn writes(&self) -> std::sync::Weak<()> {
+        std::sync::Weak::clone(&self.writes)
     }
 
     /// Whether its thread is done, so that nothing waits for it.
@@ -2399,6 +2407,8 @@ impl TableStore {
         let options = self.options;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(self.asked_to_yield()));
         let yield_flag = Arc::clone(&stop);
+        let writing = Arc::new(());
+        let writes = Arc::downgrade(&writing);
         let (sender, receiver) = std::sync::mpsc::channel();
         let running = crate::maintenance::UpgradeRunning::start();
         // An upgrade is never behind: it paces itself under statements.
@@ -2435,12 +2445,14 @@ impl TableStore {
                 drop(ticket);
                 drop(running);
                 let _ = sender.send(result);
+                drop(writing);
             })
             .map_err(|error| StoreError::io("spawn segment upgrade thread", error))?;
         self.background = Some(BackgroundMerge {
             worker: Some(worker),
             receiver,
             stop,
+            writes,
             input_files,
             number: BackgroundMerge::next_number(),
             ids: id_base..id_base.saturating_add(RESERVED_SEGMENT_IDS),
@@ -2624,6 +2636,8 @@ impl TableStore {
         let options = self.options;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(self.asked_to_yield()));
         let yield_flag = Arc::clone(&stop);
+        let writing = Arc::new(());
+        let writes = Arc::downgrade(&writing);
         let (sender, receiver) = std::sync::mpsc::channel();
         // Queued here, so the merge's bytes are pending from now; the
         // worker waits its turn among the other tables' merges.
@@ -2660,12 +2674,14 @@ impl TableStore {
                 // Whoever holds the table's writer lock holds this merge:
                 // the lock goes only after this thread.
                 let _ = sender.send(result.map(|outputs| vec![outputs]));
+                drop(writing);
             })
             .map_err(|error| StoreError::io("spawn compaction thread", error))?;
         self.background = Some(BackgroundMerge {
             worker: Some(worker),
             receiver,
             stop,
+            writes,
             input_files,
             number: BackgroundMerge::next_number(),
             ids: id_base..id_base.saturating_add(RESERVED_SEGMENT_IDS),
