@@ -279,7 +279,8 @@ fn call_form(tokens: &[TokenWithSpan], significant: &[usize], at: usize, edits: 
 /// `IN ((SELECT ...), ...)` at the `IN` at `at`: the first member becomes a
 /// `COALESCE` of itself, which has its value and its type. A single
 /// subquery in extra parentheses has no comma after it and stays the
-/// subquery `IN` reads.
+/// subquery `IN` reads, and a row that opens with one, `((SELECT ...), y)`,
+/// is a member the parser reads.
 fn list_opening_with_a_subquery(
     tokens: &[TokenWithSpan],
     significant: &[usize],
@@ -297,12 +298,30 @@ fn list_opening_with_a_subquery(
     if !token(start).is_some_and(|word| is_any_word(word, &["SELECT", "WITH"])) {
         return;
     }
-    let Some(close) = closing(tokens, significant, at + 2) else {
+    let (Some(subquery_end), Some(end)) = (
+        closing(tokens, significant, start - 1),
+        closing(tokens, significant, at + 1),
+    ) else {
         return;
     };
-    if token(close + 1) == Some(&Token::Comma) {
-        edits.before(significant[at + 2], [word_token("COALESCE"), Token::LParen]);
-        edits.after(significant[close], [Token::RParen]);
+    // The first comma after the subquery ends the member, or, inside one of
+    // the parentheses the member opened with, makes it a row.
+    let mut around = start - (at + 3);
+    let mut within = 0_usize;
+    for position in subquery_end + 1..end {
+        match token(position) {
+            Some(Token::LParen) => within += 1,
+            Some(Token::RParen) if within > 0 => within -= 1,
+            Some(Token::RParen) => around = around.saturating_sub(1),
+            Some(Token::Comma) if within == 0 => {
+                if around == 0 {
+                    edits.before(significant[at + 2], [word_token("COALESCE"), Token::LParen]);
+                    edits.after(significant[position - 1], [Token::RParen]);
+                }
+                return;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -654,6 +673,26 @@ mod tests {
                 "SELECT a IN (COALESCE((SELECT 1)), 0)",
             ),
             ("SELECT a IN ((SELECT 1))", "SELECT a IN ((SELECT 1))"),
+            (
+                "SELECT a IN (((SELECT 1) UNION (SELECT 1)), 0)",
+                "SELECT a IN (COALESCE(((SELECT 1) UNION (SELECT 1))), 0)",
+            ),
+            (
+                "SELECT (a, b) IN (((SELECT 1), 2), (3, 4))",
+                "SELECT (a, b) IN (((SELECT 1), 2), (3, 4))",
+            ),
+            (
+                "SELECT (a, b) IN ((((SELECT 1)), f(2, 3)), (3, 4))",
+                "SELECT (a, b) IN ((((SELECT 1)), f(2, 3)), (3, 4))",
+            ),
+            (
+                "SELECT a IN ((SELECT 1) + f(2, 3), 0)",
+                "SELECT a IN (COALESCE((SELECT 1) + f(2, 3)), 0)",
+            ),
+            (
+                "SELECT a IN (((SELECT 1) + f(2, 3)), 0)",
+                "SELECT a IN (COALESCE(((SELECT 1) + f(2, 3))), 0)",
+            ),
             (
                 "SELECT a IN ((SELECT 1) UNION (SELECT 2))",
                 "SELECT a IN ((SELECT 1) UNION (SELECT 2))",

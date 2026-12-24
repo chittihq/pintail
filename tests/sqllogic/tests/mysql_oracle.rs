@@ -6115,7 +6115,11 @@ fn engine_error_cases() -> Vec<OracleCase> {
             "in list opening with a subquery",
             "SELECT id, id IN ((SELECT 1), 3), id NOT IN ((SELECT MAX(id) FROM users), 2), \
                     id IN ((SELECT NULL), 2), id IN ((SELECT 2), (SELECT 3)), \
-                    status IN ((SELECT MIN(status) FROM orders), 'x') \
+                    status IN ((SELECT MIN(status) FROM orders), 'x'), \
+                    id IN ((SELECT 1) + 1, 7), id IN (((SELECT 1)), 2), \
+                    (id, 1) IN (((SELECT 1), 1), (2, 2)), \
+                    (id, 1) NOT IN (((SELECT MIN(id) FROM users), (SELECT 1)), (2, 1)), \
+                    (id, NULL) IN (((SELECT 7), 4), (ASCII('p'), 4), (3, 7)) \
              FROM orders WHERE id IN ((SELECT MIN(p.id) FROM orders p WHERE p.user_id = orders.user_id), \
                                       2, 3) ORDER BY id",
         ),

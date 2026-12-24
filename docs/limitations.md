@@ -148,8 +148,9 @@ stays readable as a list of things to fix.
 - `FORMAT` of a quotient under a minus sign or in an `IF` shows the
   quotient's declared scale: `FORMAT(-(198.82 / 3), 9)` is `-66.273333333`
   in MySQL and `-66.273333000` here.
-- A row subquery that opens an `IN` list, `(1, 2) IN ((SELECT 1, 2), (3, 4))`,
-  is refused.
+- A row subquery as a member of an `IN` list, `(1, 2) IN ((SELECT 1, 2), (3,
+  4))`, is refused, and so is a member that is a UNION in parentheses, `1 IN
+  (((SELECT 1) UNION (SELECT 2)), 3)`.
 - `EXTRACT` of a clock field from text holding a full date alone reads the
   date's midnight: `EXTRACT(MINUTE FROM '2001-01-01')` is 20 in MySQL, which
   reads the text as the TIME `00:20:01`. `MINUTE()` of the same text agrees.
