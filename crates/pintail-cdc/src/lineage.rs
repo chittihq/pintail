@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use mysql_async::{Conn, Row, prelude::Queryable as _};
+use mysql_async::{Conn, Error as MysqlError, Row, prelude::Queryable as _};
 use pintail_meta::{MetaStore, SourceMark};
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,12 @@ pub struct SourceWait {
     /// Whether it holds them back for a semi-synchronous replica, for which
     /// it waits as long as it is set up to.
     pub acknowledging: bool,
+    /// It has not finished committing them, and has them in its log.
+    #[serde(default)]
+    pub committing: bool,
+    /// That it takes long was reported.
+    #[serde(default)]
+    told: bool,
     /// When an operator is asked, unless it gets one before. `None` where it
     /// is waited for without end.
     pub lost_in: Option<Duration>,
@@ -147,6 +153,8 @@ impl SourceWait {
             since: known.map_or(now, |known| known.since),
             missing: 0,
             acknowledging: false,
+            committing: false,
+            told: false,
             lost_in: None,
             doubt: Some(doubt),
             at: at.to_owned(),
@@ -187,6 +195,8 @@ impl SourceWait {
             since: now,
             missing,
             acknowledging,
+            committing: false,
+            told: false,
             lost_in: None,
             doubt: None,
             at: String::new(),
@@ -219,37 +229,58 @@ impl SourceWait {
     }
 }
 
+const SINCE: &str = "%Y-%m-%d %H:%M:%S UTC";
+
+impl SourceWait {
+    /// Says what is waited for, where nobody has to decide anything.
+    fn waits(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the source, server {}, lacks {} transactions this mirror has \
+             applied, so nothing is read from it since {}. ",
+            self.server,
+            self.missing,
+            self.since.format(SINCE)
+        )?;
+        if self.acknowledging {
+            formatter.write_str(
+                "It holds them back until a semi-synchronous replica acknowledges them, and \
+                 replication goes on by itself then. ",
+            )?;
+        } else if self.committing {
+            formatter.write_str(
+                "It has them in its log and has not finished committing them, as when its \
+                 disk stalls, and replication goes on by itself then. ",
+            )?;
+        } else {
+            write!(
+                formatter,
+                "It goes on by itself once the server has them; if it gets none of them \
+                 within {} more, it is for an operator to say what happens. ",
+                in_words(self.lost_in.unwrap_or_default())
+            )?;
+        }
+        if self.committing {
+            return Ok(());
+        }
+        write!(
+            formatter,
+            "To copy everything from this server now, start a forced snapshot that names \
+             {} as the server.",
+            self.server
+        )
+    }
+}
+
 impl std::fmt::Display for SourceWait {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const WRONG_ADDRESS: &str = "If the connection leads to the wrong server, correct it, \
                                      and replication goes on by itself. ";
-        let since = self.since.format("%Y-%m-%d %H:%M:%S UTC");
+        let since = self.since.format(SINCE);
         let (server, missing) = (&self.server, self.missing);
         let here = self.read_from.as_deref().unwrap_or("unknown");
         let Some(doubt) = &self.doubt else {
-            write!(
-                formatter,
-                "the source, server {server}, lacks {missing} transactions this mirror has \
-                 applied, so nothing is read from it since {since}. "
-            )?;
-            if self.acknowledging {
-                formatter.write_str(
-                    "It holds them back until a semi-synchronous replica acknowledges them, and \
-                     replication goes on by itself then. ",
-                )?;
-            } else {
-                write!(
-                    formatter,
-                    "It goes on by itself once the server has them; if it gets none of them \
-                     within {} more, it is for an operator to say what happens. ",
-                    in_words(self.lost_in.unwrap_or_default())
-                )?;
-            }
-            return write!(
-                formatter,
-                "To copy everything from this server now, start a forced snapshot that names \
-                 {server} as the server."
-            );
+            return self.waits(formatter);
         };
         match doubt {
             Doubt::AnotherServer(why) if here == server.as_str() => write!(
@@ -346,6 +377,9 @@ pub(crate) fn lacking(
     }
 }
 
+/// A commit that hangs at the source for longer than this is reported, once.
+const HANGS_FOR_LONG: chrono::Duration = chrono::Duration::minutes(10);
+
 /// Stores `wait`, and tells of it where it is news.
 pub(crate) fn keep(
     metadata: &MetaStore,
@@ -353,13 +387,25 @@ pub(crate) fn keep(
     known: Option<&SourceWait>,
     wait: &SourceWait,
 ) -> Result<(), CdcError> {
+    let mut wait = wait.clone();
+    // It ends by itself, but somebody may have to look at the disk.
+    let long = wait.committing && !wait.told && wait.looked - wait.since >= HANGS_FOR_LONG;
+    wait.told |= long;
+    let wait = &wait;
     let encoded =
         serde_json::to_string(wait).map_err(|error| CdcError::Decode(error.to_string()))?;
     metadata.set_source_wait(database_id, Some(&encoded))?;
     let news = known.is_none_or(|known| {
         known.doubt.is_some() != wait.doubt.is_some() || known.server != wait.server
     });
-    if news && wait.doubt.is_some() {
+    if long {
+        pintail_log::report!(
+            pintail_log::WARN,
+            "cdc.source_commit_hangs",
+            database = database_id;
+            "cdc db={database_id} {wait}"
+        );
+    } else if news && wait.doubt.is_some() {
         // Nothing here goes on before somebody has looked.
         pintail_log::report!(
             pintail_log::ERROR,
@@ -447,6 +493,20 @@ pub(crate) fn beginning_of(
     Ok(stored
         .filter(|stored| stored.proven)
         .and_then(|stored| stored.heads.into_iter().find(|head| head.file == file)))
+}
+
+/// How the log files began that a stream has opened, where that is certain.
+pub(crate) fn heads_read(
+    metadata: &MetaStore,
+    database_id: &str,
+) -> Result<Vec<LogHead>, CdcError> {
+    let stored = metadata
+        .source_mark(SourceMark::LogHeads, database_id)?
+        .and_then(|stored| serde_json::from_str::<LogHeads>(&stored).ok());
+    Ok(stored
+        .filter(|stored| stored.proven)
+        .map(|stored| stored.heads)
+        .unwrap_or_default())
 }
 
 /// Why the log that has `opened` is not the one that had `known`.
@@ -599,6 +659,20 @@ pub(crate) async fn executed_by(connection: &mut Conn) -> Result<MysqlGtidSet, C
         .await?
         .unwrap_or_default();
     MysqlGtidSet::parse(&executed)
+}
+
+/// The transactions that sessions of the server hold: numbered, and not
+/// executed yet.
+pub(crate) async fn owned_by(connection: &mut Conn) -> Result<MysqlGtidSet, CdcError> {
+    match connection
+        .query_first::<String, _>("SELECT @@GLOBAL.gtid_owned")
+        .await
+    {
+        Ok(owned) => Ok(MysqlGtidSet::parse_owned(&owned.unwrap_or_default())),
+        // It says nothing for or against a server that does not tell.
+        Err(MysqlError::Server(_)) => Ok(MysqlGtidSet::default()),
+        Err(error) => Err(CdcError::Mysql(error)),
+    }
 }
 
 /// Whether the server holds commits back until a semi-synchronous replica
@@ -852,6 +926,32 @@ mod tests {
         assert_eq!(doubt, None);
         // A server that was not asked meanwhile says nothing.
         assert_eq!(look(wait, 8, 100_000).0, None);
+    }
+
+    #[test]
+    fn a_commit_that_hangs_is_reported_once_after_a_while() {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        let begun = DateTime::<Utc>::from_timestamp(1_000_000, 0).expect("a time");
+        let mut known: Option<SourceWait> = None;
+        for (minutes, told) in [(0, false), (9, false), (10, true), (11, true), (600, true)] {
+            let now = begun + chrono::Duration::minutes(minutes);
+            let mut wait = SourceWait::go_on(known.take(), "a", 1, true, LOST_AFTER, now);
+            wait.acknowledging = false;
+            wait.committing = true;
+            super::keep(&metadata, "db-1", None, &wait).expect("kept");
+            let kept = SourceWait::of(&metadata, "db-1").expect("read");
+            let kept = kept.expect("a wait");
+            assert_eq!(
+                (kept.told, kept.doubt.is_some()),
+                (told, false),
+                "{minutes}"
+            );
+            let text = kept.to_string();
+            assert!(text.contains("lacks 1 transactions") && text.contains("not finished"));
+            assert!(!text.contains("forced snapshot"), "{text}");
+            known = Some(kept);
+        }
     }
 
     #[test]

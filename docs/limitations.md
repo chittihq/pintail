@@ -1375,8 +1375,8 @@ but may be wrong.
   failover to a replica that had not received them, is waited for: a minute in
   which it gets none of them, or an hour if it is set up to replicate from
   another server. After that replication stops until an operator decides. A
-  server that holds a commit back for a semi-synchronous replica is waited for
-  without end. Nothing is applied meanwhile, no table can be copied or
+  server that holds a commit back for a semi-synchronous replica, or whose
+  commit hangs in the engine, is waited for without end. Nothing is applied meanwhile, no table can be copied or
   reconciled, and the tables answer with the rows they have. The status says so
   in `waiting_for_source`.
 - Replication stops at once when the source is a different server, when the

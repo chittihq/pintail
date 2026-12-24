@@ -17,6 +17,8 @@ const round = (n: number) => `INSERT INTO a_side VALUES(${7000 + n},${n},'round 
   INSERT INTO k_notes VALUES(${n},'round ${n}')`
 
 async function statement(source: Source, sql: string) { await source.root.query({ sql, timeout: 60_000 }) }
+/** The same without the table that only `pair` makes. */
+const plain = (n: number) => round(n).replace(/INSERT INTO k_notes.*/, '')
 async function value(source: Source, sql: string) {
   const [rows] = await source.root.query({ sql, rowsAsArray: true, timeout: 60_000 })
   return String((rows as unknown[][])[0]?.[0])
@@ -1286,7 +1288,7 @@ const balanced = (count: 2 | 3, random: boolean) => async (ctx: Context) => {
       await level(primary, late)
       await until('it streams', async () => (await subject.status()).effective_mode === 'cdc', 90_000)
       wrong.push(...await exact(subject, 'handed-over', 90_000))
-      await subject.sql(round(300).replace(/INSERT INTO k_notes.*/, ''))
+      await subject.sql(plain(300))
       wrong.push(...await exact(subject, 'streamed', 90_000))
       ctx.check('server:a-handover-behind-a-balancer-loses-nothing', !wrong.length, wrong.join(' || '))
       await subject.prove()
@@ -1424,6 +1426,84 @@ async function polledBackAndUp(ctx: Context) {
   } finally { for (const source of [primary, ...replicas]) await source.close() }
 }
 
+/**
+ * The source has a transaction in its log, sends it, and its commit hangs in
+ * the engine, as when a disk stalls. Nothing but its commit is missing. A
+ * semi-synchronous replica that never answers holds a commit at just that
+ * moment; the mirror does not get to know that this is why.
+ */
+async function hang(subject: Subject, source: Source, ctx: Context) {
+  subject.proxy.hidden = ['Rpl_semi_sync_source_wait_sessions', 'Rpl_semi_sync_master_wait_sessions']
+  await statement(source, "INSTALL PLUGIN rpl_semi_sync_source SONAME 'semisync_source.so'; SET GLOBAL rpl_semi_sync_source_timeout=600000; SET GLOBAL rpl_semi_sync_source_enabled=ON")
+  const [[log]] = await source.root.query({ sql: 'SHOW BINARY LOG STATUS', rowsAsArray: true }) as any
+  const writer = await source.connect(subject.schema)
+  writer.on('error', () => {})
+  const commit = writer.query("INSERT INTO a_side VALUES(9100,1,'hangs')").catch(() => {})
+  await until('the mirror has it', async () => (await subject.replicaRows('SELECT COUNT(*) FROM a_side WHERE id=9100'))[0][0] === '1', 30_000)
+  const { faults, message } = await standsStill(subject, 25)
+  const wait = (await subject.status()).replication.waiting_for_source
+  if (wait?.needs_confirmation !== false) faults.push('asks an operator')
+  const told = ctx.reports.filter(report => report.level === 'error').map(report => report.message.slice(0, 200))
+  ctx.check('server:a-commit-that-hangs-is-waited-for', !faults.length && !told.length && /lacks 1 transactions.*not finished committing/.test(message), [...faults, ...told, message].join(' || '))
+  return { commit, writer, file: String(log[0]), position: String(log[1]) }
+}
+
+const hangs = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await promote(replica)
+  await ctx.restart()
+  const copied = await copies(subject)
+  const { commit, writer } = await hang(subject, primary, ctx)
+  await statement(primary, 'SET GLOBAL rpl_semi_sync_source_enabled=OFF')
+  await commit
+  writer.destroy()
+  await subject.sql(round(2))
+  const wrong = await exact(subject, 'committed')
+  const again = await copied()
+  ctx.check('server:it-goes-on-with-the-commit', !again.length && !wrong.length, [...again, ...wrong].join(' || '))
+  await subject.prove()
+})
+
+/** The source is killed while the commit hangs. Its log has the transaction, and it commits that as it starts; or it lost the end of the log, and gives the number to another. */
+const killedInCommit = (lost: boolean) => async (ctx: Context) => {
+  const source = new Source(true)
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.land()
+      await subject.sql(plain(1))
+      const wrong = await exact(subject, 'level')
+      await ctx.restart()
+      const copied = await copies(subject)
+      const { writer, file, position } = await hang(subject, source, ctx)
+      const before = await served(subject)
+      await source.killServer()
+      writer.destroy()
+      if (lost) await docker('run', '--rm', '--volumes-from', source.name, '--entrypoint', 'truncate', 'mysql:8.4', '-s', position, `/var/lib/mysql/${file}`)
+      await source.startServer()
+      await subject.follow(source)
+      const kept = await value(source, `SELECT COUNT(*) FROM ${subject.schema}.a_side WHERE id=9100`)
+      ctx.check('server:the-fixture-is-what-it-says', String(kept) === (lost ? '0' : '1'), `${kept} rows after the crash`)
+      if (lost) {
+        await asks(subject, 90_000)
+        // The number the mirror has goes to another transaction.
+        await subject.sql(plain(2))
+        const { faults, message } = await standsStill(subject, 20)
+        const wait = (await subject.status()).replication.waiting_for_source
+        const early = await copied()
+        ctx.check('server:a-lost-end-of-the-log-is-asked-about', wait?.needs_confirmation === true && /history is not the one it had/.test(message) && !faults.length && !early.length && await served(subject) === before, [...faults, ...early, message].join(' || '))
+        await confirm(subject)
+      } else await subject.sql(plain(2))
+      wrong.push(...await exact(subject, 'after-the-crash', 90_000))
+      const again = lost ? [] : await copied()
+      const asked = ctx.reports.filter(report => report.level === 'error').map(report => report.message.slice(0, 200))
+      ctx.check('server:the-right-rows-after-the-crash', !wrong.length && !again.length && (lost || !asked.length), [...wrong, ...again, ...lost ? [] : asked].join(' || '))
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -1432,6 +1512,9 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-wait-ended', area: 'operator', promise, run: ended },
   { slug: 'server-wait-polled', area: 'operator', promise, run: polled },
   { slug: 'server-commit-held-back', area: 'operator', long: true, promise, run: held },
+  { slug: 'server-commit-hangs', area: 'operator', long: true, collectReports: true, promise, run: hangs },
+  { slug: 'server-killed-in-a-commit', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit(false) },
+  { slug: 'server-killed-and-log-cut', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit(true) },
   { slug: 'server-different', area: 'operator', long: true, promise, run: ctx => different(ctx, 'rows') },
   { slug: 'server-different-no-tables', area: 'operator', long: true, promise, run: ctx => different(ctx, 'no-tables') },
   { slug: 'server-different-no-database', area: 'operator', promise, run: ctx => different(ctx, 'no-database') },

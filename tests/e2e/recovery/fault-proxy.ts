@@ -23,6 +23,8 @@ export class FaultProxy {
   streamGate?: Promise<void>
   /** Streams that wait at the gate, or did. */
   heldStreams = 0
+  /** Names that statements ask the server for and it is made not to know, as where it does not tell. */
+  hidden: string[] = []
   /** While set, each new connection goes to the next of these, as behind a balancer. */
   among: { host: string; port: number }[] = []
   /** To any of them, instead of by turns. */
@@ -66,6 +68,7 @@ export class FaultProxy {
             }
           }
           if (sql !== undefined) {
+            for (const name of this.hidden) if (packet.includes(name)) packet.write('x'.repeat(name.length), packet.indexOf(name))
             const verdict = this.onExecute(sql)
             if (verdict === 'cut') { this.cut(); return }
             if (verdict !== 'forward') await verdict

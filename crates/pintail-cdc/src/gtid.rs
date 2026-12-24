@@ -48,6 +48,41 @@ impl MysqlGtidSet {
         Ok(set)
     }
 
+    /// The set in what a server says its sessions hold: `uuid:13#25:12#23`,
+    /// each number with the session's, and the next UUID - of a tag, or of
+    /// another server - right behind that with nothing in between.
+    pub(crate) fn parse_owned(value: &str) -> Self {
+        const UUID: usize = 36;
+        let mut set = Self::default();
+        let mut uuid = String::new();
+        let mut key = String::new();
+        for part in value.split([':', ',']).map(str::trim) {
+            let begins = part.len().checked_sub(UUID).filter(|at| {
+                part.get(*at..).is_some_and(|name| {
+                    name.bytes().enumerate().all(|(at, byte)| match at {
+                        8 | 13 | 18 | 23 => byte == b'-',
+                        _ => byte.is_ascii_hexdigit(),
+                    })
+                })
+            });
+            let held = &part[..begins.unwrap_or(part.len())];
+            if let Some((number, _)) = held.split_once('#') {
+                if let Ok(number) = number.parse::<u64>()
+                    && !key.is_empty()
+                {
+                    set.insert_interval(&key, number, number);
+                }
+            } else if !held.is_empty() && !uuid.is_empty() {
+                key = format!("{uuid}:{held}");
+            }
+            if let Some(at) = begins {
+                part[at..].clone_into(&mut uuid);
+                key.clone_from(&uuid);
+            }
+        }
+        set
+    }
+
     pub(crate) fn add_event(
         &mut self,
         sid: [u8; 16],
@@ -286,6 +321,25 @@ pub(crate) fn format_uuid(bytes: [u8; 16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::MysqlGtidSet;
+
+    #[test]
+    fn reads_what_the_sessions_of_a_server_hold() {
+        const A: &str = "9e6f705a-ff8d-11f1-af92-769d7a552d1a";
+        const B: &str = "8c520edc-ff8d-11f1-93fa-c68cebd6484b";
+        for (said, set) in [
+            (String::new(), String::new()),
+            (format!("{A}:9#17"), format!("{A}:9")),
+            (
+                format!("{A}:13#25:12#23:11#24:10#22:9#17{A}:tag1:1#30{B}:4#5"),
+                format!("{A}:9-13:tag1:1,{B}:4"),
+            ),
+            (format!("{A}:9#17,{B}:4#5"), format!("{A}:9,{B}:4")),
+        ] {
+            let expected = MysqlGtidSet::parse(&set).expect("a set");
+            assert_eq!(MysqlGtidSet::parse_owned(&said), expected, "{said}");
+        }
+        assert!(MysqlGtidSet::parse_owned("something: else#").is_empty());
+    }
 
     #[test]
     fn parses_merges_and_encodes_mysql_gtid_sets() {

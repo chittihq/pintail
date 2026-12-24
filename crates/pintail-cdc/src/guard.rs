@@ -31,8 +31,8 @@ use crate::{
     gtid::MysqlGtidSet,
     lineage::{
         Doubt, LOST_AFTER, LOST_BY_A_REPLICA_AFTER, LogHead, SourceWait, Upstream,
-        another_beginning, beginning_of, executed_by, keep, lacking, upstream,
-        waits_for_acknowledgement, without_effect,
+        another_beginning, beginning_of, executed_by, heads_read, keep, lacking, owned_by,
+        upstream, waits_for_acknowledgement, without_effect,
     },
     server_identity,
 };
@@ -81,6 +81,10 @@ pub(crate) struct Known {
     /// How the file of a place by file and offset began, where a stream has
     /// read it often enough to be certain.
     begun: Option<LogHead>,
+    /// Where in a log a place by transactions was reached, and how the files
+    /// began that were read by them.
+    reached: Option<(String, u64)>,
+    heads: Vec<LogHead>,
     /// The place as text, which a wait is of.
     at: String,
     without_effect: Option<MysqlGtidSet>,
@@ -96,6 +100,9 @@ impl Known {
         let at = checkpoint
             .as_ref()
             .map_or_else(String::new, |checkpoint| format!("{checkpoint:?}"));
+        let reached = checkpoint
+            .as_ref()
+            .and_then(|checkpoint| Some((checkpoint.binlog_file.clone()?, checkpoint.binlog_pos?)));
         let place = match checkpoint {
             None => Place::Nowhere,
             Some(checkpoint) if checkpoint.kind == "polling" => Place::Nowhere,
@@ -137,6 +144,8 @@ impl Known {
             copied_from: metadata.source_mark(SourceMark::CopiedFrom, database_id)?,
             place,
             begun,
+            reached,
+            heads: heads_read(metadata, database_id)?,
             also: polled.also,
             any_host: polled.any_host,
             seen,
@@ -208,10 +217,15 @@ impl Known {
         let (Some(applied), Some(executed)) = (self.needed(), &said.executed) else {
             return before;
         };
-        if said.acknowledging {
+        if said.log == Some(true) {
+            // Whatever it lacked is in its log, as it was read from there.
+            return MysqlGtidSet::default();
+        }
+        let own = applied.minus(executed).numbered_by(said.name(), true);
+        if said.acknowledging && said.log.is_none() || said.commits(&own) {
             return before;
         }
-        before.and(&applied.minus(executed).numbered_by(said.name(), true))
+        before.and(&own)
     }
 
     /// Where what is here came from, as far as is known. A release before
@@ -230,8 +244,13 @@ pub(crate) struct Said {
     pub(crate) server: SourceServer,
     /// The transactions it has executed, where they have names.
     executed: Option<MysqlGtidSet>,
+    /// Those it has numbered and not finished committing.
+    owned: MysqlGtidSet,
     /// Whether it holds commits back for a semi-synchronous replica.
     acknowledging: bool,
+    /// Whether its log is the one this mirror has read, up to where that
+    /// stands. `None` where it cannot tell, or was not asked.
+    log: Option<bool>,
     /// What it says of a log of another server's that it applies.
     upstream: Upstream,
     /// Its log files and their sizes, where the place is one of them.
@@ -246,6 +265,14 @@ pub(crate) struct Said {
 impl Said {
     fn name(&self) -> &str {
         self.server.called.as_deref().unwrap_or("unknown")
+    }
+
+    /// Whether the transactions `own`, which it numbered itself and lacks, are
+    /// ones it has not finished committing. It sends a transaction once that
+    /// is in its log, and a disk that stalls can keep it there for long.
+    fn commits(&self, own: &MysqlGtidSet) -> bool {
+        self.log
+            .unwrap_or_else(|| own.minus(&self.owned).is_empty())
     }
 }
 
@@ -316,7 +343,9 @@ pub(crate) fn decide(known: &Known, said: &Said, purpose: Purpose, now: DateTime
         let own = known.own_lacked(said);
         wait.own = if own.is_empty() {
             let before = known.wait.as_ref().filter(|wait| wait.at == known.at);
-            before.and_then(|wait| wait.own.clone())
+            before
+                .and_then(|wait| wait.own.clone())
+                .filter(|(of, _)| of != said.name() || said.log != Some(true))
         } else {
             Some((said.name().to_owned(), own.to_string()))
         };
@@ -411,16 +440,20 @@ fn transactions(
     let executed = said.executed.as_ref().unwrap_or(&nothing);
     let lacks = known.lacks(said);
     let own = lacks.numbered_by(said.name(), true);
-    let acknowledging = said.acknowledging && own.len() == lacks.len();
+    let own_alone = own.len() == lacks.len();
+    let acknowledging = said.acknowledging && own_alone && said.log != Some(false);
+    let commits = said.commits(&own);
     // It cannot get back by itself what it numbered itself. It gives the
     // numbers out again, and each of them would look like one that arrived.
+    // Only where its log still has them it has not lost them.
     // A primary that was replaced gets them back as a replica, from the one
     // that took its place, and says which it got from there.
     let arrived = known.own_lacked_before(said.name()).minus(&own);
     let nothing = MysqlGtidSet::default();
     let received = said.upstream.received.as_ref();
     let anew = arrived.minus(received.unwrap_or(&nothing));
-    if !anew.is_empty() || !own.is_empty() && !acknowledging && received.is_none() {
+    let given_out_again = !anew.is_empty() && said.log != Some(true);
+    if given_out_again || !own.is_empty() && !acknowledging && !commits && received.is_none() {
         return Err(Unfit::Doubt(Doubt::StartedOver(format!(
             "it lacks, or lacked, {} of the transactions it had numbered itself, and gives their \
              numbers to others by now",
@@ -456,10 +489,12 @@ fn transactions(
         before,
         said.name(),
         lacks.len(),
-        acknowledging,
+        acknowledging || commits && own_alone,
         patience,
         now,
     );
+    wait.committing = commits && own_alone && !acknowledging;
+    wait.acknowledging = acknowledging;
     wait.read_from = known.read_from();
     wait.at.clone_from(&known.at);
     Err(Unfit::Wait(Box::new(wait)))
@@ -618,6 +653,53 @@ async fn open_log(
     Ok(opened)
 }
 
+/// Whether the log of the server on `connection` is the one that was read, as
+/// far as this mirror has come: the file it stands in began when it did, and
+/// reaches as far. One that was started over has another file of that name, or
+/// none, and one that lost its end in a crash a shorter one.
+async fn still_has(
+    connection: &Conn,
+    known: &Known,
+    server: &SourceServer,
+) -> Result<Option<bool>, CdcError> {
+    let Some((file, position)) = &known.reached else {
+        return Ok(None);
+    };
+    // The place is one in the log of the server that was read last.
+    if server.name.is_none() || known.server != server.called {
+        return Ok(None);
+    }
+    let read = known.heads.iter().find(|head| {
+        head.tells() && head.file.eq_ignore_ascii_case(file) && head.sent_by == server.name
+    });
+    let Some(read) = read else {
+        return Ok(None);
+    };
+    match open_log(connection, server, file, *position).await {
+        Ok(opened) => Ok(speaks_for(read, &opened)),
+        // An account that may not read it here is told nothing.
+        Err(CdcError::Mysql(MysqlError::Server(_))) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the file that was `read` is the one a server `opened` at the place
+/// of this mirror. A refusal counts only where it is one of the place.
+fn speaks_for(read: &LogHead, opened: &Opened) -> Option<bool> {
+    if let Some(head) = opened.head.as_ref().filter(|head| head.tells())
+        && !head.is(read)
+    {
+        return Some(false);
+    }
+    match &opened.refused {
+        None => opened.head.as_ref().map(|_| true),
+        Some(why) => ["> file size", "Could not find first log"]
+            .iter()
+            .any(|gone| why.contains(gone))
+            .then_some(false),
+    }
+}
+
 /// Asks the server on `connection`, and says what follows from the answer.
 ///
 /// # Errors
@@ -646,6 +728,8 @@ pub(crate) async fn ask(
             let applied = known.needed().unwrap_or(&nothing);
             let mut looks = 0;
             loop {
+                // First, or one whose commit ends in between is in neither.
+                said.owned = owned_by(connection).await?;
                 let executed = executed_by(connection).await?;
                 said.executed = Some(executed);
                 let lacks = known.lacks(&said);
@@ -674,6 +758,10 @@ pub(crate) async fn ask(
                     break;
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let own = known.lacks(&said).numbered_by(said.name(), true);
+            if !own.is_empty() || !known.own_lacked_before(said.name()).is_empty() {
+                said.log = Box::pin(still_has(connection, known, &said.server)).await?;
             }
             if polled && said.upstream.received.is_none() {
                 said.upstream = upstream(connection).await?;
@@ -1177,6 +1265,8 @@ mod tests {
             any_host: None,
             polled: false,
             begun: None,
+            reached: None,
+            heads: Vec::new(),
             at: "here".to_owned(),
             without_effect: None,
             wait: None,
@@ -1267,6 +1357,51 @@ mod tests {
             answer(&mut mirror, &late(1000), Purpose::Stream, 99),
             "passes"
         );
+        // The commit hangs, and the log or the server itself says so: a wait
+        // without an end, that ends with the commit.
+        for (log, owned) in [(Some(true), ""), (None, "1000"), (Some(true), "1000")] {
+            let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
+            let mut late = said(A, &format!("{A}:1-999"));
+            late.log = log;
+            if !owned.is_empty() {
+                late.owned = MysqlGtidSet::parse(&format!("{A}:{owned}")).expect("a set");
+            }
+            for at in [0, 60, 7200] {
+                for purpose in [Purpose::Stream, Purpose::Tables] {
+                    assert_eq!(answer(&mut mirror, &late, purpose, at), "waits");
+                }
+            }
+            let done = said(A, &format!("{A}:1-1000"));
+            assert_eq!(answer(&mut mirror, &done, Purpose::Stream, 9000), "passes");
+        }
+        // The same took a doubt before the log was asked. That ends as well.
+        let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
+        let mut now = said(A, &format!("{A}:1-999"));
+        assert_eq!(
+            answer(&mut mirror, &now, Purpose::Stream, 0),
+            "started over"
+        );
+        now.log = Some(true);
+        assert_eq!(answer(&mut mirror, &now, Purpose::Stream, 5), "waits");
+        let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
+        now.log = None;
+        answer(&mut mirror, &now, Purpose::Stream, 0);
+        let mut done = said(A, &format!("{A}:1-1000"));
+        done.log = Some(true);
+        assert_eq!(answer(&mut mirror, &done, Purpose::Stream, 9), "passes");
+        // A log that was started over, or is shorter, says what it is, though
+        // the number is given out again in this very moment.
+        let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
+        let mut again = said(A, &format!("{A}:1-999"));
+        again.log = Some(false);
+        again.owned = MysqlGtidSet::parse(&format!("{A}:1000")).expect("a set");
+        for acknowledging in [false, true] {
+            again.acknowledging = acknowledging;
+            assert_eq!(
+                answer(&mut mirror, &again, Purpose::Stream, 0),
+                "started over"
+            );
+        }
         // Held back for a replica's acknowledgement, they are only late.
         let mut mirror = known(Some(A), after(&format!("{A}:1-1000")));
         let mut held = said(A, &format!("{A}:1-999"));
@@ -1278,6 +1413,33 @@ mod tests {
         Upstream {
             set_up: true,
             received: Some(MysqlGtidSet::parse(received).expect("a set")),
+        }
+    }
+
+    #[test]
+    fn a_log_that_is_not_shown_says_nothing_against_a_server() {
+        let head = |begun| LogHead {
+            file: "log.000002".to_owned(),
+            begun,
+            server: 1,
+            sent_by: Some(A.to_owned()),
+        };
+        let opened = |begun: Option<u32>, refused: Option<&str>| Opened {
+            head: begun.map(head),
+            refused: refused.map(str::to_owned),
+        };
+        let longer = "Client requested source to start replication from position > file size";
+        let gone = "Could not find first log file name in binary log index file";
+        for (opened, expected) in [
+            (opened(Some(7), None), Some(true)),
+            (opened(Some(8), None), Some(false)),
+            (opened(None, Some(longer)), Some(false)),
+            (opened(None, Some(gone)), Some(false)),
+            (opened(None, Some("Could not open log file")), None),
+            (opened(Some(7), Some("log event entry exceeded")), None),
+            (opened(None, None), None),
+        ] {
+            assert_eq!(speaks_for(&head(7), &opened), expected, "{opened:?}");
         }
     }
 
