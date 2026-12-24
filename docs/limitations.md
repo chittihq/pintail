@@ -426,10 +426,7 @@ stays readable as a list of things to fix.
   follows that only where a clock can follow the date:
   `CAST('01:02:03    ' AS TIME)` is `00:00:00` in MySQL and `01:02:03`
   here, and `EXTRACT(HOUR FROM '100000:02:03 ')` is NULL there and 838
-  here. A date written out in full and read for its clock
-  (`EXTRACT(MINUTE FROM '2001-01-01')`) is midnight here, where MySQL
-  reads untyped text of that length as the TIME `00:20:01`.
-  `EXTRACT(DAY FROM 0.9)` is NULL here and 0 in MySQL.
+  here. `EXTRACT(DAY FROM 0.9)` is NULL here and 0 in MySQL.
 - An interval of seconds written with more than six fractional digits
   (`INTERVAL 0.9999999 SECOND`) rounds its seventh digit here; MySQL cuts
   it, so the result there ends in `.999999` and here is the next second.
@@ -787,12 +784,13 @@ stays readable as a list of things to fix.
   guarantee. The same degraded start applies when a source table stays in use
   (a `LOCK TABLES` holder or a long query) for the two seconds a copy waits
   before taking the lock.
-- A source changed between resume attempts can leave a mixed-time snapshot
-  until the mandatory post-snapshot CDC catch-up replays the overlap. On
-  binlog-disabled sources, polling and reconciliation own that convergence.
-- PK-less tables use a single-stream `LIMIT`/`OFFSET` scan and generated
-  append-row IDs. Source changes between attempts can shift offsets; polling
-  reconciliation is required because there is no stable source identity.
+- When a copy of the whole database ends in an error, the tables it had
+  finished stay as of that copy and the others are copied later. The tables
+  are of different moments until the stream has caught up, or, under polling,
+  until each has been polled.
+- A table without a key is copied over one connection in `LIMIT`/`OFFSET`
+  pages. The source reads the rows before each page again, so the cost of a
+  large one grows with the square of its pages.
 - PTSEG v1 uses existing physical carriers: narrow integers use 64-bit values,
   `Float32` uses the 64-bit float carrier, and decimal/temporal/JSON values use
   canonical UTF-8.
@@ -831,9 +829,6 @@ stays readable as a list of things to fix.
 - `ABS` of a DATETIME with fraction digits keeps them exactly
   (`20010101102030.999`). MySQL computes it through a DOUBLE and can answer
   the value rounded in its last fraction digits (`20010101102031.000`).
-- Negative zero and zero in a DOUBLE or FLOAT column form two groups under
-  `GROUP BY`, `DISTINCT` and `COUNT(DISTINCT ...)`; MySQL groups them as one
-  value.
 
 ## CDC engine
 
@@ -930,12 +925,13 @@ stays readable as a list of things to fix.
   until scheduled reconciliation; a secondary-UNIQUE collision can trigger
   earlier targeted repair.
 - Count/MAX tokens are diagnostic only, so Pintail still performs an inclusive
-  cursor-boundary read, aggregate-chunk comparison, or append-generation check
-  when the token is unchanged — at the cost of source-side check queries on
-  every scheduled sync.
-- Cursor reconciliation materializes the full projected source rows and current
-  replica rows in memory. Large cursor tables therefore need memory proportional
-  to their row data during a full reconciliation.
+  cursor-boundary read, an aggregate-chunk comparison, or a read of the whole
+  table where it has no key, when the token is unchanged — at the cost of
+  source-side check queries on every scheduled sync.
+- Every poll of a table with a key holds all of the table's rows here in
+  memory. A full comparison of one with a cursor holds the rows it reads from
+  the source beside them. Large polled tables therefore need memory
+  proportional to their row data.
 - After an upgrade from 0.1.8-rc5 or older each polled table of a source
   whose own time zone is not UTC, or whose character set is not utf8mb4, is
   compared in full once. A table whose key has a text or other non-integer,
@@ -995,9 +991,8 @@ stays readable as a list of things to fix.
   cycle, and the database can read as caught up until then. After a full
   comparison a table found changing in the pass that follows is not counted
   as current; one that changes behind the page read by that pass can be.
-- Source-key reconciliation materializes the full source and replica keysets in
-  memory, so very large tables need memory proportional to their key inventory
-  until a bloom-assisted or partitioned anti-join is implemented.
+- A full comparison under polling also holds every key the source has in memory,
+  to find the rows that were deleted there.
 - A cascading foreign key that references a parent Pintail does not
   replicate, a parent without a primary key, or a unique key that is not
   the parent's primary key sends its child table through the full compare:
@@ -1062,9 +1057,9 @@ stays readable as a list of things to fix.
 - Cursor-less keyed checksums can re-dump adjacent chunks when inserts or
   deletes shift chunk boundaries; correctness holds, but repair work can exceed
   the number of rows that changed.
-- Tables without a stable source key use append-generation replacement, so
-  individual UPDATE or DELETE identities and intermediate history are
-  unknowable.
+- A polled table without a key is compared by the values of its rows. Which row
+  an UPDATE or a DELETE at the source changed is not known: a changed row is
+  one row removed and another one added.
 - The secondary-UNIQUE read policy (polling databases, and CDC tables
   flagged for periodic reconciliation) holds a table's whole projected scan
   in memory, bounded by the query memory ceiling, to find the collisions it
@@ -1231,9 +1226,6 @@ stays readable as a list of things to fix.
   database, but their result metadata is that of the name itself: `NOT
   NULL` and as long as the name, where MySQL reports a nullable column as
   long as the longest name it allows.
-- An aggregate in a subquery that reads no table, `(SELECT COUNT(*))`, is
-  refused as an invalid use of a group function.
-
 - `caching_sha2_password` serves both the fast-auth exchange and the
   full-authentication fallback (RSA key exchange toward a per-process
   keypair, or cleartext from a client that trusts its transport), validated
@@ -1389,7 +1381,7 @@ but may be wrong.
   in `waiting_for_source`.
 - Replication stops at once when the source is a different server, when the
   history of its transactions or its log was started over, or when the mirror
-  would have to copy from a database that has no tables. A forced snapshot
+  would have to copy from or poll a database that has no tables. A forced snapshot
   that names the server the status shows (`{"force": true, "server": "..."}`)
   copies everything from it. An empty database is taken over by a reset alone.
 - Without GTIDs a server is known by its UUID, or, where it has none, as every
@@ -1433,6 +1425,8 @@ but may be wrong.
 - A mirror that was last run by a release before 0.1.9, or restored from a
   backup made by one, has no record of its server. By file and offset, or while
   it is polled, the first server that answers is taken for the one.
+- A source that does not say within half a minute which server it is counts as
+  one that cannot be reached: no copy, comparison or polling cycle begins.
 - By file and offset, releases before 0.1.9 could lose rows after the source
   had restarted. An upgrade does not bring them back: a forced snapshot does.
 - Transactions of a replica that is read for a while count as the mirror's
@@ -1444,12 +1438,14 @@ but may be wrong.
   signed by a private authority needs `verify_ca=false`, which also turns off
   the host name check.
 
-- Every connection to a source is set to UTC and utf8mb4 and asked once whether
-  it is. A proxy that keeps those settings for a new connection and loses them
-  when a pooled one is reset is not noticed: TIMESTAMP values are then read in
-  the server's own time zone, and characters its default set lacks as `?`. One
-  that ignores the settings from the start is refused, with an error that
-  says what it answers instead.
+- Every connection to a source is set to UTC and utf8mb4, `sql_mode` without
+  `PAD_CHAR_TO_FULL_LENGTH` and no limit on how long a statement runs, and
+  asked once for the first three. A proxy that keeps those settings for a new
+  connection and loses them when a pooled one is reset is not noticed:
+  TIMESTAMP values are then read in the server's own time zone, characters its
+  default set lacks as `?`, and a virtual column over a `CHAR` with the
+  padding. One that ignores the settings from the start is refused, with an
+  error that says what it answers instead.
 
 - A database with tables polled by a cursor reports `caught_up` only right
   after a reconciliation. Between two of them a deleted row can still be
