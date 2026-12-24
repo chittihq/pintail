@@ -61,6 +61,10 @@ pub struct SourceWait {
     /// The log told this to a stream that had opened it.
     #[serde(default)]
     pub(crate) by_log: bool,
+    /// Another server that is known answers at the address as well, and a
+    /// polled database goes on with that one meanwhile.
+    #[serde(default)]
+    pub aside: bool,
     /// When it was last asked.
     looked: DateTime<Utc>,
     /// How long it has got none of them, as far as it was asked.
@@ -130,11 +134,17 @@ impl SourceWait {
             doubt: Some(doubt),
             at: at.to_owned(),
             by_log: false,
+            aside: false,
             looked: now,
             waited: Duration::ZERO,
             fewest: u64::MAX,
             own: None,
         }
+    }
+
+    /// Whether it is of a server that answered not long before `now`.
+    pub(crate) fn is_recent(&self, now: DateTime<Utc>) -> bool {
+        now - self.looked < chrono::Duration::minutes(10)
     }
 
     /// The server was asked again, and nothing about it is new.
@@ -162,6 +172,7 @@ impl SourceWait {
             doubt: None,
             at: String::new(),
             by_log: false,
+            aside: false,
             looked: now,
             waited: Duration::ZERO,
             fewest: missing,
@@ -178,6 +189,7 @@ impl SourceWait {
         wait.missing = missing;
         wait.acknowledging = acknowledging;
         wait.by_log = false;
+        wait.aside = false;
         wait.looked = now;
         wait.lost_in = (!acknowledging).then(|| patience.saturating_sub(wait.waited));
         // Its time is over. What it lacks is gone, or it is the wrong one.
@@ -250,6 +262,12 @@ impl std::fmt::Display for SourceWait {
             "Nothing is read from it since {since}, and nothing here is replaced: queries are \
              answered from the rows this mirror has. "
         )?;
+        if self.aside {
+            formatter.write_str(
+                "Another server that is known answers at this address as well, and polling goes on \
+                 with that one. ",
+            )?;
+        }
         match doubt {
             Doubt::StartedOver(_) => write!(
                 formatter,

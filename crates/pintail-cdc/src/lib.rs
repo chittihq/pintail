@@ -5578,7 +5578,7 @@ async fn open_stream(
     } else {
         None
     };
-    let source = guard::bound(connection.opts(), said.server.called.clone());
+    let source = guard::bound(connection.opts(), said.server.called.clone(), &[]);
     let request = position.request(server_id, blocking)?;
     let stream = connection
         .get_binlog_stream(request)

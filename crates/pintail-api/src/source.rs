@@ -22,6 +22,17 @@ use crate::{
 /// says nothing would hold the job, or the request of an operator, for good.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
+/// What a failure of a source means. A connection to a server that did not
+/// pass is refused by a statement whose own error says nothing of that.
+pub(crate) fn in_words(error: String) -> String {
+    if !error.contains("Subquery returns more than 1 row") {
+        return error;
+    }
+    "another server answered at the source's address than the one this began with. Nothing was \
+     taken from it: it is asked first which server it is"
+        .to_owned()
+}
+
 /// Why a job has no source to read.
 pub(crate) enum NoSource {
     /// It could not be asked.

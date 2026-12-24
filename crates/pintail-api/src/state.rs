@@ -1023,6 +1023,7 @@ impl ApiState {
     ) -> Result<(), ApiError> {
         match pintail_cdc::SourceWait::of(&self.metadata()?, database_id)
             .map_err(ApiError::internal)?
+            .filter(|wait| !wait.aside)
         {
             Some(wait) => Err(ApiError::conflict(format!(
                 "{operation} has to wait: {wait}"

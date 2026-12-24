@@ -34,7 +34,7 @@ pub use control::{
     InviteRecord, NewApiKey, NewAuditEvent, NewInvite, SyncRunRecord, TableRecord, UserRecord,
     WorkspaceMemberRecord, WorkspaceRecord,
 };
-pub use fences::{CopyMark, SPELLINGS_REASON, SnapshotFence, SourceMark};
+pub use fences::{CopyMark, PolledSource, SPELLINGS_REASON, SnapshotFence, SourceMark};
 pub use maintenance::AgePrune;
 
 const CURRENT_SCHEMA_VERSION: u32 = 26;
@@ -3516,7 +3516,7 @@ impl MetaStore {
         fences::remove_all(&transaction, database_id)?;
         self.set_source_wait(database_id, None)?;
         if let Some(server) = server {
-            self.set_source_server(database_id, server)?;
+            fences::copied_from(self, database_id, server)?;
         }
         transaction
             .execute(

@@ -1532,6 +1532,8 @@ impl MetaStore {
         for key in [
             crate::fences::source_server_key(id),
             crate::fences::source_wait_key(id),
+            crate::fences::source_also_key(id),
+            crate::fences::source_seen_key(id),
         ] {
             transaction
                 .execute("DELETE FROM settings WHERE key = ?1", [&key])

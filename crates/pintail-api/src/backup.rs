@@ -18,7 +18,7 @@ use pintail_backup::{
     create_backup_checked, load_manifest, restore_backup, validate_prefix,
 };
 use pintail_meta::{
-    BackupConfigRecord, BackupRecord, NewBackup, NewBackupConfig, RestoredCheckpoint,
+    BackupConfigRecord, BackupRecord, NewBackup, NewBackupConfig, PolledSource, RestoredCheckpoint,
     RestoredDatabase, RestoredSchemaVersion, RestoredTable, SourceMark, TableRecord,
 };
 use pintail_probe::ProbeReport;
@@ -142,6 +142,12 @@ struct ControlPlane {
     /// its log files began among it, by which a server without a UUID is known.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     source_marks: BTreeMap<String, String>,
+    /// The other servers a polled database is known to be the same on, and
+    /// the transactions seen there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_also: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_seen: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -923,6 +929,9 @@ fn control_plane(
             schema_history,
         });
     }
+    let polled = metadata
+        .polled_source(&database.id)
+        .map_err(ApiError::internal)?;
     let mut source_marks = BTreeMap::new();
     for mark in SourceMark::ALL {
         if let Some(value) = metadata
@@ -956,6 +965,8 @@ fn control_plane(
             .source_server(&database.id)
             .map_err(ApiError::internal)?,
         source_marks,
+        source_also: polled.also,
+        source_seen: polled.seen,
     })
 }
 
@@ -1016,6 +1027,11 @@ fn register_restore(
     if let Some(server) = &control.source_server {
         metadata.set_source_server(database_id, server)?;
     }
+    let polled = PolledSource {
+        also: control.source_also.clone(),
+        seen: control.source_seen.clone(),
+    };
+    metadata.set_polled_source(database_id, &polled)?;
     for mark in SourceMark::ALL {
         if let Some(value) = control.source_marks.get(mark.name()) {
             metadata.set_source_mark(mark, database_id, Some(value))?;
@@ -1373,6 +1389,10 @@ mod segment_check_tests {
         metadata
             .create_workspace("workspace", "stock", "stock", "2026-12-24T00:00:00Z")
             .expect("a workspace");
+        let several = PolledSource {
+            also: vec!["mariadb-1:3306/2".to_owned(), "mariadb-2:3306/3".to_owned()],
+            seen: Some("0-1-5".to_owned()),
+        };
         for server in [None, Some("mariadb-0:3306/1")] {
             if let Some(server) = server {
                 metadata
@@ -1388,6 +1408,9 @@ mod segment_check_tests {
                         "2026-12-24T00:00:00Z",
                     )
                     .expect("a position");
+                metadata
+                    .set_polled_source(DATABASE, &several)
+                    .expect("the others");
                 for mark in SourceMark::ALL {
                     metadata
                         .set_source_mark(mark, DATABASE, Some(mark.name()))
@@ -1414,6 +1437,9 @@ mod segment_check_tests {
             .expect("restored");
             let of = metadata.source_server(&restored).expect("read");
             assert_eq!(of.as_deref(), server);
+            let polled = metadata.polled_source(&restored).expect("read");
+            let expected = server.map(|_| several.clone()).unwrap_or_default();
+            assert_eq!(polled, expected);
             for mark in SourceMark::ALL {
                 let kept = metadata.source_mark(mark, &restored).expect("read");
                 assert_eq!(kept.as_deref(), server.map(|_| mark.name()));

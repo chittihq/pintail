@@ -23,9 +23,13 @@ export class FaultProxy {
   streamGate?: Promise<void>
   /** Streams that wait at the gate, or did. */
   heldStreams = 0
+  /** While set, each new connection goes to the next of these, as behind a balancer. */
+  among: { host: string; port: number }[] = []
+  private turn = 0
   private server = createServer(client => {
     if (this.blocked) { client.destroy(); return }
-    const upstream = createConnection({ host: this.host, port: this.port })
+    const { host, port } = this.among.length ? this.among[this.turn++ % this.among.length] : this
+    const upstream = createConnection({ host, port })
     this.sockets.add(client); this.sockets.add(upstream)
     let paced = false
     const dispose = () => { client.destroy(); upstream.destroy(); this.sockets.delete(client); this.sockets.delete(upstream) }

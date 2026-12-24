@@ -105,6 +105,50 @@ pub(crate) fn source_server_key(database_id: &str) -> String {
     format!("cdc.source_server.{database_id}")
 }
 
+/// What is known of the servers a polled database is read from. Without a
+/// place in a log there is no other evidence, and an address can lead to
+/// several with the same data. It counts for polling alone.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PolledSource {
+    /// The servers known to have the same data, beside the one the database
+    /// is of ([`MetaStore::source_server`]).
+    pub also: Vec<String>,
+    /// The transactions that any of them had executed when it was polled.
+    ///
+    /// All of them together, and never fewer than before: a server that lags
+    /// says nothing of what others had. Those a replica numbered itself are
+    /// left out, as no other server has them. One that is on a single server
+    /// all the same stays: a new server then lacks it and is asked about once,
+    /// and the known ones are not judged by it.
+    pub seen: Option<String>,
+}
+
+pub(crate) fn source_also_key(database_id: &str) -> String {
+    format!("cdc.source_also.{database_id}")
+}
+
+pub(crate) fn source_seen_key(database_id: &str) -> String {
+    format!("cdc.source_seen.{database_id}")
+}
+
+/// A copy of everything begins from `server`. What was seen before is not
+/// what will be here, and the others are known still if this one was.
+pub(crate) fn copied_from(metadata: &MetaStore, database_id: &str, server: &str) -> Result<()> {
+    let before = metadata.source_server(database_id)?;
+    let mut polled = metadata.polled_source(database_id)?;
+    if before.as_deref() != Some(server) {
+        if polled.also.iter().any(|name| name == server) {
+            polled.also.retain(|name| name != server);
+            polled.also.extend(before);
+        } else {
+            polled.also.clear();
+        }
+    }
+    polled.seen = None;
+    metadata.set_polled_source(database_id, &polled)?;
+    metadata.set_source_server(database_id, server)
+}
+
 /// Why nothing is taken from the server that answers.
 pub(crate) fn source_wait_key(database_id: &str) -> String {
     format!("cdc.source_wait.{database_id}")
@@ -400,6 +444,42 @@ impl MetaStore {
     /// Returns an error when the settings cannot be written.
     pub fn set_source_server(&self, database_id: &str, server: &str) -> Result<()> {
         self.set_setting(&source_server_key(database_id), server)
+    }
+
+    /// What is known of the servers the database is polled from.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn polled_source(&self, database_id: &str) -> Result<PolledSource> {
+        let also = self.setting(&source_also_key(database_id))?;
+        Ok(PolledSource {
+            also: also
+                .iter()
+                .flat_map(|names| names.lines())
+                .map(str::to_owned)
+                .collect(),
+            seen: self.setting(&source_seen_key(database_id))?,
+        })
+    }
+
+    /// Stores the [`Self::polled_source`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be written.
+    pub fn set_polled_source(&self, database_id: &str, polled: &PolledSource) -> Result<()> {
+        let also = (!polled.also.is_empty()).then(|| polled.also.join("\n"));
+        for (key, value) in [
+            (source_also_key(database_id), also.as_ref()),
+            (source_seen_key(database_id), polled.seen.as_ref()),
+        ] {
+            match value {
+                Some(value) => self.set_setting(&key, value)?,
+                None => self.delete_setting(&key)?,
+            }
+        }
+        Ok(())
     }
 
     /// Why nothing is taken from the server that answers, as the guard

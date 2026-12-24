@@ -255,6 +255,9 @@ pub(crate) struct WaitingForSource {
     /// Absent where a reset alone takes the database over.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm: Option<String>,
+    /// Another server that is known answers there as well, and a polled
+    /// database goes on with that one.
+    pub aside: bool,
     pub message: String,
 }
 
@@ -267,6 +270,7 @@ impl From<pintail_cdc::SourceWait> for WaitingForSource {
             read_from: wait.read_from.clone(),
             needs_confirmation: wait.doubt.is_some(),
             confirm: wait.confirmed_by().map(str::to_owned),
+            aside: wait.aside,
             message: wait.to_string(),
         }
     }
@@ -302,7 +306,8 @@ impl ReplicationStatus {
             status.waiting_for_source =
                 pintail_cdc::SourceWait::of(metadata, &database.id)?.map(Into::into);
             // Also right after a restart, before the first cycle has asked.
-            status.caught_up &= status.waiting_for_source.is_none();
+            let waits = status.waiting_for_source.as_ref();
+            status.caught_up &= waits.is_none_or(|wait| wait.aside);
         }
         Ok(Some(status))
     }

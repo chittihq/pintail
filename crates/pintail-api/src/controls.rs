@@ -1329,7 +1329,7 @@ fn duration_ms(started: Instant) -> u64 {
 }
 
 fn display(error: impl std::fmt::Display) -> String {
-    error.to_string()
+    crate::source::in_words(error.to_string())
 }
 
 #[cfg(test)]

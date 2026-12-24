@@ -70,6 +70,12 @@ pub(crate) struct Known {
     /// has opened its log.
     copied_from: Option<String>,
     place: Place,
+    /// The other servers with the same data, and the transactions seen there,
+    /// where the database is polled.
+    also: Vec<String>,
+    seen: Option<MysqlGtidSet>,
+    /// Whether the database is polled.
+    polled: bool,
     /// How the file of a place by file and offset began, where a stream has
     /// read it often enough to be certain.
     begun: Option<LogHead>,
@@ -114,11 +120,24 @@ impl Known {
             Place::Log { file, .. } => beginning_of(metadata, database_id, file)?,
             _ => None,
         };
+        let is_polled = metadata.is_polled(database_id)?;
+        let polled = is_polled && matches!(place, Place::Nowhere);
+        let polled = polled
+            .then(|| metadata.polled_source(database_id))
+            .transpose()?;
+        let polled = polled.unwrap_or_default();
+        let seen = polled
+            .seen
+            .map(|seen| MysqlGtidSet::parse(&seen))
+            .transpose()?;
         Ok(Self {
             server: metadata.source_server(database_id)?,
             copied_from: metadata.source_mark(SourceMark::CopiedFrom, database_id)?,
             place,
             begun,
+            also: polled.also,
+            seen,
+            polled: is_polled,
             at,
             without_effect: without_effect(metadata, database_id)?,
             wait: SourceWait::of(metadata, database_id)?,
@@ -127,6 +146,40 @@ impl Known {
                 .iter()
                 .any(|table| table.orphaned_at.is_none()),
         })
+    }
+
+    /// Whether the server called `name` is one of those the rows here are of.
+    fn knows(&self, name: &str) -> bool {
+        self.server.as_deref() == Some(name) || self.also.iter().any(|also| also == name)
+    }
+
+    /// What a server has to have executed: what was applied here, or was
+    /// there when a known server was polled.
+    fn needed(&self) -> Option<&MysqlGtidSet> {
+        self.applied().or(self.seen.as_ref())
+    }
+
+    /// Which of it the server that `said` this lacks, as far as that counts.
+    fn lacks(&self, said: &Said) -> MysqlGtidSet {
+        let (Some(needed), Some(executed)) = (self.needed(), &said.executed) else {
+            return MysqlGtidSet::default();
+        };
+        if self.applied().is_none() && self.knows(said.name()) {
+            // Servers that are known lag behind each other all the time. Only
+            // what it numbered itself says that it is not what it was.
+            return needed.minus(executed).numbered_by(said.name(), true);
+        }
+        let name = said.server.name.as_deref();
+        lacking(name, needed, executed, self.without_effect.as_ref())
+    }
+
+    /// The servers a job may read beside the one that passed. A copy for
+    /// change capture needs one point in one log, and gets one server.
+    fn also(&self) -> Vec<String> {
+        if !self.polled || self.applied().is_some() {
+            return Vec::new();
+        }
+        self.server.iter().chain(&self.also).cloned().collect()
     }
 
     fn applied(&self) -> Option<&MysqlGtidSet> {
@@ -150,7 +203,7 @@ impl Known {
     /// replica they are not lacking, only late.
     fn own_lacked(&self, said: &Said) -> MysqlGtidSet {
         let before = self.own_lacked_before(said.name());
-        let (Some(applied), Some(executed)) = (self.applied(), &said.executed) else {
+        let (Some(applied), Some(executed)) = (self.needed(), &said.executed) else {
             return before;
         };
         if said.acknowledging {
@@ -303,13 +356,26 @@ fn judge(known: &Known, said: &Said, purpose: Purpose, now: DateTime<Utc>) -> An
             Err(doubt) => return stands(doubt),
         },
         Place::Nowhere => {
-            if let (Some(before), Some(now)) = (&known.server, &said.server.called)
-                && before != now
-                && known.has_tables
+            if let (Some(_), Some(called), true) =
+                (&known.server, &said.server.called, known.has_tables)
             {
-                return stands(Doubt::AnotherServer(
-                    "it is not the one the rows here were copied from".to_owned(),
-                ));
+                let executed = said.executed.as_ref();
+                match &known.seen {
+                    // By transactions, as where a log is read.
+                    Some(seen) if executed.is_some_and(|executed| !executed.is_empty()) => {
+                        match transactions(known, said, seen, now) {
+                            Ok(()) => {}
+                            Err(Unfit::Doubt(doubt)) => return stands(doubt),
+                            Err(Unfit::Wait(wait)) => return Answer::Stands(wait),
+                        }
+                    }
+                    _ if known.knows(called) => {}
+                    _ => {
+                        return stands(Doubt::AnotherServer(
+                            "it is not the one the rows here were copied from".to_owned(),
+                        ));
+                    }
+                }
             }
             true
         }
@@ -334,8 +400,7 @@ fn transactions(
 ) -> Result<(), Unfit> {
     let nothing = MysqlGtidSet::default();
     let executed = said.executed.as_ref().unwrap_or(&nothing);
-    let name = said.server.name.as_deref();
-    let lacks = lacking(name, applied, executed, known.without_effect.as_ref());
+    let lacks = known.lacks(said);
     let own = lacks.numbered_by(said.name(), true);
     let acknowledging = said.acknowledging && own.len() == lacks.len();
     // It cannot get back by itself what it numbered itself. It gives the
@@ -479,7 +544,7 @@ async fn open_log(
     file: &str,
     position: u64,
 ) -> Result<Opened, CdcError> {
-    let source = bound(connection.opts(), server.called.clone());
+    let source = bound(connection.opts(), server.called.clone(), &[]);
     // A number of its own: a server ends the stream of a replica when
     // another of the same number comes.
     let number = generated_server_id(&format!("{file} {:?}", std::time::SystemTime::now()));
@@ -552,14 +617,22 @@ pub(crate) async fn ask(
         server: server_identity(connection).await,
         ..Said::default()
     };
+    // A server without a UUID names its transactions in no way that counts.
+    let named = said
+        .server
+        .called
+        .as_deref()
+        .is_some_and(|name| !name.contains('/'));
+    let polled = matches!(known.place, Place::Nowhere) && known.polled && named;
     match &known.place {
-        Place::Transactions(applied) => {
+        _ if polled || known.applied().is_some() => {
+            let nothing = MysqlGtidSet::default();
+            let applied = known.needed().unwrap_or(&nothing);
             let mut looks = 0;
             loop {
                 let executed = executed_by(connection).await?;
-                let name = said.server.name.as_deref();
-                let lacks = lacking(name, applied, &executed, known.without_effect.as_ref());
                 said.executed = Some(executed);
+                let lacks = known.lacks(&said);
                 if lacks.is_empty() {
                     if !known.own_lacked_before(said.name()).is_empty() {
                         // Where it has them from.
@@ -586,6 +659,9 @@ pub(crate) async fn ask(
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
+            if polled && said.upstream.received.is_none() {
+                said.upstream = upstream(connection).await?;
+            }
         }
         Place::Log { file, position } => loop {
             said.logs = log_files(connection).await?;
@@ -606,7 +682,7 @@ pub(crate) async fn ask(
                 break;
             }
         },
-        Place::Nowhere => {}
+        Place::Transactions(_) | Place::Nowhere => {}
     }
     if purpose == Purpose::Tables && known.has_tables {
         said.tables = connection
@@ -635,12 +711,76 @@ pub(crate) fn note(
         Answer::Passes { .. } => {
             // A place in a log is the server's own until the log has shown it,
             // to a stream. A database that is polled has none.
-            if matches!(known.place, Place::Nowhere) || metadata.is_polled(database_id)? {
+            if known.polled {
+                learned(metadata, database_id, known, said)?;
+            } else if matches!(known.place, Place::Nowhere) {
                 passed(metadata, database_id, said.server.called.as_deref())?;
             }
             Ok(())
         }
     }
+}
+
+/// The server that `said` this has the data of a polled database, and may be
+/// one of several.
+fn learned(
+    metadata: &MetaStore,
+    database_id: &str,
+    known: &Known,
+    said: &Said,
+) -> Result<(), CdcError> {
+    let called = said.server.called.as_deref();
+    match &known.wait {
+        // Another one behind the address stays in question, and does not come
+        // and go with every turn it takes.
+        Some(wait) if Some(wait.server.as_str()) != called && wait.is_recent(Utc::now()) => {
+            if !wait.aside {
+                let mut wait = wait.clone();
+                wait.aside = true;
+                keep(metadata, database_id, known.wait.as_ref(), &wait)?;
+            }
+            if known.server.is_none()
+                && let Some(called) = called
+            {
+                metadata.set_source_server(database_id, called)?;
+            }
+        }
+        _ if called.is_some_and(|name| known.has_tables && known.knows(name)) => {
+            passed(metadata, database_id, known.server.as_deref())?;
+        }
+        _ => passed(metadata, database_id, called)?,
+    }
+    let before = metadata.polled_source(database_id)?;
+    let mut polled = before.clone();
+    if !known.has_tables {
+        polled.also.clear();
+        polled.seen = None;
+    } else if let (Some(server), Some(called)) = (&known.server, called)
+        && !known.knows(called)
+    {
+        // By its transactions, which is what lets it pass.
+        polled.also.push(called.to_owned());
+        polled.also.dedup();
+        metadata.set_source_server(database_id, server)?;
+        pintail_log::log_info!(
+            "poll db={database_id} server {called} has executed all that was seen here, and is \
+             polled like {server}"
+        );
+    }
+    if let Some(executed) = said.executed.as_ref().filter(|set| !set.is_empty()) {
+        // What was applied from a log counts too, where that came before.
+        let nothing = MysqlGtidSet::default();
+        let needed = known.needed().unwrap_or(&nothing);
+        let others = executed.numbered_by(said.name(), false);
+        // What a replica numbered itself is there and nowhere else.
+        let local = said.upstream.received.is_some() && !others.is_empty();
+        let counts = if local { &others } else { executed };
+        polled.seen = Some(needed.and(counts).to_string());
+    }
+    if polled != before {
+        metadata.set_polled_source(database_id, &polled)?;
+    }
+    Ok(())
 }
 
 /// The server called `server` is the one this mirror is of: a wait is over,
@@ -814,8 +954,11 @@ pub async fn admit(
                 Utc::now(),
             ))));
         }
-        let opts = connection.opts().clone();
-        return Ok(Admission::Passes(bound(&opts, said.server.called)));
+        // The word is for one server, unless it was known before.
+        let also = known.knows(confirmed).then(|| known.also());
+        let also = also.unwrap_or_default();
+        let source = bound(connection.opts(), said.server.called, &also);
+        return Ok(Admission::Passes(source));
     }
     note(
         &MetaStore::open(metadata_path)?,
@@ -827,37 +970,46 @@ pub async fn admit(
     Ok(match answer {
         Answer::Stands(wait) => Admission::Stands(wait),
         Answer::Passes { .. } => {
-            let opts = connection.opts().clone();
-            Admission::Passes(bound(&opts, said.server.called))
+            Admission::Passes(bound(connection.opts(), said.server.called, &known.also()))
         }
     })
 }
 
 /// A pool to the address of `opts` whose every connection fails unless the
-/// server called `server` answers it. An address can lead to more than one.
-pub(crate) fn bound(opts: &Opts, server: Option<String>) -> Source {
+/// server called `server`, or one of `also`, answers it. An address can lead to
+/// more than one.
+pub(crate) fn bound(opts: &Opts, server: Option<String>, also: &[String]) -> Source {
     let pool = match &server {
         None => Pool::new(opts.clone()),
         Some(name) => {
             let mut setup = opts.setup().to_vec();
             // Run last to first.
-            setup.insert(0, only_on(name));
+            setup.insert(0, only_on(name, also));
             Pool::new(OptsBuilder::from_opts(opts.clone()).setup(setup))
         }
     };
     Source { pool, server }
 }
 
-/// A statement that fails on any server but the one called `name`: a
-/// subquery of two rows is an error where it is evaluated, and only there.
-fn only_on(name: &str) -> String {
-    let this = if name.contains('/') {
+/// A statement that fails on any server but the one called `name` and those
+/// in `also`: a subquery of two rows is an error where it is evaluated, and
+/// only there.
+fn only_on(name: &str, also: &[String]) -> String {
+    let by_host = name.contains('/');
+    let this = if by_host {
         "CONCAT(@@hostname, ':', @@port, '/', @@server_id)"
     } else {
         "@@server_uuid"
     };
-    let name = name.replace('\\', "\\\\").replace('\'', "''");
-    format!("SELECT IF({this} = '{name}', 1, (SELECT 1 UNION SELECT 2))")
+    let quoted = |name: &str| {
+        let name = name.replace('\\', "\\\\").replace('\'', "''");
+        format!("'{name}'")
+    };
+    // Those of the other kind cannot be asked in the same way.
+    let alike = also.iter().filter(|also| also.contains('/') == by_host);
+    let names = std::iter::once(quoted(name)).chain(alike.map(|also| quoted(also)));
+    let names = names.collect::<Vec<_>>().join(", ");
+    format!("SELECT IF({this} IN ({names}), 1, (SELECT 1 UNION SELECT 2))")
 }
 
 #[cfg(test)]
@@ -872,6 +1024,9 @@ mod tests {
             server: server.map(str::to_owned),
             copied_from: None,
             place,
+            also: Vec::new(),
+            seen: None,
+            polled: false,
             begun: None,
             at: "here".to_owned(),
             without_effect: None,
@@ -1164,6 +1319,114 @@ mod tests {
             probed.has_tables = false;
             assert_eq!(answer(&mut probed, &said(B, ""), purpose, 0), "passes");
         }
+    }
+
+    /// A polled database that saw `seen` at one of the servers it knows.
+    fn polled(names: &[&str], seen: &str) -> Known {
+        let mut mirror = known(names.first().copied(), Place::Nowhere);
+        mirror.also = names[1..].iter().map(|name| (*name).to_owned()).collect();
+        mirror.seen = (!seen.is_empty()).then(|| MysqlGtidSet::parse(seen).expect("a set"));
+        mirror.polled = true;
+        mirror
+    }
+
+    #[test]
+    fn servers_that_are_known_may_lag_behind_each_other() {
+        const P: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let mut mirror = polled(&[A, B], &format!("{P}:1-1000,{A}:1-3"));
+        for (at, last) in [(0, 1000), (5, 990), (10, 1), (4000, 1000)] {
+            let late = said(B, &format!("{P}:1-{last}"));
+            assert_eq!(answer(&mut mirror, &late, Purpose::Tables, at), "passes");
+        }
+        // One that lacks what it numbered itself is not what it was.
+        let reset = said(A, &format!("{P}:1-1000,{A}:1"));
+        assert_eq!(
+            answer(&mut mirror, &reset, Purpose::Tables, 9),
+            "started over"
+        );
+    }
+
+    #[test]
+    fn a_new_server_has_to_have_what_the_others_had() {
+        const P: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let seen = format!("{P}:1-1000");
+        let ask = |seen: &str, now: &Said| answer(&mut polled(&[A], seen), now, Purpose::Tables, 0);
+        assert_eq!(ask(&seen, &said(B, &format!("{P}:1-1001,{B}:1"))), "passes");
+        assert_eq!(ask(&seen, &said(B, &format!("{P}:1-999"))), "waits");
+        assert_eq!(ask(&seen, &said(B, &format!("{B}:1-5000"))), "another");
+        assert_eq!(ask(&seen, &said(B, "")), "another");
+        assert_eq!(ask("", &said(B, &format!("{P}:1-1001"))), "another");
+        // Kept until it has had its time, and then one question.
+        let mut mirror = polled(&[A], &seen);
+        let late = said(B, &format!("{P}:1-999"));
+        for seconds in (0..60).step_by(10) {
+            assert_eq!(
+                answer(&mut mirror, &late, Purpose::Tables, seconds),
+                "waits"
+            );
+        }
+        assert_eq!(answer(&mut mirror, &late, Purpose::Tables, 70), "lost");
+    }
+
+    #[test]
+    fn what_was_seen_is_never_less_than_before() {
+        const P: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        let now = "2026-12-24T00:00:00Z";
+        metadata
+            .upsert_database("db-1", "app", b"unused", now)
+            .expect("a database");
+        metadata
+            .update_database_probe("db-1", "{}", "polling", now)
+            .expect("the mode");
+        metadata
+            .upsert_snapshot_table("db-1", "t", None, None)
+            .expect("a table");
+        let looks = |server: &str, executed: String| {
+            let known = Known::of(&metadata, "db-1").expect("known");
+            let now = said(server, &executed);
+            let answer = decide(&known, &now, Purpose::Tables, Utc::now());
+            note(&metadata, "db-1", &known, &now, &answer).expect("noted");
+            let polled = metadata.polled_source("db-1").expect("read");
+            let wait = SourceWait::of(&metadata, "db-1").expect("read");
+            let wait = wait.map(|wait| (wait.server, wait.aside));
+            (polled.also, polled.seen.unwrap_or_default(), wait)
+        };
+        let (none, b) = (Vec::<String>::new(), vec![B.to_owned()]);
+        let first = looks(A, format!("{P}:1-10,{A}:1"));
+        assert_eq!(first, (none.clone(), format!("{A}:1,{P}:1-10"), None));
+        // Without the one transaction that only the first has: one question.
+        let (also, _, wait) = looks(B, format!("{P}:1-12"));
+        assert_eq!((also, wait), (none.clone(), Some((B.to_owned(), false))));
+        // It stays, while the first is polled in between.
+        let (_, seen, wait) = looks(A, format!("{P}:1-11,{A}:1"));
+        assert_eq!(seen, format!("{A}:1,{P}:1-11"));
+        assert_eq!(wait, Some((B.to_owned(), true)));
+        let (also, seen, wait) = looks(B, format!("{P}:1-12,{A}:1"));
+        assert_eq!((also, wait), (b.clone(), None));
+        assert_eq!(seen, format!("{A}:1,{P}:1-12"));
+        // The first lags by now, and says nothing of the other.
+        let (also, seen, wait) = looks(A, format!("{P}:1-9,{A}:1"));
+        assert_eq!((also, seen, wait), (b, format!("{A}:1,{P}:1-12"), None));
+        // What a replica numbered itself is asked of no other.
+        let known = Known::of(&metadata, "db-1").expect("known");
+        let mut replica = said(B, &format!("{P}:1-12,{A}:1,{B}:1-7"));
+        replica.upstream = replica_that_got("");
+        let passes = Answer::Passes { retained: true };
+        note(&metadata, "db-1", &known, &replica, &passes).expect("noted");
+        let seen = metadata.polled_source("db-1").expect("read").seen;
+        assert_eq!(seen, Some(format!("{A}:1,{P}:1-12")));
+        // A copy from a known one forgets no name, and one from another all.
+        metadata
+            .begin_resnapshot("db-1", Some(B), now)
+            .expect("copy");
+        let polled = metadata.polled_source("db-1").expect("read");
+        assert_eq!((polled.also, polled.seen), (vec![A.to_owned()], None));
+        metadata
+            .begin_resnapshot("db-1", Some(P), now)
+            .expect("copy");
+        assert_eq!(metadata.polled_source("db-1").expect("read").also, none);
     }
 
     #[test]

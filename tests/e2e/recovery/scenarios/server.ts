@@ -1064,6 +1064,62 @@ async function restartedOften(ctx: Context, image?: string) {
   } finally { await source.close() }
 }
 
+/**
+ * A polled address leads to two replicas by turns, and a third comes later.
+ * Each has all that the others had when it is first met, so none is asked
+ * about. Then they lag behind each other, as replicas do, for longer than a
+ * server that is not known would be given.
+ */
+async function polledReplicas(ctx: Context) {
+  const primary = new Source(), replicas = [954, 955, 956].map(id => new Source(false, [`--server-id=${id}`]))
+  try {
+    await Promise.all([primary, ...replicas].map(source => source.start()))
+    const subject = new Subject(ctx, 'int', 'polling', primary)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      for (const replica of replicas) { await replicate(primary, replica, true); await level(primary, replica) }
+      const [one, two, three] = replicas
+      await subject.connectDatabase()
+      subject.proxy.leadTo(one.host, one.port)
+      await subject.ask('/snapshot', { force: false })
+      const wrong = await exact(subject, 'landed')
+      const copied = await copies(subject)
+      subject.proxy.among = [one, two]
+      const faults = new Set<string>()
+      let asked = 0
+      const watch = async (seconds: number) => {
+        for (const end = Date.now() + seconds * 1000; Date.now() < end; await Bun.sleep(300)) {
+          asked++
+          const { waiting_for_source: wait } = (await subject.status()).replication
+          if (wait) faults.add(wait.message)
+        }
+      }
+      await subject.sql("INSERT INTO a_side VALUES(7001,1,'both'); UPDATE a_side SET body='both',seq=2 WHERE id=3; DELETE FROM a_side WHERE id=11")
+      await watch(15)
+      wrong.push(...await exact(subject, 'by-turns'))
+      ctx.check('server:a-replica-that-has-it-all-is-polled-unasked', !faults.size && !wrong.length, [...faults, ...wrong].join(' || '))
+      const failed = (await subject.activity()).filter(run => run.status === 'error').length
+      // Longer than the minute one that is new would get.
+      await statement(two, 'STOP REPLICA SQL_THREAD')
+      for (let n = 0; n < 10; n++) { await subject.sql(`INSERT INTO a_side VALUES(${7100 + n},${n},'late'); UPDATE a_side SET seq=${n + 10} WHERE id=4`); await watch(8) }
+      await statement(two, 'START REPLICA SQL_THREAD')
+      await level(primary, two)
+      wrong.push(...await exact(subject, 'level-again'))
+      const since = (await subject.activity()).filter(run => run.status === 'error').slice(0, -failed || undefined).map(run => run.error)
+      ctx.check('server:known-replicas-may-lag', !faults.size && !wrong.length && !since.length && asked > 100, [...faults, ...wrong, ...since.slice(0, 2), String(asked)].join(' || '))
+      await ctx.restart()
+      subject.proxy.among = [three, two]
+      await subject.sql("INSERT INTO a_side VALUES(7201,1,'third')")
+      await level(primary, three)
+      await watch(15)
+      wrong.push(...await exact(subject, 'a-third'))
+      const again = await copied()
+      ctx.check('server:another-replica-joins-by-itself', !faults.size && !wrong.length && !again.length, [...faults, ...wrong, ...again].join(' || '))
+      await subject.prove()
+    })
+  } finally { for (const source of [primary, ...replicas]) await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -1091,6 +1147,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-restarted-mariadb', area: 'operator', long: true, promise, run: ctx => restarted(ctx, 'mariadb:11.4') },
   { slug: 'server-restarted-often', area: 'operator', long: true, promise, run: ctx => restartedOften(ctx) },
   { slug: 'server-restarted-often-mariadb', area: 'operator', long: true, promise, run: ctx => restartedOften(ctx, 'mariadb:11.4') },
+  { slug: 'server-polled-replicas', area: 'operator', long: true, promise, run: polledReplicas },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },

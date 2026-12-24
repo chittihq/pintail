@@ -774,7 +774,7 @@ fn after_cycle(state: &ApiState, database_id: &str, source_away: bool) {
         .ok()
         .flatten();
     tell_of_the_wait(state, database_id, wait.as_ref());
-    let behind = wait.is_some();
+    let behind = wait.is_some_and(|wait| !wait.aside);
     let held = behind || source_away && OUTAGES.holds_copies(database_id);
     if !held {
         // A table CDC quarantined (needs_resync) stays frozen until recopied;
@@ -2073,7 +2073,7 @@ fn elapsed_ms(started: std::time::Instant) -> u64 {
 fn display(error: impl std::fmt::Display) -> String {
     // Alternate form: an `anyhow` chain prints every cause, so "failed to
     // create private metadata database" arrives with the OS error behind it.
-    format!("{error:#}")
+    crate::source::in_words(format!("{error:#}"))
 }
 
 /// Owes a copy to the tables an earlier release copied again and left marked
