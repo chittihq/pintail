@@ -942,6 +942,13 @@ stays readable as a list of things to fix.
   MySQL cannot represent losslessly - narrowing utf8mb4 to a charset without
   those characters - does change values, and the replica keeps the originals
   until the table is resnapshotted.
+- A table whose conversion was not recorded, as by the releases from 0.1.7 up
+  to the candidates of 0.1.8 or where the statement was kept out of the binary
+  log, stores new text garbled until it is resynced. Under change capture such
+  tables are named in the log and in their status (`resync_advised`), but only
+  once the mirror has caught up twice since its start. A table that differs in
+  its collation alone is not named, and one that was renamed since the source
+  was asked not before the next start.
 - `binlog_row_metadata` may be MINIMAL or absent (MySQL 5.7, MariaDB): column
   identity is then ordinal against the probed schema, enum/set labels and
   charsets come from probed declarations, and unsigned integers are
@@ -1064,10 +1071,11 @@ stays readable as a list of things to fix.
 - A cascade repair reads the child at the source by its name as it is now. If
   the child was renamed there, or swapped with another table of the same
   columns, while the mirror was behind, and a repair of it falls into that
-  time, it takes the other table's rows, removes rows that one lacks, and the
-  table goes on under its new name with them and reads as healthy. This
-  concerns children of cascading foreign keys only; copying the renamed table
-  again (resync) puts it right.
+  time, it takes the other table's rows and removes rows that one lacks. The
+  table answers with them until the stream reads the rename, and is copied
+  again then. An account without `REPLICATION CLIENT` gets no such copy: the source does
+  not say how far its log had got. This concerns children of cascading foreign
+  keys, and a table compared by hand.
 - The cascade pass learns of parent changes from the parent's own row
   events. A parent change the stream did not follow - while the parent
   table was quarantined, paused or being copied, or before the stream
