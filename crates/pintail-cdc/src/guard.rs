@@ -1060,20 +1060,11 @@ pub(crate) fn doubt_by_log(
 
 /// Whether a look at a server's log that failed was answered by that server,
 /// with a refusal that it would repeat: the look says nothing then, and need not
-/// be made again. Not so where the server was too busy, going down or not
-/// reached behind its address, or where another one sent the log. That passes,
-/// and to take it for an answer would let a server pass for good whose log
-/// was started over. A limit on the account's own connections is a refusal:
-/// it stands for as long as the account has it.
+/// be made again. Not so where another server sent the log, or where the
+/// question stays open ([`pintail_probe::is_an_answer`]): to take that for an
+/// answer would let a server pass for good whose log was started over.
 fn is_an_answer(error: &CdcError) -> bool {
-    /// Of a pool for one server among several: see [`only_on`].
-    const NOT_REACHED: u16 = 1242;
-    match error {
-        CdcError::Mysql(error @ MysqlError::Server(said)) => {
-            said.code != NOT_REACHED && !pintail_probe::source_unavailable(error)
-        }
-        _ => false,
-    }
+    matches!(error, CdcError::Mysql(error) if pintail_probe::is_an_answer(error))
 }
 
 /// Whether the server called `server`, whose log was started over since this
@@ -1418,7 +1409,9 @@ mod tests {
             }))
         };
         // Too many connections, going down, killed, not reached.
-        for code in [1040, 1053, 1077, 1079, 1080, 1152, 1159, 1927, 3169, 1242] {
+        for code in [
+            1040, 1053, 1077, 1079, 1080, 1152, 1159, 1927, 3169, 1242, 1317,
+        ] {
             assert!(!is_an_answer(&server(code)), "{code}");
         }
         assert!(!is_an_answer(&CdcError::SplitSource {

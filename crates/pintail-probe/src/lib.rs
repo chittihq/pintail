@@ -578,6 +578,28 @@ pub fn source_unavailable(error: &mysql_async::Error) -> bool {
     }
 }
 
+/// Whether `error` is the server's own answer to a question that it would
+/// refuse again: a right the account lacks, a statement or a variable the
+/// server does not know. Whoever asked can go on without what was asked for.
+///
+/// Every other error leaves the question open, and to take it for an answer
+/// would pass for good over something the source does have to say: it was too
+/// busy, going down or not reached behind its address, or it cut the
+/// statement off. A limit on the account's own connections is a refusal: it
+/// stands for as long as the account has it.
+#[must_use]
+pub fn is_an_answer(error: &mysql_async::Error) -> bool {
+    match error {
+        // 1242 an address that led to another server than the pool is for,
+        // see [`reaching`]; 1205 a lock not had in time, 1317 the statement
+        // was killed, 1969 and 3024 it ran out of its time.
+        mysql_async::Error::Server(said) => {
+            !matches!(said.code, 1205 | 1242 | 1317 | 1969 | 3024) && !source_unavailable(error)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RawColumn {
     ordinal: u32,

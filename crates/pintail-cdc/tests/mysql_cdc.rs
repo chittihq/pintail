@@ -5858,6 +5858,33 @@ struct Relay {
     /// The next bytes from the source are cut to this many and the
     /// connection closed, as a source killed while it was sending does.
     cut_next_to: Arc<std::sync::atomic::AtomicUsize>,
+    /// A connection that asks the source for this ends there, once the
+    /// source has been asked for it this many times before.
+    cut_at: Arc<CutAt>,
+}
+
+type CutAt = std::sync::Mutex<Option<(&'static str, usize)>>;
+
+/// Hands on what a client asks, up to what is to end its connection.
+fn pass_requests(mut from: TcpStream, mut to: TcpStream, cut_at: &CutAt) {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    while let Ok(read @ 1..) = from.read(&mut buffer) {
+        let asked = String::from_utf8_lossy(&buffer[..read]);
+        let mut cut = cut_at.lock().expect("where to cut");
+        match cut.take() {
+            Some((at, 0)) if asked.contains(at) => {
+                let _closed = from.shutdown(std::net::Shutdown::Both);
+                break;
+            }
+            Some((at, more)) if asked.contains(at) => *cut = Some((at, more - 1)),
+            other => *cut = other,
+        }
+        drop(cut);
+        if to.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+    }
+    let _closed = to.shutdown(std::net::Shutdown::Write);
 }
 
 impl Relay {
@@ -5876,7 +5903,9 @@ impl Relay {
         let hold_below = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hold_after_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
         let cut_next_to = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let cut_at = Arc::new(CutAt::default());
         {
+            let cut_at = Arc::clone(&cut_at);
             let cut_next_to = Arc::clone(&cut_next_to);
             let accepted = Arc::clone(&accepted);
             let hold_below = Arc::clone(&hold_below);
@@ -5893,11 +5922,8 @@ impl Relay {
                     else {
                         return;
                     };
-                    thread::spawn(move || {
-                        let (mut from, mut to) = (client_reader, server_writer);
-                        let _copied = std::io::copy(&mut from, &mut to);
-                        let _closed = to.shutdown(std::net::Shutdown::Write);
-                    });
+                    let cut_at = Arc::clone(&cut_at);
+                    thread::spawn(move || pass_requests(client_reader, server_writer, &cut_at));
                     let hold_below = Arc::clone(&hold_below);
                     let hold_after_bytes = Arc::clone(&hold_after_bytes);
                     let cut_next_to = Arc::clone(&cut_next_to);
@@ -5942,7 +5968,19 @@ impl Relay {
             hold_below,
             hold_after_bytes,
             cut_next_to,
+            cut_at,
         }
+    }
+
+    /// Ends the connection that asks for `text`, at the first time after it
+    /// has been asked for `before` times more.
+    fn cut_at(&self, text: &'static str, before: usize) {
+        *self.cut_at.lock().expect("where to cut") = Some((text, before));
+    }
+
+    /// Whether the connection to be ended was.
+    fn has_cut(&self) -> bool {
+        self.cut_at.lock().expect("where to cut").is_none()
     }
 
     fn dsn(&self) -> String {

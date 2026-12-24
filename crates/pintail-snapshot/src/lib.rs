@@ -2095,13 +2095,24 @@ fn key_part(value: &Value) -> Option<KeyPart> {
     }
 }
 
+/// How far the source on `connection` has got.
+///
+/// A server without a binary log, or one that does not let the account ask,
+/// says so, and has no position to give. Where it did not get to answer, the
+/// position is not known to be missing: rows stored without it would pass for
+/// rows that need none.
+///
+/// # Errors
+///
+/// Returns an error when the source did not answer, or not in a form that can
+/// be read.
 async fn capture_position(
     connection: &mut mysql_async::Conn,
     flavor: SourceFlavor,
 ) -> Result<SnapshotPosition, SnapshotError> {
     let mut file_position = None;
     for query in ["SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"] {
-        if let Ok(Some(row)) = connection.query_first::<Row, _>(query).await {
+        if let Some(row) = answered(connection.query_first::<Row, _>(query).await)? {
             let file = row.as_ref(0).and_then(mysql_text).ok_or_else(|| {
                 SnapshotError::InvalidConfiguration(
                     "binlog status did not contain a file name".to_owned(),
@@ -2120,11 +2131,7 @@ async fn capture_position(
         SourceFlavor::Mysql => "SELECT @@GLOBAL.gtid_executed",
         SourceFlavor::MariaDb => "SELECT @@GLOBAL.gtid_binlog_pos",
     };
-    let gtid = connection
-        .query_first::<String, _>(gtid_query)
-        .await
-        .ok()
-        .flatten()
+    let gtid = answered(connection.query_first::<String, _>(gtid_query).await)?
         .filter(|value| !value.is_empty());
     Ok(if let Some(set) = gtid {
         SnapshotPosition::Gtid {
@@ -2137,6 +2144,16 @@ async fn capture_position(
     } else {
         SnapshotPosition::Unavailable
     })
+}
+
+/// What was asked for, or nothing where the source refuses to say it.
+fn answered<T>(
+    asked: Result<Option<T>, mysql_async::Error>,
+) -> Result<Option<T>, mysql_async::Error> {
+    match asked {
+        Err(error) if pintail_probe::is_an_answer(&error) => Ok(None),
+        asked => asked,
+    }
 }
 
 /// What a server calls itself: its UUID, or where it has none (`MariaDB`) its

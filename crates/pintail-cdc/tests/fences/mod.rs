@@ -7,13 +7,14 @@
 use std::{collections::BTreeSet, fmt::Write as _, path::PathBuf};
 
 use pintail_cdc::{Own, ProbeStart, store_live_probe};
+use pintail_poll::{CdcReconcileScope, PollTarget, run_cdc_reconciliation};
 use pintail_snapshot::{
     SnapshotError, SnapshotProgress, SnapshotResult, run_snapshot_with_progress,
 };
 
 use super::{
     BTreeMap, CdcError, CdcOptions, CdcResult, CdcTarget, Connection, DATABASE_ID, MetaStore,
-    MysqlContainer, Opts, Pool, ProbeReport, SnapshotOptions, SnapshotTarget, StoreOptions,
+    MysqlContainer, Opts, Pool, ProbeReport, Relay, SnapshotOptions, SnapshotTarget, StoreOptions,
     TableStore, Value, probe, run_cdc,
 };
 
@@ -126,6 +127,19 @@ impl Mirror {
         options: SnapshotOptions,
         watch: impl Fn(SnapshotProgress) + Send + Sync + 'static,
     ) -> Result<SnapshotResult, SnapshotError> {
+        self.copy_through(&self.pool, report, tables, options, watch)
+            .await
+    }
+
+    /// [`Self::copy_on`], over the connections of `pool`.
+    async fn copy_through(
+        &self,
+        pool: &Pool,
+        report: &ProbeReport,
+        tables: &[&str],
+        options: SnapshotOptions,
+        watch: impl Fn(SnapshotProgress) + Send + Sync + 'static,
+    ) -> Result<SnapshotResult, SnapshotError> {
         let targets = report
             .tables
             .iter()
@@ -141,7 +155,7 @@ impl Mirror {
             })
             .collect();
         run_snapshot_with_progress(
-            &self.pool,
+            pool,
             &self.metadata_path,
             DATABASE_ID,
             report,
@@ -1492,6 +1506,48 @@ impl Mirror {
     }
 }
 
+impl Mirror {
+    /// The source behind a relay, and a pool that goes through it.
+    fn relayed(&self) -> (Relay, Pool) {
+        let relay = Relay::start(&self.mysql);
+        let pool = super::source_pool(Opts::from_url(&relay.dsn()).expect("relay DSN"));
+        (relay, pool)
+    }
+
+    /// Repairs `line` through `pool`: compares all of it, or looks for the
+    /// rows a cascade removed.
+    async fn repair(&self, pool: &Pool, line: &str, full: bool) -> Result<(), String> {
+        let (report, targets) = self.open();
+        let targets = targets
+            .into_iter()
+            .map(|target| {
+                let source = target.source().clone();
+                PollTarget::new(source, target.into_store()).expect("target")
+            })
+            .filter(|target| !full || target.source().name == line)
+            .collect();
+        let due = vec![line.to_owned()];
+        let scope = if full {
+            CdcReconcileScope::Full
+        } else {
+            CdcReconcileScope::Cascade(&due)
+        };
+        let repaired = run_cdc_reconciliation(
+            pool,
+            &self.metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            scope,
+            100,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let mut failed = repaired.tables.into_iter().filter_map(|table| table.error);
+        failed.next().map_or(Ok(()), Err)
+    }
+}
+
 /// A table is read long after the copy's position is taken, by name, and a
 /// name can be another table's by then: the source answers an old snapshot
 /// with the rows of whatever has the name now.
@@ -1580,7 +1636,6 @@ async fn a_table_renamed_while_it_waits_to_be_copied_is_not_taken_for_another() 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_repair_that_read_the_table_that_took_the_name_costs_a_copy() {
-    use pintail_poll::{CdcReconcileScope, PollTarget, run_cdc_reconciliation};
     let mirror =
         Mirror::of("CREATE TABLE cart (id INT PRIMARY KEY); INSERT INTO cart VALUES (1),(2),(3);")
             .await;
@@ -1601,33 +1656,10 @@ async fn a_repair_that_read_the_table_that_took_the_name_costs_a_copy() {
         ));
         mirror.cycle().await;
         let repair = async || {
-            let (report, targets) = mirror.open();
-            let targets = targets
-                .into_iter()
-                .map(|target| {
-                    let source = target.source().clone();
-                    PollTarget::new(source, target.into_store()).expect("target")
-                })
-                .filter(|target| !full || target.source().name == line)
-                .collect();
-            let due = vec![line.clone()];
-            let scope = if full {
-                CdcReconcileScope::Full
-            } else {
-                CdcReconcileScope::Cascade(&due)
-            };
-            let repaired = run_cdc_reconciliation(
-                &mirror.pool,
-                &mirror.metadata_path,
-                DATABASE_ID,
-                &report,
-                targets,
-                scope,
-                100,
-            )
-            .await
-            .expect("repair");
-            assert!(repaired.tables.iter().all(|table| table.error.is_none()));
+            mirror
+                .repair(&mirror.pool, &line, full)
+                .await
+                .expect("repair");
         };
         // With nothing ahead a repair costs no copy, now or at a rename that
         // comes after it.
@@ -1664,6 +1696,117 @@ async fn a_repair_that_read_the_table_that_took_the_name_costs_a_copy() {
         mirror.cycle().await;
         mirror.assert_exact(&spare);
     }
+}
+
+/// Rows that were read are stored with how far the source had got. A source
+/// that goes away before it says so has not said that it has no position: what
+/// was read is dropped, and read again when it is back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_source_that_goes_before_it_says_how_far_it_had_got_leaves_nothing_behind() {
+    let table = |name: &str| {
+        format!(
+            "CREATE TABLE {name} (id INT PRIMARY KEY, cart_id INT, v VARCHAR(20), \
+               FOREIGN KEY (cart_id) REFERENCES cart (id) ON DELETE CASCADE);"
+        )
+    };
+    let mut schema = "CREATE TABLE cart (id INT PRIMARY KEY); \
+                      INSERT INTO cart VALUES (1),(2),(3);"
+        .to_owned();
+    for prefix in ["a", "b"] {
+        write!(
+            schema,
+            "{}{} INSERT INTO {prefix}_line VALUES (1,1,'of line'),(2,2,'of line'); \
+             INSERT INTO {prefix}_spare VALUES (2,3,'of spare'),(4,3,'of spare');",
+            table(&format!("{prefix}_line")),
+            table(&format!("{prefix}_spare")),
+        )
+        .expect("write to a string");
+    }
+    let mirror = Mirror::of(&schema).await;
+    let (relay, pool) = mirror.relayed();
+    mirror.source("DELETE FROM cart WHERE id = 2;");
+    mirror.cycle().await;
+    for (prefix, full) in [("a", false), ("b", true)] {
+        let (line, spare) = (format!("{prefix}_line"), format!("{prefix}_spare"));
+        mirror.source(&format!(
+            "RENAME TABLE {line} TO {prefix}_aside, {spare} TO {line}, {prefix}_aside TO {spare};"
+        ));
+        relay.cut_at("LOG STATUS", 0);
+        let repaired = mirror.repair(&pool, &line, full).await;
+        assert!(
+            relay.has_cut(),
+            "{line}: nobody asked how far the source is"
+        );
+        let held = mirror.mirrored(&line);
+        assert!(
+            repaired.is_err() && held.iter().all(|row| row.ends_with("of line")),
+            "{repaired:?}, and {line} holds {held:?}"
+        );
+        // The same again, with an answer.
+        mirror.repair(&pool, &line, full).await.expect("repair");
+        mirror.cycle().await;
+        assert!(mirror.flagged(&spare), "{spare} is owed a copy");
+    }
+
+    // A copy asks before it reads, and again with each table in hand.
+    let position = async || {
+        let metadata = mirror.metadata();
+        let checkpoint = metadata.snapshot_checkpoint(DATABASE_ID);
+        checkpoint.expect("read").expect("a checkpoint")
+    };
+    let before = position().await;
+    let report = mirror.probe().await;
+    for before in [0, 1] {
+        mirror
+            .metadata()
+            .supersede_table_generation(DATABASE_ID, "a_spare", false)
+            .expect("the old copy goes");
+        mirror.store_probe(&report);
+        let _absent =
+            std::fs::remove_dir_all(pintail_store::table_directory(&mirror.root, "a_spare"));
+        relay.cut_at("LOG STATUS", before);
+        let copied = mirror
+            .copy_through(
+                &pool,
+                &report,
+                &["a_spare"],
+                SnapshotOptions::default(),
+                |_| {},
+            )
+            .await;
+        assert!(relay.has_cut(), "{before}: nobody asked");
+        assert!(
+            copied.is_err() || !copied.expect("a copy").failed.is_empty(),
+            "{before}: a copy without its position"
+        );
+    }
+    assert_eq!(position().await, before);
+    mirror.recopy(&report, "a_spare").await.expect("the copy");
+    mirror.cycle().await;
+    mirror.assert_exact("a_spare");
+
+    // The first copy. What it has recorded of its position is kept by the
+    // attempts after it, and one that has none is that of a source to poll.
+    mirror
+        .metadata()
+        .begin_resnapshot(DATABASE_ID, None, NOW)
+        .expect("begin the copy");
+    let _absent = std::fs::remove_dir_all(&mirror.root);
+    relay.cut_at("LOG STATUS", 0);
+    let copied = mirror
+        .copy_through(
+            &pool,
+            &report,
+            &["cart"],
+            SnapshotOptions::default(),
+            |_| {},
+        )
+        .await;
+    assert!(relay.has_cut(), "nobody asked");
+    let recorded = mirror.metadata().snapshot_checkpoint(DATABASE_ID);
+    assert!(copied.is_err(), "copied");
+    assert_eq!(recorded.expect("read"), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
