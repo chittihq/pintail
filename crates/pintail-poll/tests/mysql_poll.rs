@@ -2086,6 +2086,7 @@ async fn a_key_declared_anew_under_a_comparison_costs_no_row() {
         ("labels", "ENUM('a','b')", "ENUM('b','a')"),
         ("members", "SET('a','b')", "SET('b','a')"),
         ("words", "VARCHAR(8)", "ENUM('b','a')"),
+        ("bytes", "VARBINARY(8)", "ENUM('b','a')"),
     ];
     mysql
         .query_batch(

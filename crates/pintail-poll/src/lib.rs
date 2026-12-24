@@ -1050,52 +1050,54 @@ async fn reconcile_cdc_target(
         }
         Ok(())
     };
-    let (ingested, tombstone_count, source_count) = if keys_order_like_mysql(&target.source) {
-        let by_truth = holds_other_numbers(connection, source_database, &target.source).await?;
-        let mut merged = None;
-        if !by_truth {
-            merged = reconcile_by_merge(
+    let (ingested, tombstone_count, source_count) =
+        if merges(connection, source_database, &target.source).await? {
+            let by_truth = holds_other_numbers(connection, source_database, &target.source).await?;
+            let mut merged = None;
+            if !by_truth {
+                merged = reconcile_by_merge(
+                    connection,
+                    source_database,
+                    target,
+                    &snapshot,
+                    version,
+                    chunk_rows,
+                    false,
+                    &mut before_repair,
+                )
+                .await?;
+            }
+            if merged.is_none() {
+                // Again from the start, above whatever a merge wrote before it
+                // came to another number.
+                let snapshot = target.store.snapshot();
+                version = repair_version(&snapshot, &target.store, durable_version)?;
+                merged = reconcile_by_merge(
+                    connection,
+                    source_database,
+                    target,
+                    &snapshot,
+                    version,
+                    chunk_rows,
+                    true,
+                    &mut before_repair,
+                )
+                .await?;
+            }
+            merged
+                .ok_or_else(|| PollError::Decode("a comparison by key was given up".to_owned()))?
+        } else {
+            reconcile_by_lookup(
                 connection,
                 source_database,
                 target,
                 &snapshot,
                 version,
                 chunk_rows,
-                false,
                 &mut before_repair,
             )
-            .await?;
-        }
-        if merged.is_none() {
-            // Again from the start, above whatever a merge wrote before it
-            // came to another number.
-            let snapshot = target.store.snapshot();
-            version = repair_version(&snapshot, &target.store, durable_version)?;
-            merged = reconcile_by_merge(
-                connection,
-                source_database,
-                target,
-                &snapshot,
-                version,
-                chunk_rows,
-                true,
-                &mut before_repair,
-            )
-            .await?;
-        }
-        merged.ok_or_else(|| PollError::Decode("a comparison by key was given up".to_owned()))?
-    } else {
-        reconcile_by_lookup(
-            connection,
-            source_database,
-            target,
-            &snapshot,
-            version,
-            chunk_rows,
-            &mut before_repair,
-        )
-        .await?
-    };
+            .await?
+        };
     // Whatever was counted: a comparison by lookup also writes rows it found
     // unchanged at first and changed when it verified their keys.
     make_durable(&mut target.store)?;
@@ -1119,6 +1121,20 @@ async fn reconcile_cdc_target(
         resync: false,
         error: None,
     })
+}
+
+/// Whether the table's key is ordered alike on both sides (see
+/// [`keys_order_like_mysql`]) and is still of the types it was probed with.
+async fn merges(
+    connection: &mut Conn,
+    database: &str,
+    table: &SourceTable,
+) -> Result<bool, PollError> {
+    if !keys_order_like_mysql(table) {
+        return Ok(false);
+    }
+    let walk = SourceWalk::open(connection, database, table, key_columns(table)?).await?;
+    Ok(walk.as_probed(table))
 }
 
 /// Whether `MySQL`'s `ORDER BY` over the key and the replica's key order
@@ -1485,6 +1501,8 @@ async fn reconcile_by_merge(
         order.splice(0..0, columns.iter().cloned());
     }
     let order = format!(" ORDER BY {}", order.join(","));
+    let walk =
+        SourceWalk::open(connection, source_database, &source, key_columns(&source)?).await?;
     let mut replica = ReplicaCursor::open(snapshot, &source)?;
     let mut ingested = 0;
     let mut tombstones = 0;
@@ -1492,8 +1510,9 @@ async fn reconcile_by_merge(
     let mut last_key: Option<Vec<MysqlValue>> = None;
     loop {
         let (condition, parameters) = keyset_condition(&columns, last_key.as_deref());
+        let mut transaction = connection.start_transaction(TxOpts::default()).await?;
         let rows = fetch_rows_page(
-            connection,
+            &mut transaction,
             source_database,
             &target.source,
             &condition,
@@ -1503,6 +1522,8 @@ async fn reconcile_by_merge(
             0,
         )
         .await?;
+        walk.still(&mut transaction).await?;
+        transaction.commit().await?;
         let fetched = rows.len();
         if !by_truth
             && flags.contains(&true)
@@ -1799,7 +1820,7 @@ async fn poll_table(
     let streamed = if read_otherwise
         && strategy != PollStrategy::AppendRebuild
         && soft_delete.is_none()
-        && keys_order_like_mysql(&target.source)
+        && merges(connection, source_database, &target.source).await?
         && !flags_in_key(&target.source).contains(&true)
     {
         let snapshot = target.store.snapshot();
@@ -2871,8 +2892,6 @@ struct SourceWalk {
     database: String,
     table: String,
     columns: Vec<SourceColumn>,
-    /// Of the columns that hold text; empty when none does. Numbers and times
-    /// have one order.
     declared: Vec<Declared>,
 }
 
@@ -2893,23 +2912,45 @@ impl SourceWalk {
             columns: columns.into_iter().cloned().collect(),
             declared: Vec::new(),
         };
-        let text = |column: &SourceColumn| {
-            let kind = column.mysql_data_type.to_ascii_lowercase();
-            kind.ends_with("char") || kind.ends_with("text") || kind == "enum" || kind == "set"
-        };
-        if walk.columns.iter().any(text) {
-            walk.declared = walk.declared_now(connection).await?;
-            for column in &mut walk.columns {
-                if let Some((_, kind, ..)) = walk
-                    .declared
-                    .iter()
-                    .find(|(name, ..)| name.eq_ignore_ascii_case(&column.name))
-                {
-                    column.mysql_data_type.clone_from(kind);
-                }
+        // Whatever the probe said they are: any of them can be one of labels
+        // by now.
+        walk.declared = walk.declared_now(connection).await?;
+        for column in &mut walk.columns {
+            if let Some((_, kind, ..)) = walk
+                .declared
+                .iter()
+                .find(|(name, ..)| name.eq_ignore_ascii_case(&column.name))
+            {
+                column.mysql_data_type.clone_from(kind);
             }
         }
         Ok(walk)
+    }
+
+    /// Whether the columns are of the types they were probed with.
+    fn as_probed(&self, table: &SourceTable) -> bool {
+        self.columns.iter().all(|column| {
+            let mut probed = table.columns.iter();
+            probed.any(|probed| {
+                probed.id == column.id
+                    && probed
+                        .mysql_data_type
+                        .eq_ignore_ascii_case(&column.mysql_data_type)
+            })
+        })
+    }
+
+    /// Ends the walk where the columns are declared in another way by now.
+    /// Asked in one transaction with a page, which keeps the source from
+    /// changing them in between.
+    async fn still<C: Queryable>(&self, connection: &mut C) -> Result<(), PollError> {
+        if self.declared_now(connection).await? == self.declared {
+            return Ok(());
+        }
+        Err(PollError::Decode(format!(
+            "the source changed the key of {} while it was read",
+            self.table
+        )))
     }
 
     async fn declared_now<C: Queryable>(
@@ -2941,8 +2982,7 @@ impl SourceWalk {
         self.walk().place(row, places, width)
     }
 
-    /// See [`Walk::page`]. The declaration is read in one transaction with the
-    /// page, which keeps the source from changing it in between.
+    /// See [`Walk::page`].
     async fn page(
         &self,
         connection: &mut Conn,
@@ -2952,23 +2992,12 @@ impl SourceWalk {
         rows: usize,
     ) -> Result<Vec<Row>, PollError> {
         let (walk, table) = (self.walk(), qualified(&self.database, &self.table));
-        if self.declared.is_empty() {
-            return Ok(walk
-                .page(connection, select, &table, last, first, rows)
-                .await?);
-        }
         let mut transaction = connection.start_transaction(TxOpts::default()).await?;
         let page = walk
             .page(&mut transaction, select, &table, last, first, rows)
             .await?;
-        let declared = self.declared_now(&mut transaction).await?;
+        self.still(&mut transaction).await?;
         transaction.commit().await?;
-        if declared != self.declared {
-            return Err(PollError::Decode(format!(
-                "the source changed the key of {} while it was read",
-                self.table
-            )));
-        }
         Ok(page)
     }
 }
@@ -3151,8 +3180,8 @@ async fn fetch_from_cursor(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_rows_page(
-    connection: &mut Conn,
+async fn fetch_rows_page<C: Queryable>(
+    connection: &mut C,
     database: &str,
     table: &SourceTable,
     condition: &str,
