@@ -19,7 +19,7 @@ use pintail_backup::{
 };
 use pintail_meta::{
     BackupConfigRecord, BackupRecord, NewBackup, NewBackupConfig, RestoredCheckpoint,
-    RestoredDatabase, RestoredSchemaVersion, RestoredTable, TableRecord,
+    RestoredDatabase, RestoredSchemaVersion, RestoredTable, SourceMark, TableRecord,
 };
 use pintail_probe::ProbeReport;
 use pintail_store::{BackupSegment, StoreOptions, TableSnapshot, TableStore};
@@ -138,6 +138,10 @@ struct ControlPlane {
     /// release before 0.1.9.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_server: Option<String>,
+    /// What is kept about it for the position, by the name of the mark: how
+    /// its log files began among it, by which a server without a UUID is known.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    source_marks: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -919,6 +923,15 @@ fn control_plane(
             schema_history,
         });
     }
+    let mut source_marks = BTreeMap::new();
+    for mark in SourceMark::ALL {
+        if let Some(value) = metadata
+            .source_mark(mark, &database.id)
+            .map_err(ApiError::internal)?
+        {
+            source_marks.insert(mark.name().to_owned(), value);
+        }
+    }
     Ok(ControlPlane {
         database: ControlDatabase {
             name: database.name.clone(),
@@ -942,6 +955,7 @@ fn control_plane(
         source_server: metadata
             .source_server(&database.id)
             .map_err(ApiError::internal)?,
+        source_marks,
     })
 }
 
@@ -1001,6 +1015,11 @@ fn register_restore(
     })?;
     if let Some(server) = &control.source_server {
         metadata.set_source_server(database_id, server)?;
+    }
+    for mark in SourceMark::ALL {
+        if let Some(value) = control.source_marks.get(mark.name()) {
+            metadata.set_source_mark(mark, database_id, Some(value))?;
+        }
     }
     Ok(())
 }
@@ -1359,10 +1378,26 @@ mod segment_check_tests {
                 metadata
                     .set_source_server(DATABASE, server)
                     .expect("its server");
+                metadata
+                    .upsert_snapshot_checkpoint(
+                        DATABASE,
+                        "filepos",
+                        None,
+                        Some("bin.000007"),
+                        Some(500),
+                        "2026-12-24T00:00:00Z",
+                    )
+                    .expect("a position");
+                for mark in SourceMark::ALL {
+                    metadata
+                        .set_source_mark(mark, DATABASE, Some(mark.name()))
+                        .expect("a mark");
+                }
             }
             let database = metadata.database(DATABASE).expect("read").expect("there");
             let tables = metadata.tables(DATABASE).expect("tables");
-            let control = control_plane(&metadata, &database, &tables, None);
+            let at = metadata.snapshot_checkpoint(DATABASE).expect("read");
+            let control = control_plane(&metadata, &database, &tables, at.as_ref());
             let manifest = serde_json::to_string(&control.expect("control plane")).expect("json");
             // A manifest from before 0.1.9 has no such entry.
             assert_eq!(manifest.contains("source_server"), server.is_some());
@@ -1379,6 +1414,10 @@ mod segment_check_tests {
             .expect("restored");
             let of = metadata.source_server(&restored).expect("read");
             assert_eq!(of.as_deref(), server);
+            for mark in SourceMark::ALL {
+                let kept = metadata.source_mark(mark, &restored).expect("read");
+                assert_eq!(kept.as_deref(), server.map(|_| mark.name()));
+            }
         }
     }
 

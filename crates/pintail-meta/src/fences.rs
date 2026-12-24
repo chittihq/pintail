@@ -68,7 +68,19 @@ pub enum SourceMark {
 }
 
 impl SourceMark {
-    const ALL: [Self; 4] = [
+    /// What a backup calls it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::LogHeads => "log_heads",
+            Self::CopiedFrom => "copied_from",
+            Self::VersionFloor => "version_floor",
+            Self::WithoutEffect => "without_effect",
+        }
+    }
+
+    /// All of them.
+    pub const ALL: [Self; 4] = [
         Self::LogHeads,
         Self::CopiedFrom,
         Self::VersionFloor,
@@ -82,13 +94,7 @@ impl SourceMark {
     }
 
     fn key(self, database_id: &str) -> String {
-        let kind = match self {
-            Self::LogHeads => "cdc.log_heads",
-            Self::CopiedFrom => "cdc.copied_from",
-            Self::VersionFloor => "cdc.version_floor",
-            Self::WithoutEffect => "cdc.without_effect",
-        };
-        format!("{kind}.{database_id}")
+        format!("cdc.{}.{database_id}", self.name())
     }
 }
 
