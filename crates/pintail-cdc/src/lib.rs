@@ -2127,20 +2127,41 @@ async fn run_cdc_inner(
                     };
                     let tells = head.tells();
                     if let Some(applied) = &position.gtid_set {
-                        let said =
-                            lineage::log_opened_by_name(&metadata, database_id, head.clone())?;
-                        if let lineage::Reopened::StartedOver { why, last } = said {
-                            let server = stream_called.as_deref();
-                            let last = last.as_ref();
+                        let said = lineage::log_opened_by_name(
+                            &metadata,
+                            database_id,
+                            head.clone(),
+                            !log_known,
+                        )?;
+                        let (why, last, further) = match said {
+                            lineage::Reopened::Fine => (None, None, false),
+                            lineage::Reopened::StartedOver { why, last } => {
+                                (Some(why), last, false)
+                            }
+                            lineage::Reopened::Further { why, last } => {
+                                (Some(why), Some(last), true)
+                            }
+                        };
+                        if let Some(why) = why {
+                            // Of the server that sends this log, whichever
+                            // else answers at its address.
                             if Box::pin(in_time(guard::history_is_gone(
-                                pool, server, applied, last,
+                                source.pool(),
+                                stream_called.as_deref(),
+                                applied,
+                                last.as_ref(),
+                                further,
                             )))
                             .await?
                             {
                                 other_log = Some(why);
                                 break;
                             }
-                            lineage::log_renumbered(&metadata, database_id, head)?;
+                            if further {
+                                lineage::log_opened_by_name(&metadata, database_id, head, false)?;
+                            } else {
+                                lineage::log_renumbered(&metadata, database_id, head)?;
+                            }
                         }
                     } else if let Some(why) = lineage::log_opened(&metadata, database_id, head)? {
                         other_log = Some(why);

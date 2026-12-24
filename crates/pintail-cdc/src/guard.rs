@@ -1017,6 +1017,7 @@ pub(crate) fn doubt_by_log(
 /// mirror read it - up to `last`, if it is back before that - means to have in
 /// its log what was applied from there. It does not where it was told that all of that is purged, as a
 /// log is started over without losing its history.
+/// With `further` its log goes on after `last`, which may have been purged.
 ///
 /// # Errors
 ///
@@ -1026,8 +1027,9 @@ pub(crate) async fn history_is_gone(
     server: Option<&str>,
     applied: &MysqlGtidSet,
     last: Option<&LogHead>,
+    further: bool,
 ) -> Result<bool, CdcError> {
-    let mut connection = pool.get_conn().await?;
+    let mut connection = pintail_probe::connect(pool).await?;
     let asked = server_identity(&mut connection).await;
     if asked.called.as_deref() != server {
         return Err(CdcError::Mysql(
@@ -1061,7 +1063,7 @@ pub(crate) async fn history_is_gone(
         .iter()
         .any(|(file, _)| file.eq_ignore_ascii_case(&last.file))
     {
-        return Ok(true);
+        return Ok(!further);
     }
     let opened = open_log(&connection, &asked, &last.file, 4).await?;
     Ok(!opened.head.is_some_and(|head| head.is(last)))

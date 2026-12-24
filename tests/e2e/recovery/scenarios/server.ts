@@ -607,9 +607,10 @@ async function stranger(subject: Subject, id: number, rows: number, origin: stri
  * goes on: each new transaction takes a number the mirror has already. That
  * looks like a server that gets what it lacked, and it never gets that.
  * `seen` is whether the mirror watches the numbers come back.
- * `rotated` is whether its log has come to the same file names again.
+ * `rotated` is whether its log has come to the same file names again, or
+ * past them while it gave the numbers out.
  */
-const reset = (ctx: Context, seen: boolean, rotated = false) => pair(ctx, async (subject, primary, replica) => {
+const reset = (ctx: Context, seen: boolean, rotated: boolean | 'past' = false) => pair(ctx, async (subject, primary, replica) => {
   await promote(replica)
   // Read before, so that the mirror knows the log it is in.
   await ctx.restart()
@@ -622,9 +623,9 @@ const reset = (ctx: Context, seen: boolean, rotated = false) => pair(ctx, async 
   const write = async (from: number, count: number) => { for (let n = 0; n < count; n++) await statement(primary, `INSERT INTO ${subject.schema}.a_side VALUES(${20_000 + from + n},1,'after the reset')`) }
   // The mirror holds some 220 transactions: up to less, then past them.
   if (seen) { await write(0, 100); await asks(subject); await write(100, 400) } else {
-    await write(0, 500)
+    for (let n = 0; n < 500; n += 50) { await write(n, 50); if (rotated === 'past') await statement(primary, 'FLUSH BINARY LOGS') }
     // Up to files of the names the mirror knows, begun at another time.
-    for (let n = 0; rotated && n < 6; n++) { await statement(primary, 'FLUSH BINARY LOGS'); await write(1_000 + n, 1) }
+    for (let n = 0; rotated === true && n < 6; n++) { await statement(primary, 'FLUSH BINARY LOGS'); await write(1_000 + n, 1) }
     await ctx.start()
   }
   const { message, confirm: name } = await asks(subject)
@@ -1432,7 +1433,7 @@ async function polledBackAndUp(ctx: Context) {
  * semi-synchronous replica that never answers holds a commit at just that
  * moment; the mirror does not get to know that this is why.
  */
-async function hang(subject: Subject, source: Source, ctx: Context) {
+async function hang(subject: Subject, source: Source, ctx: Context, unread = false) {
   subject.proxy.hidden = ['Rpl_semi_sync_source_wait_sessions', 'Rpl_semi_sync_master_wait_sessions']
   await statement(source, "INSTALL PLUGIN rpl_semi_sync_source SONAME 'semisync_source.so'; SET GLOBAL rpl_semi_sync_source_timeout=600000; SET GLOBAL rpl_semi_sync_source_enabled=ON")
   const [[log]] = await source.root.query({ sql: 'SHOW BINARY LOG STATUS', rowsAsArray: true }) as any
@@ -1440,6 +1441,8 @@ async function hang(subject: Subject, source: Source, ctx: Context) {
   writer.on('error', () => {})
   const commit = writer.query("INSERT INTO a_side VALUES(9100,1,'hangs')").catch(() => {})
   await until('the mirror has it', async () => (await subject.replicaRows('SELECT COUNT(*) FROM a_side WHERE id=9100'))[0][0] === '1', 30_000)
+  // Neither the files nor the log itself: only what its sessions hold is left to ask.
+  if (unread) await statement(source, "REVOKE REPLICATION CLIENT, REPLICATION SLAVE ON *.* FROM 'pintail'@'%'")
   const { faults, message } = await standsStill(subject, 25)
   const wait = (await subject.status()).replication.waiting_for_source
   if (wait?.needs_confirmation !== false) faults.push('asks an operator')
@@ -1448,11 +1451,12 @@ async function hang(subject: Subject, source: Source, ctx: Context) {
   return { commit, writer, file: String(log[0]), position: String(log[1]) }
 }
 
-const hangs = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+const hangs = (ctx: Context, unread = false) => pair(ctx, async (subject, primary, replica) => {
   await promote(replica)
   await ctx.restart()
   const copied = await copies(subject)
-  const { commit, writer } = await hang(subject, primary, ctx)
+  const { commit, writer } = await hang(subject, primary, ctx, unread)
+  if (unread) await statement(primary, "GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%'")
   await statement(primary, 'SET GLOBAL rpl_semi_sync_source_enabled=OFF')
   await commit
   writer.destroy()
@@ -1512,7 +1516,8 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-wait-ended', area: 'operator', promise, run: ended },
   { slug: 'server-wait-polled', area: 'operator', promise, run: polled },
   { slug: 'server-commit-held-back', area: 'operator', long: true, promise, run: held },
-  { slug: 'server-commit-hangs', area: 'operator', long: true, collectReports: true, promise, run: hangs },
+  { slug: 'server-commit-hangs', area: 'operator', long: true, collectReports: true, promise, run: ctx => hangs(ctx) },
+  { slug: 'server-commit-hangs-unread', area: 'operator', long: true, collectReports: true, promise, run: ctx => hangs(ctx, true) },
   { slug: 'server-killed-in-a-commit', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit(false) },
   { slug: 'server-killed-and-log-cut', area: 'operator', long: true, collectReports: true, promise, run: killedInCommit(true) },
   { slug: 'server-different', area: 'operator', long: true, promise, run: ctx => different(ctx, 'rows') },
@@ -1540,6 +1545,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-idle-rotation', area: 'operator', long: true, promise, run: idleRotation() },
   { slug: 'server-idle-rotation-mariadb', area: 'operator', long: true, promise, run: idleRotation('mariadb:11.4') },
   { slug: 'server-reset-and-rotated', area: 'operator', long: true, promise, run: ctx => reset(ctx, false, true) },
+  { slug: 'server-reset-and-rotated-past', area: 'operator', long: true, promise, run: ctx => reset(ctx, false, 'past') },
   { slug: 'server-silent-after-a-purge', area: 'operator', long: true, promise, run: silent },
   { slug: 'server-balanced-by-turns', area: 'operator', long: true, promise, run: balanced(2, false) },
   { slug: 'server-balanced-three-by-turns', area: 'operator', long: true, promise, run: balanced(3, false) },
