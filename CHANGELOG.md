@@ -6,8 +6,80 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+The metadata schema stays at version 26 and the segment format at version 8,
+so this release, 0.1.8 and 0.1.8-rc4 open each other's directories. An older
+one started again has its own faults again, and does not ask before it copies
+from another server.
+
+Some tables an older release stored wrong are repaired only by a new copy,
+made after the upgrade and not before: see the entries under Fixed on sources
+without GTIDs that restarted, and on tables with an `ENUM` or a `SET` in their
+key.
+
+### Added
+
+- The status of a database says why nothing is read from its source, in
+  `waiting_for_source`: which server answers, which one the rows here came
+  from, how many transactions are missing, since when, whether an operator has
+  to decide, and how. The dashboard shows it and asks before it replaces
+  tables.
+- A forced snapshot can name the server it is to copy from
+  (`{"force": true, "server": "..."}`), and copies from no other.
+- For a polled database an operator can say that a server has the same data
+  (`POST /api/databases/<id>/source`). It is polled like the ones that are
+  known, and nothing is copied. For a server without a UUID, as every MariaDB,
+  the operator can also choose that its host name does not count, as in a
+  container that gets another one each time it is made.
+
+### Changed
+
+- Another MySQL server behind the same address no longer replaces the mirror
+  unasked. Before a table is emptied, copied, compared or retired, Pintail
+  looks whether the source is the server the rows here came from, or one that
+  holds all of their transactions. It stops and asks when it is another server,
+  when its history or its log was started over, and when the database has no
+  tables there. The rows stay and are served, and the database does not read as
+  caught up. A forced snapshot that does not name the server is refused while
+  that is open. Up to now a wrong connection string or a failover could end in
+  a copy of everything, in tables with the rows of two servers, or in tables
+  retired because the other server lacked them; under polling, and by file and
+  offset, the database could read as caught up all the same.
+- A server that lacks transactions the mirror has applied is waited for, and
+  nothing is read from it meanwhile: for a minute in which it gets none of
+  them, for an hour if it is set up as a replica, and without end while it
+  holds a commit back for a semi-synchronous replica. After that an operator is
+  asked.
+- With GTIDs, a failover to a server that has executed everything the mirror
+  holds goes on without a copy. It took a full copy where the new primary's own
+  transaction numbers were lower than those stored.
+- A difference of two unsigned columns below zero is refused with error 1690,
+  as in MySQL, where it is a column of the result, unless the session has
+  `NO_UNSIGNED_SUBTRACTION`. It was sent as a negative number under an unsigned
+  column. `docs/limitations.md` names where it is still answered.
+- Result columns are declared with MySQL's types in more places. `COUNT` is
+  BIGINT and no longer BIGINT UNSIGNED inside expressions, and no longer DECIMAL
+  in some grouped joins over large tables. `INSTR`, `LOCATE`, `FIELD`,
+  `FIND_IN_SET`, `ASCII`, `ORD`, `BIT_COUNT`, `YEARWEEK`, `UNIX_TIMESTAMP` and
+  `EXTRACT(YEAR FROM ...)` are BIGINT with a sign. Set operations,
+  `IFNULL`, `COALESCE`, `GREATEST`, `LEAST`, `LAG` and `LEAD` are declared by
+  all of their values, arithmetic beside a BIGINT UNSIGNED is unsigned,
+  `NULLIF`, `MIN` and `MAX` of a `BIT` are a `BIT`, and the key of a
+  `WITH ROLLUP` that is sorted or read from a derived table is an INT.
+- A schema statement in the stream reads the source's catalogue once for the
+  whole database instead of four times for each table. For 173 tables on one
+  host that took 0.06 s instead of 0.3 s, and it saves the round trips on a
+  network. The stream waits for it.
+
 ### Fixed
 
+- After a restart of a source without GTIDs, as every MariaDB and a MySQL
+  with `gtid_mode` off, the mirror follows the log into its next file. A log
+  file that ends because the server stopped does not name the next one, and the
+  mirror went on under the old name. Usually it then copied everything again.
+  In rare cases single changes were lost for good, and once the log had rotated
+  the database read as caught up. The upgrade does not bring such changes back,
+  and nothing names them: if the source restarted since the last full copy, take
+  a forced snapshot after the upgrade.
 - A table with an `ENUM` or a `SET` in its key is copied and compared whole
   whatever the order of its labels. Up to now the next page was asked for by
   the label's text, where the source sorts by its place in the declaration:
@@ -18,6 +90,85 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`resync_advised`): resync them after the upgrade, not before. Polled tables
   are put right by their next full comparison, and a copy that the upgrade
   cuts short starts over.
+- A table with other numbers than 0 and 1 in a `TINYINT(1)` column of its key
+  is compared and copied right. With change capture a full comparison could
+  remove live rows or never end, and with negative numbers a table of more than
+  100,000 rows could not be copied at all.
+- Tagged GTIDs of MySQL 8.3 and later (`SET gtid_next = 'AUTOMATIC:tag'`) no
+  longer stop change capture.
+- With GTIDs, a source transaction of more than 16.7 million row changes that
+  was read twice, after a stop or a failed write, no longer costs another table
+  its next changes.
+- On a source that tells the letter case of names apart
+  (`lower_case_table_names=0`), `App` and `app` are two databases, and `Report`
+  and `report` two tables, everywhere. Rows, schema statements and drops of the
+  one were applied to the other.
+- A table that was retired because a copy did not find it at the source, or
+  because it was dropped, is followed again when the source has it once more. A
+  resync copied its rows and showed it as `streaming`, but no later change was
+  applied. Tables an earlier release left like that are copied again by
+  themselves, one without a key as well.
+- A followed table is no longer lost without a message, where new tables are
+  not taken in by themselves or a list leaves its new name out, when it is
+  renamed twice, replaced and renamed, or when the process ends between a rename
+  and the copy that follows it.
+- A `DROP` or a rename of a table that waits for its copy is applied to it. A
+  copy made after a table was dropped and made again is kept when the stream
+  reads the `CREATE`, and is not wiped and made again.
+- A look at the source's tables that began earlier no longer replaces a later
+  one. A table added over the API meanwhile was not mirrored, and one that was
+  made again could be known by its old key.
+- A table whose key gets the same columns in another order is copied again,
+  also when the new order was seen before the stream read the statement. An
+  update could add a second version of a row, and a delete could miss one.
+- A copy that finds its table changed since it looked starts over at once, up
+  to three times, instead of waiting 15 seconds and more. A table that is
+  dropped and made again no longer waits out the time after a failed copy of
+  the one before.
+- A source is read without `PAD_CHAR_TO_FULL_LENGTH` and without its limit on
+  how long a statement runs. Under the first, virtual columns over a `CHAR` were
+  stored with padding; the second (`max_execution_time`, or `max_statement_time`
+  on MariaDB) ended a long copy each time it was tried.
+- Under polling, a row updated while a table was read by its cursor no longer
+  makes others be passed over until the next reconciliation.
+- Under polling, a table without a key is no longer emptied and filled again
+  when one of its rows changed. Only the changed rows are written, at once, so
+  no statement sees too few rows. The rows are compared as they come, without
+  holding the table in memory.
+- Under polling, a row replaced by another with the same `UNIQUE` value no
+  longer counts as a full comparison of its table. While that went on in every
+  cycle, rows deleted at the source stayed.
+- Under polling, a full comparison no longer has the database read as caught up
+  for a cycle when rows changed behind the page it was reading.
+- An `ENUM`, `SET` or `BIT` column named as a polled table's cursor no longer
+  has new rows passed over. The table is compared by its checksums instead.
+- In a prepared statement, a set operation that mixes `COUNT` or an unsigned
+  BIGINT with a signed number, or an integer with a later DECIMAL, returns the
+  right numbers, and `IFNULL(tinyint_col, 300)` is 300 and not 44. A value is
+  never cut to the declared type of its column: where the result has begun to
+  be sent and the type cannot hold it, the statement ends with an error.
+- `COUNT(*) - 10` over fewer than ten rows, `COUNT(*) * -1`,
+  `LENGTH(a) - LENGTH(b)` and `UNIX_TIMESTAMP(a) - UNIX_TIMESTAMP(b)` below zero
+  are answered instead of refused as out of range.
+- A set operation of a signed integer column and an unsigned one narrower than
+  BIGINT no longer fails with "vector requires Int64". A truth value united with a `TINYINT` is a `TINYINT`;
+  every number but 0 read as 1.
+- A prepared `LIMIT ?` or `OFFSET ?` is declared as the number it is. mysql2
+  3.25 sent a number as a DOUBLE otherwise, which was refused with error 1210.
+- A `?` inside a string or a quoted name in an executable comment (`/*! ... */`)
+  is no longer counted as a parameter.
+- `x IN ((SELECT ...), 0)`, a list that opens with a subquery, is read; it was a
+  syntax error.
+- `RAND()` and `UUID()` in a join condition, or beside a column in `WHERE` over
+  a join, are drawn once for each joined row, and `RAND()` once for each row
+  tested by a correlated `IN` or `NOT IN`. Some plans drew them for each row of
+  one side, or for each candidate.
+- A `BIT` beside a string or a date in `IFNULL`, `COALESCE`, `GREATEST`,
+  `LEAST`, `LAG` and `LEAD` is the bytes it holds, and beside a `FLOAT` it makes
+  the result a DOUBLE.
+- `FORMAT` reads its decimals as MySQL does (as 32 bits, and from text by its
+  digits) and shows the digits a division carries. `EXTRACT` of a clock field
+  from text with an over-long year follows MySQL instead of being NULL.
 
 ## [0.1.8] - 2026-12-23
 
