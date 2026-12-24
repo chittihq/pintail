@@ -2178,6 +2178,32 @@ pub(super) mod tests {
         );
     }
 
+    /// `MySQL` 8.0 and 8.4 declare a LIMIT and an OFFSET BIGINT UNSIGNED when
+    /// they are prepared, and a client may send a number as what is declared:
+    /// declared as text it came as a DOUBLE, which neither takes.
+    #[tokio::test]
+    async fn a_prepared_limit_is_declared_as_the_count_it_is() {
+        use pintail_protocol::{ColumnFlags, ColumnType, Handler};
+        let (_directory, mut backend) = local_backend();
+        let prepared = backend
+            .prepare(b"SELECT a FROM (SELECT 1 AS a LIMIT ?) d WHERE a = ? LIMIT ? OFFSET ?")
+            .await
+            .unwrap();
+        let count = (
+            ColumnType::MysqlTypeLonglong,
+            ColumnFlags::UNSIGNED_FLAG | ColumnFlags::BINARY_FLAG,
+            21,
+        );
+        let declared = prepared
+            .parameters
+            .iter()
+            .map(|column| (column.coltype, column.colflags, column.column_length))
+            .collect::<Vec<_>>();
+        assert_eq!(declared.len(), 4);
+        assert_eq!([declared[0], declared[2], declared[3]], [count; 3]);
+        assert_eq!(declared[1].0, ColumnType::MysqlTypeVarString);
+    }
+
     #[tokio::test]
     async fn select_assignments_persist_and_read_previous_rows() {
         use pintail_protocol::Handler;

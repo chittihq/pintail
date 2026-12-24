@@ -260,6 +260,13 @@ stays readable as a list of things to fix.
   `GREATEST` and `LEAST` of a MEDIUMINT UNSIGNED and a signed column, a
   YEAR beside a column of another integer type, and `LAG` or `LEAD` with a
   negative or a MEDIUMINT's written default.
+- Preparing a statement declares each parameter VARCHAR, but BIGINT UNSIGNED
+  in `LIMIT` and `OFFSET` as `MySQL` does. `MySQL` declares one by what stands
+  beside it: BIGINT beside an integer (`id = ?`, `? + 1`, `IFNULL(id, ?)`,
+  `LEFT(s, ?)`, `CAST(? AS SIGNED)`), YEAR, BIT, DECIMAL, DOUBLE, JSON and the
+  calendar types likewise. A client that sends a number by the declared type
+  then sends an integer to `MySQL` and a DOUBLE here, which a comparison reads
+  alike.
 - A parameter of a prepared statement is typed by the value bound to it,
   where `MySQL` 8.4 types it by what stands beside it: over an integer
   column, `IFNULL(col, ?)`, `IF(c, col, ?)` and `UNION ... SELECT ?` are

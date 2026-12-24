@@ -3265,6 +3265,7 @@ impl Handler for Backend {
         let statement_id = self.next_statement_id;
         self.next_statement_id = self.next_statement_id.wrapping_add(1).max(1);
         self.prepared_bytes = self.prepared_bytes.saturating_add(sql.len());
+        let counts: Vec<bool> = limit_parameters;
         self.prepared.insert(
             statement_id,
             Prepared {
@@ -3273,7 +3274,7 @@ impl Handler for Backend {
                 parameters,
                 parameter_types: None,
                 used_long_data: false,
-                limit_parameters,
+                limit_parameters: counts.clone(),
                 integer_cast_parameters,
                 parameter_columns,
                 nullable: output.fields.iter().map(|field| field.nullable).collect(),
@@ -3292,6 +3293,15 @@ impl Handler for Backend {
                     format!("param_{}", index + 1),
                     ColumnType::MysqlTypeVarString,
                 );
+                // A client may send a number as the type declared here, and
+                // as a DOUBLE where that is none, which a LIMIT refuses.
+                if counts.get(index) == Some(&true) {
+                    column.coltype = ColumnType::MysqlTypeLonglong;
+                    column.colflags = ColumnFlags::UNSIGNED_FLAG | ColumnFlags::BINARY_FLAG;
+                    column.column_length = 21;
+                    column.character_set = 63;
+                    return column;
+                }
                 column.column_length = 1024;
                 column.character_set = mysql_text_character_set(&charset, negotiated);
                 column
