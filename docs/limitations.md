@@ -238,8 +238,14 @@ stays readable as a list of things to fix.
   narrower than BIGINT UNSIGNED (`u + 1` over an INT UNSIGNED column) are
   typed BIGINT where `MySQL` types them BIGINT UNSIGNED. A negative result
   is answered (`u - 5` where `u` is 3) where `MySQL` refuses it with error
-  1690, and a product of two INT UNSIGNED columns past 9223372036854775807
+  1690; of two unsigned columns (`u - v`) it is refused as a column of the
+  result, and answered where a WHERE or an aggregate reads it, and a product of two INT UNSIGNED columns past 9223372036854775807
   is refused where `MySQL` answers it.
+- `a OR b` and an aggregate's `CASE WHEN a AND b THEN ... END` compute `b`
+  for rows `a` has decided, and a derived table's columns are computed for
+  rows the query around it filters out. Where `b` is BIGINT UNSIGNED
+  arithmetic below zero (`u <= 100 OR u - 100 > 5`), the statement is
+  refused with error 1690 and `MySQL` answers it.
 - A MEDIUMINT column is declared INT in result-set metadata. Some other
   integer columns are declared wider than `MySQL` declares them, with the
   same values: `IF` and `CASE` over integer columns of different types,

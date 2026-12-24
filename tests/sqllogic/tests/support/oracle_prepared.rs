@@ -66,7 +66,7 @@ const MANY_ROWS: usize = 6_000;
 /// How the statements come out: with `MySQL`'s rows, of those streamed, of
 /// those under another type, answered only here, refused. A change in either
 /// direction is looked at and pinned again.
-pub const PINNED: [usize; 5] = [5_865, 863, 460, 13, 922];
+pub const PINNED: [usize; 5] = [5_866, 863, 460, 13, 926];
 
 /// One statement of the sweep, with the parameters it is prepared with.
 pub struct Case {
@@ -364,6 +364,10 @@ fn arithmetic(cases: &mut Vec<String>) {
         "SELECT GREATEST(d, n), GREATEST(f, n), GREATEST(d, 1.5), LEAST(d, n, 0) FROM widths",
         "SELECT COUNT(*) + 1, SUM(u64) + 1 FROM widths",
         "SELECT u8 + u8, u8 * u16, u64 + u8 FROM widths WHERE id > 1",
+        "SELECT u8 - u16, u16 - u8 FROM widths WHERE id > 1",
+        "SELECT u8 - u16 FROM widths",
+        "SELECT u8 - u32 AS x FROM widths GROUP BY x",
+        "SELECT x FROM (SELECT u8 - u16 AS x FROM widths) d",
     ] {
         cases.push(sql.to_owned());
     }
@@ -457,6 +461,7 @@ fn streamed(cases: &mut Vec<String>) {
         "GREATEST(f, n)",
         "GREATEST(d, 1.5)",
         "s32 * 1.5",
+        "u8 - u16",
         "b8",
         "b64",
     ] {
@@ -695,7 +700,12 @@ fn refusal_allowed(case: &Case, message: &str, theirs: &Outcome) -> bool {
                 || (message.contains("out of range")
                     && (matches!(theirs, Err(Failure::Refused(_))) || message.contains("'abs(")))
         }
-        _ => false,
+        // A difference of unsigned columns below zero.
+        Area::Expression | Area::Streamed => {
+            message.contains("BIGINT UNSIGNED value is out of range")
+                && matches!(theirs, Err(Failure::Refused(theirs)) if theirs.contains("1690"))
+        }
+        Area::Parameters => false,
     }
 }
 

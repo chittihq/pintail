@@ -3572,6 +3572,11 @@ fn query_output_to_response(
             }
             Err(Unencoded::Stopped(kind, message)) => return Response::Error(kind, message),
             Err(Unencoded::Misfit { column, value }) => {
+                if let Some((kind, message)) =
+                    unsigned_refusal(&columns[column], &fields[column].name, &value)
+                {
+                    return Response::Error(kind, message);
+                }
                 let declared = fields[column]
                     .wire_column
                     .get_or_insert_with(|| columns[column].clone());
@@ -3865,14 +3870,18 @@ impl crate::engine::RowSink for WireSink {
                 // the declarations, so a value outside its own is refused.
                 let (kind, message) = match failure {
                     Unencoded::Stopped(kind, message) => (kind, message),
-                    Unencoded::Misfit { column, .. } => (
-                        ErrorKind::ErUnknownError,
-                        format!(
-                            "a value of column '{}' does not fit the type the column was \
-                             declared with; CAST the column to a wider type",
-                            self.fields[column].name
-                        ),
-                    ),
+                    Unencoded::Misfit { column, value } => {
+                        let name = &self.fields[column].name;
+                        unsigned_refusal(&self.columns[column], name, &value).unwrap_or_else(|| {
+                            (
+                                ErrorKind::ErUnknownError,
+                                format!(
+                                    "a value of column '{name}' does not fit the type the \
+                                     column was declared with; CAST the column to a wider type"
+                                ),
+                            )
+                        })
+                    }
                 };
                 let _ = chunks.blocking_send(RowChunk::Failed(kind, message));
                 self.chunks = None;
@@ -3933,7 +3942,37 @@ fn text_fits(field: &QueryField, cell: &Cell<'_>) -> bool {
         _ => return true,
     };
     field.wire_column.as_ref().is_none_or(|column| {
-        column.coltype != ColumnType::MysqlTypeBit || bit_bytes(column, number).is_some()
+        if column.coltype == ColumnType::MysqlTypeBit {
+            bit_bytes(column, number).is_some()
+        } else {
+            !below_unsigned(column, number)
+        }
+    })
+}
+
+/// Whether `number` is negative under a declaration without a sign that a
+/// difference of unsigned integers has, a BIGINT or once stored an INT:
+/// `MySQL` refuses it.
+fn below_unsigned(column: &Column, number: i128) -> bool {
+    number < 0
+        && column.colflags.contains(ColumnFlags::UNSIGNED_FLAG)
+        && matches!(
+            column.coltype,
+            ColumnType::MysqlTypeLong | ColumnType::MysqlTypeLonglong
+        )
+}
+
+/// The error `MySQL` ends a statement with whose `column` would hold `value`
+/// below zero without a sign.
+fn unsigned_refusal(column: &Column, name: &str, value: &Value) -> Option<(ErrorKind, String)> {
+    let Value::Int64(number) = value else {
+        return None;
+    };
+    below_unsigned(column, i128::from(*number)).then(|| {
+        (
+            ErrorKind::ErDataOutOfRange,
+            format!("BIGINT UNSIGNED value is out of range in '{name}'"),
+        )
     })
 }
 
@@ -7752,12 +7791,6 @@ mod result_ceiling_tests {
                 ColumnType::MysqlTypeNewdecimal,
             ),
             (
-                (big, 20, true),
-                Value::Int64(-1),
-                DataType::Int64,
-                ColumnType::MysqlTypeNewdecimal,
-            ),
-            (
                 (big, 20, false),
                 text("1.5"),
                 DataType::Decimal {
@@ -7831,6 +7864,68 @@ mod result_ceiling_tests {
                 assert!(message.contains("does not fit the type"), "{message}");
             }
             _ => panic!("the stream did not end with an error"),
+        }
+    }
+
+    /// `MySQL` 8.4 refuses `u8_col - u16_col` below zero, unless the
+    /// session has `NO_UNSIGNED_SUBTRACTION`, which declares it signed.
+    #[test]
+    fn a_negative_difference_of_unsigned_columns_is_refused_as_mysql_does() {
+        for (coltype, binary, unsigned) in [
+            (super::ColumnType::MysqlTypeLong, true, true),
+            (super::ColumnType::MysqlTypeLonglong, true, true),
+            (super::ColumnType::MysqlTypeLonglong, false, true),
+            (super::ColumnType::MysqlTypeLonglong, true, false),
+            (super::ColumnType::MysqlTypeLonglong, false, false),
+        ] {
+            let mut column = super::Column::new("u - v", coltype);
+            column
+                .colflags
+                .set(super::ColumnFlags::UNSIGNED_FLAG, unsigned);
+            let field = super::QueryField {
+                wire_column: Some(column),
+                name: "u - v".to_owned(),
+                data_type: Some(super::DataType::Int64),
+                nullable: true,
+                collation: None,
+                group_concat: false,
+                geometry: false,
+                timestamp: false,
+                wire_hint: None,
+            };
+            let rows = || vec![vec![super::Value::Int64(4)], vec![super::Value::Int64(-4)]].into();
+            let output = super::QueryOutput {
+                fields: vec![field.clone()],
+                rows: rows(),
+                stats: super::QueryStats::default(),
+                truncated: false,
+                affected: None,
+            };
+            let refusal = "BIGINT UNSIGNED value is out of range in 'u - v'";
+            match super::query_output_to_response(Ok(output), 1024, "utf8mb4", 224, binary, 0) {
+                super::Response::Error(kind, message) if unsigned => {
+                    assert_eq!((kind.code(), message.as_str()), (1690, refusal));
+                }
+                super::Response::Rows(_) if !unsigned => {}
+                _ => panic!("binary {binary}, unsigned {unsigned}"),
+            }
+            let (begin, stream) = tokio::sync::oneshot::channel();
+            let encoding = super::WireEncoding {
+                group_concat_max_len: 1024,
+                charset: "utf8mb4".to_owned(),
+                negotiated: 224,
+                binary,
+            };
+            let mut sink = super::WireSink::new(encoding, None, begin);
+            assert!(crate::engine::RowSink::begin(&mut sink, &[field]));
+            assert_eq!(crate::engine::RowSink::rows(&mut sink, rows()), !unsigned);
+            match stream.blocking_recv().unwrap().chunks.blocking_recv() {
+                Some(super::RowChunk::Failed(kind, message)) if unsigned => {
+                    assert_eq!((kind.code(), message.as_str()), (1690, refusal));
+                }
+                Some(super::RowChunk::Rows(_)) if !unsigned => {}
+                _ => panic!("streamed, binary {binary}, unsigned {unsigned}"),
+            }
         }
     }
 
