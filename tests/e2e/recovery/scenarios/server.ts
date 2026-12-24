@@ -1236,7 +1236,7 @@ const anyHost = (ctx: Context) => inContainers(ctx, async (subject, source, agai
  * copy that hands over to change capture would miss what its other server did
  * not have yet. No cycle and no copy fails for meeting the others.
  */
-const balanced = (count: 2 | 3, random: boolean) => async (ctx: Context) => {
+const balanced = (count: 2 | 3, random: boolean, limits = '') => async (ctx: Context) => {
   const primary = new Source(), replicas = [954, 955, 956].slice(0, count).map(id => new Source(false, [`--server-id=${id}`]))
   try {
     await Promise.all([primary, ...replicas].map(source => source.start()))
@@ -1253,6 +1253,7 @@ const balanced = (count: 2 | 3, random: boolean) => async (ctx: Context) => {
       subject.proxy.leadTo(replicas[0].host, replicas[0].port)
       await subject.ask('/snapshot', { force: false })
       const wrong = await exact(subject, 'landed')
+      if (limits) await subject.configure({ dsn: subject.dsn() + limits })
       subject.proxy.among = replicas
       subject.proxy.random = random
       // Until each is known: a job that meets a new one is refused there.
@@ -1551,6 +1552,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-balanced-three-by-turns', area: 'operator', long: true, promise, run: balanced(3, false) },
   { slug: 'server-balanced-at-random', area: 'operator', long: true, promise, run: balanced(2, true) },
   { slug: 'server-balanced-three-at-random', area: 'operator', long: true, promise, run: balanced(3, true) },
+  { slug: 'server-balanced-small-pool', area: 'operator', long: true, promise, run: balanced(2, false, '?pool_min=1&pool_max=2') },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },

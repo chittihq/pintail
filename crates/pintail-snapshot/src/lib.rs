@@ -160,11 +160,11 @@ async fn start_copy_transaction(
     Ok(transaction)
 }
 
-/// How many connections a copy with the default options reads through at
-/// once: one to coordinate, and two for each worker.
+/// How many connections a copy of `tables` with the default options reads
+/// through at once: one to coordinate, and two for each worker.
 #[must_use]
-pub fn copy_connections() -> usize {
-    1 + 2 * SnapshotOptions::default().workers
+pub fn copy_connections(tables: usize) -> usize {
+    1 + 2 * SnapshotOptions::default().workers.min(tables)
 }
 
 /// Whether a source error is the server giving up on a lock another

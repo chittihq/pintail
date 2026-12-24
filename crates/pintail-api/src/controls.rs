@@ -473,7 +473,7 @@ async fn run_table_resnapshot_job(
     // here and reopened once the fresh report is in hand.
     drop(metadata);
     let origin = state
-        .admitted_for_a_copy(&database, None)
+        .admitted_for_a_copy(&database, None, 1)
         .await
         .map_err(|refused| {
             let mut failure = CopyFailure::from(refused);

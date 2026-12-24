@@ -104,14 +104,15 @@ impl ApiState {
         self.admitted_with(database, confirmed, 1).await
     }
 
-    /// The same for a copy, which has all its connections before it empties
-    /// a table.
+    /// The same for a copy of `tables`, which had better have its connections
+    /// before it empties one.
     pub(crate) async fn admitted_for_a_copy(
         &self,
         database: &DatabaseRecord,
         confirmed: Option<&str>,
+        tables: usize,
     ) -> Result<Source, NoSource> {
-        let connections = pintail_snapshot::copy_connections();
+        let connections = pintail_snapshot::copy_connections(tables);
         self.admitted_with(database, confirmed, connections).await
     }
 

@@ -150,7 +150,9 @@ pub(crate) fn copied_from(metadata: &MetaStore, database_id: &str, server: &str)
         let any_host = polled.any_host.is_some() && polled.any_host.as_deref() == end;
         if any_host || polled.also.iter().any(|name| name == server) {
             polled.also.retain(|name| name != server);
-            polled.also.extend(before);
+            polled
+                .also
+                .extend(before.filter(|name| !any_host || !name.ends_with(end.unwrap_or(name))));
         } else {
             polled.also.clear();
             polled.any_host = None;

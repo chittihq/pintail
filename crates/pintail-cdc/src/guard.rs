@@ -190,7 +190,8 @@ impl Known {
     /// How many connections a job has before it begins that reads through this
     /// many: all, where the address is known to lead to several servers.
     fn at_once(&self, connections: usize) -> usize {
-        if self.also.is_empty() { 1 } else { connections }
+        let several = !self.also.is_empty() || self.any_host.is_some();
+        if several { connections } else { 1 }
     }
 
     fn applied(&self) -> Option<&MysqlGtidSet> {
@@ -1204,15 +1205,27 @@ pub async fn admit(
     })
 }
 
+/// How long a job looks for more connections than the one it begins with.
+const REACHES_WITHIN: Duration = Duration::from_secs(10);
+
 /// Has as many `connections` to `source` ready in its pool as a job reads
 /// through at once. Behind a balancer some of those it opens lead to another
-/// server and are refused, and a copy that finds that out after it emptied a
-/// table leaves it without rows.
+/// server and are refused, which a copy had better not go through with its
+/// tables emptied. One is enough to begin: what a far source or a limit of
+/// its connections leaves over is opened, or waited for, when it is needed.
 async fn reach(source: &Source, connections: usize) -> Result<(), CdcError> {
-    let mut held = Vec::with_capacity(connections);
-    while held.len() < connections {
-        held.push(pintail_probe::connect(&source.pool).await?);
-    }
+    let mut held = vec![pintail_probe::connect(&source.pool).await?];
+    // The pool closes what it gets back beyond this.
+    let kept = source.opts.pool_opts().constraints().min();
+    let more = async {
+        while held.len() < connections.min(kept) {
+            match pintail_probe::connect(&source.pool).await {
+                Ok(connection) => held.push(connection),
+                Err(_) => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(REACHES_WITHIN, more).await;
     Ok(())
 }
 
@@ -1742,6 +1755,7 @@ mod tests {
             .begin_resnapshot("db-1", Some("five:3306/7"), now)
             .expect("a copy");
         assert!(named().any_host.is_some() && ask(one) && ask("six:3306/7"));
+        assert!(!named().also.contains(&one.to_owned()));
         metadata
             .set_database_replication_state("db-1", "polling", now)
             .expect("polled");

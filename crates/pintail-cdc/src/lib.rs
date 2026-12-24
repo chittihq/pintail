@@ -2316,7 +2316,7 @@ impl AutoResnapshotContext<'_> {
             self.database_id,
             &self.report.database,
             None,
-            copy_connections(),
+            copy_connections(usize::MAX),
         )))
         .await?;
         let Admission::Passes(source) = admission else {

@@ -1402,6 +1402,9 @@ but may be wrong.
   lags can bring back older versions of rows, which stay until the next
   reconciliation. One that was restored or reset under its old name is noticed
   only with GTIDs.
+- A server that has executed no transaction, and that an operator said has the
+  same data, is known to a polled database by its name alone. Behind one
+  address with a server that has a history it is asked about again.
 - Where several servers that a polled database does not know answer at one
   address, the server it asks about can change between two looks at the status,
   and an answer that names the one before is refused. The connection has to lead
@@ -1421,7 +1424,8 @@ but may be wrong.
   hold its data. That is wrong, and not noticed, where data was changed without
   the binary log, and where numbers were given out again while the mirror did
   not look: by a server that was restored with its binary logs and then wrote
-  past the mirror's position, or by a replica of a server that was reset.
+  past the mirror's position, by one that was reset and has purged the last log
+  file the mirror read, or by a replica of a server that was reset.
 - A mirror that was last run by a release before 0.1.9, or restored from a
   backup made by one, has no record of its server. By file and offset, or while
   it is polled, the first server that answers is taken for the one.
