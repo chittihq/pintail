@@ -784,6 +784,50 @@ async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
     assert!(asked < 20, "{asked} statements for 64 tables");
 }
 
+/// The stream waits while the source says what its tables look like. It asks
+/// only at a statement that needs to know. Each look asks for the account's
+/// rights once, and nothing else in a cycle does.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn only_a_statement_that_needs_it_has_the_tables_looked_at() {
+    let mirror = Mirror::of(
+        "CREATE TABLE kept (id INT PRIMARY KEY, v INT); INSERT INTO kept VALUES (1,1);\
+         CREATE TABLE going (id INT PRIMARY KEY);",
+    )
+    .await;
+    let looks = || {
+        mirror
+            .source("SHOW GLOBAL STATUS LIKE 'Com_show_grants';")
+            .split_whitespace()
+            .last()
+            .and_then(|count| count.parse::<u64>().ok())
+            .expect("a count")
+    };
+    for (sql, expected) in [
+        ("INSERT INTO kept VALUES (2,2);", 0),
+        ("TRUNCATE TABLE kept; INSERT INTO kept VALUES (3,3);", 0),
+        (
+            "CREATE TABLE IF NOT EXISTS kept (id INT PRIMARY KEY, v INT);",
+            0,
+        ),
+        ("CREATE TABLE aside (id INT PRIMARY KEY);", 0),
+        ("ALTER TABLE aside ADD COLUMN w INT;", 0),
+        ("DROP TABLE going, aside;", 0),
+        (
+            "ALTER TABLE kept ADD COLUMN w INT; INSERT INTO kept VALUES (4,4,4);",
+            1,
+        ),
+        ("ALTER TABLE kept ADD INDEX by_v (v);", 1),
+    ] {
+        mirror.source(sql);
+        let before = looks();
+        mirror.try_cycle_with(false).await.expect(sql);
+        assert_eq!(looks() - before, expected, "{sql}");
+        mirror.assert_exact("kept");
+    }
+    assert_eq!(mirror.states().into_keys().collect::<Vec<_>>(), ["kept"]);
+}
+
 /// A cycle with nothing to read takes one connection to the source, and one
 /// that follows its stream for a while a second, which asks where the log
 /// ends. Every connection is closed in due form, also after a statement that

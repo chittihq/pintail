@@ -2610,8 +2610,25 @@ async fn apply_ddl_actions(
     let statement_position = &format!("{}:{}", place.file, place.pos);
     // Only the tables' shapes are wanted: an exact count would scan every
     // table on the source for each DDL statement, holding the stream with it.
+    let looks = takes_a_look(
+        metadata,
+        database_id,
+        mirrored,
+        target_indexes,
+        options,
+        &actions,
+    )?;
     let begun = ProbeStart::now(metadata, database_id)?;
-    let mut probed = begun.found(probe_shapes(pool, &report.database).await?);
+    let mut probed = begun.found(if looks {
+        probe_shapes(pool, &report.database).await?
+    } else {
+        // Nobody asks it for a table. One who did would be told that there is
+        // none, which costs a copy and adopts nothing.
+        ProbeReport {
+            tables: Vec::new(),
+            ..report.clone()
+        }
+    });
     let mut refreshed = probed.report.clone();
     // How often the copy of a new table was refused by this statement, as the
     // source had changed the table since the probe.
@@ -3726,6 +3743,51 @@ async fn apply_ddl_actions(
         drop_table(metadata, database_id, mirrored, targets, &name, root, false)?;
     }
     Ok(())
+}
+
+/// Whether a statement needs to know what the source's tables look like. The
+/// stream waits for the answer, and what empties or drops a table, concerns
+/// one that is not mirrored, or creates one that is there already does not.
+fn takes_a_look(
+    metadata: &MetaStore,
+    database_id: &str,
+    mirrored: Database<'_>,
+    target_indexes: &BTreeMap<String, usize>,
+    options: &CdcOptions,
+    actions: &[DdlAction],
+) -> Result<bool, CdcError> {
+    // A statement with more than one part can open, drop or rename what
+    // another part of it is about.
+    let alone = actions.len() == 1;
+    for action in actions {
+        let looks = match action {
+            DdlAction::Truncate { .. }
+            | DdlAction::Drop { .. }
+            | DdlAction::DropDatabase
+            | DdlAction::Alter {
+                kind: AlterKind::RequiresResnapshot | AlterKind::CopyAfterRename,
+                ..
+            } => false,
+            DdlAction::Alter {
+                kind: AlterKind::RenameTable { .. },
+                ..
+            } => true,
+            DdlAction::Alter { table, .. } => {
+                !alone || target_indexes.contains_key(&in_any_case(table))
+            }
+            DdlAction::Create { table, .. } => {
+                let taken_in = options.auto_include_new_tables && new_table_matches(table, options);
+                !alone
+                    || !target_indexes.contains_key(&in_any_case(table))
+                        && (taken_in
+                            || named_row(metadata, database_id, mirrored, table)?.is_some())
+            }
+        };
+        if looks {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 const fn renames_a_table(action: &DdlAction) -> bool {
