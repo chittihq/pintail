@@ -782,6 +782,119 @@ const fenced = (ctx: Context) => pair(ctx, async (subject, primary) => {
   } finally { await other.close() }
 })
 
+/**
+ * A server without a UUID and with another host name has a log with the file
+ * and the offset the mirror stands at. Before a stream has opened that log,
+ * nothing it says of its tables counts. The same server in another container
+ * has another host name as well, and its log says that it is the same.
+ */
+async function otherName(ctx: Context) {
+  const image = 'mariadb:11.4'
+  const first = new Source(true, [], image, 'mariadb-a')
+  try {
+    await first.start()
+    const subject = new Subject(ctx, 'int', 'cdc', first)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.sql(keyless('seed'))
+      await subject.land()
+      await ctx.restart()
+      await subject.sql(round(1))
+      const wrong = await exact(subject, 'level')
+      const other = await stranger(subject, 953, 90, 'other', [], image, 'mariadb-b')
+      try {
+        await statement(other, `DROP TABLE ${subject.schema}.z_tail; CREATE DATABASE padding; CREATE TABLE padding.filler(id INT PRIMARY KEY, body LONGBLOB)`)
+        for (let n = 0; n < 12; n++) await statement(other, `INSERT INTO padding.filler VALUES(${n},REPEAT('x',1000000))`)
+        const copied = await copies(subject)
+        const before = await served(subject)
+        // No stream opens while it is paused, so none can look first.
+        await subject.ask('/mode', { mode: 'paused' })
+        await subject.configure({ dsn: subject.directDsn(other), mode: 'paused' })
+        const faults: string[] = []
+        for (const [suffix, method, body] of [['/probe', 'GET', undefined], ['/snapshot', 'POST', { force: true }], ['/tables/z_tail', 'DELETE', undefined]] as const) {
+          const answer = await subject.api(`${subject.path}${suffix}`, method, body).then(() => 'accepted', String)
+          if (!answer.includes('this is a different server')) faults.push(`${method} ${suffix}: ${answer}`)
+        }
+        if (await served(subject) !== before) faults.push('serves something else')
+        ctx.check('server:no-table-is-read-before-the-log-is-known', !faults.length && !notLive(subject).filter(table => table.state !== 'paused').length, `${faults.join(' || ')} ${JSON.stringify(notLive(subject))}`)
+        await subject.configure({ dsn: subject.dsn(), mode: 'paused' })
+        await subject.ask('/mode', { mode: 'cdc' })
+        await subject.sql(round(2))
+        wrong.push(...await exact(subject, 'its-own-again'))
+        await first.recreate()
+        subject.proxy.leadTo(first.host, first.port)
+        await subject.follow(first)
+        await subject.sql(round(3))
+        await subject.ask('/tables/a_side/resync')
+        wrong.push(...await exact(subject, 'in-another-container'))
+        const taken = (await copied()).filter(copy => !/^resnapshot/.test(copy))
+        ctx.check('server:the-same-log-under-another-host-name-goes-on', !wrong.length && !taken.length, [...wrong, ...taken].join(' || '))
+        await subject.prove()
+      } finally { await other.close() }
+    })
+  } finally { await first.close() }
+}
+
+/**
+ * The file the mirror stands in is purged after the source listed it, and
+ * before it sends it. That is a purge like any other: everything is copied
+ * again, and nobody is asked.
+ */
+async function purgedWhileOpening(ctx: Context) {
+  const source = new Source(false, byFile)
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.sql(keyless('seed'))
+      await subject.land()
+      await subject.sql(round(1))
+      const wrong = await exact(subject, 'level')
+      await ctx.stop()
+      let open = () => {}
+      subject.proxy.streamGate = new Promise<void>(resolve => { open = resolve })
+      const held = subject.proxy.heldStreams
+      await ctx.start()
+      await until('a stream was asked for', async () => subject.proxy.heldStreams > held, 60_000)
+      await statement(source, `USE ${subject.schema}; ${round(2)}; FLUSH BINARY LOGS`)
+      const [logs] = await source.root.query({ sql: 'SHOW BINARY LOGS', rowsAsArray: true })
+      await statement(source, `PURGE BINARY LOGS TO '${(logs as unknown[][]).at(-1)![0]}'`)
+      subject.proxy.streamGate = undefined
+      open()
+      wrong.push(...await exact(subject, 'after-the-purge', 120_000))
+      const { waiting_for_source } = (await subject.status()).replication
+      ctx.check('server:a-purge-while-the-log-opens-is-a-purge', !wrong.length && !waiting_for_source, `${wrong.join(' || ')} ${waiting_for_source?.message ?? ''}`)
+      await subject.sql(round(3))
+      wrong.push(...await exact(subject, 'after-writes'))
+      ctx.check('server:and-replication-goes-on', !wrong.length, wrong.join(' || '))
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+
+/** A mirror by file and offset is set to poll, as its account may read the log no more. Nothing asks for that log again. */
+async function withoutALog(ctx: Context) {
+  const source = new Source(false, byFile)
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.land()
+      await subject.sql("INSERT INTO a_side VALUES(7001,1,'streamed')")
+      const wrong = await exact(subject, 'level')
+      await statement(source, "REVOKE REPLICATION CLIENT, REPLICATION SLAVE ON *.* FROM 'pintail'@'%'")
+      await subject.ask('/mode', { mode: 'polling' })
+      await subject.sql("INSERT INTO a_side VALUES(7002,1,'polled'); UPDATE a_side SET body='polled',seq=2 WHERE id=3")
+      wrong.push(...await exact(subject, 'polled', 90_000).catch(error => [String(error)]))
+      const errors = [...new Set((await subject.activity()).filter(run => run.status === 'error' && /BINARY LOG|REPLICATION CLIENT/i.test(run.error ?? '')).map(run => run.error))]
+      ctx.check('server:a-polled-source-needs-no-log', !wrong.length, [...wrong, ...errors.slice(0, 1)].join(' || '))
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+
 export const serverScenarios: Scenario[] = [
   { slug: 'server-tagged-transactions', area: 'operator', promise, run: tagged },
   { slug: 'server-replica-promoted', area: 'operator', promise, run: promoted },
@@ -800,6 +913,9 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-copy-cut-short', area: 'operator', long: true, promise, run: cutShort },
   { slug: 'server-same-name', area: 'operator', long: true, promise, run: sameName },
   { slug: 'server-fence-kept', area: 'operator', promise, run: fenced },
+  { slug: 'server-other-name', area: 'operator', long: true, promise, run: otherName },
+  { slug: 'server-purged-while-opening', area: 'operator', promise, run: purgedWhileOpening },
+  { slug: 'server-without-a-log', area: 'operator', promise, run: withoutALog },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },

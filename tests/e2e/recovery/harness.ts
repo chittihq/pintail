@@ -91,6 +91,7 @@ export class Source {
   port = 0
   root!: mysql.Connection
   created = false
+  private former: string[] = []
   /**
    * A persistent source keeps its data on the container's own volume and a
    * fixed published port, so the server can be restarted, stopped or killed
@@ -98,12 +99,8 @@ export class Source {
    * everything in memory, which a restart would wipe.
    */
   constructor(readonly persistent = false, private readonly serverArgs: string[] = [], private readonly image = 'mysql:8.4', private readonly hostname = '') {}
-  /** `disk` sizes the in-memory volume that holds the tables and the binary logs. */
-  async start(disk = '2g') {
-    this.host = await dockerHost()
-    const publish = this.persistent ? `${await freePort()}:3306` : '0:3306'
-    const storage = this.persistent ? [] : ['--tmpfs', `/var/lib/mysql:rw,size=${disk}`]
-    await docker('run', '--detach', '--name', this.name, '--publish', publish, ...storage, ...(this.hostname ? ['--hostname', this.hostname] : []),
+  private command() {
+    return [
       '--env', 'MYSQL_ROOT_PASSWORD=pintail-root', this.image, '--server-id=953', '--log-bin=mysql-bin',
       '--binlog-format=ROW', '--binlog-row-image=FULL',
       // MariaDB names its transactions by itself, and has no such settings. Its default collation is not one Pintail compares in.
@@ -112,7 +109,14 @@ export class Source {
       ...(this.image.includes(':5.7') ? [] : ['--binlog-row-metadata=MINIMAL']),
       '--default-time-zone=+00:00', '--sql-mode=NO_ENGINE_SUBSTITUTION',
       // Last, so that they win over the ones above.
-      ...this.serverArgs)
+      ...this.serverArgs]
+  }
+  /** `disk` sizes the in-memory volume that holds the tables and the binary logs. */
+  async start(disk = '2g') {
+    this.host = await dockerHost()
+    const publish = this.persistent ? `${await freePort()}:3306` : '0:3306'
+    const storage = this.persistent ? [] : ['--tmpfs', `/var/lib/mysql:rw,size=${disk}`]
+    await docker('run', '--detach', '--name', this.name, '--publish', publish, ...storage, ...(this.hostname ? ['--hostname', this.hostname] : []), ...this.command())
     this.created = true
     this.port = await publishedPort(this.name, 3306)
     await this.ready()
@@ -133,6 +137,17 @@ export class Source {
   /** A clean shutdown that stays down until `startServer`. */
   async stopServer() { this.requirePersistent(); this.root?.destroy(); await docker('stop', this.name) }
   async startServer() { this.requirePersistent(); await docker('start', this.name); await this.ready() }
+  /** The container is made again on the same data, as a deployment does: it has another host name, and another port here. */
+  async recreate() {
+    this.root?.destroy()
+    await docker('stop', this.name)
+    const from = this.name
+    this.former.push(from)
+    this.name = `pintail-recovery-mysql-${process.pid}-${crypto.randomUUID().slice(0, 8)}`
+    await docker('run', '--detach', '--name', this.name, '--publish', '0:3306', '--volumes-from', from, ...this.command())
+    this.port = await publishedPort(this.name, 3306)
+    await this.ready()
+  }
   /** SIGKILL: no shutdown at all; InnoDB and the binary log recover on the next start. */
   async killServer() { this.requirePersistent(); this.root?.destroy(); await docker('kill', '--signal', 'KILL', this.name) }
   /** Megabytes left on the source's data volume: a full one blocks every commit without an error. */
@@ -159,7 +174,7 @@ export class Source {
     if (this.created) {
       await docker('unpause', this.name).catch(() => {})
       // -v: a persistent source's data volume goes with its container.
-      await docker('rm', '-f', '-v', this.name)
+      for (const name of [this.name, ...this.former]) await docker('rm', '-f', '-v', name)
     }
   }
 }

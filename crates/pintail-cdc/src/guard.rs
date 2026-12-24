@@ -19,18 +19,26 @@
 use std::{path::Path, time::Duration};
 
 use chrono::{DateTime, Utc};
-use mysql_async::{Conn, Opts, OptsBuilder, Pool, prelude::Queryable as _};
+use futures_util::StreamExt as _;
+use mysql_async::{
+    BinlogStreamRequest, Conn, Error as MysqlError, Opts, OptsBuilder, Pool,
+    prelude::Queryable as _,
+};
 use pintail_meta::{MetaStore, SourceMark};
 
 use crate::{
-    CdcError, SourceServer,
+    CdcError, FORMAT_DESCRIPTION_EVENT, ROTATE_EVENT, SourceServer, generated_server_id,
     gtid::MysqlGtidSet,
     lineage::{
-        Doubt, LOST_AFTER, LOST_BY_A_REPLICA_AFTER, SourceWait, applies_anothers_log, executed_by,
-        keep, lacking, waits_for_acknowledgement, without_effect,
+        Doubt, LOST_AFTER, LOST_BY_A_REPLICA_AFTER, LogHead, SourceWait, another_beginning,
+        applies_anothers_log, beginning_of, executed_by, keep, lacking, waits_for_acknowledgement,
+        without_effect,
     },
     server_identity,
 };
+
+/// How long a server may take to open its log for a look.
+const OPENS_WITHIN: Duration = Duration::from_secs(15);
 
 /// What passing the guard is needed for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,6 +70,9 @@ pub(crate) struct Known {
     /// has opened its log.
     copied_from: Option<String>,
     place: Place,
+    /// How the file of a place by file and offset began, where a stream has
+    /// read it often enough to be certain.
+    begun: Option<LogHead>,
     /// The place as text, which a wait is of.
     at: String,
     without_effect: Option<MysqlGtidSet>,
@@ -99,10 +110,15 @@ impl Known {
                 position: checkpoint.binlog_pos.unwrap_or_default(),
             },
         };
+        let begun = match &place {
+            Place::Log { file, .. } => beginning_of(metadata, database_id, file)?,
+            _ => None,
+        };
         Ok(Self {
             server: metadata.source_server(database_id)?,
             copied_from: metadata.source_mark(SourceMark::CopiedFrom, database_id)?,
             place,
+            begun,
             at,
             without_effect: without_effect(metadata, database_id)?,
             wait: SourceWait::of(metadata, database_id)?,
@@ -142,6 +158,9 @@ pub(crate) struct Said {
     replicates: bool,
     /// Its log files and their sizes, where the place is one of them.
     logs: Vec<(String, u64)>,
+    /// What it sent when its log was opened at the place. A stream opens it
+    /// itself, and it is not asked for one.
+    opened: Option<Opened>,
     /// How many tables it has in the database, where that was asked.
     tables: Option<u64>,
 }
@@ -150,6 +169,15 @@ impl Said {
     fn name(&self) -> &str {
         self.server.called.as_deref().unwrap_or("unknown")
     }
+}
+
+/// A log that was opened at a place by file and offset.
+#[derive(Clone, Debug)]
+pub(crate) struct Opened {
+    /// How the file began, as far as the server came to say it.
+    head: Option<LogHead>,
+    /// Why it cannot be read from the place, though there is such a file.
+    refused: Option<String>,
 }
 
 /// What follows.
@@ -232,7 +260,7 @@ pub(crate) fn decide(known: &Known, said: &Said, purpose: Purpose, now: DateTime
             Err(Unfit::Doubt(doubt)) => return stands(doubt),
             Err(Unfit::Wait(wait)) => return Answer::Stands(wait),
         },
-        Place::Log { file, position } => match log(known, said, file, *position) {
+        Place::Log { file, position } => match log(known, said, file, *position, purpose) {
             Ok(retained) => retained,
             Err(doubt) => return stands(doubt),
         },
@@ -317,7 +345,13 @@ fn transactions(
 
 /// Whether a place by file and offset is one in this server's log, and still
 /// there.
-fn log(known: &Known, said: &Said, file: &str, position: u64) -> Result<bool, Doubt> {
+fn log(
+    known: &Known,
+    said: &Said,
+    file: &str,
+    position: u64,
+    purpose: Purpose,
+) -> Result<bool, Doubt> {
     let retention = retention(&said.logs, file, position);
     let before = known.server.as_ref().or(known.copied_from.as_ref());
     // A server without a UUID is known by the host it runs on, which can
@@ -329,16 +363,38 @@ fn log(known: &Known, said: &Said, file: &str, position: u64) -> Result<bool, Do
                 .to_owned(),
         )
     };
+    let mut moved = false;
     if let (Some(before), Some(now)) = (before, &said.server.called)
         && before != now
     {
-        let can_have_moved = by_host(before) && by_host(now) && known.copied_from.is_none();
-        if !can_have_moved || retention != Retention::Kept {
+        moved = by_host(before) && by_host(now) && known.begun.is_some();
+        if !moved || retention != Retention::Kept {
             return Err(another());
         }
     }
     match retention {
-        Retention::Kept => Ok(true),
+        // A stream compares the beginning of the file itself, before it reads
+        // on. Whoever reads the tables has to know by now.
+        Retention::Kept if purpose == Purpose::Stream => Ok(true),
+        Retention::Kept => {
+            let opened = said.opened.as_ref();
+            let head = opened.and_then(|opened| opened.head.as_ref());
+            let head = head.filter(|head| head.tells());
+            let called = said.server.called.as_deref();
+            if let (Some(head), Some(begun)) = (head, &known.begun) {
+                return if head.is(begun) {
+                    Ok(true)
+                } else {
+                    Err(by_its_log(known, called, another_beginning(head, begun)))
+                };
+            }
+            // Nothing but its name is known, or the file has no date.
+            if let Some(why) = opened.and_then(|opened| opened.refused.as_ref()) {
+                let why = format!("its log cannot be read at {file}:{position}: {why}");
+                return Err(by_its_log(known, called, why));
+            }
+            if moved { Err(another()) } else { Ok(true) }
+        }
         Retention::Purged => Ok(false),
         Retention::Another if before.is_some() => Err(Doubt::StartedOver(format!(
             "its log does not have {file}:{position}, where this mirror stands, and does not go \
@@ -346,6 +402,86 @@ fn log(known: &Known, said: &Said, file: &str, position: u64) -> Result<bool, Do
         ))),
         Retention::Another => Err(another()),
     }
+}
+
+/// The doubt that a log raises, as `why` says. By file and offset nothing but
+/// a name says that it is the same server, and two servers without a UUID can
+/// have one name.
+fn by_its_log(known: &Known, server: Option<&str>, why: String) -> Doubt {
+    let same = known.server.as_deref().or(known.copied_from.as_deref()) == server;
+    let certain = known.applied().is_some() || server.is_some_and(|name| !name.contains('/'));
+    if same && certain {
+        Doubt::StartedOver(why)
+    } else {
+        Doubt::AnotherServer(why)
+    }
+}
+
+/// The log files of a server, and their sizes.
+async fn log_files(connection: &mut Conn) -> Result<Vec<(String, u64)>, CdcError> {
+    Ok(connection
+        .query::<mysql_async::Row, _>("SHOW BINARY LOGS")
+        .await?
+        .iter()
+        .filter_map(|row| Some((row.get::<String, _>(0)?, row.get::<u64, _>(1)?)))
+        .collect())
+}
+
+/// Opens the log of the server that `connection` leads to at `position` of
+/// `file`, as a stream would, and closes it again.
+async fn open_log(
+    connection: &Conn,
+    server: &SourceServer,
+    file: &str,
+    position: u64,
+) -> Result<Opened, CdcError> {
+    let source = bound(connection.opts(), server.called.clone());
+    // A number of its own: a server ends the stream of a replica when
+    // another of the same number comes.
+    let number = generated_server_id(&format!("{file} {:?}", std::time::SystemTime::now()));
+    let request = BinlogStreamRequest::new(number)
+        .with_filename(file.as_bytes())
+        .with_pos(position)
+        .with_non_blocking();
+    let mut opened = Opened {
+        head: None,
+        refused: None,
+    };
+    let read = async {
+        let connection = source.pool.get_conn().await?;
+        let mut stream = connection.get_binlog_stream(request).await?;
+        // Up to the first event at the place: where that is in the middle of
+        // one, the server finds out only when it reads it.
+        while let Some(event) = stream.next().await {
+            let event = event?;
+            match event.header().event_type_raw() {
+                ROTATE_EVENT => {}
+                FORMAT_DESCRIPTION_EVENT => {
+                    opened.head = Some(LogHead {
+                        file: file.to_owned(),
+                        begun: event.header().timestamp(),
+                        server: event.header().server_id(),
+                        sent_by: server.name.clone(),
+                    });
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(OPENS_WITHIN, read).await {
+        Ok(Ok(())) => {}
+        Ok(Err(MysqlError::Server(error))) if error.code == 1236 => {
+            opened.refused = Some(error.message);
+        }
+        Ok(Err(error)) => return Err(CdcError::Mysql(error)),
+        Err(_) => {
+            let why = "the source did not open its log in time";
+            let error = std::io::Error::new(std::io::ErrorKind::TimedOut, why);
+            return Err(CdcError::Mysql(error.into()));
+        }
+    }
+    Ok(opened)
 }
 
 /// Asks the server on `connection`, and says what follows from the answer.
@@ -390,14 +526,25 @@ pub(crate) async fn ask(
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
-        Place::Log { .. } => {
-            said.logs = connection
-                .query::<mysql_async::Row, _>("SHOW BINARY LOGS")
-                .await?
-                .iter()
-                .filter_map(|row| Some((row.get::<String, _>(0)?, row.get::<u64, _>(1)?)))
-                .collect();
-        }
+        Place::Log { file, position } => loop {
+            said.logs = log_files(connection).await?;
+            if purpose == Purpose::Stream
+                || retention(&said.logs, file, *position) != Retention::Kept
+            {
+                break;
+            }
+            // Refused, it may have been purged since the files were listed.
+            let again = said.opened.is_some();
+            said.opened =
+                Some(Box::pin(open_log(connection, &said.server, file, *position)).await?);
+            let refused = said
+                .opened
+                .as_ref()
+                .is_some_and(|opened| opened.refused.is_some());
+            if again || !refused {
+                break;
+            }
+        },
         Place::Nowhere => {}
     }
     if purpose == Purpose::Tables && known.has_tables {
@@ -466,15 +613,7 @@ pub(crate) fn doubt_by_log(
     why: String,
 ) -> Result<(), CdcError> {
     let known = Known::of(metadata, database_id)?;
-    let same = known.server.as_deref().or(known.copied_from.as_deref()) == server;
-    // By file and offset nothing but a name says that it is the same, and
-    // two servers without a UUID can have one name.
-    let certain = known.applied().is_some() || server.is_some_and(|name| !name.contains('/'));
-    let doubt = if same && certain {
-        Doubt::StartedOver(why)
-    } else {
-        Doubt::AnotherServer(why)
-    };
+    let doubt = by_its_log(&known, server, why);
     let mut wait = SourceWait::in_doubt(
         known.wait.as_ref(),
         server.unwrap_or("unknown"),
@@ -665,6 +804,7 @@ mod tests {
             server: server.map(str::to_owned),
             copied_from: None,
             place,
+            begun: None,
             at: "here".to_owned(),
             without_effect: None,
             wait: None,
@@ -795,14 +935,66 @@ mod tests {
         assert_eq!(ask(Some(here), &with(here, &purged)), "passes");
         assert_eq!(ask(Some(here), &with(here, &shorter)), "started over");
         assert_eq!(ask(Some(here), &with(here, &anew)), "started over");
-        // It runs elsewhere now: only its log can say that it is the same.
-        assert_eq!(ask(Some(here), &with(moved, &kept)), "passes");
+        // It runs elsewhere now, or another has that name: only its log can
+        // say whether it is the same, and it has to be asked.
+        assert_eq!(ask(Some(here), &with(moved, &kept)), "another");
         assert_eq!(ask(Some(here), &with(moved, &purged)), "another");
         assert_eq!(ask(Some(A), &with(B, &kept)), "another");
         // Of a release that kept no name, the first server is the one, unless
         // its log says otherwise.
         assert_eq!(ask(None, &with(here, &kept)), "passes");
         assert_eq!(ask(None, &with(here, &anew)), "another");
+    }
+
+    #[test]
+    fn the_beginning_of_the_log_tells_two_servers_apart() {
+        let head = |begun, server| LogHead {
+            file: "bin.000007".to_owned(),
+            begun,
+            server,
+            sent_by: Some(format!("server_id={server}")),
+        };
+        let ask = |called: &str, purpose, begun: Option<LogHead>, opened: Opened| {
+            let place = Place::Log {
+                file: "bin.000007".to_owned(),
+                position: 500,
+            };
+            let mut mirror = known(Some("one:3306/7"), place);
+            mirror.begun = begun;
+            let mut server = said(called, "");
+            server.logs = vec![("bin.000007".to_owned(), 900)];
+            server.opened = Some(opened);
+            answer(&mut mirror, &server, purpose, 0)
+        };
+        let opened = |head: Option<LogHead>, refused: Option<&str>| Opened {
+            head,
+            refused: refused.map(str::to_owned),
+        };
+        let (same, other) = (|| Some(head(100, 7)), || Some(head(200, 7)));
+        for name in ["one:3306/7", "two:3306/7"] {
+            let ask = |begun, log| ask(name, Purpose::Tables, begun, log);
+            assert_eq!(ask(same(), opened(same(), None)), "passes", "{name}");
+            assert_eq!(ask(same(), opened(other(), None)), "another", "{name}");
+            assert_eq!(ask(same(), opened(None, Some("no"))), "another", "{name}");
+            assert_eq!(ask(None, opened(same(), Some("no"))), "another", "{name}");
+            // The file of the one, damaged where the mirror stands.
+            assert_eq!(ask(same(), opened(same(), Some("no"))), "passes", "{name}");
+        }
+        let unknown = opened(same(), None);
+        assert_eq!(
+            ask("two:3306/7", Purpose::Tables, None, unknown.clone()),
+            "another"
+        );
+        assert_eq!(
+            ask("one:3306/7", Purpose::Tables, None, unknown.clone()),
+            "passes"
+        );
+        // A stream looks for itself, where there is something to compare.
+        assert_eq!(
+            ask("two:3306/7", Purpose::Stream, same(), unknown.clone()),
+            "passes"
+        );
+        assert_eq!(ask("two:3306/7", Purpose::Stream, None, unknown), "another");
     }
 
     #[test]

@@ -2143,20 +2143,6 @@ async fn run_cdc_inner(
             drop(stream);
             stand_still!();
         }
-        if !log_known
-            && matches!(position.kind, PositionKind::FilePosition)
-            && let Some(MysqlError::Server(error)) = &stream_error
-            && error.code == 1236
-        {
-            // It has a file of that name, which cannot be read from there.
-            let why = format!(
-                "its log cannot be read at {}:{}: {error}",
-                position.file, position.pos
-            );
-            guard::doubt_by_log(&metadata, database_id, stream_called.as_deref(), why)?;
-            drop(stream);
-            stand_still!();
-        }
         if let Some(error) = stream_error {
             let lost_at = std::time::Instant::now();
             let reconnect = reconnect_from_checkpoint(

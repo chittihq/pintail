@@ -350,7 +350,7 @@ impl LogHead {
         !self.file.is_empty() && self.begun != 0
     }
 
-    fn is(&self, other: &Self) -> bool {
+    pub(crate) fn is(&self, other: &Self) -> bool {
         self.begun == other.begun
             && self.server == other.server
             && (self.sent_by.is_none() || other.sent_by.is_none() || self.sent_by == other.sent_by)
@@ -376,6 +376,30 @@ struct LogHeads {
     /// difference may be a source that says something else each time.
     proven: bool,
     heads: Vec<LogHead>,
+}
+
+/// How the log file `file` began when a stream by file and offset read it,
+/// where that is certain. `None` says nothing for or against a server.
+pub(crate) fn beginning_of(
+    metadata: &MetaStore,
+    database_id: &str,
+    file: &str,
+) -> Result<Option<LogHead>, CdcError> {
+    let stored = metadata
+        .source_mark(SourceMark::LogHeads, database_id)?
+        .and_then(|stored| serde_json::from_str::<LogHeads>(&stored).ok());
+    Ok(stored
+        .filter(|stored| stored.proven)
+        .and_then(|stored| stored.heads.into_iter().find(|head| head.file == file)))
+}
+
+/// Why the log that has `opened` is not the one that had `known`.
+pub(crate) fn another_beginning(opened: &LogHead, known: &LogHead) -> String {
+    format!(
+        "the source's {} was {opened}, and the one this mirror has read {known}: it is another \
+         server's log, or the log was started over",
+        opened.file
+    )
 }
 
 /// A stream by file and offset opened the file `opened` tells of. Returns
@@ -404,11 +428,7 @@ pub(crate) fn log_opened(
             stored.proven = true;
         }
         Some(head) if stored.proven => {
-            return Ok(Some(format!(
-                "the source's {} was {opened}, and the one this mirror has read {head}: it is \
-                 another server's log, or the log was started over",
-                opened.file
-            )));
+            return Ok(Some(another_beginning(&opened, head)));
         }
         Some(head) => *head = opened,
         None => {
