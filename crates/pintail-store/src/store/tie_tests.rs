@@ -497,19 +497,28 @@ fn planned_merges_never_change_what_a_table_answers() {
             compaction_disk_reserve_bytes: u64::MAX,
             ..options(4)
         };
-        let keys = 40 + dice.roll(400);
+        // Some tables are a large file with a delete, one of few rows that is
+        // the only base, and a pile over both by the time the first merge runs.
+        let on_a_pile = seed % 6 == 5;
+        let large = small_limits.max_compaction_rows;
+        let keys = if on_a_pile {
+            large + large / 4
+        } else {
+            40 + dice.roll(400)
+        };
         let mut table =
             TableStore::open(directory.path(), schema(KeyMode::Primary), small_limits).unwrap();
         let mut model = BTreeMap::<u64, StoredRow>::new();
         let mut version = 1;
-        let many = dice.roll(3) == 0;
+        let many = on_a_pile || dice.roll(3) == 0;
         let batches = if many { 90 } else { 8 + dice.roll(25) };
         // A copy first, then changes, most of them wide in keys.
         let copied = (0..keys).collect::<Vec<_>>();
         let mut waiting = copied
-            .chunks(usize::try_from(small_limits.max_compaction_rows).unwrap())
+            .chunks(usize::try_from(large).unwrap())
             .map(|ids| {
-                let rows = ids.iter().map(|id| row(*id, "copied", 1, false));
+                let gone = |id: &u64| on_a_pile && *id == 0;
+                let rows = ids.iter().map(|id| row(*id, "copied", 1, gone(id)));
                 rows.collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -538,7 +547,11 @@ fn planned_merges_never_change_what_a_table_answers() {
         let limit = if dice.roll(3) == 0 { 8_000 } else { 0 };
         merge_inputs::TEST_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
         let open = [8, 8, 16, 1_000][usize::try_from(dice.roll(4)).unwrap()];
-        let merge_from = dice.roll(waiting.len() as u64);
+        let merge_from = if on_a_pile {
+            pile::BACKLOG_FILES as u64 + 4
+        } else {
+            dice.roll(waiting.len() as u64)
+        };
         let count = waiting.len();
         for (written, batch) in waiting.into_iter().enumerate() {
             for row in &batch {
@@ -1137,6 +1150,74 @@ fn no_merge_takes_the_last_base_from_under_a_change() {
             }
             assert!(steps > 0, "{case}");
         }
+    }
+}
+
+/// A base of few rows, beside older rows with a delete among them, under so
+/// many changes that they are merged as a pile: that merge leaves the base
+/// where it is, and takes the changes behind it.
+#[test]
+fn a_merge_of_a_pile_leaves_the_only_base_under_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = StoreOptions {
+        max_compaction_rows: 1_000,
+        ..options(4)
+    };
+    let mut given: Vec<Given> = vec![(401..=1_000, 6, 10, 10, 20)];
+    given.extend((11..75).map(|version| (1..=1_000, 50, version, version, 20)));
+    let mut table = table_given(directory.path(), options, &[]);
+    for id in 1..=400 {
+        table.memtable.apply(&row(id, "copied", 10, id == 7));
+    }
+    table.last_sequence += 1;
+    table.flush().unwrap();
+    drop(table);
+    let mut table = table_given(directory.path(), options, &given);
+    assert_eq!(bases_of(&table), [1]);
+    let expected = table.snapshot().scan().unwrap();
+    // Sixteen open.
+    pile::note_failure(directory.path(), 32, true);
+    let files = table.segment_count();
+    let plan = table.pile_plan().unwrap().expect("a pile");
+    let bases = Bases::before(&table, &plan);
+    let what = format!("{plan:?}");
+    table.merge_inline(&plan).unwrap();
+    bases.assert_kept(&table, &what);
+    assert_eq!(bases_of(&table), [1], "{what}");
+    assert!(table.segment_count() + 8 < files, "{what}");
+    assert_reads(&table, &expected, &what);
+}
+
+/// A delete goes with the merge that folds it when what is left out is as new
+/// and further on, whose rows win over it anyway, and stays when that is as
+/// new and earlier: the row it deletes is there.
+#[test]
+fn a_delete_is_dropped_beside_a_later_segment_of_its_version_only() {
+    let copy = || -> Vec<StoredRow> { (1..=10).map(|id| row(id, "copied", 1, false)).collect() };
+    let deletes = || vec![row(5, "", 7, true), row(6, "", 7, true)];
+    let written_again = || vec![row(5, "again", 7, false), row(8, "again", 7, false)];
+    for (batches, merged, dropped) in [
+        ([copy(), deletes(), written_again()], [0, 1], true),
+        ([copy(), written_again(), deletes()], [0, 2], false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut table =
+            TableStore::open(directory.path(), schema(KeyMode::Primary), options(1_000)).unwrap();
+        for batch in &batches {
+            for row in batch {
+                table.memtable.apply(row);
+            }
+            table.last_sequence += 1;
+            table.flush().unwrap();
+        }
+        let expected = written(&batches);
+        assert_reads(&table, &expected, "before");
+        run(&mut table, &merged);
+        assert_eq!(table.segment_count(), 2);
+        assert_reads(&table, &expected, &format!("{merged:?} merged"));
+        let output = usize::from(!dropped);
+        assert_eq!(table.manifest.segments[output].unique_keys, dropped);
+        assert_eq!(bases_of(&table).contains(&output), dropped);
     }
 }
 

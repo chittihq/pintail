@@ -234,6 +234,29 @@ pub(super) fn writes_a_base(segments: &[SegmentMeta], taken: &[usize]) -> bool {
     })
 }
 
+/// The first base among `taken` whose keys a merge of them would leave without
+/// one: what it writes does not lie under all that is left out. Without a base
+/// a read resolves row by row, and changes are merged with each other and never
+/// folded.
+///
+/// A few new rows are a base as well. Those may go into changes over another
+/// base that stays where it is, unless one `is_large`.
+pub(super) fn first_buried(
+    segments: &[SegmentMeta],
+    taken: &[usize],
+    is_large: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if writes_a_base(segments, taken) {
+        return None;
+    }
+    let bases = || {
+        let all = taken.iter().copied();
+        all.filter(|index| is_base(segments, *index))
+    };
+    let first = bases().next()?;
+    (bases().any(is_large) || !lies_over_a_base(segments, taken)).then_some(first)
+}
+
 /// Whether a base that a merge of `taken` leaves out lies under all it writes,
 /// somewhere among its keys.
 pub(super) fn lies_over_a_base(segments: &[SegmentMeta], taken: &[usize]) -> bool {
@@ -351,7 +374,12 @@ pub(super) fn oldest_small_run(
         let older = |index: &&usize| Some(segments[**index].min_version) < newest;
         match run.iter().rev().find(older) {
             Some(split) => longest.start = split + 1,
-            None => return Some(run),
+            // Nor may it take a base of few rows from under a change: left
+            // out, that one lies under all that comes behind it.
+            None => match first_buried(segments, &run, |_| false) {
+                Some(base) => longest.start = base + 1,
+                None => return Some(run),
+            },
         }
     }
     None

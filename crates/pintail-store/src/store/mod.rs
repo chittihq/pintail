@@ -3429,6 +3429,11 @@ impl TableStore {
             && merged.is_none()
         {
             plan.indices = [&plan.bases[..], &oldest].concat();
+            if plan.bases.is_empty() {
+                // What a table without a base is folded into, and counts as
+                // its fold.
+                plan.bases.clone_from(&oldest);
+            }
             plan.indices.sort_unstable();
             let last = plan.indices.last().copied();
             if let Some(window) = &mut plan.window {
@@ -3906,13 +3911,8 @@ impl TableStore {
         Some(plan)
     }
 
-    /// Whether merging `selected` would leave the keys of a base of its own
-    /// without one: what it writes, with what goes along for its ties, does
-    /// not lie under all that is left out. Without a base a read resolves row
-    /// by row, and changes are merged with each other and never folded.
-    ///
-    /// A few new rows are a base as well. Those may go into changes over a
-    /// larger base that stays where it is.
+    /// Whether merging `selected`, with what goes along for its ties, would
+    /// leave the keys of a base of its own without one.
     fn buries_a_base(&self, selected: &[&CompactionCandidate]) -> bool {
         let segments = &self.manifest.segments;
         let mut taken = selected
@@ -3920,16 +3920,7 @@ impl TableStore {
             .map(|member| member.index)
             .collect::<Vec<_>>();
         widen_for_ties(segments, &mut taken);
-        if pile::writes_a_base(segments, &taken) {
-            return false;
-        }
-        let mut bases = taken
-            .iter()
-            .filter(|index| pile::is_base(segments, **index))
-            .peekable();
-        bases.peek().is_some()
-            && (bases.any(|index| self.is_worth_keeping(*index))
-                || !pile::lies_over_a_base(segments, &taken))
+        pile::first_buried(segments, &taken, |index| self.is_worth_keeping(index)).is_some()
     }
 
     /// Whether a base is large enough for a merge of others to keep off it.
@@ -3941,6 +3932,8 @@ impl TableStore {
             || known.is_none_or(|known| known.rows.saturating_mul(2) > bytes)
     }
 
+    /// Reports whether one candidate window fits the configured size tier and
+    /// per-pass row budget.
     fn admits_window(&self, window: &[&CompactionCandidate]) -> bool {
         let sizes = window.iter().map(|candidate| candidate.size);
         let (Some(smallest), Some(largest)) = (sizes.clone().min(), sizes.max()) else {

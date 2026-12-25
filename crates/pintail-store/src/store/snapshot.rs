@@ -1714,8 +1714,6 @@ impl TableSnapshot {
     }
 }
 
-/// Says, at debug, why a merge cluster is read row by row: the shape of its
-/// segments, oldest first, is what decides whether it can be layered.
 /// Which of `segments` are bases, for a read of all their keys. No row of a
 /// base wins over one of another segment for the same key when the oldest of
 /// those it overlaps lies over it: of equal versions a read takes the later
@@ -1735,6 +1733,8 @@ pub(super) fn bases_among(segments: &[&segment::SegmentMeta]) -> Vec<bool> {
     segments.iter().zip(oldest_beside).map(is_base).collect()
 }
 
+/// Says, at debug, why a merge cluster is read row by row: the shape of its
+/// segments, oldest first, is what decides whether it can be layered.
 fn log_unlayered_cluster(by_age: &[&segment::SegmentMeta]) {
     if !pintail_log::enabled(pintail_log::DEBUG) {
         return;
