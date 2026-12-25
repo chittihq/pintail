@@ -6915,8 +6915,7 @@ fn build_fused_inner_join_aggregate(
     // into a group whose build-side columns are all NULL.
     let outer = *kind == BoundJoinKind::Left;
     let build_clock = std::time::Instant::now();
-    let build_start = memory.used();
-    let join = build_hash_join_state(
+    let mut join = build_hash_join_state(
         right,
         right_key,
         *key_mode,
@@ -6925,7 +6924,6 @@ fn build_fused_inner_join_aggregate(
         memory,
         collation,
     )?;
-    let build_reserved = memory.used().saturating_sub(build_start);
     let build_us = build_clock.elapsed().as_micros();
     let probe_clock = std::time::Instant::now();
     let mut pull_us = 0_u128;
@@ -7324,10 +7322,12 @@ fn build_fused_inner_join_aggregate(
             "fused into the aggregate above; its inputs ran directly; {fold}"
         ));
     }
+    // Only what the join itself holds: the operators of its build side may
+    // still have rows in hand, and give their own charge back.
+    join.finish(memory);
     drop(join);
     memory.release(
-        build_reserved
-            .saturating_add(unique_reserved)
+        unique_reserved
             .saturating_add(pool_reserved)
             .saturating_add(states_reserved),
     );
