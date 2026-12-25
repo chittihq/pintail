@@ -1,0 +1,297 @@
+{
+  "revision": "b8d28fd8c7e55ed8c0bd62aa8bbba6ac9a229d6a",
+  "binarySha256": "f76ef272c083a67a3ad23fd64a7dfe091ee2dcc6c36cc91dc8cfcde42d01874e",
+  "startedAt": "2026-12-25T02:28:19.836Z",
+  "finishedAt": "2026-12-25T02:28:39.323Z",
+  "runs": 15,
+  "warmups": 2,
+  "settledMemo": false,
+  "queryMemoryBytes": "4294967296",
+  "querySpillBytes": "1073741824",
+  "globalSpillBytes": "8589934592",
+  "mysqlBufferPoolBytes": "4294967296",
+  "counts": {
+    "region": "5",
+    "nation": "25",
+    "supplier": "10000",
+    "part": "200000",
+    "partsupp": "800000",
+    "customer": "150000",
+    "orders": "1500000",
+    "lineitem": "6000749"
+  },
+  "outcomes": [
+    {
+      "id": "q05-local-supplier-volume",
+      "sqlSha256": "e47443c2fad86ce86e785fafc0a4685cefa82f57991c0a6d9ca38c331442f139",
+      "exact": true,
+      "answer": [
+        [
+          "VIETNAM",
+          "75180864.2457"
+        ],
+        [
+          "INDIA",
+          "75070739.4641"
+        ],
+        [
+          "CHINA",
+          "66728146.5186"
+        ],
+        [
+          "JAPAN",
+          "66251633.3028"
+        ],
+        [
+          "INDONESIA",
+          "63017263.9848"
+        ]
+      ],
+      "answerSha256": "917d70a312a389a1e42c804d5ff12ed278c08161127a8dca7464ed54f52c3e08",
+      "timings": [
+        {
+          "startedAt": "2026-12-25T02:28:22.152Z",
+          "finishedAt": "2026-12-25T02:28:23.263Z",
+          "mysqlMs": 962.0357050000002,
+          "pintailMs": 149.76489200000015,
+          "stats": {
+            "duration_ms": 147,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:23.263Z",
+          "finishedAt": "2026-12-25T02:28:24.389Z",
+          "mysqlMs": 974.2739530000003,
+          "pintailMs": 151.3409760000004,
+          "stats": {
+            "duration_ms": 149,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:24.389Z",
+          "finishedAt": "2026-12-25T02:28:25.528Z",
+          "mysqlMs": 976.4202749999995,
+          "pintailMs": 162.62434500000018,
+          "stats": {
+            "duration_ms": 159,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:25.528Z",
+          "finishedAt": "2026-12-25T02:28:26.650Z",
+          "mysqlMs": 967.015512,
+          "pintailMs": 154.0793590000003,
+          "stats": {
+            "duration_ms": 152,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:26.650Z",
+          "finishedAt": "2026-12-25T02:28:27.717Z",
+          "mysqlMs": 936.1925080000001,
+          "pintailMs": 131.39001199999984,
+          "stats": {
+            "duration_ms": 129,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:27.717Z",
+          "finishedAt": "2026-12-25T02:28:28.714Z",
+          "mysqlMs": 826.56135,
+          "pintailMs": 169.83605700000044,
+          "stats": {
+            "duration_ms": 166,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:28.714Z",
+          "finishedAt": "2026-12-25T02:28:30.129Z",
+          "mysqlMs": 1178.3621320000002,
+          "pintailMs": 236.62849900000037,
+          "stats": {
+            "duration_ms": 233,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:30.129Z",
+          "finishedAt": "2026-12-25T02:28:31.260Z",
+          "mysqlMs": 991.040774000001,
+          "pintailMs": 140.16732199999933,
+          "stats": {
+            "duration_ms": 137,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:31.260Z",
+          "finishedAt": "2026-12-25T02:28:32.252Z",
+          "mysqlMs": 828.2603470000013,
+          "pintailMs": 163.4863289999994,
+          "stats": {
+            "duration_ms": 161,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:32.252Z",
+          "finishedAt": "2026-12-25T02:28:33.354Z",
+          "mysqlMs": 930.7779289999999,
+          "pintailMs": 170.9855749999988,
+          "stats": {
+            "duration_ms": 168,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:33.354Z",
+          "finishedAt": "2026-12-25T02:28:34.461Z",
+          "mysqlMs": 966.4352320000016,
+          "pintailMs": 141.01394499999878,
+          "stats": {
+            "duration_ms": 138,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:34.461Z",
+          "finishedAt": "2026-12-25T02:28:35.578Z",
+          "mysqlMs": 953.7559500000007,
+          "pintailMs": 163.13587299999926,
+          "stats": {
+            "duration_ms": 159,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:35.578Z",
+          "finishedAt": "2026-12-25T02:28:36.718Z",
+          "mysqlMs": 991.6991510000007,
+          "pintailMs": 148.27957600000082,
+          "stats": {
+            "duration_ms": 144,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:36.718Z",
+          "finishedAt": "2026-12-25T02:28:37.813Z",
+          "mysqlMs": 928.7974210000029,
+          "pintailMs": 165.66657699999996,
+          "stats": {
+            "duration_ms": 162,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        },
+        {
+          "startedAt": "2026-12-25T02:28:37.813Z",
+          "finishedAt": "2026-12-25T02:28:38.917Z",
+          "mysqlMs": 936.1710509999975,
+          "pintailMs": 168.16155700000309,
+          "stats": {
+            "duration_ms": 165,
+            "rows": 5,
+            "batches": 1,
+            "segments_read": 0,
+            "segments_pruned": 0,
+            "blocks_read": 0,
+            "blocks_pruned": 0,
+            "blocks_decoded": 0
+          }
+        }
+      ],
+      "medianMs": 162.62434500000018,
+      "p95Ms": 236.62849900000037
+    }
+  ]
+}
