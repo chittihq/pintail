@@ -2621,7 +2621,7 @@ async fn apply_ddl_actions(
     let known = tables_beside(report, targets, target_indexes, blocked_targets, &actions);
     let begun = ProbeStart::now(metadata, database_id)?;
     let mut probed = if looks {
-        let shapes = probe_shapes(pool, &report.database, known.clone()).await?;
+        let shapes = probe_shapes(pool, database_id, &report.database, known.clone()).await?;
         begun.found_beside(&known, shapes)
     } else {
         // Nobody asks it for a table. One who did would be told that there is
@@ -3639,7 +3639,9 @@ async fn apply_ddl_actions(
                         // the rows a cascade took there before the new copy
                         // are looked for by the keys known from here.
                         let begun = ProbeStart::now(metadata, database_id)?;
-                        let shapes = probe_shapes(pool, &report.database, known.clone()).await?;
+                        let shapes =
+                            probe_shapes(pool, database_id, &report.database, known.clone())
+                                .await?;
                         probed = begun.found_beside(&known, shapes);
                         refreshed = probed.report.clone();
                         queue.push_front(DdlAction::Create {

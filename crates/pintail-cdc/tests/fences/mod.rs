@@ -812,7 +812,7 @@ async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
         table.expect("m3").columns[1].name = "as given".to_owned();
     };
     as_given(&mut known);
-    let beside = probe_shapes(&mirror.pool, "app", known).await;
+    let beside = probe_shapes(&mirror.pool, DATABASE_ID, "app", known).await;
     let mut expected = shapes(mirror.probe().await);
     as_given(&mut expected);
     assert_eq!(shapes(beside.expect("probe")), expected);
@@ -824,6 +824,7 @@ async fn a_probe_that_does_not_count_asks_as_much_of_many_tables_as_of_one() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_source_that_is_slow_to_say_what_its_tables_are_gets_the_time() {
+    use mysql_async::prelude::Queryable as _;
     let columns = (0..60).fold(String::new(), |mut list, n| {
         write!(list, "c{n} INT, ").expect("write to a string");
         list
@@ -844,22 +845,58 @@ async fn a_source_that_is_slow_to_say_what_its_tables_are_gets_the_time() {
         let line = "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1);";
         let mirror = Mirror::on(source, line).await;
         mirror.source(&format!("SET sql_log_bin = 0; {tables}"));
-        pintail_probe::give_shapes("app", std::time::Duration::from_millis(1));
-        mirror.source("ALTER TABLE line ADD INDEX again (id);");
+        // One connection for all, which the pool hands on as it is.
+        let alone = format!(
+            "{}?reset_connection=false&pool_min=1&pool_max=1",
+            mirror.mysql.dsn()
+        );
+        let pool = super::source_pool(Opts::from_url(&alone).expect("DSN"));
+        let whose = format!("slow-{client}");
+        pintail_probe::give_shapes(&whose, std::time::Duration::from_millis(1));
         let mut cut_off = 0;
-        while let Err(error) = mirror.try_cycle().await {
+        while let Err(error) = pintail_probe::probe_shapes(&pool, &whose, "app", Vec::new()).await {
             let said = error.to_string();
             assert!(said.contains("was still at it"), "{image}: {said}");
             cut_off += 1;
             assert!(cut_off < 12, "{image}: {said}");
         }
         assert!(cut_off > 0, "{image} was not slow");
-        mirror.assert_exact("line");
+        // The limit is over with the probe: a copy that takes the connection
+        // next can need hours.
+        let limit = if client == "mysql" {
+            "max_execution_time"
+        } else {
+            "max_statement_time"
+        };
+        let mut connection = pool.get_conn().await.expect("the connection");
+        let left: Option<f64> = connection
+            .query_first(format!("SELECT @@SESSION.{limit} + 0e0"))
+            .await
+            .expect(limit);
+        assert_eq!(left, Some(0.0), "{image}");
+        drop(connection);
         let running = mirror.source(
             "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
              WHERE USER = 'pintail' AND INFO LIKE '%information_schema%';",
         );
         assert_eq!(running.trim(), "0", "{image}");
+
+        // A server that is at a statement is told from one that has sent its
+        // answer, by the number of the session or by what it does.
+        let mut busy = mirror.pool.get_conn().await.expect("a connection");
+        let ours = u64::from(busy.id());
+        assert!(
+            !pintail_probe::is_at_work(&mirror.pool, ours).await,
+            "{image}"
+        );
+        assert!(!pintail_probe::is_at_work(&mirror.pool, 0).await, "{image}");
+        let long = "SELECT SLEEP(4) FROM information_schema.SCHEMATA LIMIT 1";
+        let (_, seen) = tokio::join!(busy.query_drop(long), async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let by_number = pintail_probe::is_at_work(&mirror.pool, ours).await;
+            (by_number, pintail_probe::is_at_work(&mirror.pool, 0).await)
+        });
+        assert_eq!(seen, (true, true), "{image}");
     }
 }
 

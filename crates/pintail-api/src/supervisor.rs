@@ -1056,7 +1056,7 @@ async fn run_cycle(
                         database.id
                     );
                 }
-                if let Err(error) = look_at_character_sets(state, database, report.names()).await {
+                if let Err(error) = look_at_character_sets(state, database, &report).await {
                     pintail_log::log_warn!(
                         "supervisor cycle db={} could not compare the character sets of its \
                          tables: {error}",
@@ -1543,6 +1543,7 @@ fn settle_plan(database_id: &str, report: &ProbeReport, streamed: Option<(bool, 
 pub(crate) fn forget_replication(database_id: &str) {
     crate::snapshot::forget_failed_copies(database_id);
     crate::stream_charsets::forget(database_id);
+    pintail_probe::forget_patience(database_id);
     OUTAGES.forget(database_id);
     crate::controls::forget_copy_outages(database_id);
     drop_cascade_plan(database_id);
@@ -2059,7 +2060,7 @@ async fn look_after_retired_tables(
 async fn look_at_character_sets(
     state: &ApiState,
     database: &DatabaseRecord,
-    names: pintail_types::TableNames,
+    report: &ProbeReport,
 ) -> Result<(), String> {
     use crate::stream_charsets::{Due, asked, not_answered, reached};
     let data_dir = state.data_dir().map_err(display)?;
@@ -2074,7 +2075,8 @@ async fn look_at_character_sets(
             .admitted_source(database, None)
             .await
             .map_err(crate::controls::CopyFailure::from)?;
-        let shown = pintail_probe::character_sets(source.pool(), &database.name).await;
+        let flavor = report.server.flavor;
+        let shown = pintail_probe::character_sets(source.pool(), &database.name, flavor).await;
         crate::source::close(source).await;
         shown.map_err(display)
     };
@@ -2082,7 +2084,7 @@ async fn look_at_character_sets(
         .await
         .inspect_err(|_| not_answered(data_dir, &database.id))?;
     let metadata = state.metadata().map_err(display)?;
-    asked(data_dir, &metadata, &database.id, names, shown).map_err(display)
+    asked(data_dir, &metadata, &database.id, report.names(), shown).map_err(display)
 }
 
 fn reconciliation_due<'a>(

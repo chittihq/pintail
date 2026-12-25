@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         LazyLock, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -869,9 +869,6 @@ async fn probe_but(
         ));
     }
     let mut connection = connect(pool).await?;
-    if let Some(pace) = pace {
-        end_statements_after(&mut connection, pace.limit).await?;
-    }
     let (version, version_comment, time_zone): (String, String, Option<String>) = connection
         .query_first("SELECT @@version, @@version_comment, @@global.time_zone")
         .await?
@@ -896,7 +893,9 @@ async fn probe_but(
         .into_iter()
         .map(|(name, value)| (name.to_ascii_lowercase(), value))
         .collect::<BTreeMap<_, _>>();
+    heard();
     let grants: Vec<String> = connection.query("SHOW GRANTS FOR CURRENT_USER()").await?;
+    heard();
     let capabilities = derive_capabilities(&variables, &grants, flavor);
 
     // Needed to KILL a count that overruns; it identifies the session the
@@ -905,12 +904,20 @@ async fn probe_but(
         .query_first("SELECT CONNECTION_ID()")
         .await?
         .unwrap_or_default();
+    if let Some(pace) = pace {
+        pace.connection.store(connection_id, Ordering::Relaxed);
+    }
+    let limit = pace.map(|pace| pace.limit);
     let raw_tables: Vec<(String, Option<String>, Option<u64>)> = connection
         .exec(
-            "SELECT TABLE_NAME, ENGINE, TABLE_ROWS \
-             FROM information_schema.TABLES \
-             WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' \
-             ORDER BY TABLE_NAME",
+            ended_after(
+                limit,
+                flavor,
+                "SELECT TABLE_NAME, ENGINE, TABLE_ROWS \
+                 FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' \
+                 ORDER BY TABLE_NAME",
+            ),
             (database,),
         )
         .await?;
@@ -946,7 +953,7 @@ async fn probe_but(
     let mut catalogue = match counts {
         RowCounts::Exact => None,
         RowCounts::Estimated => {
-            Some(read_catalogue(&mut connection, database, &shapes_of, pace).await?)
+            Some(read_catalogue(&mut connection, database, flavor, &shapes_of, pace).await?)
         }
     };
     let mut counting_spent = std::time::Duration::ZERO;
@@ -1022,8 +1029,12 @@ async fn probe_but(
     if !tables.is_empty() {
         let surviving: Vec<String> = connection
             .exec(
-                "SELECT TABLE_NAME FROM information_schema.TABLES \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
+                ended_after(
+                    limit,
+                    flavor,
+                    "SELECT TABLE_NAME FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
+                ),
                 (database,),
             )
             .await?;
@@ -1077,25 +1088,68 @@ const SHAPES_WITHIN_AT_MOST: Duration = Duration::from_hours(2);
 /// How long after its own limit a server may be to say that it reached it.
 const LIMIT_REPORTED_WITHIN: Duration = Duration::from_secs(5);
 
-/// The limit by database, where the first one was too short.
-static LONGER: LazyLock<Mutex<BTreeMap<String, Duration>>> = LazyLock::new(Mutex::default);
+/// How long nothing may come from a source before it is asked over another
+/// connection whether it is at work, however long the statement may take.
+const SILENT_AFTER: Duration = Duration::from_mins(2);
 
-fn longer() -> MutexGuard<'static, BTreeMap<String, Duration>> {
-    LONGER.lock().unwrap_or_else(PoisonError::into_inner)
+/// How long that question may take, with the connection for it.
+const AT_WORK_WITHIN: Duration = Duration::from_secs(20);
+
+/// The limits of the databases for which the first one was too short, by the
+/// caller's own name for each: two sources can have a schema of one name.
+#[derive(Default)]
+struct Patience(BTreeMap<String, Duration>);
+
+impl Patience {
+    fn limit(&self, whose: &str) -> Duration {
+        self.0.get(whose).copied().unwrap_or(SHAPES_WITHIN)
+    }
+
+    /// The server was still at it when `limit` had passed. It is given four
+    /// times as long the next time.
+    fn cut_off(&mut self, whose: &str, limit: Duration) -> Duration {
+        let next = limit.saturating_mul(4).min(SHAPES_WITHIN_AT_MOST);
+        self.0.insert(whose.to_owned(), next);
+        next
+    }
+
+    /// The source has answered everything after `took`. If the first limit
+    /// would have done, whatever made it slow is over.
+    fn answered(&mut self, whose: &str, took: Duration) {
+        if took < SHAPES_WITHIN {
+            self.0.remove(whose);
+        }
+    }
 }
 
-/// Sets how long [`probe_shapes`] gives a statement about `database`.
+static PATIENCE: LazyLock<Mutex<Patience>> = LazyLock::new(Mutex::default);
+
+fn patience() -> MutexGuard<'static, Patience> {
+    PATIENCE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sets how long [`probe_shapes`] gives a statement of the database `whose`.
 #[doc(hidden)]
-pub fn give_shapes(database: &str, limit: Duration) {
-    longer().insert(database.to_owned(), limit);
+pub fn give_shapes(whose: &str, limit: Duration) {
+    patience().0.insert(whose.to_owned(), limit);
 }
 
-/// What tells a source that is slow from one that is silent: the server ends
-/// each statement at `limit` and says so. One that says nothing for longer than
-/// that has not got the statement, or its answer does not get here.
+/// Forgets how long the source of a database that was deleted, or is read
+/// another way from now on, needed for [`probe_shapes`].
+pub fn forget_patience(whose: &str) {
+    patience().0.remove(whose);
+}
+
+/// What tells a source that is slow from one that is silent. The server ends
+/// each statement at `limit` and says so: one that says nothing for longer than
+/// that has not got the statement, or its answer does not get here. A limit
+/// can be long, though, and a connection can break without a word, so within
+/// it the source has to be seen at work.
 struct Pace {
     limit: Duration,
     answers: AtomicUsize,
+    /// What the server calls the connection, once it has said so.
+    connection: AtomicU64,
 }
 
 impl Pace {
@@ -1103,6 +1157,7 @@ impl Pace {
         Self {
             limit,
             answers: AtomicUsize::new(0),
+            connection: AtomicU64::new(0),
         }
     }
 
@@ -1110,40 +1165,97 @@ impl Pace {
         self.answers.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// What `asked` comes to, or `None` once the source has been silent.
-    async fn keeps<T>(&self, asked: impl Future<Output = T>) -> Option<T> {
+    /// What `asked` comes to, or `None` once the source has been silent for
+    /// longer than its limit, or for a while in which `at_work` does not see
+    /// it at the statement.
+    async fn keeps<T, W: Future<Output = bool>>(
+        &self,
+        asked: impl Future<Output = T>,
+        at_work: impl Fn() -> W,
+    ) -> Option<T> {
+        let owed = self.limit.saturating_add(LIMIT_REPORTED_WITHIN);
         let mut asked = std::pin::pin!(asked);
+        let mut heard = (0, tokio::time::Instant::now());
         loop {
-            let before = self.answers.load(Ordering::Relaxed);
-            let silence = self.limit.saturating_add(LIMIT_REPORTED_WITHIN);
-            if let Ok(answer) = tokio::time::timeout(silence, &mut asked).await {
+            // Close to the limit the server is about to say what there is.
+            let left = owed.saturating_sub(heard.1.elapsed());
+            let wait = if left > SILENT_AFTER.saturating_add(LIMIT_REPORTED_WITHIN) {
+                SILENT_AFTER
+            } else {
+                left
+            };
+            if let Ok(answer) = tokio::time::timeout(wait, &mut asked).await {
                 return Some(answer);
             }
-            if self.answers.load(Ordering::Relaxed) == before {
+            let answers = self.answers.load(Ordering::Relaxed);
+            if answers != heard.0 {
+                heard = (answers, tokio::time::Instant::now());
+                continue;
+            }
+            if heard.1.elapsed() >= owed {
                 return None;
+            }
+            let at_work = tokio::select! {
+                answer = &mut asked => return Some(answer),
+                at_work = tokio::time::timeout(AT_WORK_WITHIN, at_work()) => {
+                    at_work.unwrap_or(false)
+                }
+            };
+            if !at_work {
+                // It may have answered while it was asked.
+                return tokio::time::timeout(LIMIT_REPORTED_WITHIN, asked)
+                    .await
+                    .ok();
             }
         }
     }
 }
 
-/// Has the server end each statement of this session after `limit`, so that
-/// none runs on there for nobody. The two servers call it by other names, and
-/// neither reads the other's: `MySQL` runs the text of the first comment, and
-/// `MariaDB` that of the second. The pool restores what was set.
-async fn end_statements_after(
-    connection: &mut Conn,
-    limit: Duration,
-) -> Result<(), mysql_async::Error> {
-    let set = format!(
-        "SET /*!50708 max_execution_time = {}, */ /*M!100101 max_statement_time = {}, */ \
-         sql_mode = @@sql_mode",
-        limit.as_millis(),
-        limit.as_secs_f64(),
-    );
-    match connection.query_drop(set).await {
-        // It goes without then, and the silence is all that counts.
-        Err(error) if is_an_answer(&error) => Ok(()),
-        set => set,
+/// Whether the server is at the statement that was sent to it over the
+/// connection it calls `ours`. Every account may see its own sessions. Behind a
+/// proxy the session can have another number than the one that was told: then
+/// a statement like it has to be there.
+#[doc(hidden)]
+pub async fn is_at_work(pool: &Pool, ours: u64) -> bool {
+    let asked = async {
+        let mut connection = connect(pool).await?;
+        connection
+            .exec::<(u64, String), _, _>(
+                "SELECT ID, COMMAND FROM information_schema.PROCESSLIST \
+                 WHERE ID = ? OR (ID <> CONNECTION_ID() AND COMMAND <> 'Sleep' \
+                   AND INFO LIKE '%information_schema.%')",
+                (ours,),
+            )
+            .await
+    };
+    // What it refuses to say is no sign that it is gone; the limit counts.
+    asked.await.map_or_else(
+        |error: mysql_async::Error| is_an_answer(&error),
+        |sessions| match sessions.iter().find(|(id, _)| *id == ours) {
+            Some((_, command)) => command != "Sleep",
+            None => !sessions.is_empty(),
+        },
+    )
+}
+
+/// `select` with a limit that the server keeps: it ends the statement and says
+/// so, and none runs on there for nobody. The limit is the statement's own. One
+/// that is set for the session stays with a connection that goes back to a
+/// pool which does not reset it, and would end the next copy.
+fn ended_after(limit: Option<Duration>, flavor: SourceFlavor, select: &str) -> String {
+    let Some(limit) = limit else {
+        return select.to_owned();
+    };
+    match flavor {
+        SourceFlavor::Mysql => select.replacen(
+            "SELECT",
+            &format!("SELECT /*+ MAX_EXECUTION_TIME({}) */", limit.as_millis()),
+            1,
+        ),
+        SourceFlavor::MariaDb => format!(
+            "SET STATEMENT max_statement_time={} FOR {select}",
+            limit.as_secs_f64()
+        ),
     }
 }
 
@@ -1164,7 +1276,9 @@ fn not_in_time(why: String) -> ProbeError {
 ///
 /// A source that is only slow has to come through, however long it takes: it
 /// is asked again by whoever was cut off, for the same. So each time that the
-/// server says it was still at it, it is given four times as long the next.
+/// server says it was still at it, it is given four times as long the next,
+/// until it is as fast as others again. `whose` is what the caller calls the
+/// database, and tells it from one of the same name at another source.
 ///
 /// The columns and keys of the tables `known` are taken as they are given.
 /// They cost the source the most to say, by the number of all columns.
@@ -1174,25 +1288,31 @@ fn not_in_time(why: String) -> ProbeError {
 /// As [`probe_with`], and when the source does not answer in time.
 pub async fn probe_shapes(
     pool: &Pool,
+    whose: &str,
     database: &str,
     known: Vec<SourceTable>,
 ) -> Result<ProbeReport, ProbeError> {
-    let limit = longer().get(database).copied().unwrap_or(SHAPES_WITHIN);
+    let limit = patience().limit(whose);
+    let began = tokio::time::Instant::now();
     let pace = Pace::of(limit);
     let asked = probe_but(pool, database, RowCounts::Estimated, known, Some(&pace));
-    match pace.keeps(asked).await {
+    let at_work = || is_at_work(pool, pace.connection.load(Ordering::Relaxed));
+    match pace.keeps(asked, at_work).await {
         None => Err(not_in_time(
             "the source did not say in time what its tables look like".to_owned(),
         )),
         Some(Err(error)) if out_of_time(&error) => {
-            let next = limit.saturating_mul(4).min(SHAPES_WITHIN_AT_MOST);
-            give_shapes(database, next);
+            let next = patience().cut_off(whose, limit);
             Err(not_in_time(format!(
                 "the source was still at it after {limit:?} when asked what its tables look \
                  like; it is given {next:?} the next time"
             )))
         }
-        Some(answer) => answer,
+        Some(Ok(report)) => {
+            patience().answered(whose, began.elapsed());
+            Ok(report)
+        }
+        Some(failed) => failed,
     }
 }
 
@@ -1208,27 +1328,26 @@ const CHARACTER_SETS_WITHIN: Duration = Duration::from_secs(10);
 pub async fn character_sets(
     pool: &Pool,
     database: &str,
+    flavor: SourceFlavor,
 ) -> Result<Vec<(String, String, String)>, ProbeError> {
-    let pace = Pace::of(CHARACTER_SETS_WITHIN);
-    let asked = async {
-        let mut connection = connect(pool).await?;
-        end_statements_after(&mut connection, pace.limit).await?;
-        connection
-            .exec(
-                "SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_SET_NAME \
-                 FROM information_schema.COLUMNS \
-                 WHERE TABLE_SCHEMA = ? AND CHARACTER_SET_NAME IS NOT NULL \
-                   AND DATA_TYPE NOT IN ('enum', 'set')",
-                (database,),
-            )
-            .await
-    };
-    match pace.keeps(asked).await {
-        Some(answer) => Ok(answer?),
-        None => Err(not_in_time(
-            "the source did not say in time which character sets its columns have".to_owned(),
-        )),
-    }
+    let question = ended_after(
+        Some(CHARACTER_SETS_WITHIN),
+        flavor,
+        "SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_SET_NAME \
+         FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = ? AND CHARACTER_SET_NAME IS NOT NULL \
+           AND DATA_TYPE NOT IN ('enum', 'set')",
+    );
+    let asked = async { connect(pool).await?.exec(question, (database,)).await };
+    let within = CHARACTER_SETS_WITHIN.saturating_add(LIMIT_REPORTED_WITHIN);
+    tokio::time::timeout(within, asked).await.map_or_else(
+        |_| {
+            Err(not_in_time(
+                "the source did not say in time which character sets its columns have".to_owned(),
+            ))
+        },
+        |answer: Result<_, mysql_async::Error>| Ok(answer?),
+    )
 }
 
 /// When each table of a database was created, as the source tells it. A
@@ -1316,7 +1435,7 @@ async fn probe_table(
     rows_are_exact: bool,
     flavor: SourceFlavor,
 ) -> Result<Option<SourceTable>, ProbeError> {
-    let raw = read_catalogue(connection, database, &Shapes::One(&table), None)
+    let raw = read_catalogue(connection, database, flavor, &Shapes::One(&table), None)
         .await?
         .remove(&table)
         .unwrap_or_default();
@@ -1350,6 +1469,7 @@ const NAMED_AT_ONCE: usize = 100;
 async fn read_catalogue(
     connection: &mut mysql_async::Conn,
     database: &str,
+    flavor: SourceFlavor,
     shapes: &Shapes<'_>,
     pace: Option<&Pace>,
 ) -> Result<BTreeMap<String, RawTable>, ProbeError> {
@@ -1367,6 +1487,7 @@ async fn read_catalogue(
             pace.heard();
         }
     };
+    let limited = |select: &str| ended_after(pace.map(|pace| pace.limit), flavor, select);
     // Which tables the columns and keys are read of, and the foreign keys.
     let one_of = |count: usize| match count {
         0 => "AND 1 = 0".to_owned(),
@@ -1387,7 +1508,7 @@ async fn read_catalogue(
     let mut tables = BTreeMap::<String, RawTable>::new();
     let columns: Vec<mysql_async::Row> = connection
         .exec(
-            format!(
+            limited(&format!(
                 "SELECT COLUMN_NAME, ORDINAL_POSITION, IS_NULLABLE, DATA_TYPE, COLUMN_TYPE, \
                         NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, \
                         CHARACTER_SET_NAME, COLLATION_NAME, EXTRA, GENERATION_EXPRESSION, \
@@ -1395,7 +1516,7 @@ async fn read_catalogue(
                  FROM information_schema.COLUMNS \
                  WHERE TABLE_SCHEMA = ? {of_shape} \
                  ORDER BY TABLE_NAME, ORDINAL_POSITION"
-            ),
+            )),
             values(&asked),
         )
         .await?;
@@ -1405,13 +1526,13 @@ async fn read_catalogue(
     }
     let indexes: Vec<IndexRow> = connection
         .exec(
-            format!(
+            limited(&format!(
                 "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART \
                  FROM information_schema.STATISTICS \
                  WHERE TABLE_SCHEMA = ? {of_shape} \
                  ORDER BY TABLE_NAME, CASE WHEN INDEX_NAME = 'PRIMARY' THEN 0 ELSE 1 END, \
                           INDEX_NAME, SEQ_IN_INDEX"
-            ),
+            )),
             values(&asked),
         )
         .await?;
@@ -1433,13 +1554,13 @@ async fn read_catalogue(
     }
     let rules: Vec<RuleRow> = connection
         .exec(
-            format!(
+            limited(&format!(
                 "SELECT TABLE_NAME, CONSTRAINT_NAME, DELETE_RULE, UPDATE_RULE, \
                         UNIQUE_CONSTRAINT_NAME, REFERENCED_TABLE_NAME \
                  FROM information_schema.REFERENTIAL_CONSTRAINTS \
                  WHERE CONSTRAINT_SCHEMA = ? {of_table} \
                  ORDER BY TABLE_NAME, CONSTRAINT_NAME"
-            ),
+            )),
             parameters(),
         )
         .await?;
@@ -1455,13 +1576,13 @@ async fn read_catalogue(
     }
     let members: Vec<(String, String, String, Option<String>)> = connection
         .exec(
-            format!(
+            limited(&format!(
                 "SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_COLUMN_NAME \
                  FROM information_schema.KEY_COLUMN_USAGE \
                  WHERE TABLE_SCHEMA = ? {of_table} \
                    AND REFERENCED_TABLE_NAME IS NOT NULL \
                  ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION"
-            ),
+            )),
             parameters(),
         )
         .await?;
@@ -2338,12 +2459,20 @@ fn widening_compatible(
 #[cfg(test)]
 mod tests {
     /// Six answers in nine minutes are from a source that is slow. One that
-    /// stops answering is not waited for.
+    /// stops answering is not waited for once its limit is over; before, only
+    /// for as long as it is seen at work, or a broken connection would hold a
+    /// stream for hours after the source had needed them once.
     #[tokio::test(start_paused = true)]
     async fn a_source_is_silent_once_it_owes_an_answer_for_too_long() {
         use super::{Duration, Pace};
-        for (then, comes) in [(90, true), (600, false)] {
-            let pace = Pace::of(Duration::from_mins(2));
+        for (limit, then, at_work, comes, ends) in [
+            (2, 90, true, true, 11),
+            (2, 600, true, false, 14),
+            (60, 3000, true, true, 60),
+            (60, 9000, true, false, 72),
+            (60, 3000, false, false, 14),
+        ] {
+            let pace = Pace::of(Duration::from_mins(limit));
             let asked = async {
                 for _ in 0..6 {
                     tokio::time::sleep(Duration::from_secs(90)).await;
@@ -2352,9 +2481,35 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(then)).await;
             };
             let began = tokio::time::Instant::now();
-            assert_eq!(pace.keeps(asked).await.is_some(), comes);
-            assert!(began.elapsed() < Duration::from_mins(15));
+            let answer = pace.keeps(asked, async || at_work).await;
+            assert_eq!(answer.is_some(), comes, "{limit} {then} {at_work}");
+            let took = began.elapsed();
+            assert!(took < Duration::from_mins(ends), "{limit} {then}: {took:?}");
         }
+        // Nor does a question that is not answered count for one that is.
+        let pace = Pace::of(Duration::from_hours(2));
+        let began = tokio::time::Instant::now();
+        let silent = pace.keeps(std::future::pending::<()>(), std::future::pending::<bool>);
+        assert_eq!(silent.await, None);
+        assert!(began.elapsed() < Duration::from_mins(3));
+    }
+
+    #[test]
+    fn a_source_gets_longer_for_as_long_as_it_needs_it() {
+        use super::{Duration, Patience, SHAPES_WITHIN};
+        let mut patience = Patience::default();
+        let mut limit = patience.limit("one");
+        assert_eq!(limit, SHAPES_WITHIN);
+        for minutes in [8, 32, 120, 120] {
+            limit = patience.cut_off("one", limit);
+            assert_eq!(limit, Duration::from_mins(minutes));
+        }
+        assert_eq!(patience.limit("one"), limit);
+        assert_eq!(patience.limit("another"), SHAPES_WITHIN);
+        patience.answered("one", Duration::from_mins(30));
+        assert_eq!(patience.limit("one"), limit, "it does need longer");
+        patience.answered("one", Duration::from_secs(90));
+        assert_eq!(patience.limit("one"), SHAPES_WITHIN, "it does not any more");
     }
 
     use super::{
