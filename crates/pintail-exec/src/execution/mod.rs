@@ -3162,7 +3162,15 @@ impl MemoryTracker {
         outcome
     }
 
+    /// More than is held is clamped, and is a fault: it was another
+    /// operator's. The library's own tests stop at it.
     fn release_local(&self, bytes: usize) {
+        #[cfg(test)]
+        assert!(
+            bytes <= self.used() || CLAMP_EXPECTED.with(std::cell::Cell::get),
+            "{bytes} bytes given back of {} held",
+            self.used()
+        );
         let _ = self.used.try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
@@ -3239,6 +3247,12 @@ impl MemoryTracker {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread's test gives back too much to see it clamped.
+    static CLAMP_EXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Charges a scan for what the rows it holds ready grew by in a pull, or
@@ -6018,6 +6032,7 @@ impl PullOperator {
                 }
                 if *held > 0 {
                     memory.release(std::mem::take(held));
+                    **rest = Self::Empty;
                 } else {
                     rest.release_reservations(memory);
                 }

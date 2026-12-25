@@ -291,6 +291,7 @@ mod tests {
 
     #[test]
     fn clones_charge_only_new_reservations_and_finished_queries_leave_no_victim() {
+        super::super::CLAMP_EXPECTED.with(|expected| expected.set(true));
         let _serial = super::super::budget_serial::Serial::acquire();
         let registry = Registry::default();
         let query = registry.register();

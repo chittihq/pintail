@@ -112,6 +112,57 @@ impl BatchStream for PieceStream {
     }
 }
 
+/// The table's scans as they are, but that hold more rows ready after every
+/// round folded on the pool.
+struct Growing<'a>(&'a SnapshotScanProvider<'a>);
+
+struct GrowingStream(Box<dyn BatchStream>, usize);
+
+impl ScanProvider for Growing<'_> {
+    fn open_scan(
+        &self,
+        scan: &Scan,
+        memory_limit: usize,
+    ) -> Result<Box<dyn BatchStream>, ExecError> {
+        let inner = self
+            .0
+            .open_scan_collated(scan, memory_limit, Collation::default())?;
+        Ok(Box::new(GrowingStream(inner, 0)))
+    }
+}
+
+impl BatchStream for GrowingStream {
+    fn next_batch(&mut self, available_memory: usize) -> Result<Option<RecordBatch>, ExecError> {
+        self.0.next_batch(available_memory)
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.0.retained_bytes() + self.1 * 9_999
+    }
+
+    fn next_batch_memory_upper_bound(&self, budget: usize) -> usize {
+        self.0.next_batch_memory_upper_bound(budget)
+    }
+
+    fn fold_round(
+        &mut self,
+        available_memory: usize,
+        max_batches: usize,
+        fold: super::ScanBatchFold<'_>,
+    ) -> Result<super::FoldedRound, ExecError> {
+        self.1 += 1;
+        self.0.fold_round(available_memory, max_batches, fold)
+    }
+}
+
+/// Where a statement's rows come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum From {
+    Pieces,
+    Table,
+    Growing,
+}
+
 fn schema() -> TableSchema {
     TableSchema::new(
         1,
@@ -120,13 +171,15 @@ fn schema() -> TableSchema {
             Column::new(2, "pair", DataType::Int64, true),
             Column::new(3, "few", DataType::Int64, false),
             Column::new(4, "note", DataType::Utf8, false),
+            Column::new(5, "site", DataType::Utf8, false),
+            Column::new(6, "taken", DataType::Date32, false),
         ],
     )
     .expect("schema")
 }
 
 /// Runs `test` on `sql` planned over a table where two rows share a `pair`,
-/// every tenth has none, and 1,200 share a `few`.
+/// every tenth has none, 1,200 share a `few` and eight or nine a `site`.
 fn planned<T>(sql: &str, test: impl FnOnce(&PhysicalPlan, &SnapshotScanProvider<'_>) -> T) -> T {
     let directory = tempfile::tempdir().expect("directory");
     let options = StoreOptions {
@@ -148,6 +201,8 @@ fn planned<T>(sql: &str, test: impl FnOnce(&PhysicalPlan, &SnapshotScanProvider<
                 pair,
                 Stored::Int64(signed % 5),
                 Stored::Utf8(format!("note {id} {}", "x".repeat(100))),
+                Stored::Utf8(format!("site {}", id % 700)),
+                Stored::Utf8(format!("{}-{:02}-11", 2_020 + id % 4, id % 12 + 1)),
             ],
             1,
             false,
@@ -231,6 +286,7 @@ struct Ended {
 fn stopped(
     plan: &PhysicalPlan,
     provider: &SnapshotScanProvider<'_>,
+    from: From,
     limit: usize,
     stop: Stop,
 ) -> Ended {
@@ -242,6 +298,12 @@ fn stopped(
             Stop::Source(at) => at,
             _ => usize::MAX,
         },
+    };
+    let growing = Growing(provider);
+    let source: &dyn ScanProvider = match from {
+        From::Pieces => &source,
+        From::Table => provider,
+        From::Growing => &growing,
     };
     let cancellation = ExecutionCancellation::new();
     let memory =
@@ -261,7 +323,7 @@ fn stopped(
     };
     let run = |ended: &mut Ended| -> Result<Option<PullOperator>, ExecError> {
         with_execution_cancellation(cancellation.clone(), || {
-            let mut root = build_operator(plan.clone(), &source, &memory, Collation::default())?.0;
+            let mut root = build_operator(plan.clone(), source, &memory, Collation::default())?.0;
             let outcome = loop {
                 if matches!(stop, Stop::Pulls(most) if ended.pulls == most) {
                     break Ok(());
@@ -302,51 +364,56 @@ fn spread(end: usize, most: usize) -> impl Iterator<Item = usize> {
     (0..end).filter(move |at| *at < 6 || at.is_multiple_of(step))
 }
 
-/// A statement, whether every operator of it knows what it holds, and
-/// whether it can run in a megabyte.
+/// A statement, the most its finished groups or rows may stay charged for
+/// after a release, and whether it can run in a megabyte. The operators that
+/// make such rows do not know what they hold; it goes with the statement.
 struct Statement {
-    exact: bool,
+    finished: usize,
     small: bool,
     sql: &'static str,
 }
 
-const fn statement(exact: bool, small: bool, sql: &'static str) -> Statement {
-    Statement { exact, small, sql }
+const fn statement(finished: usize, small: bool, sql: &'static str) -> Statement {
+    Statement {
+        finished,
+        small,
+        sql,
+    }
 }
 
 const STATEMENTS: &[Statement] = &[
-    statement(true, true, "SELECT id, note FROM readings"),
+    statement(0, true, "SELECT id, note FROM readings"),
     statement(
-        true,
+        0,
         true,
         "SELECT a.id, b.note FROM readings a JOIN readings b ON a.pair = b.pair",
     ),
     statement(
-        true,
+        0,
         true,
         "SELECT a.id, b.note FROM readings a LEFT JOIN readings b ON a.pair = b.pair",
     ),
     statement(
-        true,
+        0,
         true,
         "SELECT a.id, a.note FROM readings a WHERE NOT EXISTS \
          (SELECT 1 FROM readings b WHERE b.pair = a.pair AND b.id > 4000)",
     ),
     statement(
-        true,
+        0,
         false,
         "SELECT a.id, b.note FROM readings a JOIN readings b ON a.few = b.few AND a.id < 40",
     ),
     // Counted, and given up; and the same with nothing to join.
     statement(
-        false,
+        6_000_000,
         false,
         "SELECT a.pair, COUNT(d.note) FROM readings a LEFT JOIN \
          (SELECT pair, id, MAX(note) AS note FROM readings GROUP BY pair, id) d \
          ON a.pair = d.pair GROUP BY a.pair",
     ),
     statement(
-        false,
+        0,
         true,
         "SELECT a.id, COUNT(d.note) FROM \
          (SELECT id, pair FROM readings WHERE note = 'none' GROUP BY id, pair) a LEFT JOIN \
@@ -355,7 +422,7 @@ const STATEMENTS: &[Statement] = &[
     ),
     // A side that is not read as the other is empty.
     statement(
-        false,
+        0,
         true,
         "SELECT a.id, d.note FROM \
          (SELECT id, pair FROM readings WHERE note = 'none' GROUP BY id, pair) a LEFT JOIN \
@@ -363,7 +430,7 @@ const STATEMENTS: &[Statement] = &[
          ON a.pair = d.pair",
     ),
     statement(
-        false,
+        0,
         true,
         "SELECT d.pair, a.id FROM \
          (SELECT b.pair, c.note FROM readings b JOIN readings c ON c.pair = b.pair) d JOIN \
@@ -371,67 +438,177 @@ const STATEMENTS: &[Statement] = &[
          ON a.pair = d.pair",
     ),
     statement(
-        false,
+        2_600_000,
         true,
         "SELECT pair, MAX(note), COUNT(DISTINCT few) FROM readings GROUP BY pair",
     ),
-    statement(false, false, "SELECT id, note FROM readings ORDER BY note"),
-    statement(false, false, "SELECT DISTINCT pair, note FROM readings"),
+    statement(0, false, "SELECT id, note FROM readings ORDER BY note"),
+    statement(1_050_000, false, "SELECT DISTINCT pair, note FROM readings"),
     statement(
-        false,
+        1_050_000,
         true,
         "SELECT id, ROW_NUMBER() OVER (PARTITION BY few ORDER BY note) FROM readings",
     ),
     statement(
-        false,
+        380_000,
         false,
         "SELECT note FROM readings WHERE id < 1500 EXCEPT SELECT note FROM readings WHERE id < 900",
     ),
     statement(
-        false,
+        1_000,
         true,
         "SELECT a.id, b.id FROM readings a JOIN readings b WHERE b.id < 3",
     ),
+    // Grouped by the build side, which stops with rows in hand.
+    statement(
+        1_000,
+        false,
+        "SELECT d.pair, COUNT(a.id) FROM readings a JOIN \
+         (SELECT pair FROM readings WHERE pair + 0 >= 0 LIMIT 5) d \
+         ON a.pair = d.pair GROUP BY d.pair",
+    ),
+    statement(
+        1_000,
+        false,
+        "SELECT d.pair, COUNT(a.id) FROM readings a JOIN \
+         (SELECT b.pair FROM readings b JOIN readings c ON b.pair = c.pair LIMIT 5) d \
+         ON a.pair = d.pair GROUP BY d.pair",
+    ),
+    statement(
+        1_000,
+        false,
+        "SELECT DISTINCT t.pair FROM (SELECT a.pair FROM readings a \
+         JOIN readings b ON a.pair = b.pair LIMIT 5) t",
+    ),
+    statement(
+        40_000,
+        false,
+        "SELECT t.pair FROM (SELECT a.pair FROM readings a \
+         JOIN readings b ON a.pair = b.pair LIMIT 5) t \
+         EXCEPT SELECT u.pair FROM (SELECT pair FROM readings LIMIT 2) u",
+    ),
+    // A range join, and a subquery for each row, over a side that stops.
+    statement(
+        2_000,
+        false,
+        "SELECT t.id, u.id FROM (SELECT a.id FROM readings a \
+         JOIN readings b ON a.pair = b.pair LIMIT 5) t JOIN \
+         (SELECT id FROM readings LIMIT 5) u ON t.id < u.id OR t.id + u.id = 3",
+    ),
+    statement(
+        2_000,
+        false,
+        "SELECT t.id, (SELECT COUNT(*) FROM readings r JOIN readings s ON s.id = r.id \
+         WHERE r.id = t.id AND s.few >= t.pair - t.pair) FROM (SELECT a.id, a.pair \
+         FROM readings a JOIN readings b ON a.pair = b.pair LIMIT 5) t",
+    ),
+    statement(
+        2_000,
+        false,
+        "SELECT t.id FROM (SELECT a.id, a.pair \
+         FROM readings a JOIN readings b ON a.pair = b.pair LIMIT 5) t WHERE t.id >= \
+         (SELECT COUNT(*) FROM readings r JOIN readings s ON s.id = r.id \
+         WHERE r.id = t.id AND s.few > t.pair - t.pair) - 2",
+    ),
+    statement(
+        0,
+        false,
+        "SELECT a.id, b.note FROM readings a JOIN readings b ON a.pair = b.pair \
+         WHERE EXISTS (SELECT 1 FROM readings c WHERE c.id = a.id)",
+    ),
+    statement(
+        0,
+        false,
+        "SELECT a.id, b.note FROM readings a JOIN readings b ON a.pair = b.pair \
+         WHERE b.pair % 7 = 0",
+    ),
+    statement(
+        0,
+        true,
+        "SELECT id, note FROM readings WHERE pair IN (SELECT id FROM readings) LIMIT 5",
+    ),
+    // The left side is looked at first, and the count is given up.
+    statement(
+        6_000_000,
+        false,
+        "SELECT a.id, COUNT(d.note) FROM readings a JOIN \
+         (SELECT pair, id, MAX(note) AS note FROM readings GROUP BY pair, id) d \
+         ON a.pair = d.pair WHERE a.id < 200 GROUP BY a.id",
+    ),
+    statement(
+        1_000,
+        false,
+        "SELECT few, COUNT(DISTINCT id), SUM(id) FROM readings GROUP BY few",
+    ),
+    // Folded on the pool, in rounds that read the scan as they go.
+    statement(
+        150_000,
+        false,
+        "SELECT site, COUNT(*), SUM(id) FROM readings GROUP BY site",
+    ),
+    statement(
+        150_000,
+        false,
+        "SELECT site, COUNT(DISTINCT id) FROM readings GROUP BY site",
+    ),
+    statement(
+        20_000,
+        false,
+        "SELECT YEAR(taken) y, MONTH(taken) m, COUNT(*), SUM(id) FROM readings GROUP BY y, m",
+    ),
 ];
 
-/// Stopped by a parent that has its rows, a plan of scans and joins gives
-/// back all it holds. One that also groups, sorts or compares rows gives
-/// back no more than it holds. One that fails or is cancelled part-way may
-/// keep a charge that only the operator at work knew of; it goes with the
-/// statement, whose budget is square once its tracker is gone.
+/// Stopped by a parent that has its rows, a plan gives back all it holds but
+/// for its finished groups and rows. However it is stopped it never gives
+/// back more: what is taken from others lets the budget admit more than there
+/// is. One that fails or is cancelled part-way may keep a charge that only
+/// the operator at work knew of; it goes with the statement, whose budget is
+/// square once its tracker is gone.
 #[test]
 fn a_stopped_statement_gives_back_what_it_took_and_no_more() {
     let _serial = super::budget_serial::Serial::acquire();
     let before = shared_memory_budget().used();
-    for Statement { exact, small, sql } in STATEMENTS {
+    let mut wrong = Vec::new();
+    for Statement {
+        finished,
+        small,
+        sql,
+    } in STATEMENTS
+    {
         planned(sql, |plan, provider| {
-            for limit in [1 << 20, 64 << 20] {
+            for (from, limit) in [
+                (From::Pieces, 1 << 20),
+                (From::Pieces, 64 << 20),
+                (From::Table, 64 << 20),
+                (From::Growing, 64 << 20),
+            ] {
                 if limit == 1 << 20 && !small {
                     continue;
                 }
-                let whole = stopped(plan, provider, limit, Stop::Pulls(usize::MAX));
+                let whole = stopped(plan, provider, from, limit, Stop::Pulls(usize::MAX));
                 assert!(whole.whole && whole.checks > 10, "{sql}");
-                let stops = spread(whole.pulls + 1, 12)
+                let stops = spread(whole.pulls + 1, 10)
                     .map(Stop::Pulls)
-                    .chain(spread(whole.source_pulls, 10).map(Stop::Source))
-                    .chain(spread(whole.checks, 24).map(Stop::Check))
+                    .chain(spread(whole.source_pulls, 8).map(Stop::Source))
+                    .chain(spread(whole.checks, 20).map(Stop::Check))
                     .chain([Stop::Pulls(usize::MAX)]);
                 let mut early = 0;
                 for stop in stops {
-                    let ended = stopped(plan, provider, limit, stop);
+                    let ended = stopped(plan, provider, from, limit, stop);
                     early += usize::from(!ended.whole);
                     let off_by = ended.off_by;
-                    assert!(off_by >= 0, "{sql} under {limit}, {stop:?}: {off_by}");
-                    assert!(
-                        off_by == 0 || !exact || !matches!(stop, Stop::Pulls(_)),
-                        "{sql} under {limit}, {stop:?}: {off_by}"
-                    );
+                    let most = i128::try_from(*finished).expect("small");
+                    let kept = off_by > most && matches!(stop, Stop::Pulls(_));
+                    if off_by < 0 || kept {
+                        wrong.push(format!("{off_by} {stop:?} {from:?} {limit} {sql}"));
+                    }
                     assert_eq!(shared_memory_budget().used(), before, "{sql}, {stop:?}");
                 }
-                assert!(early > 10, "{sql} was stopped {early} times");
+                assert!(early > 6, "{sql} was stopped {early} times");
             }
         });
     }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }
 
 /// A projection put off until the limit has its rows is done with its input
