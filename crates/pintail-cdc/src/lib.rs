@@ -9954,6 +9954,7 @@ mod tests {
         super::maintain_targets(&mut targets, None, true, &none);
         drop(targets);
         let (mut most, mut beside_the_long_one, mut cycle) = (0, 0, 3);
+        let mut idle = 0;
         loop {
             let mut targets = small_targets(&directory, 12);
             let long = targets[0].store.still_merging();
@@ -9969,7 +9970,13 @@ mod tests {
                 .map(|target| usize::from(target.store.still_merging()))
                 .sum::<usize>();
             most = most.max(running);
-            if running == 0 {
+            // The merges of this cycle can be done already, with tables left whose
+            // turn is in a later one. None waits for more than a few.
+            let waits = targets
+                .iter()
+                .any(|target| target.store.segment_count() > 1);
+            idle = if running == 0 { idle + 1 } else { 0 };
+            if running == 0 && (!waits || idle > 20) {
                 let merged = targets[0].store.snapshot().scan().expect("scan");
                 assert!(merged == numbered(0..400_000, 2), "{} rows", merged.len());
                 for (index, target) in targets.iter().enumerate().skip(1) {
