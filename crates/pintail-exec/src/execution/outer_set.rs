@@ -375,13 +375,17 @@ fn prepare(
     })
 }
 
+fn without_set(query: &BoundQuery) -> BoundQuery {
+    let mut query = query.clone();
+    query.outer_set = None;
+    query
+}
+
 /// What the subquery answers for an outer row no inner row matches: the
 /// subquery itself, over an input no row passes.
 fn value_over_nothing(query: &BoundQuery, context: &DependentRow<'_>) -> Option<Value> {
-    let mut over_nothing = query.clone();
-    over_nothing.outer_set = None;
-    substitute_outer_query(
-        &mut over_nothing,
+    let mut over_nothing = substitute_outer_query(
+        || without_set(query),
         context.batch,
         context.row,
         context.columns,
@@ -414,18 +418,15 @@ fn value_over_nothing(query: &BoundQuery, context: &DependentRow<'_>) -> Option<
 /// Whether every outer column `query` reads is one of the operator's input
 /// columns: substituting the current row leaves no outer reference behind.
 fn outer_reads_resolve(query: &BoundQuery, context: &DependentRow<'_>) -> bool {
-    let mut substituted = query.clone();
-    substituted.outer_set = None;
     substitute_outer_query(
-        &mut substituted,
+        || without_set(query),
         context.batch,
         context.row,
         context.columns,
         &mut Vec::new(),
         context.memory,
     )
-    .is_ok()
-        && !super::bound_query_has_outer_refs(&substituted)
+    .is_ok_and(|substituted| !super::bound_query_has_outer_refs(&substituted))
 }
 
 /// The outer tuple of `row`. `None` when a value's display does not
@@ -529,7 +530,7 @@ fn fill(
     };
     DEPENDENT_SET_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let limit = dependent_subquery_memory_limit(context.memory, context.batch)?;
-    let physical = plan_subquery(query, limit, context.collation)?;
+    let (physical, _held) = plan_subquery(|| query, limit, context.collation)?;
     let mut execution = Execution::start_with_deadline(
         physical,
         &overlay,

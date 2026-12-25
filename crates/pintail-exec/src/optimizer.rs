@@ -3844,6 +3844,7 @@ impl Links {
         let operands = conjuncts
             .iter()
             .map(|conjunct| {
+                pintail_sql::planning::check();
                 let (left, right) = join_operands(conjunct)?;
                 let operands = [places(left), places(right)];
                 operands
@@ -3874,6 +3875,7 @@ impl Links {
     fn pairs(&self) -> BTreeMap<(usize, usize), Vec<usize>> {
         let mut pairs: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for (index, operands) in self.operands.iter().enumerate() {
+            pintail_sql::planning::check();
             let Some([first, second]) = operands else {
                 continue;
             };

@@ -66,6 +66,8 @@ impl MemoryScope {
 pub struct MemoryBudget {
     limit: AtomicUsize,
     used: AtomicUsize,
+    /// What of `used` planning and the plans it made hold.
+    planned: AtomicUsize,
     /// Reservations currently waiting for a release; a release takes the
     /// lock and wakes them only when there are any.
     waiters: AtomicUsize,
@@ -90,6 +92,7 @@ impl MemoryBudget {
         Self {
             limit: AtomicUsize::new(limit),
             used: AtomicUsize::new(0),
+            planned: AtomicUsize::new(0),
             waiters: AtomicUsize::new(0),
             waiting: Mutex::new(()),
             released: Condvar::new(),
@@ -171,22 +174,71 @@ impl MemoryBudget {
             })
     }
 
-    /// Takes `bytes` for planning, which leaves a quarter of the budget to
-    /// statements that run: one that plans is not refused by a full budget
-    /// alone, it would fill it.
-    pub(crate) fn reserve_for_planning(&self, bytes: usize) -> Result<(), ExecError> {
-        let limit = self.limit();
-        let most = limit - limit / 4;
-        let used = self.used();
-        if limit != 0 && used.saturating_add(bytes) > most {
-            return Err(ExecError::MemoryLimitExceeded {
-                used,
-                requested: bytes,
-                limit: most,
-                scope: MemoryScope::PlanningTogether,
-            });
+    /// The most that planning may hold of the budget: a quarter is left to
+    /// statements that run, which statements that plan would fill.
+    fn most_planned(&self) -> usize {
+        self.limit() - self.limit() / 4
+    }
+
+    /// Takes `bytes` for planning, or for the plan it made.
+    fn reserve_planned(&self, bytes: usize) -> Result<(), ExecError> {
+        if self.limit() == 0 {
+            return Ok(());
         }
-        self.reserve(bytes)
+        let refused = |used, limit| ExecError::MemoryLimitExceeded {
+            used,
+            requested: bytes,
+            limit,
+            scope: MemoryScope::PlanningTogether,
+        };
+        let most = self.most_planned();
+        self.planned
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |planned| {
+                let requested = planned.saturating_add(bytes);
+                (requested <= most).then_some(requested)
+            })
+            .map_err(|planned| refused(planned, most))?;
+        self.reserve(bytes).map_err(|_| {
+            self.forget_planned(bytes);
+            refused(self.used(), self.limit())
+        })
+    }
+
+    fn forget_planned(&self, bytes: usize) {
+        let _ = self
+            .planned
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |planned| {
+                Some(planned.saturating_sub(bytes))
+            });
+    }
+
+    /// Takes `bytes` for the planning of `statement`, which waits for them
+    /// as its operators would. Without a statement, or on a worker that
+    /// another one may need to finish, it does not wait.
+    pub(crate) fn reserve_for_planning(
+        &self,
+        bytes: usize,
+        statement: Option<&super::ExecutionCancellation>,
+    ) -> Result<(), ExecError> {
+        let Some(statement) = statement.filter(|_| rayon::current_thread_index().is_none()) else {
+            return self.reserve_planned(bytes);
+        };
+        statement.set_waiting(true);
+        let outcome = self.take_patiently(
+            bytes > self.most_planned(),
+            super::SHARED_MEMORY_PATIENCE,
+            || statement.interruption(),
+            || statement.must_yield(),
+            || self.reserve_planned(bytes),
+        );
+        statement.set_waiting(false);
+        outcome
+    }
+
+    /// Returns `bytes` that [`Self::reserve_for_planning`] took.
+    pub(crate) fn release_planned(&self, bytes: usize) {
+        self.forget_planned(bytes);
+        self.release(bytes);
     }
 
     /// Returns `bytes` to the shared budget.
@@ -230,11 +282,30 @@ impl MemoryBudget {
         interrupted: impl Fn() -> Result<(), ExecError>,
         must_yield: impl Fn() -> bool,
     ) -> Result<(), ExecError> {
-        let refused = match self.reserve(bytes) {
+        self.take_patiently(
+            bytes > self.limit(),
+            patience,
+            interrupted,
+            must_yield,
+            || self.reserve(bytes),
+        )
+    }
+
+    /// Waits until `take` succeeds, on the terms of
+    /// [`Self::reserve_patiently`]; not at all where it is `hopeless`.
+    fn take_patiently(
+        &self,
+        hopeless: bool,
+        patience: Duration,
+        interrupted: impl Fn() -> Result<(), ExecError>,
+        must_yield: impl Fn() -> bool,
+        take: impl Fn() -> Result<(), ExecError>,
+    ) -> Result<(), ExecError> {
+        let refused = match take() {
             Ok(()) => return Ok(()),
             Err(refused) => refused,
         };
-        if bytes > self.limit() {
+        if hopeless {
             return Err(refused);
         }
         let started = Instant::now();
@@ -243,7 +314,7 @@ impl MemoryBudget {
             if let Err(interruption) = interrupted() {
                 break Err(interruption);
             }
-            match self.reserve(bytes) {
+            match take() {
                 Ok(()) => break Ok(()),
                 Err(refused) if started.elapsed() >= patience || must_yield() => {
                     break Err(refused);

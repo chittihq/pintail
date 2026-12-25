@@ -10,6 +10,9 @@ fn keyword<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
         .then(|| tail.trim_start())
 }
 
+/// The longest list of items that is read.
+const MOST_BYTES: usize = 64 * 1024;
+
 pub(super) fn apply(sql: &str, session: &mut Session) -> Option<Result<(), String>> {
     let rest = keyword(sql.trim().trim_end_matches(';'), "GET")?;
     let rest = keyword(rest, "CURRENT").unwrap_or(rest);
@@ -44,8 +47,13 @@ fn assign(mut rest: &str, session: &mut Session) -> Result<(), String> {
         condition = Some(number.unwrap_or(0));
         rest = tail.trim_start();
     }
-    let statement =
-        pintail_sql::parse_statement(&format!("SET {rest}")).map_err(|error| error.to_string())?;
+    // Read while other connections wait. It names a few items and variables.
+    if rest.len() > MOST_BYTES {
+        return Err("GET DIAGNOSTICS names too many items".to_owned());
+    }
+    let (statement, _) =
+        pintail_sql::reading_briefly(|| pintail_sql::parse_statement(&format!("SET {rest}")));
+    let statement = statement.map_err(|error| error.to_string())?;
     let assignments = pintail_sql::user_variable_assignments(&statement)
         .ok_or_else(|| "GET DIAGNOSTICS targets must be user variables".to_owned())?;
     let items = assignments

@@ -27,14 +27,27 @@ pub(super) fn select(expression: &str, session: &super::Session) -> Result<Strin
     Ok(statement.to_string())
 }
 
+/// Whether [`variables`] reads `sql` for what it names.
+pub(super) fn may_name_variables(sql: &str) -> bool {
+    sql.contains("@@") || super::mentions_connection_function(sql)
+}
+
 /// Resolve actual variable references without changing the query's syntax or labels.
-pub(super) fn variables(sql: &str, session: &super::Session) -> pintail_sql::SystemVariables {
+pub(super) fn variables(
+    sql: &str,
+    session: &super::Session,
+    memory_limit: usize,
+) -> pintail_sql::SystemVariables {
     let mut values = std::collections::HashMap::new();
     let functions = super::mentions_connection_function(sql);
     if !sql.contains("@@") && !functions {
         return std::sync::Arc::new(values);
     }
-    if let Ok(statement) = pintail_sql::parse_statement(sql) {
+    // Text that cannot be read, or not within the limit, is refused with its
+    // reason where it is read to be run.
+    if let Ok(Ok(statement)) =
+        crate::engine::read_within(memory_limit, || pintail_sql::parse_statement(sql))
+    {
         let _: std::ops::ControlFlow<()> =
             sqlparser::ast::visit_expressions(&statement, |expression| {
                 // A function that asks about the server or the connection,

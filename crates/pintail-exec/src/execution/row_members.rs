@@ -136,7 +136,8 @@ fn materialize(
     collation: Collation,
 ) -> Option<Vec<Vec<Value>>> {
     let width = members.projection.len();
-    let physical = super::plan_subquery(members.clone(), memory_limit, collation).ok()?;
+    let (physical, _held) =
+        super::plan_subquery(|| members.clone(), memory_limit, collation).ok()?;
     if physical.output_fields().len() < width {
         return None;
     }

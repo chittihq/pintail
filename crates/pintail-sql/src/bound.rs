@@ -716,6 +716,7 @@ impl BoundExpr {
     /// values.
     #[must_use]
     pub fn column(column: BoundColumn) -> Self {
+        crate::planning::check();
         let data_type = Some(column.data_type);
         let nullable = column.nullable;
         let zone = column.timestamp.then(session_timestamp_zone).flatten();

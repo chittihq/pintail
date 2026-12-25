@@ -203,7 +203,7 @@ fn branch(
             SelectItem::ExprWithAlias { expr, .. } => (expr, false),
             _ => continue,
         };
-        let original = expr.clone();
+        let original = crate::planning::copy(expr);
         if keys[level..].iter().any(|key| key.item == Some(index)) {
             *expr = Expr::value(SqlValue::Null);
         } else {
@@ -247,7 +247,7 @@ fn branch(
             expr: if rolled {
                 Expr::value(SqlValue::Null)
             } else {
-                key.effective.clone()
+                crate::planning::copy(&key.effective)
             },
             alias: Ident::new(value_name(index)),
         });
@@ -298,7 +298,7 @@ fn effective_key(written: &Expr, projection: &[SelectItem]) -> Result<Key, BindE
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. },
             )) => Ok(Key {
                 written: None,
-                effective: expr.clone(),
+                effective: crate::planning::copy(expr),
                 item: Some(index),
             }),
             _ => Err(BindError::UnsupportedQueryClause(written.to_string())),
@@ -320,13 +320,13 @@ fn effective_key(written: &Expr, projection: &[SelectItem]) -> Result<Key, BindE
     {
         return Ok(Key {
             written: Some(written.clone()),
-            effective: expr.clone(),
+            effective: crate::planning::copy(expr),
             item: Some(index),
         });
     }
     Ok(Key {
         written: Some(written.clone()),
-        effective: written.clone(),
+        effective: crate::planning::copy(written),
         item: None,
     })
 }

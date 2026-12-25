@@ -37,26 +37,32 @@ pub fn explain_statement(
     else {
         return Err(ExplainError::Unsupported(statement.to_string()));
     };
-    let (physical, _) = plan_explained(statement, catalog, current_database, memory_limit)?;
-    Ok(format_physical_plan(&physical))
+    let (text, _, _held) =
+        plan_explained(statement, catalog, current_database, memory_limit, |plan| {
+            format_physical_plan(&plan)
+        })?;
+    Ok(text)
 }
 
-/// The plan of the statement an `EXPLAIN` names, and the collation it
-/// compares text with.
-fn plan_explained(
+/// What `make` makes of the plan of the statement an `EXPLAIN` names, and the
+/// collation it compares text with.
+fn plan_explained<T>(
     statement: &Statement,
     catalog: &CatalogSnapshot,
     current_database: Option<&str>,
     memory_limit: usize,
-) -> Result<(PhysicalPlan, Collation), ExplainError> {
-    crate::plan_within(memory_limit, || {
+    make: impl FnOnce(PhysicalPlan) -> T,
+) -> Result<(T, Collation, crate::PlanHeld), ExplainError> {
+    let (planned, held) = crate::plan_within(memory_limit, || {
         let bound = Binder::new(catalog, current_database).bind(statement)?;
         // The collation the binder resolved for this query travels with the
         // plan from here on, so every operator compares text the same way.
         let collation = Collation::from_mysql_name(bound.text_collation).unwrap_or_default();
         let logical = Optimizer::optimize(LogicalPlanner::plan(bound));
-        Ok((PhysicalPlanner::plan(logical, collation)?, collation))
-    })?
+        Ok::<_, ExplainError>((make(PhysicalPlanner::plan(logical, collation)?), collation))
+    })?;
+    let (answer, collation) = planned?;
+    Ok((answer, collation, held))
 }
 
 /// Executes an `EXPLAIN ANALYZE` query and includes actual storage-pruning
@@ -108,7 +114,7 @@ fn plan_analyzed(
     catalog: &CatalogSnapshot,
     current_database: Option<&str>,
     memory_limit: usize,
-) -> Result<(PhysicalPlan, Collation), ExplainError> {
+) -> Result<([PhysicalPlan; 2], Collation, crate::PlanHeld), ExplainError> {
     let Statement::Explain {
         analyze: true,
         verbose: false,
@@ -122,7 +128,10 @@ fn plan_analyzed(
     else {
         return Err(ExplainError::Unsupported(statement.to_string()));
     };
-    plan_explained(statement, catalog, current_database, memory_limit)
+    // One to run and one to print beside what running it counted.
+    plan_explained(statement, catalog, current_database, memory_limit, |plan| {
+        [plan.clone(), plan]
+    })
 }
 
 /// Executes `EXPLAIN ANALYZE` with an optional monotonic statement deadline.
@@ -139,14 +148,10 @@ pub fn explain_analyze_statement_with_deadline(
     memory_limit: usize,
     deadline: Option<Instant>,
 ) -> Result<String, ExplainError> {
-    let (physical, collation) = plan_analyzed(statement, catalog, current_database, memory_limit)?;
-    let mut execution = Execution::start_profiled(
-        physical.clone(),
-        provider,
-        memory_limit,
-        deadline,
-        collation,
-    )?;
+    let ([running, physical], collation, _held) =
+        plan_analyzed(statement, catalog, current_database, memory_limit)?;
+    let mut execution =
+        Execution::start_profiled(running, provider, memory_limit, deadline, collation)?;
     while execution.next_batch()?.is_some() {}
     let spill = execution.spill_metrics();
     let mut output = format_physical_plan_with_stats(&physical, provider);

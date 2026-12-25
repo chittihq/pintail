@@ -40,9 +40,9 @@
 //! and for evicting another, and gain nothing.
 //!
 //! The cache is bounded by entries and by bytes; the least recently used
-//! entries leave first. A plan's size is estimated from its statement's
-//! length, which it grows with: the bound is on the order of memory held,
-//! not an exact count.
+//! entries leave first. A plan is counted with what it held when it was
+//! made: a short statement can have a large plan, where it reads a table
+//! expression through others many times.
 
 use std::{
     collections::HashMap,
@@ -59,13 +59,13 @@ use crate::shared_query::SharedQueryKey;
 /// zero turns the cache off.
 pub(crate) const DEFAULT_ENTRIES: usize = 4096;
 
-/// Estimated bytes kept by default: `PINTAIL_PLAN_CACHE_BYTES` overrides it,
+/// Bytes kept by default: `PINTAIL_PLAN_CACHE_BYTES` overrides it,
 /// and zero turns the cache off.
 pub(crate) const DEFAULT_BYTES: usize = 64 * 1024 * 1024;
 
-/// A plan's estimated size per byte of its statement's text: the operators,
-/// expressions and result metadata a statement binds to are several times
-/// the size of the text that names them.
+/// A plan's least size per byte of its statement's text, for a process
+/// whose allocator does not count: the operators, expressions and result
+/// metadata a statement binds to are several times the text that names them.
 const PLAN_BYTES_PER_STATEMENT_BYTE: usize = 48;
 
 /// What every entry holds whatever its statement: the key's fixed part and
@@ -81,9 +81,10 @@ const SHARDS: usize = 16;
 /// seen again.
 const SEEN_ONCE_SLOTS: usize = 4096;
 
-/// The estimated bytes an entry for `sql` holds.
-pub(crate) fn estimated_bytes(sql: &str) -> usize {
-    ENTRY_OVERHEAD_BYTES + sql.len().saturating_mul(PLAN_BYTES_PER_STATEMENT_BYTE + 1)
+/// The bytes an entry for `sql` holds whose plan was measured at `plan`.
+pub(crate) fn entry_bytes(sql: &str, plan: usize) -> usize {
+    let least = sql.len().saturating_mul(PLAN_BYTES_PER_STATEMENT_BYTE);
+    ENTRY_OVERHEAD_BYTES + sql.len() + plan.max(least)
 }
 
 struct Slot<V> {
@@ -112,7 +113,7 @@ pub struct PlanCacheStats {
     pub evicted: u64,
     /// Plans held now.
     pub entries: u64,
-    /// Estimated bytes held now.
+    /// Bytes held now.
     pub bytes: u64,
 }
 
@@ -133,8 +134,8 @@ pub(crate) struct PlanCache<V> {
 }
 
 impl<V> PlanCache<V> {
-    /// A cache holding at most `entries` plans of at most `bytes` estimated
-    /// bytes together.
+    /// A cache holding at most `entries` plans of at most `bytes`
+    /// together.
     pub(crate) fn new(entries: usize, bytes: usize) -> Self {
         let shards = if entries >= SHARDED_FROM_ENTRIES {
             SHARDS

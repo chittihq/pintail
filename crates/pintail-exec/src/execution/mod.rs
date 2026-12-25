@@ -265,15 +265,20 @@ pub(crate) fn thread_cancellation() -> Option<ExecutionCancellation> {
     EXECUTION_CANCELLATION.with(|current| current.borrow().clone())
 }
 
-/// Plans a subquery while its statement runs, within `memory_limit`.
+/// Plans a subquery while its statement runs, within `memory_limit`. What
+/// comes with the plan is to be kept for as long as it runs.
 fn plan_subquery(
-    query: BoundQuery,
+    query: impl FnOnce() -> BoundQuery,
     memory_limit: usize,
     collation: Collation,
-) -> Result<PhysicalPlan, ExecError> {
-    crate::plan_within(memory_limit, || {
-        PhysicalPlanner::plan(Optimizer::optimize(LogicalPlanner::plan(query)), collation)
-    })?
+) -> Result<(PhysicalPlan, crate::PlanHeld), ExecError> {
+    let (plan, held) = crate::plan_within(memory_limit, || {
+        PhysicalPlanner::plan(
+            Optimizer::optimize(LogicalPlanner::plan(query())),
+            collation,
+        )
+    })?;
+    Ok((plan?, held.with_operators()?))
 }
 
 /// Runs synchronous query setup/execution with a cancellation handle that is
@@ -4734,18 +4739,19 @@ fn expression_has_subquery(expression: &BoundExpr) -> bool {
     }
 }
 
-/// Writes one outer row's values into `query` as literals, and records
+/// Writes one outer row's values as literals into the copy that `query`
+/// makes, and records
 /// every value written, in visit order, into `key`. The walk is
 /// deterministic, so two rows that write the same values produce the same
 /// key - which is exactly the tuple the dependent memo shares results by.
 fn substitute_outer_query(
-    query: &mut BoundQuery,
+    query: impl FnOnce() -> BoundQuery,
     batch: &RecordBatch,
     row: usize,
     columns: &[BoundColumn],
     key: &mut Vec<Value>,
     memory: &MemoryTracker,
-) -> Result<(), ExecError> {
+) -> Result<BoundQuery, ExecError> {
     let outer = OuterRow {
         batch,
         row,
@@ -4753,8 +4759,11 @@ fn substitute_outer_query(
     };
     // Every table expression the subquery reads is copied for every reader.
     crate::plan_within(memory.limit, || {
-        substitute_scoped_query(query, &outer, &mut Vec::new(), key)
+        let mut query = query();
+        substitute_scoped_query(&mut query, &outer, &mut Vec::new(), key)?;
+        Ok(query)
     })?
+    .0
 }
 
 fn substitute_outer_expr(
@@ -4991,10 +5000,9 @@ fn dependent_subquery_values_at(
     memo: &mut DependentMemo,
     maximum_rows: Option<usize>,
 ) -> Result<Vec<Value>, ExecError> {
-    let mut query = query.clone();
     let mut key = Vec::new();
-    substitute_outer_query(
-        &mut query,
+    let query = substitute_outer_query(
+        || query.clone(),
         context.batch,
         context.row,
         context.columns,
@@ -5146,9 +5154,8 @@ pub(super) fn resolve_dependent_expr_subqueries(
             if let Some((tuple, _)) = &members {
                 key.clone_from(tuple);
             } else {
-                let mut substituted = query.clone();
-                substitute_outer_query(
-                    &mut substituted,
+                let substituted = substitute_outer_query(
+                    || BoundQuery::clone(query),
                     context.batch,
                     context.row,
                     context.columns,
@@ -5702,7 +5709,7 @@ fn materialize_subquery_rows(
     any_width: bool,
 ) -> Result<Vec<Value>, ExecError> {
     DEPENDENT_SUBQUERY_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let physical = plan_subquery(query, memory_limit, collation)?;
+    let (physical, _held) = plan_subquery(|| query, memory_limit, collation)?;
     let width = physical.output_fields().len();
     if width == 0 || (width != 1 && !any_width) {
         return Err(ExecError::InvalidPhysicalPlan(

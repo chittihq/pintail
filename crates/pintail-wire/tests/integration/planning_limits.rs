@@ -10,7 +10,7 @@ use crate::common;
 
 use common::{DATABASE, Replica, row};
 use pintail_exec::{ExecError, ExecutionCancellation, MemoryScope, plan_within};
-use pintail_sql::planning::{check, stopping_at};
+use pintail_sql::planning::{check, largest_step, stopping_at};
 use pintail_wire::{QueryError, ReplicaEngine};
 
 const MB: usize = 1 << 20;
@@ -335,12 +335,18 @@ fn ends_within_its_limits(engine: &ReplicaEngine, name: &str, sql: &str) {
     assert_eq!(pintail_exec::shared_memory_budget().used(), 0, "{name}");
 }
 
-/// The most this process has held, in megabytes; `None` where the system
-/// does not say.
+/// The most this process has held, in megabytes. The gate runs on Linux,
+/// where not finding it is a failure; no other system says it in a file.
 fn peak() -> Option<usize> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
-    let kilobytes = line.split_whitespace().nth(1)?.parse::<usize>().ok()?;
+    if !cfg!(target_os = "linux") {
+        eprintln!("this system does not say what a process has held: not checked");
+        return None;
+    }
+    let status = std::fs::read_to_string("/proc/self/status").expect("the process's status");
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"));
+    let kilobytes = line
+        .and_then(|line| line.split_whitespace().nth(1)?.parse::<usize>().ok())
+        .expect("the most it has held");
     Some(kilobytes / 1024)
 }
 
@@ -388,7 +394,7 @@ fn expression(dice: &mut Dice, depth: usize) -> String {
     }
     let below = depth - 1;
     let one = |dice: &mut Dice| expression(dice, below);
-    match dice.below(22) {
+    match dice.below(25) {
         0 => {
             let operator = [" AND ", " OR ", " XOR ", " + ", " - ", " * ", " || "][dice.below(7)];
             let width = dice.width();
@@ -455,6 +461,14 @@ fn expression(dice: &mut Dice, depth: usize) -> String {
             one(dice)
         ),
         20 => format!("EXPORT_SET(5, {}, {})", one(dice), one(dice)),
+        21 => {
+            let items = (0..dice.width()).map(|_| one(dice)).collect::<Vec<_>>();
+            format!("INTERVAL({}, {})", one(dice), items.join(", "))
+        }
+        22 => format!("SUM({}) OVER w", one(dice)),
+        // A long text, or many tokens.
+        23 if dice.below(4) == 0 => format!("'{}'", "7".repeat(200_000)),
+        23 => format!("t.id IN ({})", repeat(5_000, ",", |id| id.to_string())),
         _ => format!("GREATEST({}, {})", one(dice), one(dice)),
     }
 }
@@ -474,7 +488,24 @@ fn query(dice: &mut Dice, depth: usize) -> String {
         return format!("SELECT t.id FROM {} t", table(dice, 0));
     }
     let below = depth - 1;
-    match dice.below(9) {
+    match dice.below(12) {
+        9 => format!(
+            "SELECT COUNT(*) AS id FROM (SELECT {} FROM {} t) t",
+            repeat(dice.width(), ", ", |_| "*".to_owned()),
+            table(dice, below)
+        ),
+        10 => format!(
+            "SELECT t.id, {} FROM {} t WINDOW w AS (PARTITION BY {})",
+            repeat(dice.width(), ", ", |id| format!("COUNT(*) OVER w AS n{id}")),
+            table(dice, below),
+            expression(dice, below)
+        ),
+        11 => format!(
+            "SELECT {} AS id FROM {} t HAVING {}",
+            expression(dice, below),
+            table(dice, below),
+            repeat(dice.width(), " OR ", |other| format!("id > {other}"))
+        ),
         0 => format!(
             "SELECT t.id FROM {} t WHERE {}",
             table(dice, below),
@@ -558,7 +589,10 @@ fn whatever_is_nested_ends_within_its_memory_and_time() {
             if let Ok(path) = std::env::var("PINTAIL_TEST_LAST_STATEMENT") {
                 std::fs::write(path, &sql).expect("last statement");
             }
-            ends_within_its_limits(&engine, &format!("{}", seed + index), &sql);
+            // Asked again, its plan is kept.
+            for _ in 0..if sql.len() < 8_192 { 3 } else { 1 } {
+                ends_within_its_limits(&engine, &format!("{}", seed + index), &sql);
+            }
             if let Some(peak) = peak() {
                 assert!(peak < 1_500, "{}: {peak} MB", seed + index);
             }
@@ -604,7 +638,7 @@ fn hold(count: usize, size: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn too_much(ended: Result<usize, ExecError>, expected: MemoryScope) {
+fn too_much<T: std::fmt::Debug>(ended: Result<T, ExecError>, expected: MemoryScope) {
     match ended {
         Err(ExecError::MemoryLimitExceeded { scope, .. }) if scope == expected => {}
         other => panic!("{other:?}"),
@@ -631,7 +665,12 @@ fn what_is_held_is_counted_wherever_it_came_from() {
     );
     too_much(
         plan_within(64 * MB, || {
-            (0..5_000).map(|_| hold(1, MB).len()).sum::<usize>()
+            (0..20_000)
+                .map(|_| {
+                    check();
+                    Vec::<u8>::with_capacity(MB).capacity()
+                })
+                .sum::<usize>()
         }),
         MemoryScope::Planning,
     );
@@ -652,15 +691,313 @@ fn what_is_held_is_charged_to_the_server_and_given_back() {
     let budget = pintail_exec::shared_memory_budget();
     budget.set_limit(100 * MB);
     let during = plan_within(400 * MB, || {
+        let dropped = hold(20, MB);
         let held = hold(50, MB);
-        (budget.used(), held.len())
+        (budget.used(), dropped.len(), held)
     });
-    let (used, _) = during.expect("fits");
-    assert!((40 * MB..=56 * MB).contains(&used), "{used}");
+    let ((used, _, plan), charge) = during.expect("fits");
+    assert!((50 * MB..=70 * MB).contains(&used), "{used}");
+    // What the work leaves stays charged until it goes as well.
+    assert!(
+        (49 * MB..=52 * MB).contains(&charge.bytes()),
+        "{}",
+        charge.bytes()
+    );
+    assert!(
+        (32 * MB..=50 * MB).contains(&budget.used()),
+        "{}",
+        budget.used()
+    );
+    drop((plan, charge));
     assert_eq!(budget.used(), 0);
     too_much(
         plan_within(400 * MB, || hold(200, MB).len()),
         MemoryScope::PlanningTogether,
     );
     assert_eq!(budget.used(), 0);
+}
+
+/// A full server plans what is small, makes what is large wait as operators
+/// do, and stops the wait with the statement.
+#[test]
+fn planning_beside_running_statements_waits_for_them() {
+    let budget = pintail_exec::shared_memory_budget();
+    budget.set_limit(100 * MB);
+    let statement = ExecutionCancellation::new;
+    let plan = |count: usize, statement: ExecutionCancellation| {
+        pintail_exec::with_execution_cancellation(statement, || {
+            plan_within(400 * MB, || hold(count, MB).len()).map(|(count, _)| count)
+        })
+    };
+    // Statements that run hold most of it, one of them its plan.
+    budget.reserve(40 * MB).expect("a report");
+    let (_, running) = pintail_exec::with_execution_cancellation(statement(), || {
+        plan_within(400 * MB, || hold(52, MB))
+    })
+    .expect("fits");
+    assert_eq!(budget.used(), 80 * MB);
+    assert_eq!(plan(30, statement()).expect("there is room"), 30);
+    budget.reserve(20 * MB).expect("all of it");
+    assert_eq!(plan(12, statement()).expect("small"), 12);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(running);
+        });
+        assert_eq!(plan(40, statement()).expect("room after a while"), 40);
+    });
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    assert_eq!(budget.used(), 60 * MB);
+    budget.reserve(40 * MB).expect("all of it again");
+    let timed = statement();
+    timed.limit_to(Instant::now() + Duration::from_millis(200));
+    match plan(40, timed) {
+        // Nobody who holds memory is known to give any back.
+        Err(ExecError::MemoryLimitExceeded { scope, .. }) => {
+            assert_eq!(scope, MemoryScope::PlanningTogether);
+        }
+        Err(ExecError::QueryTimedOut) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(budget.used(), 100 * MB);
+    budget.release(100 * MB);
+}
+
+/// Every name the binder's rewrites are written for, read out of them, so
+/// that one added later is here as well.
+fn function_names() -> Vec<String> {
+    let mut names = [
+        include_str!("../../../pintail-sql/src/binder/function.rs"),
+        include_str!("../../../pintail-sql/src/binder/mod.rs"),
+    ]
+    .iter()
+    .flat_map(|source| source.split('"'))
+    .filter(|word| {
+        word.len() > 1
+            && word.starts_with(|first: char| first.is_ascii_uppercase())
+            && word.chars().all(|character| {
+                character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+            })
+    })
+    .map(ToOwned::to_owned)
+    .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// A table expression `s` of `times` times fifty columns.
+fn wide(times: usize) -> String {
+    format!(
+        "WITH r AS (SELECT {}), s AS (SELECT id, {} FROM r)",
+        repeat(50, ", ", |id| format!(
+            "{id} AS {}",
+            if id == 0 {
+                "id".to_owned()
+            } else {
+                format!("c{id}")
+            }
+        )),
+        repeat(times, ", ", |_| "r.*".to_owned())
+    )
+}
+
+/// Statements that have the binder copy a part of theirs many times.
+fn copied_in_number(large: &str) -> Vec<String> {
+    let many = |part: &str| repeat(300, ", ", |_| part.to_owned());
+    vec![
+        format!(
+            "SELECT INTERVAL({large}, {})",
+            repeat(300, ", ", |id| id.to_string())
+        ),
+        format!("SELECT EXPORT_SET(5, {large}, {large}, ',', 64)"),
+        format!("SELECT EXPORT_SET(id, {large}, {large}, {large}, id) FROM a"),
+        format!(
+            "SELECT {} FROM a WINDOW w AS (PARTITION BY {large})",
+            many("SUM(id) OVER w")
+        ),
+        format!(
+            "SELECT {} FROM a WINDOW w AS (PARTITION BY {large})",
+            many("SUM(id) OVER (w ORDER BY id)")
+        ),
+        format!(
+            "SELECT {large} AS x FROM a HAVING CONCAT({}) = ''",
+            many("x")
+        ),
+        format!(
+            "SELECT {large} AS x FROM a GROUP BY id, x ORDER BY {}",
+            many("x")
+        ),
+        format!(
+            "SELECT {large} AS x, COUNT(*) FROM a GROUP BY x HAVING CONCAT({}) = ''",
+            many("x")
+        ),
+        format!(
+            "SELECT * FROM (SELECT {large} AS x, id FROM a UNION ALL SELECT {large}, id FROM b) d WHERE CONCAT({}) = ''",
+            many("x")
+        ),
+        format!(
+            "SELECT CASE {large} {} END",
+            repeat(300, " ", |id| format!("WHEN {id} THEN {id}"))
+        ),
+        format!(
+            "SELECT {large} IN ({})",
+            repeat(300, ", ", |id| id.to_string())
+        ),
+        format!(
+            "SELECT id FROM a WHERE (id, {large}) IN ({})",
+            many("(1, 'x')")
+        ),
+        format!(
+            "SELECT id FROM a WHERE ({large}, id) > ({large}, 2) AND ROW({large}, 1) = ROW(1, {large})"
+        ),
+        format!("SELECT {large} BETWEEN {large} AND {large}, {large} <=> {large}, {large} DIV 2"),
+        format!(
+            "SELECT {}, COUNT(*) FROM a GROUP BY id, body, {large} WITH ROLLUP",
+            many("GROUPING(id)")
+        ),
+        format!(
+            "SELECT COUNT(DISTINCT {large}), GROUP_CONCAT(DISTINCT {large} ORDER BY {large} SEPARATOR {large}) FROM a"
+        ),
+        format!(
+            "SELECT id FROM a WHERE {large} IN (SELECT body FROM b WHERE b.id = a.id) OR {large} = ANY (SELECT body FROM b)"
+        ),
+        format!(
+            "SELECT DATE_ADD({large}, INTERVAL {large} DAY_SECOND), EXTRACT(YEAR FROM {large})"
+        ),
+        format!("SELECT 1 IN ({})", repeat(15_000, ",", |_| "1".to_owned())),
+        format!(
+            "SELECT '\\a', 1 IN ({}) /*! , 2 */",
+            repeat(15_000, ",", |_| "1".to_owned())
+        ),
+        repeat(3_000, " UNION ALL ", |id| format!("SELECT {id}")),
+        format!(
+            "SELECT {large} AS k, COUNT(*) FROM a GROUP BY {} WITH ROLLUP",
+            repeat(60, ", ", |_| "1".to_owned())
+        ),
+        format!(
+            "SELECT {large} AS k, COUNT(*) FROM a GROUP BY {} WITH ROLLUP",
+            repeat(60, ", ", |_| "k".to_owned())
+        ),
+        format!("{} SELECT {} FROM s", wide(20), many("*")),
+        format!(
+            "{} SELECT {} FROM s x JOIN s USING (id)",
+            wide(20),
+            many("x.*, *")
+        ),
+        format!(
+            "SELECT COUNT(*) FROM ({} SELECT {} FROM s) d",
+            wide(20),
+            many("s.*")
+        ),
+    ]
+}
+
+/// Wherever a statement's parts are copied in number, each copy is looked
+/// at: no step between two checks takes more than what is there already.
+#[test]
+fn no_copy_goes_unseen() {
+    // Measured beyond three times what is held.
+    const MOST: u64 = 12 << 20;
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine().with_memory_limit(400 * MB);
+        let large = format!("'{}'", "7".repeat(400_000));
+        let mut statements = copied_in_number(&large);
+        let names = function_names();
+        assert!(names.len() > 200, "{}", names.len());
+        for name in &names {
+            for count in [1, 2, 3, 4, 64] {
+                for place in [0, 1, 2] {
+                    let arguments = (0..count)
+                        .map(|at| if at == place { large.as_str() } else { "3" })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if place < count {
+                        statements.push(format!("SELECT {name}({arguments}) FROM a"));
+                    }
+                }
+            }
+        }
+        let mut unseen_copies = Vec::new();
+        for sql in &statements {
+            let (_, step) = largest_step(|| {
+                // Bound and planned, not run.
+                answer(&engine, &format!("EXPLAIN {sql}")).is_ok()
+            });
+            if step > MOST {
+                unseen_copies.push(format!("{} MB: {}", step >> 20, &sql[..sql.len().min(60)]));
+            }
+        }
+        assert!(
+            unseen_copies.is_empty(),
+            "{} of {}:\n{}",
+            unseen_copies.len(),
+            statements.len(),
+            unseen_copies.join("\n")
+        );
+    });
+}
+
+/// A text of many small tokens takes many times its length to be read.
+#[test]
+fn a_text_of_many_tokens_ends_within_its_memory() {
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine().with_memory_limit(64 * MB);
+        let before = peak().unwrap_or(0);
+        let list = repeat(15_000_000, ",", |_| "1".to_owned());
+        for sql in [
+            format!("SELECT 1 IN ({list})"),
+            format!("SELECT '\\a', 1 IN ({list})"),
+            format!("SELECT 1 /*! IN ({list}) */"),
+        ] {
+            let ended = answer(&engine, &sql);
+            assert!(
+                matches!(&ended, Err(QueryError::Rejected { rejection, .. })
+                    if *rejection == pintail_wire::SqlRejection::PlanningMemory),
+                "{}",
+                ended.map_or_else(|error| error.to_string(), |_| "answered".to_owned())
+            );
+        }
+        if let Some(peak) = peak() {
+            assert!(peak - before < 500, "{} MB", peak - before);
+        }
+    });
+}
+
+/// Short statements whose plans are large, each asked for twice: what is
+/// kept of them is counted as what it is.
+#[test]
+fn large_plans_are_not_kept() {
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine();
+        let sql = format!(
+            "{} SELECT COUNT(*) FROM c11",
+            doubling("SELECT id, body FROM a", 11)
+        );
+        assert!(sql.len() < 8_192);
+        let expected = answer(&engine, &sql).expect("answers");
+        let entries = pintail_wire::plan_cache_stats().entries;
+        for number in 0..30 {
+            for _ in 0..2 {
+                let asked = format!("{sql} /* {number} */");
+                assert_eq!(answer(&engine, &asked).expect("answers"), expected);
+            }
+        }
+        let kept = pintail_wire::plan_cache_stats();
+        assert_eq!(kept.entries, entries, "{kept:?}");
+        if let Some(peak) = peak() {
+            assert!(peak < 900, "{peak} MB");
+        }
+        // One of ordinary size is.
+        for _ in 0..3 {
+            answer(&engine, "SELECT COUNT(*) FROM a WHERE id > 2").expect("answers");
+        }
+        let kept = pintail_wire::plan_cache_stats();
+        assert_eq!(kept.entries, entries + 1, "{kept:?}");
+        assert!(kept.bytes > 2_048, "{kept:?}");
+    });
 }

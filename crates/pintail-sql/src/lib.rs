@@ -30,7 +30,9 @@ mod mode;
 pub use mode::{DEFAULT_SQL_MODE, ParseMode, session_parse_mode, with_parse_mode};
 pub mod planning;
 mod prepared;
-pub use prepared::{PreparedCommand, PreparedSource, parse_prepared_command};
+pub use prepared::{
+    PreparedCommand, PreparedSource, may_be_prepared_command, parse_prepared_command,
+};
 mod request;
 mod reserved;
 pub use request::first_statement;
@@ -54,9 +56,9 @@ pub use system_variables::{SystemVariables, with_system_variables};
 
 mod user_variables;
 pub use user_variables::{
-    UserVariableWrites, UserVariables, select_variable_targets, user_variable_assignments,
-    user_variable_expression_sql, user_variable_writes, with_user_variable_writes,
-    with_user_variables,
+    UserVariableWrites, UserVariables, may_select_into_variables, select_variable_targets,
+    user_variable_assignments, user_variable_expression_sql, user_variable_writes,
+    with_user_variable_writes, with_user_variables,
 };
 
 pub use bound::set_session_database_name;
@@ -156,6 +158,19 @@ pub fn executable_comment_body(comment: &[u8]) -> Option<&[u8]> {
     (version <= 80_400).then_some(&body[prefix..])
 }
 
+/// The text's tokens. Each takes many times the room of its text, so they
+/// are counted as they are made.
+fn counted_tokens(
+    tokenizer: &mut sqlparser::tokenizer::Tokenizer<'_>,
+) -> Result<Vec<sqlparser::tokenizer::TokenWithSpan>, sqlparser::tokenizer::TokenizerError> {
+    let mut tokens = Vec::new();
+    tokenizer.tokenize_with_location_into_buf_with_mapper(&mut tokens, |token| {
+        planning::check();
+        token
+    })?;
+    Ok(tokens)
+}
+
 /// The SQL escape alphabet does not include the bell or form-feed escapes.
 /// Recover affected literals from undecoded tokens so literal control bytes and
 /// escaped backslashes remain distinguishable; identifiers keep normal decoding.
@@ -164,13 +179,11 @@ fn tokenize_mysql_strings(
     dialect: &PintailDialect,
 ) -> Result<Vec<sqlparser::tokenizer::TokenWithSpan>, ParserError> {
     use sqlparser::tokenizer::{Token, Tokenizer};
-    let mut tokens = Tokenizer::new(dialect, sql).tokenize_with_location()?;
+    let mut tokens = counted_tokens(&mut Tokenizer::new(dialect, sql))?;
     if dialect.1.no_backslash_escapes || !(sql.contains("\\a") || sql.contains("\\f")) {
         return Ok(tokens);
     }
-    let raw = Tokenizer::new(dialect, sql)
-        .with_unescape(false)
-        .tokenize_with_location()?;
+    let raw = counted_tokens(&mut Tokenizer::new(dialect, sql).with_unescape(false))?;
     for (token, raw) in tokens.iter_mut().zip(raw) {
         let (target, text, quote) = match (&mut token.token, raw.token) {
             (Token::SingleQuotedString(target), Token::SingleQuotedString(text))
@@ -219,8 +232,18 @@ fn tokenize_mysql(
     dialect: &PintailDialect,
 ) -> Result<Vec<sqlparser::tokenizer::TokenWithSpan>, ParserError> {
     use sqlparser::tokenizer::{Token, Whitespace};
-    let tokens = tokenize_mysql_strings(sql, dialect)?;
-    let mut expanded = Vec::with_capacity(tokens.len());
+    let mut expanded = tokenize_mysql_strings(sql, dialect)?;
+    let runs = |token: &sqlparser::tokenizer::TokenWithSpan| {
+        matches!(&token.token, Token::Whitespace(Whitespace::MultiLineComment(comment))
+            if executable_comment_body(comment.as_bytes()).is_some())
+    };
+    // Written again only where a comment is part of the statement.
+    let tokens = if expanded.iter().any(runs) {
+        let room = expanded.len();
+        std::mem::replace(&mut expanded, Vec::with_capacity(room))
+    } else {
+        Vec::new()
+    };
     for token in tokens {
         let Token::Whitespace(Whitespace::MultiLineComment(comment)) = &token.token else {
             expanded.push(token);
@@ -367,10 +390,33 @@ thread_local! {
     /// The operands the grammar has started to read in the statement being
     /// parsed, and the most it may.
     static ATTEMPTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, usize::MAX)) };
+    /// Inside [`reading_briefly`], whether a text took more than a few.
+    static FEW_ATTEMPTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// How often the grammar may start to read an operand of one statement.
 ///
+/// Runs `work`, which reads short text, on a thread that others wait for,
+/// and says whether it was cut short: such text is to be read again where
+/// nobody waits, and what `work` returned is not its answer.
+pub fn reading_briefly<T>(work: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FEW_ATTEMPTS.set(self.0);
+        }
+    }
+    let _restore = Restore(FEW_ATTEMPTS.replace(Some(false)));
+    let answer = work();
+    (answer, was_cut_short())
+}
+
+/// Whether text was given up on inside [`reading_briefly`].
+#[must_use]
+pub fn was_cut_short() -> bool {
+    FEW_ATTEMPTS.get() == Some(true)
+}
+
 /// Where a word can begin an expression of its own, `CASE` or `CAST(`, the
 /// grammar tries that and reads the word as a name when it fails. Both ways
 /// read what follows, so words inside each other double the work every
@@ -385,11 +431,18 @@ struct Attempts;
 impl Attempts {
     const PER_TOKEN: usize = 256;
     const ANY_STATEMENT: usize = 2_000_000;
+    /// For text read where other connections wait: a few milliseconds.
+    const FEW: usize = 5_000;
 
     fn allow(tokens: usize) -> Self {
         let most = tokens
             .saturating_mul(Self::PER_TOKEN)
             .saturating_add(Self::ANY_STATEMENT);
+        let most = if FEW_ATTEMPTS.get().is_some() {
+            Self::FEW
+        } else {
+            most
+        };
         ATTEMPTS.set((0, most));
         Self
     }
@@ -404,6 +457,9 @@ impl Attempts {
     fn within() -> Result<(), ParserError> {
         let (taken, most) = ATTEMPTS.get();
         if taken > most {
+            if FEW_ATTEMPTS.get().is_some() {
+                FEW_ATTEMPTS.set(Some(true));
+            }
             return Err(ParserError::ParserError(
                 "the statement can be read in too many ways: words that begin an expression are \
                  nested in one another"

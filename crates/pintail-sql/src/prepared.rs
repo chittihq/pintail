@@ -36,25 +36,29 @@ fn variable(expression: Expr) -> Result<String, String> {
     Err("expected a user variable".into())
 }
 
-/// Recognizes SQL PREPARE, EXECUTE, DEALLOCATE and DROP PREPARE.
-/// Other statement families are left to the ordinary statement parser.
+/// Whether [`parse_prepared_command`] has to read `sql` to answer. Every
+/// statement a connection sends is asked this, and all but a few are
+/// answered by their first word: a statement that opens with any other word
+/// is not one of these commands. Text that opens with anything but a plain
+/// word - a comment, a parenthesis - is still read in full.
 #[must_use]
-pub fn parse_prepared_command(sql: &str) -> Option<Result<PreparedCommand, String>> {
-    // Every statement a connection sends is asked this, and all but a few
-    // are answered by their first word: a statement that opens with any
-    // other word is not one of these commands, and need not be tokenized
-    // to find that out. Text that opens with anything but a plain word - a
-    // comment, a parenthesis - is still read in full.
+pub fn may_be_prepared_command(sql: &str) -> bool {
     let head = sql.trim_start_matches([' ', '\t', '\r', '\n']);
     let word = head
         .bytes()
         .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
         .count();
-    if word > 0
-        && !["PREPARE", "EXECUTE", "DEALLOCATE", "DROP"]
+    word == 0
+        || ["PREPARE", "EXECUTE", "DEALLOCATE", "DROP"]
             .iter()
             .any(|keyword| head[..word].eq_ignore_ascii_case(keyword))
-    {
+}
+
+/// Recognizes SQL PREPARE, EXECUTE, DEALLOCATE and DROP PREPARE.
+/// Other statement families are left to the ordinary statement parser.
+#[must_use]
+pub fn parse_prepared_command(sql: &str) -> Option<Result<PreparedCommand, String>> {
+    if !may_be_prepared_command(sql) {
         return None;
     }
     let dialect = crate::PintailDialect(

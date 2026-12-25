@@ -139,7 +139,7 @@ impl Binder<'_> {
     ) -> Option<Vec<BoundExpr>> {
         let mut conditions = Vec::with_capacity(branches.len());
         for (branch, select) in branches.iter().zip(selects) {
-            let mut condition = conjunct.clone();
+            let mut condition = crate::planning::copy(conjunct);
             let flow: ControlFlow<()> =
                 sqlparser::ast::visit_expressions_mut(&mut condition, |node| {
                     let identifiers = match node {
@@ -155,7 +155,7 @@ impl Binder<'_> {
                     else {
                         return ControlFlow::Break(());
                     };
-                    *node = Expr::Nested(Box::new(item.clone()));
+                    *node = Expr::Nested(Box::new(crate::planning::copy(item)));
                     ControlFlow::Continue(())
                 });
             if flow.is_break() {

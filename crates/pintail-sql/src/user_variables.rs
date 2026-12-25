@@ -121,16 +121,20 @@ pub fn user_variable_expression_sql(expression: &Expr) -> Option<String> {
     )
 }
 
+/// Whether [`select_variable_targets`] has to read `sql` to answer.
+#[must_use]
+pub fn may_select_into_variables(sql: &str) -> bool {
+    sql.as_bytes()
+        .windows(4)
+        .any(|word| word.eq_ignore_ascii_case(b"into"))
+}
+
 /// Separates a SELECT's user-variable targets from the query that supplies them.
 /// File output and table creation forms are left to ordinary statement binding.
 #[must_use]
 pub fn select_variable_targets(sql: &str) -> Option<(String, Vec<String>)> {
     use sqlparser::tokenizer::Token;
-    if !sql
-        .as_bytes()
-        .windows(4)
-        .any(|word| word.eq_ignore_ascii_case(b"into"))
-    {
+    if !may_select_into_variables(sql) {
         return None;
     }
     let dialect = crate::PintailDialect(

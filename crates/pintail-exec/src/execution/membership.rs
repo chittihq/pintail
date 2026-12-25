@@ -556,7 +556,7 @@ pub(super) fn materialize_membership(
     value_type: Option<DataType>,
 ) -> Result<MaterializedMembership, ExecError> {
     super::DEPENDENT_SUBQUERY_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let plan = super::plan_subquery(query, limit, collation)?;
+    let (plan, _held) = super::plan_subquery(|| query, limit, collation)?;
     if plan.output_fields().len() != 1 {
         return Err(ExecError::InvalidPhysicalPlan(
             "IN subquery must produce exactly one column",

@@ -841,7 +841,8 @@ pub(super) fn build(plan: &IndexPlan, context: &DependentRow<'_>) -> Option<Subq
     let (outer_keys, answer) = compile_for(plan, context)?;
     let modes = outer_keys.iter().map(|(_, mode)| *mode).collect::<Vec<_>>();
     let limit = dependent_subquery_memory_limit(context.memory, context.batch).ok()?;
-    let physical = super::plan_subquery(plan.materialize.clone(), limit, context.collation).ok()?;
+    let (physical, _held) =
+        super::plan_subquery(|| plan.materialize.clone(), limit, context.collation).ok()?;
     let mut execution = Execution::start_with_deadline(
         physical,
         context.provider,
@@ -1005,7 +1006,8 @@ fn build_ordered(
     let outer = CompiledExpr::compile(&ordered.outer, context.columns, context.collation).ok()?;
     let (outer_keys, answer) = compile_for(plan, context)?;
     let limit = dependent_subquery_memory_limit(context.memory, context.batch).ok()?;
-    let physical = super::plan_subquery(plan.materialize.clone(), limit, context.collation).ok()?;
+    let (physical, _held) =
+        super::plan_subquery(|| plan.materialize.clone(), limit, context.collation).ok()?;
     let mut execution = Execution::start_with_deadline(
         physical,
         context.provider,
@@ -1125,7 +1127,8 @@ fn build_bound(
     }
     let outer = CompiledExpr::compile(&bound.outer, context.columns, context.collation).ok()?;
     let limit = dependent_subquery_memory_limit(context.memory, context.batch).ok()?;
-    let physical = super::plan_subquery(plan.materialize.clone(), limit, context.collation).ok()?;
+    let (physical, _held) =
+        super::plan_subquery(|| plan.materialize.clone(), limit, context.collation).ok()?;
     let mut execution = Execution::start_with_deadline(
         physical,
         context.provider,

@@ -1,5 +1,8 @@
 #[path = "diagnostics.rs"]
 mod diagnostics;
+#[cfg(test)]
+#[path = "read_ahead_tests.rs"]
+mod read_ahead_tests;
 #[path = "session_expression.rs"]
 mod session_expression;
 #[path = "sql_prepare.rs"]
@@ -1448,165 +1451,194 @@ impl<F> StatementRun<F> {
         } else {
             max_result_rows()
         };
-        let ran = pintail_sql::with_parse_mode(*parse_mode, || {
-            pintail_exec::with_execution_cancellation(cancellation.clone(), || {
-                let installs = SessionInstalls::install(session);
-                let variable_writes = pintail_sql::UserVariableWrites::default();
-                let answer = pintail_sql::with_user_variable_writes(
-                    sql.contains(":=").then(|| variable_writes.clone()),
-                    || {
-                        pintail_sql::with_user_variables(session.user_variables.clone(), || {
-                            let system_variables = session_expression::variables(sql, session);
-                            pintail_sql::with_system_variables(system_variables, || match lane {
-                                Lane::Inline => engine.execute_answer_inline(
-                                    database_id,
+        // On the connection's task text is read only while that takes little;
+        // what takes more is declined for a worker to run.
+        let briefly = lane != Lane::Worker;
+        if briefly
+            && sql.len() > crate::engine::INLINE_STATEMENT_BYTES
+            && session_expression::may_name_variables(sql)
+        {
+            return Ran::Declined { remember: true };
+        }
+        let mut attempt = || {
+            pintail_sql::with_parse_mode(*parse_mode, || {
+                pintail_exec::with_execution_cancellation(cancellation.clone(), || {
+                    let installs = SessionInstalls::install(session);
+                    let variable_writes = pintail_sql::UserVariableWrites::default();
+                    let answer = pintail_sql::with_user_variable_writes(
+                        sql.contains(":=").then(|| variable_writes.clone()),
+                        || {
+                            pintail_sql::with_user_variables(session.user_variables.clone(), || {
+                                let system_variables = session_expression::variables(
                                     sql,
-                                    row_ceiling,
-                                    deadline,
-                                ),
-                                Lane::SmallRead(how) => engine.execute_answer_in_place(
-                                    database_id,
-                                    sql,
-                                    row_ceiling,
-                                    deadline,
-                                    &|read: &mut dyn FnMut()| match how {
-                                        SmallReads::HandOver => {
-                                            tokio::task::block_in_place(read);
-                                        }
-                                        SmallReads::Alone | SmallReads::Hold => read(),
+                                    session,
+                                    engine.memory_limit(),
+                                );
+                                if pintail_sql::was_cut_short() {
+                                    return Ok(crate::engine::InlineAnswer::NotBounded);
+                                }
+                                pintail_sql::with_system_variables(
+                                    system_variables,
+                                    || match lane {
+                                        Lane::Inline => engine.execute_answer_inline(
+                                            database_id,
+                                            sql,
+                                            row_ceiling,
+                                            deadline,
+                                        ),
+                                        Lane::SmallRead(how) => engine.execute_answer_in_place(
+                                            database_id,
+                                            sql,
+                                            row_ceiling,
+                                            deadline,
+                                            &|read: &mut dyn FnMut()| match how {
+                                                SmallReads::HandOver => {
+                                                    tokio::task::block_in_place(read);
+                                                }
+                                                SmallReads::Alone | SmallReads::Hold => read(),
+                                            },
+                                        ),
+                                        Lane::Worker => engine
+                                            .execute_answer(
+                                                database_id,
+                                                sql,
+                                                row_ceiling,
+                                                deadline,
+                                                sink.as_mut().map(|sink| {
+                                                    sink as &mut dyn crate::engine::RowSink
+                                                }),
+                                            )
+                                            .map(crate::engine::InlineAnswer::Answered),
                                     },
-                                ),
-                                Lane::Worker => engine
-                                    .execute_answer(
-                                        database_id,
-                                        sql,
-                                        row_ceiling,
-                                        deadline,
-                                        sink.as_mut()
-                                            .map(|sink| sink as &mut dyn crate::engine::RowSink),
-                                    )
-                                    .map(crate::engine::InlineAnswer::Answered),
+                                )
                             })
-                        })
-                    },
-                );
-                let warnings = (
-                    pintail_exec::take_session_group_concat_warnings(),
-                    pintail_exec::take_session_division_warnings(),
-                    pintail_exec::take_session_conversion_warnings(),
-                );
-                let small_read = crate::engine::take_small_read_seen() && lane == Lane::Worker;
-                drop(installs);
-                let answer = match answer {
-                    Ok(crate::engine::InlineAnswer::Answered(answer)) => Ok(answer),
-                    Ok(crate::engine::InlineAnswer::NotBounded) => {
-                        return Ran::Declined { remember: true };
-                    }
-                    Ok(crate::engine::InlineAnswer::NotNow) => {
-                        return Ran::Declined { remember: false };
-                    }
-                    Err(error) => Err(error),
-                };
-                crate::trace::label_exec_counters();
-                let interrupted = matches!(answer, Err(QueryError::Interrupted)).then(|| {
-                    Box::new(crate::interruption::take(&crate::interruption::Statement {
-                        sql,
-                        cancelled: cancellation.is_cancelled().then(|| {
-                            if cancellation.is_cancelled_for_memory() {
-                                crate::interruption::InterruptCause::MemoryPressure
-                            } else {
-                                crate::interruption::InterruptCause::Cancelled
-                            }
-                        }),
-                        received,
-                        deadline,
-                        limit_ms: (session.max_execution_time_ms > 0)
-                            .then_some(session.max_execution_time_ms),
-                        concurrent_statements: STATEMENTS_IN_FLIGHT
-                            .load(std::sync::atomic::Ordering::Acquire),
-                    }))
-                });
-                // Division by zero is a warning only under
-                // ERROR_FOR_DIVISION_BY_ZERO. No statement of this
-                // connection can change the mode while this one runs.
-                let (group_concat, division, conversion) = warnings;
-                let division = if sql_mode_has(&session.sql_mode, "ERROR_FOR_DIVISION_BY_ZERO") {
-                    division
-                } else {
-                    0
-                };
-                let row_count = match &answer {
-                    Ok(crate::engine::Answer::Whole(output)) => output
-                        .affected
-                        .map_or(-1, |rows| i64::try_from(rows).unwrap_or(i64::MAX)),
-                    _ => -1,
-                };
-                let mut finish = || finish.take().expect("a statement is finished once");
-                let (finished, rows) = match answer {
-                    Ok(crate::engine::Answer::Whole(output)) => {
-                        if sql.contains(":=") && outer_order_by(sql) {
-                            settle_projected_assignments(&output, &variable_writes);
-                        }
-                        let result = refuse_truncated(output);
-                        let rows = result
-                            .as_ref()
-                            .map(|output| output.rows.len())
-                            .map_err(Clone::clone);
-                        (Some(finish()(result)), rows)
-                    }
-                    Ok(crate::engine::Answer::Streamed { rows, .. }) => {
-                        if let Some(sink) = sink.as_ref() {
-                            sink.end(Ok(()));
-                        }
-                        (None, Ok(rows))
-                    }
-                    // After rows went out the error follows them; before,
-                    // it is the whole answer.
-                    Err(error) => {
-                        let told = told(&error, interrupted.as_deref());
-                        match sink.as_ref() {
-                            Some(sink) if sink.streaming() => {
-                                sink.end(Err(&told));
-                                (None, Err(error))
-                            }
-                            _ => (Some(finish()(Err(told))), Err(error)),
-                        }
-                    }
-                };
-                drop(sink.take());
-                let raised = rows
-                    .as_ref()
-                    .map(|rows| *rows)
-                    .map_err(|error| told(error, interrupted.as_deref()));
-                let (mut listed, mut count) = statement_conditions(&raised, group_concat, division);
-                if rows.is_ok() {
-                    count = count.saturating_add(conversion.1);
-                    listed.extend(
-                        conversion
-                            .0
-                            .into_iter()
-                            .take(MAX_LISTED_CONDITIONS.saturating_sub(listed.len()))
-                            .map(|warning| Condition {
-                                level: "Warning",
-                                code: warning.code,
-                                sql_state: warning.sql_state,
-                                message: warning.message,
-                            }),
+                        },
                     );
-                }
-                let conditions = (listed, count);
-                let settled = Settled {
-                    variable_writes,
-                    row_count,
-                    conditions,
-                    rows,
-                    trace: crate::trace::take(),
-                    interrupted,
-                    small_read,
-                };
-                Ran::Done(finished, settled)
+                    let warnings = (
+                        pintail_exec::take_session_group_concat_warnings(),
+                        pintail_exec::take_session_division_warnings(),
+                        pintail_exec::take_session_conversion_warnings(),
+                    );
+                    let small_read = crate::engine::take_small_read_seen() && lane == Lane::Worker;
+                    drop(installs);
+                    let answer = match answer {
+                        Ok(crate::engine::InlineAnswer::Answered(answer)) => Ok(answer),
+                        Ok(crate::engine::InlineAnswer::NotBounded) => {
+                            return Ran::Declined { remember: true };
+                        }
+                        Ok(crate::engine::InlineAnswer::NotNow) => {
+                            return Ran::Declined { remember: false };
+                        }
+                        Err(error) => Err(error),
+                    };
+                    crate::trace::label_exec_counters();
+                    let interrupted = matches!(answer, Err(QueryError::Interrupted)).then(|| {
+                        Box::new(crate::interruption::take(&crate::interruption::Statement {
+                            sql,
+                            cancelled: cancellation.is_cancelled().then(|| {
+                                if cancellation.is_cancelled_for_memory() {
+                                    crate::interruption::InterruptCause::MemoryPressure
+                                } else {
+                                    crate::interruption::InterruptCause::Cancelled
+                                }
+                            }),
+                            received,
+                            deadline,
+                            limit_ms: (session.max_execution_time_ms > 0)
+                                .then_some(session.max_execution_time_ms),
+                            concurrent_statements: STATEMENTS_IN_FLIGHT
+                                .load(std::sync::atomic::Ordering::Acquire),
+                        }))
+                    });
+                    // Division by zero is a warning only under
+                    // ERROR_FOR_DIVISION_BY_ZERO. No statement of this
+                    // connection can change the mode while this one runs.
+                    let (group_concat, division, conversion) = warnings;
+                    let division = if sql_mode_has(&session.sql_mode, "ERROR_FOR_DIVISION_BY_ZERO")
+                    {
+                        division
+                    } else {
+                        0
+                    };
+                    let row_count = match &answer {
+                        Ok(crate::engine::Answer::Whole(output)) => output
+                            .affected
+                            .map_or(-1, |rows| i64::try_from(rows).unwrap_or(i64::MAX)),
+                        _ => -1,
+                    };
+                    let mut finish = || finish.take().expect("a statement is finished once");
+                    let (finished, rows) = match answer {
+                        Ok(crate::engine::Answer::Whole(output)) => {
+                            if sql.contains(":=") && outer_order_by(sql) {
+                                settle_projected_assignments(&output, &variable_writes);
+                            }
+                            let result = refuse_truncated(output);
+                            let rows = result
+                                .as_ref()
+                                .map(|output| output.rows.len())
+                                .map_err(Clone::clone);
+                            (Some(finish()(result)), rows)
+                        }
+                        Ok(crate::engine::Answer::Streamed { rows, .. }) => {
+                            if let Some(sink) = sink.as_ref() {
+                                sink.end(Ok(()));
+                            }
+                            (None, Ok(rows))
+                        }
+                        // After rows went out the error follows them; before,
+                        // it is the whole answer.
+                        Err(error) => {
+                            let told = told(&error, interrupted.as_deref());
+                            match sink.as_ref() {
+                                Some(sink) if sink.streaming() => {
+                                    sink.end(Err(&told));
+                                    (None, Err(error))
+                                }
+                                _ => (Some(finish()(Err(told))), Err(error)),
+                            }
+                        }
+                    };
+                    drop(sink.take());
+                    let raised = rows
+                        .as_ref()
+                        .map(|rows| *rows)
+                        .map_err(|error| told(error, interrupted.as_deref()));
+                    let (mut listed, mut count) =
+                        statement_conditions(&raised, group_concat, division);
+                    if rows.is_ok() {
+                        count = count.saturating_add(conversion.1);
+                        listed.extend(
+                            conversion
+                                .0
+                                .into_iter()
+                                .take(MAX_LISTED_CONDITIONS.saturating_sub(listed.len()))
+                                .map(|warning| Condition {
+                                    level: "Warning",
+                                    code: warning.code,
+                                    sql_state: warning.sql_state,
+                                    message: warning.message,
+                                }),
+                        );
+                    }
+                    let conditions = (listed, count);
+                    let settled = Settled {
+                        variable_writes,
+                        row_count,
+                        conditions,
+                        rows,
+                        trace: crate::trace::take(),
+                        interrupted,
+                        small_read,
+                    };
+                    Ran::Done(finished, settled)
+                })
             })
-        });
+        };
+        let ran = if briefly {
+            pintail_sql::reading_briefly(attempt).0
+        } else {
+            attempt()
+        };
         if matches!(ran, Ran::Declined { .. }) {
             // The trace goes on with the statement to its worker.
             *trace = crate::trace::take();
@@ -1633,6 +1665,14 @@ impl Drop for CancelExecutionOnDrop {
             cancellation.cancel();
         }
     }
+}
+
+/// A statement the server answers itself, as its text says.
+#[derive(Debug)]
+enum Read {
+    Prepared(Result<pintail_sql::PreparedCommand, String>),
+    /// `SELECT .. INTO @a, ..`: the query without the targets, and them.
+    Into((String, Vec<String>)),
 }
 
 impl Backend {
@@ -1940,6 +1980,77 @@ impl Backend {
         if let Some(full) = recorded.full {
             pintail_log::log_debug!("wire query db={database} key={key} statement={full}");
         }
+    }
+
+    /// Reads what `sql` asks of the server itself, if it does.
+    async fn read_command(
+        &self,
+        sql: &str,
+        mode: pintail_sql::ParseMode,
+    ) -> Result<Option<Read>, QueryError> {
+        if !pintail_sql::may_be_prepared_command(sql)
+            && !pintail_sql::may_select_into_variables(sql)
+        {
+            return Ok(None);
+        }
+        self.read_ahead(sql, move |sql| {
+            pintail_sql::with_parse_mode(mode, || {
+                pintail_sql::parse_prepared_command(sql).map_or_else(
+                    || pintail_sql::select_variable_targets(sql).map(Read::Into),
+                    |command| Some(Read::Prepared(command)),
+                )
+            })
+        })
+        .await
+    }
+
+    /// Reads a statement's text before the engine does, for what `read`
+    /// looks for in it. Short text that is simple to read is read here, as
+    /// going to a worker takes longer; any other on a worker, so that no
+    /// other connection waits, and within the statement's memory and time.
+    async fn read_ahead<T: Send + 'static>(
+        &self,
+        sql: &str,
+        read: impl Fn(&str) -> T + Send + 'static,
+    ) -> Result<T, QueryError> {
+        if sql.len() <= crate::engine::INLINE_STATEMENT_BYTES {
+            let (answer, cut_short) = pintail_sql::reading_briefly(|| read(sql));
+            if !cut_short {
+                return Ok(answer);
+            }
+        }
+        let limit_ms = self
+            .session
+            .lock()
+            .map_or(0, |session| session.max_execution_time_ms);
+        let cancellation = pintail_exec::ExecutionCancellation::new();
+        if limit_ms > 0
+            && let Some(deadline) = Instant::now().checked_add(Duration::from_millis(limit_ms))
+        {
+            cancellation.limit_to(deadline);
+        }
+        let _running = RunningQueryGuard::register(self.connection_id, &cancellation);
+        let mut cancel_on_drop = CancelExecutionOnDrop::new(cancellation.clone());
+        let (sql, memory_limit) = (sql.to_owned(), self.query_memory_limit);
+        let statement = cancellation.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            pintail_exec::with_execution_cancellation(cancellation, || {
+                crate::engine::read_within(memory_limit, || read(&sql))
+            })
+        })
+        .await
+        .map_err(|error| QueryError::Internal(format!("query worker failed: {error}")))?;
+        cancel_on_drop.disarm();
+        answer.map_err(|error| match error {
+            QueryError::Interrupted => interrupted_by(if statement.is_cancelled_for_memory() {
+                crate::interruption::InterruptCause::MemoryPressure
+            } else if statement.is_cancelled() {
+                crate::interruption::InterruptCause::Cancelled
+            } else {
+                crate::interruption::InterruptCause::Timeout
+            }),
+            error => error,
+        })
     }
 
     async fn execute(&self, sql: &str) -> Result<QueryOutput, QueryError> {
@@ -2415,7 +2526,18 @@ impl Backend {
 
     /// Clock and SQL mode assignments evaluate expressions against the
     /// current session before applying their normal range and mode checks.
-    async fn evaluate_session_command(&self, sql: &str) -> Result<(), String> {
+    async fn evaluate_session_command(&self, sql: &str) -> Result<(), (ErrorKind, String)> {
+        let refused = |message: String| (session_command_error_kind(&message), message);
+        // Out of time or memory, or killed: that has a number of its own.
+        // Whatever else is wrong with the value is the assignment's error.
+        let failed = |error: QueryError| match &error {
+            QueryError::Rejected {
+                rejection:
+                    SqlRejection::TimedOut | SqlRejection::Killed | SqlRejection::PlanningMemory,
+                ..
+            } => (error_kind(&error), error.to_string()),
+            _ => refused(error.to_string()),
+        };
         let command = sql.trim().trim_end_matches(';').trim();
         if let Some((target, expression)) = command.split_once('=') {
             let target = normalized_command(target);
@@ -2437,17 +2559,23 @@ impl Backend {
                 let session = self
                     .session
                     .lock()
-                    .map_err(|error| error.to_string())?
+                    .map_err(|error| refused(error.to_string()))?
                     .clone();
-                let select = pintail_sql::with_parse_mode(
-                    pintail_sql::ParseMode::from_sql_mode(&session.sql_mode),
-                    || session_expression::select(expression, &session),
-                )?;
-                let output = Backend::execute(self, &select)
+                let mode = pintail_sql::ParseMode::from_sql_mode(&session.sql_mode);
+                let select = self
+                    .read_ahead(expression, move |expression| {
+                        pintail_sql::with_parse_mode(mode, || {
+                            session_expression::select(expression, &session)
+                        })
+                    })
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(failed)?
+                    .map_err(refused)?;
+                let output = Backend::execute(self, &select).await.map_err(failed)?;
                 if output.fields.len() != 1 || output.rows.len() != 1 {
-                    return Err(format!("{variable} assignment requires one scalar value"));
+                    return Err(refused(format!(
+                        "{variable} assignment requires one scalar value"
+                    )));
                 }
                 let data_type = output.fields[0].data_type;
                 let value = output
@@ -2463,10 +2591,12 @@ impl Backend {
                     }
                     value => user_variable_literal(value, data_type),
                 };
-                return self.apply_session_command(&format!("SET {variable} = {literal}"));
+                return self
+                    .apply_session_command(&format!("SET {variable} = {literal}"))
+                    .map_err(refused);
             }
         }
-        self.apply_session_command(sql)
+        self.apply_session_command(sql).map_err(refused)
     }
 
     /// Applies one `SET`/`SET NAMES` session command, or reports why it
@@ -3169,15 +3299,13 @@ impl Handler for Backend {
             .lock()
             .map(|session| pintail_sql::ParseMode::from_sql_mode(&session.sql_mode))
             .unwrap_or_default();
-        if let Some(command) =
-            pintail_sql::with_parse_mode(mode, || pintail_sql::parse_prepared_command(sql))
-        {
-            return self.named_statement(command, mode).await;
-        }
-        if let Some((query, targets)) =
-            pintail_sql::with_parse_mode(mode, || pintail_sql::select_variable_targets(sql))
-        {
-            return diagnostics::select_into(self, &query, targets).await;
+        match self.read_command(sql, mode).await {
+            Ok(None) => {}
+            Ok(Some(Read::Prepared(command))) => return self.named_statement(command, mode).await,
+            Ok(Some(Read::Into((query, targets)))) => {
+                return diagnostics::select_into(self, &query, targets).await;
+            }
+            Err(error) => return Response::Error(error_kind(&error), error.to_string()),
         }
         if let Some((assignments, settings)) = Self::user_variable_assignments(sql) {
             if let Ok(mut session) = self.session.lock() {
@@ -3217,7 +3345,7 @@ impl Handler for Backend {
                     }
                     Response::Ok(OkPacket::default(), String::new())
                 }
-                Err(error) => Response::Error(session_command_error_kind(&error), error),
+                Err((kind, error)) => Response::Error(kind, error),
             };
         }
         self.text_answer(sql, None, sql).await
@@ -3238,16 +3366,20 @@ impl Handler for Backend {
             .map(|session| pintail_sql::ParseMode::from_sql_mode(&session.sql_mode))
             .map_err(|error| (ErrorKind::ErUnknownError, error.to_string()))?;
         let (parameters, preview, limit_parameters, integer_cast_parameters, parameter_columns) =
-            pintail_sql::with_parse_mode(parse_mode, || {
-                let previews = placeholder_preview_literals(sql);
-                (
-                    placeholder_count(sql),
-                    substitute_parameters(sql, &previews),
-                    previews.iter().map(|preview| preview == "0").collect(),
-                    integer_cast_parameters(sql),
-                    parameter_columns(sql),
-                )
-            });
+            self.read_ahead(sql, move |sql| {
+                pintail_sql::with_parse_mode(parse_mode, || {
+                    let previews = placeholder_preview_literals(sql);
+                    (
+                        placeholder_count(sql),
+                        substitute_parameters(sql, &previews),
+                        previews.iter().map(|preview| preview == "0").collect(),
+                        integer_cast_parameters(sql),
+                        parameter_columns(sql),
+                    )
+                })
+            })
+            .await
+            .map_err(|error| (error_kind(&error), error.to_string()))?;
         let preview = preview.map_err(|error| (ErrorKind::ErParseError, error))?;
         let variables = {
             let mut session = self
@@ -4734,11 +4866,16 @@ fn told(
     error: &QueryError,
     interrupted: Option<&crate::interruption::InterruptDiagnostics>,
 ) -> QueryError {
-    use crate::interruption::InterruptCause;
     let (QueryError::Interrupted, Some(interrupted)) = (error, interrupted) else {
         return error.clone();
     };
-    let (rejection, message) = match interrupted.cause {
+    interrupted_by(interrupted.cause)
+}
+
+/// The error of a statement that `cause` ended.
+fn interrupted_by(cause: crate::interruption::InterruptCause) -> QueryError {
+    use crate::interruption::InterruptCause;
+    let (rejection, message) = match cause {
         InterruptCause::Timeout => (
             SqlRejection::TimedOut,
             "Query execution was interrupted, maximum statement execution time exceeded; raise \
@@ -4896,16 +5033,29 @@ fn may_answer_compatibly(sql: &str) -> bool {
         || starts("select last_insert_id()")
 }
 
+/// The longest list of settings and connection functions answered here.
+const COMPATIBLE_BYTES: usize = 16 * 1024;
+
 fn compatibility_query(sql: &str, database: &str, session: &Session) -> Option<QueryOutput> {
     if !may_answer_compatibly(sql) {
         return None;
     }
     // The statement is read under the session's own sql_mode, as the
-    // engine reads it.
-    let projection = pintail_sql::with_parse_mode(
-        pintail_sql::ParseMode::from_sql_mode(&session.sql_mode),
-        || pintail_sql::connection_projection(sql),
-    );
+    // engine reads it. A list of these functions is short and simple, and
+    // other connections wait: text that is not either is the engine's.
+    let (projection, cut_short) = pintail_sql::reading_briefly(|| {
+        pintail_sql::with_parse_mode(
+            pintail_sql::ParseMode::from_sql_mode(&session.sql_mode),
+            || {
+                (sql.len() <= COMPATIBLE_BYTES)
+                    .then(|| pintail_sql::connection_projection(sql))
+                    .flatten()
+            },
+        )
+    });
+    if cut_short {
+        return None;
+    }
     let Some(projection) = projection else {
         // A SELECT that is more than a list of these functions - one of
         // them beside a column or a literal, or under a clause - is the
@@ -7626,6 +7776,7 @@ mod result_ceiling_tests {
         let pinned = super::session_expression::variables(
             "SELECT id FROM t WHERE ROW_COUNT() < 0 AND LAST_INSERT_ID() = 0 AND CURRENT_ROLE() = 'NONE'",
             &session,
+            usize::MAX,
         );
         for (call, answer) in [
             ("row_count()", "-1"),
@@ -7720,6 +7871,7 @@ mod result_ceiling_tests {
         let pinned = super::session_expression::variables(
             "SELECT id FROM t WHERE owner = USER() AND CONNECTION_ID() > 0 AND note <> current_user",
             &session,
+            usize::MAX,
         );
         assert_eq!(
             pinned.get("user()").map(ToString::to_string).as_deref(),

@@ -137,16 +137,22 @@ fn derived_rows(
     collation: Collation,
     memo: &mut DependentMemo,
 ) -> Result<Vec<Value>, ExecError> {
-    let mut query = join.query.clone();
     let mut key = Vec::new();
-    substitute_outer_query(&mut query, batch, row, join.input_columns, &mut key, memory)?;
+    let query = substitute_outer_query(
+        || join.query.clone(),
+        batch,
+        row,
+        join.input_columns,
+        &mut key,
+        memory,
+    )?;
     if let Some(values) = memo.get(QUERY_SLOT, &key) {
         return Ok(values);
     }
     memory.note_subquery("lateral execution", &subquery_tables(&query), 1);
     let memory_limit = dependent_subquery_memory_limit(memory, batch)?;
     DEPENDENT_SUBQUERY_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let physical = plan_subquery(query, memory_limit, collation)?;
+    let (physical, _held) = plan_subquery(|| query, memory_limit, collation)?;
     let width = join.columns.len();
     if physical.output_fields().len() != width {
         return Err(ExecError::InvalidPhysicalPlan(

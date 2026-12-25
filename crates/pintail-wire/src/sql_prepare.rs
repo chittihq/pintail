@@ -9,9 +9,30 @@ use sqlparser::ast::Value;
 pub(super) struct NamedStatement {
     sql: String,
     mode: ParseMode,
+    /// Where its parameters are that count rows, by offset in the text.
+    pagination: Vec<usize>,
 }
 
 impl Backend {
+    /// Checks a text to prepare, and says where its parameters are that
+    /// count rows.
+    async fn read_preparable(
+        &self,
+        sql: &str,
+        mode: ParseMode,
+    ) -> Result<Result<Vec<usize>, String>, super::QueryError> {
+        self.read_ahead(sql, move |sql| {
+            with_parse_mode(mode, || {
+                let pagination = pagination_placeholders(sql);
+                let preview = substitute_parameters(sql, &placeholder_preview_literals(sql))?;
+                pintail_sql::parse_statement(&preview)
+                    .map(|_| pagination)
+                    .map_err(|error| error.to_string())
+            })
+        })
+        .await
+    }
+
     pub(super) async fn named_statement(
         &mut self,
         command: Result<PreparedCommand, String>,
@@ -51,16 +72,22 @@ impl Backend {
                     record_prepared_refused();
                     return Response::Error(ErrorKind::ErMaxPreparedStmtCountReached, refusal);
                 }
-                let validation = with_parse_mode(mode, || {
-                    let preview = substitute_parameters(&sql, &placeholder_preview_literals(&sql))?;
-                    pintail_sql::parse_statement(&preview).map_err(|error| error.to_string())
-                });
-                if let Err(error) = validation {
-                    return Response::Error(ErrorKind::ErParseError, error);
-                }
+                let pagination = match self.read_preparable(&sql, mode).await {
+                    Ok(Ok(pagination)) => pagination,
+                    Ok(Err(error)) => return Response::Error(ErrorKind::ErParseError, error),
+                    Err(error) => {
+                        return Response::Error(super::error_kind(&error), error.to_string());
+                    }
+                };
                 self.prepared_bytes += sql.len();
-                self.named_prepared
-                    .insert(name, NamedStatement { sql, mode });
+                self.named_prepared.insert(
+                    name,
+                    NamedStatement {
+                        sql,
+                        mode,
+                        pagination,
+                    },
+                );
             }
             PreparedCommand::Execute { name, variables } => {
                 let Some(statement) = self.named_prepared.get(&name) else {
@@ -68,7 +95,7 @@ impl Backend {
                 };
                 let parameters = match self.session.lock() {
                     Ok(session) => with_parse_mode(statement.mode, || {
-                        variable_literals(&statement.sql, &variables, &session.user_variables)
+                        variable_literals(statement, &variables, &session.user_variables)
                     }),
                     Err(error) => Err(error.to_string()),
                 };
@@ -115,12 +142,12 @@ fn unknown_statement(name: &str) -> Response {
 /// literal carries its type (see `user_variable_literal`): a DECIMAL has a
 /// point and a double an exponent.
 fn variable_literals(
-    sql: &str,
+    statement: &NamedStatement,
     variables: &[String],
     values: &std::collections::HashMap<String, Value>,
 ) -> Result<Vec<String>, String> {
-    let pagination = pagination_placeholders(sql);
-    let offsets = placeholder_offsets(sql);
+    let pagination = &statement.pagination;
+    let offsets = placeholder_offsets(&statement.sql);
     variables
         .iter()
         .enumerate()
@@ -304,7 +331,7 @@ mod tests {
         ] {
             let variables = backend.session.lock().unwrap().user_variables.clone();
             let count = super::variable_literals(
-                "SELECT id FROM pages LIMIT ?",
+                &backend.named_prepared["page"],
                 &[name.to_owned()],
                 &variables,
             )

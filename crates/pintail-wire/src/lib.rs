@@ -7,6 +7,11 @@
     not(test),
     deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)
 )]
+/// The server's allocator: planning is measured through its counts.
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod admission;
 mod engine;
 mod interruption;

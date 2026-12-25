@@ -210,6 +210,17 @@ impl<'catalog> Binder<'catalog> {
     /// Returns an explicit catalog, ambiguity, type, literal, or unsupported
     /// syntax error. Only query statements are accepted by this entry point.
     pub fn bind(&self, statement: &Statement) -> Result<BoundQuery, BindError> {
+        /// The tokens of a long text are not kept behind its binding.
+        struct Forget;
+        impl Drop for Forget {
+            fn drop(&mut self) {
+                SOURCE_TOKENS.with(|kept| {
+                    kept.borrow_mut()
+                        .take_if(|kept| kept.sql.len() > KEPT_TOKENS_OF);
+                });
+            }
+        }
+        let _forget = Forget;
         let Statement::Query(query) = statement else {
             return Err(BindError::UnsupportedStatement(statement.to_string()));
         };
@@ -3273,6 +3284,7 @@ impl<'catalog> Binder<'catalog> {
             .iter()
             .take(instants.len())
             .enumerate()
+            .inspect(|_| crate::planning::check())
             .map(|(index, projection)| BoundColumn {
                 database_id,
                 table_id,
@@ -4549,6 +4561,7 @@ pub(super) fn row_pair(expr: &Expr) -> bool {
 /// [`bind_expr_inner`] binds straight through: the bound expression is the
 /// same as without it, and only [`expanded_alias`] looks at the marker.
 fn alias_expansion(expr: &Expr) -> Expr {
+    crate::planning::check();
     if written_truth_value(expr) || table_less_truth_subquery(expr) {
         Expr::Named {
             expr: Box::new(expr.clone()),
@@ -8606,6 +8619,7 @@ fn resolve_named_window(
         )));
     }
     stack.push(folded);
+    crate::planning::check();
     let resolved = match &definitions[index].1 {
         NamedWindowExpr::NamedWindow(parent) => {
             resolve_named_window(parent, definitions, Some(index), stack)
@@ -8644,9 +8658,10 @@ fn substitute_named_windows(
                     _ => None,
                 };
                 let resolved = resolve_named_window(&name, definitions, None, &mut Vec::new())?;
-                let merged = extension.map_or(Ok(resolved.clone()), |extension| {
-                    merge_named_window(resolved, extension, &name)
-                })?;
+                let merged = match extension {
+                    Some(extension) => merge_named_window(resolved, extension, &name)?,
+                    None => resolved,
+                };
                 function.over = Some(WindowType::WindowSpec(merged));
             }
             // The walk must continue into the arguments: the binder recurses
@@ -12658,6 +12673,9 @@ impl SourceClause {
     }
 }
 
+/// The longest text whose tokens a thread keeps for the next statement.
+const KEPT_TOKENS_OF: usize = 64 * 1024;
+
 type LocatedTokens = std::rc::Rc<Vec<sqlparser::tokenizer::TokenWithSpan>>;
 
 struct SourceTokens {
@@ -12693,9 +12711,7 @@ fn source_tokens(sql: &str, expand: bool) -> Option<LocatedTokens> {
         }
         let dialect = crate::PintailDialect(sqlparser::dialect::MySqlDialect {}, mode);
         let tokens = std::rc::Rc::new(
-            sqlparser::tokenizer::Tokenizer::new(&dialect, sql)
-                .tokenize_with_location()
-                .ok()?,
+            crate::counted_tokens(&mut sqlparser::tokenizer::Tokenizer::new(&dialect, sql)).ok()?,
         );
         let expanded = std::rc::Rc::new(crate::tokenize_mysql(sql, &dialect).ok()?);
         *cache = Some(SourceTokens {

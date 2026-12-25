@@ -29,7 +29,7 @@ mod logical;
 mod optimizer;
 mod plain_columns;
 mod planning;
-pub use planning::{limit_statement_to, plan_within};
+pub use planning::{PlanHeld, limit_statement_to, plan_within};
 pub mod spill;
 mod storage;
 mod temporal_rewrite;

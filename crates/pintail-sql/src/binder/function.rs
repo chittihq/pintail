@@ -1821,6 +1821,9 @@ fn null() -> Expr {
 }
 
 fn operation(left: Expr, op: sqlparser::ast::BinaryOperator, right: Expr) -> Expr {
+    // Rewrites write an operand once for each of many parts, all of which
+    // come through here or through the two functions below.
+    crate::planning::check();
     Expr::Nested(Box::new(Expr::BinaryOp {
         left: Box::new(left),
         op,
@@ -1830,6 +1833,7 @@ fn operation(left: Expr, op: sqlparser::ast::BinaryOperator, right: Expr) -> Exp
 
 /// `CASE WHEN c1 THEN r1 ... [ELSE e] END`.
 fn searched_case(branches: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Expr {
+    crate::planning::check();
     Expr::Case {
         case_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
         end_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
@@ -1844,6 +1848,7 @@ fn searched_case(branches: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Expr {
 
 /// A call of `name` over `arguments`, written where `function` was.
 fn call_of(function: &Function, name: &str, arguments: Vec<Expr>) -> Expr {
+    crate::planning::check();
     let mut call = function.clone();
     call.name = sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new(name)]);
     call.args = FunctionArguments::List(sqlparser::ast::FunctionArgumentList {

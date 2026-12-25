@@ -2202,12 +2202,33 @@ The allocator counts for each thread what it hands out and takes back. The
 counts are read wherever a part of a statement is copied and at each step of
 binding, planning and parsing, which costs about a nanosecond. A statement is
 stopped when what it holds passes its own memory limit
-(`PINTAIL_QUERY_MEMORY_LIMIT_BYTES`), when planning would fill more than three
-quarters of the server's shared budget, when it has been given 256 times its
+(`PINTAIL_QUERY_MEMORY_LIMIT_BYTES`), when the server's shared budget has no
+room for it, when it has been given 256 times its
 limit in all, when its time is up, and when it is killed. Memory that another
 thread made and this one frees is not taken for room: what is held is counted
 from the least the thread has held since.
 
+- **A plan is charged for as long as it is there.** What planning holds beyond
+  the first 8 to 16 MB is taken from the shared budget in the statement's name
+  and what the plan and its operators hold, about twice the plan, stays charged
+  until the statement ends. All plans
+  together may have three quarters of the budget, so that statements which
+  plan cannot fill it. Where there is no room, cached blocks are given back
+  and planning waits like an operator does.
+- A kept plan is counted with what it was measured to hold, and one of more
+  than 2 MB is not kept.
+- **Not one scope for the whole statement.** Rows are made on the thread that
+  runs the statement and freed by the one that sends them, so to that count a
+  long answer would hold all it ever sent. Reading, binding and planning are
+  inside scopes, also where a subquery is planned while its statement runs;
+  operators keep their own accounts.
+- Text is read on a connection's own task only where it is short and takes a
+  few milliseconds. Whatever takes more, in any of the ways a statement comes
+  in, is read by a worker within the statement's time and memory.
+- That no copy goes unseen cannot be told from the source, as a copy of a
+  large part looks like one of a small one. A test gives a large operand to
+  every function the binder names and to each clause that is written out more
+  than once, and measures the most that is taken between two looks.
 - **`tikv-jemalloc-ctl` may be a normal dependency (owner decision,
   2026-12-25).** It reads the counts through a safe interface; the
   allocator itself was one already. With another allocator, as in a test

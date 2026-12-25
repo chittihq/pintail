@@ -134,10 +134,10 @@ impl ExecutionCancellation {
         Ok(())
     }
 
-    pub(super) fn reserve(&self, bytes: usize) {
+    pub(crate) fn reserve(&self, bytes: usize) {
         self.state.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
-    pub(super) fn release(&self, bytes: usize) {
+    pub(crate) fn release(&self, bytes: usize) {
         self.state.bytes.fetch_sub(bytes, Ordering::Relaxed);
     }
 

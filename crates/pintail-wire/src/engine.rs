@@ -10,7 +10,7 @@ use pintail_catalog::{
 };
 use pintail_exec::{
     ExecError, Execution, ExplainError, LogicalPlanner, MemoryScope, Optimizer, PhysicalPlanner,
-    SnapshotScanProvider, check_explain_analyze, explain_analyze_statement_with_deadline,
+    PlanHeld, SnapshotScanProvider, check_explain_analyze, explain_analyze_statement_with_deadline,
     explain_statement,
 };
 use pintail_meta::{DatabaseRecord, MetaStore, TableRecord};
@@ -428,7 +428,7 @@ impl std::fmt::Debug for ReplicaEngine {
 /// to cost it, and whether it runs as a short query.
 struct Classified {
     replica: Arc<LoadedReplica>,
-    prepared: Option<PreparedSelect>,
+    prepared: Option<(PreparedSelect, PlanHeld)>,
     short: bool,
     /// Whether the statement's work is small enough to run on the thread
     /// that received it: see [`ReplicaEngine::execute_answer_inline`].
@@ -436,13 +436,29 @@ struct Classified {
 }
 
 /// Why classification settled nothing for a statement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 enum Unclassified {
     /// The statement itself: its shape is not one classification bounds,
     /// or it does not bind. Asking again gives the same answer.
     Shape,
     /// The moment: no current replica is cached to classify against.
     Unready,
+    /// Preparing it ran out of its memory or its time, or it was killed:
+    /// it is not tried again.
+    Stopped(QueryError),
+}
+
+impl Unclassified {
+    fn from_preparing(error: QueryError) -> Self {
+        match error {
+            QueryError::Interrupted
+            | QueryError::Rejected {
+                rejection: SqlRejection::PlanningMemory,
+                ..
+            } => Self::Stopped(error),
+            _ => Self::Shape,
+        }
+    }
 }
 
 /// Where a statement is being executed from.
@@ -477,7 +493,7 @@ pub enum InlineAnswer {
 
 /// The longest statement text considered for inline execution. Parsing is
 /// part of the inline work, and it grows with the text.
-const INLINE_STATEMENT_BYTES: usize = 2048;
+pub(crate) const INLINE_STATEMENT_BYTES: usize = 2048;
 
 /// One SELECT bound and planned, with the result metadata binding decided.
 /// Built once per statement: by admission classification when it costs
@@ -1111,7 +1127,7 @@ impl ReplicaEngine {
                 })
                 .ok_or(Unclassified::Unready);
         }
-        let prepared = Self::prepare_select(
+        let (prepared, held) = Self::prepare_select(
             statement,
             sql,
             replica.catalog().map_err(|_| Unclassified::Unready)?,
@@ -1120,7 +1136,7 @@ impl ReplicaEngine {
             true,
             self.memory_limit,
         )
-        .map_err(|_| Unclassified::Shape)?;
+        .map_err(Unclassified::from_preparing)?;
         let cost = build_provider(&replica)
             .map_err(|_| Unclassified::Unready)?
             .admission_cost(&prepared.physical);
@@ -1147,7 +1163,7 @@ impl ReplicaEngine {
         .ok_or(Unclassified::Unready)?;
         Ok(Classified {
             replica,
-            prepared: Some(prepared),
+            prepared: Some((prepared, held)),
             short,
             inline,
         })
@@ -1527,8 +1543,12 @@ impl ReplicaEngine {
         let mut settled_class = false;
         // Bound classification work itself. Large statements acquire general
         // capacity before parsing; small ones may qualify for the reserve.
-        let (statement, classified, _permit) = if sql.len() <= 8192 {
-            let statement = self.parse(sql)?;
+        let (statement, _statement_held, classified, _permit) = if sql.len() <= 8192 {
+            let read = self.parse(sql);
+            if pintail_sql::was_cut_short() {
+                return Ok(Attempt::Declined(InlineAnswer::NotBounded));
+            }
+            let (statement, held) = read?;
             deadline = hinted_deadline(
                 pintail_sql::max_execution_time_hint(&statement),
                 deadline,
@@ -1541,7 +1561,10 @@ impl ReplicaEngine {
             if lane == Lane::Inline && !pintail_sql::has_bounded_table_less_shape(&statement) {
                 return Ok(Attempt::Declined(InlineAnswer::NotBounded));
             }
-            let classified = self.classify(database_id, sql, &statement);
+            let classified = match self.classify(database_id, sql, &statement) {
+                Err(Unclassified::Stopped(error)) => return Err(error),
+                classified => classified,
+            };
             settled_class = !matches!(classified, Err(Unclassified::Unready));
             let short = classified.as_ref().is_ok_and(|classified| classified.short);
             crate::trace::mark("classified");
@@ -1554,7 +1577,7 @@ impl ReplicaEngine {
             let permit = if lane == Lane::Inline {
                 match &classified {
                     Ok(classified) if classified.inline => {}
-                    Ok(_) | Err(Unclassified::Shape) => {
+                    Ok(_) | Err(Unclassified::Shape | Unclassified::Stopped(_)) => {
                         return Ok(Attempt::Declined(InlineAnswer::NotBounded));
                     }
                     Err(Unclassified::Unready) => {
@@ -1579,16 +1602,16 @@ impl ReplicaEngine {
                     .ok_or(QueryError::Overloaded)?
             };
             crate::trace::mark("admitted");
-            (statement, classified.ok(), permit)
+            (statement, held, classified.ok(), permit)
         } else {
             let permit = self.admission.try_admit().ok_or(QueryError::Overloaded)?;
-            let statement = self.parse(sql)?;
+            let (statement, held) = self.parse(sql)?;
             deadline = hinted_deadline(
                 pintail_sql::max_execution_time_hint(&statement),
                 deadline,
                 started,
             );
-            (statement, None, permit)
+            (statement, held, None, permit)
         };
         // Writes are routed before any replica is loaded: a write needs no
         // catalog snapshot, and a local database that has not created its
@@ -1685,7 +1708,7 @@ impl ReplicaEngine {
                             && max_rows != DESCRIBE_ONLY
                     });
                 let mut run = || {
-                    let prepared = match prepared.take() {
+                    let (prepared, held) = match prepared.take() {
                         Some(prepared) => prepared,
                         None => Self::prepare_select(
                             &statement,
@@ -1701,7 +1724,8 @@ impl ReplicaEngine {
                     // A preparation that raised a warning is made again by
                     // every execution, which raises it again. Preparing
                     // counts its divisions by zero from none.
-                    if let Some(plans) = keep
+                    if held.bytes() <= KEPT_PLAN_BYTES
+                        && let Some(plans) = keep
                         && pintail_exec::session_warning_counts() == (0, warned_before)
                         && let key =
                             SharedQueryKey::for_current_session(replica.load_id, sql, max_rows)
@@ -1720,7 +1744,7 @@ impl ReplicaEngine {
                                 table_less: pintail_sql::has_bounded_table_less_shape(&statement),
                                 execution_time_hint,
                             },
-                            plan_cache::estimated_bytes(sql),
+                            plan_cache::entry_bytes(sql, held.bytes()),
                         );
                     }
                     self.run_prepared(
@@ -2012,7 +2036,7 @@ impl ReplicaEngine {
         optimize: bool,
         sink: Option<&mut dyn RowSink>,
     ) -> Result<Answer, QueryError> {
-        let prepared = Self::prepare_select(
+        let (prepared, _held) = Self::prepare_select(
             statement,
             sql,
             catalog,
@@ -2035,11 +2059,17 @@ impl ReplicaEngine {
         )
     }
 
+    pub(crate) const fn memory_limit(&self) -> usize {
+        self.memory_limit
+    }
+
     /// Reads `sql` within the statement's memory and time.
-    fn parse(&self, sql: &str) -> Result<Statement, QueryError> {
-        pintail_exec::plan_within(self.memory_limit, || parse_statement(sql))
-            .map_err(query_execution_error)?
-            .map_err(|error| QueryError::Invalid(error.to_string()))
+    fn parse(&self, sql: &str) -> Result<(Statement, PlanHeld), QueryError> {
+        let (statement, held) =
+            pintail_exec::plan_within(self.memory_limit, || parse_statement(sql))
+                .map_err(query_execution_error)?;
+        let statement = statement.map_err(|error| QueryError::Invalid(error.to_string()))?;
+        Ok((statement, held))
     }
 
     /// Binds and plans one SELECT, keeping everything its response needs
@@ -2054,11 +2084,15 @@ impl ReplicaEngine {
         database_name: &str,
         optimize: bool,
         memory_limit: usize,
-    ) -> Result<PreparedSelect, QueryError> {
-        pintail_exec::plan_within(memory_limit, || {
+    ) -> Result<(PreparedSelect, PlanHeld), QueryError> {
+        let (prepared, held) = pintail_exec::plan_within(memory_limit, || {
             Self::bind_and_plan(statement, sql, catalog, facts, database_name, optimize)
         })
-        .map_err(query_execution_error)?
+        .map_err(query_execution_error)?;
+        Ok((
+            prepared?,
+            held.with_operators().map_err(query_execution_error)?,
+        ))
     }
 
     fn bind_and_plan(
@@ -2468,6 +2502,10 @@ impl ReplicaEngine {
 /// every execution builds and compares.
 const KEPT_STATEMENT_BYTES: usize = 8192;
 
+/// The largest plan kept: each execution runs a copy of its own, and what
+/// making a large one again takes is little beside running it.
+const KEPT_PLAN_BYTES: usize = 2 << 20;
+
 /// Where a small read runs on the thread that received it: given the read,
 /// it makes blocking on this thread safe and runs the read, once. See
 /// [`ReplicaEngine::execute_answer_in_place`].
@@ -2730,6 +2768,18 @@ fn table_copy_is_complete(record: &pintail_meta::TableRecord) -> bool {
     record.copy_complete
         || (!record.copy_pending
             && !matches!(record.state.as_str(), "snapshotting" | "error" | "pending"))
+}
+
+/// Reads a statement's text where the server looks at it before the engine
+/// does, within the memory a statement may take and its time. What `work`
+/// makes is not charged once it is done, so it is to be let go of soon.
+pub(crate) fn read_within<T>(
+    memory_limit: usize,
+    work: impl FnOnce() -> T,
+) -> Result<T, QueryError> {
+    pintail_exec::plan_within(memory_limit, work)
+        .map(|(answer, _held)| answer)
+        .map_err(query_execution_error)
 }
 
 fn query_execution_error(error: ExecError) -> QueryError {

@@ -63,6 +63,29 @@ thread_local! {
     static GATE: RefCell<Option<Gate>> = const { RefCell::new(None) };
     static STOP_AT: Cell<Option<u32>> = const { Cell::new(None) };
     static CHECKED: Cell<u32> = const { Cell::new(0) };
+    static STEPS: Cell<Option<Steps>> = const { Cell::new(None) };
+}
+
+/// What a test measures between two checks.
+#[derive(Clone, Copy)]
+struct Steps {
+    last: Taken,
+    largest: u64,
+}
+
+impl Steps {
+    fn look(taken: Taken) {
+        if let Some(mut steps) = STEPS.get() {
+            // A scope that has just been opened starts from nothing.
+            if taken.given < steps.last.given {
+                steps.last = Taken { held: 0, given: 0 };
+            }
+            let step = (taken.given - steps.last.given).saturating_sub(3 * steps.last.held);
+            steps.largest = steps.largest.max(step);
+            steps.last = taken;
+            STEPS.set(Some(steps));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +115,14 @@ impl Scope {
     }
 }
 
+/// A copy of a part of a statement as it was written. One is no larger than
+/// the statement; whoever makes many of them makes them here, so that each
+/// is counted.
+pub fn copy<T: Clone>(part: &T) -> T {
+    check();
+    part.clone()
+}
+
 /// Looks at what the work has taken. Called wherever a part of a statement
 /// is copied and at every step of a walk that can be long.
 #[inline]
@@ -111,6 +142,7 @@ pub fn check() {
 fn ask(mut scope: Scope, taken: Taken) {
     // What the gate does is not checked, nor what unwinding drops.
     SCOPE.set(None);
+    Steps::look(taken);
     if STOP_AT.get().is_some() {
         CHECKED.set(CHECKED.get() + 1);
         if STOP_AT.get() == Some(CHECKED.get()) {
@@ -125,7 +157,7 @@ fn ask(mut scope: Scope, taken: Taken) {
         Some(Err(reason)) => resume_unwind(Box::new(Stopped(reason))),
         Some(Ok(at)) => {
             scope.at = at;
-            scope.left = CHECKS;
+            scope.left = if STEPS.get().is_some() { 1 } else { CHECKS };
             SCOPE.set(Some(scope));
         }
         None => {}
@@ -133,12 +165,13 @@ fn ask(mut scope: Scope, taken: Taken) {
 }
 
 /// Runs `work`, which binds or plans, for as long as `gate` lets it. Inside
-/// another scope it is part of that one.
+/// another scope it is part of that one. What it still holds at the end is
+/// handed out with its answer, zero inside another scope.
 ///
 /// # Errors
 ///
 /// The reason `gate` gave to stop.
-pub fn within<T>(first: Taken, gate: Gate, work: impl FnOnce() -> T) -> Result<T, Reason> {
+pub fn within<T>(first: Taken, gate: Gate, work: impl FnOnce() -> T) -> Result<(T, u64), Reason> {
     /// Closes the scope, also behind a panic.
     struct Close;
     impl Drop for Close {
@@ -151,7 +184,7 @@ pub fn within<T>(first: Taken, gate: Gate, work: impl FnOnce() -> T) -> Result<T
         .with(|counts| *counts)
         .filter(|_| SCOPE.get().is_none())
     else {
-        return Ok(work());
+        return Ok((work(), 0));
     };
     let close = Close;
     GATE.with(|held| *held.borrow_mut() = Some(gate));
@@ -160,11 +193,21 @@ pub fn within<T>(first: Taken, gate: Gate, work: impl FnOnce() -> T) -> Result<T
         given: counts.given.get(),
         least: i64::MAX,
         at: first,
-        left: if STOP_AT.get().is_some() { 1 } else { CHECKS },
+        left: if STOP_AT.get().is_some() || STEPS.get().is_some() {
+            1
+        } else {
+            CHECKS
+        },
     };
     scope.taken();
     SCOPE.set(Some(scope));
-    let answer = catch_unwind(AssertUnwindSafe(work));
+    let answer = catch_unwind(AssertUnwindSafe(work)).map(|answer| {
+        let taken = SCOPE.get().map(|mut scope| scope.taken());
+        if let Some(taken) = taken {
+            Steps::look(taken);
+        }
+        (answer, taken.map_or(0, |taken| taken.held))
+    });
     drop(close);
     answer.map_err(|payload| match payload.downcast::<Stopped>() {
         Ok(stopped) => stopped.0,
@@ -188,4 +231,25 @@ pub fn stopping_at<T>(at: u32, work: impl FnOnce() -> T) -> (T, u32) {
     let _reset = Reset;
     let answer = work();
     (answer, CHECKED.get())
+}
+
+/// For tests of where checks are missing: runs `work` and
+/// returns the most that it was given between two checks, beyond three
+/// times what it held at the first. A step that copies what there is, or
+/// doubles a list, stays under that however large the statement is.
+#[doc(hidden)]
+pub fn largest_step<T>(work: impl FnOnce() -> T) -> (T, u64) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STEPS.set(None);
+        }
+    }
+    STEPS.set(Some(Steps {
+        last: Taken { held: 0, given: 0 },
+        largest: 0,
+    }));
+    let _reset = Reset;
+    let answer = work();
+    (answer, STEPS.get().map_or(0, |steps| steps.largest))
 }
