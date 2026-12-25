@@ -290,7 +290,7 @@ impl<R> PartitionedBuild<R> {
             rows: Vec::with_capacity(self.values().map(<[R]>::len).sum()),
         };
         for partition in &mut self.partitions {
-            for (key, bucket) in partition.drain() {
+            for (key, bucket) in std::mem::take(partition) {
                 let value = integer_key(&key).expect("verified integer keys above");
                 let offset = usize::try_from(value - min).expect("within span");
                 table.starts.push(table.rows.len());
@@ -379,6 +379,8 @@ impl<R> PartitionedBuild<R> {
         )
     }
 
+    /// Drops the rows and gives back the room they had: a table that is
+    /// only emptied keeps it, while what it held has been released.
     fn clear(&mut self) {
         // Emptied maps would keep their slots, which nothing is charged for
         // once the table is given back.
@@ -1187,11 +1189,13 @@ impl HashJoinState {
 
 /// Reserves for and inserts one build row's reference into the resident
 /// map; the row's batch is kept, and charged, once for all of its rows.
+/// `expected` rows are known to come to the partition, for which it makes
+/// room at first.
 /// Every reservation happens here so a failure can be matched on by the
 /// caller, which decides whether the map has anything to spill.
 fn insert_resident_row(
     build: &mut PartitionedBuild,
-    slot: usize,
+    (slot, expected): (usize, usize),
     key: JoinHashKey,
     row: BuildRow,
     batch_bytes: usize,
@@ -1204,7 +1208,7 @@ fn insert_resident_row(
     if partition.len() >= partition.capacity() {
         reserve_hash_map_entries(
             partition,
-            partition.capacity().max(64),
+            partition.capacity().max(expected.clamp(1, 64)),
             size_of::<JoinHashKey>()
                 .saturating_add(size_of::<Vec<BuildRow>>())
                 .saturating_add(INITIAL_BUCKET_BYTES)
@@ -1710,10 +1714,10 @@ pub(super) fn build_hash_join_state(
                 binned[build.slot(&key)].push((key, row));
             }
             settle(&mut pending, &mut binned_bytes)?;
-            let binned = binned
-                .into_iter()
-                .enumerate()
-                .flat_map(|(slot, keys)| keys.into_iter().map(move |(key, row)| (slot, key, row)));
+            let binned = binned.into_iter().enumerate().flat_map(|(slot, keys)| {
+                let slot = (slot, keys.len());
+                keys.into_iter().map(move |(key, row)| (slot, key, row))
+            });
             for (slot, key, row) in binned {
                 if let Some(grace) = grace.as_mut() {
                     let values = batch_row(&batch, row)?;
@@ -6391,6 +6395,25 @@ mod dense_join_table_tests {
             .collect();
         values.sort_unstable();
         values
+    }
+
+    /// An emptied table that kept its room held it to the end of the query,
+    /// where nothing counted it any more.
+    #[test]
+    fn a_build_that_was_served_gives_its_room_back() {
+        for dense in [false, true] {
+            let rows = (0..500)
+                .map(|key| (JoinHashKey::NonNegativeInteger(key), 1))
+                .collect::<Vec<_>>();
+            let mut build = build(&rows);
+            if dense {
+                build.finalize_dense();
+                assert!(build.partitions.iter().all(|held| held.capacity() == 0));
+            }
+            build.clear();
+            assert!(!build.is_dense() && build.is_empty());
+            assert!(build.partitions.iter().all(|held| held.capacity() == 0));
+        }
     }
 
     #[test]
