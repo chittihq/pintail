@@ -808,34 +808,48 @@ impl BoundExpr {
             expr,
         } = &self.kind
         {
-            return Some(format!(
-                "BIGINT value is out of range in '{}'",
-                expr.diagnostic_text()?
-            ));
+            return expr.within_message("BIGINT");
         }
-        let value_type = match self.data_type? {
+        self.within_message(match self.data_type? {
             DataType::UInt64 => "BIGINT UNSIGNED",
             DataType::Int64 => "BIGINT",
             DataType::Float64 => "DOUBLE",
             DataType::Decimal { .. } => "DECIMAL",
             _ => return None,
-        };
-        Some(format!(
-            "{value_type} value is out of range in '{}'",
-            self.diagnostic_text()?
-        ))
+        })
     }
 
-    /// The expression as `MySQL` prints it into a diagnostic, for columns,
-    /// numeric literals, arithmetic, unary minus, ABS, EXP, POW and CAST.
-    fn diagnostic_text(&self) -> Option<String> {
+    fn within_message(&self, value_type: &str) -> Option<String> {
+        let mut message = format!("{value_type} value is out of range in '");
+        self.write_diagnostic(&mut message)?;
+        message.push('\'');
+        message.truncate(message.floor_char_boundary(MESSAGE_BYTES));
+        Some(message)
+    }
+
+    /// Writes the expression as `MySQL` prints it into a diagnostic, for
+    /// columns, numeric literals, arithmetic, unary minus, ABS, EXP, POW and
+    /// CAST. It ends where the message is full: each operation of a long sum
+    /// has a message of its own.
+    fn write_diagnostic(&self, message: &mut String) -> Option<()> {
+        if message.len() >= MESSAGE_BYTES {
+            return Some(());
+        }
         match &self.kind {
-            BoundExprKind::Column(column) => Some(SESSION_DATABASE_NAME.with(|cell| {
-                cell.borrow().as_ref().map_or_else(
-                    || format!("`{}`.`{}`", column.relation_name, column.name),
-                    |database| format!("`{database}`.`{}`.`{}`", column.relation_name, column.name),
-                )
-            })),
+            BoundExprKind::Column(column) => {
+                SESSION_DATABASE_NAME.with(|cell| {
+                    if let Some(database) = cell.borrow().as_ref() {
+                        message.extend(["`", database.as_str(), "`."]);
+                    }
+                });
+                message.extend([
+                    "`",
+                    column.relation_name.as_str(),
+                    "`.`",
+                    column.name.as_str(),
+                    "`",
+                ]);
+            }
             BoundExprKind::Literal(value) => {
                 let (negative, digits) = match value {
                     Value::Int64(number) => (*number < 0, number.unsigned_abs().to_string()),
@@ -846,7 +860,7 @@ impl BoundExpr {
                         text.strip_prefix('-')
                             .map_or((false, text.clone()), |digits| (true, digits.to_owned()))
                     }
-                    Value::Null => return Some("NULL".to_owned()),
+                    Value::Null => (false, "NULL".to_owned()),
                     // As written where it was written with an exponent.
                     Value::Float64(number) => {
                         let magnitude = number.get().abs();
@@ -855,64 +869,74 @@ impl BoundExpr {
                     _ => return None,
                 };
                 // A negative literal is a minus applied to a number.
-                Some(if negative {
-                    format!("-({digits})")
+                if negative {
+                    message.extend(["-(", &digits, ")"]);
                 } else {
-                    digits
-                })
+                    message.push_str(&digits);
+                }
             }
             BoundExprKind::Unary {
                 op: UnaryOp::Minus,
                 expr,
-            } => Some(format!("-({})", expr.diagnostic_text()?)),
+            } => {
+                message.push_str("-(");
+                expr.write_diagnostic(message)?;
+                message.push(')');
+            }
             BoundExprKind::Binary { op, left, right } => {
                 let operator = match op {
-                    BinaryOp::Add => "+",
-                    BinaryOp::Subtract => "-",
-                    BinaryOp::Multiply => "*",
-                    BinaryOp::Divide => "/",
-                    BinaryOp::IntegerDivide => "DIV",
-                    BinaryOp::Modulo => "%",
+                    BinaryOp::Add => " + ",
+                    BinaryOp::Subtract => " - ",
+                    BinaryOp::Multiply => " * ",
+                    BinaryOp::Divide => " / ",
+                    BinaryOp::IntegerDivide => " DIV ",
+                    BinaryOp::Modulo => " % ",
                     _ => return None,
                 };
-                Some(format!(
-                    "({} {operator} {})",
-                    left.diagnostic_text()?,
-                    right.diagnostic_text()?
-                ))
+                message.push('(');
+                left.write_diagnostic(message)?;
+                message.push_str(operator);
+                right.write_diagnostic(message)?;
+                message.push(')');
             }
             BoundExprKind::Scalar { function, args } => {
-                let arguments = args
-                    .iter()
-                    .map(Self::diagnostic_text)
-                    .collect::<Option<Vec<_>>>()?;
-                let name = match function {
-                    ScalarFunction::Abs { .. } => "abs",
-                    ScalarFunction::Exp => "exp",
-                    ScalarFunction::Power => "pow",
-                    ScalarFunction::Cast(target) | ScalarFunction::DeclaredCast { target, .. } => {
-                        let target = match target {
-                            DataType::UInt64 => "unsigned".to_owned(),
-                            DataType::Int64 => "signed".to_owned(),
-                            DataType::Float64 => "double".to_owned(),
+                let (name, end) = match function {
+                    ScalarFunction::Abs { .. } => ("abs(", ")".to_owned()),
+                    ScalarFunction::Exp => ("exp(", ")".to_owned()),
+                    ScalarFunction::Power => ("pow(", ")".to_owned()),
+                    ScalarFunction::Cast(target) | ScalarFunction::DeclaredCast { target, .. }
+                        if args.len() == 1 =>
+                    {
+                        let end = match target {
+                            DataType::UInt64 => " as unsigned)".to_owned(),
+                            DataType::Int64 => " as signed)".to_owned(),
+                            DataType::Float64 => " as double)".to_owned(),
                             DataType::Decimal { precision, scale } => {
-                                format!("decimal({precision},{scale})")
+                                format!(" as decimal({precision},{scale}))")
                             }
                             _ => return None,
                         };
-                        let [argument] = arguments.as_slice() else {
-                            return None;
-                        };
-                        return Some(format!("cast({argument} as {target})"));
+                        ("cast(", end)
                     }
                     _ => return None,
                 };
-                Some(format!("{name}({})", arguments.join(",")))
+                message.push_str(name);
+                for (index, argument) in args.iter().enumerate() {
+                    if index > 0 {
+                        message.push(',');
+                    }
+                    argument.write_diagnostic(message)?;
+                }
+                message.push_str(&end);
             }
-            _ => None,
+            _ => return None,
         }
+        Some(())
     }
 }
+
+/// The bytes of an error's text `MySQL` sends at most.
+const MESSAGE_BYTES: usize = 511;
 
 thread_local! {
     static SESSION_DIV_PRECISION_INCREMENT: std::cell::Cell<u8> =
@@ -1141,6 +1165,7 @@ impl BoundExpr {
 
     /// Encoded literals/generated text are a weaker tier than source columns.
     fn collect_encoded_collations(&self, collations: &mut Vec<String>) {
+        crate::planning::visit();
         match &self.kind {
             BoundExprKind::Scalar {
                 function:
@@ -1170,6 +1195,7 @@ impl BoundExpr {
     /// Whether any JSON string producer (`JSON_UNQUOTE`, `->>`, `JSON_VALUE`,
     /// `JSON_TYPE`) feeds this expression's text.
     fn reads_json_text(&self) -> bool {
+        crate::planning::visit();
         match &self.kind {
             BoundExprKind::Scalar { function, args } => {
                 json_text_producer(*function) || args.iter().any(Self::reads_json_text)
@@ -1189,6 +1215,7 @@ impl BoundExpr {
     /// matter what the columns underneath carry; the subtree UNDER a
     /// `COLLATE` is not walked because the override replaces it.
     pub(crate) fn collect_explicit_collations(&self, collations: &mut Vec<String>) {
+        crate::planning::visit();
         match &self.kind {
             BoundExprKind::Scalar { function, args } => {
                 if let ScalarFunction::Collate { collation } = function {
@@ -1213,6 +1240,7 @@ impl BoundExpr {
     }
 
     pub(crate) fn collect_source_collations(&self, collations: &mut Vec<String>) {
+        crate::planning::visit();
         match &self.kind {
             BoundExprKind::Column(column) => {
                 if column.data_type == DataType::Utf8 {
@@ -2806,6 +2834,7 @@ impl BoundQuery {
     }
 
     fn collect_result_collations(&self, expr: &BoundExpr, collations: &mut Vec<String>) {
+        crate::planning::visit();
         match &expr.kind {
             BoundExprKind::GroupKey(index) => {
                 if let Some(group) = self.group_by.get(*index) {

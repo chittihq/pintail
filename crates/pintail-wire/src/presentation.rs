@@ -396,6 +396,7 @@ fn base(expr: &BoundExpr) -> Column {
 fn text_beside_bits(column: &mut Column, values: &[&BoundExpr]) {
     /// Whether `value` holds a BIT's bytes, text, and other bytes.
     fn holds(value: &BoundExpr) -> [bool; 3] {
+        pintail_sql::planning::visit();
         let of = |values: &[BoundExpr]| {
             values.iter().map(holds).fold([false; 3], |all, one| {
                 [all[0] || one[0], all[1] || one[1], all[2] || one[2]]
@@ -415,9 +416,11 @@ fn text_beside_bits(column: &mut Column, values: &[&BoundExpr]) {
         let is = |data_type| value.data_type == Some(data_type);
         [false, is(DataType::Utf8), is(DataType::Binary)]
     }
-    let all = values.iter().map(|value| holds(value));
-    let any = |index: usize| all.clone().any(|one| one[index]);
-    if any(0) && any(1) && !any(2) {
+    let [bits, text, bytes] = values.iter().fold([false; 3], |all, value| {
+        let one = holds(value);
+        [all[0] || one[0], all[1] || one[1], all[2] || one[2]]
+    });
+    if bits && text && !bytes {
         column.coltype = ColumnType::MysqlTypeVarString;
         column.character_set = 224;
         column.decimals = 31;

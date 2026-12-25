@@ -63,6 +63,7 @@ thread_local! {
     static GATE: RefCell<Option<Gate>> = const { RefCell::new(None) };
     static STOP_AT: Cell<Option<u32>> = const { Cell::new(None) };
     static CHECKED: Cell<u32> = const { Cell::new(0) };
+    static VISITS: Cell<u32> = const { Cell::new(0) };
     static OUTSIDE: Cell<Option<u32>> = const { Cell::new(None) };
     static STEPS: Cell<Option<Steps>> = const { Cell::new(None) };
 }
@@ -128,6 +129,25 @@ pub fn copy<T: Clone>(part: &T) -> T {
 /// is copied and at every step of a walk that can be long.
 #[inline]
 pub fn check() {
+    look();
+    if let Some(count) = OUTSIDE.get() {
+        OUTSIDE.set(Some(count + u32::from(SCOPE.get().is_none())));
+    }
+}
+
+/// [`check`] for a step of a walk that copies nothing, of which there may be
+/// a thousand million: it takes only time, so one in a thousand looks.
+#[inline]
+pub fn visit() {
+    let steps = VISITS.get().wrapping_add(1);
+    VISITS.set(steps);
+    if steps.is_multiple_of(1_024) {
+        look();
+    }
+}
+
+#[inline]
+fn look() {
     if let Some(mut scope) = SCOPE.get() {
         let taken = scope.taken();
         scope.left -= 1;
@@ -136,8 +156,6 @@ pub fn check() {
         } else {
             SCOPE.set(Some(scope));
         }
-    } else if let Some(count) = OUTSIDE.get() {
-        OUTSIDE.set(Some(count + 1));
     }
 }
 

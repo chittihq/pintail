@@ -105,6 +105,26 @@ fn an_overflow_names_the_expression_as_mysql_prints_it() {
     }
 }
 
+/// `MySQL` sends 511 bytes of an error's text, whatever is in the rest.
+#[test]
+fn the_text_of_a_long_expression_is_cut_where_mysql_cuts_it() {
+    let sum = vec!["id"; 40].join(" + ");
+    for rest in [
+        "18446744073709551615",
+        "(id IS NULL) + 18446744073709551615",
+    ] {
+        let message = run(&format!("SELECT {sum} + {rest} FROM amounts"))
+            .0
+            .expect_err("out of range");
+        let start = format!(
+            "BIGINT UNSIGNED value is out of range in '{}`app`.`amounts`.`id` + `app`",
+            "(".repeat(if rest.starts_with('1') { 40 } else { 41 })
+        );
+        assert!(message.starts_with(&start), "{message}");
+        assert_eq!(message.len(), 511);
+    }
+}
+
 #[test]
 fn each_division_by_zero_is_counted_once() {
     assert_eq!(run("SELECT 1/0"), (Ok(1), 1));

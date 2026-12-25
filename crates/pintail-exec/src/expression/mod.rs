@@ -25,7 +25,7 @@ pub(crate) fn zoned_text_micros(text: &str, zone: Option<&str>) -> Option<i64> {
     pintail_types::parse_datetime_micros(&utc)
 }
 
-use std::{cmp::Ordering, sync::Arc};
+use std::{cmp::Ordering, fmt::Write as _, sync::Arc};
 
 use crate::collation::Collation;
 
@@ -1242,6 +1242,9 @@ impl CompiledExpr {
         columns: &[pintail_sql::BoundColumn],
         collation: Collation,
     ) -> Result<Self, ExecError> {
+        // Each part walks what is below it for its collation, which takes a
+        // fraction of a millisecond in a very long expression.
+        crate::execution::InterruptCounter::checked().steps(1_024)?;
         match &expr.kind {
             BoundExprKind::PreparedIn {
                 expr,
@@ -1418,33 +1421,41 @@ impl CompiledExpr {
     /// Column identity is projection-relative; the settled aggregate memo
     /// combines this with the scan's projected column ids.
     pub(crate) fn deterministic_signature(&self) -> Option<String> {
+        let mut signature = String::new();
+        self.write_signature(&mut signature)?;
+        Some(signature)
+    }
+
+    /// Writes [`Self::deterministic_signature`] behind what is there: a text
+    /// of its own for each part would copy all that is below it once more.
+    fn write_signature(&self, signature: &mut String) -> Option<()> {
         match self {
-            Self::PreparedIn { .. } => None,
+            Self::PreparedIn { .. } => return None,
             Self::TupleKey(components) => {
-                let mut signature = String::from("t(");
+                signature.push_str("t(");
                 for component in components {
-                    signature = format!(
-                        "{signature}{}{:?}{:?}{:?},",
-                        component.expr.deterministic_signature()?,
-                        component.data_type,
-                        component.units,
-                        component.weigh
-                    );
+                    component.expr.write_signature(signature)?;
+                    write!(
+                        signature,
+                        "{:?}{:?}{:?},",
+                        component.data_type, component.units, component.weigh
+                    )
+                    .ok()?;
                 }
                 signature.push(')');
-                Some(signature)
             }
-            Self::Column(index) => Some(format!("c{index}")),
-            Self::Literal(value) => Some(format!("l{value:?}")),
+            Self::Column(index) => write!(signature, "c{index}").ok()?,
+            Self::Literal(value) => write!(signature, "l{value:?}").ok()?,
             Self::Unary {
                 op,
                 expr,
                 data_type,
                 overflow: _,
-            } => Some(format!(
-                "u{op:?}({}){data_type:?}",
-                expr.deterministic_signature()?
-            )),
+            } => {
+                write!(signature, "u{op:?}(").ok()?;
+                expr.write_signature(signature)?;
+                write!(signature, "){data_type:?}").ok()?;
+            }
             Self::Binary {
                 op,
                 left,
@@ -1452,13 +1463,17 @@ impl CompiledExpr {
                 data_type,
                 collation,
                 overflow: _,
-            } => Some(format!(
-                "b{op:?}({},{}){data_type:?}{collation:?}",
-                left.deterministic_signature()?,
-                right.deterministic_signature()?
-            )),
+            } => {
+                write!(signature, "b{op:?}(").ok()?;
+                left.write_signature(signature)?;
+                signature.push(',');
+                right.write_signature(signature)?;
+                write!(signature, "){data_type:?}{collation:?}").ok()?;
+            }
             Self::IsNull { expr, negated } => {
-                Some(format!("n{negated}({})", expr.deterministic_signature()?))
+                write!(signature, "n{negated}(").ok()?;
+                expr.write_signature(signature)?;
+                signature.push(')');
             }
             Self::Scalar {
                 function,
@@ -1490,16 +1505,15 @@ impl CompiledExpr {
                 ) {
                     return None;
                 }
-                let mut inner = String::new();
-                for arg in args {
-                    inner.push_str(&arg.deterministic_signature()?);
-                    inner.push(',');
+                write!(signature, "s{function:?}(").ok()?;
+                for argument in args {
+                    argument.write_signature(signature)?;
+                    signature.push(',');
                 }
-                Some(format!(
-                    "s{function:?}({inner}){argument_types:?}{data_type:?}{collation:?}"
-                ))
+                write!(signature, "){argument_types:?}{data_type:?}{collation:?}").ok()?;
             }
         }
+        Some(())
     }
 
     #[allow(clippy::too_many_lines)] // one arm per expression node

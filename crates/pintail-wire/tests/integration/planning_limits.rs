@@ -1065,6 +1065,36 @@ fn what_is_copied_while_a_statement_runs_is_looked_at() {
     });
 }
 
+/// Statements that take seconds to describe, plan or compile end soon after
+/// their time does, wherever they are.
+#[test]
+fn a_long_expression_ends_when_its_time_does() {
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine();
+        let branches = repeat(10_000, " ", |branch| format!("WHEN id = {branch} THEN 1"));
+        let sum = repeat(3_900, " + ", |_| "id".to_owned());
+        for (name, sql) in [
+            ("case", format!("SELECT MAX(CASE {branches} END) FROM a")),
+            ("sum", format!("SELECT MAX({sum}) FROM a")),
+        ] {
+            for time in [50, 200, 800, 2_000, 4_000, 8_000] {
+                let limit = Duration::from_millis(time);
+                let cancellation = ExecutionCancellation::new();
+                let started = Instant::now();
+                cancellation.limit_to(started + limit);
+                let ended = pintail_exec::with_execution_cancellation(cancellation, || {
+                    let sql = unseen(&sql);
+                    engine.execute_with_deadline(DATABASE, &sql, 10, Some(started + limit))
+                });
+                let took = started.elapsed();
+                println!("{name} within {time} ms: {took:?} {}", ended.is_ok());
+                assert!(took < limit + Duration::from_secs(1), "{name}: {took:?}");
+            }
+        }
+    });
+}
+
 /// The server's watchdog sees a statement that is being planned, and can end
 /// it when memory runs short.
 #[test]
