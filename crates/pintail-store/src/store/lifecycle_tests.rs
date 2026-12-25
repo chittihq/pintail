@@ -5262,3 +5262,88 @@ mod piles {
         }
     }
 }
+
+/// One slice of a round that cannot be read fails that scan with its own
+/// error, pulled or folded. The scans beside it, and those after it, have
+/// all their rows.
+#[test]
+fn a_slice_that_cannot_be_read_fails_its_own_round_alone() {
+    let open = |damaged: bool| {
+        let directory = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            block_rows: 16,
+            background_compaction: false,
+            ..StoreOptions::default()
+        };
+        let mut table = TableStore::open(directory.path(), keyed_schema(), options).unwrap();
+        for part in 0..12 {
+            let rows = (part * 100..part * 100 + 100).map(|id| keyed_row(id, 1, false));
+            table.ingest(rows.collect()).unwrap();
+            table.flush().unwrap();
+        }
+        assert_eq!(table.manifest.segments.len(), 12);
+        if damaged {
+            let segment = &table.manifest.segments[6].file_name;
+            let segment = directory.path().join(segment);
+            let mut bytes = std::fs::read(&segment).unwrap();
+            // Its first half: some of every column's blocks.
+            let half = bytes.len() / 2;
+            bytes[60..half].iter_mut().for_each(|byte| *byte ^= 0xff);
+            std::fs::write(&segment, bytes).unwrap();
+        }
+        (directory, table)
+    };
+    let key = |id| PrimaryKey::new(vec![KeyPart::UInt64(id)]).unwrap();
+    let read = |table: &TableSnapshot, folded: bool| -> Result<usize, StoreError> {
+        let mut stream = table
+            .scan_projected_range_stream(&key(0), &key(u64::MAX), &[1])?
+            .expect("a direct scan");
+        let mut rows = 0;
+        loop {
+            let round = if folded {
+                stream.fold_column_chunks(12, usize::MAX, None, &|| true, &|chunk, _, _| {
+                    chunk.row_count()
+                })?
+            } else {
+                None
+            };
+            let read = match round {
+                Some(round) => round,
+                None => stream
+                    .next_column_chunks(12, usize::MAX)?
+                    .iter()
+                    .map(ProjectedColumnChunk::row_count)
+                    .collect(),
+            };
+            if read.is_empty() {
+                return Ok(rows);
+            }
+            rows += read.iter().sum::<usize>();
+        }
+    };
+    let (_damaged, broken) = open(true);
+    let (_whole, whole) = open(false);
+    let (broken, whole) = (broken.snapshot(), whole.snapshot());
+    // Many more rounds fail than there are places to lose.
+    let rounds = 4 * crate::projected_scan_width() + 8;
+    std::thread::scope(|scope| {
+        for folded in [false, true] {
+            let (broken, whole, read) = (&broken, &whole, &read);
+            scope.spawn(move || {
+                for _ in 0..rounds {
+                    let failed = read(broken, folded);
+                    assert!(
+                        matches!(failed, Err(StoreError::CorruptSegment { .. })),
+                        "folded {folded}: {failed:?}"
+                    );
+                }
+            });
+            scope.spawn(move || {
+                for _ in 0..rounds {
+                    assert_eq!(read(whole, folded).unwrap(), 1_200, "folded {folded}");
+                }
+            });
+        }
+    });
+    assert_eq!(read(&whole, true).unwrap(), 1_200);
+}
