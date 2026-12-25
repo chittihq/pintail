@@ -6,7 +6,348 @@ no on-disk format. How much it helps depends on the scan shape. Wide
 arithmetic is not expected to get faster from avoiding a small amount of
 storage work.
 
-## 0.1.8 release requalification
+## 0.1.9 release requalification
+
+This evidence was re-run for the 0.1.9 stable release. The baseline is the
+previous stable release, tag `v0.1.8` (tag object
+`575948bfc1308555aedb6b817b3104e360df1d28`, commit
+`b8d28fd8c7e55ed8c0bd62aa8bbba6ac9a229d6a`). The candidate is the 0.1.9
+release tree (`f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd`); only
+evidence, docs and the version follow it. 0.1.9 is a
+release of correctness fixes, so the expected result is no change. The answers
+are identical. By a rule fixed beforehand one of the eight 20M queries is
+slower, Q1 over HTTP, by about 0.05 ms and in one of two runs; no other is.
+What stays open is named in each section. Both releases
+write segment format 8. A first round of this study measured an earlier tree,
+before wrong answers were fixed in the SQL binder; none of its figures is used
+here.
+
+**Compare the two arms only inside one table.** The probes, the TPC-H passes
+and the alternating 20M runs were made on one 16-vCPU cloud host (AMD EPYC,
+31 GiB of RAM, `/dev/kvm` present) with a local docker daemon. The two
+harness pairs were made on the host of the
+[Q05 requalification](q05-join-qualification.md), a machine of the same kind.
+No figure is compared between hosts, or with the earlier studies below.
+
+The executables of the probes and of TPC-H are plain release builds from
+clean detached checkouts, each with its own target directory, both with Rust
+1.99.0. They were built before the measurements on other machines, and
+their digests were checked on this host. Pintail's are `0e3baa4d…` (baseline) and
+`7c442850…` (candidate); the probe digests are in the
+[JSON](storage-scan-qualification.json). The host was accepted by a check
+made before any measurement: no other container running, and two runs of the
+unchanged baseline scan probe within 3% of each other in every case. The
+measurements then ran strictly one after another. The host's own management
+agents ran beside them
+([load samples](storage-scan-qualification/rel-0.1.9-host-load.json), one
+every 15 seconds).
+
+Three other hosts were given up before anything was measured on them, because
+one unchanged build differed from itself there by 20% to 70%.
+
+### Row preservation: 20 million adversarial rows
+
+The fixture was seeded once by the `v0.1.8` probe and then opened by both
+executables, baseline first. Both checked every returned value, and its
+order, against independently generated expected rows, including a check that
+no trailing rows were missing. The four answer files match byte for byte
+(`cmp`), and their SHA-256 digests are identical to those of the original
+study and of every requalification since.
+
+The fixture has 39 segments and 1,501,693,860 bytes in its directory, the
+manifest and WAL included. It is in segment format 8, which the 0.1.8 study's
+probes did not read. Neither executable changed it: the SHA-256 digest of
+every file is the same before and after both probes
+([listing](storage-scan-qualification/rel-0.1.9-fixture-files.txt)).
+
+| Selection / projection | Returned rows | v0.1.8 decoded | 0.1.9 decoded | v0.1.8 pruned | 0.1.9 pruned |
+|---|---:|---:|---:|---:|---:|
+| Clustered text, predicate-only output | 632,501 | 1,221 | 1,221 | 3,648 | 3,648 |
+| Clustered text, reordered mixed output | 632,501 | 1,452 | 1,452 | 18,024 | 18,024 |
+| Null predicate, reordered mixed output | 822,359 | 4,884 | 4,884 | 14,592 | 14,592 |
+| No matches | 0 | 1,221 | 1,221 | 18,255 | 18,255 |
+
+Both arms report the same counters, and they are the ones the 0.1.8 study
+measured. Both arms then also read the 0.1.8 study's own fixture, which
+`v0.1.7` wrote in format 7, with the same digests, the same counters and no
+file changed. Raw output:
+[baseline](storage-scan-qualification/rel-0.1.9-adversarial-baseline.txt),
+[candidate](storage-scan-qualification/rel-0.1.9-adversarial-candidate.txt),
+[answer digests](storage-scan-qualification/rel-0.1.9-adversarial-answers.sha256);
+for format 7
+[baseline](storage-scan-qualification/rel-0.1.9-format7-adversarial-baseline.txt),
+[candidate](storage-scan-qualification/rel-0.1.9-format7-adversarial-candidate.txt),
+[answer digests](storage-scan-qualification/rel-0.1.9-format7-adversarial-answers.sha256).
+
+### Uniform 20-million-row probes
+
+Both executables read the same fixture, which the `v0.1.8` probe seeded (20
+segments, format 8, 86,117,771 bytes, unchanged after both rounds). Each
+probe runs two warmups and seven measured iterations, with SQL settled-result
+memoization disabled, and checks every expected result. This is warm-cache
+evidence. Two rounds ran, and in each all baseline probes ran before any
+candidate probe. The table is the second round, as in the 0.1.8 study. The
+last two columns give what one unchanged build differs from itself between the
+two rounds, on the median:
+
+| Probe | Case | v0.1.8 median ms | 0.1.9 median ms | v0.1.8 min ms | 0.1.9 min ms | Speedup | First round's speedup | v0.1.8 between rounds | 0.1.9 between rounds |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| scan | narrow-last | 14.751 | 16.436 | 14.545 | 15.244 | **0.90×** | **0.96×** | −5% | +1% |
+| scan | wide | 314.688 | 359.085 | 305.183 | 314.451 | **0.88×** | 1.00× | +2% | +17% |
+| scan | text-all | 10.496 | 11.740 | 9.961 | 10.988 | **0.89×** | 1.07× | +3% | +23% |
+| scan | text-selective | 10.541 | 10.531 | 10.224 | 10.132 | 1.00× | 1.12× | −2% | +9% |
+| scan | mixed-selective | 90.363 | 91.037 | 87.742 | 83.496 | **0.99×** | 1.08× | +3% | +13% |
+| query | numeric-filter | 5.048 | 2.474 | 2.913 | 2.360 | 2.04× | **0.85×** | +90% | −21% |
+| query | text-filter | 2.527 | 1.672 | 2.429 | 1.508 | 1.51× | 1.38× | +1% | −8% |
+| query | text-all | 2.470 | 2.001 | 2.389 | 1.894 | 1.23× | 1.21× | −16% | −17% |
+| query | wide-expression | 11,597.177 | 10,868.593 | 11,164.847 | 10,323.679 | 1.07× | 1.07× | −9% | −9% |
+
+Every result value and every decoded-block count is identical in both arms.
+**No change is claimed.** Only narrow-last is slower in both rounds, by 4% and
+11%, where one build moves by up to 5% between them. The scan probe was
+therefore repeated at the end, interleaved: twelve rounds with each build
+twice in every round and the order reversed each time. There narrow-last reads
+1.01 times the baseline, two runs of one build differ by 1% to 3%, and the
+other four cases read 0.95 to 0.99
+([samples](storage-scan-qualification/rel-0.1.9-uniform-scan-interleaved.txt)).
+wide and text-all are 14% and 12% slower in the second round and not in the
+first; numeric-filter is 18% slower in the first and faster in the second. The
+rounds of the baseline alone differ by up to 90% on that case.
+
+Raw output:
+[scan baseline](storage-scan-qualification/rel-0.1.9-uniform-scan-baseline-repeat.txt),
+[scan candidate](storage-scan-qualification/rel-0.1.9-uniform-scan-candidate-repeat.txt),
+[query baseline](storage-scan-qualification/rel-0.1.9-uniform-query-baseline-repeat.txt),
+[query candidate](storage-scan-qualification/rel-0.1.9-uniform-query-candidate-repeat.txt);
+first round without the `-repeat` suffix.
+
+### TPC-H SF1
+
+The two binaries alternated for three passes each, baseline first. Every pass
+loaded a fresh replica of 8,660,779 rows across eight tables (6,000,749 line
+items). Each of the four supported queries ran once per replica, in a fixed
+order, with settled-result memoization disabled. All **24 comparisons were
+byte-exact against MySQL 8.4.13**. This is the repository's four-query
+workload, not the full 22-query suite. Both arms used a 16 GiB per-query and
+32 GiB process spill allowance and a 4 GiB query-memory ceiling, and both ran
+under the candidate tree's harness, which is the same in the baseline tree.
+MySQL's buffer pool was raised to 4 GiB in every pass and read back before
+the queries
+([watcher log](storage-scan-qualification/rel-0.1.9-tpch-buffer-pool.txt)).
+
+| Query | v0.1.8 median ms | 0.1.9 median ms | Speedup | v0.1.8 samples ms | 0.1.9 samples ms |
+|---|---:|---:|---:|---|---|
+| q01-pricing-summary | 925 | 950 | 0.97× | 925 / 121 / 1217 | 950 / 1441 / 381 |
+| q03-shipping-priority | 312 | 105 | 2.97× | 1501 / 55 / 312 | 58 / 119 / 105 |
+| q05-local-supplier-volume | 244 | 249 | 0.98× | 2883 / 238 / 244 | 253 / 233 / 249 |
+| q10-returned-item-reporting | 312 | 362 | 0.86× | 778 / 312 / 297 | 208 / 362 / 444 |
+
+**No change is claimed.** There is one sample per load, taken seconds after
+it, while the host still wrote the load to its disk. One build differs from
+itself by ten times on q01 and 27 times on q03, and the samples of the two
+arms overlap on every query. This table shows that the answers are exact and
+says nothing about speed. The Q05 requalification replays the same four
+queries on warmed replicas.
+Raw pass reports are
+`storage-scan-qualification/rel-0.1.9-tpch-{baseline,candidate}-{1,2,3}.json`.
+The command is the one in the 0.1.5 section below.
+
+### Both builds side by side, alternating
+
+This is the measurement the 0.1.8 study added, and here it carries the 20M
+comparison. Both release images, profile-guided as each tree's Dockerfile
+builds them, were loaded side by side, each server with a replica it had
+copied itself from one MySQL, with 8 CPUs, 8 GiB, a 4 GiB query ceiling and
+the memo disabled. **A third server runs the baseline's image a second time**
+on a replica of its own, so its column shows what one build differs from
+itself. Each query ran two warmups and 15 samples over HTTP, then the same
+over the MySQL wire protocol, on one server and then on the next. The order
+was reversed every round, for 16 rounds. The whole measurement was made
+twice, the second time on fresh replicas with the servers loaded and started
+in the reverse order.
+
+The rule was fixed before any figure was seen: in each round the ratio of the
+two builds' medians is taken, and 0.1.9 counts as slower on a query when the
+median of the 16 ratios is above 1.10, at least 12 rounds point that way, and
+the result lies outside what the second copy of the baseline shows. A median
+ratio from 1.03 to 1.10 is listed as not settled by this study.
+
+In both runs all three servers had merged their fact table to 107 segments
+before the first round, and no count changed during the rounds. CPU steal was
+at most 1.9% in any block of the first run and 4.0% in the second. Before the
+first round every query's answer was equal on all three servers. After the
+second run MySQL 8.4.13 answered the eight queries over the same source, and
+both builds' answers from both runs were equal to its answers
+([check](storage-scan-qualification/rel-0.1.9-alternating-mysql-answers.json)).
+Q3 orders by a count that is the same in all five rows, so its rows were
+compared without regard to their order; the others were compared in order.
+
+First run:
+
+| Query | v0.1.8 HTTP ms | 0.1.9 HTTP ms | Ratio | Rounds slower | Second v0.1.8 copy, ratio | v0.1.8 wire ms | 0.1.9 wire ms | Ratio | Rounds slower | Second v0.1.8 copy, ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.48 | 0.52 | **1.07** | 12 | 1.01 | 0.18 | 0.18 | 1.00 | 8 | 0.93 |
+| Q2: Filtered count | 2.41 | 2.39 | **1.03** | 9 | 0.96 | 1.99 | 2.05 | 1.03 | 9 | 0.97 |
+| Q3: Group by status | 10.00 | 9.96 | 1.01 | 9 | 1.00 | 9.34 | 9.39 | 1.00 | 8 | 0.97 |
+| Q4: Region × status breakdown | 14.76 | 14.61 | 0.98 | 4 | 0.98 | 13.81 | 13.38 | 0.98 | 5 | 1.01 |
+| Q5: Monthly revenue (2023) | 14.48 | 14.16 | 0.95 | 5 | 0.97 | 13.52 | 13.37 | 0.99 | 6 | 1.00 |
+| Q6: Top 10 spenders | 21.50 | 20.80 | 0.99 | 8 | 1.08 | 20.65 | 20.88 | 1.02 | 10 | 1.02 |
+| Q7: Regional analytics | 41.72 | 43.64 | 1.02 | 10 | 1.04 | 42.03 | 42.83 | 1.02 | 12 | 1.01 |
+| Q8: Join users + orders | 17.86 | 18.06 | 1.01 | 10 | 0.98 | 17.07 | 17.18 | 1.03 | 9 | 0.99 |
+
+Second run:
+
+| Query | v0.1.8 HTTP ms | 0.1.9 HTTP ms | Ratio | Rounds slower | Second v0.1.8 copy, ratio | v0.1.8 wire ms | 0.1.9 wire ms | Ratio | Rounds slower | Second v0.1.8 copy, ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.59 | 0.65 | **1.18** | 12 | 1.00 | 0.26 | 0.21 | 0.82 | 4 | 0.94 |
+| Q2: Filtered count | 2.81 | 2.89 | **1.05** | 13 | 1.00 | 2.18 | 2.34 | **1.06** | 13 | 1.07 |
+| Q3: Group by status | 11.09 | 10.92 | 0.99 | 5 | 1.01 | 10.32 | 10.06 | 0.97 | 5 | 1.00 |
+| Q4: Region × status breakdown | 15.96 | 15.82 | 0.99 | 6 | 0.98 | 14.87 | 14.62 | 0.98 | 2 | 1.00 |
+| Q5: Monthly revenue (2023) | 15.54 | 15.77 | 1.00 | 8 | 1.01 | 14.61 | 14.57 | 1.00 | 7 | 1.02 |
+| Q6: Top 10 spenders | 22.98 | 21.82 | 0.96 | 6 | 0.97 | 21.90 | 22.46 | **1.03** | 9 | 0.97 |
+| Q7: Regional analytics | 47.70 | 48.77 | 1.01 | 11 | 1.03 | 46.28 | 45.72 | 0.98 | 6 | 1.03 |
+| Q8: Join users + orders | 19.29 | 19.29 | 1.01 | 11 | 1.01 | 17.59 | 18.27 | **1.06** | 10 | 1.02 |
+
+**Q1 over HTTP is slower in 0.1.9 by the rule in the second run**: 1.18, slower
+in 12 of 16 rounds, 0.65 against 0.59 ms, while the second copy of the
+baseline reads 1.00. In the first run it reads 1.07, also in 12 rounds, which
+is below the limit. Over the wire protocol it is not slower. The Q05 study
+finds the same on its host, in one of two runs, and ties it to how the
+harness spells `COUNT(*)`.
+
+**No other query is slower by the rule, over HTTP or on the wire, in either
+run.** These are not settled by this study: Q2 over HTTP, which reads 1.03 and
+1.05, about 0.1 ms, and does repeat; and in the second run on the wire Q2
+(1.06, where the second copy of the baseline reads 1.07), Q6 (1.03) and Q8
+(1.06), which in the first run lie just below 1.03. Bold in the tables marks
+ratios of 1.03 and more before rounding.
+
+At 16 clients on the mixed Q2–Q8 workload, three runs of ten seconds per
+server, `v0.1.8` completed 265, 223 and 273 queries per second in the first run
+and 282, 269 and 266 in the second; 0.1.9 281, 247 and 273, then 275, 267 and
+259; the second copy of `v0.1.8` 271, 258 and 251, then 262, 274 and 267. There
+were no errors. A follow-up on the servers of the second run measured that
+workload alone, ten seconds a block, six rounds, the order reversed every
+round. Medians of the six rounds:
+
+| Clients | v0.1.8 queries/s | 0.1.9 queries/s | Second v0.1.8 copy | v0.1.8 p95 ms | 0.1.9 p95 ms | Second copy p95 ms | 0.1.9 / v0.1.8, by round | Rounds lower |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 43.2 | 45.4 | 46.5 | 53.2 | 51.8 | 50.2 | 0.99 | 4 of 6 |
+| 8 | 131.9 | 127.0 | 135.0 | 138.7 | 146.2 | 134.1 | 0.95 | 5 of 6 |
+| 16 | 247.8 | 236.7 | 254.4 | 152.3 | 164.6 | 150.6 | 0.93 | 5 of 6 |
+
+At 8 and 16 clients 0.1.9 completes 5% and 7% fewer, more than the two copies
+of one build differ there (1%). The blocks at 16 clients above do not show it:
+0.1.9 averages 6% more than the first copy after the first run and 2% less
+after the second. The difference is **not settled**.
+
+Raw samples in the order they were taken:
+[first run](storage-scan-qualification/rel-0.1.9-alternating-1.jsonl),
+[second run](storage-scan-qualification/rel-0.1.9-alternating-2.jsonl),
+[mixed workload](storage-scan-qualification/rel-0.1.9-mixed.jsonl).
+
+### Canonical eight-query benchmark
+
+`bun run benchmark/run.ts` was not run on this host: it needs MySQL's own
+times from the host it runs on, which take about an hour to measure. The four
+runs here are those of the Q05 requalification, made on its host in two
+pairs: baseline, candidate; and later candidate, baseline. In all of them
+each engine container was limited to 8 CPUs and 8 GiB, Pintail's query
+ceiling was 4 GiB, and each query ran two warmups followed by 15 measured
+iterations. All four gates passed with answers equal to MySQL's, and both
+engines reported zero concurrency errors at every client count. The four runs
+reused one MySQL reference through the harness's dirty-tree override; that
+file was the only difference to their commits. It was measured on that host
+while other work was running, so the reports' MySQL times, and every ratio
+against MySQL in them, are not a fair measurement. Only its answers count.
+
+Memo-disabled engine track, 15 samples per arm. ClickHouse's column is the
+same comparison for an engine whose image, data and settings did not change.
+
+First pair, baseline first:
+
+| Query | v0.1.8 median ms | 0.1.9 median ms | Change | v0.1.8 wire median ms | 0.1.9 wire median ms | Wire change | ClickHouse's change | Segments |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.55 | 0.80 | +45.5% | 0.25 | 0.46 | +84.0% | +5.8% | 197 / 196 |
+| Q2: Filtered count | 2.38 | 2.84 | +19.3% | 1.82 | 2.58 | +41.8% | +9.4% | 197 / 196 |
+| Q3: Group by status | 8.92 | 9.12 | +2.2% | 7.72 | 8.35 | +8.2% | +11.2% | 197 / 196 |
+| Q4: Region × status breakdown | 10.73 | 11.12 | +3.6% | 11.16 | 10.89 | −2.4% | +5.2% | 197 / 196 |
+| Q5: Monthly revenue (2023) | 7.86 | 8.78 | +11.7% | 7.70 | 8.79 | +14.2% | −4.9% | 197 / 196 |
+| Q6: Top 10 spenders | 19.16 | 15.97 | −16.6% | 17.07 | 16.18 | −5.2% | −1.8% | 196 / 195 |
+| Q7: Regional analytics | 29.80 | 28.03 | −5.9% | 28.62 | 26.70 | −6.7% | +2.0% | 196 / 195 |
+| Q8: Join users + orders | 17.03 | 14.93 | −12.3% | 14.80 | 14.32 | −3.2% | +6.7% | 196 / 195 |
+
+Second pair, candidate first:
+
+| Query | v0.1.8 median ms | 0.1.9 median ms | Change | v0.1.8 wire median ms | 0.1.9 wire median ms | Wire change | ClickHouse's change | Segments |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.62 | 0.66 | +6.5% | 0.30 | 0.31 | +3.3% | +20.5% | 197 / 197 |
+| Q2: Filtered count | 2.38 | 2.26 | −5.0% | 1.78 | 2.21 | +24.2% | +13.7% | 197 / 197 |
+| Q3: Group by status | 8.25 | 9.29 | +12.6% | 7.68 | 8.51 | +10.8% | −1.8% | 197 / 197 |
+| Q4: Region × status breakdown | 11.08 | 14.66 | +32.3% | 16.94 | 16.10 | −5.0% | +8.8% | 197 / 197 |
+| Q5: Monthly revenue (2023) | 8.96 | 9.26 | +3.4% | 7.98 | 8.21 | +2.9% | +10.2% | 197 / 197 |
+| Q6: Top 10 spenders | 19.66 | 19.61 | −0.2% | 19.74 | 19.76 | +0.1% | −1.8% | 197 / 196 |
+| Q7: Regional analytics | 26.44 | 29.90 | +13.1% | 25.89 | 30.83 | +19.1% | +22.3% | 196 / 196 |
+| Q8: Join users + orders | 13.46 | 14.59 | +8.4% | 12.39 | 14.00 | +13.0% | −1.0% | 196 / 196 |
+
+Q1, Q3, Q4 and Q5 read slower over HTTP in both pairs, but in one of the two
+by only 2% to 7%. Side by side on this study's host Q3,
+Q4 and Q5 read between 0.95 and 1.01, and ClickHouse, which did not change,
+moves by up to 22% within a pair. These pairs show no change on those three
+and could not have shown a small one. The mixed workload at 16 clients reads
+289 and 356 queries per second for `v0.1.8` against 276 and 333 for 0.1.9.
+
+`COUNT(*)` alone completes 9% to 26% fewer queries per second in 0.1.9 as the harness spells it; the [Q05 study](q05-join-qualification.md) follows that up.
+
+The raw reports, in the order they ran, are
+[baseline](storage-scan-qualification/rel-0.1.9-eight-query-baseline.json),
+[candidate](storage-scan-qualification/rel-0.1.9-eight-query-candidate.json),
+[candidate repeat](storage-scan-qualification/rel-0.1.9-eight-query-candidate-repeat.json)
+and [baseline repeat](storage-scan-qualification/rel-0.1.9-eight-query-baseline-repeat.json).
+The harness PASS covers exact answers and its memo-dashboard speed threshold.
+It is not a cross-revision regression gate.
+
+### Release gate
+
+The release gate produced the correctness evidence separately; it was not
+re-run here. On the candidate commit itself its fixed MySQL oracle corpus
+passed (4,504 cases against MySQL 8.4.13), and its E2E ledgers record 8,480
+checks passed with 0 failed, 3 documented-gap warnings and 49 skipped on
+both MySQL 8.4 and 8.0. The whole gate passed on it, 21 of 21
+stages.
+
+### Deviations from the original procedure
+
+- The pair compares the previous stable release with this release, not this
+  change with its parent.
+- The two harness 20M pairs were made on the Q05 study's host, not on this
+  one. The alternating measurement, made twice here, takes their place on
+  this host.
+- The alternating measurement's third server is a second copy of the
+  baseline. In the 0.1.8 study it was the candidate kept from merging.
+- The alternating measurement was not repeated after a long idle time.
+- Both arms also read the previous study's format-7 fixture.
+- An interleaved repeat of the store scan probe was added, because one case
+  was slower in both rounds, and a follow-up of the mixed workload.
+
+## Skip condition
+
+The directory records each block's half-open physical row interval. The
+interval comes from the on-disk block row counts and is checked against the
+segment row count. The reader validates that the requested ranges are
+ordered and do not overlap. It skips ranges that end before a block, and
+decodes the block exactly when the next range intersects it. If that range
+starts at or beyond the block's end, every later range starts even farther
+along and cannot intersect the block either. Predicate evaluation supplies
+the selected ranges before any projected block is considered. The
+adversarial comparisons in each requalification test that whole path, including ranges that
+cross scan boundaries and partial blocks.
+
+## Historical: 0.1.8 release requalification (superseded)
+
+This section records the requalification for the 0.1.8 release, before the
+0.1.9 requalification above. Its numbers describe those revisions and hosts
+only.
 
 This evidence was re-run for the 0.1.8 stable release. The baseline is the
 previous stable release, tag `v0.1.7` (tag object
@@ -33,7 +374,7 @@ compiler change is part of what the probes and the TPC-H passes compare.
 Pintail digests are `2baa0d79…` (baseline) and `b26c8410…` (candidate); the
 probe digests are in the [JSON](storage-scan-qualification.json). They are
 not the builds of the
-[Q05 requalification](q05-join-qualification.md#018-release-requalification),
+[Q05 requalification](q05-join-qualification.md),
 which ran on its own host. The measurements ran strictly one after another,
 after every build and all seeding of the probe fixtures had ended. The
 host's own management agents ran beside them, at most about one third of one
@@ -162,7 +503,7 @@ The command is the one in the 0.1.5 section below.
 candidate, then the baseline; and later the baseline, then the candidate.
 **The two pairs contradict each other**, so a third measurement, the
 alternating one below, compares the builds side by side. The
-[Q05 requalification](q05-join-qualification.md#20m-paired-comparison) uses
+[Q05 requalification](q05-join-qualification.md) uses
 the same runs. In all of them each engine container was limited to 8 CPUs
 and 8 GiB, Pintail's query ceiling was 4 GiB, and each query ran two warmups
 followed by 15 measured iterations.
@@ -333,19 +674,6 @@ both MySQL 8.4 and 8.0.
   baseline's is not, because each tree's Dockerfile builds it that way.
 - No format supplement: reading format 8 was not compared with reading
   format 7.
-
-## Skip condition
-
-The directory records each block's half-open physical row interval. The
-interval comes from the on-disk block row counts and is checked against the
-segment row count. The reader validates that the requested ranges are
-ordered and do not overlap. It skips ranges that end before a block, and
-decodes the block exactly when the next range intersects it. If that range
-starts at or beyond the block's end, every later range starts even farther
-along and cannot intersect the block either. Predicate evaluation supplies
-the selected ranges before any projected block is considered. The
-adversarial comparisons in each requalification test that whole path, including ranges that
-cross scan boundaries and partial blocks.
 
 ## Historical: 0.1.7 release requalification (superseded)
 
@@ -1044,23 +1372,23 @@ PINTAIL_DISABLE_SETTLED_MEMO=1 baseline-query UNIFORM 20000000
 ## Banked evidence and scope
 
 The [machine-readable comparison](storage-scan-qualification.json) keeps the
-0.1.7, 0.1.6 and 0.1.5 requalifications under `previous_requalifications`
-and the original study under `historical`. The raw runs for this
-requalification carry the `rel-0.1.8-` prefix in
+0.1.8, 0.1.7, 0.1.6 and 0.1.5 requalifications under
+`previous_requalifications` and the original study under `historical`. The raw
+runs for this requalification carry the `rel-0.1.9-` prefix in
 [the raw directory](storage-scan-qualification/), including the 20M reports,
 and the earlier files remain. The freshness registry tracks this
 qualification against the engine crates and the benchmark harness inputs.
 
 The supported claim is narrow. Dense text-predicate scans decode half as many
-blocks as before this change, and still do in 0.1.8. The sparse, nullable
-fixture that `v0.1.7` wrote returns identical answers from both releases,
-with identical block counters, while most projected blocks are skipped.
-0.1.8 answers every TPC-H and 20M benchmark query exactly. Against `v0.1.7`
-its wide scan is 2.8–3.7× faster on the uniform fixture, its dense text scans
-1.1–1.4×, and TPC-H q01 12.7×. Narrow scans, wide arithmetic and the three
-TPC-H joins show no change this study can claim. With both builds side by
-side in the state their servers settle in, 0.1.8 is slower on none of the
-eight 20M queries and takes 8–49% less time on Q2 to Q8. One of its two
-separate 20M runs was much slower than that, for a reason that was not found.
-One cost is reported as such: on 0.1.8's own merged segments Q5 takes about
-1.5 times and Q7 1.25 to 1.35 times as long as on the unmerged ones.
+blocks as before this change, and still do in 0.1.9. The sparse, nullable
+fixture returns identical answers from `v0.1.8` and 0.1.9, with identical
+block counters, in segment format 8 and in format 7, while most projected
+blocks are skipped. 0.1.9 answers every TPC-H and 20M benchmark query
+exactly. Against `v0.1.8` this study claims one change in
+speed: `COUNT(*)` over HTTP, as the benchmark spells it, is slower by about
+0.05 ms, in one of two runs beyond the limit of a rule fixed before the
+measurement. It claims none for the uniform probes and none for the other
+seven 20M queries, and its TPC-H passes say nothing about speed. Not settled
+are Q2 over HTTP (3% and 5%, about 0.1 ms) and the mixed workload at 8 and 16
+clients (5% and 7% fewer queries per second in one measurement, not in two
+others).

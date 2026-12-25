@@ -1,0 +1,4 @@
+numeric-filter: median_ms=2.474 min_ms=2.360 result=19956522
+text-filter: median_ms=1.672 min_ms=1.508 result=2500000
+text-all: median_ms=2.001 min_ms=1.894 result=20000000
+wide-expression: median_ms=10868.593 min_ms=10323.679 result=55200000460000000

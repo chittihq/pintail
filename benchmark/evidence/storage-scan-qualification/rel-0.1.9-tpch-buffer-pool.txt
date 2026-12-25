@@ -1,0 +1,24 @@
+== baseline pass 1
+container_seen 2026-12-25T02:58:47Z
+set 2026-12-25T02:58:58Z lineitem_rows=0 version=8.4.13
+readback 2026-12-25T02:59:23Z 4294967296
+== candidate pass 1
+container_seen 2026-12-25T03:00:42Z
+set 2026-12-25T03:00:52Z lineitem_rows=0 version=8.4.13
+readback 2026-12-25T03:01:16Z 4294967296
+== baseline pass 2
+container_seen 2026-12-25T03:02:19Z
+set 2026-12-25T03:02:34Z lineitem_rows=0 version=8.4.13
+readback 2026-12-25T03:02:59Z 4294967296
+== candidate pass 2
+container_seen 2026-12-25T03:04:50Z
+set 2026-12-25T03:05:00Z lineitem_rows= version=8.4.13
+readback 2026-12-25T03:05:24Z 4294967296
+== baseline pass 3
+container_seen 2026-12-25T03:06:38Z
+set 2026-12-25T03:07:03Z lineitem_rows= version=8.4.13
+readback 2026-12-25T03:07:28Z 4294967296
+== candidate pass 3
+container_seen 2026-12-25T03:09:35Z
+set 2026-12-25T03:09:46Z lineitem_rows=0 version=8.4.13
+readback 2026-12-25T03:10:11Z 4294967296

@@ -1,0 +1,3613 @@
+{
+  "generatedAt": "2026-12-25T03:13:55.785Z",
+  "scale": 1,
+  "rows": {
+    "users": 100000,
+    "products": 10000,
+    "orders": 20000000
+  },
+  "methodology": {
+    "pintailPlacement": "container on the docker host, --cpus=8 --memory=8g (same as MySQL/ClickHouse), 4 GiB per-query memory ceiling",
+    "iterations": "warm: 2 warmup + 15 measured; cold: 5 distinct memo-cold variants; MySQL baseline reused from 2026-12-25T02:02:49.791Z",
+    "engineOrderSeed": 24301,
+    "hostFingerprint": "8d1b2009e86c7ca9cb1b0c19b7d3c3e92a16c26d9f2ce6e6d7d72fc59c50dc15",
+    "engineFingerprint": "c26a1451297d9925cdd52ab01d721852854dff6e2fa5d428bbe0fb8c979db0fb",
+    "statistics": "median, mean, p95, stddev, ci95, and all raw samples",
+    "references": {
+      "clickhouse": "plain MergeTree (raw-speed ceiling)",
+      "clickhouseFinal": "ReplacingMergeTree, final=1 (merge-on-read duty, query cache off)"
+    },
+    "pintailSettledMemo": "bare full-table aggregates on a settled replica (empty memtable) are served from a manifest-generation-keyed exact result memo; any ingest invalidates it by construction. ClickHouse ships a query cache too, disabled by default and TTL-stale; pintail's is provably fresh, so it stays on."
+  },
+  "gate": {
+    "scope": "memo-dashboard latency, not raw engine speed",
+    "requiredSpeedup": 50,
+    "enforced": true,
+    "passed": true,
+    "resultMismatches": []
+  },
+  "queries": [
+    {
+      "name": "Q1: Full table count",
+      "mysqlMs": 1083.6,
+      "pintailMs": 0.5,
+      "clickhouseMs": 0.8,
+      "clickhouseFinalMs": 4.3,
+      "speedup": 2167.2,
+      "speedupVsClickhouse": 8.6,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.5,
+          "p95Ms": 1.7,
+          "minMs": 0.5,
+          "runs": 15,
+          "meanMs": 0.6,
+          "stddevMs": 0.32,
+          "ci95LowMs": 0.44,
+          "ci95HighMs": 0.77,
+          "samplesMs": [
+            0.46,
+            0.47,
+            0.47,
+            0.49,
+            0.49,
+            0.5,
+            0.5,
+            0.5,
+            0.51,
+            0.52,
+            0.54,
+            0.6,
+            0.61,
+            0.66,
+            1.74
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.3,
+          "p95Ms": 0.5,
+          "minMs": 0.3,
+          "runs": 15,
+          "meanMs": 0.33,
+          "stddevMs": 0.08,
+          "ci95LowMs": 0.29,
+          "ci95HighMs": 0.37,
+          "samplesMs": [
+            0.26,
+            0.26,
+            0.27,
+            0.27,
+            0.28,
+            0.28,
+            0.29,
+            0.32,
+            0.33,
+            0.33,
+            0.34,
+            0.34,
+            0.37,
+            0.49,
+            0.55
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 0.8,
+          "p95Ms": 1.6,
+          "minMs": 0.8,
+          "runs": 15,
+          "meanMs": 0.87,
+          "stddevMs": 0.21,
+          "ci95LowMs": 0.76,
+          "ci95HighMs": 0.98,
+          "samplesMs": [
+            0.75,
+            0.75,
+            0.76,
+            0.76,
+            0.76,
+            0.77,
+            0.77,
+            0.8,
+            0.81,
+            0.83,
+            0.84,
+            0.91,
+            0.91,
+            1.01,
+            1.59
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 4.3,
+          "p95Ms": 5.2,
+          "minMs": 3.5,
+          "runs": 15,
+          "meanMs": 4.24,
+          "stddevMs": 0.48,
+          "ci95LowMs": 3.99,
+          "ci95HighMs": 4.48,
+          "samplesMs": [
+            3.54,
+            3.67,
+            3.71,
+            3.77,
+            3.92,
+            4.13,
+            4.21,
+            4.27,
+            4.28,
+            4.41,
+            4.41,
+            4.41,
+            4.57,
+            5.06,
+            5.18
+          ]
+        },
+        "mysql": {
+          "medianMs": 1083.6,
+          "p95Ms": 1083.6,
+          "minMs": 1083.6,
+          "runs": 1,
+          "meanMs": 1083.6,
+          "stddevMs": 0,
+          "ci95LowMs": 1083.6,
+          "ci95HighMs": 1083.6,
+          "samplesMs": [
+            1083.6
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Project outputs=[cnt]\n  HashAggregate groups=0 aggregates=1\n    Scan table=benchmark_db.orders rows=Some(20000000) columns=[] predicates=0 limit=None actual_segments=199/199 actual_blocks=0/0 decoded_blocks=0\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=1.0ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nProject columns=1 total=0.5ms self=0.0ms first=0.5ms build=0.4ms batches=1 rows=1 peak_reserved=0.0MiB\n  HashAggregate keys=0 aggregates=1 total=0.5ms self=0.1ms first=0.5ms build=0.4ms batches=1 rows=1 peak_reserved=0.0MiB\n    Scan benchmark_db.orders predicates=0 total=0.4ms self=0.4ms build=0.4ms batches=0 rows=0 peak_reserved=0.0MiB\n"
+    },
+    {
+      "name": "Q2: Filtered count",
+      "mysqlMs": 569.3,
+      "pintailMs": 0.5,
+      "clickhouseMs": 10.8,
+      "clickhouseFinalMs": 10.1,
+      "speedup": 1138.6,
+      "speedupVsClickhouse": 20.2,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.5,
+          "p95Ms": 0.6,
+          "minMs": 0.4,
+          "runs": 15,
+          "meanMs": 0.51,
+          "stddevMs": 0.04,
+          "ci95LowMs": 0.49,
+          "ci95HighMs": 0.53,
+          "samplesMs": [
+            0.43,
+            0.43,
+            0.46,
+            0.48,
+            0.49,
+            0.51,
+            0.51,
+            0.51,
+            0.52,
+            0.52,
+            0.53,
+            0.54,
+            0.55,
+            0.56,
+            0.58
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.4,
+          "p95Ms": 1.5,
+          "minMs": 0.2,
+          "runs": 15,
+          "meanMs": 0.47,
+          "stddevMs": 0.32,
+          "ci95LowMs": 0.31,
+          "ci95HighMs": 0.63,
+          "samplesMs": [
+            0.24,
+            0.27,
+            0.3,
+            0.31,
+            0.31,
+            0.32,
+            0.34,
+            0.37,
+            0.38,
+            0.42,
+            0.44,
+            0.46,
+            0.68,
+            0.73,
+            1.52
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 10.8,
+          "p95Ms": 12,
+          "minMs": 9.8,
+          "runs": 15,
+          "meanMs": 10.85,
+          "stddevMs": 0.68,
+          "ci95LowMs": 10.5,
+          "ci95HighMs": 11.19,
+          "samplesMs": [
+            9.78,
+            10.1,
+            10.15,
+            10.31,
+            10.37,
+            10.44,
+            10.47,
+            10.85,
+            10.87,
+            11.2,
+            11.32,
+            11.45,
+            11.69,
+            11.75,
+            11.96
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 10.1,
+          "p95Ms": 11.1,
+          "minMs": 9.7,
+          "runs": 15,
+          "meanMs": 10.2,
+          "stddevMs": 0.4,
+          "ci95LowMs": 10,
+          "ci95HighMs": 10.4,
+          "samplesMs": [
+            9.65,
+            9.7,
+            9.75,
+            9.98,
+            10,
+            10.07,
+            10.1,
+            10.11,
+            10.21,
+            10.28,
+            10.42,
+            10.47,
+            10.51,
+            10.65,
+            11.15
+          ]
+        },
+        "mysql": {
+          "medianMs": 569.3,
+          "p95Ms": 569.3,
+          "minMs": 569.3,
+          "runs": 1,
+          "meanMs": 569.3,
+          "stddevMs": 0,
+          "ci95LowMs": 569.3,
+          "ci95HighMs": 569.3,
+          "samplesMs": [
+            569.3
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 1,
+          "cpuAvgPct": 1,
+          "memPeakMb": 246
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Project outputs=[cnt]\n  HashAggregate groups=0 aggregates=1\n    Scan table=benchmark_db.orders rows=Some(20000000) columns=[7] predicates=1 limit=None actual_segments=199/199 actual_blocks=1201/1412 decoded_blocks=1201 decompressed_bytes=19744659 decoded_values=19664192 value_skipped_blocks=198\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=73.9ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nProject columns=1 total=73.8ms self=0.0ms first=73.8ms build=1.6ms batches=1 rows=1 peak_reserved=0.0MiB\n  HashAggregate keys=0 aggregates=1 total=73.8ms self=0.3ms first=73.8ms build=1.6ms batches=1 rows=1 peak_reserved=0.0MiB\n    Scan benchmark_db.orders predicates=1 total=73.6ms self=73.6ms first=1.6ms build=1.6ms batches=200 rows=4000000 peak_reserved=0.6MiB\n"
+    },
+    {
+      "name": "Q3: Group by status",
+      "mysqlMs": 56640.8,
+      "pintailMs": 0.6,
+      "clickhouseMs": 37.3,
+      "clickhouseFinalMs": 36.6,
+      "speedup": 94401.33333333334,
+      "speedupVsClickhouse": 61.00000000000001,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.6,
+          "p95Ms": 1.2,
+          "minMs": 0.5,
+          "runs": 15,
+          "meanMs": 0.65,
+          "stddevMs": 0.18,
+          "ci95LowMs": 0.56,
+          "ci95HighMs": 0.75,
+          "samplesMs": [
+            0.52,
+            0.52,
+            0.53,
+            0.56,
+            0.56,
+            0.57,
+            0.58,
+            0.6,
+            0.61,
+            0.62,
+            0.62,
+            0.67,
+            0.71,
+            0.98,
+            1.18
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.3,
+          "p95Ms": 0.6,
+          "minMs": 0.3,
+          "runs": 15,
+          "meanMs": 0.34,
+          "stddevMs": 0.12,
+          "ci95LowMs": 0.28,
+          "ci95HighMs": 0.4,
+          "samplesMs": [
+            0.25,
+            0.26,
+            0.26,
+            0.26,
+            0.26,
+            0.26,
+            0.27,
+            0.29,
+            0.32,
+            0.32,
+            0.35,
+            0.36,
+            0.41,
+            0.6,
+            0.6
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 37.3,
+          "p95Ms": 72,
+          "minMs": 35.9,
+          "runs": 15,
+          "meanMs": 40.07,
+          "stddevMs": 9.01,
+          "ci95LowMs": 35.51,
+          "ci95HighMs": 44.63,
+          "samplesMs": [
+            35.92,
+            35.99,
+            36.07,
+            36.13,
+            36.49,
+            36.73,
+            36.8,
+            37.31,
+            37.99,
+            38.38,
+            39.41,
+            40.11,
+            40.51,
+            41.25,
+            72
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 36.6,
+          "p95Ms": 38.7,
+          "minMs": 35.9,
+          "runs": 15,
+          "meanMs": 36.91,
+          "stddevMs": 0.84,
+          "ci95LowMs": 36.49,
+          "ci95HighMs": 37.34,
+          "samplesMs": [
+            35.9,
+            36.08,
+            36.2,
+            36.21,
+            36.25,
+            36.25,
+            36.36,
+            36.6,
+            37.06,
+            37.36,
+            37.45,
+            37.6,
+            37.65,
+            38.09,
+            38.65
+          ]
+        },
+        "mysql": {
+          "medianMs": 56640.8,
+          "p95Ms": 56640.8,
+          "minMs": 56640.8,
+          "runs": 1,
+          "meanMs": 56640.8,
+          "stddevMs": 0,
+          "ci95LowMs": 56640.8,
+          "ci95HighMs": 56640.8,
+          "samplesMs": [
+            56640.8
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 1,
+          "cpuAvgPct": 1,
+          "memPeakMb": 246
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 426,
+          "cpuAvgPct": 426,
+          "memPeakMb": 299
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 1, ascending: false, nulls_first: false, value_kind: Ordinary, collation: None }] top_k=None trim=0\n  Project outputs=[status, cnt, avg_amt]\n    HashAggregate groups=1 aggregates=2\n      Scan table=benchmark_db.orders rows=Some(20000000) columns=[6, 7] predicates=0 limit=None actual_segments=199/199 actual_blocks=2798/2824 decoded_blocks=2798 decompressed_bytes=72611920 decoded_values=40000000\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=12.1ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=1 total=12.0ms self=0.0ms first=12.0ms build=0.4ms batches=1 rows=5 peak_reserved=0.0MiB\n  Project columns=3 total=11.9ms self=0.1ms first=11.9ms build=0.4ms batches=1 rows=5 peak_reserved=0.0MiB\n    HashAggregate keys=1 aggregates=2 total=11.8ms self=2.1ms first=11.8ms build=0.3ms batches=1 rows=5 peak_reserved=0.0MiB\n      Scan benchmark_db.orders predicates=0 total=9.7ms self=9.7ms first=3.9ms build=0.2ms batches=200 rows=20000000 peak_reserved=47.6MiB (packed-key fold declined: one key column has its own fold; folded in place: each worker decoded a slice and folded it; decompressed=72611920B values=40000000 c6=52518187B/20000000 c7=20093733B/20000000)\n"
+    },
+    {
+      "name": "Q4: Region × status breakdown",
+      "mysqlMs": 15859.5,
+      "pintailMs": 0.6,
+      "clickhouseMs": 70.2,
+      "clickhouseFinalMs": 67.1,
+      "speedup": 26432.5,
+      "speedupVsClickhouse": 111.83333333333333,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.6,
+          "p95Ms": 0.8,
+          "minMs": 0.5,
+          "runs": 15,
+          "meanMs": 0.66,
+          "stddevMs": 0.07,
+          "ci95LowMs": 0.62,
+          "ci95HighMs": 0.69,
+          "samplesMs": [
+            0.55,
+            0.58,
+            0.61,
+            0.61,
+            0.64,
+            0.64,
+            0.64,
+            0.64,
+            0.66,
+            0.66,
+            0.68,
+            0.68,
+            0.68,
+            0.73,
+            0.85
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.4,
+          "p95Ms": 1,
+          "minMs": 0.3,
+          "runs": 15,
+          "meanMs": 0.47,
+          "stddevMs": 0.19,
+          "ci95LowMs": 0.38,
+          "ci95HighMs": 0.57,
+          "samplesMs": [
+            0.27,
+            0.31,
+            0.33,
+            0.36,
+            0.38,
+            0.39,
+            0.4,
+            0.4,
+            0.42,
+            0.43,
+            0.43,
+            0.56,
+            0.67,
+            0.75,
+            0.96
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 70.2,
+          "p95Ms": 74.8,
+          "minMs": 65.5,
+          "runs": 15,
+          "meanMs": 69.89,
+          "stddevMs": 3.2,
+          "ci95LowMs": 68.27,
+          "ci95HighMs": 71.5,
+          "samplesMs": [
+            65.49,
+            65.98,
+            66.42,
+            66.47,
+            67.2,
+            68.12,
+            68.68,
+            70.24,
+            70.83,
+            71.42,
+            72.29,
+            72.62,
+            73.28,
+            74.48,
+            74.77
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 67.1,
+          "p95Ms": 88.5,
+          "minMs": 64.4,
+          "runs": 15,
+          "meanMs": 69.82,
+          "stddevMs": 6.67,
+          "ci95LowMs": 66.44,
+          "ci95HighMs": 73.2,
+          "samplesMs": [
+            64.4,
+            64.41,
+            64.78,
+            65.56,
+            65.79,
+            65.79,
+            66.55,
+            67.07,
+            68.71,
+            68.83,
+            69.31,
+            73.45,
+            76.6,
+            77.59,
+            88.47
+          ]
+        },
+        "mysql": {
+          "medianMs": 15859.5,
+          "p95Ms": 15859.5,
+          "minMs": 15859.5,
+          "runs": 1,
+          "meanMs": 15859.5,
+          "stddevMs": 0,
+          "ci95LowMs": 15859.5,
+          "ci95HighMs": 15859.5,
+          "samplesMs": [
+            15859.5
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 568,
+          "cpuAvgPct": 568,
+          "memPeakMb": 338
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 537,
+          "cpuAvgPct": 500,
+          "memPeakMb": 320
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Limit offset=0 count=20\n  Sort keys=[BoundOrderKey { index: 3, ascending: false, nulls_first: false, value_kind: Decimal, collation: None }, BoundOrderKey { index: 0, ascending: true, nulls_first: true, value_kind: Ordinary, collation: Some(\"utf8mb4_0900_ai_ci\") }, BoundOrderKey { index: 1, ascending: true, nulls_first: true, value_kind: Ordinary, collation: Some(\"utf8mb4_0900_ai_ci\") }] top_k=Some(20) trim=0\n    Project outputs=[region, status, cnt, total]\n      HashAggregate groups=2 aggregates=2\n        Scan table=benchmark_db.orders rows=Some(20000000) columns=[6, 7, 8] predicates=0 limit=None actual_segments=199/199 actual_blocks=4197/4236 decoded_blocks=4197 decompressed_bytes=92744825 decoded_values=60000000\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=17.0ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nLimit offset=0 count=20 total=17.0ms self=0.1ms first=17.0ms build=0.2ms batches=1 rows=20 peak_reserved=0.0MiB\n  Sort keys=3 top_k=20 total=16.9ms self=0.2ms first=16.9ms build=0.2ms batches=1 rows=20 peak_reserved=0.0MiB\n    Project columns=4 total=16.7ms self=0.0ms first=16.7ms build=0.2ms batches=1 rows=40 peak_reserved=0.0MiB\n      HashAggregate keys=2 aggregates=2 total=16.7ms self=3.9ms first=16.7ms build=0.2ms batches=1 rows=40 peak_reserved=0.0MiB\n        Scan benchmark_db.orders predicates=0 total=12.8ms self=12.8ms first=4.1ms build=0.1ms batches=200 rows=20000000 peak_reserved=58.9MiB (folded in place: each worker decoded a slice and folded it; decompressed=92744825B values=60000000 c6=52518187B/20000000 c7=20093733B/20000000 c8=20132905B/20000000; packed-key fold: 0 groups resident in 0 bytes over 256 partitions, 40 groups in a dense table of 54 slots by text class, 20000000 rows folded by text class, 0 spill runs, 0 batches folded row by row)\n"
+    },
+    {
+      "name": "Q5: Monthly revenue (2023)",
+      "mysqlMs": 7822,
+      "pintailMs": 0.8,
+      "clickhouseMs": 24.9,
+      "clickhouseFinalMs": 24.7,
+      "speedup": 9777.5,
+      "speedupVsClickhouse": 30.874999999999996,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.8,
+          "p95Ms": 1.4,
+          "minMs": 0.6,
+          "runs": 15,
+          "meanMs": 0.88,
+          "stddevMs": 0.19,
+          "ci95LowMs": 0.78,
+          "ci95HighMs": 0.98,
+          "samplesMs": [
+            0.65,
+            0.7,
+            0.72,
+            0.75,
+            0.75,
+            0.76,
+            0.81,
+            0.82,
+            0.82,
+            0.91,
+            1,
+            1.04,
+            1.07,
+            1.08,
+            1.37
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.3,
+          "p95Ms": 1.3,
+          "minMs": 0.3,
+          "runs": 15,
+          "meanMs": 0.42,
+          "stddevMs": 0.25,
+          "ci95LowMs": 0.29,
+          "ci95HighMs": 0.55,
+          "samplesMs": [
+            0.29,
+            0.3,
+            0.31,
+            0.31,
+            0.31,
+            0.32,
+            0.33,
+            0.33,
+            0.34,
+            0.35,
+            0.39,
+            0.41,
+            0.48,
+            0.52,
+            1.31
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 24.9,
+          "p95Ms": 33.8,
+          "minMs": 23.3,
+          "runs": 15,
+          "meanMs": 25.37,
+          "stddevMs": 2.69,
+          "ci95LowMs": 24,
+          "ci95HighMs": 26.73,
+          "samplesMs": [
+            23.28,
+            23.3,
+            23.34,
+            23.41,
+            23.81,
+            23.87,
+            24.14,
+            24.89,
+            25.38,
+            25.53,
+            25.64,
+            26.04,
+            26.26,
+            27.79,
+            33.81
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 24.7,
+          "p95Ms": 30.5,
+          "minMs": 23.9,
+          "runs": 15,
+          "meanMs": 25.26,
+          "stddevMs": 1.63,
+          "ci95LowMs": 24.44,
+          "ci95HighMs": 26.09,
+          "samplesMs": [
+            23.92,
+            24.33,
+            24.34,
+            24.42,
+            24.62,
+            24.63,
+            24.64,
+            24.65,
+            24.73,
+            24.87,
+            24.95,
+            25.09,
+            26.61,
+            26.63,
+            30.47
+          ]
+        },
+        "mysql": {
+          "medianMs": 7822,
+          "p95Ms": 7822,
+          "minMs": 7822,
+          "runs": 1,
+          "meanMs": 7822,
+          "stddevMs": 0,
+          "ci95LowMs": 7822,
+          "ci95HighMs": 7822,
+          "samplesMs": [
+            7822
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 561,
+          "cpuAvgPct": 561,
+          "memPeakMb": 331
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 561,
+          "cpuAvgPct": 561,
+          "memPeakMb": 331
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 0, ascending: true, nulls_first: true, value_kind: Ordinary, collation: None }, BoundOrderKey { index: 1, ascending: true, nulls_first: true, value_kind: Ordinary, collation: None }] top_k=None trim=0\n  Project outputs=[yr, mo, cnt, revenue]\n    HashAggregate groups=2 aggregates=2\n      Scan table=benchmark_db.orders rows=Some(20000000) columns=[6, 9] predicates=2 limit=None actual_segments=199/199 actual_blocks=2798/2824 decoded_blocks=2798 decompressed_bytes=80036374 decoded_values=23999983\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=16.9ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=2 total=16.8ms self=0.0ms first=16.8ms build=0.2ms batches=1 rows=12 peak_reserved=0.0MiB\n  Project columns=4 total=16.8ms self=0.0ms first=16.8ms build=0.2ms batches=1 rows=12 peak_reserved=0.0MiB\n    HashAggregate keys=2 aggregates=2 total=16.8ms self=0.6ms first=16.8ms build=0.2ms batches=1 rows=12 peak_reserved=0.0MiB\n      Scan benchmark_db.orders predicates=2 total=16.2ms self=16.2ms first=5.2ms build=0.2ms batches=200 rows=3999983 peak_reserved=13.9MiB\n"
+    },
+    {
+      "name": "Q6: Top 10 spenders",
+      "mysqlMs": 1030487.9,
+      "pintailMs": 0.5,
+      "clickhouseMs": 57,
+      "clickhouseFinalMs": 57.8,
+      "speedup": 2060975.8,
+      "speedupVsClickhouse": 115.6,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.5,
+          "p95Ms": 0.9,
+          "minMs": 0.5,
+          "runs": 15,
+          "meanMs": 0.59,
+          "stddevMs": 0.11,
+          "ci95LowMs": 0.53,
+          "ci95HighMs": 0.64,
+          "samplesMs": [
+            0.5,
+            0.51,
+            0.51,
+            0.52,
+            0.53,
+            0.54,
+            0.54,
+            0.54,
+            0.55,
+            0.58,
+            0.61,
+            0.62,
+            0.62,
+            0.73,
+            0.9
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.3,
+          "p95Ms": 0.5,
+          "minMs": 0.2,
+          "runs": 15,
+          "meanMs": 0.34,
+          "stddevMs": 0.1,
+          "ci95LowMs": 0.29,
+          "ci95HighMs": 0.39,
+          "samplesMs": [
+            0.21,
+            0.24,
+            0.24,
+            0.28,
+            0.28,
+            0.29,
+            0.29,
+            0.32,
+            0.32,
+            0.33,
+            0.4,
+            0.44,
+            0.46,
+            0.48,
+            0.53
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 57,
+          "p95Ms": 73.9,
+          "minMs": 56.2,
+          "runs": 15,
+          "meanMs": 58.97,
+          "stddevMs": 4.54,
+          "ci95LowMs": 56.67,
+          "ci95HighMs": 61.26,
+          "samplesMs": [
+            56.21,
+            56.55,
+            56.65,
+            56.65,
+            56.68,
+            56.7,
+            56.72,
+            57,
+            57.15,
+            57.52,
+            58.93,
+            60.71,
+            61.56,
+            61.58,
+            73.9
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 57.8,
+          "p95Ms": 61.4,
+          "minMs": 54.9,
+          "runs": 15,
+          "meanMs": 57.98,
+          "stddevMs": 1.9,
+          "ci95LowMs": 57.02,
+          "ci95HighMs": 58.95,
+          "samplesMs": [
+            54.93,
+            55.94,
+            56.38,
+            56.54,
+            56.8,
+            56.91,
+            57.66,
+            57.77,
+            58.01,
+            58.24,
+            58.27,
+            59.41,
+            60.26,
+            61.21,
+            61.44
+          ]
+        },
+        "mysql": {
+          "medianMs": 1030487.9,
+          "p95Ms": 1030487.9,
+          "minMs": 1030487.9,
+          "runs": 1,
+          "meanMs": 1030487.9,
+          "stddevMs": 0,
+          "ci95LowMs": 1030487.9,
+          "ci95HighMs": 1030487.9,
+          "samplesMs": [
+            1030487.9
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 128,
+          "cpuAvgPct": 128,
+          "memPeakMb": 398
+        },
+        "clickhouse": {
+          "cpuPeakPct": 557,
+          "cpuAvgPct": 507,
+          "memPeakMb": 508
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 457,
+          "cpuAvgPct": 444,
+          "memPeakMb": 456
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Limit offset=0 count=10\n  Sort keys=[BoundOrderKey { index: 2, ascending: false, nulls_first: false, value_kind: Decimal, collation: None }, BoundOrderKey { index: 0, ascending: true, nulls_first: true, value_kind: Ordinary, collation: None }] top_k=Some(10) trim=0\n    Project outputs=[user_id, order_count, total_spent]\n      HashAggregate groups=1 aggregates=2\n        Scan table=benchmark_db.orders rows=Some(20000000) columns=[2, 6] predicates=0 limit=None actual_segments=198/198 actual_blocks=2796/2848 decoded_blocks=2796 decompressed_bytes=95036348 decoded_values=40000000\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=75.0ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nLimit offset=0 count=10 total=75.0ms self=0.0ms first=75.0ms build=0.3ms batches=1 rows=10 peak_reserved=9.2MiB\n  Sort keys=2 top_k=10 total=75.0ms self=2.4ms first=75.0ms build=0.3ms batches=1 rows=10 peak_reserved=9.2MiB\n    Project columns=3 total=72.6ms self=6.2ms first=69.1ms build=0.3ms batches=2 rows=100000 peak_reserved=18.7MiB\n      HashAggregate keys=1 aggregates=2 total=66.5ms self=36.9ms first=64.9ms build=0.3ms batches=2 rows=100000 peak_reserved=18.7MiB\n        Scan benchmark_db.orders predicates=0 total=29.5ms self=29.5ms first=21.5ms build=0.3ms batches=200 rows=20000000 peak_reserved=89.2MiB (packed-key fold declined: one dense integer key is the range fold's; folded in place: each worker decoded a slice and folded it; decompressed=95036348B values=40000000 c2=42518174B/20000000 c6=52518174B/20000000)\n"
+    },
+    {
+      "name": "Q7: Regional analytics",
+      "mysqlMs": 59538.8,
+      "pintailMs": 0.8,
+      "clickhouseMs": 48.6,
+      "clickhouseFinalMs": 55.4,
+      "speedup": 74423.5,
+      "speedupVsClickhouse": 69.25,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.8,
+          "p95Ms": 1.7,
+          "minMs": 0.6,
+          "runs": 15,
+          "meanMs": 0.83,
+          "stddevMs": 0.28,
+          "ci95LowMs": 0.69,
+          "ci95HighMs": 0.97,
+          "samplesMs": [
+            0.62,
+            0.62,
+            0.65,
+            0.66,
+            0.67,
+            0.68,
+            0.75,
+            0.77,
+            0.78,
+            0.81,
+            0.82,
+            0.83,
+            0.94,
+            1.1,
+            1.73
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.3,
+          "p95Ms": 0.6,
+          "minMs": 0.3,
+          "runs": 15,
+          "meanMs": 0.38,
+          "stddevMs": 0.1,
+          "ci95LowMs": 0.33,
+          "ci95HighMs": 0.43,
+          "samplesMs": [
+            0.29,
+            0.3,
+            0.31,
+            0.31,
+            0.31,
+            0.31,
+            0.32,
+            0.35,
+            0.35,
+            0.36,
+            0.39,
+            0.39,
+            0.53,
+            0.55,
+            0.59
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 48.6,
+          "p95Ms": 70.1,
+          "minMs": 45.3,
+          "runs": 15,
+          "meanMs": 50.71,
+          "stddevMs": 6.38,
+          "ci95LowMs": 47.48,
+          "ci95HighMs": 53.94,
+          "samplesMs": [
+            45.34,
+            46.13,
+            46.34,
+            46.52,
+            46.58,
+            46.79,
+            47.83,
+            48.64,
+            48.81,
+            50.43,
+            52.78,
+            53.17,
+            55.36,
+            55.78,
+            70.14
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 55.4,
+          "p95Ms": 62.3,
+          "minMs": 53.3,
+          "runs": 15,
+          "meanMs": 55.74,
+          "stddevMs": 2.25,
+          "ci95LowMs": 54.6,
+          "ci95HighMs": 56.88,
+          "samplesMs": [
+            53.27,
+            53.33,
+            54.11,
+            54.23,
+            54.99,
+            54.99,
+            55.25,
+            55.4,
+            55.45,
+            55.54,
+            55.73,
+            55.82,
+            57.13,
+            58.51,
+            62.29
+          ]
+        },
+        "mysql": {
+          "medianMs": 59538.8,
+          "p95Ms": 59538.8,
+          "minMs": 59538.8,
+          "runs": 1,
+          "meanMs": 59538.8,
+          "stddevMs": 0,
+          "ci95LowMs": 59538.8,
+          "ci95HighMs": 59538.8,
+          "samplesMs": [
+            59538.8
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 557,
+          "cpuAvgPct": 539,
+          "memPeakMb": 508
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 552,
+          "cpuAvgPct": 537,
+          "memPeakMb": 465
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 2, ascending: false, nulls_first: false, value_kind: Decimal, collation: None }] top_k=None trim=0\n  Project outputs=[region, cnt, total, avg_amt, min_amt, max_amt, unique_users]\n    HashAggregate groups=1 aggregates=6\n      Scan table=benchmark_db.orders rows=Some(20000000) columns=[2, 6, 8, 9] predicates=1 limit=None actual_segments=198/198 actual_blocks=5592/5696 decoded_blocks=5592 decompressed_bytes=142687332 decoded_values=43999898\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=28.6ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=1 total=28.6ms self=0.0ms first=28.6ms build=0.2ms batches=1 rows=8 peak_reserved=2.8MiB\n  Project columns=7 total=28.6ms self=0.0ms first=28.6ms build=0.2ms batches=1 rows=8 peak_reserved=2.8MiB\n    HashAggregate keys=1 aggregates=6 total=28.6ms self=1.9ms first=28.6ms build=0.2ms batches=1 rows=8 peak_reserved=2.8MiB\n      Scan benchmark_db.orders predicates=1 total=26.7ms self=26.7ms first=4.6ms build=0.2ms batches=200 rows=7999966 peak_reserved=54.4MiB (packed-key fold declined: one key column has its own fold)\n"
+    },
+    {
+      "name": "Q8: Join users + orders",
+      "mysqlMs": 1003734.2,
+      "pintailMs": 0.6,
+      "clickhouseMs": 98.7,
+      "clickhouseFinalMs": 108.8,
+      "speedup": 1672890.3333333333,
+      "speedupVsClickhouse": 181.33333333333334,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.6,
+          "p95Ms": 1.2,
+          "minMs": 0.5,
+          "runs": 15,
+          "meanMs": 0.7,
+          "stddevMs": 0.19,
+          "ci95LowMs": 0.6,
+          "ci95HighMs": 0.79,
+          "samplesMs": [
+            0.55,
+            0.56,
+            0.57,
+            0.57,
+            0.58,
+            0.59,
+            0.6,
+            0.61,
+            0.67,
+            0.69,
+            0.73,
+            0.74,
+            0.8,
+            1.04,
+            1.18
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.3,
+          "p95Ms": 0.3,
+          "minMs": 0.2,
+          "runs": 15,
+          "meanMs": 0.26,
+          "stddevMs": 0.03,
+          "ci95LowMs": 0.25,
+          "ci95HighMs": 0.27,
+          "samplesMs": [
+            0.24,
+            0.24,
+            0.24,
+            0.24,
+            0.25,
+            0.25,
+            0.25,
+            0.26,
+            0.26,
+            0.26,
+            0.26,
+            0.27,
+            0.28,
+            0.28,
+            0.34
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 98.7,
+          "p95Ms": 109,
+          "minMs": 94.4,
+          "runs": 15,
+          "meanMs": 100.19,
+          "stddevMs": 4.27,
+          "ci95LowMs": 98.03,
+          "ci95HighMs": 102.35,
+          "samplesMs": [
+            94.43,
+            94.86,
+            97.05,
+            97.43,
+            97.53,
+            97.68,
+            98.22,
+            98.72,
+            99.53,
+            101.74,
+            101.8,
+            103.13,
+            105.42,
+            106.31,
+            109.03
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 108.8,
+          "p95Ms": 119.9,
+          "minMs": 99.1,
+          "runs": 15,
+          "meanMs": 108.91,
+          "stddevMs": 5.44,
+          "ci95LowMs": 106.16,
+          "ci95HighMs": 111.67,
+          "samplesMs": [
+            99.05,
+            100.33,
+            103.92,
+            105.48,
+            106.03,
+            107.84,
+            108.08,
+            108.77,
+            111.41,
+            111.83,
+            112.29,
+            112.71,
+            112.72,
+            113.33,
+            119.93
+          ]
+        },
+        "mysql": {
+          "medianMs": 1003734.2,
+          "p95Ms": 1003734.2,
+          "minMs": 1003734.2,
+          "runs": 1,
+          "meanMs": 1003734.2,
+          "stddevMs": 0,
+          "ci95LowMs": 1003734.2,
+          "ci95HighMs": 1003734.2,
+          "samplesMs": [
+            1003734.2
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 565,
+          "cpuAvgPct": 562,
+          "memPeakMb": 530
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 552,
+          "cpuAvgPct": 545,
+          "memPeakMb": 482
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 2, ascending: false, nulls_first: false, value_kind: Decimal, collation: None }] top_k=None trim=0\n  Project outputs=[region, cnt, total]\n    HashAggregate groups=1 aggregates=2\n      HashJoin kind=inner\n        Scan table=benchmark_db.orders rows=Some(20000000) columns=[2, 6] predicates=0 limit=None actual_segments=198/198 actual_blocks=2796/2848 decoded_blocks=2796 decompressed_bytes=95036348 decoded_values=40000000\n        Scan table=benchmark_db.users rows=Some(100000) columns=[1, 4] predicates=0 limit=None actual_segments=1/1 actual_blocks=14/14 decoded_blocks=14 decompressed_bytes=113256 decoded_values=200000\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=18.3ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=1 total=18.2ms self=0.0ms first=18.2ms build=0.6ms batches=1 rows=8 peak_reserved=0.0MiB\n  Project columns=3 total=18.2ms self=0.2ms first=18.2ms build=0.6ms batches=1 rows=8 peak_reserved=0.0MiB\n    HashAggregate keys=1 aggregates=2 total=18.0ms self=8.1ms first=18.0ms build=0.5ms batches=1 rows=8 peak_reserved=0.0MiB\n      HashJoin kind=Inner keys=1 residual=false total=0.4ms self=0.1ms build=0.4ms batches=0 rows=0 peak_reserved=0.0MiB (fused into the aggregate above; its inputs ran directly; column fold on 200 of 200 morsels, totals kept per worker)\n        Scan benchmark_db.orders predicates=0 total=9.3ms self=9.3ms first=0.2ms build=0.2ms batches=200 rows=20000000 peak_reserved=16.3MiB (folded in place: each worker decoded a slice and folded it; decompressed=95036348B values=40000000 c2=42518174B/20000000 c6=52518174B/20000000)\n        Scan benchmark_db.users predicates=0 total=0.5ms self=0.5ms first=0.5ms build=0.0ms batches=1 rows=100000 peak_reserved=3.5MiB (decompressed=113256B values=200000 c1=12591B/100000 c4=100665B/100000)\n"
+    }
+  ],
+  "novelQueries": [
+    {
+      "name": "N1: Filtered count, novel constant",
+      "mysqlMs": 739.6,
+      "pintailMs": 0.9,
+      "clickhouseMs": 28.5,
+      "clickhouseFinalMs": 27.6,
+      "speedup": 821.7777777777778,
+      "speedupVsClickhouse": 30.666666666666668,
+      "coldOnly": true,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.9,
+          "p95Ms": 1.7,
+          "minMs": 0.7,
+          "runs": 5,
+          "meanMs": 1.04,
+          "stddevMs": 0.38,
+          "ci95LowMs": 0.7,
+          "ci95HighMs": 1.38,
+          "samplesMs": [
+            0.7,
+            0.9,
+            0.9,
+            1,
+            1.7
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 5.6,
+          "p95Ms": 6.3,
+          "minMs": 1.7,
+          "runs": 5,
+          "meanMs": 4.9,
+          "stddevMs": 1.83,
+          "ci95LowMs": 3.29,
+          "ci95HighMs": 6.51,
+          "samplesMs": [
+            1.7,
+            5.2,
+            5.6,
+            5.7,
+            6.3
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 28.5,
+          "p95Ms": 29.9,
+          "minMs": 27.8,
+          "runs": 5,
+          "meanMs": 28.92,
+          "stddevMs": 0.94,
+          "ci95LowMs": 28.1,
+          "ci95HighMs": 29.74,
+          "samplesMs": [
+            27.8,
+            28.5,
+            28.5,
+            29.9,
+            29.9
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 27.6,
+          "p95Ms": 30.9,
+          "minMs": 26.6,
+          "runs": 5,
+          "meanMs": 28.06,
+          "stddevMs": 1.65,
+          "ci95LowMs": 26.61,
+          "ci95HighMs": 29.51,
+          "samplesMs": [
+            26.6,
+            27.4,
+            27.6,
+            27.8,
+            30.9
+          ]
+        },
+        "mysql": {
+          "medianMs": 739.6,
+          "p95Ms": 753.7,
+          "minMs": 675.4,
+          "runs": 5,
+          "meanMs": 720.8,
+          "stddevMs": 38.37,
+          "ci95LowMs": 687.16,
+          "ci95HighMs": 754.44,
+          "samplesMs": [
+            675.4,
+            683.2,
+            739.6,
+            752.1,
+            753.7
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Project outputs=[cnt]\n  HashAggregate groups=0 aggregates=1\n    Scan table=benchmark_db.orders rows=Some(20000000) columns=[1, 7] predicates=2 limit=None actual_segments=197/197 actual_blocks=2406/2872 decoded_blocks=2406 decompressed_bytes=51716088 decoded_values=39341952 value_skipped_blocks=194\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=9.8ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nProject columns=1 total=9.8ms self=0.0ms first=9.8ms build=0.2ms batches=1 rows=1 peak_reserved=0.0MiB\n  HashAggregate keys=0 aggregates=1 total=9.8ms self=0.0ms first=9.8ms build=0.2ms batches=1 rows=1 peak_reserved=0.0MiB\n    Scan benchmark_db.orders predicates=2 total=9.8ms self=9.8ms first=0.2ms build=0.2ms batches=200 rows=4000000 peak_reserved=0.2MiB\n"
+    },
+    {
+      "name": "N2: Group by region (novel group column)",
+      "mysqlMs": 15184.2,
+      "pintailMs": 14,
+      "clickhouseMs": 53.8,
+      "clickhouseFinalMs": 51.3,
+      "speedup": 1084.5857142857144,
+      "speedupVsClickhouse": 3.664285714285714,
+      "coldOnly": true,
+      "timings": {
+        "pintail": {
+          "medianMs": 14,
+          "p95Ms": 14.6,
+          "minMs": 1.9,
+          "runs": 5,
+          "meanMs": 11.74,
+          "stddevMs": 5.51,
+          "ci95LowMs": 6.91,
+          "ci95HighMs": 16.57,
+          "samplesMs": [
+            1.9,
+            13.8,
+            14,
+            14.4,
+            14.6
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.8,
+          "p95Ms": 1.6,
+          "minMs": 0.5,
+          "runs": 5,
+          "meanMs": 0.88,
+          "stddevMs": 0.45,
+          "ci95LowMs": 0.48,
+          "ci95HighMs": 1.28,
+          "samplesMs": [
+            0.5,
+            0.5,
+            0.8,
+            1,
+            1.6
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 53.8,
+          "p95Ms": 57.2,
+          "minMs": 50.6,
+          "runs": 5,
+          "meanMs": 53.6,
+          "stddevMs": 2.45,
+          "ci95LowMs": 51.46,
+          "ci95HighMs": 55.74,
+          "samplesMs": [
+            50.6,
+            52.3,
+            53.8,
+            54.1,
+            57.2
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 51.3,
+          "p95Ms": 53.1,
+          "minMs": 50.7,
+          "runs": 5,
+          "meanMs": 51.62,
+          "stddevMs": 0.99,
+          "ci95LowMs": 50.76,
+          "ci95HighMs": 52.48,
+          "samplesMs": [
+            50.7,
+            50.9,
+            51.3,
+            52.1,
+            53.1
+          ]
+        },
+        "mysql": {
+          "medianMs": 15184.2,
+          "p95Ms": 16108.4,
+          "minMs": 14625.4,
+          "runs": 5,
+          "meanMs": 15232.66,
+          "stddevMs": 623.04,
+          "ci95LowMs": 14686.54,
+          "ci95HighMs": 15778.78,
+          "samplesMs": [
+            14625.4,
+            14680.8,
+            15184.2,
+            15564.5,
+            16108.4
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 565,
+          "cpuAvgPct": 565,
+          "memPeakMb": 540
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 565,
+          "cpuAvgPct": 565,
+          "memPeakMb": 540
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 1, ascending: false, nulls_first: false, value_kind: Ordinary, collation: None }] top_k=None trim=0\n  Project outputs=[region, cnt, avg_amt]\n    HashAggregate groups=1 aggregates=2\n      Scan table=benchmark_db.orders rows=Some(20000000) columns=[1, 6, 8] predicates=1 limit=None actual_segments=197/197 actual_blocks=4191/4308 decoded_blocks=4191 decompressed_bytes=104659037 decoded_values=60000000\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=14.6ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=1 total=14.6ms self=0.0ms first=14.6ms build=0.2ms batches=1 rows=8 peak_reserved=0.0MiB\n  Project columns=3 total=14.6ms self=0.0ms first=14.6ms build=0.1ms batches=1 rows=8 peak_reserved=0.0MiB\n    HashAggregate keys=1 aggregates=2 total=14.6ms self=0.7ms first=14.6ms build=0.1ms batches=1 rows=8 peak_reserved=0.0MiB\n      Scan benchmark_db.orders predicates=1 total=13.9ms self=13.9ms first=5.0ms build=0.1ms batches=200 rows=20000000 peak_reserved=77.6MiB (packed-key fold declined: one key column has its own fold)\n"
+    },
+    {
+      "name": "N3: Monthly revenue, novel year",
+      "mysqlMs": 11272.3,
+      "pintailMs": 8,
+      "clickhouseMs": 24.4,
+      "clickhouseFinalMs": 24.5,
+      "speedup": 1409.0375,
+      "speedupVsClickhouse": 3.0625,
+      "coldOnly": true,
+      "timings": {
+        "pintail": {
+          "medianMs": 8,
+          "p95Ms": 9.8,
+          "minMs": 2.2,
+          "runs": 5,
+          "meanMs": 7.2,
+          "stddevMs": 2.9,
+          "ci95LowMs": 4.66,
+          "ci95HighMs": 9.74,
+          "samplesMs": [
+            2.2,
+            7.9,
+            8,
+            8.1,
+            9.8
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 8.3,
+          "p95Ms": 8.6,
+          "minMs": 7.5,
+          "runs": 5,
+          "meanMs": 8.08,
+          "stddevMs": 0.54,
+          "ci95LowMs": 7.61,
+          "ci95HighMs": 8.55,
+          "samplesMs": [
+            7.5,
+            7.5,
+            8.3,
+            8.5,
+            8.6
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 24.4,
+          "p95Ms": 26.5,
+          "minMs": 23.8,
+          "runs": 5,
+          "meanMs": 24.98,
+          "stddevMs": 1.23,
+          "ci95LowMs": 23.9,
+          "ci95HighMs": 26.06,
+          "samplesMs": [
+            23.8,
+            24.1,
+            24.4,
+            26.1,
+            26.5
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 24.5,
+          "p95Ms": 26.3,
+          "minMs": 23.6,
+          "runs": 5,
+          "meanMs": 24.76,
+          "stddevMs": 1.16,
+          "ci95LowMs": 23.74,
+          "ci95HighMs": 25.78,
+          "samplesMs": [
+            23.6,
+            23.8,
+            24.5,
+            25.6,
+            26.3
+          ]
+        },
+        "mysql": {
+          "medianMs": 11272.3,
+          "p95Ms": 11804.9,
+          "minMs": 11055.3,
+          "runs": 5,
+          "meanMs": 11359.7,
+          "stddevMs": 315.63,
+          "ci95LowMs": 11083.04,
+          "ci95HighMs": 11636.36,
+          "samplesMs": [
+            11055.3,
+            11111,
+            11272.3,
+            11555,
+            11804.9
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 0, ascending: true, nulls_first: true, value_kind: Ordinary, collation: None }, BoundOrderKey { index: 1, ascending: true, nulls_first: true, value_kind: Ordinary, collation: None }] top_k=None trim=0\n  Project outputs=[yr, mo, cnt, revenue]\n    HashAggregate groups=2 aggregates=2\n      Scan table=benchmark_db.orders rows=Some(20000000) columns=[6, 9] predicates=2 limit=None actual_segments=197/197 actual_blocks=2794/2872 decoded_blocks=2794 decompressed_bytes=80036322 decoded_values=24010993\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=7.1ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=2 total=7.1ms self=0.0ms first=7.1ms build=0.2ms batches=1 rows=12 peak_reserved=0.0MiB\n  Project columns=4 total=7.1ms self=0.0ms first=7.1ms build=0.2ms batches=1 rows=12 peak_reserved=0.0MiB\n    HashAggregate keys=2 aggregates=2 total=7.1ms self=0.5ms first=7.1ms build=0.2ms batches=1 rows=12 peak_reserved=0.0MiB\n      Scan benchmark_db.orders predicates=2 total=6.6ms self=6.6ms first=1.4ms build=0.2ms batches=200 rows=4010993 peak_reserved=14.2MiB\n"
+    },
+    {
+      "name": "N4: Regional analytics, novel range",
+      "mysqlMs": 64981.6,
+      "pintailMs": 28.4,
+      "clickhouseMs": 50.4,
+      "clickhouseFinalMs": 50.3,
+      "speedup": 2288.084507042254,
+      "speedupVsClickhouse": 1.7711267605633803,
+      "coldOnly": true,
+      "timings": {
+        "pintail": {
+          "medianMs": 28.4,
+          "p95Ms": 33.6,
+          "minMs": 1.7,
+          "runs": 5,
+          "meanMs": 24.8,
+          "stddevMs": 13.22,
+          "ci95LowMs": 13.22,
+          "ci95HighMs": 36.38,
+          "samplesMs": [
+            1.7,
+            27.2,
+            28.4,
+            33.1,
+            33.6
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.7,
+          "p95Ms": 1.2,
+          "minMs": 0.6,
+          "runs": 5,
+          "meanMs": 0.82,
+          "stddevMs": 0.27,
+          "ci95LowMs": 0.58,
+          "ci95HighMs": 1.06,
+          "samplesMs": [
+            0.6,
+            0.6,
+            0.7,
+            1,
+            1.2
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 50.4,
+          "p95Ms": 54.8,
+          "minMs": 47.2,
+          "runs": 5,
+          "meanMs": 50.3,
+          "stddevMs": 2.9,
+          "ci95LowMs": 47.76,
+          "ci95HighMs": 52.84,
+          "samplesMs": [
+            47.2,
+            48.4,
+            50.4,
+            50.7,
+            54.8
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 50.3,
+          "p95Ms": 61.4,
+          "minMs": 48.3,
+          "runs": 5,
+          "meanMs": 52.46,
+          "stddevMs": 5.23,
+          "ci95LowMs": 47.87,
+          "ci95HighMs": 57.05,
+          "samplesMs": [
+            48.3,
+            49.7,
+            50.3,
+            52.6,
+            61.4
+          ]
+        },
+        "mysql": {
+          "medianMs": 64981.6,
+          "p95Ms": 75534.4,
+          "minMs": 60587.6,
+          "runs": 5,
+          "meanMs": 66976.68,
+          "stddevMs": 6120.51,
+          "ci95LowMs": 61611.81,
+          "ci95HighMs": 72341.55,
+          "samplesMs": [
+            60587.6,
+            62902.9,
+            64981.6,
+            70876.9,
+            75534.4
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 75,
+          "cpuAvgPct": 75,
+          "memPeakMb": 416
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 472,
+          "cpuAvgPct": 472,
+          "memPeakMb": 462
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 2, ascending: false, nulls_first: false, value_kind: Decimal, collation: None }] top_k=None trim=0\n  Project outputs=[region, cnt, total, avg_amt, min_amt, max_amt, unique_users]\n    HashAggregate groups=1 aggregates=6\n      Scan table=benchmark_db.orders rows=Some(20000000) columns=[2, 6, 8, 9] predicates=1 limit=None actual_segments=197/197 actual_blocks=5588/5744 decoded_blocks=5588 decompressed_bytes=142687198 decoded_values=44033030\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=27.0ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=1 total=27.0ms self=0.0ms first=27.0ms build=0.2ms batches=1 rows=8 peak_reserved=2.8MiB\n  Project columns=7 total=27.0ms self=0.0ms first=27.0ms build=0.2ms batches=1 rows=8 peak_reserved=2.8MiB\n    HashAggregate keys=1 aggregates=6 total=26.9ms self=1.5ms first=26.9ms build=0.2ms batches=1 rows=8 peak_reserved=2.8MiB\n      Scan benchmark_db.orders predicates=1 total=25.4ms self=25.4ms first=3.5ms build=0.2ms batches=200 rows=8011010 peak_reserved=54.7MiB (packed-key fold declined: one key column has its own fold)\n"
+    }
+  ],
+  "engineQueries": [
+    {
+      "name": "Q1: Full table count",
+      "mysqlMs": 1083.6,
+      "pintailMs": 0.6,
+      "clickhouseMs": 0.8,
+      "clickhouseFinalMs": 4,
+      "speedup": 1806,
+      "speedupVsClickhouse": 6.666666666666667,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 0.6,
+          "p95Ms": 1.7,
+          "minMs": 0.5,
+          "runs": 15,
+          "meanMs": 0.68,
+          "stddevMs": 0.31,
+          "ci95LowMs": 0.53,
+          "ci95HighMs": 0.83,
+          "samplesMs": [
+            0.51,
+            0.52,
+            0.52,
+            0.53,
+            0.55,
+            0.56,
+            0.57,
+            0.62,
+            0.63,
+            0.65,
+            0.65,
+            0.65,
+            0.68,
+            0.84,
+            1.74
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 0.3,
+          "p95Ms": 0.5,
+          "minMs": 0.2,
+          "runs": 15,
+          "meanMs": 0.32,
+          "stddevMs": 0.08,
+          "ci95LowMs": 0.28,
+          "ci95HighMs": 0.36,
+          "samplesMs": [
+            0.23,
+            0.23,
+            0.26,
+            0.29,
+            0.29,
+            0.29,
+            0.3,
+            0.3,
+            0.31,
+            0.31,
+            0.33,
+            0.34,
+            0.36,
+            0.43,
+            0.55
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 0.8,
+          "p95Ms": 1.5,
+          "minMs": 0.7,
+          "runs": 15,
+          "meanMs": 0.86,
+          "stddevMs": 0.21,
+          "ci95LowMs": 0.75,
+          "ci95HighMs": 0.96,
+          "samplesMs": [
+            0.69,
+            0.71,
+            0.72,
+            0.77,
+            0.78,
+            0.78,
+            0.78,
+            0.78,
+            0.79,
+            0.79,
+            0.82,
+            0.83,
+            0.97,
+            1.09,
+            1.53
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 4,
+          "p95Ms": 4.7,
+          "minMs": 3.6,
+          "runs": 15,
+          "meanMs": 4.11,
+          "stddevMs": 0.32,
+          "ci95LowMs": 3.95,
+          "ci95HighMs": 4.28,
+          "samplesMs": [
+            3.64,
+            3.85,
+            3.86,
+            3.92,
+            3.93,
+            3.94,
+            3.97,
+            4,
+            4.01,
+            4.11,
+            4.14,
+            4.4,
+            4.47,
+            4.7,
+            4.75
+          ]
+        },
+        "mysql": {
+          "medianMs": 1083.6,
+          "p95Ms": 1083.6,
+          "minMs": 1083.6,
+          "runs": 1,
+          "meanMs": 1083.6,
+          "stddevMs": 0,
+          "ci95LowMs": 1083.6,
+          "ci95HighMs": 1083.6,
+          "samplesMs": [
+            1083.6
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 407,
+          "cpuAvgPct": 407,
+          "memPeakMb": 428
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Project outputs=[cnt]\n  HashAggregate groups=0 aggregates=1\n    Scan table=benchmark_db.orders rows=Some(20000000) columns=[] predicates=0 limit=None actual_segments=197/197 actual_blocks=0/0 decoded_blocks=0\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=0.4ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nProject columns=1 total=0.4ms self=0.0ms first=0.4ms build=0.3ms batches=1 rows=1 peak_reserved=0.0MiB\n  HashAggregate keys=0 aggregates=1 total=0.4ms self=0.1ms first=0.4ms build=0.3ms batches=1 rows=1 peak_reserved=0.0MiB\n    Scan benchmark_db.orders predicates=0 total=0.3ms self=0.3ms build=0.3ms batches=0 rows=0 peak_reserved=0.0MiB\n"
+    },
+    {
+      "name": "Q2: Filtered count",
+      "mysqlMs": 569.3,
+      "pintailMs": 2.4,
+      "clickhouseMs": 11,
+      "clickhouseFinalMs": 10.3,
+      "speedup": 237.20833333333331,
+      "speedupVsClickhouse": 4.291666666666667,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 2.4,
+          "p95Ms": 4.8,
+          "minMs": 2.2,
+          "runs": 15,
+          "meanMs": 2.68,
+          "stddevMs": 0.73,
+          "ci95LowMs": 2.31,
+          "ci95HighMs": 3.05,
+          "samplesMs": [
+            2.2,
+            2.21,
+            2.32,
+            2.34,
+            2.35,
+            2.35,
+            2.35,
+            2.38,
+            2.46,
+            2.47,
+            2.56,
+            2.59,
+            2.75,
+            4.09,
+            4.75
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 1.8,
+          "p95Ms": 4.4,
+          "minMs": 1.6,
+          "runs": 15,
+          "meanMs": 1.99,
+          "stddevMs": 0.72,
+          "ci95LowMs": 1.63,
+          "ci95HighMs": 2.36,
+          "samplesMs": [
+            1.57,
+            1.58,
+            1.59,
+            1.59,
+            1.69,
+            1.72,
+            1.74,
+            1.78,
+            1.79,
+            1.82,
+            1.9,
+            2.1,
+            2.14,
+            2.47,
+            4.42
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 11,
+          "p95Ms": 12.9,
+          "minMs": 10,
+          "runs": 15,
+          "meanMs": 11.2,
+          "stddevMs": 0.82,
+          "ci95LowMs": 10.79,
+          "ci95HighMs": 11.62,
+          "samplesMs": [
+            10.04,
+            10.2,
+            10.4,
+            10.54,
+            10.58,
+            10.91,
+            10.96,
+            11,
+            11.24,
+            11.56,
+            11.77,
+            11.8,
+            11.95,
+            12.2,
+            12.92
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 10.3,
+          "p95Ms": 11.1,
+          "minMs": 9.5,
+          "runs": 15,
+          "meanMs": 10.29,
+          "stddevMs": 0.58,
+          "ci95LowMs": 9.99,
+          "ci95HighMs": 10.58,
+          "samplesMs": [
+            9.48,
+            9.61,
+            9.63,
+            9.74,
+            9.8,
+            9.84,
+            10.02,
+            10.29,
+            10.53,
+            10.71,
+            10.78,
+            10.86,
+            10.94,
+            11,
+            11.06
+          ]
+        },
+        "mysql": {
+          "medianMs": 569.3,
+          "p95Ms": 569.3,
+          "minMs": 569.3,
+          "runs": 1,
+          "meanMs": 569.3,
+          "stddevMs": 0,
+          "ci95LowMs": 569.3,
+          "ci95HighMs": 569.3,
+          "samplesMs": [
+            569.3
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Project outputs=[cnt]\n  HashAggregate groups=0 aggregates=1\n    Scan table=benchmark_db.orders rows=Some(20000000) columns=[7] predicates=1 limit=None actual_segments=197/197 actual_blocks=1203/1436 decoded_blocks=1203 decompressed_bytes=19751577 decoded_values=19670976 value_skipped_blocks=194\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=70.0ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nProject columns=1 total=70.0ms self=0.0ms first=70.0ms build=0.6ms batches=1 rows=1 peak_reserved=0.0MiB\n  HashAggregate keys=0 aggregates=1 total=69.9ms self=0.0ms first=69.9ms build=0.6ms batches=1 rows=1 peak_reserved=0.0MiB\n    Scan benchmark_db.orders predicates=1 total=69.9ms self=69.9ms first=0.6ms build=0.6ms batches=200 rows=4000000 peak_reserved=0.0MiB\n"
+    },
+    {
+      "name": "Q3: Group by status",
+      "mysqlMs": 56640.8,
+      "pintailMs": 8.3,
+      "clickhouseMs": 38.9,
+      "clickhouseFinalMs": 39.5,
+      "speedup": 6824.192771084337,
+      "speedupVsClickhouse": 4.759036144578313,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 8.3,
+          "p95Ms": 8.7,
+          "minMs": 7.8,
+          "runs": 15,
+          "meanMs": 8.25,
+          "stddevMs": 0.26,
+          "ci95LowMs": 8.12,
+          "ci95HighMs": 8.38,
+          "samplesMs": [
+            7.84,
+            7.97,
+            7.99,
+            8.01,
+            8.02,
+            8.06,
+            8.15,
+            8.25,
+            8.4,
+            8.41,
+            8.43,
+            8.44,
+            8.45,
+            8.57,
+            8.7
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 7.7,
+          "p95Ms": 8.4,
+          "minMs": 7.1,
+          "runs": 15,
+          "meanMs": 7.65,
+          "stddevMs": 0.42,
+          "ci95LowMs": 7.44,
+          "ci95HighMs": 7.86,
+          "samplesMs": [
+            7.13,
+            7.15,
+            7.23,
+            7.23,
+            7.28,
+            7.31,
+            7.53,
+            7.68,
+            7.75,
+            7.84,
+            7.92,
+            7.94,
+            8.15,
+            8.26,
+            8.38
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 38.9,
+          "p95Ms": 45.1,
+          "minMs": 36.6,
+          "runs": 15,
+          "meanMs": 39.14,
+          "stddevMs": 1.96,
+          "ci95LowMs": 38.14,
+          "ci95HighMs": 40.13,
+          "samplesMs": [
+            36.64,
+            37,
+            37.98,
+            38.16,
+            38.36,
+            38.48,
+            38.73,
+            38.95,
+            39.07,
+            39.15,
+            39.21,
+            39.3,
+            40.1,
+            40.78,
+            45.12
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 39.5,
+          "p95Ms": 41.8,
+          "minMs": 38.2,
+          "runs": 15,
+          "meanMs": 39.68,
+          "stddevMs": 1.11,
+          "ci95LowMs": 39.12,
+          "ci95HighMs": 40.24,
+          "samplesMs": [
+            38.22,
+            38.57,
+            38.64,
+            38.65,
+            38.82,
+            38.99,
+            39.29,
+            39.47,
+            39.84,
+            39.92,
+            40.14,
+            40.4,
+            40.84,
+            41.56,
+            41.82
+          ]
+        },
+        "mysql": {
+          "medianMs": 56640.8,
+          "p95Ms": 56640.8,
+          "minMs": 56640.8,
+          "runs": 1,
+          "meanMs": 56640.8,
+          "stddevMs": 0,
+          "ci95LowMs": 56640.8,
+          "ci95HighMs": 56640.8,
+          "samplesMs": [
+            56640.8
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 231,
+          "cpuAvgPct": 231,
+          "memPeakMb": 392
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 231,
+          "cpuAvgPct": 231,
+          "memPeakMb": 392
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 1, ascending: false, nulls_first: false, value_kind: Ordinary, collation: None }] top_k=None trim=0\n  Project outputs=[status, cnt, avg_amt]\n    HashAggregate groups=1 aggregates=2\n      Scan table=benchmark_db.orders rows=Some(20000000) columns=[6, 7] predicates=0 limit=None actual_segments=197/197 actual_blocks=2794/2872 decoded_blocks=2794 decompressed_bytes=72611760 decoded_values=40000000\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=11.8ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=1 total=11.8ms self=0.0ms first=11.8ms build=0.2ms batches=1 rows=5 peak_reserved=0.0MiB\n  Project columns=3 total=11.8ms self=0.0ms first=11.8ms build=0.2ms batches=1 rows=5 peak_reserved=0.0MiB\n    HashAggregate keys=1 aggregates=2 total=11.8ms self=0.7ms first=11.8ms build=0.2ms batches=1 rows=5 peak_reserved=0.0MiB\n      Scan benchmark_db.orders predicates=0 total=11.1ms self=11.1ms first=4.3ms build=0.2ms batches=200 rows=20000000 peak_reserved=47.2MiB (packed-key fold declined: one key column has its own fold; folded in place: each worker decoded a slice and folded it; decompressed=72611760B values=40000000 c6=52518161B/20000000 c7=20093599B/20000000)\n"
+    },
+    {
+      "name": "Q4: Region × status breakdown",
+      "mysqlMs": 15859.5,
+      "pintailMs": 11.1,
+      "clickhouseMs": 66.7,
+      "clickhouseFinalMs": 68.8,
+      "speedup": 1428.7837837837837,
+      "speedupVsClickhouse": 6.198198198198198,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 11.1,
+          "p95Ms": 14.6,
+          "minMs": 10.6,
+          "runs": 15,
+          "meanMs": 11.4,
+          "stddevMs": 0.95,
+          "ci95LowMs": 10.92,
+          "ci95HighMs": 11.88,
+          "samplesMs": [
+            10.59,
+            10.71,
+            10.9,
+            10.95,
+            11,
+            11.05,
+            11.06,
+            11.08,
+            11.17,
+            11.19,
+            11.47,
+            11.67,
+            11.77,
+            11.83,
+            14.57
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 16.9,
+          "p95Ms": 26.9,
+          "minMs": 11.1,
+          "runs": 15,
+          "meanMs": 17.47,
+          "stddevMs": 5.1,
+          "ci95LowMs": 14.89,
+          "ci95HighMs": 20.05,
+          "samplesMs": [
+            11.06,
+            11.29,
+            11.85,
+            12.26,
+            14.24,
+            14.33,
+            15.13,
+            16.94,
+            18.28,
+            20.12,
+            20.37,
+            22.24,
+            23.36,
+            23.7,
+            26.86
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 66.7,
+          "p95Ms": 72.1,
+          "minMs": 65.3,
+          "runs": 15,
+          "meanMs": 67.35,
+          "stddevMs": 1.84,
+          "ci95LowMs": 66.42,
+          "ci95HighMs": 68.28,
+          "samplesMs": [
+            65.33,
+            65.75,
+            65.86,
+            65.9,
+            66.2,
+            66.57,
+            66.63,
+            66.74,
+            66.87,
+            67.03,
+            68.18,
+            68.44,
+            68.62,
+            69.99,
+            72.14
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 68.8,
+          "p95Ms": 73.6,
+          "minMs": 64.6,
+          "runs": 15,
+          "meanMs": 68.93,
+          "stddevMs": 2.42,
+          "ci95LowMs": 67.71,
+          "ci95HighMs": 70.16,
+          "samplesMs": [
+            64.64,
+            66.28,
+            66.45,
+            67.13,
+            67.98,
+            68.4,
+            68.56,
+            68.8,
+            69,
+            69.39,
+            69.77,
+            69.85,
+            70.95,
+            73.18,
+            73.6
+          ]
+        },
+        "mysql": {
+          "medianMs": 15859.5,
+          "p95Ms": 15859.5,
+          "minMs": 15859.5,
+          "runs": 1,
+          "meanMs": 15859.5,
+          "stddevMs": 0,
+          "ci95LowMs": 15859.5,
+          "ci95HighMs": 15859.5,
+          "samplesMs": [
+            15859.5
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 483,
+          "cpuAvgPct": 483,
+          "memPeakMb": 390
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 553,
+          "cpuAvgPct": 482,
+          "memPeakMb": 408
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Limit offset=0 count=20\n  Sort keys=[BoundOrderKey { index: 3, ascending: false, nulls_first: false, value_kind: Decimal, collation: None }, BoundOrderKey { index: 0, ascending: true, nulls_first: true, value_kind: Ordinary, collation: Some(\"utf8mb4_0900_ai_ci\") }, BoundOrderKey { index: 1, ascending: true, nulls_first: true, value_kind: Ordinary, collation: Some(\"utf8mb4_0900_ai_ci\") }] top_k=Some(20) trim=0\n    Project outputs=[region, status, cnt, total]\n      HashAggregate groups=2 aggregates=2\n        Scan table=benchmark_db.orders rows=Some(20000000) columns=[6, 7, 8] predicates=0 limit=None actual_segments=197/197 actual_blocks=4191/4308 decoded_blocks=4191 decompressed_bytes=92744475 decoded_values=60000000\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=11.6ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nLimit offset=0 count=20 total=11.5ms self=0.0ms first=11.5ms build=0.2ms batches=1 rows=20 peak_reserved=0.0MiB\n  Sort keys=3 top_k=20 total=11.5ms self=0.0ms first=11.5ms build=0.2ms batches=1 rows=20 peak_reserved=0.0MiB\n    Project columns=4 total=11.5ms self=0.0ms first=11.5ms build=0.2ms batches=1 rows=40 peak_reserved=0.0MiB\n      HashAggregate keys=2 aggregates=2 total=11.5ms self=0.5ms first=11.5ms build=0.2ms batches=1 rows=40 peak_reserved=0.0MiB\n        Scan benchmark_db.orders predicates=0 total=10.9ms self=10.9ms first=2.4ms build=0.2ms batches=200 rows=20000000 peak_reserved=59.4MiB (folded in place: each worker decoded a slice and folded it; decompressed=92744475B values=60000000 c6=52518161B/20000000 c7=20093599B/20000000 c8=20132715B/20000000; packed-key fold: 0 groups resident in 0 bytes over 256 partitions, 40 groups in a dense table of 54 slots by text class, 20000000 rows folded by text class, 0 spill runs, 0 batches folded row by row)\n"
+    },
+    {
+      "name": "Q5: Monthly revenue (2023)",
+      "mysqlMs": 7822,
+      "pintailMs": 9,
+      "clickhouseMs": 26,
+      "clickhouseFinalMs": 25.5,
+      "speedup": 869.1111111111111,
+      "speedupVsClickhouse": 2.8333333333333335,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 9,
+          "p95Ms": 18.2,
+          "minMs": 7.9,
+          "runs": 15,
+          "meanMs": 10.7,
+          "stddevMs": 3.66,
+          "ci95LowMs": 8.85,
+          "ci95HighMs": 12.56,
+          "samplesMs": [
+            7.9,
+            8.28,
+            8.43,
+            8.57,
+            8.63,
+            8.79,
+            8.81,
+            8.96,
+            9.06,
+            9.09,
+            10.41,
+            10.78,
+            17.31,
+            17.37,
+            18.17
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 8,
+          "p95Ms": 23.1,
+          "minMs": 7.2,
+          "runs": 15,
+          "meanMs": 8.95,
+          "stddevMs": 3.92,
+          "ci95LowMs": 6.97,
+          "ci95HighMs": 10.94,
+          "samplesMs": [
+            7.24,
+            7.48,
+            7.57,
+            7.63,
+            7.65,
+            7.73,
+            7.94,
+            7.98,
+            8,
+            8.11,
+            8.35,
+            8.46,
+            8.5,
+            8.59,
+            23.05
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 26,
+          "p95Ms": 32.9,
+          "minMs": 22.9,
+          "runs": 15,
+          "meanMs": 26.26,
+          "stddevMs": 2.67,
+          "ci95LowMs": 24.91,
+          "ci95HighMs": 27.61,
+          "samplesMs": [
+            22.95,
+            23.69,
+            23.77,
+            24.1,
+            24.52,
+            24.72,
+            25.39,
+            25.98,
+            26.2,
+            26.47,
+            26.54,
+            28.45,
+            29.02,
+            29.16,
+            32.91
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 25.5,
+          "p95Ms": 34.4,
+          "minMs": 23.7,
+          "runs": 15,
+          "meanMs": 26.22,
+          "stddevMs": 2.82,
+          "ci95LowMs": 24.79,
+          "ci95HighMs": 27.65,
+          "samplesMs": [
+            23.68,
+            23.88,
+            24.2,
+            24.59,
+            24.59,
+            24.69,
+            24.84,
+            25.48,
+            25.69,
+            26.23,
+            26.37,
+            26.74,
+            27.66,
+            30.28,
+            34.36
+          ]
+        },
+        "mysql": {
+          "medianMs": 7822,
+          "p95Ms": 7822,
+          "minMs": 7822,
+          "runs": 1,
+          "meanMs": 7822,
+          "stddevMs": 0,
+          "ci95LowMs": 7822,
+          "ci95HighMs": 7822,
+          "samplesMs": [
+            7822
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 338,
+          "cpuAvgPct": 338,
+          "memPeakMb": 344
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 544,
+          "cpuAvgPct": 544,
+          "memPeakMb": 365
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 0, ascending: true, nulls_first: true, value_kind: Ordinary, collation: None }, BoundOrderKey { index: 1, ascending: true, nulls_first: true, value_kind: Ordinary, collation: None }] top_k=None trim=0\n  Project outputs=[yr, mo, cnt, revenue]\n    HashAggregate groups=2 aggregates=2\n      Scan table=benchmark_db.orders rows=Some(20000000) columns=[6, 9] predicates=2 limit=None actual_segments=197/197 actual_blocks=2794/2872 decoded_blocks=2794 decompressed_bytes=80036322 decoded_values=23999983\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=10.5ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=2 total=10.5ms self=0.0ms first=10.5ms build=0.2ms batches=1 rows=12 peak_reserved=0.0MiB\n  Project columns=4 total=10.5ms self=0.0ms first=10.5ms build=0.2ms batches=1 rows=12 peak_reserved=0.0MiB\n    HashAggregate keys=2 aggregates=2 total=10.5ms self=1.6ms first=10.5ms build=0.2ms batches=1 rows=12 peak_reserved=0.0MiB\n      Scan benchmark_db.orders predicates=2 total=8.9ms self=8.9ms first=2.7ms build=0.2ms batches=200 rows=3999983 peak_reserved=14.1MiB\n"
+    },
+    {
+      "name": "Q6: Top 10 spenders",
+      "mysqlMs": 1030487.9,
+      "pintailMs": 19.7,
+      "clickhouseMs": 56.7,
+      "clickhouseFinalMs": 60.1,
+      "speedup": 52309.03045685279,
+      "speedupVsClickhouse": 3.0507614213197973,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 19.7,
+          "p95Ms": 25.6,
+          "minMs": 15.9,
+          "runs": 15,
+          "meanMs": 19.76,
+          "stddevMs": 2.4,
+          "ci95LowMs": 18.55,
+          "ci95HighMs": 20.97,
+          "samplesMs": [
+            15.93,
+            17.07,
+            17.91,
+            18.21,
+            18.23,
+            19.42,
+            19.65,
+            19.66,
+            19.7,
+            20.06,
+            20.28,
+            20.4,
+            20.76,
+            23.49,
+            25.64
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 19.7,
+          "p95Ms": 21.2,
+          "minMs": 16.7,
+          "runs": 15,
+          "meanMs": 19.27,
+          "stddevMs": 1.49,
+          "ci95LowMs": 18.51,
+          "ci95HighMs": 20.02,
+          "samplesMs": [
+            16.68,
+            16.72,
+            17.99,
+            18.16,
+            18.48,
+            18.48,
+            18.7,
+            19.74,
+            19.75,
+            20.24,
+            20.49,
+            20.61,
+            20.87,
+            20.92,
+            21.17
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 56.7,
+          "p95Ms": 60.8,
+          "minMs": 54.6,
+          "runs": 15,
+          "meanMs": 57.08,
+          "stddevMs": 1.93,
+          "ci95LowMs": 56.11,
+          "ci95HighMs": 58.06,
+          "samplesMs": [
+            54.58,
+            54.99,
+            55.3,
+            55.48,
+            55.77,
+            56.34,
+            56.56,
+            56.67,
+            56.89,
+            57.45,
+            57.66,
+            57.79,
+            59.25,
+            60.7,
+            60.83
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 60.1,
+          "p95Ms": 63.4,
+          "minMs": 56.5,
+          "runs": 15,
+          "meanMs": 60.05,
+          "stddevMs": 1.98,
+          "ci95LowMs": 59.05,
+          "ci95HighMs": 61.06,
+          "samplesMs": [
+            56.48,
+            57.18,
+            58.2,
+            58.46,
+            58.79,
+            59.95,
+            60.14,
+            60.14,
+            60.23,
+            60.33,
+            60.72,
+            62.04,
+            62.22,
+            62.56,
+            63.36
+          ]
+        },
+        "mysql": {
+          "medianMs": 1030487.9,
+          "p95Ms": 1030487.9,
+          "minMs": 1030487.9,
+          "runs": 1,
+          "meanMs": 1030487.9,
+          "stddevMs": 0,
+          "ci95LowMs": 1030487.9,
+          "ci95HighMs": 1030487.9,
+          "samplesMs": [
+            1030487.9
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 574,
+          "cpuAvgPct": 419,
+          "memPeakMb": 482
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 264,
+          "cpuAvgPct": 253,
+          "memPeakMb": 433
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Limit offset=0 count=10\n  Sort keys=[BoundOrderKey { index: 2, ascending: false, nulls_first: false, value_kind: Decimal, collation: None }, BoundOrderKey { index: 0, ascending: true, nulls_first: true, value_kind: Ordinary, collation: None }] top_k=Some(10) trim=0\n    Project outputs=[user_id, order_count, total_spent]\n      HashAggregate groups=1 aggregates=2\n        Scan table=benchmark_db.orders rows=Some(20000000) columns=[2, 6] predicates=0 limit=None actual_segments=197/197 actual_blocks=2794/2872 decoded_blocks=2794 decompressed_bytes=95036322 decoded_values=40000000\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=25.9ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nLimit offset=0 count=10 total=25.9ms self=0.0ms first=25.9ms build=0.2ms batches=1 rows=10 peak_reserved=9.2MiB\n  Sort keys=2 top_k=10 total=25.9ms self=3.4ms first=25.9ms build=0.2ms batches=1 rows=10 peak_reserved=9.2MiB\n    Project columns=3 total=22.5ms self=0.9ms first=22.0ms build=0.2ms batches=2 rows=100000 peak_reserved=16.8MiB\n      HashAggregate keys=1 aggregates=2 total=21.6ms self=8.4ms first=21.3ms build=0.2ms batches=2 rows=100000 peak_reserved=16.8MiB\n        Scan benchmark_db.orders predicates=0 total=13.2ms self=13.2ms first=3.0ms build=0.2ms batches=200 rows=20000000 peak_reserved=89.7MiB (packed-key fold declined: one dense integer key is the range fold's; folded in place: each worker decoded a slice and folded it; decompressed=95036322B values=40000000 c2=42518161B/20000000 c6=52518161B/20000000)\n"
+    },
+    {
+      "name": "Q7: Regional analytics",
+      "mysqlMs": 59538.8,
+      "pintailMs": 26.4,
+      "clickhouseMs": 46.2,
+      "clickhouseFinalMs": 53.3,
+      "speedup": 2255.257575757576,
+      "speedupVsClickhouse": 2.018939393939394,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 26.4,
+          "p95Ms": 29.1,
+          "minMs": 25.3,
+          "runs": 15,
+          "meanMs": 26.34,
+          "stddevMs": 0.97,
+          "ci95LowMs": 25.85,
+          "ci95HighMs": 26.83,
+          "samplesMs": [
+            25.29,
+            25.45,
+            25.55,
+            25.58,
+            25.59,
+            25.78,
+            25.83,
+            26.44,
+            26.46,
+            26.64,
+            26.66,
+            26.72,
+            26.97,
+            26.99,
+            29.12
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 25.9,
+          "p95Ms": 26.7,
+          "minMs": 24.7,
+          "runs": 15,
+          "meanMs": 25.75,
+          "stddevMs": 0.5,
+          "ci95LowMs": 25.5,
+          "ci95HighMs": 26,
+          "samplesMs": [
+            24.67,
+            25.02,
+            25.37,
+            25.43,
+            25.65,
+            25.73,
+            25.74,
+            25.89,
+            25.9,
+            25.91,
+            25.93,
+            25.94,
+            26.06,
+            26.26,
+            26.75
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 46.2,
+          "p95Ms": 49.4,
+          "minMs": 44.5,
+          "runs": 15,
+          "meanMs": 46.17,
+          "stddevMs": 1.23,
+          "ci95LowMs": 45.55,
+          "ci95HighMs": 46.8,
+          "samplesMs": [
+            44.45,
+            44.68,
+            44.96,
+            45.37,
+            45.41,
+            45.77,
+            46.04,
+            46.19,
+            46.26,
+            46.32,
+            46.6,
+            46.7,
+            46.97,
+            47.47,
+            49.39
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 53.3,
+          "p95Ms": 60.7,
+          "minMs": 51.5,
+          "runs": 15,
+          "meanMs": 54.43,
+          "stddevMs": 2.84,
+          "ci95LowMs": 52.99,
+          "ci95HighMs": 55.87,
+          "samplesMs": [
+            51.54,
+            51.88,
+            52.32,
+            52.34,
+            52.48,
+            52.74,
+            53.06,
+            53.32,
+            53.61,
+            54.18,
+            55.35,
+            55.83,
+            57.47,
+            59.65,
+            60.71
+          ]
+        },
+        "mysql": {
+          "medianMs": 59538.8,
+          "p95Ms": 59538.8,
+          "minMs": 59538.8,
+          "runs": 1,
+          "meanMs": 59538.8,
+          "stddevMs": 0,
+          "ci95LowMs": 59538.8,
+          "ci95HighMs": 59538.8,
+          "samplesMs": [
+            59538.8
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 332,
+          "cpuAvgPct": 332,
+          "memPeakMb": 476
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 519,
+          "cpuAvgPct": 426,
+          "memPeakMb": 476
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 2, ascending: false, nulls_first: false, value_kind: Decimal, collation: None }] top_k=None trim=0\n  Project outputs=[region, cnt, total, avg_amt, min_amt, max_amt, unique_users]\n    HashAggregate groups=1 aggregates=6\n      Scan table=benchmark_db.orders rows=Some(20000000) columns=[2, 6, 8, 9] predicates=1 limit=None actual_segments=196/196 actual_blocks=5584/5792 decoded_blocks=5584 decompressed_bytes=142687064 decoded_values=43999898\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=32.3ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=1 total=32.3ms self=0.0ms first=32.3ms build=0.3ms batches=1 rows=8 peak_reserved=2.8MiB\n  Project columns=7 total=32.3ms self=0.0ms first=32.3ms build=0.2ms batches=1 rows=8 peak_reserved=2.8MiB\n    HashAggregate keys=1 aggregates=6 total=32.3ms self=1.7ms first=32.3ms build=0.2ms batches=1 rows=8 peak_reserved=2.8MiB\n      Scan benchmark_db.orders predicates=1 total=30.6ms self=30.6ms first=6.1ms build=0.2ms batches=200 rows=7999966 peak_reserved=54.8MiB (packed-key fold declined: one key column has its own fold)\n"
+    },
+    {
+      "name": "Q8: Join users + orders",
+      "mysqlMs": 1003734.2,
+      "pintailMs": 13.5,
+      "clickhouseMs": 96.2,
+      "clickhouseFinalMs": 103.8,
+      "speedup": 74350.68148148147,
+      "speedupVsClickhouse": 7.688888888888889,
+      "coldOnly": false,
+      "timings": {
+        "pintail": {
+          "medianMs": 13.5,
+          "p95Ms": 15.2,
+          "minMs": 12.5,
+          "runs": 15,
+          "meanMs": 13.65,
+          "stddevMs": 0.79,
+          "ci95LowMs": 13.25,
+          "ci95HighMs": 14.05,
+          "samplesMs": [
+            12.5,
+            12.69,
+            12.8,
+            13.16,
+            13.23,
+            13.31,
+            13.38,
+            13.46,
+            13.58,
+            13.89,
+            14,
+            14.03,
+            14.66,
+            14.83,
+            15.21
+          ]
+        },
+        "pintailWire": {
+          "medianMs": 12.4,
+          "p95Ms": 14.8,
+          "minMs": 11.9,
+          "runs": 15,
+          "meanMs": 12.67,
+          "stddevMs": 0.84,
+          "ci95LowMs": 12.24,
+          "ci95HighMs": 13.09,
+          "samplesMs": [
+            11.91,
+            11.96,
+            12.06,
+            12.08,
+            12.09,
+            12.12,
+            12.16,
+            12.39,
+            12.46,
+            12.49,
+            13.01,
+            13.19,
+            13.48,
+            13.78,
+            14.83
+          ]
+        },
+        "clickhouse": {
+          "medianMs": 96.2,
+          "p95Ms": 103.7,
+          "minMs": 93.8,
+          "runs": 15,
+          "meanMs": 97.2,
+          "stddevMs": 2.97,
+          "ci95LowMs": 95.7,
+          "ci95HighMs": 98.7,
+          "samplesMs": [
+            93.79,
+            94.67,
+            95.09,
+            95.12,
+            95.25,
+            95.44,
+            95.55,
+            96.21,
+            96.29,
+            96.74,
+            97.71,
+            99.27,
+            101.5,
+            101.69,
+            103.66
+          ]
+        },
+        "clickhouseFinal": {
+          "medianMs": 103.8,
+          "p95Ms": 113.6,
+          "minMs": 96.3,
+          "runs": 15,
+          "meanMs": 104.77,
+          "stddevMs": 4.55,
+          "ci95LowMs": 102.46,
+          "ci95HighMs": 107.07,
+          "samplesMs": [
+            96.3,
+            100.26,
+            101.17,
+            101.36,
+            101.8,
+            103.63,
+            103.68,
+            103.81,
+            104.79,
+            106.51,
+            106.71,
+            106.82,
+            108.83,
+            112.2,
+            113.6
+          ]
+        },
+        "mysql": {
+          "medianMs": 1003734.2,
+          "p95Ms": 1003734.2,
+          "minMs": 1003734.2,
+          "runs": 1,
+          "meanMs": 1003734.2,
+          "stddevMs": 0,
+          "ci95LowMs": 1003734.2,
+          "ci95HighMs": 1003734.2,
+          "samplesMs": [
+            1003734.2
+          ]
+        }
+      },
+      "resources": {
+        "pintail": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "pintailWire": {
+          "cpuPeakPct": 0,
+          "cpuAvgPct": 0,
+          "memPeakMb": 0
+        },
+        "clickhouse": {
+          "cpuPeakPct": 567,
+          "cpuAvgPct": 565,
+          "memPeakMb": 559
+        },
+        "clickhouseFinal": {
+          "cpuPeakPct": 430,
+          "cpuAvgPct": 427,
+          "memPeakMb": 510
+        }
+      },
+      "pintailMatchesMysql": true,
+      "clickhouseFinalMatchesMysql": true,
+      "pintailExplain": "Sort keys=[BoundOrderKey { index: 2, ascending: false, nulls_first: false, value_kind: Decimal, collation: None }] top_k=None trim=0\n  Project outputs=[region, cnt, total]\n    HashAggregate groups=1 aggregates=2\n      HashJoin kind=inner\n        Scan table=benchmark_db.orders rows=Some(20000000) columns=[2, 6] predicates=0 limit=None actual_segments=196/196 actual_blocks=2792/2896 decoded_blocks=2792 decompressed_bytes=95036296 decoded_values=40000000\n        Scan table=benchmark_db.users rows=Some(100000) columns=[1, 4] predicates=0 limit=None actual_segments=1/1 actual_blocks=14/14 decoded_blocks=14 decompressed_bytes=113256 decoded_values=200000\nSpill files=0 bytes=0 active_bytes=0 quota_failures=0 peak_handles=0\nProfile total=18.0ms spill_files=0 spill_bytes=0 peak_spill_handles=0\nSort keys=1 total=18.0ms self=0.0ms first=18.0ms build=0.2ms batches=1 rows=8 peak_reserved=0.0MiB\n  Project columns=3 total=17.9ms self=0.0ms first=17.9ms build=0.2ms batches=1 rows=8 peak_reserved=0.0MiB\n    HashAggregate keys=1 aggregates=2 total=17.9ms self=8.6ms first=17.9ms build=0.2ms batches=1 rows=8 peak_reserved=0.0MiB\n      HashJoin kind=Inner keys=1 residual=false total=0.2ms self=0.0ms build=0.2ms batches=0 rows=0 peak_reserved=0.0MiB (fused into the aggregate above; its inputs ran directly; column fold on 200 of 200 morsels, totals kept per worker)\n        Scan benchmark_db.orders predicates=0 total=8.9ms self=8.9ms first=0.2ms build=0.2ms batches=200 rows=20000000 peak_reserved=17.3MiB (folded in place: each worker decoded a slice and folded it; decompressed=95036296B values=40000000 c2=42518148B/20000000 c6=52518148B/20000000)\n        Scan benchmark_db.users predicates=0 total=0.4ms self=0.4ms first=0.4ms build=0.0ms batches=1 rows=100000 peak_reserved=3.5MiB (decompressed=113256B values=200000 c1=12591B/100000 c4=100665B/100000)\n"
+    }
+  ],
+  "concurrency": [
+    {
+      "workload": "mixed Q2–Q8",
+      "pintail": {
+        "clients": 1,
+        "throughput": 76.9,
+        "completed": 770,
+        "medianMs": 12,
+        "p95Ms": 27,
+        "errors": 0
+      },
+      "clickhouse": {
+        "clients": 1,
+        "throughput": 19.8,
+        "completed": 199,
+        "medianMs": 53,
+        "p95Ms": 104,
+        "errors": 0
+      },
+      "perQuery": {
+        "Q2: Filtered count": {
+          "pintail": {
+            "completed": 110,
+            "medianMs": 3,
+            "p95Ms": 4,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 29,
+            "medianMs": 11,
+            "p95Ms": 15,
+            "errors": 0
+          }
+        },
+        "Q3: Group by status": {
+          "pintail": {
+            "completed": 110,
+            "medianMs": 8,
+            "p95Ms": 9,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 29,
+            "medianMs": 36,
+            "p95Ms": 44,
+            "errors": 0
+          }
+        },
+        "Q4: Region × status breakdown": {
+          "pintail": {
+            "completed": 110,
+            "medianMs": 12,
+            "p95Ms": 13,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 29,
+            "medianMs": 66,
+            "p95Ms": 73,
+            "errors": 0
+          }
+        },
+        "Q5: Monthly revenue (2023)": {
+          "pintail": {
+            "completed": 110,
+            "medianMs": 8,
+            "p95Ms": 9,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 28,
+            "medianMs": 24,
+            "p95Ms": 26,
+            "errors": 0
+          }
+        },
+        "Q6: Top 10 spenders": {
+          "pintail": {
+            "completed": 110,
+            "medianMs": 18,
+            "p95Ms": 21,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 28,
+            "medianMs": 55,
+            "p95Ms": 61,
+            "errors": 0
+          }
+        },
+        "Q7: Regional analytics": {
+          "pintail": {
+            "completed": 110,
+            "medianMs": 27,
+            "p95Ms": 29,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 28,
+            "medianMs": 53,
+            "p95Ms": 63,
+            "errors": 0
+          }
+        },
+        "Q8: Join users + orders": {
+          "pintail": {
+            "completed": 110,
+            "medianMs": 14,
+            "p95Ms": 17,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 28,
+            "medianMs": 102,
+            "p95Ms": 110,
+            "errors": 0
+          }
+        }
+      }
+    },
+    {
+      "workload": "mixed Q2–Q8",
+      "pintail": {
+        "clients": 4,
+        "throughput": 117.9,
+        "completed": 1181,
+        "medianMs": 32,
+        "p95Ms": 74,
+        "errors": 0
+      },
+      "clickhouse": {
+        "clients": 4,
+        "throughput": 24.3,
+        "completed": 246,
+        "medianMs": 171,
+        "p95Ms": 293,
+        "errors": 0
+      },
+      "perQuery": {
+        "Q2: Filtered count": {
+          "pintail": {
+            "completed": 169,
+            "medianMs": 13,
+            "p95Ms": 29,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 36,
+            "medianMs": 92,
+            "p95Ms": 105,
+            "errors": 0
+          }
+        },
+        "Q3: Group by status": {
+          "pintail": {
+            "completed": 169,
+            "medianMs": 30,
+            "p95Ms": 48,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 35,
+            "medianMs": 108,
+            "p95Ms": 174,
+            "errors": 0
+          }
+        },
+        "Q4: Region × status breakdown": {
+          "pintail": {
+            "completed": 169,
+            "medianMs": 34,
+            "p95Ms": 50,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 35,
+            "medianMs": 195,
+            "p95Ms": 254,
+            "errors": 0
+          }
+        },
+        "Q5: Monthly revenue (2023)": {
+          "pintail": {
+            "completed": 169,
+            "medianMs": 27,
+            "p95Ms": 44,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 35,
+            "medianMs": 114,
+            "p95Ms": 168,
+            "errors": 0
+          }
+        },
+        "Q6: Top 10 spenders": {
+          "pintail": {
+            "completed": 169,
+            "medianMs": 39,
+            "p95Ms": 62,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 35,
+            "medianMs": 192,
+            "p95Ms": 217,
+            "errors": 0
+          }
+        },
+        "Q7: Regional analytics": {
+          "pintail": {
+            "completed": 168,
+            "medianMs": 67,
+            "p95Ms": 85,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 35,
+            "medianMs": 183,
+            "p95Ms": 205,
+            "errors": 0
+          }
+        },
+        "Q8: Join users + orders": {
+          "pintail": {
+            "completed": 168,
+            "medianMs": 35,
+            "p95Ms": 53,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 35,
+            "medianMs": 291,
+            "p95Ms": 305,
+            "errors": 0
+          }
+        }
+      }
+    },
+    {
+      "workload": "mixed Q2–Q8",
+      "pintail": {
+        "clients": 8,
+        "throughput": 176,
+        "completed": 1767,
+        "medianMs": 42,
+        "p95Ms": 101,
+        "errors": 0
+      },
+      "clickhouse": {
+        "clients": 8,
+        "throughput": 22.3,
+        "completed": 228,
+        "medianMs": 382,
+        "p95Ms": 619,
+        "errors": 0
+      },
+      "perQuery": {
+        "Q2: Filtered count": {
+          "pintail": {
+            "completed": 253,
+            "medianMs": 22,
+            "p95Ms": 48,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 33,
+            "medianMs": 107,
+            "p95Ms": 186,
+            "errors": 0
+          }
+        },
+        "Q3: Group by status": {
+          "pintail": {
+            "completed": 253,
+            "medianMs": 40,
+            "p95Ms": 75,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 33,
+            "medianMs": 301,
+            "p95Ms": 395,
+            "errors": 0
+          }
+        },
+        "Q4: Region × status breakdown": {
+          "pintail": {
+            "completed": 253,
+            "medianMs": 46,
+            "p95Ms": 78,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 33,
+            "medianMs": 409,
+            "p95Ms": 573,
+            "errors": 0
+          }
+        },
+        "Q5: Monthly revenue (2023)": {
+          "pintail": {
+            "completed": 252,
+            "medianMs": 42,
+            "p95Ms": 75,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 33,
+            "medianMs": 220,
+            "p95Ms": 298,
+            "errors": 0
+          }
+        },
+        "Q6: Top 10 spenders": {
+          "pintail": {
+            "completed": 252,
+            "medianMs": 56,
+            "p95Ms": 110,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 32,
+            "medianMs": 410,
+            "p95Ms": 505,
+            "errors": 0
+          }
+        },
+        "Q7: Regional analytics": {
+          "pintail": {
+            "completed": 252,
+            "medianMs": 74,
+            "p95Ms": 125,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 32,
+            "medianMs": 406,
+            "p95Ms": 515,
+            "errors": 0
+          }
+        },
+        "Q8: Join users + orders": {
+          "pintail": {
+            "completed": 252,
+            "medianMs": 41,
+            "p95Ms": 76,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 32,
+            "medianMs": 600,
+            "p95Ms": 711,
+            "errors": 0
+          }
+        }
+      }
+    },
+    {
+      "workload": "mixed Q2–Q8",
+      "pintail": {
+        "clients": 16,
+        "throughput": 356,
+        "completed": 3574,
+        "medianMs": 41,
+        "p95Ms": 101,
+        "errors": 0
+      },
+      "clickhouse": {
+        "clients": 16,
+        "throughput": 22.1,
+        "completed": 235,
+        "medianMs": 690,
+        "p95Ms": 1399,
+        "errors": 0
+      },
+      "perQuery": {
+        "Q2: Filtered count": {
+          "pintail": {
+            "completed": 511,
+            "medianMs": 21,
+            "p95Ms": 54,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 34,
+            "medianMs": 201,
+            "p95Ms": 287,
+            "errors": 0
+          }
+        },
+        "Q3: Group by status": {
+          "pintail": {
+            "completed": 511,
+            "medianMs": 39,
+            "p95Ms": 76,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 34,
+            "medianMs": 518,
+            "p95Ms": 677,
+            "errors": 0
+          }
+        },
+        "Q4: Region × status breakdown": {
+          "pintail": {
+            "completed": 511,
+            "medianMs": 43,
+            "p95Ms": 85,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 34,
+            "medianMs": 882,
+            "p95Ms": 1203,
+            "errors": 0
+          }
+        },
+        "Q5: Monthly revenue (2023)": {
+          "pintail": {
+            "completed": 511,
+            "medianMs": 42,
+            "p95Ms": 73,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 34,
+            "medianMs": 333,
+            "p95Ms": 501,
+            "errors": 0
+          }
+        },
+        "Q6: Top 10 spenders": {
+          "pintail": {
+            "completed": 510,
+            "medianMs": 50,
+            "p95Ms": 96,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 33,
+            "medianMs": 894,
+            "p95Ms": 1208,
+            "errors": 0
+          }
+        },
+        "Q7: Regional analytics": {
+          "pintail": {
+            "completed": 510,
+            "medianMs": 79,
+            "p95Ms": 134,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 33,
+            "medianMs": 871,
+            "p95Ms": 1276,
+            "errors": 0
+          }
+        },
+        "Q8: Join users + orders": {
+          "pintail": {
+            "completed": 510,
+            "medianMs": 40,
+            "p95Ms": 74,
+            "errors": 0
+          },
+          "clickhouse": {
+            "completed": 33,
+            "medianMs": 1323,
+            "p95Ms": 1769,
+            "errors": 0
+          }
+        }
+      }
+    },
+    {
+      "workload": "Q1: Full table count",
+      "pintail": {
+        "clients": 1,
+        "throughput": 1931.6,
+        "completed": 19317,
+        "medianMs": 0,
+        "p95Ms": 1,
+        "errors": 0
+      },
+      "clickhouse": {
+        "clients": 1,
+        "throughput": 273.7,
+        "completed": 2738,
+        "medianMs": 4,
+        "p95Ms": 4,
+        "errors": 0
+      }
+    },
+    {
+      "workload": "Q1: Full table count",
+      "pintail": {
+        "clients": 4,
+        "throughput": 3871.2,
+        "completed": 38714,
+        "medianMs": 1,
+        "p95Ms": 1,
+        "errors": 0
+      },
+      "clickhouse": {
+        "clients": 4,
+        "throughput": 483.1,
+        "completed": 4833,
+        "medianMs": 5,
+        "p95Ms": 39,
+        "errors": 0
+      }
+    },
+    {
+      "workload": "Q1: Full table count",
+      "pintail": {
+        "clients": 8,
+        "throughput": 5919.4,
+        "completed": 59201,
+        "medianMs": 1,
+        "p95Ms": 2,
+        "errors": 0
+      },
+      "clickhouse": {
+        "clients": 8,
+        "throughput": 501.6,
+        "completed": 5027,
+        "medianMs": 10,
+        "p95Ms": 51,
+        "errors": 0
+      }
+    },
+    {
+      "workload": "Q1: Full table count",
+      "pintail": {
+        "clients": 16,
+        "throughput": 7364.4,
+        "completed": 73660,
+        "medianMs": 2,
+        "p95Ms": 3,
+        "errors": 0
+      },
+      "clickhouse": {
+        "clients": 16,
+        "throughput": 471.2,
+        "completed": 4718,
+        "medianMs": 21,
+        "p95Ms": 68,
+        "errors": 0
+      }
+    }
+  ],
+  "totals": {
+    "mysqlMs": 2175736.1,
+    "pintailMs": 4.8999999999999995,
+    "clickhouseMs": 348.3,
+    "clickhouseFinalMs": 364.79999999999995,
+    "speedup": 444027.77551020414,
+    "speedupVsClickhouse": 74.44897959183673
+  }
+}
