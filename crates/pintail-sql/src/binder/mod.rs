@@ -12627,7 +12627,9 @@ impl SourceClause {
         }
     }
 
-    /// Whether `word` is a keyword behind the clause's last item.
+    /// Whether `word` is a keyword behind the clause's last item. All of
+    /// them are reserved: any other word, `OFFSET` too, can be a column's
+    /// name in the item, and `OFFSET` comes only after `LIMIT`.
     fn closes(self, word: &sqlparser::tokenizer::Word) -> bool {
         let keyword = word.value.to_ascii_uppercase();
         word.quote_style.is_none() && self.closing_word(&keyword)
@@ -12643,7 +12645,6 @@ impl SourceClause {
                 | "WINDOW"
                 | "ORDER"
                 | "LIMIT"
-                | "OFFSET"
                 | "FETCH"
                 | "UNION"
                 | "EXCEPT"
@@ -13875,6 +13876,33 @@ mod tests {
             .bind(&statement)
             .expect("binds");
         assert_eq!(query.projection[0].name, "FLOOR(5.5)");
+    }
+
+    #[test]
+    fn a_name_that_spells_a_keyword_does_not_end_a_label() {
+        let sql = "SELECT t.from + 1, t.all + 1, id + offset, t.`union` + 1, `limit` + 1, t.id FROM \
+                   (SELECT id, id AS `from`, id AS `all`, id AS offset, id AS `union`, id AS `limit` \
+                   FROM events) t";
+        let statement = parse_statement(sql).expect("parse");
+        let query = Binder::new(&catalog(), Some("analytics"))
+            .with_source(sql)
+            .bind(&statement)
+            .expect("binds");
+        assert_eq!(
+            query
+                .projection
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "t.from + 1",
+                "t.all + 1",
+                "id + offset",
+                "t.`union` + 1",
+                "`limit` + 1",
+                "id"
+            ]
+        );
     }
 
     #[test]

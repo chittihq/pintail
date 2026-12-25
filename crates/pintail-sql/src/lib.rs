@@ -32,6 +32,7 @@ pub mod planning;
 mod prepared;
 pub use prepared::{PreparedCommand, PreparedSource, parse_prepared_command};
 mod request;
+mod reserved;
 pub use request::first_statement;
 
 use std::fmt;
@@ -260,7 +261,7 @@ fn tokenize_mysql(
             expanded[index].span.end.column -= 1;
         }
     }
-    quote_qualified_names(&mut expanded);
+    quote_qualified_names(&mut expanded)?;
     Ok(expanded)
 }
 
@@ -425,24 +426,48 @@ const QUALIFIED: char = '.';
 
 /// A word that directly follows a period is a name, whatever it means
 /// elsewhere: `t.case` and `t.from` are columns. It is put in quotes, so
-/// that no pass over the tokens takes it for a keyword. After a space or a
-/// comment it keeps its meaning, as it does in `MySQL`.
+/// that no pass over the tokens takes it for a keyword.
+///
+/// Behind a space or a comment a word keeps its meaning, as it does in
+/// `MySQL`, and a reserved one is an error there: `t . from` names nothing.
 ///
 /// The part after `@@global.` is no column's name and is left alone.
-fn quote_qualified_names(tokens: &mut [sqlparser::tokenizer::TokenWithSpan]) {
+fn quote_qualified_names(
+    tokens: &mut [sqlparser::tokenizer::TokenWithSpan],
+) -> Result<(), ParserError> {
     use sqlparser::{keywords::Keyword, tokenizer::Token};
-    for at in 1..tokens.len() {
-        let (before, rest) = tokens.split_at_mut(at);
-        if let Token::Word(word) = &mut rest[0].token
-            && word.quote_style.is_none()
-            && before[at - 1].token == Token::Period
-            && !matches!(before.get(at.wrapping_sub(2)), Some(token)
-                if matches!(&token.token, Token::Word(scope) if scope.value.starts_with("@@")))
-        {
-            word.quote_style = Some(QUALIFIED);
-            word.keyword = Keyword::NoKeyword;
+    // Where the period ends that the next word follows.
+    let mut period = None;
+    // Whether the name before that period is a scope of system variables.
+    let mut scope = false;
+    for token in tokens {
+        if matches!(token.token, Token::Whitespace(_)) {
+            continue;
+        }
+        let behind = period.take();
+        match &mut token.token {
+            Token::Period => period = Some(token.span.end),
+            Token::Word(word) => {
+                if let Some(end) = behind
+                    && word.quote_style.is_none()
+                    && !scope
+                {
+                    if end == token.span.start {
+                        word.quote_style = Some(QUALIFIED);
+                        word.keyword = Keyword::NoKeyword;
+                    } else if reserved::is_reserved(&word.value) {
+                        return Err(ParserError::ParserError(format!(
+                            "Expected: a name after the period, found: {}{}",
+                            word.value, token.span.start
+                        )));
+                    }
+                }
+                scope = word.quote_style.is_none() && word.value.starts_with("@@");
+            }
+            _ => scope = false,
         }
     }
+    Ok(())
 }
 
 /// Takes the quotes of [`quote_qualified_names`] off before the grammar
@@ -742,6 +767,22 @@ mod tests {
         // After a table's name the words mean what they do.
         assert!(parse_statement("SELECT t.a IS NULL, t.a DIV 2, t.a IN (1) FROM t").is_ok());
         assert!(parse_statement("SELECT app.date(1), t.* FROM app.t").is_ok());
+        assert!(parse_statement("SELECT @@session.sql_mode, `@@t`.from FROM `@@t`").is_ok());
+        // Behind a space or a comment a reserved word is none.
+        for sql in [
+            "SELECT t . from, (1 + 2) * 3 FROM t",
+            "SELECT t. case FROM t",
+            "SELECT t./* c */null FROM t",
+            "SELECT t./*! from */ FROM t",
+        ] {
+            assert!(parse_statement(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "SELECT t . date, t .from, t . `from` FROM t",
+            "SELECT t . * FROM app . t",
+        ] {
+            assert!(parse_statement(sql).is_ok(), "{sql}");
+        }
     }
 
     /// Every pass over the tokens takes such a word for a name, so a

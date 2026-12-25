@@ -263,6 +263,10 @@ mod tests {
             assert!(!query.contains("INTO"));
             assert!(query.contains("'é'"));
         }
+        let (query, names) =
+            select_variable_targets("SELECT t.into, t.union INTO @a, @b FROM t").expect("targets");
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(query, "SELECT t.into, t.union   FROM t");
         for sql in [
             "SELECT 'INTO @a'",
             "SELECT (SELECT 1 INTO @a)",
