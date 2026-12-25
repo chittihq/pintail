@@ -4023,3 +4023,47 @@ async fn a_promoted_servers_rows_go_above_a_delete_that_was_merged_away() {
     mirror.assert_exact("line");
     mirror.assert_exact("kept");
 }
+
+/// The run that copied a paused table made anew dies before it lists the
+/// table. The next one reads the `CREATE` again, finds the copy whole and
+/// opens it all the same: what a pause passes over has to be noted, or the
+/// table goes on without it once it is resumed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_paused_table_made_anew_is_opened_after_a_crash() {
+    let mirror = Mirror::of(
+        "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1); \
+         CREATE TABLE kept (id INT PRIMARY KEY);",
+    )
+    .await;
+    mirror.cycle().await;
+    let metadata = mirror.metadata();
+    metadata.pause_table(DATABASE_ID, "line").expect("pause");
+    mirror.source("DROP TABLE line;");
+    mirror.cycle().await;
+    // As a look at the source while it lacks the table leaves it.
+    mirror.store_probe(&mirror.probe().await);
+    mirror.source("CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (7);");
+    let control = Connection::open(&mirror.metadata_path).expect("control plane");
+    control
+        .execute_batch(
+            "CREATE TRIGGER no_list BEFORE UPDATE OF probe_json ON databases \
+             BEGIN SELECT RAISE(ABORT, 'the process died here'); END",
+        )
+        .expect("arm");
+    let died = mirror.try_cycle().await.err().expect("the cycle ended");
+    assert!(
+        format!("{died:?}").contains("the process died here"),
+        "{died:?}"
+    );
+    control
+        .execute_batch("DROP TRIGGER no_list")
+        .expect("disarm");
+    assert_eq!(mirror.states()["line"], "streaming", "the copy is whole");
+    mirror.cycle().await;
+    mirror.source("INSERT INTO line VALUES (8);");
+    mirror.cycle().await;
+    assert_eq!(mirror.mirrored("line"), ["7"], "it is paused still");
+    let recopied = metadata.resume_table(DATABASE_ID, "line").expect("resume");
+    assert!(recopied, "it has missed a change");
+}

@@ -3503,7 +3503,7 @@ async fn apply_ddl_actions(
                         // table has. What is behind the copy passes it, and
                         // what comes after it is taken in from here on.
                         let source = find_source_table(&refreshed, mirrored, &table);
-                        if let Some(source) = source.filter(|_| row.paused.is_none()) {
+                        if let Some(source) = source {
                             let root = new_table_root(options, targets)?;
                             open_copied_table(
                                 metadata,
