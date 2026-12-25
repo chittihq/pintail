@@ -885,18 +885,23 @@ async fn a_source_that_is_slow_to_say_what_its_tables_are_gets_the_time() {
         // answer, by the number of the session or by what it does.
         let mut busy = mirror.pool.get_conn().await.expect("a connection");
         let ours = u64::from(busy.id());
-        assert!(
-            !pintail_probe::is_at_work(&mirror.pool, ours).await,
+        assert_eq!(
+            pintail_probe::is_at_work(&mirror.pool, ours).await,
+            Some(false),
             "{image}"
         );
-        assert!(!pintail_probe::is_at_work(&mirror.pool, 0).await, "{image}");
+        assert_eq!(
+            pintail_probe::is_at_work(&mirror.pool, 0).await,
+            Some(false),
+            "{image}"
+        );
         let long = "SELECT SLEEP(4) FROM information_schema.SCHEMATA LIMIT 1";
         let (_, seen) = tokio::join!(busy.query_drop(long), async {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             let by_number = pintail_probe::is_at_work(&mirror.pool, ours).await;
             (by_number, pintail_probe::is_at_work(&mirror.pool, 0).await)
         });
-        assert_eq!(seen, (true, true), "{image}");
+        assert_eq!(seen, (Some(true), Some(true)), "{image}");
     }
 }
 

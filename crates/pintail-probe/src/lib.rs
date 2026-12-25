@@ -1166,9 +1166,12 @@ impl Pace {
     }
 
     /// What `asked` comes to, or `None` once the source has been silent for
-    /// longer than its limit, or for a while in which `at_work` does not see
-    /// it at the statement.
-    async fn keeps<T, W: Future<Output = bool>>(
+    /// longer than its limit, or once `at_work` has the server's word that it
+    /// is not at the statement. No word is none: a server that is full, or as
+    /// slow with this as with the statement, may well be at work, and a pool
+    /// of one connection has none left to ask over. The limit counts then, or
+    /// the next answer: one that was cut off is asked again when it is back.
+    async fn keeps<T, W: Future<Output = Option<bool>>>(
         &self,
         asked: impl Future<Output = T>,
         at_work: impl Fn() -> W,
@@ -1198,14 +1201,17 @@ impl Pace {
             let at_work = tokio::select! {
                 answer = &mut asked => return Some(answer),
                 at_work = tokio::time::timeout(AT_WORK_WITHIN, at_work()) => {
-                    at_work.unwrap_or(false)
+                    at_work.unwrap_or(None)
                 }
             };
-            if !at_work {
-                // It may have answered while it was asked.
-                return tokio::time::timeout(LIMIT_REPORTED_WITHIN, asked)
-                    .await
-                    .ok();
+            if at_work == Some(false) {
+                // It may have answered while it was asked, and be at the next.
+                if let Ok(answer) = tokio::time::timeout(LIMIT_REPORTED_WITHIN, &mut asked).await {
+                    return Some(answer);
+                }
+                if self.answers.load(Ordering::Relaxed) == answers {
+                    return None;
+                }
             }
         }
     }
@@ -1215,27 +1221,23 @@ impl Pace {
 /// connection it calls `ours`. Every account may see its own sessions. Behind a
 /// proxy the session can have another number than the one that was told: then
 /// a statement like it has to be there.
+/// `None` where the server does not say.
 #[doc(hidden)]
-pub async fn is_at_work(pool: &Pool, ours: u64) -> bool {
-    let asked = async {
-        let mut connection = connect(pool).await?;
-        connection
-            .exec::<(u64, String), _, _>(
-                "SELECT ID, COMMAND FROM information_schema.PROCESSLIST \
-                 WHERE ID = ? OR (ID <> CONNECTION_ID() AND COMMAND <> 'Sleep' \
-                   AND INFO LIKE '%information_schema.%')",
-                (ours,),
-            )
-            .await
-    };
-    // What it refuses to say is no sign that it is gone; the limit counts.
-    asked.await.map_or_else(
-        |error: mysql_async::Error| is_an_answer(&error),
-        |sessions| match sessions.iter().find(|(id, _)| *id == ours) {
-            Some((_, command)) => command != "Sleep",
-            None => !sessions.is_empty(),
-        },
-    )
+pub async fn is_at_work(pool: &Pool, ours: u64) -> Option<bool> {
+    let mut connection = connect(pool).await.ok()?;
+    let sessions: Vec<(u64, String)> = connection
+        .exec(
+            "SELECT ID, COMMAND FROM information_schema.PROCESSLIST \
+             WHERE ID = ? OR (ID <> CONNECTION_ID() AND COMMAND <> 'Sleep' \
+               AND INFO LIKE '%information_schema.%')",
+            (ours,),
+        )
+        .await
+        .ok()?;
+    Some(match sessions.iter().find(|(id, _)| *id == ours) {
+        Some((_, command)) => command != "Sleep",
+        None => !sessions.is_empty(),
+    })
 }
 
 /// `select` with a limit that the server keeps: it ends the statement and says
@@ -2460,17 +2462,20 @@ fn widening_compatible(
 mod tests {
     /// Six answers in nine minutes are from a source that is slow. One that
     /// stops answering is not waited for once its limit is over; before, only
-    /// for as long as it is seen at work, or a broken connection would hold a
-    /// stream for hours after the source had needed them once.
+    /// until the server says that it is at nothing, or a broken connection would
+    /// hold a stream for hours after the source had needed them once.
     #[tokio::test(start_paused = true)]
     async fn a_source_is_silent_once_it_owes_an_answer_for_too_long() {
         use super::{Duration, Pace};
         for (limit, then, at_work, comes, ends) in [
-            (2, 90, true, true, 11),
-            (2, 600, true, false, 14),
-            (60, 3000, true, true, 60),
-            (60, 9000, true, false, 72),
-            (60, 3000, false, false, 14),
+            (2, 90, Some(true), true, 11),
+            (2, 600, Some(true), false, 14),
+            (60, 3000, Some(true), true, 60),
+            (60, 9000, Some(true), false, 72),
+            (60, 3000, Some(false), false, 14),
+            // A server that is full, or a pool without another connection.
+            (60, 3000, None, true, 60),
+            (60, 9000, None, false, 72),
         ] {
             let pace = Pace::of(Duration::from_mins(limit));
             let asked = async {
@@ -2482,16 +2487,28 @@ mod tests {
             };
             let began = tokio::time::Instant::now();
             let answer = pace.keeps(asked, async || at_work).await;
-            assert_eq!(answer.is_some(), comes, "{limit} {then} {at_work}");
+            assert_eq!(answer.is_some(), comes, "{limit} {then} {at_work:?}");
             let took = began.elapsed();
             assert!(took < Duration::from_mins(ends), "{limit} {then}: {took:?}");
         }
-        // Nor does a question that is not answered count for one that is.
-        let pace = Pace::of(Duration::from_hours(2));
-        let began = tokio::time::Instant::now();
-        let silent = pace.keeps(std::future::pending::<()>(), std::future::pending::<bool>);
-        assert_eq!(silent.await, None);
-        assert!(began.elapsed() < Duration::from_mins(3));
+        // A question that is as slow as the statement says nothing about it.
+        let pace = Pace::of(Duration::from_mins(60));
+        let slow = tokio::time::sleep(Duration::from_mins(30));
+        let answer = pace.keeps(slow, std::future::pending::<Option<bool>>);
+        assert_eq!(answer.await, Some(()));
+        // One statement ended and the next began while the source was asked,
+        // which says that it is at none.
+        let pace = Pace::of(Duration::from_mins(60));
+        let asked = async {
+            tokio::time::sleep(Duration::from_secs(121)).await;
+            pace.heard();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        };
+        let at_work = async || {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Some(false)
+        };
+        assert_eq!(pace.keeps(asked, at_work).await, Some(()));
     }
 
     #[test]
