@@ -881,27 +881,38 @@ async fn a_source_that_is_slow_to_say_what_its_tables_are_gets_the_time() {
         );
         assert_eq!(running.trim(), "0", "{image}");
 
-        // A server that is at a statement is told from one that has sent its
-        // answer, by the number of the session or by what it does.
+        // Whether the server is at a statement of a probe goes by the name in
+        // it. Another session that is busy, or one that sleeps, is no sign.
         let mut busy = mirror.pool.get_conn().await.expect("a connection");
-        let ours = u64::from(busy.id());
-        assert_eq!(
-            pintail_probe::is_at_work(&mirror.pool, ours).await,
-            Some(false),
-            "{image}"
-        );
-        assert_eq!(
-            pintail_probe::is_at_work(&mirror.pool, 0).await,
-            Some(false),
-            "{image}"
-        );
-        let long = "SELECT SLEEP(4) FROM information_schema.SCHEMATA LIMIT 1";
-        let (_, seen) = tokio::join!(busy.query_drop(long), async {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            let by_number = pintail_probe::is_at_work(&mirror.pool, ours).await;
-            (by_number, pintail_probe::is_at_work(&mirror.pool, 0).await)
-        });
-        assert_eq!(seen, (Some(true), Some(true)), "{image}");
+        let (ours, others) = <(pintail_probe::Statements, pintail_probe::Statements)>::default();
+        let at_work = async || {
+            let (one, other) = tokio::join!(
+                ours.are_at_work(&mirror.pool),
+                others.are_at_work(&mirror.pool)
+            );
+            (one, other)
+        };
+        let flavor = if client == "mariadb" {
+            pintail_probe::SourceFlavor::MariaDb
+        } else {
+            pintail_probe::SourceFlavor::Mysql
+        };
+        let long = "SELECT SLEEP(5) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?";
+        let named = ours.ended_after(std::time::Duration::from_secs(60), flavor, long);
+        for (statement, expected) in [
+            (named.as_str(), (Some(true), Some(false))),
+            // A proxy took the name out, so it may be either.
+            (long, (Some(true), Some(true))),
+            ("SELECT SLEEP(5), ?", (Some(false), Some(false))),
+        ] {
+            assert_eq!(at_work().await, (Some(false), Some(false)), "{image}");
+            let (ran, seen) = tokio::join!(busy.exec_drop(statement, ("app",)), async {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                at_work().await
+            });
+            ran.expect(statement);
+            assert_eq!(seen, expected, "{image}: {statement}");
+        }
     }
 }
 

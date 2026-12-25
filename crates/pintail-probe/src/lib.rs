@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         LazyLock, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -904,15 +904,10 @@ async fn probe_but(
         .query_first("SELECT CONNECTION_ID()")
         .await?
         .unwrap_or_default();
-    if let Some(pace) = pace {
-        pace.connection.store(connection_id, Ordering::Relaxed);
-    }
-    let limit = pace.map(|pace| pace.limit);
+    let limited = |select| limited(pace, flavor, select);
     let raw_tables: Vec<(String, Option<String>, Option<u64>)> = connection
         .exec(
-            ended_after(
-                limit,
-                flavor,
+            limited(
                 "SELECT TABLE_NAME, ENGINE, TABLE_ROWS \
                  FROM information_schema.TABLES \
                  WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' \
@@ -1029,9 +1024,7 @@ async fn probe_but(
     if !tables.is_empty() {
         let surviving: Vec<String> = connection
             .exec(
-                ended_after(
-                    limit,
-                    flavor,
+                limited(
                     "SELECT TABLE_NAME FROM information_schema.TABLES \
                      WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
                 ),
@@ -1148,8 +1141,8 @@ pub fn forget_patience(whose: &str) {
 struct Pace {
     limit: Duration,
     answers: AtomicUsize,
-    /// What the server calls the connection, once it has said so.
-    connection: AtomicU64,
+    /// What the probe asks.
+    statements: Statements,
 }
 
 impl Pace {
@@ -1157,7 +1150,7 @@ impl Pace {
         Self {
             limit,
             answers: AtomicUsize::new(0),
-            connection: AtomicU64::new(0),
+            statements: Statements::default(),
         }
     }
 
@@ -1217,48 +1210,73 @@ impl Pace {
     }
 }
 
-/// Whether the server is at the statement that was sent to it over the
-/// connection it calls `ours`. Every account may see its own sessions. Behind a
-/// proxy the session can have another number than the one that was told: then
-/// a statement like it has to be there.
-/// `None` where the server does not say.
+/// The statements of one probe, as the server shows them among its sessions.
+/// Each carries this name. The number of the session tells less: behind a
+/// proxy it can be another one's, and after a restart it is given anew.
+#[derive(Clone, Debug)]
 #[doc(hidden)]
-pub async fn is_at_work(pool: &Pool, ours: u64) -> Option<bool> {
-    let mut connection = connect(pool).await.ok()?;
-    let sessions: Vec<(u64, String)> = connection
-        .exec(
-            "SELECT ID, COMMAND FROM information_schema.PROCESSLIST \
-             WHERE ID = ? OR (ID <> CONNECTION_ID() AND COMMAND <> 'Sleep' \
-               AND INFO LIKE '%information_schema.%')",
-            (ours,),
-        )
-        .await
-        .ok()?;
-    Some(match sessions.iter().find(|(id, _)| *id == ours) {
-        Some((_, command)) => command != "Sleep",
-        None => !sessions.is_empty(),
-    })
+pub struct Statements(String);
+
+/// What the names of all probes begin with.
+const OF_A_PROBE: &str = "pintail probe ";
+
+impl Default for Statements {
+    fn default() -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.unwrap_or_default().as_nanos();
+        Self(format!("{OF_A_PROBE}{now}-{count}"))
+    }
 }
 
-/// `select` with a limit that the server keeps: it ends the statement and says
-/// so, and none runs on there for nobody. The limit is the statement's own. One
-/// that is set for the session stays with a connection that goes back to a
-/// pool which does not reset it, and would end the next copy.
-fn ended_after(limit: Option<Duration>, flavor: SourceFlavor, select: &str) -> String {
-    let Some(limit) = limit else {
-        return select.to_owned();
-    };
-    match flavor {
-        SourceFlavor::Mysql => select.replacen(
-            "SELECT",
-            &format!("SELECT /*+ MAX_EXECUTION_TIME({}) */", limit.as_millis()),
-            1,
-        ),
-        SourceFlavor::MariaDb => format!(
-            "SET STATEMENT max_statement_time={} FOR {select}",
-            limit.as_secs_f64()
-        ),
+impl Statements {
+    /// `select` with this name, and with a limit that the server keeps: it ends
+    /// the statement and says so, and none runs on there for nobody. The limit
+    /// is the statement's own. One that is set for the session stays with a
+    /// connection that goes back to a pool which does not reset it, and would
+    /// end the next copy.
+    #[must_use]
+    pub fn ended_after(&self, limit: Duration, flavor: SourceFlavor, select: &str) -> String {
+        let (hint, before) = match flavor {
+            SourceFlavor::Mysql => (
+                format!("/*+ MAX_EXECUTION_TIME({}) */ ", limit.as_millis()),
+                String::new(),
+            ),
+            SourceFlavor::MariaDb => (
+                String::new(),
+                format!(
+                    "SET STATEMENT max_statement_time={} FOR ",
+                    limit.as_secs_f64()
+                ),
+            ),
+        };
+        let named = format!("SELECT {hint}/* {} */", self.0);
+        format!("{before}{}", select.replacen("SELECT", &named, 1))
     }
+
+    /// Whether the server is at one of these. `None` where it does not say.
+    /// Every account may see its own sessions. A proxy may take the names out:
+    /// a statement about the catalogue without one counts as one of these.
+    pub async fn are_at_work(&self, pool: &Pool) -> Option<bool> {
+        let question = format!(
+            "SELECT /* {OF_A_PROBE}asks */ INFO FROM information_schema.PROCESSLIST \
+             WHERE ID <> CONNECTION_ID() AND COMMAND <> 'Sleep' \
+               AND INFO LIKE '%information_schema.%'"
+        );
+        let mut connection = connect(pool).await.ok()?;
+        let running: Vec<String> = connection.query(question).await.ok()?;
+        let ours = |text: &String| text.contains(&self.0) || !text.contains(OF_A_PROBE);
+        Some(running.iter().any(ours))
+    }
+}
+
+/// `select` at the `pace` that a probe is held to, if it is.
+fn limited(pace: Option<&Pace>, flavor: SourceFlavor, select: &str) -> String {
+    pace.map_or_else(
+        || select.to_owned(),
+        |pace| pace.statements.ended_after(pace.limit, flavor, select),
+    )
 }
 
 /// Whether the server ended a statement at its limit: 3024 is `MySQL`'s way to
@@ -1298,7 +1316,7 @@ pub async fn probe_shapes(
     let began = tokio::time::Instant::now();
     let pace = Pace::of(limit);
     let asked = probe_but(pool, database, RowCounts::Estimated, known, Some(&pace));
-    let at_work = || is_at_work(pool, pace.connection.load(Ordering::Relaxed));
+    let at_work = || pace.statements.are_at_work(pool);
     match pace.keeps(asked, at_work).await {
         None => Err(not_in_time(
             "the source did not say in time what its tables look like".to_owned(),
@@ -1332,8 +1350,8 @@ pub async fn character_sets(
     database: &str,
     flavor: SourceFlavor,
 ) -> Result<Vec<(String, String, String)>, ProbeError> {
-    let question = ended_after(
-        Some(CHARACTER_SETS_WITHIN),
+    let question = Statements::default().ended_after(
+        CHARACTER_SETS_WITHIN,
         flavor,
         "SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_SET_NAME \
          FROM information_schema.COLUMNS \
@@ -1489,7 +1507,7 @@ async fn read_catalogue(
             pace.heard();
         }
     };
-    let limited = |select: &str| ended_after(pace.map(|pace| pace.limit), flavor, select);
+    let limited = |select: &str| limited(pace, flavor, select);
     // Which tables the columns and keys are read of, and the foreign keys.
     let one_of = |count: usize| match count {
         0 => "AND 1 = 0".to_owned(),
