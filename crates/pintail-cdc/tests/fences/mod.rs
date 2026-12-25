@@ -273,6 +273,14 @@ impl Mirror {
         .await
     }
 
+    /// The mirror has no place in the log of the server that answers, as after
+    /// a failover to another one: that its log is another one is no news.
+    fn stands_nowhere(&self) {
+        self.metadata()
+            .set_source_mark(pintail_meta::SourceMark::Place, DATABASE_ID, None)
+            .expect("no place");
+    }
+
     /// Why a cycle would copy everything, which it is not allowed to.
     async fn refusal(&self) -> String {
         let (report, targets) = self.open();
@@ -675,6 +683,7 @@ async fn a_copy_of_transactions_the_source_lost_is_made_again() {
     mirror.source("INSERT INTO kept VALUES (2,2);");
     let now = mirror.probe().await;
     mirror.recopy(&now, "kept").await.expect("recopy");
+    mirror.stands_nowhere();
     mirror.source(&format!(
         "SET sql_log_bin = 0; DELETE FROM kept WHERE id = 2; SET sql_log_bin = 1;\
          RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged = '{applied}';\
@@ -719,6 +728,7 @@ async fn a_copy_read_to_transactions_the_source_lost_is_made_again() {
         .clear_copy_mark(CopyMark::Holds, DATABASE_ID, "kept")
         .expect("no fence");
     drop(metadata);
+    mirror.stands_nowhere();
     mirror.source(&format!(
         "SET sql_log_bin = 0; DELETE FROM kept WHERE id = 2; SET sql_log_bin = 1;\
          RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged = '{applied}';\
@@ -2092,13 +2102,8 @@ async fn a_source_with_transactions_that_have_no_name_gets_no_mark_by_names() {
         drop(caught_up);
         mirror.assert_exact("line");
         mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE;");
-        let refused = mirror
-            .try_cycle()
-            .await
-            .err()
-            .map(|error| error.to_string());
-        let refused = refused.unwrap_or_default();
-        assert!(refused.contains("GTID_MODE"), "{image}: {refused}");
+        let waits = mirror.try_cycle_with(true).await.expect(image);
+        assert!(!waits.recopied && waits.stream.waits_for_source, "{image}");
     }
 }
 

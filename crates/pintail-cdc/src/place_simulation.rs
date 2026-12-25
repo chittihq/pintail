@@ -833,7 +833,6 @@ impl Simulation {
             Step::AsBegun | Step::Look => (first, 4),
         };
         let at_the_place = step == Step::AtThePlace;
-        let paid = self.placed().is_some();
         self.read(
             &mut position,
             &files,
@@ -842,11 +841,6 @@ impl Simulation {
             at_the_place,
             &mut owed_until,
         )
-        .inspect(|caught_up| {
-            if *caught_up && paid && owed_until.is_none() {
-                self.seen.remove(&id);
-            }
-        })
     }
 
     /// What follows from the place, where a stream begins in `first`.
@@ -881,6 +875,8 @@ impl Simulation {
         owed_until: &mut Option<String>,
     ) -> Result<bool, Ended> {
         let id = self.led_to;
+        // Read from there to the last file, its log has told everything.
+        let placed = self.placed().is_some();
         position.sent_by = Some(SERVERS[id].to_owned());
         position.asked_at = Some(self.clock);
         let mut durable = DurablePoint {
@@ -903,7 +899,11 @@ impl Simulation {
             let first = begins && !at_the_place;
             let before = durable.place.clone().filter(|_| first);
             position.opened(head, before.as_ref(), first);
+            let owed = owed_until.is_some();
             pay_what_is_owed(&self.metadata, DATABASE, position, owed_until).expect("paid");
+            if owed && owed_until.is_none() && placed && index + 1 == files.len() {
+                self.seen.remove(&id);
+            }
             self.or_rest(position, &mut durable, files)?;
             if !(begins && at_the_place) {
                 position.pos = HEAD;

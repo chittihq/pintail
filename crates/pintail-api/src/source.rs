@@ -338,6 +338,8 @@ mod tests {
                     // Begins again what a restart cut short, before it asks.
                     "pintail-api/supervisor.rs x1",
                     "pintail-cdc/lib.rs x1",
+                    // A model in tests alone, which has no source.
+                    "pintail-cdc/place_simulation.rs x1",
                 ],
             ),
             (

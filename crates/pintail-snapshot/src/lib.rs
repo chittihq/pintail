@@ -2305,24 +2305,26 @@ async fn marks_of(
     if flavor != SourceFlavor::Mysql {
         return Ok(marks);
     }
-    let Some(server) = server_name(connection).await else {
-        return Ok(marks);
-    };
-    let mode = connection
-        .query_first::<String, _>("SELECT @@GLOBAL.gtid_mode")
+    // In one question: the lock is held.
+    let said = connection
+        .query_first::<(String, String, u32), _>(
+            "SELECT @@server_uuid, @@GLOBAL.gtid_mode, UNIX_TIMESTAMP()",
+        )
         .await;
-    let unnamed = !matches!(mode, Ok(Some(mode)) if mode.eq_ignore_ascii_case("ON"));
+    let (server, mode, now) = match said {
+        Ok(Some(said)) => said,
+        Ok(None) | Err(mysql_async::Error::Server(_)) => return Ok(marks),
+        Err(error) => return Err(error.into()),
+    };
+    let unnamed = !mode.eq_ignore_ascii_case("ON");
     let owed = metadata.owed_after_a_copy(database_id, &server, unnamed)?;
     marks.push((SourceMark::UnnamedOn, owed));
     if let (Some(file), Some(position)) = (file.clone(), *position) {
-        let now = connection
-            .query_first::<u32, _>("SELECT UNIX_TIMESTAMP()")
-            .await?;
         let place = LogPlace {
             server,
             file,
             position,
-            begun: now.map(FileBegun::Until),
+            begun: Some(FileBegun::Until(now)),
             outlived: false,
         };
         marks.push((SourceMark::Place, Some(place.encoded())));

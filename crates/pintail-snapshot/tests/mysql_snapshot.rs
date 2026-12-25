@@ -369,10 +369,11 @@ async fn a_resumed_snapshot_does_not_reread_the_chunks_it_already_holds() {
         "a resume over a complete journal read {rows_read} rows at the source"
     );
     // The tail page that proves the table ended, the status reads around
-    // it, and the six that make sure it is still the same table; a hundred
-    // and more means the chunks were read again.
+    // it, the six that make sure it is still the same table, and the one that
+    // says in whose log the position is; a hundred and more means the chunks
+    // were read again.
     assert!(
-        selects <= 4 + 6,
+        selects <= 4 + 6 + 1,
         "a resume over a complete journal issued {selects} SELECTs against the source"
     );
     pool.disconnect().await.expect("disconnect source pool");
@@ -439,10 +440,10 @@ async fn a_resumed_keyless_table_skips_its_completed_pages() {
     .expect("resume over a complete journal");
     let selects = source_selects(&pool).await - before;
     assert_eq!(resumed.tables[0].rows, 3);
-    // Six of these make sure it is still the same table; its three pages
-    // read again would be three more.
+    // Six of these make sure it is still the same table, and one says in whose
+    // log the position is; its three pages read again would be three more.
     assert!(
-        selects <= 4 + 6,
+        selects <= 4 + 6 + 1,
         "a keyless resume issued {selects} SELECTs"
     );
     pool.disconnect().await.expect("disconnect source pool");
