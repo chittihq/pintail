@@ -250,6 +250,8 @@ pub enum SqlRejection {
     Killed,
     /// 3024: the statement ran past `max_execution_time`.
     TimedOut,
+    /// 1116: one FROM joins more tables than `MySQL` can.
+    TooManyTables,
     /// 1525: a typed literal whose text is not a value of its type.
     IncorrectValue,
     /// A regular expression was refused or its match stopped, by `MySQL`'s
@@ -2870,6 +2872,7 @@ fn query_bind_error(error: &pintail_sql::BindError) -> QueryError {
         BindError::GroupFunctionMisplaced(_) => SqlRejection::GroupFunctionMisplaced,
         BindError::ParameterCount(_) => SqlRejection::ParameterCount,
         BindError::IncorrectValue { .. } => SqlRejection::IncorrectValue,
+        BindError::TooManyTables => SqlRejection::TooManyTables,
         BindError::IllegalCollationMix { pair: true, .. } => SqlRejection::CollationMixOfTwo,
         BindError::IllegalCollationMix { pair: false, .. } => SqlRejection::CollationMixOfSeveral,
         _ => return QueryError::Invalid(error.to_string()),

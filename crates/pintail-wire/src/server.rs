@@ -4947,6 +4947,7 @@ fn error_kind(error: &QueryError) -> ErrorKind {
             SqlRejection::PlanningMemory => ErrorKind::ErUnknownError,
             SqlRejection::TimedOut => ErrorKind::ErQueryTimeout,
             SqlRejection::Killed => ErrorKind::ErQueryInterrupted,
+            SqlRejection::TooManyTables => ErrorKind::ErTooManyTables,
             SqlRejection::Regex(kind) => match kind {
                 RegexError::IllegalArgument => ErrorKind::ErRegexpIllegalArgument,
                 RegexError::InvalidBackReference => ErrorKind::ErRegexpInvalidBackRef,

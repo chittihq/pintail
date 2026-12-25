@@ -33,3 +33,31 @@ fn explaining_a_refused_statement_gives_its_own_error() {
         );
     }
 }
+
+/// `MySQL` joins 61 tables and no more, however they are written.
+#[test]
+fn a_join_of_more_than_61_tables_is_error_1116() {
+    let replica = Replica::seed();
+    let engine = replica.engine();
+    let joined = |count: usize, join: &str| {
+        let tables = (1..count)
+            .map(|id| format!(" {join} a t{id} ON t{id}.id = t{}.id", id - 1))
+            .collect::<Vec<_>>()
+            .concat();
+        engine.execute(DATABASE, &format!("SELECT COUNT(*) FROM a t0{tables}"), 10)
+    };
+    for join in ["JOIN", "LEFT JOIN"] {
+        assert!(joined(61, join).is_ok(), "{join}");
+        let refused = joined(62, join).expect_err("62 tables");
+        assert!(
+            matches!(
+                refused,
+                pintail_wire::QueryError::Rejected {
+                    rejection: pintail_wire::SqlRejection::TooManyTables,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+    }
+}

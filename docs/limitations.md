@@ -41,7 +41,6 @@ stays readable as a list of things to fix.
   answers 63.
 - A chain of more than 52 `RIGHT JOIN` ends the server on the default stack.
   With `RUST_MIN_STACK` at 64 MiB about 1,200 answer.
-- A join of more than 61 tables is not refused, as it is in MySQL.
 - Correlated subqueries decorrelate when the inner side is a single filtered
   table and every correlated conjunct is a comparison spanning the two scopes
   (equalities key the hash join; ranges ride the residual or nested loop);

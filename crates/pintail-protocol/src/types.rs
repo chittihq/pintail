@@ -271,6 +271,8 @@ pub enum ErrorKind {
     /// concurrent queries so an operator reading the log is not sent
     /// hunting a connection limit that is not the cause.
     ErConCountError = 1040,
+    /// 1116: one FROM joins more tables than `MySQL` can.
+    ErTooManyTables = 1116,
     /// 3024: the statement ran past `max_execution_time`.
     ErQueryTimeout = 3024,
     /// 1105: anything without a more specific code.
@@ -405,6 +407,7 @@ impl ErrorKind {
             | Self::ErCantAggregate2Collations
             | Self::ErCantAggregateNCollations
             | Self::ErWrongValue
+            | Self::ErTooManyTables
             | Self::ErQueryTimeout
             | Self::ErRegexpIllegalArgument
             | Self::ErRegexpInvalidBackRef

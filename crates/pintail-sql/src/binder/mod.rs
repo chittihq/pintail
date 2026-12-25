@@ -805,6 +805,9 @@ impl<'catalog> Binder<'catalog> {
     fn bind_select(&self, select: &Select, ctes: &[BoundCte]) -> Result<BoundQuery, BindError> {
         crate::planning::check();
         validate_select_shape(select)?;
+        if tables_joined(&select.from) > MAX_JOINED_TABLES {
+            return Err(BindError::TooManyTables);
+        }
 
         // An INNER join's ON and the WHERE clause filter the same rows, so a
         // correlated subquery written in one can be read in the other. Only
@@ -7154,6 +7157,30 @@ fn distinct_when_compared(inner: &BoundExpr, outer: &BoundExpr) -> bool {
     }
 }
 
+/// The most tables one FROM may join, as in `MySQL`.
+const MAX_JOINED_TABLES: usize = 61;
+
+/// The tables `from` joins, those of joins in parentheses included.
+fn tables_joined(from: &[TableWithJoins]) -> usize {
+    let mut count = 0;
+    let mut rest = from.iter().collect::<Vec<_>>();
+    while let Some(joined) = rest.pop() {
+        for factor in
+            std::iter::once(&joined.relation).chain(joined.joins.iter().map(|join| &join.relation))
+        {
+            if let TableFactor::NestedJoin {
+                table_with_joins, ..
+            } = factor
+            {
+                rest.push(table_with_joins);
+            } else {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 /// ANDs a non-empty conjunct list back into one expression.
 fn and_all(conjuncts: &[&Expr]) -> Option<Expr> {
     let mut all = conjuncts.first().map(|first| (*first).clone())?;
@@ -12963,6 +12990,8 @@ fn object_name_parts(name: &ObjectName) -> Result<Vec<&str>, BindError> {
 /// A catalog, ambiguity, type, literal, or supported-surface binding error.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BindError {
+    /// One FROM joins more tables than `MySQL` does.
+    TooManyTables,
     /// This binder entry point accepts query statements only.
     UnsupportedStatement(String),
     /// A query-level clause is not implemented yet.
@@ -13195,6 +13224,10 @@ impl fmt::Display for Rendered<'_> {
             BindError::GroupFunctionMisplaced(expression) => {
                 write!(formatter, "invalid use of group function: {expression}")
             }
+            BindError::TooManyTables => write!(
+                formatter,
+                "Too many tables; MySQL can only use {MAX_JOINED_TABLES} tables in a join"
+            ),
             BindError::ParameterCount(name) => write!(
                 formatter,
                 "Incorrect parameter count in the call to native function '{name}'"
