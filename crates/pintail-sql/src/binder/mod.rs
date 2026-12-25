@@ -2137,6 +2137,21 @@ impl<'catalog> Binder<'catalog> {
                     }
                 }
             }
+            // Two of the DISTINCT pairs that both equal one row's values
+            // would answer that row twice.
+            let mut both_sides = left_tables.to_vec();
+            both_sides.extend(right_tables.iter().cloned());
+            if !pairs.iter().all(|(outer, inner)| {
+                match (
+                    bind_expr(inner, &probe_scope, None),
+                    bind_expr(outer, &both_sides, None),
+                ) {
+                    (Ok(inner), Ok(outer)) => distinct_when_compared(&inner, &outer),
+                    _ => false,
+                }
+            }) {
+                return None;
+            }
             let alias = format!(
                 "{WIDENED_PAIRS_PREFIX}{}_{}",
                 left_tables.len(),
@@ -2322,6 +2337,23 @@ impl<'catalog> Binder<'catalog> {
             keys.push((key, outer_side));
         }
         if keys.is_empty() {
+            return Err(unsupported());
+        }
+        // The aggregate is grouped by the inner keys, once for every outer
+        // row, so the rows a group folds must be the ones the correlation
+        // holds equal.
+        if (aggregate || windowed)
+            && !keys.iter().all(|(name, outer_side)| {
+                let inner = Expr::Identifier(Ident::new(name.clone()));
+                match (
+                    bind_expr(&inner, &probe_scope, None),
+                    bind_expr(outer_side, tables, None),
+                ) {
+                    (Ok(inner), Ok(outer)) => distinct_when_compared(&inner, &outer),
+                    _ => false,
+                }
+            })
+        {
             return Err(unsupported());
         }
         let mut derived_query = subquery.clone();
@@ -6980,6 +7012,46 @@ fn outer_join_refusal(subquery: &Query) -> BindError {
     BindError::UnsupportedSubquery(format!(
         "a subquery in an outer join's ON condition correlated to the join's left side: {subquery}"
     ))
+}
+
+/// Whether grouping by `inner` makes the sets of rows that a comparison
+/// with `outer` holds equal: two values it keeps apart are never both equal
+/// to one value of `outer`, and two it puts together are never told apart.
+///
+/// The pairs named here compare in the domain the inner column is grouped
+/// in. Any other compares after a conversion - text with a number, a
+/// number of many digits as a double,
+/// bytes with a number - which can hold equal what grouping keeps apart.
+fn distinct_when_compared(inner: &BoundExpr, outer: &BoundExpr) -> bool {
+    let (Some(inner_type), Some(outer_type)) = (inner.data_type, outer.data_type) else {
+        return false;
+    };
+    let exact = |data_type: DataType| {
+        matches!(
+            data_type,
+            DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Decimal { .. }
+        )
+    };
+    let moment =
+        |data_type: DataType| matches!(data_type, DataType::Date32 | DataType::DateTime64 { .. });
+    match (inner_type, outer_type) {
+        (DataType::Time64 { .. }, DataType::Time64 { .. })
+        | (DataType::Utf8, DataType::Utf8)
+        | (DataType::Year, DataType::Year)
+        | (DataType::Float32, DataType::Float32)
+        | (DataType::Float64, DataType::Float64)
+        | (DataType::Binary, DataType::Binary) => true,
+        (inner, outer) => (exact(inner) && exact(outer)) || (moment(inner) && moment(outer)),
+    }
 }
 
 /// ANDs a non-empty conjunct list back into one expression.

@@ -379,3 +379,39 @@ fn a_cross_join_with_a_condition_keeps_the_pairs_it_accepts() {
         10
     );
 }
+
+/// Text compared with a number is equal in larger sets than DISTINCT makes
+/// of it. An outer join whose membership was joined on such pairs answered
+/// one row once per spelling.
+#[test]
+fn a_membership_compared_with_a_number_matches_a_row_once() {
+    for membership in [
+        "i.depot IN (SELECT x.depot FROM items x WHERE x.ai = d.id - d.id)",
+        "EXISTS (SELECT 1 FROM items x WHERE x.depot = i.depot AND x.ai = d.id - d.id)",
+    ] {
+        assert_eq!(
+            run(&format!(
+                "SELECT d.id, i.id FROM depots d LEFT JOIN items i ON i.depot = d.id \
+                 AND {membership} ORDER BY d.id, i.id"
+            )),
+            [["1", "1"], ["1", "2"], ["1", "3"], ["2", "4"], ["2", "5"]],
+            "{membership}"
+        );
+    }
+}
+
+/// Bytes compared with a number are equal in larger sets than grouping
+/// makes of them: '01' and '001' are both 1. An aggregate grouped by the
+/// bytes and joined on the number came back once for each.
+#[test]
+fn bytes_compared_with_a_number_answer_one_row() {
+    let bytes = "(SELECT id, CAST(IF(id < 3, CONCAT(REPEAT('0', id), '1'), '7') AS BINARY) AS vb \
+                 FROM items)";
+    assert_eq!(
+        run(&format!(
+            "SELECT d.id, (SELECT COUNT(*) FROM {bytes} i WHERE i.vb = d.id) FROM depots d \
+             ORDER BY d.id"
+        )),
+        [["1", "2"], ["2", "0"]]
+    );
+}
