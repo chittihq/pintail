@@ -66,19 +66,17 @@ pub enum SourceMark {
     /// The transactions applied that changed nothing mirrored, of the
     /// servers and tags none of whose transactions has.
     WithoutEffect,
-    /// The server in whose log the place beside the names of the transactions
-    /// is. Empty where it does not say, and [`SourceMark::NO_PLACE`] where
-    /// there is none and transactions without a name may have gone by.
-    PlaceOf,
-    /// The server that was seen without `gtid_mode = ON` since the place was
-    /// reached. What it wrote then can be told in its own log alone.
+    /// The place in a server's log that the position stands for: [`LogPlace`].
+    /// It counts at that position alone.
+    Place,
+    /// The servers that were seen without `gtid_mode = ON`, with a space
+    /// between them. What one wrote then can be told in its own log alone, from
+    /// the place on. It is owed for until everything is copied, or until that
+    /// log is read past the time.
     UnnamedOn,
 }
 
 impl SourceMark {
-    /// See [`SourceMark::PlaceOf`].
-    pub const NO_PLACE: &'static str = "-";
-
     /// What a backup calls it.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -87,7 +85,7 @@ impl SourceMark {
             Self::CopiedFrom => "copied_from",
             Self::VersionFloor => "version_floor",
             Self::WithoutEffect => "without_effect",
-            Self::PlaceOf => "place_of",
+            Self::Place => "place",
             Self::UnnamedOn => "unnamed_on",
         }
     }
@@ -98,7 +96,7 @@ impl SourceMark {
         Self::CopiedFrom,
         Self::VersionFloor,
         Self::WithoutEffect,
-        Self::PlaceOf,
+        Self::Place,
         Self::UnnamedOn,
     ];
 
@@ -110,6 +108,51 @@ impl SourceMark {
 
     fn key(self, database_id: &str) -> String {
         format!("cdc.{}.{database_id}", self.name())
+    }
+}
+
+/// A place in the log of one server: all that says so, or nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogPlace {
+    /// Whose log it is, by the UUID.
+    pub server: String,
+    /// The file.
+    pub file: String,
+    /// The offset in it.
+    pub position: u64,
+    /// When the file was begun, in Unix seconds, and by the server of which
+    /// number. A copy names the file and does not open it.
+    pub begun: Option<(u32, u32)>,
+}
+
+impl LogPlace {
+    /// The place as a checkpoint writes it beside its position.
+    #[must_use]
+    pub fn entry(&self, database_id: &str) -> (String, String) {
+        SourceMark::Place.entry(database_id, self.encoded())
+    }
+
+    /// The place as it is stored.
+    #[must_use]
+    pub fn encoded(&self) -> String {
+        let (at, by) = self.begun.unwrap_or_default();
+        format!("{} {} {at} {by} {}", self.server, self.position, self.file)
+    }
+
+    fn decoded(stored: &str) -> Option<Self> {
+        let mut parts = stored.splitn(5, ' ');
+        let server = parts.next()?.to_owned();
+        let position = parts.next()?.parse().ok()?;
+        let (at, by) = (
+            parts.next()?.parse::<u32>().ok()?,
+            parts.next()?.parse::<u32>().ok()?,
+        );
+        Some(Self {
+            server,
+            position,
+            begun: (at != 0).then_some((at, by)),
+            file: parts.next().filter(|file| !file.is_empty())?.to_owned(),
+        })
     }
 }
 
@@ -587,6 +630,55 @@ impl MetaStore {
             (!self.is_polled(database_id)? && marks_count(&self.connection, database_id)?)
                 .then_some(value),
         )
+    }
+
+    /// The place the position of `database_id` stands for, where that was
+    /// recorded with it. One recorded with another position, as an earlier
+    /// release leaves it behind, is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn log_place(&self, database_id: &str) -> Result<Option<LogPlace>> {
+        let stored = self.source_mark(SourceMark::Place, database_id)?;
+        let place = stored.as_deref().and_then(LogPlace::decoded);
+        let position = self.snapshot_checkpoint(database_id)?;
+        Ok(place.filter(|place| {
+            position.is_some_and(|position| {
+                position.binlog_file.as_deref() == Some(place.file.as_str())
+                    && position.binlog_pos == Some(place.position)
+            })
+        }))
+    }
+
+    /// The servers of [`SourceMark::UnnamedOn`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn servers_owed_for(&self, database_id: &str) -> Result<Vec<String>> {
+        let stored = self.source_mark(SourceMark::UnnamedOn, database_id)?;
+        let stored = stored.unwrap_or_default();
+        Ok(stored.split_whitespace().map(str::to_owned).collect())
+    }
+
+    /// Puts `server` among them, or takes it away.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read or written.
+    pub fn owe_for_server(&self, database_id: &str, server: &str, owed: bool) -> Result<()> {
+        let mut servers = self.servers_owed_for(database_id)?;
+        if servers.iter().any(|known| known == server) == owed {
+            return Ok(());
+        }
+        if owed {
+            servers.push(server.to_owned());
+        } else {
+            servers.retain(|known| known != server);
+        }
+        let servers = Some(servers.join(" ")).filter(|servers| !servers.is_empty());
+        self.set_source_mark(SourceMark::UnnamedOn, database_id, servers.as_deref())
     }
 
     /// Whether the database is polled at the moment. A position in a log that

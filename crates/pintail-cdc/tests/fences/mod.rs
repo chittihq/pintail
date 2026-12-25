@@ -4175,25 +4175,81 @@ async fn transactions_without_a_name_in_files_of_their_own_are_not_stepped_over(
     }
 }
 
-/// The logs of a source are numbered anew, lower or higher than the file this
-/// mirror stands in: all it has of its history is there, and is read on from.
+/// The logs of a source are numbered anew, which leaves it all of its history
+/// that this mirror needs. Only where the file this mirror stands in is not
+/// there, and later ones are, does that look like a purge: one copy is made
+/// then, and the reason given.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn logs_that_are_numbered_anew_cost_no_copy() {
+async fn logs_that_are_numbered_anew_cost_no_copy_but_where_a_file_is_gone() {
     let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
     mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS; INSERT INTO line VALUES (1);");
     mirror.cycle().await;
-    for (id, number) in [(2, 1), (3, 700), (4, 700), (5, 3)] {
+    for (id, number, higher) in [
+        (2, 1, false),
+        (3, 700, true),
+        (4, 700, false),
+        (5, 3, false),
+    ] {
         mirror.renumber_logs(number);
-        for write in [
-            String::new(),
-            format!("FLUSH BINARY LOGS; INSERT INTO line VALUES ({id});"),
+        for (write, copied) in [
+            (String::new(), higher),
+            (
+                format!("FLUSH BINARY LOGS; INSERT INTO line VALUES ({id});"),
+                false,
+            ),
         ] {
             mirror.source(&format!("{write} SELECT 1;"));
             let result = mirror.try_cycle_with(true).await.expect("catch-up");
-            assert!(!result.recopied, "numbered from {number}");
+            assert_eq!(result.recopied, copied, "numbered from {number}");
             drop(result);
             mirror.assert_exact("line");
         }
+    }
+}
+
+/// The mode is taken down while a stream is open, which goes on until it comes
+/// to a transaction without a name. More of them follow, so nothing is copied
+/// then: the mirror waits, and copies once when the mode is back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn an_open_stream_that_meets_a_transaction_without_a_name_waits() {
+    let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("INSERT INTO line VALUES (1);");
+    let (report, targets) = mirror.open();
+    let options = CdcOptions {
+        blocking: false,
+        follow: Some(std::time::Duration::from_secs(8)),
+        ..CdcOptions::default()
+    };
+    let cycle = Box::pin(run_cdc(
+        &mirror.pool,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        options,
+    ));
+    let writes = async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        mirror.source(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+             INSERT INTO line VALUES (2);",
+        );
+    };
+    let (followed, ()) = tokio::join!(cycle, writes);
+    let followed = followed.expect("a followed cycle");
+    assert!(!followed.recopied && followed.stream.waits_for_source);
+    drop(followed);
+    assert_eq!(mirror.mirrored("line"), ["1"]);
+    mirror.source(
+        "INSERT INTO line VALUES (3); SET GLOBAL gtid_mode = ON_PERMISSIVE; \
+         SET GLOBAL gtid_mode = ON;",
+    );
+    for copied in [true, false] {
+        let result = mirror.try_cycle_with(true).await.expect("catch-up");
+        assert_eq!(result.recopied, copied);
+        drop(result);
+        mirror.assert_exact("line");
     }
 }

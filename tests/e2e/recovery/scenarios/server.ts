@@ -226,7 +226,7 @@ const atRest = (ctx: Context, how: 'followed' | 'stopped' | 'earlier') => alone(
   wrong.push(...await exact(subject, 'written-after'))
   const taken = [...early, ...await copied()]
   ctx.check('server:a-source-at-rest-costs-what-it-must', taken.length === (how === 'stopped' ? 1 : 0), taken.join(', '))
-  if (how === 'stopped') ctx.check('server:the-log-says-why', taken.some(line => /was purged/.test(line)), taken.join(', '))
+  if (how === 'stopped') ctx.check('server:the-log-says-why', taken.some(line => /where this mirror stands, is gone/.test(line)), taken.join(', '))
   ctx.check('server:a-source-at-rest-is-exact', !wrong.length, wrong.join(' || '))
   await subject.prove()
 })
@@ -344,6 +344,63 @@ const modeThenFailover = (ctx: Context) => pair(ctx, async (subject, primary, re
   const taken = await copied()
   ctx.check('server:a-switch-after-another-mode-copies', taken.length === 1 && /did not have gtid_mode = ON/.test(taken[0]), taken.join(', '))
   ctx.check('server:a-switch-after-another-mode-loses-nothing', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
+/**
+ * The next server is in a file of the same name, and writes nothing at first.
+ * The place becomes its own all the same, and what it writes without a GTID
+ * while the mirror is stopped is missed there.
+ */
+const namelessAfterASwitch = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  const file = async (source: Source) => String(((await source.root.query({ sql: 'SHOW BINARY LOG STATUS', rowsAsArray: true }))[0] as unknown[][])[0][0])
+  await level(primary, replica)
+  while (await file(replica) < await file(primary)) await statement(replica, 'FLUSH BINARY LOGS')
+  while (await file(primary) < await file(replica)) await statement(primary, 'FLUSH BINARY LOGS')
+  // The offset is one that the other server's file does not have.
+  await subject.sql(`INSERT INTO a_side VALUES(9000,1,'level')`)
+  const wrong = await exact(subject, 'level-in-one-file')
+  await level(primary, replica)
+  const copied = await copies(subject)
+  await promote(replica)
+  await subject.configure({ dsn: subject.directDsn(replica) })
+  await subject.follow(replica)
+  // Some looks at it, with nothing new there.
+  await Bun.sleep(5_000)
+  wrong.push(...await exact(subject, 'at-rest-on-the-other'))
+  const early = await copied()
+  await ctx.stop()
+  await throughModes(replica, ...down)
+  await statement(replica, `INSERT INTO ${subject.schema}.a_side VALUES(20000,1,'nameless')`)
+  await throughModes(replica, ...up)
+  await ctx.start()
+  wrong.push(...await exact(subject, 'named-again', 90_000))
+  const taken = await copied()
+  ctx.check('server:a-switch-copies-nothing', !early.length, early.join(', '))
+  ctx.check('server:nameless-writes-after-a-switch-cost-one-copy', taken.length === 1, taken.join(', '))
+  ctx.check('server:nameless-writes-after-a-switch-are-not-lost', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+/** The wait is over, and the stream fails before it begins: that says nothing of what was written, and is tried again. */
+const waitEndsBadly = (ctx: Context, how: 'cut' | 'mode') => alone(ctx, async (subject, source) => {
+  const copied = await copies(subject)
+  const waits = async () => Boolean((await subject.status()).replication.waiting_for_source)
+  await throughModes(source, ...down)
+  await until('it waits', waits, 30_000)
+  let open = () => {}
+  subject.proxy.streamGate = new Promise<void>(resolve => { open = resolve })
+  const before = subject.proxy.heldStreams
+  await throughModes(source, ...up)
+  await until('a stream is asked for', async () => subject.proxy.heldStreams > before, 30_000)
+  subject.proxy.streamGate = undefined
+  if (how === 'mode') { await throughModes(source, 'ON_PERMISSIVE'); open(); await Bun.sleep(3_000); await until('it waits again', waits, 30_000); await throughModes(source, 'ON') }
+  else { subject.proxy.cut(); open(); await Bun.sleep(3_000); subject.proxy.restore() }
+  const wrong = await exact(subject, 'named-again', 90_000)
+  await subject.sql(round(2))
+  wrong.push(...await exact(subject, 'written-after'))
+  const taken = await copied()
+  ctx.check('server:a-stream-that-fails-is-no-proof', !taken.length, taken.join(', '))
+  ctx.check('server:the-wait-ends-by-itself', !wrong.length, wrong.join(' || '))
   await subject.prove()
 })
 
@@ -1724,7 +1781,10 @@ const hangs = (ctx: Context, unread = false) => pair(ctx, async (subject, primar
   await subject.prove()
 })
 
-/** The commit ends and the file it is in is purged before the mirror looks again: the log cannot say any more that it is the same transaction. */
+/**
+ * The commit ends and the file it is in is purged before the mirror looks again: the log cannot say any more that it is the same transaction.
+ * Nobody is asked about the server. What else that file held cannot be told, so everything is copied once, for that reason alone.
+ */
 const hangsAndPurged = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await promote(replica)
   await ctx.restart()
@@ -1749,8 +1809,10 @@ const hangsAndPurged = (ctx: Context) => pair(ctx, async (subject, primary, repl
   await subject.sql(round(2))
   wrong.push(...await exact(subject, 'goes-on'))
   const again = await copied()
-  const asked = ctx.reports.filter(report => report.level === 'error').map(report => report.message.slice(0, 200))
-  ctx.check('server:a-purge-is-no-reset', !again.length && !wrong.length && !asked.length, [...again, ...wrong, ...asked].join(' || '))
+  const asked = ctx.reports.filter(report => report.level === 'error').map(report => report.message)
+  const gone = (line: string) => /cdc\.resnapshot .*where this mirror stands, is gone/.test(line)
+  ctx.check('server:a-purge-is-no-reset', !wrong.length && asked.every(gone), [...wrong, ...asked].join(' || '))
+  ctx.check('server:a-purged-place-costs-one-copy', again.length === 1 && again.every(gone), again.join(' || '))
   await subject.prove()
 })
 
@@ -1910,6 +1972,9 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-mode-off', area: 'operator', long: true, promise, run: ctx => waitsForMode(ctx, 'OFF') },
   { slug: 'server-mode-added-meanwhile', area: 'operator', promise, run: addedInMode },
   { slug: 'server-mode-then-failover', area: 'operator', long: true, promise, run: modeThenFailover },
+  { slug: 'server-mode-back-then-cut', area: 'operator', long: true, promise, run: ctx => waitEndsBadly(ctx, 'cut') },
+  { slug: 'server-mode-back-and-down', area: 'operator', long: true, promise, run: ctx => waitEndsBadly(ctx, 'mode') },
+  { slug: 'server-nameless-after-a-switch', area: 'operator', long: true, promise, run: namelessAfterASwitch },
   { slug: 'server-at-rest-followed', area: 'operator', promise, run: ctx => atRest(ctx, 'followed') },
   { slug: 'server-at-rest-stopped', area: 'operator', long: true, promise, run: ctx => atRest(ctx, 'stopped') },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },

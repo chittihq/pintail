@@ -951,14 +951,18 @@ stays readable as a list of things to fix.
   polled. Under polling the copy of a single table is refused for as long, if
   the account lacks `REPLICATION CLIENT`.
 - A transaction that was written without a GTID costs one copy of everything
-  once `gtid_mode` is `ON` again. It is missed without a word where the
-  mirror's place in the log says nothing: after a switch to another server, if
-  the mirror did not see the mode of the first one, or where the mode went there and back between a copy by an account that lacks
-  `REPLICATION CLIENT` and the first change after it. Take a forced snapshot
-  then. Releases 0.1.6 to 0.1.9 can miss such a transaction on the same server
-  as well, and an upgrade does not bring it back.
-- Where a source purged the file the mirror stood in while it was not running,
-  everything is copied again even if nothing was written meanwhile.
+  once `gtid_mode` is `ON` again. So does a source whose mode was seen, where
+  its log cannot show afterwards that there was none: after a switch to another
+  server, after `RESET BINARY LOGS`, or where the file the mirror stood in is
+  gone, as after a purge while the mirror was not running or was making a long
+  copy.
+- Such a transaction is missed without a word where the mirror neither saw the
+  mode nor has a place in that log: written on another server before a switch to
+  it; in a log that was started over and purged before the mirror looked, or by
+  an account that may not ask for the log files; or between a copy by an account
+  that lacks `REPLICATION CLIENT` and the first change after it. Take a forced
+  snapshot then. Releases 0.1.6 to 0.1.9 can miss it on the same server as well,
+  and an upgrade does not bring it back.
 - A database whose DSN has `pool_max=1` cannot be copied, and neither can a
   table of it: a copy needs two connections, and waits for the second without
   end.

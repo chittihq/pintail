@@ -618,7 +618,7 @@ fn by_its_log(known: &Known, server: Option<&str>, why: String) -> Doubt {
 /// The `gtid_mode` of a server that does not give every transaction a GTID.
 /// It sends its log by them to nobody then. `None` also of one that does not
 /// say, which refuses the stream if it is so.
-async fn unnamed_mode(connection: &mut Conn) -> Result<Option<String>, CdcError> {
+pub(crate) async fn unnamed_mode(connection: &mut Conn) -> Result<Option<String>, CdcError> {
     match connection
         .query_first::<String, _>("SELECT @@GLOBAL.gtid_mode")
         .await
@@ -630,7 +630,7 @@ async fn unnamed_mode(connection: &mut Conn) -> Result<Option<String>, CdcError>
 }
 
 /// The log files of a server, and their sizes.
-async fn log_files(connection: &mut Conn) -> Result<Vec<(String, u64)>, CdcError> {
+pub(crate) async fn log_files(connection: &mut Conn) -> Result<Vec<(String, u64)>, CdcError> {
     Ok(connection
         .query::<mysql_async::Row, _>("SHOW BINARY LOGS")
         .await?
@@ -1234,6 +1234,12 @@ impl Source {
     #[must_use]
     pub fn server(&self) -> Option<&str> {
         self.server.as_deref()
+    }
+
+    /// The same, for a connection that outlives the others: a pool does not
+    /// close before all it gave out are back.
+    pub(crate) fn again(&self) -> Self {
+        bound(&self.opts, self.server.clone())
     }
 
     /// A connection to the same server whose session is as it comes, without

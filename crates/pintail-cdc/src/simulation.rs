@@ -352,6 +352,7 @@ impl Simulation {
                 floor: 0,
                 carry: 0,
                 stored_at_resume: 0,
+                place: None,
             },
             position,
             pending: PendingTransaction::default(),
@@ -879,6 +880,7 @@ impl Simulation {
             floor: self.position.floor,
             carry: self.position.carry,
             stored_at_resume,
+            place: None,
         };
         self.verify_table_defaults(step, resume);
         let replay = (0..self.log.len())

@@ -34,7 +34,7 @@ pub use control::{
     InviteRecord, NewApiKey, NewAuditEvent, NewInvite, SyncRunRecord, TableRecord, UserRecord,
     WorkspaceMemberRecord, WorkspaceRecord,
 };
-pub use fences::{CopyMark, PolledSource, SPELLINGS_REASON, SnapshotFence, SourceMark};
+pub use fences::{CopyMark, LogPlace, PolledSource, SPELLINGS_REASON, SnapshotFence, SourceMark};
 pub use maintenance::AgePrune;
 
 const CURRENT_SCHEMA_VERSION: u32 = 26;
