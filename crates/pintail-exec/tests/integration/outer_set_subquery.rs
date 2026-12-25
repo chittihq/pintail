@@ -474,7 +474,7 @@ fn the_first_row_of_an_ordering_keeps_a_disjunction_in_its_condition() {
         &fixture,
         "SELECT p.id, \
            (SELECT s.id FROM scans s INNER JOIN zones z ON z.id = s.zone_id \
-             WHERE s.parcel_id = p.id AND (s.ok = 1 OR s.zone_id + z.id = 4) \
+             WHERE s.parcel_id = p.id AND (s.ok = 1 OR s.zone_id + z.id = 4) AND z.open + s.id > 0 \
              ORDER BY s.id LIMIT 1) AS earliest \
          FROM parcels p ORDER BY p.id",
     );
@@ -532,6 +532,123 @@ fn a_subquery_with_nothing_to_join_the_outer_rows_on_stays_per_row() {
         let wanted = weight(parcel) % 2;
         let expected = (1..=SCANS).filter(|k| scan(*k).2 % 2 == wanted).count();
         assert_eq!(row[1], expected.to_string(), "parcel {parcel}");
+    }
+}
+
+/// The first row of an ordering keeps what its text does not say: each
+/// spelling on the left was read as another one when the form was written
+/// out and read again. `sets` counts the forms that ran; a shape that has
+/// none is answered row by row.
+#[test]
+fn the_first_row_of_an_ordering_reads_as_written() {
+    let fixture = fixture(PARCELS);
+    let first = |item: &str, join: &str, filter: &str, order: &str| {
+        format!(
+            "SELECT p.id, (SELECT {item} FROM scans s {join} WHERE s.parcel_id = p.id{filter} \
+             ORDER BY {order} LIMIT 1) AS v FROM parcels p ORDER BY p.id"
+        )
+    };
+    let zones = "INNER JOIN zones z ON z.id = s.zone_id";
+    for (written, plain, sets) in [
+        // A literal's backslashes, once in the condition and once in the
+        // select list.
+        (
+            first(
+                "s.id",
+                zones,
+                r" AND CONCAT(s.id, 'd') REGEXP '^\\d+d$'",
+                "s.id",
+            ),
+            first(
+                "s.id",
+                zones,
+                " AND CONCAT(s.id, 'd') REGEXP '^[0-9]+d$'",
+                "s.id",
+            ),
+            1,
+        ),
+        (
+            first(r"'a\\nb'", zones, "", "s.id"),
+            first(
+                "CONCAT('a', CHAR(92 USING utf8mb4), 'nb')",
+                zones,
+                "",
+                "s.id",
+            ),
+            1,
+        ),
+        // `!` binds tighter than a comparison and than addition.
+        (
+            first("s.id", zones, " AND !s.ok = 1", "s.id"),
+            first("s.id", zones, " AND s.ok = 0", "s.id"),
+            1,
+        ),
+        (
+            first("s.id", zones, "", "!s.ok + 1 DESC, s.id"),
+            first(
+                "s.id",
+                zones,
+                "",
+                "IF(s.ok = 0, 2, IF(s.ok IS NULL, NULL, 1)) DESC, s.id",
+            ),
+            1,
+        ),
+        // A key that is the select item's alias is the item, not the column
+        // of that name.
+        (
+            first("-s.ok AS ok", zones, "", "ok, s.id"),
+            first("-s.ok", zones, "", "-s.ok, s.id"),
+            1,
+        ),
+        (
+            first("-s.ok AS ok", zones, "", "(ok), s.id"),
+            first("-s.ok", zones, "", "-s.ok, s.id"),
+            1,
+        ),
+        // Inside an expression the name is the column's.
+        (
+            first("-s.ok AS ok", zones, "", "ok + 0, s.id"),
+            first("-s.ok", zones, "", "s.ok, s.id"),
+            0,
+        ),
+        // One no table of the subquery has is the alias, whatever the outer
+        // row has.
+        (
+            first(
+                "-s.ok AS weight",
+                zones,
+                " AND p.weight >= 0",
+                "weight + 0, s.id",
+            ),
+            first("-s.ok", zones, " AND p.weight >= 0", "-s.ok, s.id"),
+            0,
+        ),
+        // A NATURAL join pairs the names the subquery's own tables share.
+        (
+            first(
+                "s.id",
+                "NATURAL JOIN (SELECT id AS zone_id, -1 AS weight FROM zones) z",
+                " AND p.weight >= 0",
+                "s.id",
+            ),
+            first("s.id", zones, " AND p.weight >= 0", "s.id"),
+            0,
+        ),
+        (
+            first(
+                "s.id",
+                "JOIN (SELECT id AS zone_id FROM zones) z USING (zone_id)",
+                "",
+                "s.id",
+            ),
+            first("s.id", zones, "", "s.id"),
+            1,
+        ),
+    ] {
+        let (rows, _, ran) = run(&fixture, &written);
+        assert_eq!(rows.len() as u64, PARCELS);
+        assert_eq!(rows, run(&fixture, &plain).0, "{written}");
+        assert_eq!(ran, sets, "{written}");
     }
 }
 

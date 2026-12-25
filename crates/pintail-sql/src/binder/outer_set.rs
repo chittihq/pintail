@@ -70,7 +70,7 @@ use pintail_types::DataType;
 use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName,
     OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
-    TableWithJoins,
+    TableWithJoins, WindowType,
 };
 
 use super::{Binder, BoundCte, and_all, bind_expr, split_and_conjuncts};
@@ -125,6 +125,85 @@ fn inner_join(relation: TableFactor, condition: Expr) -> Join {
         global: false,
         join_operator: JoinOperator::Inner(JoinConstraint::On(condition)),
     }
+}
+
+/// `ROW_NUMBER() OVER (PARTITION BY ordinal ORDER BY keys)`. The clauses go
+/// into a parsed template as syntax trees: written out and read again they
+/// would lose what their text does not say - parentheses their place in the
+/// tree stands for, backslashes a literal was already read from, `!` that
+/// prints as the looser NOT.
+///
+/// ORDER BY looks a bare name up in the select list first and a window does
+/// not, so a key that is the select item's alias becomes the item.
+fn rank_expression(
+    order: &OrderBy,
+    projection: &[SelectItem],
+    ordinal: &Expr,
+) -> Result<Expr, &'static str> {
+    let rebound = "its form does not bind";
+    let OrderByKind::Expressions(keys) = &order.kind else {
+        return Err(rebound);
+    };
+    let mut keys = keys.clone();
+    if let [SelectItem::ExprWithAlias { expr, alias }] = projection {
+        let is_alias = |name: &Expr| {
+            matches!(name, Expr::Identifier(name)
+                if name.value.eq_ignore_ascii_case(&alias.value))
+        };
+        for key in &mut keys {
+            let mut name = &key.expr;
+            while let Expr::Nested(inner) = name {
+                name = inner;
+            }
+            if is_alias(name) {
+                key.expr = Expr::Nested(Box::new(expr.clone()));
+                continue;
+            }
+            // Inside an expression the name is a column's of the subquery,
+            // then the alias, then a column's of the outer row. Here the
+            // outer row's columns stand beside the subquery's.
+            let mut inside = false;
+            let _: ControlFlow<()> = sqlparser::ast::visit_expressions(&key.expr, |node| {
+                inside |= is_alias(node);
+                ControlFlow::Continue(())
+            });
+            if inside {
+                return Err("an ORDER BY key uses the select alias inside an expression");
+            }
+        }
+    }
+    let mut rank = crate::parse_expression("ROW_NUMBER() OVER (PARTITION BY 1 ORDER BY 1)")
+        .map_err(|_| rebound)?;
+    let Expr::Function(function) = &mut rank else {
+        return Err(rebound);
+    };
+    let Some(WindowType::WindowSpec(spec)) = &mut function.over else {
+        return Err(rebound);
+    };
+    spec.partition_by = vec![ordinal.clone()];
+    spec.order_by = keys;
+    Ok(rank)
+}
+
+/// The rows of `ranked`, whose columns are `ordinal`, `value` and `rank`,
+/// that come first.
+fn first_ranks(ranked: Query) -> Option<Query> {
+    let Ok(Statement::Query(mut first)) = crate::parse_statement(
+        "SELECT `ordinal`, `value` FROM (SELECT 1) AS `<ranked>` WHERE `rank` = 1",
+    ) else {
+        return None;
+    };
+    let SetExpr::Select(select) = first.body.as_mut() else {
+        return None;
+    };
+    let [source] = select.from.as_mut_slice() else {
+        return None;
+    };
+    let TableFactor::Derived { subquery, .. } = &mut source.relation else {
+        return None;
+    };
+    **subquery = ranked;
+    Some(*first)
 }
 
 /// Whether `join` pairs columns by name with one the outer rows carry: a
@@ -495,18 +574,27 @@ impl Binder<'_> {
             (Shape::First(order), Some(projected)) => {
                 // The first row of each outer row's ordering: rank the joined
                 // rows within their ordinal and keep rank one.
-                let filter =
-                    and_all(&kept).map_or_else(String::new, |kept| format!(" WHERE {kept}"));
-                let ranked = format!(
-                    "SELECT `ordinal`, `value` FROM (SELECT {first_ordinal} AS `ordinal`, \
-                     {projected} AS `value`, ROW_NUMBER() OVER (PARTITION BY {first_ordinal} \
-                     {order}) AS `rank` FROM {from}{filter}) AS `<ranked>` WHERE `rank` = 1"
-                );
-                let Ok(Statement::Query(ranked)) = crate::parse_statement(&ranked) else {
+                let mut ranked = query.clone();
+                ranked.order_by = None;
+                ranked.limit_clause = None;
+                let SetExpr::Select(select) = ranked.body.as_mut() else {
                     return Err(rebound);
                 };
+                let rank = rank_expression(order, &select.projection, &first_ordinal)?;
+                select.from = vec![from];
+                select.selection = and_all(&kept);
+                select.projection = [
+                    (first_ordinal, "ordinal"),
+                    (projected.clone(), "value"),
+                    (rank, "rank"),
+                ]
+                .map(|(expr, name)| SelectItem::ExprWithAlias {
+                    expr,
+                    alias: Ident::with_quote('`', name),
+                })
+                .to_vec();
                 let set_bound = self
-                    .bind_query(&ranked, &scoped_ctes)
+                    .bind_query(&first_ranks(ranked).ok_or(rebound)?, &scoped_ctes)
                     .map_err(|_| rebound)?;
                 if !set_bound.aggregates.is_empty() || !set_bound.group_by.is_empty() {
                     return Err(rebound);

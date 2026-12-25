@@ -7081,27 +7081,13 @@ fn distinct_when_compared(inner: &BoundExpr, outer: &BoundExpr) -> bool {
 }
 
 /// ANDs a non-empty conjunct list back into one expression.
-///
-/// [`split_and_conjuncts`] took the parentheses off. One that binds looser
-/// than AND gets them back, or it would come apart where the condition is
-/// written out and read again: `a AND (b OR c)` as `a AND b OR c`.
 fn and_all(conjuncts: &[&Expr]) -> Option<Expr> {
-    if let [only] = conjuncts {
-        return Some((*only).clone());
-    }
-    let whole = |conjunct: &Expr| match conjunct {
-        Expr::BinaryOp {
-            op: BinaryOperator::Or | BinaryOperator::Xor | BinaryOperator::StringConcat,
-            ..
-        } => Expr::Nested(Box::new(conjunct.clone())),
-        _ => conjunct.clone(),
-    };
-    let mut all = conjuncts.first().map(|first| whole(first))?;
+    let mut all = conjuncts.first().map(|first| (*first).clone())?;
     for conjunct in &conjuncts[1..] {
         all = Expr::BinaryOp {
             left: Box::new(all),
             op: BinaryOperator::And,
-            right: Box::new(whole(conjunct)),
+            right: Box::new((*conjunct).clone()),
         };
     }
     Some(all)
