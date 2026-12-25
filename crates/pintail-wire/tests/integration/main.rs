@@ -3,6 +3,7 @@
 //! each test in its own process, so the merge shares no state between them.
 
 mod common;
+mod explain_errors;
 mod local_writes;
 mod nested_columns;
 mod published_generation;

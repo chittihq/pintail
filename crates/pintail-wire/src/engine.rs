@@ -1739,7 +1739,12 @@ impl ReplicaEngine {
                 let database = Some(replica.database.name.as_str());
                 explain_statement(&statement, catalog, database)
                     .map(drop)
-                    .or_else(|_| check_explain_analyze(&statement, catalog, database))
+                    .or_else(|error| match error {
+                        ExplainError::Unsupported(_) => {
+                            check_explain_analyze(&statement, catalog, database)
+                        }
+                        error => Err(error),
+                    })
                     .map_err(query_explain_error)?;
                 Ok(Answer::Whole(QueryOutput {
                     fields: vec![plan_field()],
@@ -2270,7 +2275,12 @@ impl ReplicaEngine {
         started: Instant,
         deadline: Option<Instant>,
     ) -> Result<QueryOutput, QueryError> {
-        let plan = explain_statement(statement, catalog, Some(database_name)).or_else(|_| {
+        let plan = explain_statement(statement, catalog, Some(database_name)).or_else(|error| {
+            // Another form of EXPLAIN. Any other error is the statement's
+            // own.
+            if !matches!(error, ExplainError::Unsupported(_)) {
+                return Err(error);
+            }
             explain_analyze_statement_with_deadline(
                 statement,
                 catalog,
@@ -2774,6 +2784,8 @@ fn query_explain_error(error: ExplainError) -> QueryError {
         ExplainError::Exec(ExecError::TableNotReady { .. } | ExecError::TableUnreadable { .. }) => {
             QueryError::NotReady(error.to_string())
         }
+        // What the statement itself is refused with.
+        ExplainError::Bind(error) => query_bind_error(&error),
         error => QueryError::Invalid(error.to_string()),
     }
 }
