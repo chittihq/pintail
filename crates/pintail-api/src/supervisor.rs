@@ -966,6 +966,9 @@ async fn run_cycle(
                 .is_ok_and(|outcome| outcome.stream.waits_for_source);
             let result = match streamed {
                 Ok(mut outcome) => {
+                    if outcome.recopied {
+                        crate::stream_charsets::forget(&database.id);
+                    }
                     // A copy that failed makes the next one of that table
                     // wait, and not one of the table that has its name now.
                     for name in &outcome.names_given {

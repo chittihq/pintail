@@ -1082,6 +1082,7 @@ async fn run_snapshot_job(
         root,
     )
     .await?;
+    crate::stream_charsets::forget(database_id);
     pool.disconnect().await.map_err(display)?;
     pintail_failpoint::hit("snapshot.before_bookkeeping").map_err(display)?;
     state

@@ -179,8 +179,17 @@ async function characterSetsAsked(ctx: Context) {
   seen.delete('')
   await watch(8_000)
   ctx.check('charsets:only-what-the-stream-will-not-read-itself', [...seen].join(' ') === 'set_unseen', JSON.stringify([...seen]))
+  // Everything is copied anew when the log is gone, and right however little the recorded schema changed by it.
+  proxy.cut()
+  await ctx.sql('SET sql_log_bin=0; ALTER TABLE set_unseen CONVERT TO CHARACTER SET latin1; SET sql_log_bin=1; INSERT INTO set_kept VALUES(4,\'cut\',\'a\'); FLUSH BINARY LOGS')
+  const logs = await ctx.rows('SHOW BINARY LOGS')
+  await ctx.source.root.query(`PURGE BINARY LOGS TO '${logs.at(-1)![0]}'`)
+  proxy.restore()
+  await until('everything is copied anew', async () => (await ctx.replicaRows('SELECT id FROM set_kept WHERE id=4')).length === 1, 120_000)
+  // It is left out while the table is copied, and gone for good once the cycle that copied it has ended.
+  await until('the advice is gone and stays so', async () => { seen.clear(); await watch(4_000); return [...seen].join() === '' }, 60_000)
   // In the log this time, so the stream records it.
-  await ctx.sql('ALTER TABLE set_unseen CONVERT TO CHARACTER SET utf8mb4; ALTER TABLE set_label CONVERT TO CHARACTER SET utf8mb4')
+  await ctx.sql('ALTER TABLE set_label CONVERT TO CHARACTER SET utf8mb4')
   await until('nothing is left to advise', async () => await advised() === '', 60_000)
   await ctx.startChurn()
 }
