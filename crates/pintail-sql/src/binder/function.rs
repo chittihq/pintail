@@ -4156,12 +4156,13 @@ pub(super) fn bind_scalar(
         | ScalarFunction::FindInSet
         | ScalarFunction::Ascii
         | ScalarFunction::Ord
-        | ScalarFunction::Field
         | ScalarFunction::YearWeek
         | ScalarFunction::RegexpInstr => (
             Some(DataType::Int64),
             args.iter().any(|argument| argument.nullable),
         ),
+        // NULL is in no place of the list, which is 0.
+        ScalarFunction::Field => (Some(DataType::Int64), false),
         // Signed, as MySQL types them: a difference of two day counts can
         // be negative.
         ScalarFunction::ToDays | ScalarFunction::ToSeconds => (

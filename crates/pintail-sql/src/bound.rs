@@ -1974,6 +1974,98 @@ pub enum ScalarFunction {
 }
 
 impl ScalarFunction {
+    /// Whether the answer can be NULL though no argument is, as `MySQL`
+    /// declares it too: a number outside of the function's domain, text that
+    /// is no date, a part that is not there, a result past the packet.
+    #[must_use]
+    pub fn answers_null(&self, args: &[BoundExpr]) -> bool {
+        match self {
+            Self::Sqrt
+            | Self::Exp
+            | Self::Power
+            | Self::Ln
+            | Self::LogBase
+            | Self::Log2
+            | Self::Log10
+            | Self::Asin
+            | Self::Acos
+            | Self::Cot
+            | Self::Concat
+            | Self::ConcatWs
+            | Self::Replace
+            | Self::Insert
+            | Self::Repeat
+            | Self::Space
+            | Self::Lpad
+            | Self::Rpad
+            | Self::ToBase64
+            | Self::Elt
+            | Self::Conv
+            | Self::Sha2
+            | Self::Unhex
+            | Self::FromBase64
+            | Self::InetAton
+            | Self::InetNtoa
+            | Self::Inet6Aton
+            | Self::Inet6Ntoa
+            | Self::RegexpSubstr
+            | Self::RegexpReplace
+            | Self::JsonExtract { .. }
+            | Self::JsonUnquote
+            | Self::JsonValue
+            | Self::JsonSearch
+            | Self::JsonKeys
+            | Self::JsonLength
+            | Self::JsonContains
+            | Self::JsonContainsPath
+            | Self::Date
+            | Self::Time
+            | Self::DatePart(_)
+            | Self::ExtractTime { .. }
+            | Self::ExtractMicros { .. }
+            | Self::DateFormat
+            | Self::TimeFormat
+            | Self::DateInterval { .. }
+            | Self::DateDiff
+            | Self::TimestampDiff { .. }
+            | Self::TimestampDiffMicros
+            | Self::DayName
+            | Self::MonthName
+            | Self::LastDay
+            | Self::ToDays
+            | Self::ToSeconds
+            | Self::YearWeek
+            | Self::TimeToSec
+            | Self::SecToTime
+            | Self::MakeTime
+            | Self::MakeDate
+            | Self::AddTime
+            | Self::SubTime
+            | Self::TimeDiff
+            | Self::StrToDate
+            | Self::FromUnixTime
+            | Self::ConvertTz => true,
+            // Text and numbers may be no date; a date is a time as well.
+            Self::Cast(target) | Self::DeclaredCast { target, .. } => {
+                let calendar = |data_type| {
+                    matches!(
+                        data_type,
+                        DataType::Date32
+                            | DataType::DateTime64 { .. }
+                            | DataType::Time64 { .. }
+                            | DataType::Year
+                    )
+                };
+                calendar(*target)
+                    && args.first().is_some_and(|argument| {
+                        !argument.data_type.is_some_and(calendar)
+                            && !matches!(argument.kind, BoundExprKind::Literal(_))
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// Whether each evaluation is a new answer, a seeded `RAND(n)` included. A
     /// read of a user variable is left out: a predicate may filter one
     /// relation by it.

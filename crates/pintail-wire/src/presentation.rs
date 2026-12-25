@@ -694,7 +694,17 @@ fn expression(
                 if fact.unique_single && !key {
                     column.colflags |= ColumnFlags::from_bits(4 | 16384);
                 }
-                if null_extended(reference, query) {
+                // A join inside parentheses, or to the left of a LATERAL table,
+                // is not among this query's own. What is NOT NULL as it is
+                // stored and is not here went through one of them.
+                let stored = table
+                    .schema()
+                    .columns()
+                    .iter()
+                    .find(|column| column.id() == reference.column_id);
+                let extended =
+                    reference.nullable && stored.is_some_and(|column| !column.is_nullable());
+                if extended || null_extended(reference, query) {
                     column.colflags.set(ColumnFlags::NOT_NULL_FLAG, false);
                 }
                 let materialized = (!query.group_by.is_empty() && !ordered_group(query))
@@ -775,6 +785,7 @@ fn expression(
                     WindowFunction::Offset { expr, .. } | WindowFunction::Extreme { expr, .. } => {
                         let mut given = &**expr;
                         column = expression(expr, query, catalog, facts);
+                        let not_null = column.colflags.contains(ColumnFlags::NOT_NULL_FLAG);
                         let flags = column.colflags.bits() & (32 | 128);
                         set_flags(&mut column, flags);
                         if let WindowFunction::Offset {
@@ -784,7 +795,7 @@ fn expression(
                         {
                             column
                                 .colflags
-                                .set(ColumnFlags::NOT_NULL_FLAG, !default.nullable);
+                                .set(ColumnFlags::NOT_NULL_FLAG, !default.nullable && not_null);
                             // The default is a value of the column too.
                             let other = expression(default, query, catalog, facts);
                             let ints = (
@@ -798,7 +809,7 @@ fn expression(
                             } else if written
                                 && matches!(expr.data_type, Some(DataType::Decimal { .. }))
                             {
-                                let nullable = default.nullable;
+                                let nullable = default.nullable || !not_null;
                                 unite(&mut column, &other, ints, expr.data_type);
                                 column.colflags.set(ColumnFlags::NOT_NULL_FLAG, !nullable);
                             }
@@ -926,7 +937,8 @@ fn expression(
             column.colflags.set(
                 ColumnFlags::NOT_NULL_FLAG,
                 left.colflags.contains(ColumnFlags::NOT_NULL_FLAG)
-                    && right.colflags.contains(ColumnFlags::NOT_NULL_FLAG),
+                    && right.colflags.contains(ColumnFlags::NOT_NULL_FLAG)
+                    && !op.answers_null(),
             );
         }
         BoundExprKind::Scalar { function, args } => {
@@ -1255,7 +1267,9 @@ fn expression(
                 let taken = usize::from(*function == ScalarFunction::If);
                 text_beside_bits(&mut column, &args[taken..].iter().collect::<Vec<_>>());
             }
-            if !matches!(
+            if *function == ScalarFunction::Field {
+                column.colflags.set(ColumnFlags::NOT_NULL_FLAG, true);
+            } else if !matches!(
                 function,
                 ScalarFunction::Coalesce | ScalarFunction::NullIf | ScalarFunction::If
             ) && !inputs.is_empty()
@@ -1265,23 +1279,7 @@ fn expression(
                     inputs
                         .iter()
                         .all(|input| input.colflags.contains(ColumnFlags::NOT_NULL_FLAG))
-                        && !matches!(
-                            function,
-                            ScalarFunction::JsonExtract { .. }
-                                | ScalarFunction::JsonUnquote
-                                | ScalarFunction::Date
-                                | ScalarFunction::DatePart(_)
-                                | ScalarFunction::DateFormat
-                                | ScalarFunction::DateInterval { .. }
-                                | ScalarFunction::Conv
-                                | ScalarFunction::RegexpReplace
-                                | ScalarFunction::DayName
-                                | ScalarFunction::MonthName
-                                | ScalarFunction::LastDay
-                                | ScalarFunction::SecToTime
-                                | ScalarFunction::MakeTime
-                                | ScalarFunction::ConvertTz
-                        ),
+                        && !function.answers_null(args),
                 );
             }
         }

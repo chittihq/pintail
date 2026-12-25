@@ -71,3 +71,48 @@ fn naming_a_column_twice_in_every_step_does_not_double_the_work() {
         );
     }
 }
+
+/// A column that hands out NULL is not declared NOT NULL: a driver that
+/// believes it reads something else.
+#[test]
+fn no_column_with_a_null_is_declared_not_null() {
+    use pintail_protocol::ColumnFlags;
+    let replica = Replica::seed();
+    let mut table = replica.writer("a");
+    table
+        .ingest(vec![row(1, "one", 1, false), row(2, "two", 1, false)])
+        .expect("rows");
+    let engine = replica.engine();
+    let steps = "WITH RECURSIVE c (n, m) AS \
+         (SELECT 1, 1 UNION ALL SELECT n + 1, NULL FROM c WHERE n < 3)";
+    let mut nulls = 0;
+    for sql in [
+        "SELECT x.id, z.id FROM a x JOIN (a y LEFT JOIN a z ON z.id = y.id + 1) ON y.id = x.id"
+            .to_owned(),
+        "SELECT x.id, d.v FROM a x LEFT JOIN a y ON y.id = x.id + 1 \
+         JOIN LATERAL (SELECT y.id AS v) d ON TRUE"
+            .to_owned(),
+        "SELECT LAG(y.id, 1, 0) OVER (ORDER BY x.id DESC) \
+         FROM a x LEFT JOIN a y ON y.id = x.id + 1"
+            .to_owned(),
+        "SELECT id / (id - 1), id DIV (id - 1), id % (id - 1), MOD(id, id - 1) FROM a".to_owned(),
+        "SELECT SQRT(CAST(id AS SIGNED) - 5), LN(id - 1), LOG(id, 2), ASIN(id + 1), ELT(id, 'x') FROM a".to_owned(),
+        "SELECT CAST(body AS DATE), TIME(body), TO_DAYS(body), UNHEX(body), INET_ATON(body), \
+         MAKEDATE(2020, id - 1), JSON_VALUE('{}', '$.a') FROM a"
+            .to_owned(),
+        format!("{steps} SELECT x.id, c.m FROM a x JOIN (a y JOIN c ON c.n = y.id) ON y.id = x.id"),
+        format!("{steps} SELECT n, m FROM c"),
+    ] {
+        let output = engine.execute(DATABASE, &sql, 100).expect(&sql);
+        for (index, field) in output.fields.iter().enumerate() {
+            let null = output.rows.iter().any(|row| row[index] == Value::Null);
+            let column = field.wire_column.as_ref().expect("a declaration");
+            nulls += u32::from(null);
+            assert!(
+                !(null && column.colflags.contains(ColumnFlags::NOT_NULL_FLAG)),
+                "column {index} of {sql}"
+            );
+        }
+    }
+    assert!(nulls > 18, "{nulls}");
+}
