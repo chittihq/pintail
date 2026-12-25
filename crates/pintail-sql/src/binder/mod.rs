@@ -1025,7 +1025,7 @@ impl<'catalog> Binder<'catalog> {
         // HAVING resolves grouping columns before SELECT aliases; an alias
         // still outranks an unrelated source column with the same name.
         let having_expr = select.having.as_ref().map(|expr| {
-            substitute_projection_aliases(expr, &select.projection, &group_by, &tables)
+            substitute_projection_aliases(expr, &select.projection, &group_by, &[], &tables)
         });
         let having = having_expr
             .as_ref()
@@ -4471,7 +4471,7 @@ fn projection_subquery_aliases(
         debug_assert!(flow.is_continue());
         Some(SelectItem::ExprWithAlias { expr, alias: alias.clone() })
     }).collect::<Vec<_>>();
-    *having = substitute_projection_aliases(having, &aliases, &[], tables);
+    *having = substitute_projection_aliases(having, &aliases, &[], &[], tables);
     query
 }
 
@@ -4543,15 +4543,21 @@ fn expanded_alias(expr: &Expr) -> bool {
 /// The argument of an aggregate is read from the rows and not from the
 /// output, so a name there is a source column where one has it:
 /// `SELECT MAX(x) AS x .. HAVING MAX(x) > 1 ORDER BY MAX(x)`.
+///
+/// An expression that is one of `keys` stays as written.
 fn substitute_projection_aliases(
     expr: &Expr,
     projection: &[SelectItem],
     group_by: &[BoundExpr],
+    keys: &[&BoundExpr],
     tables: &[BoundTable],
 ) -> Expr {
     struct Substitute<'a> {
         projection: &'a [SelectItem],
         group_by: &'a [BoundExpr],
+        keys: &'a [&'a BoundExpr],
+        /// For each node being visited, whether it is a key or inside one.
+        kept: Vec<bool>,
         tables: &'a [BoundTable],
         depth: usize,
         aggregates: usize,
@@ -4568,6 +4574,13 @@ fn substitute_projection_aliases(
         }
         fn pre_visit_expr(&mut self, node: &mut Expr) -> std::ops::ControlFlow<()> {
             self.aggregates += usize::from(rollup::is_aggregate(node));
+            let kept = self.kept.last() == Some(&true)
+                || !self.keys.is_empty()
+                    && self.depth == 0
+                    && !matches!(node, Expr::Identifier(_) | Expr::Value(_))
+                    && bind_expr(node, self.tables, None)
+                        .is_ok_and(|expr| self.keys.contains(&&expr));
+            self.kept.push(kept);
             std::ops::ControlFlow::Continue(())
         }
         // After the node's children, as `visit_expressions_mut` rewrites: a
@@ -4576,6 +4589,9 @@ fn substitute_projection_aliases(
         // without end.
         fn post_visit_expr(&mut self, node: &mut Expr) -> std::ops::ControlFlow<()> {
             self.aggregates -= usize::from(rollup::is_aggregate(node));
+            if self.kept.pop() == Some(true) {
+                return std::ops::ControlFlow::Continue(());
+            }
             let (projection, group_by) = (
                 self.projection,
                 if self.depth == 0 { self.group_by } else { &[] },
@@ -4619,6 +4635,8 @@ fn substitute_projection_aliases(
         &mut Substitute {
             projection,
             group_by,
+            keys,
+            kept: Vec::new(),
             tables,
             depth: 0,
             aggregates: 0,
@@ -12082,7 +12100,32 @@ fn bind_order_by(
             let expression = if has_subquery {
                 key.clone()
             } else {
-                substitute_projection_aliases(key, &unshadowed, &bound.group_by, &bound.tables)
+                // An expression that is a grouping key, or a part that is, is
+                // that key whatever aliases go by the names in it: `SELECT
+                // YEAR(d) AS d .. GROUP BY YEAR(d) ORDER BY YEAR(d)`.
+                // DISTINCT keeps no key beside the selected ones.
+                let keys =
+                    bound
+                        .group_by
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| {
+                            bound.union_all.is_empty()
+                                && bound.set_ops.is_empty()
+                                && (!bound.distinct
+                                    || bound.projection.iter().take(visible).any(|item| {
+                                        item.expr.kind == BoundExprKind::GroupKey(*index)
+                                    }))
+                        })
+                        .map(|(_, key)| key)
+                        .collect::<Vec<_>>();
+                substitute_projection_aliases(
+                    key,
+                    &unshadowed,
+                    &bound.group_by,
+                    &keys,
+                    &bound.tables,
+                )
             };
             let resolved = if grouped_column_behind_alias(key, visible, aliases, bound) {
                 Err(BindError::InvalidOrderBy(key.to_string()))

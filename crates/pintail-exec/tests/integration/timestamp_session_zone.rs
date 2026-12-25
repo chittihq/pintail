@@ -75,7 +75,9 @@ fn run_over(sql: &str, zone: Option<&str>, zero: bool) -> (Vec<Vec<String>>, Vec
         schema(),
         TableStatistics::with_row_count(3),
     )
-    .expect("entry");
+    .expect("entry")
+    .with_key_columns([1])
+    .expect("key");
     let catalog = CatalogSnapshot::new([
         DatabaseEntry::new(DatabaseId::new(1), "app", [entry]).expect("database")
     ])
@@ -204,8 +206,13 @@ fn a_zero_timestamp_reads_as_zero_in_every_session_zone() {
 
 #[test]
 fn a_grouped_timestamp_sorts_by_its_column_beside_an_alias_of_that_name() {
-    // The earlier instant reads as the later hour.
-    let sql = "SELECT HOUR(t.ts) AS ts, COUNT(*) FROM t WHERE id < 3 GROUP BY t.ts ORDER BY t.ts";
-    let (rows, _) = run(sql, Some("-07:00"));
-    assert_eq!(rows, [["23", "1"], ["0", "1"]]);
+    // The earlier instant reads as the later hour. The column is the
+    // grouping key, or the key determines it.
+    for key in ["t.ts", "t.id"] {
+        let sql = format!(
+            "SELECT HOUR(t.ts) AS ts, COUNT(*) FROM t WHERE id < 3 GROUP BY {key} ORDER BY t.ts"
+        );
+        let (rows, _) = run(&sql, Some("-07:00"));
+        assert_eq!(rows, [["23", "1"], ["0", "1"]], "{key}");
+    }
 }

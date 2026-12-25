@@ -254,6 +254,43 @@ fn a_grouped_query_reads_a_name_in_an_expression_as_the_column_it_kept() {
 }
 
 #[test]
+fn an_expression_that_is_a_grouping_key_is_that_key() {
+    for (sql, expected) in [
+        (
+            "SELECT -zone AS zone FROM parts GROUP BY -zone ORDER BY -zone",
+            "-3 -2 -1",
+        ),
+        (
+            "SELECT -zone AS zone FROM parts p GROUP BY 1 ORDER BY (-`Zone`) DESC",
+            "-1 -2 -3",
+        ),
+        (
+            "SELECT DISTINCT -zone AS zone FROM parts GROUP BY -zone ORDER BY -zone",
+            "-3 -2 -1",
+        ),
+        // A key beside the one that is selected.
+        (
+            "SELECT weight DIV 40 AS weight FROM parts GROUP BY weight DIV 40, weight % 40 \
+             ORDER BY weight % 40 DESC, 1 DESC",
+            "0 1 0 1 0 1",
+        ),
+        // A part of the expression.
+        (
+            "SELECT zone * 2 AS zone FROM parts GROUP BY zone * 2 \
+             ORDER BY CASE zone * 2 WHEN 4 THEN 0 ELSE 1 END, zone * 2 + COUNT(*) * 0 DESC",
+            "4 6 2",
+        ),
+        // HAVING reads the alias first, inside an expression too.
+        (
+            "SELECT -zone AS zone FROM parts GROUP BY -zone HAVING -zone > 1 ORDER BY -zone",
+            "-3 -2",
+        ),
+    ] {
+        assert_eq!(first_column(sql), expected, "{sql}");
+    }
+}
+
+#[test]
 fn a_cte_with_a_column_list_counts_no_hidden_sort_key() {
     for (sql, expected) in [
         (
