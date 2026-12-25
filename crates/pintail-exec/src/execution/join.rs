@@ -1004,7 +1004,8 @@ impl HashJoinState {
     /// the build-side key filter holds.
     pub(super) fn adopt_prefetch(&mut self, prefetch: ProbePrefetch) {
         self.prefetched = prefetch.batches;
-        self.filter_reserved = prefetch.keys_reserved;
+        // Beside what a filter made from the build's own keys holds.
+        self.filter_reserved = self.filter_reserved.saturating_add(prefetch.keys_reserved);
     }
 
     /// A complete primary-key membership set for a composite resident build.
