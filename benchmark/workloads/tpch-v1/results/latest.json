@@ -2,8 +2,8 @@
   "workload": "tpch-v1",
   "profile": "smoke",
   "scale": 0.0005,
-  "startedAt": "2026-12-23T03:54:09.299Z",
-  "finishedAt": "2026-12-23T04:00:15.410Z",
+  "startedAt": "2026-12-25T01:45:14.742Z",
+  "finishedAt": "2026-12-25T02:09:30.381Z",
   "counts": {
     "region": 5,
     "nation": 25,
@@ -19,32 +19,32 @@
       "id": "q01-pricing-summary",
       "class": "scan-aggregate",
       "status": "ok",
-      "mysqlMs": 38,
-      "pintailMs": 10,
+      "mysqlMs": 159,
+      "pintailMs": 32,
       "rows": 6
     },
     {
       "id": "q03-shipping-priority",
       "class": "join-topn",
       "status": "ok",
-      "mysqlMs": 5,
-      "pintailMs": 3,
+      "mysqlMs": 33,
+      "pintailMs": 54,
       "rows": 2
     },
     {
       "id": "q05-local-supplier-volume",
       "class": "join-wide",
       "status": "ok",
-      "mysqlMs": 3,
-      "pintailMs": 3,
+      "mysqlMs": 31,
+      "pintailMs": 14,
       "rows": 2
     },
     {
       "id": "q10-returned-item-reporting",
       "class": "join-high-cardinality",
       "status": "ok",
-      "mysqlMs": 3,
-      "pintailMs": 3,
+      "mysqlMs": 16,
+      "pintailMs": 29,
       "rows": 13
     }
   ],
