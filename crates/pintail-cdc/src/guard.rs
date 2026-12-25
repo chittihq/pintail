@@ -251,6 +251,8 @@ pub(crate) struct Said {
     lacked: MysqlGtidSet,
     /// Those it has numbered and not finished committing, where it says so.
     owned: Option<MysqlGtidSet>,
+    /// Its `gtid_mode`, where a stream needs that to be `ON` and it is not.
+    mode: Option<String>,
     /// Whether it holds commits back for a semi-synchronous replica.
     acknowledging: bool,
     /// Whether its log is the one this mirror has read, up to where that
@@ -443,6 +445,12 @@ fn judge(known: &Known, said: &Said, purpose: Purpose, now: DateTime<Utc>) -> An
     if purpose == Purpose::Tables && said.tables == Some(0) && known.has_tables {
         return stands(Doubt::NoTables);
     }
+    if let Some(mode) = &said.mode {
+        let (known_wait, server) = (known.wait.as_ref(), said.name());
+        let read_from = known.read_from();
+        let wait = SourceWait::for_names(known_wait, server, read_from, mode, &known.at, now);
+        return Answer::Stands(Box::new(wait));
+    }
     Answer::Passes { retained }
 }
 
@@ -516,7 +524,8 @@ fn transactions(
     let before = known
         .wait
         .clone()
-        .filter(|wait| wait.at == known.at && !matches!(wait.doubt, Some(Doubt::NoTables)));
+        .filter(|wait| wait.at == known.at && !matches!(wait.doubt, Some(Doubt::NoTables)))
+        .filter(|wait| wait.mode.is_none());
     let mut wait = SourceWait::go_on(
         before,
         said.name(),
@@ -603,6 +612,20 @@ fn by_its_log(known: &Known, server: Option<&str>, why: String) -> Doubt {
         Doubt::StartedOver(why)
     } else {
         Doubt::AnotherServer(why)
+    }
+}
+
+/// The `gtid_mode` of a server that does not give every transaction a GTID.
+/// It sends its log by them to nobody then. `None` also of one that does not
+/// say, which refuses the stream if it is so.
+async fn unnamed_mode(connection: &mut Conn) -> Result<Option<String>, CdcError> {
+    match connection
+        .query_first::<String, _>("SELECT @@GLOBAL.gtid_mode")
+        .await
+    {
+        Ok(mode) => Ok(mode.filter(|mode| !mode.eq_ignore_ascii_case("ON"))),
+        Err(MysqlError::Server(_)) => Ok(None),
+        Err(error) => Err(CdcError::Mysql(error)),
     }
 }
 
@@ -836,6 +859,9 @@ pub(crate) async fn ask(
             }
         },
         Place::Transactions(_) | Place::Nowhere => {}
+    }
+    if purpose == Purpose::Stream && known.applied().is_some() {
+        said.mode = unnamed_mode(connection).await?;
     }
     if purpose == Purpose::Tables && known.has_tables {
         said.tables = connection
@@ -2026,6 +2052,44 @@ mod tests {
         if let Some(act) = MEANWHILE.take() {
             act();
         }
+    }
+
+    /// A stream waits for a server that does not name all its transactions, for
+    /// as long as that is so, and nobody is asked. A table can be copied.
+    #[test]
+    fn a_stream_waits_until_all_transactions_have_names() {
+        let both = |last: u32| format!("{A}:1-9,{B}:1-{last}");
+        let mut known = known(
+            Some(A),
+            Place::Transactions(MysqlGtidSet::parse(&both(9)).expect("a set")),
+        );
+        let mut asked = said(A, &both(9));
+        asked.mode = Some("OFF_PERMISSIVE".to_owned());
+        for seconds in [0, 4_000_000] {
+            assert_eq!(
+                answer(&mut known, &asked, Purpose::Stream, seconds),
+                "waits"
+            );
+            let wait = known.wait.as_ref().expect("a wait");
+            assert_eq!(wait.confirmed_by(), None);
+            assert_eq!(wait.since.timestamp(), 1_000_000);
+            assert!(wait.to_string().contains("gtid_mode = OFF_PERMISSIVE."));
+        }
+        // Another matter, that has a time of its own.
+        let mut lacks = said(A, &both(8));
+        lacks.mode.clone_from(&asked.mode);
+        assert_eq!(
+            answer(&mut known, &lacks, Purpose::Stream, 4_000_001),
+            "waits"
+        );
+        let wait = known.wait.as_ref().expect("a wait");
+        assert_eq!((wait.mode.as_deref(), wait.missing), (None, 1), "{wait}");
+        assert_eq!(wait.since.timestamp(), 5_000_001);
+        asked.mode = None;
+        assert_eq!(
+            answer(&mut known, &asked, Purpose::Stream, 4_000_002),
+            "passes"
+        );
     }
 
     /// A server passes as any host does, and just then an operator takes that

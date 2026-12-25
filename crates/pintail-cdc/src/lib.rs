@@ -2192,6 +2192,9 @@ async fn run_cdc_inner(
                     }
                     if tells || position.gtid_set.is_some() {
                         guard::passed(&metadata, database_id, stream_called.as_deref())?;
+                        // The log is read from the place on, whatever mode
+                        // the server was in since.
+                        metadata.set_source_mark(SourceMark::UnnamedOn, database_id, None)?;
                     }
                     // Only now is it known whose log this is.
                     if !std::mem::replace(&mut log_known, true) {
@@ -5778,7 +5781,13 @@ async fn open_stream(
     let (said, answer) = guard::ask(&mut connection, &known, database, purpose).await?;
     guard::note(metadata, database_id, &known, &said, &answer)?;
     match answer {
-        guard::Answer::Stands(_) => return Ok(None),
+        guard::Answer::Stands(wait) => {
+            let mark = SourceMark::UnnamedOn;
+            if wait.mode.is_some() && metadata.source_mark(mark, database_id)?.is_none() {
+                metadata.set_source_mark(mark, database_id, Some(&wait.server))?;
+            }
+            return Ok(None);
+        }
         guard::Answer::Passes { retained: true } => {}
         guard::Answer::Passes { retained: false } => {
             let reason = format!(
@@ -5809,13 +5818,21 @@ async fn open_stream(
         Some(server) => place::ours(metadata, database_id, server, &position.file)?,
         None => None,
     };
-    let opened = match ours {
+    let (opened, all_seen) = match ours {
         Some(ours) => {
             let places = (position, server_id, blocking);
             stream_from_the_place(pool, &source, &said.server, &ours, places, stream).await?
         }
-        None => (stream, None),
+        None => ((stream, None), false),
     };
+    let unnamed_on = metadata.source_mark(SourceMark::UnnamedOn, database_id)?;
+    if let Some(server) = unnamed_on.filter(|_| !all_seen) {
+        let reason = format!(
+            "server {server} did not have gtid_mode = ON for a while, and what it wrote without \
+             a GTID cannot be told from the log that is read now"
+        );
+        return Err(CdcError::NeedsResync { reason });
+    }
     Ok(Some((opened, said.server, end, source)))
 }
 
@@ -5831,7 +5848,8 @@ async fn dump(
 
 /// `stream`, which begins where the server chose by the names of the
 /// transactions, or one from the place this mirror stands at in the same log,
-/// where the server would step over a part of it.
+/// where the server would step over a part of it. Says whether nothing after
+/// that place is left out.
 async fn stream_from_the_place(
     pool: &Pool,
     source: &Source,
@@ -5839,19 +5857,24 @@ async fn stream_from_the_place(
     ours: &place::Ours,
     (position, server_id, blocking): (&StreamPosition, u32, bool),
     mut stream: BinlogStream,
-) -> Result<(BinlogStream, FirstEvent), CdcError> {
+) -> Result<((BinlogStream, FirstEvent), bool), CdcError> {
     let first = stream.next().await;
     let begins = match &first {
         Some(Ok(event)) => place::begins_in(event)?,
         _ => None,
     };
     let (file, pos) = (position.file.as_str(), position.pos);
+    let here = begins.as_deref() == Some(file);
     let Some(begins) = begins.filter(|begins| place::steps_over(file, begins)) else {
-        return Ok((stream, Some(first)));
+        return Ok(((stream, Some(first)), here));
     };
+    let mut all_seen = false;
     let request = match place::look(source, server, ours, file, pos).await? {
-        place::Found::Another => return Ok((stream, Some(first))),
-        place::Found::Log => position.request_at_the_place(server_id, blocking)?,
+        place::Found::Another => return Ok(((stream, Some(first)), false)),
+        place::Found::Log => {
+            all_seen = true;
+            position.request_at_the_place(server_id, blocking)?
+        }
         place::Found::Nothing => {
             if ours.leaves_a_gap() && !place::started_over(&mut stream).await? {
                 let reason = format!(
@@ -5870,7 +5893,7 @@ async fn stream_from_the_place(
         let why = "another server answered than the one whose log is read";
         return Err(CdcError::Mysql(std::io::Error::other(why).into()));
     }
-    Ok((dump(connection, request).await?, None))
+    Ok(((dump(connection, request).await?, None), all_seen))
 }
 
 async fn reconnect_from_checkpoint(
@@ -5881,6 +5904,10 @@ async fn reconnect_from_checkpoint(
     attempts: &mut usize,
     error: MysqlError,
 ) -> Result<StreamPosition, CdcError> {
+    // The mode was changed since it was asked for. The next look waits for it.
+    if is_of_the_mode(&error) {
+        return Err(CdcError::Mysql(error));
+    }
     if matches!(&error, MysqlError::Server(server) if server.code == 1236) {
         return Err(classify_stream_error(error));
     }
@@ -8140,6 +8167,13 @@ fn record_dlq(
         &Utc::now().to_rfc3339(),
     )?;
     Ok(())
+}
+
+/// Whether the source sends its log by the names of transactions to nobody, as
+/// its `gtid_mode` is not `ON`.
+fn is_of_the_mode(error: &MysqlError) -> bool {
+    matches!(error, MysqlError::Server(server)
+        if server.code == 1236 && server.message.contains("this server has GTID_MODE"))
 }
 
 fn classify_stream_error(error: MysqlError) -> CdcError {

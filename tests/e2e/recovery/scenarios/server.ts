@@ -271,6 +271,83 @@ async function standsStill(subject: Subject, seconds: number) {
 }
 
 /**
+ * While the source does not give every transaction a GTID the mirror waits and
+ * says for what, and copies nothing. It goes on by itself, after one copy if
+ * something was written without one.
+ */
+const waitsForMode = (ctx: Context, mode: 'ON_PERMISSIVE' | 'OFF_PERMISSIVE' | 'OFF') => alone(ctx, async (subject, source) => {
+  const steps = ['ON_PERMISSIVE', 'OFF_PERMISSIVE', 'OFF'], to = steps.slice(0, steps.indexOf(mode) + 1)
+  const back = [...to.slice(0, -1).reverse(), 'ON']
+  const wrong: string[] = [], faults: string[] = [], taken: string[][] = []
+  for (const nameless of [false, true]) {
+    const copied = await copies(subject)
+    await throughModes(source, ...to)
+    await until('it waits', async () => Boolean((await subject.status()).replication.waiting_for_source), 30_000)
+    if (nameless) await statement(source, `SET gtid_next='${mode === 'ON_PERMISSIVE' ? 'ANONYMOUS' : 'AUTOMATIC'}'; INSERT INTO ${subject.schema}.a_side VALUES(20000,1,'nameless'); SET gtid_next='AUTOMATIC'`)
+    const stood = await standsStill(subject, 10)
+    faults.push(...stood.faults)
+    if (!stood.message.includes(`gtid_mode = ${mode}.`) || !/gtid_mode is ON/.test(stood.message) || !/polling/.test(stood.message)) faults.push(`says: ${stood.message}`)
+    const { waiting_for_source: wait } = (await subject.status()).replication
+    if (wait?.needs_confirmation || wait?.confirm) faults.push('asks for a confirmation')
+    if (nameless) { await ctx.restart(); faults.push(...(await standsStill(subject, 5)).faults) }
+    const early = await copied()
+    if (early.length) faults.push(`copied while it waited: ${early.join(', ')}`)
+    await throughModes(source, ...back)
+    wrong.push(...await exact(subject, `named-again-${nameless}`, 90_000))
+    await subject.sql(round(nameless ? 3 : 2))
+    wrong.push(...await exact(subject, `written-after-${nameless}`))
+    taken.push(await copied())
+  }
+  ctx.check('server:it-waits-for-the-mode', !faults.length, faults.join(' || '))
+  ctx.check('server:the-wait-ends-by-itself', !wrong.length, wrong.join(' || '))
+  ctx.check('server:it-copies-for-nameless-writes-alone', taken[0].length === 0 && taken[1].length === 1, JSON.stringify(taken))
+  await subject.prove()
+})
+/** A database that is added meanwhile has its first copy, and waits from there. */
+async function addedInMode(ctx: Context) {
+  const source = new Source()
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await throughModes(source, ...down)
+      await subject.connectDatabase()
+      await subject.ask('/snapshot', { force: false })
+      const copied = await copies(subject)
+      await until('it waits', async () => Boolean((await subject.status()).replication.waiting_for_source), 60_000)
+      await statement(source, `INSERT INTO ${subject.schema}.a_side VALUES(20000,1,'nameless')`)
+      const { faults } = await standsStill(subject, 10)
+      const early = (await copied()).filter(copy => !/^snapshot/.test(copy))
+      if (early.length) faults.push(`copied while it waited: ${early.join(', ')}`)
+      ctx.check('server:an-added-database-waits', !faults.length, faults.join(' || '))
+      await throughModes(source, ...up)
+      const wrong = await exact(subject, 'named-again', 90_000)
+      await subject.sql(plain(2))
+      wrong.push(...await exact(subject, 'written-after'))
+      ctx.check('server:an-added-database-goes-on', !wrong.length, wrong.join(' || '))
+      await subject.prove()
+    })
+  } finally { await source.close() }
+}
+/** What the first server wrote without a GTID is not in the way of the next, and cannot be told from its log. */
+const modeThenFailover = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  const copied = await copies(subject)
+  await throughModes(primary, 'ON_PERMISSIVE')
+  await until('it waits', async () => Boolean((await subject.status()).replication.waiting_for_source), 30_000)
+  await promote(replica)
+  await subject.configure({ dsn: subject.directDsn(replica) })
+  await subject.follow(replica)
+  await subject.sql(round(2))
+  const wrong = await exact(subject, 'on-the-other-server', 90_000)
+  const taken = await copied()
+  ctx.check('server:a-switch-after-another-mode-copies', taken.length === 1 && /did not have gtid_mode = ON/.test(taken[0]), taken.join(', '))
+  ctx.check('server:a-switch-after-another-mode-loses-nothing', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
+/**
  * The mirror is ahead of the replica it is pointed at. The replica has a
  * transaction of its own and does not apply the primary's at the moment, for
  * longer than a server that is no replica is given. The mirror waits for it,
@@ -1828,6 +1905,11 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-failover-after-deletes', area: 'operator', long: true, promise, run: afterDeletes },
   ...(['own-file', 'own-file-then-named', 'same-file', 'through-off', 'while-running', 'long-while-running'] as const).map(how => (
     { slug: `server-nameless-${how}`, area: 'operator' as const, long: how !== 'own-file', promise, run: (ctx: Context) => nameless(ctx, how) })),
+  { slug: 'server-mode-on-permissive', area: 'operator', long: true, promise, run: ctx => waitsForMode(ctx, 'ON_PERMISSIVE') },
+  { slug: 'server-mode-off-permissive', area: 'operator', promise, run: ctx => waitsForMode(ctx, 'OFF_PERMISSIVE') },
+  { slug: 'server-mode-off', area: 'operator', long: true, promise, run: ctx => waitsForMode(ctx, 'OFF') },
+  { slug: 'server-mode-added-meanwhile', area: 'operator', promise, run: addedInMode },
+  { slug: 'server-mode-then-failover', area: 'operator', long: true, promise, run: modeThenFailover },
   { slug: 'server-at-rest-followed', area: 'operator', promise, run: ctx => atRest(ctx, 'followed') },
   { slug: 'server-at-rest-stopped', area: 'operator', long: true, promise, run: ctx => atRest(ctx, 'stopped') },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },

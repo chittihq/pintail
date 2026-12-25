@@ -945,14 +945,15 @@ stays readable as a list of things to fix.
   MySQL cannot represent losslessly - narrowing utf8mb4 to a charset without
   those characters - does change values, and the replica keeps the originals
   until the table is resnapshotted.
-- Change capture by GTIDs needs `gtid_mode = ON`. Under any other mode all
-  tables are copied again in every cycle; use polling for as long as it is not.
-  Under polling the copy of a single table is refused for as long, if the
-  account lacks `REPLICATION CLIENT`.
+- Change capture by GTIDs needs `gtid_mode = ON`. Under any other mode nothing
+  is read, the tables answer with the rows they have, and the status says so in
+  `waiting_for_source`. A source that is to stay in another mode has to be
+  polled. Under polling the copy of a single table is refused for as long, if
+  the account lacks `REPLICATION CLIENT`.
 - A transaction that was written without a GTID costs one copy of everything
   once `gtid_mode` is `ON` again. It is missed without a word where the
-  mirror's place in the log says nothing: after a switch to another server, or
-  where the mode went there and back between a copy by an account that lacks
+  mirror's place in the log says nothing: after a switch to another server, if
+  the mirror did not see the mode of the first one, or where the mode went there and back between a copy by an account that lacks
   `REPLICATION CLIENT` and the first change after it. Take a forced snapshot
   then. Releases 0.1.6 to 0.1.9 can miss such a transaction on the same server
   as well, and an upgrade does not bring it back.

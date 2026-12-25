@@ -93,6 +93,9 @@ pub struct SourceWait {
     /// It had all of those when it was asked last, and was only late with them.
     #[serde(default)]
     pub(crate) only_late: bool,
+    /// Its `gtid_mode`, where that is not `ON` and all there is to wait for.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Why everything here would be replaced by what a server has that may not be
@@ -129,7 +132,8 @@ impl SourceWait {
     /// over by a reset alone.
     #[must_use]
     pub fn confirmed_by(&self) -> Option<&str> {
-        (self.doubt != Some(Doubt::NoTables)).then_some(self.server.as_str())
+        let helps = self.doubt != Some(Doubt::NoTables) && self.mode.is_none();
+        helps.then_some(self.server.as_str())
     }
 
     /// What an operator calls the server by to say that it has the same data.
@@ -170,6 +174,25 @@ impl SourceWait {
             own: None,
             only_late: false,
             has: None,
+            mode: None,
+        }
+    }
+
+    /// The wait, at `now`, for a server to be in the mode that a stream by the
+    /// names of transactions needs, after what was `known`.
+    pub(crate) fn for_names(
+        known: Option<&Self>,
+        server: &str,
+        read_from: Option<String>,
+        mode: &str,
+        at: &str,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let before = known.filter(|known| known.mode.is_some());
+        Self {
+            doubt: None,
+            mode: Some(mode.to_owned()),
+            ..Self::in_doubt(before, server, read_from, Doubt::Lost, at, now)
         }
     }
 
@@ -213,6 +236,7 @@ impl SourceWait {
             own: None,
             only_late: false,
             has: None,
+            mode: None,
         });
         if missing < wait.fewest {
             wait.fewest = missing;
@@ -283,6 +307,17 @@ impl std::fmt::Display for SourceWait {
                                      and replication goes on by itself. ";
         let since = self.since.format(SINCE);
         let (server, missing) = (&self.server, self.missing);
+        if let Some(mode) = &self.mode {
+            return write!(
+                formatter,
+                "the source, server {server}, has gtid_mode = {mode}. Its log is read by GTIDs, \
+                 which needs gtid_mode = ON, so nothing is read from it since {since}, and \
+                 queries are answered from the rows this mirror has. Replication goes on by \
+                 itself once gtid_mode is ON, after a copy of everything if transactions were \
+                 written without a GTID meanwhile. If the source is to stay as it is, set this \
+                 database to polling."
+            );
+        }
         let here = self.read_from.as_deref().unwrap_or("unknown");
         let Some(doubt) = &self.doubt else {
             return self.waits(formatter);
@@ -401,7 +436,9 @@ pub(crate) fn keep(
         serde_json::to_string(wait).map_err(|error| CdcError::Decode(error.to_string()))?;
     metadata.set_source_wait(database_id, Some(&encoded))?;
     let news = known.is_none_or(|known| {
-        known.doubt.is_some() != wait.doubt.is_some() || known.server != wait.server
+        known.doubt.is_some() != wait.doubt.is_some()
+            || known.mode.is_some() != wait.mode.is_some()
+            || known.server != wait.server
     });
     if long {
         pintail_log::report!(

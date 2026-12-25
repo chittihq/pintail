@@ -70,6 +70,9 @@ pub enum SourceMark {
     /// is. Empty where it does not say, and [`SourceMark::NO_PLACE`] where
     /// there is none and transactions without a name may have gone by.
     PlaceOf,
+    /// The server that was seen without `gtid_mode = ON` since the place was
+    /// reached. What it wrote then can be told in its own log alone.
+    UnnamedOn,
 }
 
 impl SourceMark {
@@ -85,16 +88,18 @@ impl SourceMark {
             Self::VersionFloor => "version_floor",
             Self::WithoutEffect => "without_effect",
             Self::PlaceOf => "place_of",
+            Self::UnnamedOn => "unnamed_on",
         }
     }
 
     /// All of them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::LogHeads,
         Self::CopiedFrom,
         Self::VersionFloor,
         Self::WithoutEffect,
         Self::PlaceOf,
+        Self::UnnamedOn,
     ];
 
     /// The mark as a checkpoint writes it beside its position.
