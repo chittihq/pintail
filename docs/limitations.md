@@ -882,6 +882,16 @@ stays readable as a list of things to fix.
   grouping and on the counts; each returns the spelling its own scan reached
   first, and the scans do not share an order. MySQL does not define which it
   returns either.
+- `SELECT DISTINCT YEAR(d) AS y FROM t ORDER BY YEAR(d)` is refused with error
+  1064: without a `GROUP BY`, `ORDER BY` does not find a selected expression
+  again once it has an alias. Sort by the alias. With `GROUP BY ... WITH
+  ROLLUP` an `ORDER BY` expression over a key or an alias, such as `y + 0`, is
+  refused too; sort by the alias alone.
+- That a grouping key determines the other columns of its table is not known
+  through a derived table or a CTE. `SELECT COUNT(*) AS v .. FROM (SELECT id, v
+  FROM t) d GROUP BY d.id ORDER BY d.v` sorts by the count, where MySQL sorts
+  by `d.v`, and a select list that reads `d.v` is refused with error 1055.
+  Add `d.v` to the `GROUP BY`.
 - A `GROUP BY` dependence that runs through a table's SECOND unique index,
   through a derived table's or view's own keys, or through a `UNION` branch is
   not detected: the replica keeps one key per table, and a derived layout

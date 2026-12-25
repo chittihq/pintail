@@ -65,6 +65,9 @@ key.
   all of their values, arithmetic beside a BIGINT UNSIGNED is unsigned,
   `NULLIF`, `MIN` and `MAX` of a `BIT` are a `BIT`, and the key of a
   `WITH ROLLUP` that is sorted or read from a derived table is an INT.
+- In a session without `ONLY_FULL_GROUP_BY`, `ORDER BY -amount` beside
+  `SUM(amount) AS amount` sorts by the column, as MySQL does, and no longer by
+  the sum. `ORDER BY amount` alone is still the sum.
 - A schema statement in the stream reads the source's catalogue once for the
   whole database instead of four times for each table. With many tables on one
   host that took 0.06 s instead of 0.3 s, and it saves the round trips on a
@@ -186,8 +189,11 @@ key.
 - `ORDER BY x.created` sorts by the column although the select list has an
   alias of that name, as in `SELECT DATE(x.created) AS created ..`. It sorted
   by the alias, and with a `LIMIT` it returned other rows. A name inside an
-  expression, such as `ORDER BY created + 0`, is the column first too, as in
-  MySQL.
+  expression, such as `ORDER BY created + 0`, is the column first too. In a
+  grouped query both hold for a column that is a `GROUP BY` key or is
+  determined by one, and an expression that is a key is that key: `SELECT
+  YEAR(created) AS created .. GROUP BY YEAR(created) ORDER BY YEAR(created)`
+  sorted by the year of the year.
 - `SELECT SUM(x) AS x .. HAVING SUM(x) > 1 ORDER BY SUM(x)` is answered. It was
   refused with error 1111, because the `x` inside the `SUM` was taken for the
   alias.
