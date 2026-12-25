@@ -7,7 +7,7 @@
 //! other text the reading is a copy of the column for nothing.
 
 use pintail_sql::{BoundColumn, BoundExpr, BoundExprKind, ScalarFunction};
-use pintail_types::DataType;
+use pintail_types::{DataType, Value};
 
 use crate::logical::LogicalPlan;
 
@@ -73,11 +73,13 @@ fn is_plain(expr: &BoundExpr, input: &LogicalPlan) -> bool {
             } => group_by.get(*index).is_some_and(|key| is_plain(key, input)),
             _ => false,
         },
+        // A lateral table's query has the outer row's values written in, an
+        // ENUM's with its place.
+        BoundExprKind::Literal(value) => !matches!(value, Value::Enum { .. }),
         BoundExprKind::Scalar {
             function: ScalarFunction::PlainText,
             ..
-        }
-        | BoundExprKind::Literal(_) => true,
+        } => true,
         _ => false,
     }
 }

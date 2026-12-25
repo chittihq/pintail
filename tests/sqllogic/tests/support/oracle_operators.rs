@@ -547,6 +547,16 @@ const CONDITIONAL_NUMBERS: &[&str] = &[
     "SELECT SUM(DISTINCT NULLIF(status, 'x')), SUM(NULLIF(status, 'x')), SUM(DISTINCT IF(id = 1, status, status)), SUM(IF(id > 1, TIME(placed_at), TIME(placed_at))), SUM(DISTINCT IF(id > 1, TIME(placed_at), TIME(placed_at))) FROM orders",
 ];
 
+/// The text column of a set operation holds no place in an ENUM's
+/// declaration, however many derived tables handed the ENUM to it.
+const ENUM_BELOW_A_SET_OPERATION: &[&str] = &[
+    "SELECT x FROM (SELECT status AS x FROM (SELECT status FROM (SELECT status, id FROM orders WHERE id > 1) i) j UNION ALL SELECT name FROM users) d ORDER BY x",
+    "SELECT x, COUNT(*) FROM (SELECT s AS x FROM (SELECT status AS s, COUNT(*) AS n FROM orders GROUP BY status) i UNION SELECT name FROM users) d GROUP BY x ORDER BY x",
+    "SELECT x, x < 'q' FROM (SELECT d.status AS x FROM users u JOIN (SELECT status, user_id FROM orders UNION ALL SELECT status, user_id FROM orders) d ON d.user_id = u.id UNION SELECT u.name FROM users u) e ORDER BY x DESC",
+    "WITH RECURSIVE r AS (SELECT status AS x, 0 AS n FROM orders UNION ALL SELECT x, n + 1 FROM r WHERE n < 1) SELECT x, n FROM r ORDER BY x, n",
+    "SELECT o.id, l.x FROM orders o, LATERAL (SELECT o.status AS x UNION ALL SELECT o.status) l ORDER BY l.x, o.id",
+];
+
 pub fn cases() -> Vec<OracleCase> {
     let mut cases = Vec::new();
     for (family, statements) in [
@@ -589,6 +599,7 @@ pub fn cases() -> Vec<OracleCase> {
         ),
         ("member of exact decimals", MEMBER_OF_EXACT_DECIMALS),
         ("truth of time values", TRUTH_OF_TIME_VALUES),
+        ("enum below a set operation", ENUM_BELOW_A_SET_OPERATION),
     ] {
         cases.extend(statements.iter().map(|sql| OracleCase {
             sql_mode: "",
