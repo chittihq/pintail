@@ -1,10 +1,10 @@
 # MySQL's regression suite against Pintail
 
-Measured 2026-12-23T03:51:44.124Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
+Measured 2026-12-25T02:42:27.916Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
 
-Replay mode: local. Source commit: 2c8539d939ead1fa6fea29b85a0f225125243bc8; source dirty: false. Binary SHA-256: 6eec5cf51f715dbe9b36b5db5e4eb2ae09fab7d8f11ae72e1af261b0a59b7c17.
+Replay mode: local. Source commit: f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd; source dirty: false. Binary SHA-256: 9e609b4337c81b26727d132278ccf208bd0700a6823be4efd0abccffcc5cbcfd.
 
-**10,574 of 10,665 compared SELECTs match MySQL byte-for-byte** (99.1%; the 496 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.7%), **out of 23,119 SELECTs replayed** - 12,454 never reached a comparison, so this is a share of what could be compared and not of the suite. 91 differ in rows, 0 in column names only. 3,363 SELECTs Pintail could not run, 6,093 were not compared because their tables were changed by statements a local database cannot follow, 525 failed on MySQL itself, 1,977 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 0 read unsettled replica tables. 496 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 20,224 accepted, 1,173 rejected by Pintail, 18,050 outside the replayed subset.
+**10,575 of 10,667 compared SELECTs match MySQL byte-for-byte** (99.1%; the 496 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.7%), **out of 23,119 SELECTs replayed** - 12,452 never reached a comparison, so this is a share of what could be compared and not of the suite. 92 differ in rows, 0 in column names only. 3,361 SELECTs Pintail could not run, 6,093 were not compared because their tables were changed by statements a local database cannot follow, 525 failed on MySQL itself, 1,977 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 0 read unsettled replica tables. 496 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 20,224 accepted, 1,173 rejected by Pintail, 18,050 outside the replayed subset.
 
 Column names are compared with rows. Row order is compared when the outer query has ORDER BY and the test did not ask for sorted results; otherwise rows are compared as multisets.
 
@@ -344,7 +344,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | max_statement_time | 122 | 10 | 3 | 0 | 1 | 1 | 0 | 9 | 0 | 40 | 29 | 15 | 0 |
 | mem_cnt_common | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | mem_cnt_sql_keys | 77 | 0 | 0 | 0 | 0 | 0 | 0 | 37 | 4 | 30 | 0 | 6 | 0 |
-| metadata | 87 | 20 | 0 | 0 | 1 | 19 | 0 | 26 | 3 | 7 | 5 | 4 | 0 |
+| metadata | 87 | 21 | 0 | 0 | 0 | 19 | 0 | 26 | 3 | 7 | 5 | 4 | 0 |
 | mtr_unit_tests | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | multi_statement | 11 | 3 | 0 | 0 | 0 | 0 | 3 | 2 | 0 | 1 | 0 | 2 | 0 |
 | multi_update | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 2 | 0 | 7 | 0 |
@@ -414,7 +414,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | overflow | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
 | packet | 49 | 4 | 0 | 0 | 0 | 4 | 0 | 5 | 0 | 12 | 6 | 16 | 0 |
 | packet_big_test | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| parser | 1143 | 97 | 0 | 0 | 21 | 66 | 28 | 267 | 2 | 99 | 77 | 465 | 0 |
+| parser | 1143 | 98 | 0 | 0 | 20 | 66 | 28 | 267 | 2 | 99 | 77 | 465 | 0 |
 | parser-big-64bit | 11 | 1 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 4 | 0 | 2 | 0 |
 | parser_57 | 14 | 0 | 4 | 0 | 0 | 0 | 0 | 3 | 0 | 1 | 0 | 1 | 0 |
 | parser_precedence | 137 | 127 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 6 | 0 |
@@ -628,7 +628,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | window_functions_in2exists | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 | 0 |
 | window_functions_in2exists_hypergraph | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 | 0 |
 | window_functions_interesting_orders | 31 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 6 | 0 | 19 | 0 |
-| window_jsonaggs | 93 | 15 | 0 | 0 | 31 | 2 | 0 | 38 | 0 | 2 | 0 | 5 | 0 |
+| window_jsonaggs | 93 | 14 | 1 | 0 | 31 | 2 | 0 | 38 | 0 | 2 | 0 | 5 | 0 |
 | window_min_max | 295 | 73 | 0 | 0 | 4 | 43 | 3 | 125 | 0 | 31 | 5 | 8 | 0 |
 | window_std_var | 277 | 68 | 0 | 0 | 4 | 26 | 2 | 125 | 0 | 27 | 6 | 16 | 0 |
 | window_std_var_optimized | 277 | 68 | 0 | 0 | 4 | 26 | 2 | 125 | 0 | 27 | 6 | 16 | 0 |
@@ -676,4 +676,4 @@ Column names are compared with rows. Row order is compared when the outer query 
 | 43 | INSERT: Error: Column _ cannot be null |
 | 43 | DDL: Error: character set utf32 is not supported on a local table |
 
-Per-file diffs for mismatches are written to `validate-out/mtr/runs/mxzlczzu-103119/diffs/` (not committed).
+Per-file diffs for mismatches are written to `validate-out/mtr/runs/my2dqm3b-102039/diffs/` (not committed).

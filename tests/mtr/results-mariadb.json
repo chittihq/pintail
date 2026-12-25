@@ -5,19 +5,19 @@
   "ref": "170b1d70737be6f134448f51713cdc1ae215b420",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "2c8539d939ead1fa6fea29b85a0f225125243bc8",
+    "sourceCommit": "f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd",
     "sourceDirty": false,
-    "binarySha256": "6eec5cf51f715dbe9b36b5db5e4eb2ae09fab7d8f11ae72e1af261b0a59b7c17"
+    "binarySha256": "9e609b4337c81b26727d132278ccf208bd0700a6823be4efd0abccffcc5cbcfd"
   },
-  "artifacts": "validate-out/mtr/runs/mxzlczzu-103120",
-  "measuredAt": "2026-12-23T03:58:16.552Z",
+  "artifacts": "validate-out/mtr/runs/my2dqm3c-102040",
+  "measuredAt": "2026-12-25T02:53:03.172Z",
   "stalls": [],
   "totals": {
-    "exact": 9876,
-    "compared": 10029,
+    "exact": 9887,
+    "compared": 10035,
     "queries": 24004,
     "replayed": 30174,
-    "notCompared": 20145
+    "notCompared": 20139
   },
   "results": [
     {
@@ -4749,8 +4749,8 @@
       "file": "delete_use_source_engines",
       "statements": 1104,
       "counts": {
-        "exact": 20,
-        "mismatch": 4,
+        "exact": 21,
+        "mismatch": 3,
         "name-mismatch": 0,
         "pintail-error": 3,
         "mysql-error": 24,
@@ -6046,8 +6046,8 @@
       "file": "func_extract",
       "statements": 149,
       "counts": {
-        "exact": 82,
-        "mismatch": 11,
+        "exact": 86,
+        "mismatch": 7,
         "name-mismatch": 0,
         "pintail-error": 0,
         "mysql-error": 4,
@@ -6218,10 +6218,10 @@
       "file": "func_in",
       "statements": 427,
       "counts": {
-        "exact": 103,
+        "exact": 105,
         "mismatch": 4,
         "name-mismatch": 0,
-        "pintail-error": 7,
+        "pintail-error": 5,
         "mysql-error": 3,
         "tainted": 11,
         "setup": 134,
@@ -6241,7 +6241,6 @@
         "PREPARED: Error: Pintail's query surfaces are read-only": 1,
         "INSERT: Error: Column count doesn't match value count: _ columns, _ values": 1,
         "Error: unsupported expression: name_const(_, NULL)": 1,
-        "Error: sql parser error: Expected: ), found: , at Line: _, Column: _": 2,
         "PREPARED: Error: expected a user variable": 3
       }
     },
@@ -6709,10 +6708,10 @@
       "file": "func_str",
       "statements": 955,
       "counts": {
-        "exact": 468,
+        "exact": 469,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 55,
+        "pintail-error": 54,
         "mysql-error": 64,
         "tainted": 19,
         "setup": 185,
@@ -6733,7 +6732,7 @@
         "Error: unsupported expression: aes_decrypt(NULL, _)": 1,
         "Error: unsupported expression: aes_decrypt(_, NULL)": 1,
         "Error: unsupported expression: aes_decrypt(_, _)": 2,
-        "Error: query engine failed: query memory limit exceeded: _ bytes used, _ requested, _ limi": 17,
+        "Error: query engine failed: query memory limit exceeded: _ bytes used, _ requested, _ limi": 16,
         "INSERT: Error: Incorrect value _ for column _: expected a datetime": 1,
         "Error: unsupported expression: AES_DECRYPT(tmp, _)": 1,
         "Error: unsupported expression: COLLATION(_latin2 _): the collation of this expression is n": 23,
@@ -9842,10 +9841,10 @@
       "file": "metadata",
       "statements": 104,
       "counts": {
-        "exact": 22,
+        "exact": 23,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 3,
+        "pintail-error": 2,
         "mysql-error": 0,
         "tainted": 14,
         "setup": 27,
@@ -9860,7 +9859,6 @@
       },
       "errorClasses": {
         "DDL: Error: column option DEFAULT CURRENT_TIMESTAMP is not supported on a local table": 1,
-        "Error: query engine failed: row _ has type UInt64; vector requires Int64": 1,
         "DDL: Error: sql parser error: Expected: a string, found: _ at Line: _, Column: _": 1,
         "Error: unsupported expression: COMPRESS(_)": 1,
         "Error: unsupported expression: @b2 := @b2 := _": 1
@@ -16369,10 +16367,10 @@
       "file": "union",
       "statements": 916,
       "counts": {
-        "exact": 96,
+        "exact": 98,
         "mismatch": 1,
         "name-mismatch": 0,
-        "pintail-error": 18,
+        "pintail-error": 16,
         "mysql-error": 6,
         "tainted": 57,
         "setup": 350,
@@ -16389,7 +16387,6 @@
         "Error: unknown column a": 1,
         "Error: invalid ORDER BY expression (SELECT _)": 1,
         "DDL: Error: sql parser error: Expected: _ or _ after column definition, found: t1__5 at Line: _": 1,
-        "Error: query engine failed: row _ has type UInt64; vector requires Int64": 2,
         "INSERT: Error: column _ is AUTO_INCREMENT; a local table needs its value supplied": 6,
         "INSERT: Error: Column _ cannot be null": 1,
         "INSERT: Error: only literal values are supported in INSERT, got _": 1,

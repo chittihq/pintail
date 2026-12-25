@@ -1,10 +1,10 @@
 # MariaDB's regression suite against Pintail
 
-Measured 2026-12-23T03:58:16.548Z: `mysql-test/main` from MariaDB/server at `170b1d70737b`, oracle MySQL 8.4.11, 704 files.
+Measured 2026-12-25T02:53:03.160Z: `mysql-test/main` from MariaDB/server at `170b1d70737b`, oracle MySQL 8.4.11, 704 files.
 
-Replay mode: local. Source commit: 2c8539d939ead1fa6fea29b85a0f225125243bc8; source dirty: false. Binary SHA-256: 6eec5cf51f715dbe9b36b5db5e4eb2ae09fab7d8f11ae72e1af261b0a59b7c17.
+Replay mode: local. Source commit: f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd; source dirty: false. Binary SHA-256: 9e609b4337c81b26727d132278ccf208bd0700a6823be4efd0abccffcc5cbcfd.
 
-**9,876 of 10,029 compared SELECTs match MySQL byte-for-byte** (98.5%; the 429 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.4%), **out of 30,174 SELECTs replayed** - 20,145 never reached a comparison, so this is a share of what could be compared and not of the suite. 153 differ in rows, 0 in column names only. 3,036 SELECTs Pintail could not run, 10,510 were not compared because their tables were changed by statements a local database cannot follow, 2,496 failed on MySQL itself, 3,674 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 0 read unsettled replica tables. 429 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 25,847 accepted, 1,076 rejected by Pintail, 25,244 outside the replayed subset.
+**9,887 of 10,035 compared SELECTs match MySQL byte-for-byte** (98.5%; the 429 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.5%), **out of 30,174 SELECTs replayed** - 20,139 never reached a comparison, so this is a share of what could be compared and not of the suite. 148 differ in rows, 0 in column names only. 3,030 SELECTs Pintail could not run, 10,510 were not compared because their tables were changed by statements a local database cannot follow, 2,496 failed on MySQL itself, 3,674 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 0 read unsettled replica tables. 429 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 25,847 accepted, 1,076 rejected by Pintail, 25,244 outside the replayed subset.
 
 Column names are compared with rows. Row order is compared when the outer query has ORDER BY and the test did not ask for sorted results; otherwise rows are compared as multisets.
 
@@ -197,7 +197,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | delete_returning | 79 | 1 | 0 | 0 | 0 | 10 | 0 | 20 | 0 | 28 | 7 | 13 | 0 |
 | delete_single_to_multi | 445 | 0 | 0 | 0 | 0 | 0 | 2 | 327 | 1 | 54 | 36 | 25 | 0 |
 | delete_use_source | 115 | 2 | 0 | 0 | 0 | 20 | 0 | 9 | 0 | 45 | 14 | 25 | 0 |
-| delete_use_source_engines | 1104 | 20 | 4 | 0 | 3 | 195 | 24 | 231 | 0 | 332 | 138 | 157 | 0 |
+| delete_use_source_engines | 1104 | 21 | 3 | 0 | 3 | 195 | 24 | 231 | 0 | 332 | 138 | 157 | 0 |
 | delimiter_command_case_sensitivity | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | deprecated_features | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 0 |
 | derived | 40 | 14 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 2 | 11 | 0 |
@@ -250,13 +250,13 @@ Column names are compared with rows. Row order is compared when the outer query 
 | func_default | 88 | 0 | 0 | 0 | 2 | 21 | 0 | 22 | 9 | 21 | 1 | 9 | 0 |
 | func_digest | 485 | 468 | 0 | 0 | 0 | 4 | 0 | 3 | 1 | 2 | 6 | 1 | 0 |
 | func_equal | 25 | 13 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 | 0 | 0 |
-| func_extract | 149 | 82 | 11 | 0 | 0 | 0 | 4 | 18 | 0 | 4 | 4 | 26 | 0 |
+| func_extract | 149 | 86 | 7 | 0 | 0 | 0 | 4 | 18 | 0 | 4 | 4 | 26 | 0 |
 | func_format | 53 | 0 | 0 | 0 | 45 | 0 | 0 | 7 | 0 | 0 | 1 | 0 | 0 |
 | func_gconcat | 255 | 67 | 0 | 0 | 12 | 27 | 0 | 107 | 8 | 10 | 10 | 12 | 0 |
 | func_group | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | func_hybrid_type | 628 | 79 | 3 | 0 | 0 | 15 | 1 | 260 | 1 | 75 | 53 | 131 | 0 |
 | func_if | 66 | 25 | 1 | 0 | 2 | 0 | 0 | 33 | 0 | 0 | 2 | 2 | 0 |
-| func_in | 427 | 103 | 4 | 0 | 7 | 11 | 3 | 134 | 2 | 26 | 34 | 103 | 0 |
+| func_in | 427 | 105 | 4 | 0 | 5 | 11 | 3 | 134 | 2 | 26 | 34 | 103 | 0 |
 | func_int | 61 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 61 | 0 |
 | func_isnull | 47 | 0 | 0 | 0 | 0 | 12 | 0 | 14 | 4 | 2 | 4 | 9 | 0 |
 | func_json | 1422 | 379 | 0 | 0 | 247 | 62 | 191 | 97 | 4 | 50 | 318 | 67 | 0 |
@@ -273,7 +273,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | func_sapdb | 88 | 76 | 0 | 0 | 1 | 3 | 0 | 4 | 0 | 1 | 2 | 1 | 0 |
 | func_set | 66 | 36 | 0 | 0 | 0 | 0 | 0 | 20 | 0 | 1 | 0 | 5 | 0 |
 | func_sformat | 161 | 0 | 0 | 0 | 0 | 9 | 82 | 24 | 4 | 10 | 15 | 17 | 0 |
-| func_str | 955 | 468 | 0 | 0 | 55 | 19 | 64 | 185 | 3 | 27 | 18 | 101 | 0 |
+| func_str | 955 | 469 | 0 | 0 | 54 | 19 | 64 | 185 | 3 | 27 | 18 | 101 | 0 |
 | func_test | 128 | 76 | 1 | 0 | 0 | 4 | 0 | 16 | 2 | 10 | 1 | 18 | 0 |
 | func_time | 1047 | 516 | 0 | 0 | 12 | 38 | 17 | 217 | 7 | 42 | 79 | 74 | 11 |
 | func_time_hires | 55 | 19 | 0 | 0 | 0 | 8 | 0 | 8 | 2 | 5 | 6 | 6 | 0 |
@@ -403,7 +403,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | mdev_38998 | 10 | 0 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 7 | 0 | 0 | 0 |
 | mdev_39118 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
 | mdev_39118-win | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| metadata | 104 | 22 | 0 | 0 | 3 | 14 | 0 | 27 | 2 | 11 | 4 | 5 | 0 |
+| metadata | 104 | 23 | 0 | 0 | 2 | 14 | 0 | 27 | 2 | 11 | 4 | 5 | 0 |
 | mrr_icp_extra | 58 | 4 | 0 | 0 | 1 | 0 | 0 | 29 | 0 | 1 | 5 | 18 | 0 |
 | multi_statement | 11 | 3 | 0 | 0 | 0 | 0 | 3 | 2 | 0 | 1 | 0 | 2 | 0 |
 | multi_update | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 1 | 0 |
@@ -673,7 +673,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | udf | 233 | 3 | 0 | 0 | 0 | 14 | 44 | 39 | 1 | 21 | 12 | 93 | 0 |
 | udf_notembedded | 4 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 1 | 0 | 1 | 0 |
 | udf_skip_grants | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |
-| union | 916 | 96 | 1 | 0 | 18 | 57 | 6 | 350 | 13 | 127 | 32 | 154 | 0 |
+| union | 916 | 98 | 1 | 0 | 16 | 57 | 6 | 350 | 13 | 127 | 32 | 154 | 0 |
 | unique | 8 | 0 | 0 | 0 | 0 | 1 | 0 | 2 | 0 | 5 | 0 | 0 | 0 |
 | update | 348 | 8 | 3 | 0 | 2 | 25 | 0 | 138 | 8 | 96 | 4 | 62 | 0 |
 | update_ignore_216 | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 1 | 0 | 0 | 0 |
@@ -747,4 +747,4 @@ Column names are compared with rows. Row order is compared when the outer query 
 | 40 | DDL: Error: character set ucs2 is not supported on a local table |
 | 39 | DDL: Error: character set utf16 is not supported on a local table |
 
-Per-file diffs for mismatches are written to `validate-out/mtr/runs/mxzlczzu-103120/diffs/` (not committed).
+Per-file diffs for mismatches are written to `validate-out/mtr/runs/my2dqm3c-102040/diffs/` (not committed).
