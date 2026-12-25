@@ -62,6 +62,9 @@ function parse(report: string): Table {
 async function measure(tree: string, target: string): Promise<Table> {
   const suite = join(tree, suitePath)
   const env = { CARGO_TARGET_DIR: target }
+  // A run that was stopped leaves counts of its own behind, and the runner
+  // adds up every file it finds for a case.
+  rmSync(join(target, 'iai'), { recursive: true, force: true })
   const table = parse(await sh([cargo, 'bench', '--bench', 'shapes'], suite, env))
   await sh([cargo, 'build', '--release', '--bin', 'answers'], suite, env)
   const answers = await sh([join(target, 'release', 'answers')], suite, engine)
