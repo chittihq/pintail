@@ -3403,18 +3403,19 @@ fn infer_joins(input: LogicalPlan, predicate: BoundExpr, filtered: bool) -> Logi
     };
     let mut components = inputs;
     let mut conjuncts = split_conjunction(predicate);
+    let mut links = Links::new(&components, &conjuncts, filtered);
     // Merge whichever pair a conjunct links, repeatedly, rather than growing one
     // tree from the first input. Growing from the first input abandons the whole
     // rewrite the moment that input links to nothing - a one-row `config` table
     // crossed with a linked fact and dimension left the entire product intact.
-    while let Some((left, right)) = find_linked_pair(&components, &conjuncts, filtered) {
+    while let Some(Linked { left, right, by }) = links.cheapest(&conjuncts) {
         // Removed high-index-first so the low index stays valid.
         let candidate = components.remove(right);
         let tree = components.remove(left);
         let mut condition: Option<BoundExpr> = None;
         let mut kept = Vec::with_capacity(conjuncts.len());
-        for conjunct in conjuncts {
-            if joins_two_sides(&conjunct, &tree, &candidate) {
+        for (index, conjunct) in conjuncts.into_iter().enumerate() {
+            if by.contains(&index) {
                 condition = Some(match condition {
                     None => conjunct,
                     Some(existing) => and_expr(existing, conjunct),
@@ -3461,18 +3462,14 @@ fn infer_joins(input: LogicalPlan, predicate: BoundExpr, filtered: bool) -> Logi
                     None
                 }
             });
-        let (left, right) = if let Some(candidate_pinned) = pinned_side {
-            if candidate_pinned {
-                (candidate, tree)
-            } else {
-                (tree, candidate)
-            }
-        } else if JoinCost::for_plan(&candidate, filtered).rows
-            <= JoinCost::for_plan(&tree, filtered).rows
-        {
-            (tree, candidate)
-        } else {
+        // Whether the candidate is the one that probes.
+        let swapped =
+            pinned_side.unwrap_or_else(|| links.costs[right].rows > links.costs[left].rows);
+        links.merge(left, right, swapped, &by, condition.as_ref());
+        let (left, right) = if swapped {
             (candidate, tree)
+        } else {
+            (tree, candidate)
         };
         components.push(LogicalPlan::Join {
             left: Box::new(left),
@@ -3773,6 +3770,11 @@ fn reorder_inner_join_run(plan: LogicalPlan) -> LogicalPlan {
 /// read once whatever the order, so what an order changes is the size of
 /// the results in between.
 fn join_work(plan: &LogicalPlan) -> Option<u128> {
+    joined_work(plan).map(|(work, _)| work)
+}
+
+/// [`join_work`] with the plan's own cost, so that a run is walked once.
+fn joined_work(plan: &LogicalPlan) -> Option<(u128, JoinCost)> {
     match plan {
         LogicalPlan::Join {
             left,
@@ -3780,53 +3782,167 @@ fn join_work(plan: &LogicalPlan) -> Option<u128> {
             kind: BoundJoinKind::Inner,
             condition: Some(condition),
         } => {
-            let left_cost = JoinCost::for_plan(left, true);
-            let right_cost = JoinCost::for_plan(right, true);
-            let joined = JoinCost::joined(&left_cost, &right_cost, &conjuncts_of(condition));
-            Some(join_work(left)? + join_work(right)? + u128::from(joined.rows))
+            let (left_work, left) = joined_work(left)?;
+            let (right_work, right) = joined_work(right)?;
+            let joined = JoinCost::joined(&left, &right, &conjuncts_of(condition));
+            Some((left_work + right_work + u128::from(joined.rows), joined))
         }
-        LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => join_work(input),
+        LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
+            joined_work(input)
+        }
         LogicalPlan::Join { .. } | LogicalPlan::CrossJoin { .. } => None,
-        _ => Some(0),
+        _ => Some((0, JoinCost::for_plan(plan, true))),
     }
 }
 
-/// Choose the connected pair with the smallest estimated intermediate work.
-/// Source order breaks ties. In a cyclic graph, the first linked pair can be
-/// two dimensions sharing a non-unique attribute, expanding millions of rows
-/// before either fact-table key is applied.
-fn find_linked_pair(
-    components: &[LogicalPlan],
-    conjuncts: &[BoundExpr],
-    filtered: bool,
-) -> Option<(usize, usize)> {
-    let estimates: Vec<_> = components
-        .iter()
-        .map(|component| JoinCost::for_plan(component, filtered))
-        .collect();
-    let mut best = None;
-    for left in 0..components.len() {
-        for right in (left + 1)..components.len() {
-            let conditions: Vec<_> = conjuncts
+/// Two components of a join run that conjuncts link.
+struct Linked {
+    left: usize,
+    right: usize,
+    /// The conjuncts that link them.
+    by: Vec<usize>,
+}
+
+/// What an operand of a conjunct reads: for each component, whether it holds
+/// all the tables.
+type Held = Vec<bool>;
+
+/// Which components of a join run each conjunct links, and what each costs,
+/// kept from one merge to the next. A statement joins up to 61 tables, and
+/// finding this anew for every pair at every merge took seconds.
+struct Links {
+    costs: Vec<JoinCost>,
+    /// The tables that operands read, and for each component whether it
+    /// holds them.
+    tables: Vec<(TableKey, Held)>,
+    /// For each conjunct that can be a join condition, the tables its two
+    /// operands read, by their place in `tables`.
+    operands: Vec<Option<[Vec<usize>; 2]>>,
+}
+
+impl Links {
+    fn new(components: &[LogicalPlan], conjuncts: &[BoundExpr], filtered: bool) -> Self {
+        let mut tables: Vec<(TableKey, Held)> = Vec::new();
+        let mut places = |expr: &BoundExpr| {
+            referenced_tables(expr)
+                .into_iter()
+                .map(|table| {
+                    tables
+                        .iter()
+                        .position(|(known, _)| *known == table)
+                        .unwrap_or_else(|| {
+                            let held = components
+                                .iter()
+                                .map(|component| contains_table(component, &table))
+                                .collect();
+                            tables.push((table, held));
+                            tables.len() - 1
+                        })
+                })
+                .collect::<Vec<_>>()
+        };
+        let operands = conjuncts
+            .iter()
+            .map(|conjunct| {
+                let (left, right) = join_operands(conjunct)?;
+                let operands = [places(left), places(right)];
+                operands
+                    .iter()
+                    .all(|read| !read.is_empty())
+                    .then_some(operands)
+            })
+            .collect();
+        Self {
+            costs: components
                 .iter()
-                .filter(|conjunct| joins_two_sides(conjunct, &components[left], &components[right]))
-                .collect();
-            if conditions.is_empty() {
-                continue;
-            }
-            let joined = JoinCost::joined(&estimates[left], &estimates[right], &conditions);
-            let work = u128::from(joined.rows)
-                + u128::from(estimates[left].rows)
-                + u128::from(estimates[right].rows);
-            if best.is_none_or(|(cost, _, _)| work < cost) {
-                best = Some((work, left, right));
-            }
+                .map(|component| JoinCost::for_plan(component, filtered))
+                .collect(),
+            tables,
+            operands,
         }
     }
-    best.map(|(_, left, right)| (left, right))
+
+    /// The components that hold all of `read`.
+    fn holding(&self, read: &[usize]) -> Vec<usize> {
+        (0..self.costs.len())
+            .filter(|&component| read.iter().all(|&table| self.tables[table].1[component]))
+            .collect()
+    }
+
+    /// Every pair that conjuncts link, with them: one operand is read by one
+    /// component alone, and the other by the other.
+    fn pairs(&self) -> BTreeMap<(usize, usize), Vec<usize>> {
+        let mut pairs: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (index, operands) in self.operands.iter().enumerate() {
+            let Some([first, second]) = operands else {
+                continue;
+            };
+            let (first, second) = (self.holding(first), self.holding(second));
+            for &one in first.iter().filter(|one| !second.contains(one)) {
+                for &other in second.iter().filter(|other| !first.contains(other)) {
+                    pairs
+                        .entry((one.min(other), one.max(other)))
+                        .or_default()
+                        .push(index);
+                }
+            }
+        }
+        pairs
+    }
+
+    /// The connected pair with the smallest estimated intermediate work.
+    /// Source order breaks ties. In a cyclic graph, the first linked pair can
+    /// be two dimensions sharing a non-unique attribute, expanding millions
+    /// of rows before either fact-table key is applied.
+    fn cheapest(&self, conjuncts: &[BoundExpr]) -> Option<Linked> {
+        let work = |(left, right): (usize, usize), by: &[usize]| {
+            let conditions = by
+                .iter()
+                .map(|&index| &conjuncts[index])
+                .collect::<Vec<_>>();
+            let (left, right) = (&self.costs[left], &self.costs[right]);
+            let joined = JoinCost::joined(left, right, &conditions);
+            u128::from(joined.rows) + u128::from(left.rows) + u128::from(right.rows)
+        };
+        self.pairs()
+            .into_iter()
+            .map(|(pair, by)| (work(pair, &by), pair, by))
+            .min_by_key(|(work, pair, _)| (*work, *pair))
+            .map(|(_, (left, right), by)| Linked { left, right, by })
+    }
+
+    /// Replaces two components by their join, which comes last, and drops
+    /// the conjuncts it takes. `swapped` says the right one is its left side.
+    fn merge(
+        &mut self,
+        left: usize,
+        right: usize,
+        swapped: bool,
+        by: &[usize],
+        condition: Option<&BoundExpr>,
+    ) {
+        for (_, held) in &mut self.tables {
+            let holds = held.remove(right) | held.remove(left);
+            held.push(holds);
+        }
+        let (second, first) = (self.costs.remove(right), self.costs.remove(left));
+        let (first, second) = if swapped {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let conditions = condition.map(conjuncts_of).unwrap_or_default();
+        self.costs
+            .push(JoinCost::joined(&first, &second, &conditions));
+        let mut index = 0;
+        self.operands.retain(|_| {
+            index += 1;
+            !by.contains(&(index - 1))
+        });
+    }
 }
 
-/// Whether a conjunct is usable as the join condition between two sides.
+/// The operands of a conjunct that can be the join condition between two sides.
 ///
 /// Three things must hold, and each was learned from a way this went wrong:
 ///
@@ -3838,32 +3954,19 @@ fn find_linked_pair(
 /// - Neither operand may be volatile. A filter evaluates `RAND()` once per
 ///   candidate PAIR while a hash join evaluates it once per input ROW, so
 ///   `a.x = b.x + ROUND(RAND())` would quietly change how many rows come back.
-fn joins_two_sides(conjunct: &BoundExpr, left: &LogicalPlan, right: &LogicalPlan) -> bool {
+///
+/// Gives the two operands. That each reads one side alone is for [`Links`] to
+/// say.
+fn join_operands(conjunct: &BoundExpr) -> Option<(&BoundExpr, &BoundExpr)> {
     let BoundExprKind::Binary {
         op: BinaryOp::Equal,
-        left: lhs,
-        right: rhs,
+        left,
+        right,
     } = &conjunct.kind
     else {
-        return false;
+        return None;
     };
-    if is_volatile(lhs) || is_volatile(rhs) {
-        return false;
-    }
-    let sides = |expr: &BoundExpr| {
-        let tables = referenced_tables(expr);
-        if tables.is_empty() {
-            return None;
-        }
-        let in_left = tables.iter().all(|table| contains_table(left, table));
-        let in_right = tables.iter().all(|table| contains_table(right, table));
-        match (in_left, in_right) {
-            (true, false) => Some(false),
-            (false, true) => Some(true),
-            _ => None,
-        }
-    };
-    matches!((sides(lhs), sides(rhs)), (Some(a), Some(b)) if a != b)
+    (!is_volatile(left) && !is_volatile(right)).then_some((left, right))
 }
 
 /// Whether an expression's value can differ between two evaluations of the same
@@ -4850,7 +4953,7 @@ mod tests {
     use pintail_catalog::{
         CatalogSnapshot, DatabaseEntry, DatabaseId, TableEntry, TableId, TableStatistics,
     };
-    use pintail_sql::{Binder, BoundExprKind, parse_statement};
+    use pintail_sql::{Binder, BoundExpr, BoundExprKind, parse_statement};
     use pintail_types::{Column, DataType, TableSchema};
 
     use crate::{LogicalPlan, LogicalPlanner};
@@ -4858,6 +4961,10 @@ mod tests {
     use super::Optimizer;
 
     fn optimized(sql: &str) -> LogicalPlan {
+        Optimizer::optimize(planned(sql))
+    }
+
+    fn planned(sql: &str) -> LogicalPlan {
         let events = table(1, "events", 100);
         let users = table(2, "users", 20);
         let singleton = table(3, "singleton", 1);
@@ -4868,7 +4975,7 @@ mod tests {
         let query = Binder::new(&catalog, Some("app"))
             .bind(&statement)
             .expect("bind");
-        Optimizer::optimize(LogicalPlanner::plan(query))
+        LogicalPlanner::plan(query)
     }
 
     /// `EXTRACT(YEAR FROM x)` is only declared otherwise, so it is read and
@@ -4885,6 +4992,163 @@ mod tests {
             .replace(&format!("{year:?}"), "year")
         };
         assert_eq!(plan("EXTRACT(YEAR FROM name)"), plan("YEAR(name)"));
+    }
+
+    /// The pair that joins best, found by trying every pair anew.
+    fn best_pair(
+        components: &[LogicalPlan],
+        conjuncts: &[BoundExpr],
+        filtered: bool,
+    ) -> Option<(usize, usize, Vec<usize>)> {
+        let links = |conjunct: &BoundExpr, left: &LogicalPlan, right: &LogicalPlan| {
+            let side = |operand: &BoundExpr| {
+                let tables = super::referenced_tables(operand);
+                let within = |plan: &LogicalPlan| {
+                    tables
+                        .iter()
+                        .all(|table| super::contains_table(plan, table))
+                };
+                match (tables.is_empty(), within(left), within(right)) {
+                    (false, true, false) => Some(false),
+                    (false, false, true) => Some(true),
+                    _ => None,
+                }
+            };
+            super::join_operands(conjunct).is_some_and(|(one, other)| {
+                matches!((side(one), side(other)), (Some(one), Some(other)) if one != other)
+            })
+        };
+        let mut best: Option<(u128, usize, usize, Vec<usize>)> = None;
+        for left in 0..components.len() {
+            for right in left + 1..components.len() {
+                let by = (0..conjuncts.len())
+                    .filter(|&index| {
+                        links(&conjuncts[index], &components[left], &components[right])
+                    })
+                    .collect::<Vec<_>>();
+                if by.is_empty() {
+                    continue;
+                }
+                let conditions = by
+                    .iter()
+                    .map(|&index| &conjuncts[index])
+                    .collect::<Vec<_>>();
+                let one = super::JoinCost::for_plan(&components[left], filtered);
+                let other = super::JoinCost::for_plan(&components[right], filtered);
+                let joined = super::JoinCost::joined(&one, &other, &conditions);
+                let work = u128::from(joined.rows) + u128::from(one.rows) + u128::from(other.rows);
+                if best.as_ref().is_none_or(|(least, ..)| work < *least) {
+                    best = Some((work, left, right, by));
+                }
+            }
+        }
+        best.map(|(_, left, right, by)| (left, right, by))
+    }
+
+    /// What is kept from one merge to the next says what looking anew would.
+    #[test]
+    fn a_join_run_is_merged_as_by_trying_every_pair() {
+        let mut seed = 7_u64;
+        let mut below = |sides: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % sides
+        };
+        let mut merged = 0;
+        for round in 0..300 {
+            let count = 2 + below(7);
+            let tables = (0..count)
+                .map(|id| match below(4) {
+                    0 => format!("events t{id}"),
+                    1 => format!("users t{id}"),
+                    2 => format!("singleton t{id}"),
+                    _ => format!(
+                        "(SELECT id, name FROM events e LIMIT {}) t{id}",
+                        1 + below(9)
+                    ),
+                })
+                .collect::<Vec<_>>();
+            let conditions = (0..=below(count * 2))
+                .map(|_| {
+                    let mut column = |name: &str| format!("t{}.{name}", below(count));
+                    let (one, other, third) = (column("id"), column("id"), column("id"));
+                    let (text, name) = (column("name"), column("name"));
+                    match below(6) {
+                        0 => format!("{text} = {name}"),
+                        1 => format!("{one} + {third} = {other}"),
+                        2 => format!("{one} < {other}"),
+                        3 => format!("{one} = 3"),
+                        _ => format!("{one} = {other}"),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let sql = format!(
+                "SELECT 1 FROM {} WHERE {}",
+                tables.join(", "),
+                conditions.join(" AND ")
+            );
+            let LogicalPlan::Project { input, .. } = planned(&sql) else {
+                panic!("{sql}");
+            };
+            let LogicalPlan::Filter { input, predicate } = *input else {
+                panic!("{sql}");
+            };
+            let LogicalPlan::CrossJoin {
+                inputs: mut components,
+            } = *input
+            else {
+                panic!("{sql}");
+            };
+            let mut conjuncts = super::split_conjunction(predicate);
+            let filtered = round % 2 == 0;
+            let mut links = super::Links::new(&components, &conjuncts, filtered);
+            loop {
+                let found = links.cheapest(&conjuncts);
+                let found = found.map(|linked| (linked.left, linked.right, linked.by));
+                assert_eq!(found, best_pair(&components, &conjuncts, filtered), "{sql}");
+                let Some((left, right, by)) = found else {
+                    break;
+                };
+                merged += 1;
+                let (second, first) = (components.remove(right), components.remove(left));
+                let condition = by
+                    .iter()
+                    .map(|&index| conjuncts[index].clone())
+                    .reduce(super::and_expr);
+                let swapped = below(2) == 0;
+                links.merge(left, right, swapped, &by, condition.as_ref());
+                let (one, other) = if swapped {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                components.push(LogicalPlan::Join {
+                    left: Box::new(one),
+                    right: Box::new(other),
+                    kind: pintail_sql::BoundJoinKind::Inner,
+                    condition,
+                });
+                let mut index = 0;
+                conjuncts.retain(|_| {
+                    index += 1;
+                    !by.contains(&(index - 1))
+                });
+            }
+        }
+        assert!(merged > 300, "{merged}");
+    }
+
+    /// Every table of MySQL's 61 in one chain, planned in a moment.
+    #[test]
+    fn the_longest_join_run_is_planned_soon() {
+        let joins = (1..61)
+            .map(|id| format!("JOIN events t{id} ON t{id}.id = t{}.id", id - 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let started = std::time::Instant::now();
+        optimized(&format!("SELECT COUNT(*) FROM events t0 {joins}"));
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 
     /// Two `RAND()` conjuncts that bind alike are still two draws: sinking
