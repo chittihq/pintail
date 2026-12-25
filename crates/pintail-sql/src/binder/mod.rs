@@ -12055,12 +12055,15 @@ fn bind_order_by(
         && !bound.distinct
         && bound.union_all.is_empty();
     // Inside an expression a name is a source column first and an alias only
-    // where no column has it; standing alone it is the alias first.
+    // where no column has it; standing alone it is the alias first. Where the
+    // rows are grouped away and the column with them, the alias is what is
+    // left to sort by.
     let unshadowed = aliases
         .iter()
         .filter(|item| {
             !matches!(item, SelectItem::ExprWithAlias { alias, .. }
-                if bind_column(std::slice::from_ref(alias), &bound.tables).is_ok())
+                if bind_column(std::slice::from_ref(alias), &bound.tables)
+                    .is_ok_and(|column| allow_hidden || groups_decide(bound, &column.instant_key())))
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -12078,10 +12081,8 @@ fn bind_order_by(
             }
             let expression = if has_subquery {
                 key.clone()
-            } else if allow_hidden {
-                substitute_projection_aliases(key, &unshadowed, &bound.group_by, &bound.tables)
             } else {
-                substitute_projection_aliases(key, aliases, &bound.group_by, &bound.tables)
+                substitute_projection_aliases(key, &unshadowed, &bound.group_by, &bound.tables)
             };
             let resolved = if grouped_column_behind_alias(key, visible, aliases, bound) {
                 Err(BindError::InvalidOrderBy(key.to_string()))
@@ -12216,50 +12217,21 @@ fn bind_order_by(
     Ok(())
 }
 
-/// Whether `key` names a source column that `bound`, a grouped query,
-/// determines for each of its groups, while the output of that name is an
-/// alias of something else: `SELECT COUNT(*) AS k .. GROUP BY t.k ORDER BY
-/// t.k` sorts by the grouping column and not by the count.
-fn grouped_column_behind_alias(
-    key: &Expr,
-    visible: usize,
-    aliases: &[SelectItem],
-    bound: &BoundQuery,
-) -> bool {
-    let Expr::CompoundIdentifier(identifiers) = key else {
-        return false;
-    };
+/// Whether every group of `bound` has one value of `column`: it is a
+/// grouping key, or one determines it. A `TIMESTAMP` is given and grouped as
+/// the instant it stores.
+fn groups_decide(bound: &BoundQuery, column: &BoundExpr) -> bool {
     if bound.group_by.is_empty()
         || bound.distinct
         || !bound.union_all.is_empty()
         || !bound.set_ops.is_empty()
-        || aliases.len() != visible
     {
         return false;
     }
-    let (Some(name), Ok(column)) = (identifiers.last(), bind_column(identifiers, &bound.tables))
-    else {
-        return false;
-    };
-    let same = |other: &BoundExpr| match (&other.kind, &column.kind) {
-        (BoundExprKind::Column(other), BoundExprKind::Column(column)) => {
-            other.table_id == column.table_id
-                && other.column_id == column.column_id
-                && other
-                    .relation_name
-                    .eq_ignore_ascii_case(&column.relation_name)
-        }
-        _ => other == &column,
-    };
-    let hidden_by_alias = aliases.iter().any(|item| {
-        matches!(item, SelectItem::ExprWithAlias { expr, alias }
-            if alias.value.eq_ignore_ascii_case(&name.value)
-                && !bind_expr(expr, &bound.tables, None).is_ok_and(|expr| same(&expr)))
-    });
-    if !hidden_by_alias {
-        return false;
-    }
-    bound.group_by.iter().any(same)
+    bound
+        .group_by
+        .iter()
+        .any(|key| same_source(&key.clone().instant_key(), column))
         || crate::session_parse_mode().permissive_grouping
         || matches!(&column.kind, BoundExprKind::Column(column)
             if dependency::determined_columns(
@@ -12269,6 +12241,50 @@ fn grouped_column_behind_alias(
                 bound.filter.as_ref(),
             )
             .contains(column))
+}
+
+/// Whether both read one column of one relation.
+fn same_source(left: &BoundExpr, right: &BoundExpr) -> bool {
+    match (&left.kind, &right.kind) {
+        (BoundExprKind::Column(left), BoundExprKind::Column(right)) => {
+            left.table_id == right.table_id
+                && left.column_id == right.column_id
+                && left
+                    .relation_name
+                    .eq_ignore_ascii_case(&right.relation_name)
+        }
+        _ => left == right,
+    }
+}
+
+/// Whether `key` names a source column that `bound`, a grouped query, has
+/// one value of in each group, while the output of that name is an alias of
+/// something else: `SELECT COUNT(*) AS k .. GROUP BY t.k ORDER BY t.k` sorts
+/// by the grouping column and not by the count.
+fn grouped_column_behind_alias(
+    key: &Expr,
+    visible: usize,
+    aliases: &[SelectItem],
+    bound: &BoundQuery,
+) -> bool {
+    let Expr::CompoundIdentifier(identifiers) = key else {
+        return false;
+    };
+    if bound.group_by.is_empty() || aliases.len() != visible {
+        return false;
+    }
+    let (Some(name), Ok(column)) = (identifiers.last(), bind_column(identifiers, &bound.tables))
+    else {
+        return false;
+    };
+    let column = column.instant_key();
+    let hidden_by_alias = aliases.iter().any(|item| {
+        matches!(item, SelectItem::ExprWithAlias { expr, alias }
+            if alias.value.eq_ignore_ascii_case(&name.value)
+                && !bind_expr(expr, &bound.tables, None)
+                    .is_ok_and(|expr| same_source(&expr.instant_key(), &column)))
+    });
+    hidden_by_alias && groups_decide(bound, &column)
 }
 
 fn resolve_order_index(

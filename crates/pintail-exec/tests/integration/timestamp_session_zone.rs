@@ -201,3 +201,11 @@ fn a_zero_timestamp_reads_as_zero_in_every_session_zone() {
         );
     }
 }
+
+#[test]
+fn a_grouped_timestamp_sorts_by_its_column_beside_an_alias_of_that_name() {
+    // The earlier instant reads as the later hour.
+    let sql = "SELECT HOUR(t.ts) AS ts, COUNT(*) FROM t WHERE id < 3 GROUP BY t.ts ORDER BY t.ts";
+    let (rows, _) = run(sql, Some("-07:00"));
+    assert_eq!(rows, [["23", "1"], ["0", "1"]]);
+}

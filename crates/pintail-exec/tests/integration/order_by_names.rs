@@ -236,6 +236,24 @@ fn a_name_inside_an_aggregate_is_the_column_an_alias_hides() {
 }
 
 #[test]
+fn a_grouped_query_reads_a_name_in_an_expression_as_the_column_it_kept() {
+    for (sql, expected) in [
+        // The key determines the weight of its one row.
+        (
+            "SELECT -p.weight AS weight FROM parts p GROUP BY p.id ORDER BY weight + 0",
+            "-10 -20 -30 -40 -50 -60",
+        ),
+        // The count is of no column, and the zone is the key.
+        (
+            "SELECT COUNT(*) AS n, -p.zone AS zone FROM parts p GROUP BY p.zone ORDER BY zone * 10 - n",
+            "2 1 3",
+        ),
+    ] {
+        assert_eq!(first_column(sql), expected, "{sql}");
+    }
+}
+
+#[test]
 fn a_cte_with_a_column_list_counts_no_hidden_sort_key() {
     for (sql, expected) in [
         (
