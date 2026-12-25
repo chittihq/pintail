@@ -572,10 +572,23 @@ async fn run_snapshot_inner(
     } else {
         None
     };
+    // Polling goes on from any copy. A stream that is turned on before the
+    // first poll would not, where the tables get no mark as `place_of` has it:
+    // it begins with a copy of its own then, as after a poll.
+    let unplaced = polled
+        && matches!(
+            place_of(&mut coordinator, &captured_position, true).await,
+            Ok(None)
+        );
+    let handed_on = if unplaced {
+        &SnapshotPosition::Unavailable
+    } else {
+        &captured_position
+    };
     let position = match preserve_handoff_position(
         &metadata,
         database_id,
-        &captured_position,
+        handed_on,
         copied_from.as_deref(),
     ) {
         Ok(position) => position,

@@ -4094,3 +4094,28 @@ async fn a_paused_table_that_is_not_open_is_renamed_with_its_pause() {
     assert!(metadata.resume_table(DATABASE_ID, "bill").expect("resume"));
     mirror.assert_exact("kept");
 }
+
+/// A polled database is copied while its source does not name all its
+/// transactions, for an account that may not ask where the log ends: nothing
+/// marks how far each table was read. A stream may not begin from that.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_copy_without_marks_for_polling_is_no_place_for_a_stream() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    let kind = |mirror: &Mirror| {
+        let checkpoint = mirror.metadata().snapshot_checkpoint(DATABASE_ID);
+        checkpoint.expect("read").expect("a checkpoint").kind
+    };
+    mirror
+        .metadata()
+        .set_database_mode(DATABASE_ID, "polling", NOW)
+        .expect("polling");
+    mirror.copy_everything_again().await;
+    assert_eq!(kind(&mirror), "gtid", "every table has its mark");
+    mirror.revoke("REPLICATION CLIENT");
+    mirror.copy_everything_again().await;
+    assert_eq!(kind(&mirror), "gtid", "the names are enough");
+    mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE;");
+    mirror.copy_everything_again().await;
+    assert_eq!(kind(&mirror), "polling");
+}
