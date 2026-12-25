@@ -1829,10 +1829,8 @@ impl CompiledExpr {
         }
     }
 
-    /// [`Self::allocation_upper_bound`] and [`Self::result_text_upper_bound`]
-    /// of an `If` in one walk. A `CASE` is a chain of them, each the last
-    /// operand of the one before, and asked for apart every one of them would
-    /// walk all that follow for its text.
+    /// [`Self::upper_bounds`] of an `If`, in a frame of its own: a `CASE` is
+    /// a chain of them, each the last operand of the one before.
     fn if_upper_bounds(&self, batch: &RecordBatch, row: usize) -> (usize, usize) {
         let Self::Scalar {
             function: ScalarFunction::If,
@@ -1840,22 +1838,20 @@ impl CompiledExpr {
             ..
         } = self
         else {
-            return (
-                self.allocation_upper_bound(batch, row),
-                self.string_value_upper_bound(batch, row),
-            );
+            return self.upper_bounds(batch, row);
         };
         let [condition, then, otherwise] = args.as_slice() else {
             return (usize::MAX, usize::MAX);
         };
         let (held, text) = otherwise.if_upper_bounds(batch, row);
-        let then_text = then.string_value_upper_bound(batch, row);
+        let (then_held, then_text) = then.upper_bounds(batch, row);
+        let (condition_held, condition_text) = condition.upper_bounds(batch, row);
         let answer = within_packet_bound(ScalarFunction::If, then_text.max(text));
         let each = std::mem::size_of::<Value>() + std::mem::size_of::<String>();
         let held = [
-            condition.allocation_upper_bound(batch, row),
-            condition.string_value_upper_bound(batch, row),
-            then.allocation_upper_bound(batch, row),
+            condition_held,
+            condition_text,
+            then_held,
             then_text,
             text,
             args.len().saturating_mul(each),
@@ -1866,27 +1862,26 @@ impl CompiledExpr {
         (held, answer)
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// The working memory one row's evaluation takes at most.
     pub(crate) fn allocation_upper_bound(&self, batch: &RecordBatch, row: usize) -> usize {
+        // Only a call needs the text of what it reads to know it.
         match self {
-            Self::PreparedIn { expr, .. } => {
-                expr.allocation_upper_bound(batch, row).saturating_mul(16)
+            Self::TupleKey(_) | Self::Scalar { .. } => self.upper_bounds(batch, row).0,
+            _ => self.held_upper_bound(batch, row),
+        }
+    }
+
+    /// [`Self::allocation_upper_bound`] of what is no call.
+    fn held_upper_bound(&self, batch: &RecordBatch, row: usize) -> usize {
+        // The text of a number an operation makes, where it is kept as text.
+        let text = |data_type: &Option<DataType>| {
+            if *data_type == Some(DataType::Utf8) {
+                self.string_value_upper_bound(batch, row)
+            } else {
+                0
             }
-            // Each component as a value, and the key that quotes it.
-            // Each component as a value, and the key that spells it. Only
-            // text is as long as its row: a number or a calendar value has
-            // one bound, which leaves the bound uniform over a batch.
-            Self::TupleKey(components) => components.iter().fold(0_usize, |total, component| {
-                total.saturating_add(if component.data_type == Some(DataType::Utf8) {
-                    component
-                        .expr
-                        .allocation_upper_bound(batch, row)
-                        .saturating_mul(3)
-                        .saturating_add(tuple_key::SEGMENT_BYTES)
-                } else {
-                    tuple_key::SEGMENT_BYTES * 3
-                })
-            }),
+        };
+        match self {
             Self::Column(index) => batch
                 .column(*index)
                 .and_then(|column| column.scalar_heap_bytes(row))
@@ -1894,13 +1889,9 @@ impl CompiledExpr {
             Self::Literal(value) => value.heap_bytes(),
             Self::Unary {
                 expr, data_type, ..
-            } => expr.allocation_upper_bound(batch, row).saturating_add(
-                if data_type.is_some_and(|data_type| data_type == DataType::Utf8) {
-                    self.string_value_upper_bound(batch, row)
-                } else {
-                    0
-                },
-            ),
+            } => expr
+                .allocation_upper_bound(batch, row)
+                .saturating_add(text(data_type)),
             Self::Binary {
                 left,
                 right,
@@ -1909,60 +1900,98 @@ impl CompiledExpr {
             } => left
                 .allocation_upper_bound(batch, row)
                 .saturating_add(right.allocation_upper_bound(batch, row))
-                .saturating_add(
-                    if data_type.is_some_and(|data_type| data_type == DataType::Utf8) {
-                        self.string_value_upper_bound(batch, row)
-                    } else {
-                        0
-                    },
-                ),
+                .saturating_add(text(data_type)),
             Self::IsNull { expr, .. } => expr.allocation_upper_bound(batch, row),
+            Self::PreparedIn { expr, .. } => {
+                expr.allocation_upper_bound(batch, row).saturating_mul(16)
+            }
+            Self::TupleKey(_) | Self::Scalar { .. } => 0,
+        }
+    }
+
+    /// [`Self::allocation_upper_bound`] and [`Self::string_value_upper_bound`]
+    /// in one walk. The memory a call takes depends on the text of its
+    /// arguments: asked for apart, every level would walk all that is below
+    /// it once more.
+    pub(crate) fn upper_bounds(&self, batch: &RecordBatch, row: usize) -> (usize, usize) {
+        #[cfg(test)]
+        SIZED.with(|sized| sized.set(sized.get() + 1));
+        match self {
+            // Each component as a value, and the key that spells it. Only
+            // text is as long as its row: a number or a calendar value has
+            // one bound, which leaves the bound uniform over a batch.
+            Self::TupleKey(components) => {
+                components
+                    .iter()
+                    .fold((0_usize, 0_usize), |(held, text), component| {
+                        let (more, longer) = if component.data_type == Some(DataType::Utf8) {
+                            let (held, text) = component.expr.upper_bounds(batch, row);
+                            (
+                                held.saturating_mul(3)
+                                    .saturating_add(tuple_key::SEGMENT_BYTES),
+                                text.saturating_mul(2)
+                                    .saturating_add(tuple_key::SEGMENT_BYTES),
+                            )
+                        } else {
+                            (tuple_key::SEGMENT_BYTES * 3, tuple_key::SEGMENT_BYTES)
+                        };
+                        (held.saturating_add(more), text.saturating_add(longer))
+                    })
+            }
             Self::Scalar {
                 function: ScalarFunction::If,
                 args,
                 ..
-            } if args.len() == 3 => self.if_upper_bounds(batch, row).0,
-            Self::Scalar {
-                function,
-                args,
-                data_type: _,
-                argument_types,
-                variables: _,
-                session_zone: _,
-                literal_regex,
-                collation,
-                overflow: _,
-            } => {
-                let string_arguments = args
-                    .iter()
-                    .map(|argument| argument.string_value_upper_bound(batch, row))
-                    .fold(0_usize, usize::saturating_add);
-                let argument_memory = args
-                    .iter()
-                    .map(|argument| argument.allocation_upper_bound(batch, row))
-                    .fold(0_usize, usize::saturating_add)
-                    .saturating_add(args.len().saturating_mul(std::mem::size_of::<Value>()))
-                    .saturating_add(string_arguments)
-                    .saturating_add(args.len().saturating_mul(std::mem::size_of::<String>()));
-                let string = |index: usize| {
-                    args.get(index)
-                        .map_or(0, |argument| argument.string_value_upper_bound(batch, row))
-                };
-                let first = string(0);
-                let output = match function {
-                    ScalarFunction::UserVariableRead | ScalarFunction::UserVariableAssign => self.string_value_upper_bound(batch, row),
+            } if args.len() == 3 => self.if_upper_bounds(batch, row),
+            Self::Scalar { .. } => self.call_upper_bounds(batch, row),
+            // The text of these is read off themselves.
+            _ => (
+                self.held_upper_bound(batch, row),
+                self.string_value_upper_bound(batch, row),
+            ),
+        }
+    }
+
+    /// [`Self::upper_bounds`] of a call. Each argument is asked once.
+    #[allow(clippy::too_many_lines)] // a flat per-function bound table reads best unsplit
+    fn call_upper_bounds(&self, batch: &RecordBatch, row: usize) -> (usize, usize) {
+        let Self::Scalar {
+            function,
+            args,
+            literal_regex,
+            ..
+        } = self
+        else {
+            return (0, 0);
+        };
+        // No function asks for the text of an argument past the fourth
+        // alone.
+        let mut texts = [0_usize; 4];
+        let mut string_arguments = 0_usize;
+        let mut longest = 0_usize;
+        let mut argument_memory = args
+            .len()
+            .saturating_mul(std::mem::size_of::<Value>() + std::mem::size_of::<String>());
+        for (index, argument) in args.iter().enumerate() {
+            let (held, text) = argument.upper_bounds(batch, row);
+            if let Some(slot) = texts.get_mut(index) {
+                *slot = text;
+            }
+            string_arguments = string_arguments.saturating_add(text);
+            longest = longest.max(text);
+            argument_memory = argument_memory.saturating_add(held);
+        }
+        argument_memory = argument_memory.saturating_add(string_arguments);
+        let text = self.call_text_upper_bound(batch, row, texts[0], |of| match of {
+            TextOf::Argument(index) => texts.get(index).copied().unwrap_or(0),
+            TextOf::All => string_arguments,
+            TextOf::Longest => longest,
+        });
+        let first = texts[0];
+        let output = match function {
                     ScalarFunction::EncodedCase { .. } | ScalarFunction::TextCharset(_, _) | ScalarFunction::RawText(_, _) | ScalarFunction::DecodeText(_) | ScalarFunction::CoerceText(_) | ScalarFunction::EncodeText(_) => first.saturating_mul(8),
                     ScalarFunction::PadTextBytes(_) => first.saturating_mul(2).saturating_add(4),
-                    ScalarFunction::Concat | ScalarFunction::ConcatWs => args
-                        .iter()
-                        .map(|argument| argument.string_value_upper_bound(batch, row))
-                        .fold(0_usize, usize::saturating_add),
-                    // Member text plus quotes/separators/braces per argument.
-                    ScalarFunction::JsonObject | ScalarFunction::JsonArray => args
-                        .iter()
-                        .map(|argument| argument.string_value_upper_bound(batch, row))
-                        .fold(0_usize, usize::saturating_add)
-                        .saturating_add(args.len().saturating_mul(8).saturating_add(2)),
+                    ScalarFunction::Concat | ScalarFunction::ConcatWs => string_arguments,
                     ScalarFunction::Substring
                     | ScalarFunction::Trim
                     | ScalarFunction::Collate { .. }
@@ -1994,15 +2023,16 @@ impl CompiledExpr {
                     // Numeric and temporal casts can expand compact input
                     // (`'12'` -> `00:00:12`, scaled DECIMAL, and so on).
                     ScalarFunction::Cast(_) | ScalarFunction::DeclaredCast { .. } | ScalarFunction::NormalizeTimestampOffset | ScalarFunction::CalendarBound { .. } => first.max(128),
+                    // Member text plus quotes, separators and braces per
+                    // argument.
+                    ScalarFunction::JsonObject
+                    | ScalarFunction::JsonArray
                     // Modification results hold the document plus every
                     // inserted value and separators; a merge holds both docs.
-                    ScalarFunction::JsonModify { .. }
+                    | ScalarFunction::JsonModify { .. }
                     | ScalarFunction::JsonArrayModify { .. }
                     | ScalarFunction::JsonMergePreserve
-                    | ScalarFunction::JsonMergePatch => args
-                        .iter()
-                        .map(|argument| argument.string_value_upper_bound(batch, row))
-                        .fold(0_usize, usize::saturating_add)
+                    | ScalarFunction::JsonMergePatch => string_arguments
                         .saturating_add(args.len().saturating_mul(8).saturating_add(2)),
                     ScalarFunction::JsonQuote => first.saturating_mul(2).saturating_add(2),
                     ScalarFunction::JsonColumnValue { .. } => first.max(24),
@@ -2029,16 +2059,12 @@ impl CompiledExpr {
                         .saturating_mul(3)
                         .max(bytes.map_or(0, |bytes| bytes.get() as usize)),
                     ScalarFunction::Locate | ScalarFunction::Instr => string_arguments.saturating_mul(32).saturating_add(8),
-                    ScalarFunction::Replace => replace_upper_bound(first, &args[1], string(2)),
+                    ScalarFunction::Replace => replace_upper_bound(first, &args[1], texts[2]),
                     ScalarFunction::RegexpReplace => {
-                        first.saturating_add(first.saturating_add(1).saturating_mul(string(2)))
+                        first.saturating_add(first.saturating_add(1).saturating_mul(texts[2]))
                     }
-                    ScalarFunction::If => string(1).max(string(2)),
-                    ScalarFunction::Coalesce | ScalarFunction::Elt => args
-                        .iter()
-                        .map(|argument| argument.string_value_upper_bound(batch, row))
-                        .max()
-                        .unwrap_or(0),
+                    ScalarFunction::If => texts[1].max(texts[2]),
+                    ScalarFunction::Coalesce | ScalarFunction::Elt => longest,
                     ScalarFunction::Now
                     | ScalarFunction::CurrentDate
                     | ScalarFunction::Date
@@ -2091,14 +2117,9 @@ impl CompiledExpr {
                     | ScalarFunction::MakeTime => 64,
                     ScalarFunction::BitBytes(_) => 8,
                     ScalarFunction::DateFormat | ScalarFunction::TimeFormat => {
-                        string(1).saturating_mul(64)
+                        texts[1].saturating_mul(64)
                     }
-                    ScalarFunction::Like { .. } => args
-                        .iter()
-                        .take(2)
-                        .map(|argument| argument.string_value_upper_bound(batch, row))
-                        .fold(0_usize, usize::saturating_add)
-                        .saturating_mul(12),
+                    ScalarFunction::Like { .. } => first.saturating_add(texts[1]).saturating_mul(12),
                     ScalarFunction::Length
                     | ScalarFunction::CharLength
                     | ScalarFunction::DecimalComparison { .. }
@@ -2157,17 +2178,13 @@ impl CompiledExpr {
                     | ScalarFunction::JsonContains
                     | ScalarFunction::JsonContainsPath
                     | ScalarFunction::UuidShort => 0,
-                    ScalarFunction::Repeat
+                    ScalarFunction::UserVariableRead
+                    | ScalarFunction::UserVariableAssign
+                    | ScalarFunction::Repeat
                     | ScalarFunction::Insert
                     | ScalarFunction::Space
                     | ScalarFunction::Lpad
-                    | ScalarFunction::Rpad => built_text_upper_bound(
-                        *function,
-                        args,
-                        pad_width_of(argument_types, *collation),
-                        batch,
-                        row,
-                    ),
+                    | ScalarFunction::Rpad => text,
                     ScalarFunction::Md5 => 32,
                     ScalarFunction::Sha1 => 40,
                     // The widest SHA-2 answer (512 bits) in hex.
@@ -2178,25 +2195,24 @@ impl CompiledExpr {
                         first.saturating_mul(2).saturating_add(24)
                     }
                 };
-                let output = within_packet_bound(*function, output);
-                let dynamic_regex_memory = if is_regex_function(*function) {
-                    literal_regex
-                        .as_ref()
-                        .map_or(REGEX_PROGRAM_MEMORY_UPPER_BOUND, |compiled| {
-                            compiled.program.workspace_upper_bound()
-                        })
-                } else {
-                    0
-                };
-                argument_memory
-                    .saturating_add(output)
-                    .saturating_add(dynamic_regex_memory)
-            }
-        }
+        let output = within_packet_bound(*function, output);
+        let dynamic_regex_memory = if is_regex_function(*function) {
+            literal_regex
+                .as_ref()
+                .map_or(REGEX_PROGRAM_MEMORY_UPPER_BOUND, |compiled| {
+                    compiled.program.workspace_upper_bound()
+                })
+        } else {
+            0
+        };
+        let held = argument_memory
+            .saturating_add(output)
+            .saturating_add(dynamic_regex_memory);
+        (held, text)
     }
 
     /// One row's [`Self::allocation_upper_bound`] and
-    /// [`Self::result_text_upper_bound`] when they are the same for every
+    /// [`Self::string_value_upper_bound`] when they are the same for every
     /// row of `batch`, read once instead of once per row.
     ///
     /// Both bounds depend on the row only through the columns the
@@ -2209,10 +2225,7 @@ impl CompiledExpr {
         if batch.row_count() == 0 || self.has_variable_effects() || !self.reads_uniform(batch) {
             return None;
         }
-        Some((
-            self.allocation_upper_bound(batch, 0),
-            self.string_value_upper_bound(batch, 0),
-        ))
+        Some(self.upper_bounds(batch, 0))
     }
 
     fn reads_uniform(&self, batch: &RecordBatch) -> bool {
@@ -2243,12 +2256,10 @@ impl CompiledExpr {
     }
 
     /// Upper bound on the text one row's result keeps once it is a value.
-    pub(crate) fn result_text_upper_bound(&self, batch: &RecordBatch, row: usize) -> usize {
-        self.string_value_upper_bound(batch, row)
-    }
-
     #[allow(clippy::too_many_lines)] // a flat per-function bound table reads best unsplit
     fn string_value_upper_bound(&self, batch: &RecordBatch, row: usize) -> usize {
+        #[cfg(test)]
+        SIZED.with(|sized| sized.set(sized.get() + 1));
         match self {
             // Read where the value lies: asking the column for a `Value`
             // materialized all its rows to size one of them.
@@ -2286,14 +2297,7 @@ impl CompiledExpr {
             } => args.iter().skip(1).fold(0, |most, answer| {
                 most.max(answer.string_value_upper_bound(batch, row))
             }),
-            Self::Scalar {
-                function,
-                args,
-                variables,
-                argument_types,
-                collation,
-                ..
-            } => {
+            Self::Scalar { args, .. } => {
                 let bound = |index: usize| {
                     args.get(index)
                         .map_or(0, |argument| argument.string_value_upper_bound(batch, row))
@@ -2306,19 +2310,50 @@ impl CompiledExpr {
                         .skip(1)
                         .map(|argument| argument.string_value_upper_bound(batch, row))
                 };
-                let text = match function {
+                self.call_text_upper_bound(batch, row, first, |of| match of {
+                    TextOf::Argument(0) => first,
+                    TextOf::Argument(index) => bound(index),
+                    TextOf::All => rest().fold(first, usize::saturating_add),
+                    TextOf::Longest => rest().fold(first, usize::max),
+                })
+            }
+        }
+    }
+
+    /// Upper bound on the text of a call, from its arguments': `first`, and
+    /// what else a function asks `of` them.
+    #[allow(clippy::too_many_lines)] // a flat per-function bound table reads best unsplit
+    fn call_text_upper_bound(
+        &self,
+        batch: &RecordBatch,
+        row: usize,
+        first: usize,
+        of: impl Fn(TextOf) -> usize,
+    ) -> usize {
+        let Self::Scalar {
+            function,
+            args,
+            variables,
+            argument_types,
+            collation,
+            ..
+        } = self
+        else {
+            return 0;
+        };
+        let text = match function {
                     ScalarFunction::UserVariableRead => {
                         let stored = match (variables, args.first()) {
                             (Some(variables), Some(Self::Literal(Value::Utf8(name)))) => variables.with_value(name, scalar_string_upper_bound).unwrap_or(0),
                             _ => 0,
                         };
-                        stored.max(bound(1))
+                        stored.max(of(TextOf::Argument(1)))
                     }
-                    ScalarFunction::UserVariableAssign => bound(1),
+                    ScalarFunction::UserVariableAssign => of(TextOf::Argument(1)),
                     ScalarFunction::BitBytes(_) => 8,
                     ScalarFunction::EncodedCase { .. } | ScalarFunction::TextCharset(_, _) | ScalarFunction::RawText(_, _) | ScalarFunction::DecodeText(_) | ScalarFunction::CoerceText(_) | ScalarFunction::EncodeText(_) => first.saturating_mul(8),
                     ScalarFunction::PadTextBytes(_) => first.saturating_mul(2).saturating_add(4),
-                    ScalarFunction::Concat | ScalarFunction::ConcatWs => rest().fold(first, usize::saturating_add),
+                    ScalarFunction::Concat | ScalarFunction::ConcatWs => of(TextOf::All),
                     ScalarFunction::Substring
                     | ScalarFunction::Trim
                     | ScalarFunction::Collate { .. }
@@ -2355,7 +2390,7 @@ impl CompiledExpr {
                     | ScalarFunction::JsonModify { .. }
                     | ScalarFunction::JsonArrayModify { .. }
                     | ScalarFunction::JsonMergePreserve
-                    | ScalarFunction::JsonMergePatch => rest().fold(first, usize::saturating_add)
+                    | ScalarFunction::JsonMergePatch => of(TextOf::All)
                         .saturating_add(args.len().saturating_mul(8).saturating_add(2)),
                     ScalarFunction::JsonQuote => first.saturating_mul(2).saturating_add(2),
                     ScalarFunction::JsonColumnValue { .. } => first.max(24),
@@ -2375,12 +2410,12 @@ impl CompiledExpr {
                         .max(characters.map_or(0, |characters| characters.get() as usize))
                         .saturating_mul(3)
                         .max(bytes.map_or(0, |bytes| bytes.get() as usize)),
-                    ScalarFunction::Replace => replace_upper_bound(first, &args[1], bound(2)),
+                    ScalarFunction::Replace => replace_upper_bound(first, &args[1], of(TextOf::Argument(2))),
                     ScalarFunction::RegexpReplace => {
-                        first.saturating_add(first.saturating_add(1).saturating_mul(bound(2)))
+                        first.saturating_add(first.saturating_add(1).saturating_mul(of(TextOf::Argument(2))))
                     }
-                    ScalarFunction::If => bound(1).max(bound(2)),
-                    ScalarFunction::Coalesce | ScalarFunction::Elt => rest().fold(first, usize::max),
+                    ScalarFunction::If => of(TextOf::Argument(1)).max(of(TextOf::Argument(2))),
+                    ScalarFunction::Coalesce | ScalarFunction::Elt => of(TextOf::Longest),
                     ScalarFunction::Now
                     | ScalarFunction::CurrentDate
                     | ScalarFunction::Date
@@ -2507,6 +2542,7 @@ impl CompiledExpr {
                         *function,
                         args,
                         pad_width_of(argument_types, *collation),
+                        (first, &of),
                         batch,
                         row,
                     ),
@@ -2520,9 +2556,7 @@ impl CompiledExpr {
                         first.saturating_mul(2).saturating_add(24)
                     }
                 };
-                within_packet_bound(*function, text)
-            }
-        }
+        within_packet_bound(*function, text)
     }
 
     /// The count a `REPEAT`, `SPACE` or pad reads at `row`: a literal, an
@@ -2601,6 +2635,22 @@ fn replace_upper_bound(text: usize, search: &CompiledExpr, replacement: usize) -
     text.saturating_add((text / search).saturating_mul(replacement.saturating_sub(search)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a part of an expression was asked for its bounds.
+    static SIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What a call's text depends on beside its first argument's.
+#[derive(Clone, Copy)]
+enum TextOf {
+    Argument(usize),
+    /// The text of all arguments together.
+    All,
+    /// The longest text among them.
+    Longest,
+}
+
 /// Upper bound on the text `REPEAT`, `SPACE`, `INSERT` and the pads build.
 ///
 /// Each answers NULL past the packet, and the count that sizes it is read
@@ -2611,21 +2661,17 @@ fn built_text_upper_bound(
     function: ScalarFunction,
     args: &[CompiledExpr],
     pad_width: usize,
+    (first, of): (usize, &impl Fn(TextOf) -> usize),
     batch: &RecordBatch,
     row: usize,
 ) -> usize {
     let packet = packet_limit();
-    let text = |index: usize| {
-        args.get(index)
-            .map_or(0, |argument| argument.string_value_upper_bound(batch, row))
-    };
     let count = |index: usize| {
         args.get(index)
             .and_then(|argument| argument.known_count(batch, row))
     };
     match function {
         ScalarFunction::Repeat => {
-            let first = text(0);
             match count(1) {
                 Some(count) if count <= 0 => 0,
                 Some(count) => {
@@ -2651,7 +2697,6 @@ fn built_text_upper_bound(
             None => packet,
         },
         ScalarFunction::Lpad | ScalarFunction::Rpad => {
-            let first = text(0);
             match count(1) {
                 Some(target) if target < 0 => 0,
                 // A target the packet cannot hold at the subject's widest
@@ -2673,7 +2718,7 @@ fn built_text_upper_bound(
                 None => packet.max(first),
             }
         }
-        ScalarFunction::Insert => text(0).saturating_add(text(3)).min(packet),
+        ScalarFunction::Insert => first.saturating_add(of(TextOf::Argument(3))).min(packet),
         _ => packet,
     }
 }
@@ -11843,6 +11888,80 @@ mod tests {
         // NOT IN keeps the rest, and still drops the NULL row: `NULL NOT
         // IN (2, 5)` is NULL, not TRUE.
         assert_eq!(selected(&list(true)), [0, 2, 3]);
+    }
+
+    /// Every part of an expression is sized once or twice, however deep it
+    /// is in others, and both ways of asking give the same text.
+    #[test]
+    fn a_nested_call_is_sized_in_one_walk() {
+        use super::{CompiledExpr, SIZED};
+        use crate::batch::RecordBatch;
+        use crate::collation::Collation;
+        use pintail_sql::ScalarFunction as F;
+        use pintail_types::{DataType, Value};
+
+        type Part = fn() -> CompiledExpr;
+        const LEVELS: usize = 300;
+        let text = || CompiledExpr::Literal(Value::Utf8("ab".to_owned()));
+        let number = || CompiledExpr::Literal(Value::Int64(3));
+        let call = |function: F, args: Vec<CompiledExpr>| CompiledExpr::Scalar {
+            function,
+            argument_types: vec![None; args.len()],
+            args,
+            literal_regex: None,
+            session_zone: None,
+            variables: None,
+            data_type: Some(DataType::Utf8),
+            collation: Collation::default(),
+            overflow: None,
+        };
+        let batch = RecordBatch::new(1, Vec::new()).expect("batch");
+        // Each function with what stands beside the nested argument.
+        let others: &[(F, &[Part])] = &[
+            (F::Concat, &[text]),
+            (F::ConcatWs, &[text, text]),
+            (F::Coalesce, &[text]),
+            (F::Elt, &[text, text]),
+            (F::Lpad, &[number, text]),
+            (F::Rpad, &[number, text]),
+            (F::Repeat, &[number]),
+            (F::Insert, &[number, number, text]),
+            (F::Replace, &[text, text]),
+            (F::RegexpReplace, &[text, text]),
+            (F::NullIf, &[text]),
+            (F::DateFormat, &[text]),
+            (F::Lower, &[]),
+            (F::Hex, &[]),
+            (F::JsonArray, &[text]),
+            (F::JsonMergePatch, &[text]),
+            (F::Locate, &[text]),
+            (F::Instr, &[text]),
+            (F::If, &[text, text]),
+        ];
+        for (function, beside) in others {
+            for place in 0..=beside.len() {
+                let mut nested = text();
+                for _ in 0..LEVELS {
+                    let mut args = beside.iter().map(|other| other()).collect::<Vec<_>>();
+                    args.insert(place, nested);
+                    nested = call(*function, args);
+                }
+                let parts = 1 + LEVELS * (beside.len() + 1);
+                SIZED.set(0);
+                let (held, longest) = nested.upper_bounds(&batch, 0);
+                let both = SIZED.replace(0);
+                assert_eq!(longest, nested.string_value_upper_bound(&batch, 0));
+                let one = SIZED.get();
+                assert!(
+                    held >= longest || function == &F::Coalesce,
+                    "{function:?} {held}"
+                );
+                assert!(
+                    both <= 2 * parts && one <= 2 * parts,
+                    "{function:?} at {place}: {both} and {one} for {parts} parts"
+                );
+            }
+        }
     }
 
     /// The bounds of a chain of `If`, which one walk gives, are those of

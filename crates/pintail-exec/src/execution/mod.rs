@@ -3248,6 +3248,17 @@ impl MemoryTracker {
         Ok(())
     }
 
+    /// [`Self::check_interruption`] once in a while, for a loop over rows:
+    /// one row of a very long expression takes milliseconds, and a batch has
+    /// thousands.
+    fn check_interruption_at(&self, row: usize) -> Result<(), ExecError> {
+        if row.is_multiple_of(ROWS_BETWEEN_CHECKS) {
+            self.check_interruption()
+        } else {
+            Ok(())
+        }
+    }
+
     fn check_interruption(&self) -> Result<(), ExecError> {
         if self
             .cancellation
@@ -3387,7 +3398,7 @@ fn project_batch(
             ));
     }
     let batch_bytes = batch.estimated_bytes();
-    let projected_memory = projection_memory(expressions, &passthrough, &batch);
+    let projected_memory = projection_memory(expressions, &passthrough, &batch, memory)?;
     memory.ensure_transient(batch_bytes.saturating_add(projected_memory))?;
     let mut columns = Vec::with_capacity(expressions.len());
     // Expressions no kernel answers, by the column each fills.
@@ -3419,6 +3430,7 @@ fn project_batch(
         .collect::<Vec<Vec<Value>>>();
     if !by_row.is_empty() {
         for row in 0..batch.row_count() {
+            memory.check_interruption_at(row)?;
             let selected = batch.selection().is_selected(row);
             for ((_, expression, _), values) in by_row.iter().zip(&mut answers) {
                 values.push(if selected {
@@ -3477,7 +3489,7 @@ fn project_batch_on_worker(
             .map(Ok);
     }
     memory.check_interruption()?;
-    let working = projection_memory(expressions, &passthrough, &batch);
+    let working = projection_memory(expressions, &passthrough, &batch, memory)?;
     if memory.reserve(working).is_err() {
         return Ok(Err(batch));
     }
@@ -3505,6 +3517,10 @@ fn project_batch_on_worker(
     Ok(Ok(output))
 }
 
+/// Rows a loop over a batch goes through before it looks at the statement's
+/// time and whether it was killed.
+const ROWS_BETWEEN_CHECKS: usize = 64;
+
 /// The working memory [`project_batch`] checks for one batch beyond the
 /// batch itself: the output's columns and, for each computed expression,
 /// its largest row's working memory plus the text its results keep.
@@ -3512,7 +3528,8 @@ fn projection_memory(
     expressions: &[(CompiledExpr, Option<DataType>)],
     passthrough: &[Option<usize>],
     batch: &RecordBatch,
-) -> usize {
+    memory: &MemoryTracker,
+) -> Result<usize, ExecError> {
     let computed = expressions
         .iter()
         .zip(passthrough)
@@ -3538,16 +3555,17 @@ fn projection_memory(
             // sum is that row's, times the rows: the same
             // figure, without visiting each of them.
             let by_row = || {
-                batch.selection().selected_rows().fold(
+                batch.selection().selected_rows().try_fold(
                     (0_usize, 0_usize),
                     |(working, kept), row| {
-                        let bound = expression.allocation_upper_bound(batch, row);
-                        let text = if keeps_text {
-                            expression.result_text_upper_bound(batch, row).min(bound)
+                        memory.check_interruption_at(row)?;
+                        let (bound, text) = if keeps_text {
+                            expression.upper_bounds(batch, row)
                         } else {
-                            0
+                            (expression.allocation_upper_bound(batch, row), 0)
                         };
-                        (working.max(bound), kept.saturating_add(text))
+                        let text = text.min(bound);
+                        Ok::<_, ExecError>((working.max(bound), kept.saturating_add(text)))
                     },
                 )
             };
@@ -3560,16 +3578,18 @@ fn projection_memory(
                 } else {
                     (bound, 0)
                 };
-                // Every debug run checks the one row against
-                // all of them.
-                debug_assert_eq!(uniform, by_row());
-                return uniform.0.saturating_add(uniform.1);
+                // Every debug run checks the one row against all of them,
+                // as far as the statement's time allows.
+                debug_assert!(by_row().ok().is_none_or(|rows| rows == uniform));
+                return Ok(uniform.0.saturating_add(uniform.1));
             }
-            let (working, kept) = by_row();
-            working.saturating_add(kept)
+            let (working, kept) = by_row()?;
+            Ok(working.saturating_add(kept))
         })
-        .fold(0_usize, usize::saturating_add);
-    size_of::<RecordBatch>()
+        .try_fold(0_usize, |total, bytes: Result<usize, ExecError>| {
+            Ok::<_, ExecError>(total.saturating_add(bytes?))
+        })?;
+    let total = size_of::<RecordBatch>()
         .saturating_add(
             expressions
                 .len()
@@ -3587,7 +3607,8 @@ fn projection_memory(
                 .div_ceil(64)
                 .saturating_mul(size_of::<u64>()),
         )
-        .saturating_add(expression_memory)
+        .saturating_add(expression_memory);
+    Ok(total)
 }
 
 /// Filters `batch` by `predicate` and then by each of `more`, stopping when
@@ -3632,6 +3653,7 @@ fn filter_batch(
     }
     let batch_bytes = batch.estimated_bytes();
     for row in 0..batch.row_count() {
+        memory.check_interruption_at(row)?;
         if !batch.selection().is_selected(row) {
             continue;
         }
