@@ -180,6 +180,29 @@ key.
 - `FORMAT` reads its decimals as MySQL does (as 32 bits, and from text by its
   digits) and shows the digits a division carries. `EXTRACT` of a clock field
   from text with an over-long year follows MySQL instead of being NULL.
+- `a CROSS JOIN b ON ..` keeps its condition. It answered with every pair of
+  rows, as if nothing had been written after `ON`. MySQL reads it as an inner
+  join, and so does Pintail now, also with `USING`.
+- `ORDER BY x.created` sorts by the column although the select list has an
+  alias of that name, as in `SELECT DATE(x.created) AS created ..`. It sorted
+  by the alias, and with a `LIMIT` it returned other rows. A name inside an
+  expression, such as `ORDER BY created + 0`, is the column first too, as in
+  MySQL.
+- `SELECT SUM(x) AS x .. HAVING SUM(x) > 1 ORDER BY SUM(x)` is answered. It was
+  refused with error 1111, because the `x` inside the `SUM` was taken for the
+  alias.
+- A `LEFT JOIN` whose `ON` holds an `IN` or `EXISTS` subquery that compares a
+  text or binary column with a number of the left table returns each row once,
+  and so does a correlated aggregate. They returned a row once for every
+  different text that equals the number.
+- A subquery with a join and `ORDER BY .. LIMIT 1` answers what was written
+  when many outer rows are answered at once: the parentheses of an `OR`, a
+  backslash in a literal and the precedence of `!` were lost, and an `ORDER
+  BY` on the select alias could sort by a column of that name.
+- A subquery with a `NATURAL JOIN` no longer joins on a column of the outer
+  query.
+- `ANY` and `ALL` read a literal with backslashes and an operand with `!` as
+  written.
 
 ## [0.1.8] - 2026-12-23
 

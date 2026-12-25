@@ -886,6 +886,18 @@ stays readable as a list of things to fix.
   through a derived table's or view's own keys, or through a `UNION` branch is
   not detected: the replica keeps one key per table, and a derived layout
   carries none outward. Such a query is refused where MySQL answers it.
+- A `BIGINT` compared with a binary string of more than fifteen digits is
+  compared as a double, so neighbouring numbers are equal. MySQL compares some
+  of these exactly.
+- Text of two different collations compared across a subquery's boundary can
+  be compared under the wrong one. That covers a scalar subquery, `IN`,
+  `EXISTS`, `LATERAL`, `ANY`, `ALL`, and functions over both sides: a
+  case-insensitive column beside a `_bin` one may match every spelling, or
+  miss some. A literal compared with a scalar subquery, `ANY` or `ALL` is
+  compared under the connection's collation, not the subquery column's. The
+  same comparison in a plain join is right. `COLLATE utf8mb4_bin` on the
+  case-insensitive column in the comparison, or around the scalar subquery,
+  gives MySQL's answer; written on another column it may not.
 - An argument list mixing column collations is resolved only where the answer
   cannot depend on argument order. MySQL folds `IN`, `COALESCE` and similar
   lists pairwise left to right, so `general_ci_col IN (bin_col, ai_ci_col)`
