@@ -106,24 +106,24 @@ fn identical_reads_answer_every_client_the_same_rows() {
     let reference = run(&fixture, sql);
     assert_eq!(reference.rows.len(), 4);
 
-    let before = shared_query_stats();
-    let answers = burst(&fixture, sql);
-    let after = shared_query_stats();
-
-    for answer in &answers {
-        assert_eq!(answer.rows, reference.rows, "a shared answer is the answer");
-        assert_eq!(answer.fields.len(), reference.fields.len());
-        assert_eq!(answer.truncated, reference.truncated);
-        assert_eq!(answer.affected, None);
-    }
     // Sharing is opportunistic - a client that arrives after the leader
-    // finished executes for itself - so the assertion is that it happened
-    // at all, not how often.
+    // finished executes for itself, and on a busy host all sixteen may - so
+    // the assertion is that it happens at all, not in the first burst.
+    let before = shared_query_stats();
+    let shared = (0..50).any(|_| {
+        for answer in &burst(&fixture, sql) {
+            assert_eq!(answer.rows, reference.rows, "a shared answer is the answer");
+            assert_eq!(answer.fields.len(), reference.fields.len());
+            assert_eq!(answer.truncated, reference.truncated);
+            assert_eq!(answer.affected, None);
+        }
+        shared_query_stats().followed > before.followed
+    });
     assert!(
-        after.followed > before.followed,
+        shared,
         "sixteen simultaneous copies of one statement should not be sixteen executions"
     );
-    assert!(after.led > before.led);
+    assert!(shared_query_stats().led > before.led);
 }
 
 fn a_write_between_two_bursts_is_never_answered_from_before_it() {
