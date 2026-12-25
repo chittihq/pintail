@@ -3148,6 +3148,7 @@ impl TableStore {
                     || !ranges_overlap(&selected)
                     || splits_a_layer(&selected, &candidates)
                     || waits_for_a_fold(&selected, &candidates)
+                    || self.buries_a_base(&selected, &candidates)
                 {
                     continue;
                 }
@@ -3171,7 +3172,10 @@ impl TableStore {
                         break;
                     }
                 }
-                if widened.len() > selected.len() && !splits_a_layer(&widened, &candidates) {
+                if widened.len() > selected.len()
+                    && !splits_a_layer(&widened, &candidates)
+                    && !self.buries_a_base(&widened, &candidates)
+                {
                     return Ok(Some(plan_for(&widened)));
                 }
                 return Ok(Some(plan_for(&selected)));
@@ -3891,6 +3895,28 @@ impl TableStore {
             left_out,
         });
         Some(plan)
+    }
+
+    /// Whether merging `selected` would leave a base of its own no base: a
+    /// segment left out reaches over the same keys with versions between those
+    /// of the inputs. The output is then not under it, a fold has no base
+    /// there any more, and changes are merged with each other for good.
+    fn buries_a_base(
+        &self,
+        selected: &[&CompactionCandidate],
+        candidates: &[CompactionCandidate],
+    ) -> bool {
+        let Some(newest) = selected.iter().map(|member| member.max_version).max() else {
+            return false;
+        };
+        candidates.iter().any(|left| {
+            left.min_version < newest
+                && left.max_version > newest
+                && selected.iter().any(|member| member.overlaps(left))
+                && selected.iter().all(|member| member.index != left.index)
+        }) && selected
+            .iter()
+            .any(|member| pile::is_base(&self.manifest.segments, member.index))
     }
 
     /// Reports whether one candidate window fits the configured size tier and
