@@ -1829,6 +1829,43 @@ impl CompiledExpr {
         }
     }
 
+    /// [`Self::allocation_upper_bound`] and [`Self::result_text_upper_bound`]
+    /// of an `If` in one walk. A `CASE` is a chain of them, each the last
+    /// operand of the one before, and asked for apart every one of them would
+    /// walk all that follow for its text.
+    fn if_upper_bounds(&self, batch: &RecordBatch, row: usize) -> (usize, usize) {
+        let Self::Scalar {
+            function: ScalarFunction::If,
+            args,
+            ..
+        } = self
+        else {
+            return (
+                self.allocation_upper_bound(batch, row),
+                self.string_value_upper_bound(batch, row),
+            );
+        };
+        let [condition, then, otherwise] = args.as_slice() else {
+            return (usize::MAX, usize::MAX);
+        };
+        let (held, text) = otherwise.if_upper_bounds(batch, row);
+        let then_text = then.string_value_upper_bound(batch, row);
+        let answer = within_packet_bound(ScalarFunction::If, then_text.max(text));
+        let each = std::mem::size_of::<Value>() + std::mem::size_of::<String>();
+        let held = [
+            condition.allocation_upper_bound(batch, row),
+            condition.string_value_upper_bound(batch, row),
+            then.allocation_upper_bound(batch, row),
+            then_text,
+            text,
+            args.len().saturating_mul(each),
+            answer,
+        ]
+        .into_iter()
+        .fold(held, usize::saturating_add);
+        (held, answer)
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn allocation_upper_bound(&self, batch: &RecordBatch, row: usize) -> usize {
         match self {
@@ -1880,6 +1917,11 @@ impl CompiledExpr {
                     },
                 ),
             Self::IsNull { expr, .. } => expr.allocation_upper_bound(batch, row),
+            Self::Scalar {
+                function: ScalarFunction::If,
+                args,
+                ..
+            } if args.len() == 3 => self.if_upper_bounds(batch, row).0,
             Self::Scalar {
                 function,
                 args,
@@ -2235,6 +2277,14 @@ impl CompiledExpr {
                 } else {
                     tuple_key::SEGMENT_BYTES
                 })
+            }),
+            // Without the condition, which the answer never is.
+            Self::Scalar {
+                function: ScalarFunction::If,
+                args,
+                ..
+            } => args.iter().skip(1).fold(0, |most, answer| {
+                most.max(answer.string_value_upper_bound(batch, row))
             }),
             Self::Scalar {
                 function,
@@ -11793,6 +11843,66 @@ mod tests {
         // NOT IN keeps the rest, and still drops the NULL row: `NULL NOT
         // IN (2, 5)` is NULL, not TRUE.
         assert_eq!(selected(&list(true)), [0, 2, 3]);
+    }
+
+    /// The bounds of a chain of `If`, which one walk gives, are those of
+    /// asking every part for its own, also where one is in a condition or
+    /// in an answer.
+    #[test]
+    fn a_chain_of_conditions_is_sized_in_one_walk() {
+        use super::CompiledExpr;
+        use crate::batch::RecordBatch;
+        use crate::collation::Collation;
+        use pintail_sql::ScalarFunction;
+        use pintail_types::{DataType, Value};
+
+        let text = |length: usize| CompiledExpr::Literal(Value::Utf8("x".repeat(length)));
+        let choose = |parts: [CompiledExpr; 3]| CompiledExpr::Scalar {
+            function: ScalarFunction::If,
+            argument_types: vec![None; 3],
+            args: parts.into(),
+            literal_regex: None,
+            session_zone: None,
+            variables: None,
+            data_type: Some(DataType::Utf8),
+            collation: Collation::default(),
+            overflow: None,
+        };
+        let batch = RecordBatch::new(1, Vec::new()).expect("batch");
+        let apart = |parts: &[CompiledExpr; 3]| {
+            let texts = parts
+                .each_ref()
+                .map(|part| part.string_value_upper_bound(&batch, 0));
+            let held = parts
+                .each_ref()
+                .map(|part| part.allocation_upper_bound(&batch, 0));
+            let answer = texts[1].max(texts[2]);
+            let values = 3 * (size_of::<Value>() + size_of::<String>());
+            let held = held.iter().sum::<usize>() + texts.iter().sum::<usize>() + values + answer;
+            (held, answer)
+        };
+        let mut chain = text(3);
+        for step in 0..12 {
+            let inner = [text(step), text(40 - 3 * step), text(7)];
+            let parts = match step % 3 {
+                0 => [text(1), text(step * 5), chain],
+                1 => [choose(inner), text(step), chain],
+                _ => [text(2), choose(inner), chain],
+            };
+            let expected = apart(&parts);
+            chain = choose(parts);
+            assert_eq!(chain.if_upper_bounds(&batch, 0), expected, "{step}");
+            assert_eq!(
+                chain.allocation_upper_bound(&batch, 0),
+                expected.0,
+                "{step}"
+            );
+            assert_eq!(
+                chain.string_value_upper_bound(&batch, 0),
+                expected.1,
+                "{step}"
+            );
+        }
     }
 
     /// A temporal `IN` list answers as a mask.
