@@ -1165,8 +1165,7 @@ impl HashJoinState {
         memory.release(self.build_reserved);
         self.build_reserved = 0;
         if let Some(grace) = &mut self.grace {
-            memory.release(grace.partition_reserved);
-            grace.partition_reserved = 0;
+            grace.release(memory);
         }
         for (_, bytes) in self.prefetched.drain(..) {
             memory.release(bytes);
@@ -2416,12 +2415,19 @@ impl GraceRun {
         if let Some(run) = self.run.take() {
             self.closed = Some(run.seal());
         }
+        self.abandon(memory);
+        Ok(())
+    }
+
+    /// Drops the buffer with what it holds, and gives its charge back. For
+    /// a run whose buffered rows are written, or that is read no more.
+    fn abandon(&mut self, memory: &MemoryTracker) {
+        self.sealed = true;
         self.buffer = Vec::new();
         if self.charged {
             memory.release(GRACE_BUFFER);
             self.charged = false;
         }
-        Ok(())
     }
 }
 
@@ -2631,6 +2637,9 @@ impl SkewReplay {
         memory.release(self.resident_bytes);
         self.resident = Vec::new();
         self.resident_bytes = 0;
+        if let Some(tail) = &mut self.tail {
+            tail.abandon(memory);
+        }
     }
 
     fn clear_probe(&mut self, memory: &MemoryTracker) {
@@ -2774,6 +2783,20 @@ impl GraceJoin {
             build: PartitionedBuild::with_partitions(BUILD_PARTITIONS),
             partition_reserved: 0,
             skew: None,
+        }
+    }
+
+    /// Hands back what is held for the partition being served, and the
+    /// write buffers of runs that are not sealed because nothing will read
+    /// them any more.
+    fn release(&mut self, memory: &MemoryTracker) {
+        memory.release(self.partition_reserved);
+        self.partition_reserved = 0;
+        for run in self.build_files.iter_mut().chain(&mut self.probe_files) {
+            run.abandon(memory);
+        }
+        if let Some(skew) = &mut self.skew {
+            skew.release(memory);
         }
     }
 
@@ -5814,6 +5837,102 @@ mod tests {
             assert_eq!(joined, 12_000, "under {limit} bytes");
             state.finish(&memory);
             assert_eq!(memory.used(), OTHERS, "under {limit} bytes");
+        }
+    }
+
+    /// Read no further than any batch, a partitioned join gives back the
+    /// buffers of its runs, the partition it serves and the rows a partition
+    /// of one key keeps: all of it, and once.
+    #[test]
+    fn a_partitioned_join_stopped_early_gives_back_all_it_took() {
+        use super::{JoinKeyMode, KeyForm, PullOperator, next_hash_join_batch};
+        use crate::expression::CompiledExpr;
+        use pintail_sql::BoundJoinKind;
+        use pintail_types::{DataType, Value};
+
+        const OTHERS: usize = 700_000;
+        const LIMIT: usize = 6 << 20;
+        let text = |id: u64| Value::Utf8(format!("{id}{}", "x".repeat(100)));
+        let rows = |rows: Vec<Value>| PullOperator::Rows {
+            rows: rows.into_iter().map(|value| vec![value]).collect(),
+            cursor: 0,
+            column_types: vec![DataType::Utf8],
+        };
+        let mode = JoinKeyMode {
+            form: KeyForm::CollatedText(Collation::default()),
+            null_safe: false,
+        };
+        let key = CompiledExpr::Column(0);
+        // Every key its own, and one key for all.
+        for distinct in [u64::MAX, 1] {
+            let (mut buffers, mut skewed, mut whole) = (0, 0, false);
+            for stop in 0.. {
+                let memory = MemoryTracker::new(LIMIT);
+                memory.reserve(OTHERS).expect("room");
+                let mut state = super::build_hash_join_state(
+                    &mut rows((0..24_000).map(|id| text(id % distinct)).collect()),
+                    &key,
+                    mode,
+                    &[],
+                    0,
+                    &memory,
+                    Collation::default(),
+                )
+                .expect("builds");
+                assert!(state.grace.is_some(), "it is partitioned");
+                // Rows with no key are served while the others are routed.
+                let served = 2 * u64::try_from(super::SPILL_SERVE_BATCH_ROWS).expect("small");
+                let keyed = if distinct == 1 { 2 } else { 6_000 };
+                let probe = (0..served).map(|_| Value::Null);
+                let mut left = rows(
+                    probe
+                        .chain((0..keyed).map(|id| text(id % distinct)))
+                        .collect(),
+                );
+                for _ in 0..stop {
+                    let batch = next_hash_join_batch(
+                        &mut left,
+                        BoundJoinKind::Left,
+                        &key,
+                        mode,
+                        &[],
+                        1,
+                        &[DataType::Utf8, DataType::Utf8],
+                        None,
+                        &[],
+                        None,
+                        &mut state,
+                        &memory,
+                    )
+                    .expect("joins");
+                    if batch.is_none() {
+                        whole = true;
+                        break;
+                    }
+                }
+                if let Some(grace) = &state.grace {
+                    buffers += usize::from(grace.buffers_charged() > 0);
+                    skewed += usize::from(
+                        grace
+                            .skew
+                            .as_ref()
+                            .is_some_and(|skew| skew.resident_bytes > 0),
+                    );
+                }
+                state.release_all(&memory);
+                assert_eq!(memory.used(), OTHERS, "stopped after {stop} batches");
+                state.finish(&memory);
+                assert_eq!(memory.used(), OTHERS, "given back twice after {stop}");
+                if whole || stop == 12 {
+                    break;
+                }
+            }
+            assert!(buffers > 1, "it was stopped while it routed rows");
+            assert_eq!(
+                skewed > 0,
+                distinct == 1,
+                "it was stopped in one key's rows"
+            );
         }
     }
 
