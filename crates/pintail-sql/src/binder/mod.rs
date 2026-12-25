@@ -4077,9 +4077,15 @@ fn bind_join_operator(
     operator: &JoinOperator,
 ) -> Result<(BoundJoinKind, &JoinConstraint), BindError> {
     match operator {
+        // CROSS JOIN with a condition is an inner join in MySQL. A cross
+        // join reads no condition, so keeping the kind would drop it.
+        JoinOperator::CrossJoin(constraint @ JoinConstraint::None) => {
+            Ok((BoundJoinKind::Cross, constraint))
+        }
         JoinOperator::Join(constraint)
         | JoinOperator::Inner(constraint)
-        | JoinOperator::StraightJoin(constraint) => Ok((BoundJoinKind::Inner, constraint)),
+        | JoinOperator::StraightJoin(constraint)
+        | JoinOperator::CrossJoin(constraint) => Ok((BoundJoinKind::Inner, constraint)),
         JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => {
             Ok((BoundJoinKind::Left, constraint))
         }
@@ -4089,7 +4095,6 @@ fn bind_join_operator(
         JoinOperator::Anti(constraint) | JoinOperator::LeftAnti(constraint) => {
             Ok((BoundJoinKind::Anti, constraint))
         }
-        JoinOperator::CrossJoin(constraint) => Ok((BoundJoinKind::Cross, constraint)),
         JoinOperator::Right(_)
         | JoinOperator::RightOuter(_)
         | JoinOperator::FullOuter(_)
@@ -6943,6 +6948,7 @@ fn hoist_inner_join_subqueries(select: &Select) -> Option<Select> {
                 JoinOperator::Join(_) => JoinOperator::Join(constraint),
                 JoinOperator::Inner(_) => JoinOperator::Inner(constraint),
                 JoinOperator::StraightJoin(_) => JoinOperator::StraightJoin(constraint),
+                JoinOperator::CrossJoin(_) => JoinOperator::CrossJoin(constraint),
                 // bind_join_operator returned Inner, so no other spelling reaches here.
                 other => other.clone(),
             };

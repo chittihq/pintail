@@ -61,6 +61,8 @@ fn depots_schema() -> TableSchema {
             Column::new(1, "id", DataType::UInt64, false),
             Column::new(2, "label", DataType::Utf8, true)
                 .with_collation(Some(GENERAL_CI.to_owned())),
+            Column::new(3, "code", DataType::Utf8, true)
+                .with_collation(Some("utf8mb4_bin".to_owned())),
         ],
     )
     .expect("schema")
@@ -83,10 +85,14 @@ fn item_row(id: u64, ci: &str, ai: &str, depot: u64, n: i64) -> StoredRow {
     )
 }
 
-fn depot_row(id: u64, label: &str) -> StoredRow {
+fn depot_row(id: u64, label: &str, code: &str) -> StoredRow {
     StoredRow::new(
         PrimaryKey::new(vec![KeyPart::UInt64(id)]).expect("key"),
-        vec![Value::UInt64(id), Value::Utf8(label.to_owned())],
+        vec![
+            Value::UInt64(id),
+            Value::Utf8(label.to_owned()),
+            Value::Utf8(code.to_owned()),
+        ],
         id,
         false,
     )
@@ -117,7 +123,10 @@ fn run(sql: &str) -> Vec<Vec<String>> {
     let mut depots = TableStore::open(depots_dir.path(), depots_schema(), StoreOptions::default())
         .expect("open depots");
     depots
-        .bulk_ingest_snapshot(vec![depot_row(1, "North"), depot_row(2, "SOUTH")])
+        .bulk_ingest_snapshot(vec![
+            depot_row(1, "North", "RED"),
+            depot_row(2, "SOUTH", "blue"),
+        ])
         .expect("bulk depots");
 
     let items_snapshot = items.snapshot();
@@ -336,5 +345,37 @@ fn v13_two_pass_lanes_over_a_join_keep_the_general_ci_fold() {
             ["red", "2026-01-01 10:00:00", "10.25"],
             ["blue", "2026-01-04 10:00:00", "4.25"],
         ]
+    );
+}
+
+/// `CROSS JOIN .. ON` is an inner join. The condition was dropped, and the
+/// join answered with every pair.
+#[test]
+fn a_cross_join_with_a_condition_keeps_the_pairs_it_accepts() {
+    let expected = [["1", "1"], ["1", "2"], ["1", "3"], ["2", "4"], ["2", "5"]];
+    for from in [
+        "depots d CROSS JOIN items i ON i.depot = d.id",
+        "depots d CROSS JOIN (SELECT * FROM items) i ON i.depot = d.id",
+        "depots d CROSS JOIN depots e ON e.id = d.id CROSS JOIN items i ON i.depot = e.id",
+        "depots d CROSS JOIN items i ON i.depot = d.id \
+         AND i.id IN (SELECT x.id FROM items x WHERE x.depot = d.id)",
+        "depots d STRAIGHT_JOIN items i ON i.depot = d.id",
+        "depots d INNER JOIN items i WHERE i.depot = d.id",
+    ] {
+        assert_eq!(
+            run(&format!(
+                "SELECT d.id, i.id FROM {from} ORDER BY d.id, i.id"
+            )),
+            expected,
+            "{from}"
+        );
+    }
+    assert_eq!(
+        run("SELECT d.id, e.label FROM depots d CROSS JOIN depots e USING (id) ORDER BY d.id"),
+        [["1", "North"], ["2", "SOUTH"]]
+    );
+    assert_eq!(
+        run("SELECT d.id, i.id FROM depots d CROSS JOIN items i").len(),
+        10
     );
 }

@@ -350,9 +350,10 @@ fn join_metadata_results(
     operator: &JoinOperator,
 ) -> Result<MetadataResult, MetadataError> {
     let (constraint, preserve_left) = match operator {
-        JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => (constraint, false),
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::CrossJoin(constraint) => (constraint, false),
         JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => (constraint, true),
-        JoinOperator::CrossJoin(JoinConstraint::None) => (&JoinConstraint::None, false),
         _ => return Err(MetadataError::Unsupported(format!("{operator:?}"))),
     };
     if !matches!(
