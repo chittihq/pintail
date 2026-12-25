@@ -685,7 +685,7 @@ async fn run_cdc_inner(
     // queued for it. The events it misses are gone for good, which is why
     // resuming it goes through a resync rather than a replay.
     let by_probe = Database::new(&report.database, report.names());
-    let paused_targets = metadata
+    let mut paused_targets = metadata
         .paused_tables(database_id)?
         .iter()
         .filter_map(|name| open_index(&target_indexes, &targets, by_probe, name))
@@ -2064,6 +2064,7 @@ async fn run_cdc_inner(
                         // Boxed: a statement's handling holds a probe and a
                         // catalogue read, more than the stream's own state.
                         let before = target_indexes.clone();
+                        let opened_from = targets.len();
                         Box::pin(apply_ddl_actions(
                             source.pool(),
                             metadata_path,
@@ -2091,6 +2092,17 @@ async fn run_cdc_inner(
                         ))
                         .await?;
                         handed_over.changed |= before != target_indexes;
+                        // A table made anew under the name of a paused one is
+                        // paused from its copy on, not from the next run.
+                        if targets.len() > opened_from {
+                            for name in metadata.paused_tables(database_id)? {
+                                let index = open_index(&target_indexes, &targets, by_probe, &name);
+                                if let Some(index) = index.filter(|index| *index >= opened_from) {
+                                    paused_targets.insert(index);
+                                    blocked_targets.insert(index);
+                                }
+                            }
+                        }
                         recovery_point("cdc.ddl.before_checkpoint")?;
                     }
                     position.pos = event_position;

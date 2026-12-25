@@ -1879,33 +1879,67 @@ async fn a_table_renamed_while_it_waits_to_be_copied_is_not_taken_for_another() 
     }
 }
 
-/// A pause is of the name: the table that is made anew under it is copied as it
-/// is then, and held still like the one before it.
+/// A table that is made anew under the name of a paused one is copied as it is
+/// then, and held still like the one before it: from its copy on, and not from
+/// the next cycle. Without a key it would be set aside for a change of a row.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_paused_table_that_is_dropped_and_created_again_stays_paused() {
-    let mirror =
-        Mirror::of("CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1);").await;
+    let mirror = Mirror::of(
+        "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1); \
+         CREATE TABLE loose (id INT); INSERT INTO loose VALUES (1);",
+    )
+    .await;
     mirror.cycle().await;
+    let names = ["line", "loose"];
     let metadata = mirror.metadata();
-    metadata.pause_table(DATABASE_ID, "line").expect("pause");
-    let paused = || {
-        metadata
-            .paused_tables(DATABASE_ID)
-            .expect("read")
-            .contains("line")
+    for name in names {
+        metadata.pause_table(DATABASE_ID, name).expect("pause");
+    }
+    let paused = || metadata.paused_tables(DATABASE_ID).expect("read").len();
+    mirror.source("DROP TABLE line; DROP TABLE loose;");
+    mirror.cycle().await;
+    assert_eq!(paused(), 2, "dropped");
+    mirror.source(
+        "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (7); \
+         CREATE TABLE loose (id INT); INSERT INTO loose VALUES (7);",
+    );
+    let (report, targets) = mirror.open();
+    let options = CdcOptions {
+        blocking: false,
+        follow: Some(std::time::Duration::from_secs(8)),
+        new_table_root: Some(mirror.root.clone()),
+        auto_include_new_tables: true,
+        ..CdcOptions::default()
     };
-    mirror.source("DROP TABLE line;");
-    mirror.cycle().await;
-    assert!(paused(), "dropped");
-    mirror.source("CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (7);");
-    mirror.cycle().await;
-    assert!(paused(), "created again");
-    mirror.source("INSERT INTO line VALUES (8);");
-    mirror.cycle().await;
-    assert_eq!(mirror.mirrored("line"), ["7"]);
-    let recopied = metadata.resume_table(DATABASE_ID, "line").expect("resume");
-    assert!(recopied && !paused(), "it has missed a change");
+    let cycle = Box::pin(run_cdc(
+        &mirror.pool,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        options,
+    ));
+    let writes = async {
+        while names.iter().any(|name| {
+            let states = mirror.states();
+            states.get(*name).is_none_or(|state| state != "streaming")
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        mirror.source(
+            "INSERT INTO line VALUES (8); INSERT INTO loose VALUES (8); DELETE FROM loose WHERE id = 7;",
+        );
+    };
+    let (followed, ()) = tokio::join!(cycle, writes);
+    drop(followed.expect("a followed cycle"));
+    assert_eq!(paused(), 2, "created again");
+    for name in names {
+        assert!(!mirror.flagged(name), "{:?}", mirror.states());
+        assert_eq!(mirror.mirrored(name), ["7"], "{name}");
+        let recopied = metadata.resume_table(DATABASE_ID, name).expect("resume");
+        assert!(recopied, "{name} has missed a change");
+    }
 }
 
 /// The rows a cascade removed are looked for at the source, by the table's
