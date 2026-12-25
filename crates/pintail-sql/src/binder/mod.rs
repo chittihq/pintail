@@ -5831,9 +5831,20 @@ fn bind_column(identifiers: &[Ident], tables: &[BoundTable]) -> Result<BoundExpr
                     table.database_id == column.database_id && table.table_id == column.table_id
                 });
                 table.is_some_and(|table| {
+                    // The table goes by its alias here too, and by its own
+                    // name where no relation of the query has that one.
+                    let named = |relation: &str| relation.eq_ignore_ascii_case(&table_name.value);
                     table.database_name.eq_ignore_ascii_case(&database.value)
-                        && pintail_types::same_in_any_case(&table.table_name, &table_name.value)
                         && column.name.eq_ignore_ascii_case(&column_name.value)
+                        && if tables
+                            .iter()
+                            .flat_map(|table| &table.columns)
+                            .any(|column| named(&column.relation_name))
+                        {
+                            named(&column.relation_name)
+                        } else {
+                            pintail_types::same_in_any_case(&table.table_name, &table_name.value)
+                        }
                 })
             }
             _ => false,
@@ -11995,6 +12006,16 @@ fn bind_order_by(
         && bound.aggregates.is_empty()
         && !bound.distinct
         && bound.union_all.is_empty();
+    // Inside an expression a name is a source column first and an alias only
+    // where no column has it; standing alone it is the alias first.
+    let unshadowed = aliases
+        .iter()
+        .filter(|item| {
+            !matches!(item, SelectItem::ExprWithAlias { alias, .. }
+                if bind_column(std::slice::from_ref(alias), &bound.tables).is_ok())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     let visible = bound.projection.len();
     let keys = expressions
         .iter()
@@ -12002,19 +12023,31 @@ fn bind_order_by(
             if order.with_fill.is_some() {
                 return Err(BindError::InvalidOrderBy(order.to_string()));
             }
+            // A name in parentheses is still that name, not an expression.
+            let mut key = &order.expr;
+            while let Expr::Nested(inner) = key {
+                key = inner;
+            }
             let expression = if has_subquery {
-                order.expr.clone()
+                key.clone()
+            } else if allow_hidden {
+                substitute_projection_aliases(key, &unshadowed, &bound.group_by)
             } else {
-                substitute_projection_aliases(&order.expr, aliases, &bound.group_by)
+                substitute_projection_aliases(key, aliases, &bound.group_by)
             };
-            let index = match resolve_order_index(
-                source,
-                &order.expr,
-                visible,
-                &mut bound.projection,
-                &bound.tables,
-                allow_hidden,
-            ) {
+            let resolved = if grouped_column_behind_alias(key, visible, aliases, bound) {
+                Err(BindError::InvalidOrderBy(key.to_string()))
+            } else {
+                resolve_order_index(
+                    source,
+                    key,
+                    visible,
+                    &mut bound.projection,
+                    &bound.tables,
+                    allow_hidden,
+                )
+            };
+            let index = match resolved {
                 Ok(index) => index,
                 // A grouped query can sort by an EXPRESSION over its
                 // aggregates - `ORDER BY COALESCE(COUNT(*), 0)` - which is
@@ -12135,6 +12168,61 @@ fn bind_order_by(
     Ok(())
 }
 
+/// Whether `key` names a source column that `bound`, a grouped query,
+/// determines for each of its groups, while the output of that name is an
+/// alias of something else: `SELECT COUNT(*) AS k .. GROUP BY t.k ORDER BY
+/// t.k` sorts by the grouping column and not by the count.
+fn grouped_column_behind_alias(
+    key: &Expr,
+    visible: usize,
+    aliases: &[SelectItem],
+    bound: &BoundQuery,
+) -> bool {
+    let Expr::CompoundIdentifier(identifiers) = key else {
+        return false;
+    };
+    if bound.group_by.is_empty()
+        || bound.distinct
+        || !bound.union_all.is_empty()
+        || !bound.set_ops.is_empty()
+        || aliases.len() != visible
+    {
+        return false;
+    }
+    let (Some(name), Ok(column)) = (identifiers.last(), bind_column(identifiers, &bound.tables))
+    else {
+        return false;
+    };
+    let same = |other: &BoundExpr| match (&other.kind, &column.kind) {
+        (BoundExprKind::Column(other), BoundExprKind::Column(column)) => {
+            other.table_id == column.table_id
+                && other.column_id == column.column_id
+                && other
+                    .relation_name
+                    .eq_ignore_ascii_case(&column.relation_name)
+        }
+        _ => other == &column,
+    };
+    let hidden_by_alias = aliases.iter().any(|item| {
+        matches!(item, SelectItem::ExprWithAlias { expr, alias }
+            if alias.value.eq_ignore_ascii_case(&name.value)
+                && !bind_expr(expr, &bound.tables, None).is_ok_and(|expr| same(&expr)))
+    });
+    if !hidden_by_alias {
+        return false;
+    }
+    bound.group_by.iter().any(same)
+        || crate::session_parse_mode().permissive_grouping
+        || matches!(&column.kind, BoundExprKind::Column(column)
+            if dependency::determined_columns(
+                &bound.group_by,
+                &bound.from,
+                &bound.tables,
+                bound.filter.as_ref(),
+            )
+            .contains(column))
+}
+
 fn resolve_order_index(
     source: Option<&str>,
     expr: &Expr,
@@ -12178,10 +12266,13 @@ fn resolve_order_index(
         .filter(|(_, item)| item.name.eq_ignore_ascii_case(&requested))
         // A qualified name that binds is that source column, never an
         // output that merely shares its last part: `ORDER BY t.id` beside a
-        // selected `e.id` sorts by `t.id`, which is not projected and so
-        // becomes a hidden sort column below.
+        // selected `e.id`, or beside `DATE(t.id) AS id`, sorts by `t.id`,
+        // which is not projected and so becomes a hidden sort column below.
+        // Where none can be hidden - DISTINCT, a set operation, a grouping
+        // that does not determine the column - the output is what is left.
         .filter(|(_, item)| {
-            qualified.is_none() || !matches!(item.expr.kind, BoundExprKind::Column(_))
+            qualified.is_none()
+                || (!allow_hidden && !matches!(item.expr.kind, BoundExprKind::Column(_)))
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
