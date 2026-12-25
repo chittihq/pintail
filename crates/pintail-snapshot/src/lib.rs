@@ -594,8 +594,10 @@ async fn run_snapshot_inner(
             position,
             captured,
             fence.as_ref(),
-        )
+        )?;
+        Ok(fence.is_some())
     });
+    let marked = matches!(fenced, Ok(true));
     if let Err(error) = fenced {
         if globally_consistent {
             let _unlock = coordinator.query_drop("UNLOCK TABLES").await;
@@ -707,6 +709,7 @@ async fn run_snapshot_inner(
                         .collect(),
                     created: created.clone(),
                     captured: captured_position.clone(),
+                    marked,
                     streamed: !matches!(position, SnapshotPosition::Unavailable),
                 },
                 transaction,
@@ -914,6 +917,8 @@ struct CopyOrigin {
     /// When each was created, asked just after the copy's position.
     created: BTreeMap<String, Option<String>>,
     captured: SnapshotPosition,
+    /// Whether that position makes a mark ([`place_of`]).
+    marked: bool,
     /// Whether a stream reads on from before this copy or from it.
     streamed: bool,
 }
@@ -980,10 +985,12 @@ async fn hold_table(
         let mut connection = pintail_probe::connect(&origin.pool).await?;
         let now = capture_position(&mut connection, origin.flavor).await?;
         let by_name = followed_by_name(metadata, database_id, origin.flavor)?;
-        if now != origin.captured
-            && let Some(now) = place_of(&mut connection, &now, by_name).await?
-        {
-            metadata.set_copy_mark(CopyMark::ReadTo, database_id, name, &now)?;
+        if now != origin.captured {
+            match place_of(&mut connection, &now, by_name).await? {
+                Some(now) => metadata.set_copy_mark(CopyMark::ReadTo, database_id, name, &now)?,
+                None if origin.marked => return Err(no_place_any_more()),
+                None => {}
+            }
         }
     }
     Ok(())
@@ -991,20 +998,37 @@ async fn hold_table(
 
 /// How far the source on `connection` has got, as a mark on a table whose
 /// rows were read before this, for a stream that is `by_name` or not
-/// ([`followed_by_name`]). `None` where the source names no position that
-/// counts there.
+/// ([`followed_by_name`]). `None` where the account may not ask for the file
+/// and offset that a stream goes by.
 ///
 /// # Errors
 ///
-/// Returns an error when the source does not answer, or its answer cannot be
-/// read.
+/// Returns an error when the source does not answer, its answer cannot be
+/// read, or a stream goes by names and not all of its transactions have one.
 pub async fn source_place(
     connection: &mut mysql_async::Conn,
     flavor: SourceFlavor,
     by_name: bool,
 ) -> Result<Option<SnapshotFence>, SnapshotError> {
     let position = capture_position(connection, flavor).await?;
-    place_of(connection, &position, by_name).await
+    let place = place_of(connection, &position, by_name).await?;
+    if place.is_none() && by_name {
+        return Err(no_place_any_more());
+    }
+    Ok(place)
+}
+
+/// A source that is followed by the names of transactions has stopped to give
+/// all of them one, as `gtid_mode` was changed. The stream stands still then,
+/// but it goes on if that is taken back, and meets a rename by which the rows
+/// that were just read are another table's. Nothing would tell it so: they are
+/// not stored, and read again later.
+fn no_place_any_more() -> SnapshotError {
+    SnapshotError::InvalidConfiguration(
+        "the source does not say how far it has got in a way that its stream goes by: \
+         its gtid_mode is not ON; the rows are read again later"
+            .to_owned(),
+    )
 }
 
 /// Whether the database is followed by the names of transactions, which then

@@ -2017,6 +2017,73 @@ async fn a_source_with_transactions_that_have_no_name_gets_no_mark_by_names() {
     }
 }
 
+/// `gtid_mode` leaves ON while rows are read, and is ON again before the stream
+/// looks: it goes on then and meets the rename. The rows are refused as long as
+/// nothing can say how far the source had got when they were read.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn rows_read_while_some_transactions_get_no_name_are_not_stored() {
+    let table = |name: &str| {
+        format!(
+            "SET TIMESTAMP = 1700000000; CREATE TABLE {name} (id INT PRIMARY KEY, v VARCHAR(20)); \
+             INSERT INTO {name} VALUES (1,'of {name}');"
+        )
+    };
+    let swap = |one: &str, other: &str| {
+        format!("RENAME TABLE {one} TO aside, {other} TO {one}, aside TO {other};")
+    };
+    let away = "SET GLOBAL gtid_mode = ON_PERMISSIVE;";
+    let mut mirror = Mirror::of(&["first", "line", "other", "spare"].map(table).concat()).await;
+    mirror.revoke("REPLICATION CLIENT");
+    mirror.cycle().await;
+    // A repair.
+    mirror.source(&format!("{}{away}", swap("line", "spare")));
+    let repaired = mirror.repair(&mirror.pool, "line", true).await;
+    let held = mirror.mirrored("line");
+    assert!(
+        repaired.is_err() && held == ["1\tof line"],
+        "{repaired:?}, {held:?}"
+    );
+    mirror.source("SET GLOBAL gtid_mode = ON;");
+    mirror
+        .repair(&mirror.pool, "line", true)
+        .await
+        .expect("repair");
+    mirror.cycle().await;
+    assert!(mirror.flagged("spare"), "{:?}", mirror.states());
+    let now = mirror.probe().await;
+    mirror
+        .recopy(&now, "spare")
+        .await
+        .expect("the copy it is owed");
+    mirror.cycle().await;
+    for name in ["line", "spare"] {
+        mirror.assert_exact(name);
+    }
+    // A copy, that has read its first table by then.
+    let report = mirror.probe().await;
+    for name in ["first", "other"] {
+        mirror
+            .metadata()
+            .supersede_table_generation(DATABASE_ID, name, false)
+            .expect("the old copy goes");
+    }
+    let container = mirror.mysql.name.clone();
+    let meanwhile = std::sync::Mutex::new(Some(format!("{}{away}", swap("other", "spare"))));
+    let copied = mirror
+        .copy_watched(&report, &["first", "other"], move |_| {
+            if let Some(sql) = meanwhile.lock().expect("once").take() {
+                super::query_container(&container, "mysql", &sql).expect("meanwhile");
+            }
+        })
+        .await;
+    let refused = copied
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(refused.contains("gtid_mode"), "{refused}");
+}
+
 /// Rows that were read are stored with how far the source had got. A source
 /// that goes away before it says so has not said that it has no position: what
 /// was read is dropped, and read again when it is back.
