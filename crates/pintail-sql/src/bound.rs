@@ -795,6 +795,15 @@ pub fn set_session_database_name(name: Option<&str>) {
     SESSION_DATABASE_NAME.with(|cell| *cell.borrow_mut() = name.map(str::to_owned));
 }
 
+impl BinaryOp {
+    /// Whether the answer can be NULL though no operand is: nothing is
+    /// divided by zero.
+    #[must_use]
+    pub const fn answers_null(self) -> bool {
+        matches!(self, Self::Divide | Self::IntegerDivide | Self::Modulo)
+    }
+}
+
 impl BoundExpr {
     /// `MySQL`'s out-of-range error for this expression - `BIGINT UNSIGNED
     /// value is out of range in '(cast(0 as unsigned) - 1)'` - when its type

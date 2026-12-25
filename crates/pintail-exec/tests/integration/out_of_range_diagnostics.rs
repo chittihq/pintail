@@ -132,3 +132,32 @@ fn each_division_by_zero_is_counted_once() {
     assert_eq!(run("SELECT 5 % 0, 5 DIV 0"), (Ok(1), 2));
     assert_eq!(run("SELECT id / 2 FROM amounts"), (Ok(2), 0));
 }
+
+/// What answers NULL for values that are not is unknown to `NOT IN`: the
+/// row is left out, as `MySQL` leaves it out.
+#[test]
+fn a_null_from_values_is_not_outside_of_a_list() {
+    for unknown in [
+        "a.id / a.u",
+        "a.id DIV a.u",
+        "a.id % a.u",
+        "MOD(a.id, a.u) + 1",
+    ] {
+        let sql = format!(
+            "SELECT a.id FROM amounts a WHERE {unknown} NOT IN \
+             (SELECT b.id + 100 FROM amounts b WHERE b.id = a.id)"
+        );
+        assert_eq!(run(&sql).0, Ok(1), "{sql}");
+    }
+    for unknown in ["b.id / b.u", "b.id DIV b.u"] {
+        let sql = format!(
+            "SELECT a.id FROM amounts a WHERE a.id NOT IN \
+             (SELECT {unknown} + 100 FROM amounts b WHERE b.id = a.id)"
+        );
+        assert_eq!(run(&sql).0, Ok(1), "{sql}");
+    }
+    let steps = "WITH RECURSIVE c (n, m) AS \
+         (SELECT 1, 1 UNION ALL SELECT n + 1, NULL FROM c WHERE n < 3) \
+         SELECT a.id FROM amounts a WHERE a.id + 10 NOT IN (SELECT c.m FROM c WHERE c.n = a.id)";
+    assert_eq!(run(steps).0, Ok(1), "{steps}");
+}

@@ -3314,7 +3314,8 @@ impl<'catalog> Binder<'catalog> {
                     .cloned()
                     .unwrap_or_else(|| projection.name.clone()),
                 data_type: projection.expr.data_type.unwrap_or(DataType::Utf8),
-                nullable: projection.expr.nullable,
+                // A step may answer NULL where the first part does not.
+                nullable: projection.expr.nullable || input.recursive.is_some(),
                 collation: input.result_collation(&projection.expr),
                 enum_labels: None,
                 geometry: false,
@@ -6876,7 +6877,7 @@ fn bind_binary(
         return Ok(bind_exact_decimal_comparison(op, left, right));
     }
     Ok(BoundExpr {
-        nullable: left.nullable || right.nullable,
+        nullable: left.nullable || right.nullable || op.answers_null(),
         data_type,
         kind: BoundExprKind::Binary {
             op,
@@ -7434,7 +7435,7 @@ fn bind_modulo(mut args: Vec<BoundExpr>) -> BoundExpr {
     let left = args.pop().expect("two arguments");
     let data_type = arithmetic_type(BinaryOp::Modulo, left.data_type, right.data_type);
     BoundExpr {
-        nullable: left.nullable || right.nullable,
+        nullable: true,
         data_type,
         kind: BoundExprKind::Binary {
             op: BinaryOp::Modulo,
