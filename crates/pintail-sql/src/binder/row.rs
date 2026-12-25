@@ -318,15 +318,15 @@ fn aggregates(select: &Select) -> bool {
 /// The derived table a row-valued subquery is read through.
 const ROW_VALUE: &str = "<row-value>";
 
-/// `VALUES ROW(...), ROW(...)` as the query it is: one `SELECT` of each
-/// row's expressions, joined by `UNION ALL`, the columns named `column_0`,
+/// `VALUES ROW(...), ROW(...)` as the queries it is: one `SELECT` of each
+/// row's expressions, to be joined by `UNION ALL`, the columns named `column_0`,
 /// `column_1` and so on as `MySQL` names them. The set operation gives the
 /// rows their common column types.
 ///
 /// # Errors
 ///
 /// Rows of different widths, or no rows.
-pub(super) fn values_query(values: &sqlparser::ast::Values) -> Result<SetExpr, BindError> {
+pub(super) fn values_rows(values: &sqlparser::ast::Values) -> Result<Vec<SetExpr>, BindError> {
     let unsupported = || BindError::UnsupportedQueryBody(values.to_string());
     let Ok(sqlparser::ast::Statement::Query(template)) = crate::parse_statement("SELECT 1") else {
         unreachable!("the template parses as a query");
@@ -352,14 +352,10 @@ pub(super) fn values_query(values: &sqlparser::ast::Values) -> Result<SetExpr, B
             .collect();
         rows.push(SetExpr::Select(select));
     }
-    rows.into_iter()
-        .reduce(|left, right| SetExpr::SetOperation {
-            op: sqlparser::ast::SetOperator::Union,
-            set_quantifier: sqlparser::ast::SetQuantifier::All,
-            left: Box::new(left),
-            right: Box::new(right),
-        })
-        .ok_or_else(unsupported)
+    if rows.is_empty() {
+        return Err(unsupported());
+    }
+    Ok(rows)
 }
 
 fn all(pairs: Vec<(Expr, Expr)>, op: &BinaryOperator) -> Expr {
@@ -410,19 +406,16 @@ pub(super) fn in_list(
     let Some(width) = columns(expr).map(|columns| columns.len()) else {
         return Ok(None);
     };
-    let mut any: Option<Expr> = None;
+    let mut any = Vec::with_capacity(list.len());
     for item in list {
         crate::planning::check();
         if columns(item).is_none_or(|columns| columns.len() != width) {
             return Err(arity_error(width));
         }
-        let equal = binary(expr.clone(), BinaryOperator::Eq, item.clone());
-        any = Some(match any {
-            None => equal,
-            Some(previous) => binary(previous, BinaryOperator::Or, equal),
-        });
+        any.push(binary(expr.clone(), BinaryOperator::Eq, item.clone()));
     }
-    let Some(any) = any else {
+    let either = |left, right| binary(left, BinaryOperator::Or, right);
+    let Some(any) = crate::join_all(any, &either) else {
         return Err(arity_error(width));
     };
     Ok(Some(if negated {

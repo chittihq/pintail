@@ -212,8 +212,10 @@ pub(crate) fn spawn_job(
     job: impl FnOnce(JobClaim) + Send + 'static,
 ) -> Result<(), (std::io::Error, JobClaim)> {
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut thread =
-        std::thread::Builder::new().name(format!("pintail-{name}-{}", claim.database_id));
+    let mut thread = std::thread::Builder::new()
+        .name(format!("pintail-{name}-{}", claim.database_id))
+        // It reads the source's schema changes, statements like any other.
+        .stack_size(pintail_exec::STATEMENT_STACK_BYTES);
     #[cfg(test)]
     if tests_asked("thread", &claim.database_id) {
         // More than any address space holds.

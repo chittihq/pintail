@@ -12,26 +12,19 @@ stays readable as a list of things to fix.
 
 ### SQL surface
 
-- A very long statement can end the server, and every connection with it. It
-  takes a login. With the 2 MiB a thread's stack gets by default it happens
-  at about 200 terms in one chain of `OR` or `+`, 200 pairs in
-  `(a, b) IN ((1, 2), ..)`, 190 rows of `VALUES ROW(..)` or branches of
-  `UNION ALL`, 400 items in an `IN` list that mixes numbers and strings for an
-  integer column, and 1,100 to 1,300 for `AND`, `CASE` and `COUNT(DISTINCT
-  a, b, ..)`. The shipped `docker-compose.yml` sets `RUST_MIN_STACK` to
-  64 MiB, which raises these limits: chains of `OR`, `AND`, `+`, `UNION ALL`
-  and `CASE` then answer 3,000. Another deployment has to set
-  `RUST_MIN_STACK=67108864` itself. An `IN` list whose items are all of one
-  type is not affected, up to the 20,000 tried.
-- Such a chain also takes memory that the query limits do not count: about
-  380 MB for 1,000 terms of `OR`, 1.3 GB for 2,000, and twice that when each
-  term is an `AND` of two. A container can run out of it and be ended.
-- Common table expressions that read one another in a chain are not limited
-  to MySQL's 62 steps; a longer chain needs more stack for every step. With
-  the 2 MiB a thread gets by default a chain of 74 plain steps answers and 77
-  end the server, and 50 do where each step groups or filters. With
-  `RUST_MIN_STACK` at 64 MiB, as the shipped `docker-compose.yml` has it,
-  1,000 answer.
+- A statement may be nested 4,000 levels deep, of which a chain of `+`, `XOR`
+  or `EXCEPT` takes one for every term, a `CASE` may have 20,000 branches and
+  a query 20,000 set operations. Beyond that it is refused with error 1064.
+  Chains of `AND` and `OR`, `IN` lists and rows of `VALUES` have no such limit,
+  only that of memory.
+- The time to plan grows with the square of some long expressions: a `CASE` of
+  20,000 branches takes about 20 seconds, and 4,000 columns added up take 8.
+- The server reserves 128 MiB of address space for the stack of each thread
+  that runs statements, up to about 40 GB with 256 connections. It uses only
+  what a statement needs. On a host that does not allow memory to be promised
+  beyond what there is, it does not start, and says so.
+- Common table expressions that read one another in a chain are limited to
+  about 1,000 steps, not to MySQL's 62, and to fewer where each step joins.
 - A table expression is planned again for every reader, and an operand for
   every comparison made of it, so a statement that nests them can need more
   memory to be planned than its limit allows. It is then refused with error
@@ -39,8 +32,6 @@ stays readable as a list of things to fix.
   each step, at about 15 steps under the default 512 MB.
 - Derived tables nested more than 23 deep are refused as a parse error; MySQL
   answers 63.
-- A chain of more than 52 `RIGHT JOIN` ends the server on the default stack.
-  With `RUST_MIN_STACK` at 64 MiB about 1,200 answer.
 - Correlated subqueries decorrelate when the inner side is a single filtered
   table and every correlated conjunct is a comparison spanning the two scopes
   (equalities key the hash join; ranges ride the residual or nested loop);

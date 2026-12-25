@@ -74,6 +74,7 @@ pub use optimizer::{
     session_timestamp_micros, set_session_default_week_format, set_session_time_zone,
     set_session_timestamp_micros,
 };
+pub use pintail_store::STATEMENT_STACK_BYTES;
 pub use storage::{PhysicalScanStats, SnapshotScanProvider};
 
 pub use execution::cancel_query_under_memory_pressure;

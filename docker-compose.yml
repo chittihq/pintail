@@ -83,10 +83,9 @@ services:
       # health endpoint, so a deployment identifies its build on the wire.
       PINTAIL_BUILD_VERSION: ${PINTAIL_VERSION:-0.1.9}
       PINTAIL_DATA_DIR: /var/lib/pintail
-      # The stack of each server thread, 64 MiB; the system reserves it and
-      # uses only what a statement needs. With the usual 2 MiB a statement
-      # with a few hundred conditions chained by OR ends the server. See
-      # docs/limitations.md.
+      # The stack of each thread of an image up to 0.1.9, where with the
+      # usual 2 MiB a statement with a few hundred conditions chained by OR
+      # ends the server. A later image makes its stacks itself.
       RUST_MIN_STACK: ${RUST_MIN_STACK:-67108864}
       # Spill defaults under the data directory, so it shares that mount
       # unless PINTAIL_SPILL_DATA below points it elsewhere.

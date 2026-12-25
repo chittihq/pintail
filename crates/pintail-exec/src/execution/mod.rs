@@ -539,19 +539,9 @@ pub fn set_session_cte_max_recursion_depth(limit: Option<u64>) {
 /// never configures a budget keeps exactly the previous behaviour.
 static SHARED_MEMORY_BUDGET: std::sync::OnceLock<MemoryBudget> = std::sync::OnceLock::new();
 
-/// Stack every parallel worker gets, matching the 8 MiB a main thread has
-/// by default on Linux.
-///
-/// Rayon leaves its workers on the platform default, which is a quarter of
-/// that. Expression evaluation, binding and planning all recurse, and
-/// whether a given piece of that work runs on a worker or inline on the
-/// caller is rayon's decision, not ours - so the depth a query could reach
-/// before running out of stack varied between runs of the same query. That
-/// is the shape of a fault that appears in a fraction of runs and vanishes
-/// under a debugger, which is what the intermittent corpus SIGSEGV looks
-/// like. Equal stacks do not BOUND the recursion; they stop it depending on
-/// where the work landed.
-pub const PARALLEL_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+/// The most Filters stacked on one scan, a conjunct each. The last one
+/// tests what is left of a longer list.
+const SCAN_FILTERS: usize = 64;
 
 /// Builds the global rayon pool with worker stacks that match the main
 /// thread's.
@@ -566,7 +556,7 @@ pub const PARALLEL_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Returns an error when the global pool already exists.
 pub fn init_parallel_pool() -> Result<(), String> {
     rayon::ThreadPoolBuilder::new()
-        .stack_size(PARALLEL_WORKER_STACK_BYTES)
+        .stack_size(pintail_store::STATEMENT_STACK_BYTES)
         .thread_name(|index| format!("pintail-exec-{index}"))
         .build_global()
         .map_err(|error| error.to_string())
@@ -1466,7 +1456,7 @@ fn and_conjuncts(expr: &BoundExpr, out: &mut Vec<BoundExpr>) {
 }
 
 fn and_all(parts: Vec<BoundExpr>) -> Option<BoundExpr> {
-    parts.into_iter().reduce(|left, right| BoundExpr {
+    pintail_sql::join_all(parts, &|left: BoundExpr, right: BoundExpr| BoundExpr {
         nullable: left.nullable || right.nullable,
         data_type: Some(DataType::Boolean),
         kind: BoundExprKind::Binary {
@@ -3592,6 +3582,24 @@ fn projection_memory(
                 .saturating_mul(size_of::<u64>()),
         )
         .saturating_add(expression_memory)
+}
+
+/// Filters `batch` by `predicate` and then by each of `more`, stopping when
+/// no row is left, as Filters above each other do.
+fn filter_batch_by(
+    predicate: &CompiledExpr,
+    more: &[CompiledExpr],
+    batch: &mut RecordBatch,
+    memory: &MemoryTracker,
+) -> Result<(), ExecError> {
+    filter_batch(predicate, batch, memory)?;
+    for predicate in more {
+        if batch.visible_row_count() == 0 {
+            break;
+        }
+        filter_batch(predicate, batch, memory)?;
+    }
+    Ok(())
 }
 
 /// Narrows `batch`'s selection to the rows `predicate` accepts.
@@ -5835,6 +5843,10 @@ enum PullOperator {
     Filter {
         input: Box<Self>,
         predicate: CompiledExpr,
+        /// Further conditions, each tested on the rows the ones before it
+        /// kept. A scan's are here and not Filters of their own when they
+        /// are many, because every Filter is a call deeper for each batch.
+        more: Vec<CompiledExpr>,
         /// Built from a predicate the scan beneath also evaluates. Such a
         /// Filter passes a batch the scan marks prefiltered untested.
         storage: bool,
@@ -6466,9 +6478,10 @@ impl PullOperator {
             Self::Filter {
                 input,
                 predicate,
+                more,
                 storage,
             } => {
-                let (predicate, storage) = (&*predicate, *storage);
+                let (predicate, more, storage) = (&*predicate, &*more, *storage);
                 let kept = std::sync::Mutex::new(Vec::new());
                 let round =
                     input.fold_round_through(memory, max_batches, &|mut batch, place| {
@@ -6479,14 +6492,19 @@ impl PullOperator {
                         // is the query's own thread's, which holds the
                         // session's settings and collects its warnings.
                         if !(storage && place.prefiltered) {
-                            let mask = match predicate.evaluate_filter_mask(&batch)? {
-                                Some(mask) => Some(mask),
-                                None => predicate.evaluate_quiet_mask(&batch),
-                            };
-                            let Some(mask) = mask else {
-                                return Ok(Some(batch));
-                            };
-                            batch.selection_mut().intersect(&mask)?;
+                            for predicate in std::iter::once(predicate).chain(more) {
+                                let mask = match predicate.evaluate_filter_mask(&batch)? {
+                                    Some(mask) => Some(mask),
+                                    None => predicate.evaluate_quiet_mask(&batch),
+                                };
+                                let Some(mask) = mask else {
+                                    return Ok(Some(batch));
+                                };
+                                batch.selection_mut().intersect(&mask)?;
+                                if batch.visible_row_count() == 0 {
+                                    break;
+                                }
+                            }
                         }
                         if batch.visible_row_count() > 0
                             && let Some(back) = fold(batch, place)?
@@ -6496,7 +6514,7 @@ impl PullOperator {
                         Ok(None)
                     })?;
                 finish_round(round, kept, |mut batch| {
-                    filter_batch(predicate, &mut batch, memory)?;
+                    filter_batch_by(predicate, more, &mut batch, memory)?;
                     Ok((batch.visible_row_count() > 0).then_some(batch))
                 })
             }
@@ -6903,6 +6921,7 @@ impl PullOperator {
             Self::Filter {
                 input,
                 predicate,
+                more,
                 storage,
             } => loop {
                 let Some(mut batch) = input.next_batch(memory)? else {
@@ -6916,7 +6935,7 @@ impl PullOperator {
                     }
                     continue;
                 }
-                filter_batch(predicate, &mut batch, memory)?;
+                filter_batch_by(predicate, more, &mut batch, memory)?;
                 if batch.visible_row_count() > 0 {
                     return Ok(Some(batch));
                 }
@@ -7642,10 +7661,18 @@ fn build_node_scan(
         expected_types,
         charged,
     };
-    for predicate in crate::expression::pair_column_ranges(predicates) {
+    let mut filters = crate::expression::pair_column_ranges(predicates);
+    let mut more = filters.split_off(filters.len().min(SCAN_FILTERS));
+    let last = filters.len().saturating_sub(1);
+    for (index, predicate) in filters.into_iter().enumerate() {
         operator = PullOperator::Filter {
             input: Box::new(operator),
             predicate,
+            more: if index == last {
+                std::mem::take(&mut more)
+            } else {
+                Vec::new()
+            },
             storage,
         };
     }
@@ -8050,6 +8077,7 @@ fn build_node_filter(
         PullOperator::Filter {
             input: Box::new(input),
             predicate,
+            more: Vec::new(),
             storage: false,
         },
         columns,

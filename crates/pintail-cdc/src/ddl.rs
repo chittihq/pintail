@@ -883,7 +883,10 @@ fn column_clauses(statement: &str) -> std::borrow::Cow<'_, str> {
 /// `MODIFY c VARCHAR(64), ALGORITHM = INPLACE, LOCK = NONE` read as a mixed
 /// statement that needed a recopy.
 fn parse_source_ddl(statement: &str) -> Result<Vec<Statement>, CdcError> {
-    let mut statements = match Parser::parse_sql(&MySqlDialect {}, statement) {
+    let read = pintail_sql::read_source_statement(statement.len(), || {
+        Parser::parse_sql(&MySqlDialect {}, statement)
+    });
+    let mut statements = match read {
         Ok(statements) => statements,
         Err(default) => {
             let quoted = pintail_sql::ParseMode {
@@ -2072,6 +2075,23 @@ mod convert_charset_tests {
 #[cfg(test)]
 mod tests {
     use super::{AlterKind, DdlAction, parse_ddl, parse_ddl_in};
+
+    /// A replication thread reads what the source has run, however long. A
+    /// stack overflow here would end the process again on every start.
+    #[test]
+    fn a_very_long_condition_in_a_schema_change_is_read_on_a_small_stack() {
+        let list = (0..50_000)
+            .map(|id| format!("a <> {id}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!("ALTER TABLE parts ADD CONSTRAINT c CHECK ({list})");
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || assert!(parse_ddl(&sql, "app").is_ok()))
+            .expect("thread")
+            .join()
+            .expect("read");
+    }
 
     /// A source running `ANSI_QUOTES` writes identifiers in double quotes. The
     /// default lexer reads those as string literals, so this statement did

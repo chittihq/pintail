@@ -147,12 +147,10 @@ fn projected_scan_pool() -> Result<&'static rayon::ThreadPool, StoreError> {
             });
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
-                // Matches the main thread's 8 MiB. Left at rayon's default a
-                // worker had a quarter of that, so how deep a recursion
-                // could go depended on whether rayon ran the work on a
-                // worker or inline on the caller - a difference that varies
-                // between runs of the same query.
-                .stack_size(8 * 1024 * 1024)
+                // A scan evaluates conditions of the statement here, and
+                // whether on a worker or inline on the caller is rayon's
+                // decision.
+                .stack_size(STATEMENT_STACK_BYTES)
                 .thread_name(|index| format!("pintail-scan-{index}"))
                 .build()
                 .map_err(|error| error.to_string())
@@ -162,6 +160,16 @@ fn projected_scan_pool() -> Result<&'static rayon::ThreadPool, StoreError> {
             StoreError::FormatLimit(format!("cannot initialize projected scan pool: {error}"))
         })
 }
+
+/// Stack of every thread that runs a statement: the runtime's, its blocking
+/// ones, the parallel workers and the scan's.
+///
+/// Binding, planning and evaluating an expression all call themselves, and
+/// the limits on how deep a statement gets are made for this, several times
+/// over. A thread takes memory only for the part it has used. All of them
+/// have the same, or how deep a statement could go would depend on where a
+/// piece of its work happened to run.
+pub const STATEMENT_STACK_BYTES: usize = 128 * 1024 * 1024;
 
 /// WAL durability policy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

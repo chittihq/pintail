@@ -24,6 +24,23 @@ replication milestones introduce SQL parsing. This is the specification's
 pre-approved engine-adjacent exception: Pintail will still own its bound AST,
 type semantics, planner, optimizer, and vectorized executor.
 
+### Growing the stack may use stacker
+
+A tree is read, repaired and dropped by functions that call themselves, and a
+stack that runs out ends the process: it is no error that could be handled.
+`stacker` runs such work on a larger stack made for it. Growing the stack
+needs code this workspace forbids itself, `sqlparser-rs` already brings the
+crate, and it is the second engine-adjacent exception the owner approved, on
+2026-12-25. It is used where a statement is parsed, a tree too deep to be
+bound is dropped, and `DIV` is repaired. It does not replace the limits on how
+deep a statement gets, because copying and dropping a bound query is generated
+code that cannot ask for more.
+
+Every thread that runs statements therefore has a stack of 128 MiB (owner
+decision, 2026-12-25), which the largest statement the limits let through does
+not fill. The limits are on what makes a tree deep. Chains of `AND` and `OR`
+are balanced instead, so their length does not count.
+
 ### SQLite is control-plane storage only
 
 The embedded SQLite database stores metadata, settings, checkpoints, jobs, and

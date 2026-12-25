@@ -133,6 +133,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_statement_that_is_no_command_is_left_to_the_parser() {
+        // `||` is OR in a statement and an operator like any other here.
+        let list = vec!["id = 1"; 3_000].join(" || ");
+        let sql = format!("/* app */ SELECT 1 FROM t WHERE {list}");
+        assert_eq!(parse_prepared_command(&sql), None);
+        assert!(crate::parse_statement(&sql).is_ok());
+    }
+
+    #[test]
     fn commands_follow_mysql_grammar_and_lexical_mode() {
         assert_eq!(
             parse_prepared_command("/* x */ PREPARE `Read` FROM @source;"),

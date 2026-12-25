@@ -7,6 +7,8 @@
     not(test),
     deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)
 )]
+mod depth;
+pub use depth::{join_all, read_source_statement};
 mod binder;
 mod bound;
 mod hints;
@@ -301,28 +303,35 @@ fn tokenize_mysql(
 pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParseError> {
     let dialect = PintailDialect(MySqlDialect {}, session_parse_mode());
     let mut tokens = tokenize_mysql(sql, &dialect)?;
-    if !dialect.1.pipes_as_concat {
-        for token in &mut tokens {
-            if token.token == sqlparser::tokenizer::Token::StringConcat {
-                token.token = sqlparser::tokenizer::Token::make_keyword("OR");
-            }
+    // `||` and `&&` are other spellings of OR and AND.
+    for token in &mut tokens {
+        use sqlparser::tokenizer::Token;
+        if token.token == Token::StringConcat && !dialect.1.pipes_as_concat {
+            token.token = Token::make_keyword("OR");
+        } else if token.token == Token::Overlap {
+            token.token = Token::make_keyword("AND");
         }
     }
     // The passes below read the tokens before the grammar does, so the
     // grammar's own depth limit has not been applied yet.
     refuse_deep_nesting(&tokens)?;
+    let levels = depth::levels(&tokens)?;
     combine_prefixed_strings(&mut tokens, dialect.1);
     read_bit_literals(&mut tokens);
     interval::rewrite(&mut tokens);
     call_forms::rewrite(&mut tokens)?;
     join_groups::rewrite(&mut tokens);
     unquote_qualified_names(&mut tokens);
-    let _attempts = Attempts::allow(tokens.len());
-    let parsed = Parser::new(&dialect)
-        .with_tokens_with_locations(tokens)
-        .parse_statements();
-    Attempts::within()?;
-    let mut statements = parsed.map_err(ParseError::from)?;
+    // The parser grows its own stack, and drops what it had read of a
+    // statement that turns out not to parse on ours.
+    let mut statements = depth::with_stack_for(levels, || {
+        let _attempts = Attempts::allow(tokens.len());
+        let parsed = Parser::new(&dialect)
+            .with_tokens_with_locations(tokens)
+            .parse_statements();
+        Attempts::within()?;
+        parsed.map_err(ParseError::from)
+    })?;
     // sqlparser's MySQL dialect parses the right side of DIV with a full
     // `parse_expr`, swallowing every lower-precedence continuation
     // (`a DIV b AND c` becomes `a DIV (b AND c)`). Rebalance those nodes to
@@ -333,8 +342,12 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParseError> {
             ControlFlow::Continue(())
         });
         debug_assert!(flow.is_continue());
+        // After the repair, which takes a chain on the right for one that
+        // DIV swallowed. The grammar and its walks grow their stack on the
+        // heap; what comes after this does not.
+        depth::balance(statement);
     }
-    Ok(statements)
+    depth::measure(statements).map_err(ParseError::from)
 }
 
 /// Parentheses nested deeper than this are refused before any token is
@@ -678,7 +691,8 @@ fn rebalance_integer_divide(expr: &mut sqlparser::ast::Expr) {
 
     fn rebuilt(left: Box<Expr>, op: BinaryOperator, right: Box<Expr>) -> Box<Expr> {
         let mut node = Expr::BinaryOp { left, op, right };
-        rebalance_integer_divide(&mut node);
+        // Once for every operator that DIV swallowed.
+        depth::with_more_stack(|| rebalance_integer_divide(&mut node));
         Box::new(node)
     }
 
@@ -771,10 +785,12 @@ pub(crate) fn parse_expression(sql: &str) -> Result<sqlparser::ast::Expr, ParseE
     let dialect = PintailDialect(MySqlDialect {}, session_parse_mode());
     let mut tokens = tokenize_mysql(sql, &dialect)?;
     unquote_qualified_names(&mut tokens);
-    Parser::new(&dialect)
-        .with_tokens_with_locations(tokens)
-        .parse_expr()
-        .map_err(ParseError::from)
+    depth::with_stack_for(depth::levels(&tokens)?, || {
+        Parser::new(&dialect)
+            .with_tokens_with_locations(tokens)
+            .parse_expr()
+    })
+    .map_err(ParseError::from)
 }
 
 /// Parse exactly one MySQL-dialect statement.

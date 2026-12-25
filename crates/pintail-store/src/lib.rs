@@ -47,6 +47,7 @@ pub use segment::{
 };
 pub use sketch::DistinctSketch;
 pub use store::GroupedFoldSpan;
+pub use store::STATEMENT_STACK_BYTES;
 pub use store::{
     BackupArtifacts, BackupSegment, BulkIngestOutcome, ColumnValidity, CompactionOutcome,
     CompactionStatus, DecodedColumn, FlushOutcome, IndexKey, IndexLookup, IndexProbe,

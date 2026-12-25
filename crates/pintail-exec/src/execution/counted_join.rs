@@ -2462,6 +2462,7 @@ mod tests {
                 column_types: vec![DataType::UInt64, DataType::Int64, DataType::Utf8],
             }),
             predicate: super::CompiledExpr::Column(1),
+            more: Vec::new(),
             storage: false,
         };
         let look = |mut left: super::PullOperator| {

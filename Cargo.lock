@@ -2680,6 +2680,7 @@ dependencies = [
  "pintail-types",
  "serde_json",
  "sqlparser",
+ "stacker",
  "tikv-jemalloc-ctl",
 ]
 

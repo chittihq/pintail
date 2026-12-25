@@ -50,8 +50,10 @@ const fn install_console() {}
 // ordering that matters - telemetry before anything that can fail, secrets
 // before the metadata they unlock - behind a function call that hides it.
 fn main() -> Result<()> {
+    pintail::stack::check_threads()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(pintail_exec::STATEMENT_STACK_BYTES)
         .build()
         .context("failed to start the async runtime")?;
     let result = runtime.block_on(run());

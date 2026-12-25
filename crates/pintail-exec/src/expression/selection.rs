@@ -409,11 +409,25 @@ pub(crate) fn pair_column_ranges(predicates: Vec<CompiledExpr>) -> Vec<CompiledE
         let Some(left) = pending[index].take() else {
             continue;
         };
-        let partner = (index + 1..pending.len()).find(|other| {
-            pending[*other]
-                .as_ref()
-                .is_some_and(|right| range_sides(&left, right).is_some())
+        // Most conjuncts bound no column, and a list can be long.
+        let bounds = column_comparison(&left).is_some_and(|(_, op, _)| {
+            matches!(
+                op,
+                BinaryOp::Greater
+                    | BinaryOp::GreaterOrEqual
+                    | BinaryOp::Less
+                    | BinaryOp::LessOrEqual
+            )
         });
+        let partner = bounds
+            .then(|| {
+                (index + 1..pending.len()).find(|other| {
+                    pending[*other]
+                        .as_ref()
+                        .is_some_and(|right| range_sides(&left, right).is_some())
+                })
+            })
+            .flatten();
         let Some(partner) = partner.and_then(|other| pending[other].take()) else {
             paired.push(left);
             continue;

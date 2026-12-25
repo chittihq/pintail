@@ -375,7 +375,7 @@ fn rewrite(
         }],
         tables: vec![target.clone()],
         projection,
-        filter: pushed.into_iter().reduce(and_bound),
+        filter: crate::join_all(pushed, &and_bound),
         group_by: grouped
             .iter()
             .map(|column| BoundExpr {
@@ -435,7 +435,7 @@ fn rewrite(
     for expr in &mut filter {
         rebind(expr, target, &grouped, &derived);
     }
-    query.filter = filter.into_iter().reduce(and_bound);
+    query.filter = crate::join_all(filter, &and_bound);
     let source = &mut query.from[0];
     for join in &mut source.joins {
         if let Some(condition) = &mut join.condition {

@@ -73,6 +73,9 @@ struct SharedInput {
     query: Arc<BoundQuery>,
     /// The columns that hand on the instant a TIMESTAMP stores.
     instants: Vec<bool>,
+    /// How deep its plan is. A table that reads it through its name is not
+    /// bound inside it.
+    levels: usize,
 }
 
 impl SharedInput {
@@ -112,6 +115,7 @@ impl SharedInput {
         Self {
             query: Arc::new(input),
             instants,
+            levels: crate::depth::PlanLevels::last(),
         }
     }
 }
@@ -367,6 +371,19 @@ impl<'catalog> Binder<'catalog> {
 
     fn bind_query(&self, query: &Query, outer_ctes: &[BoundCte]) -> Result<BoundQuery, BindError> {
         crate::planning::check();
+        let plan = crate::depth::PlanLevels::enter();
+        let bound = self.bind_query_level(query, outer_ctes)?;
+        let own = bound.from.iter().map(|source| 1 + source.joins.len());
+        plan.leave(own.sum::<usize>().max(1))
+            .ok_or(BindError::TooDeep(crate::depth::MAX_PLAN_DEPTH))?;
+        Ok(bound)
+    }
+
+    fn bind_query_level(
+        &self,
+        query: &Query,
+        outer_ctes: &[BoundCte],
+    ) -> Result<BoundQuery, BindError> {
         if query.fetch.is_some()
             || !query.locks.is_empty()
             || query.for_clause.is_some()
@@ -690,6 +707,7 @@ impl<'catalog> Binder<'catalog> {
         expression: &SetExpr,
         ctes: &[BoundCte],
     ) -> Result<BoundQuery, BindError> {
+        let _descent = descend()?;
         match expression {
             SetExpr::Select(select) => self.bind_select(select, ctes),
             SetExpr::Query(query) => self.bind_query(query, ctes),
@@ -700,24 +718,29 @@ impl<'catalog> Binder<'catalog> {
                     quantifier @ (SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None),
                 right,
             } => {
-                let mut left = self.bind_set_operand(left, ctes)?;
-                let mut right = self.bind_set_operand(right, ctes)?;
-                // The flat UNION chain applies one final DISTINCT. Preserve a
-                // completed DISTINCT or INTERSECT/EXCEPT left subtree behind
-                // an internal derived boundary before appending a later UNION.
-                if !left.set_ops.is_empty()
-                    || !left.order_by.is_empty()
-                    || left.limit.is_some()
-                    || matches!(quantifier, SetQuantifier::All) && left.union_distinct
+                // A chain of UNIONs is a tree as deep as it is long on its
+                // left, so it is gone down in a loop.
+                let mut later = vec![(quantifier, right)];
+                let mut first = left;
+                while let SetExpr::SetOperation {
+                    left,
+                    op: SetOperator::Union,
+                    set_quantifier:
+                        quantifier
+                        @ (SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None),
+                    right,
+                } = first.as_ref()
                 {
-                    left = self.wrap_set_operand(left);
+                    later.push((quantifier, right));
+                    first = left;
                 }
-                unify_union_layout(&mut left, &mut right)?;
-                if !matches!(quantifier, SetQuantifier::All) {
-                    left.union_distinct = true;
+                let mut bound = self.bind_set_operand(first, ctes)?;
+                for (quantifier, right) in later.into_iter().rev() {
+                    let right = self.bind_set_operand(right, ctes)?;
+                    bound =
+                        self.append_union(bound, right, matches!(quantifier, SetQuantifier::All))?;
                 }
-                left.union_all.push(right);
-                Ok(left)
+                Ok(bound)
             }
             SetExpr::SetOperation {
                 left,
@@ -743,10 +766,44 @@ impl<'catalog> Binder<'catalog> {
                 Ok(left)
             }
             SetExpr::Values(values) if values.explicit_row => {
-                self.bind_set_expr(&row::values_query(values)?, ctes)
+                let mut rows = row::values_rows(values)?.into_iter();
+                let first = rows
+                    .next()
+                    .ok_or_else(|| BindError::UnsupportedQueryBody(expression.to_string()))?;
+                let mut bound = self.bind_set_expr(&first, ctes)?;
+                for row in rows {
+                    let row = self.bind_set_expr(&row, ctes)?;
+                    bound = self.append_union(bound, row, true)?;
+                }
+                Ok(bound)
             }
             _ => Err(BindError::UnsupportedQueryBody(expression.to_string())),
         }
+    }
+
+    /// `left UNION [ALL] right`.
+    fn append_union(
+        &self,
+        mut left: BoundQuery,
+        mut right: BoundQuery,
+        all: bool,
+    ) -> Result<BoundQuery, BindError> {
+        // The flat UNION chain applies one final DISTINCT. Preserve a
+        // completed DISTINCT or INTERSECT/EXCEPT left subtree behind an
+        // internal derived boundary before appending a later UNION.
+        if !left.set_ops.is_empty()
+            || !left.order_by.is_empty()
+            || left.limit.is_some()
+            || all && left.union_distinct
+        {
+            left = self.wrap_set_operand(left);
+        }
+        unify_union_layout(&mut left, &mut right)?;
+        if !all {
+            left.union_distinct = true;
+        }
+        left.union_all.push(right);
+        Ok(left)
     }
 
     fn bind_set_operand(
@@ -830,7 +887,7 @@ impl<'catalog> Binder<'catalog> {
             |query: &Query| self.bind_subquery(query, ctes, &filter_scope);
         // Correlated EXISTS conjuncts decorrelate into semi/anti joins
         // before general binding; everything else re-ANDs below.
-        let mut residual_filter: Option<BoundExpr> = None;
+        let mut residual_filter = Vec::new();
         if let Some(selection) = &select.selection {
             let set_input = branch_filter::has_set_input(&tables);
             for conjunct in split_and_conjuncts(selection) {
@@ -904,21 +961,12 @@ impl<'catalog> Binder<'catalog> {
                 } else {
                     bind_expr(conjunct, &filter_scope, Some(&resolve_filter_subquery))?
                 };
-                residual_filter = Some(match residual_filter {
-                    None => bound,
-                    Some(existing) => BoundExpr {
-                        data_type: Some(DataType::Boolean),
-                        nullable: existing.nullable || bound.nullable,
-                        kind: BoundExprKind::Binary {
-                            op: BinaryOp::And,
-                            left: Box::new(existing),
-                            right: Box::new(bound),
-                        },
-                    },
-                });
+                residual_filter.push(bound);
             }
         }
-        let filter = residual_filter.map(choice_as_number).map(json_truth);
+        let filter = crate::join_all(residual_filter, &and_bound)
+            .map(choice_as_number)
+            .map(json_truth);
         if let Some(filter) = &filter
             && !is_truth_value(filter.data_type)
         {
@@ -1949,11 +1997,7 @@ impl<'catalog> Binder<'catalog> {
                 alias: Ident::new(format!("k{index}")),
             })
             .collect();
-        select.selection = inner_only.into_iter().reduce(|left, right| Expr::BinaryOp {
-            left: Box::new(left),
-            op: BinaryOperator::And,
-            right: Box::new(right),
-        });
+        select.selection = crate::join_all(inner_only, &and_ast);
         select.group_by = GroupByExpr::Expressions(Vec::new(), Vec::new());
         select.distinct = None;
         let input = self.bind_query(&derived, ctes).map_err(|_| unsupported())?;
@@ -2463,14 +2507,10 @@ impl<'catalog> Binder<'catalog> {
                 alias: Ident::new(SCALAR_VALUE_COLUMN),
             }))
             .collect();
-        derived_select.selection = inner_only
-            .iter()
-            .map(|conjunct| (*conjunct).clone())
-            .reduce(|left, right| Expr::BinaryOp {
-                left: Box::new(left),
-                op: BinaryOperator::And,
-                right: Box::new(right),
-            });
+        derived_select.selection = crate::join_all(
+            inner_only.iter().map(|conjunct| (*conjunct).clone()),
+            &and_ast,
+        );
         if aggregate {
             derived_select.group_by = GroupByExpr::Expressions(
                 keys.iter()
@@ -2576,14 +2616,10 @@ impl<'catalog> Binder<'catalog> {
         inner_only: &[&Expr],
         ctes: &[BoundCte],
     ) -> Option<BoundTable> {
-        let filter = inner_only
-            .iter()
-            .map(|conjunct| (*conjunct).clone())
-            .reduce(|left, right| Expr::BinaryOp {
-                left: Box::new(left),
-                op: BinaryOperator::And,
-                right: Box::new(right),
-            })?;
+        let filter = crate::join_all(
+            inner_only.iter().map(|conjunct| (*conjunct).clone()),
+            &and_ast,
+        )?;
         let mut derived_query = subquery.clone();
         let SetExpr::Select(derived_select) = derived_query.body.as_mut() else {
             return None;
@@ -3274,9 +3310,11 @@ impl<'catalog> Binder<'catalog> {
         column_names: &[String],
         input: SharedInput,
     ) -> BoundTable {
+        crate::depth::PlanLevels::contain(input.levels);
         let SharedInput {
             query: input,
             instants,
+            levels: _,
         } = input;
         let table_id = self.next_derived_id.get();
         self.next_derived_id.set(table_id.saturating_sub(1));
@@ -3558,7 +3596,15 @@ fn unify_union_layout(left: &mut BoundQuery, right: &mut BoundQuery) -> Result<(
             });
         }
         let nullable = left_expr.nullable || right_expr.nullable;
-        coerce_union_projection(left, index, unified, nullable);
+        // Branches united before have this type already, and going through
+        // all of them for each new one would take the square of a long list.
+        let left_expr = &left.projection[index].expr;
+        let united = !left.union_all.is_empty()
+            && left_expr.data_type == unified
+            && left_expr.nullable == nullable;
+        if !united {
+            coerce_union_projection(left, index, unified, nullable);
+        }
         coerce_union_projection(right, index, unified, nullable);
     }
 
@@ -4854,6 +4900,11 @@ fn bind_aggregate_expr(
     bind_expr_inner(expr, tables, &mut aggregate_context, &mut None, subqueries)
 }
 
+/// Goes one level down a tree being bound, where it is not too deep.
+fn descend() -> Result<crate::depth::Descent, BindError> {
+    crate::depth::Descent::enter(1).ok_or(BindError::TooDeep(crate::depth::MAX_TREE_DEPTH))
+}
+
 #[allow(clippy::too_many_lines)]
 fn bind_expr_inner(
     expr: &Expr,
@@ -4863,6 +4914,7 @@ fn bind_expr_inner(
     subqueries: Option<&SubqueryResolver<'_>>,
 ) -> Result<BoundExpr, BindError> {
     crate::planning::check();
+    let _descent = descend()?;
     if let Some(value) = crate::system_variables::literal(expr) {
         return bind_literal(&value);
     }
@@ -7181,17 +7233,21 @@ fn tables_joined(from: &[TableWithJoins]) -> usize {
     count
 }
 
+/// `left AND right`.
+fn and_ast(left: Expr, right: Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(left),
+        op: BinaryOperator::And,
+        right: Box::new(right),
+    }
+}
+
 /// ANDs a non-empty conjunct list back into one expression.
 fn and_all(conjuncts: &[&Expr]) -> Option<Expr> {
-    let mut all = conjuncts.first().map(|first| (*first).clone())?;
-    for conjunct in &conjuncts[1..] {
-        all = Expr::BinaryOp {
-            left: Box::new(all),
-            op: BinaryOperator::And,
-            right: Box::new((*conjunct).clone()),
-        };
-    }
-    Some(all)
+    crate::join_all(
+        conjuncts.iter().map(|conjunct| (*conjunct).clone()),
+        &and_ast,
+    )
 }
 
 /// Top-level AND conjuncts of a predicate expression.
@@ -7964,7 +8020,7 @@ fn bind_aggregate(
         // COUNT(DISTINCT a,b,...) ignores a row when ANY component is NULL.
         // A canonical JSON array is an unambiguous composite key; the normal
         // DISTINCT set still applies MySQL text collation to its carrier.
-        let mut null_condition = None;
+        let mut null_condition = Vec::with_capacity(values.len());
         for value in &values {
             let is_null = BoundExpr {
                 kind: BoundExprKind::IsNull {
@@ -7974,19 +8030,17 @@ fn bind_aggregate(
                 data_type: Some(DataType::Boolean),
                 nullable: false,
             };
-            null_condition = Some(match null_condition {
-                None => is_null,
-                Some(left) => BoundExpr {
-                    kind: BoundExprKind::Binary {
-                        op: BinaryOp::Or,
-                        left: Box::new(left),
-                        right: Box::new(is_null),
-                    },
-                    data_type: Some(DataType::Boolean),
-                    nullable: false,
-                },
-            });
+            null_condition.push(is_null);
         }
+        let null_condition = crate::join_all(null_condition, &|left, right| BoundExpr {
+            kind: BoundExprKind::Binary {
+                op: BinaryOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            data_type: Some(DataType::Boolean),
+            nullable: false,
+        });
         let tuple = bind_scalar(ScalarFunction::JsonArray, values)?;
         let tuple_or_null = bind_scalar(
             ScalarFunction::If,
@@ -12990,6 +13044,10 @@ fn object_name_parts(name: &ObjectName) -> Result<Vec<&str>, BindError> {
 /// A catalog, ambiguity, type, literal, or supported-surface binding error.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BindError {
+    /// The statement nests more levels than the stack is made for.
+    TooDeep(usize),
+    /// The CASE expressions inside each other have too many branches.
+    TooManyBranches(usize),
     /// One FROM joins more tables than `MySQL` does.
     TooManyTables,
     /// This binder entry point accepts query statements only.
@@ -13224,6 +13282,14 @@ impl fmt::Display for Rendered<'_> {
             BindError::GroupFunctionMisplaced(expression) => {
                 write!(formatter, "invalid use of group function: {expression}")
             }
+            BindError::TooDeep(limit) => write!(
+                formatter,
+                "the statement is nested too deeply; the most is {limit} levels"
+            ),
+            BindError::TooManyBranches(limit) => write!(
+                formatter,
+                "the statement has too many WHEN branches in one CASE; the most is {limit}"
+            ),
             BindError::TooManyTables => write!(
                 formatter,
                 "Too many tables; MySQL can only use {MAX_JOINED_TABLES} tables in a join"

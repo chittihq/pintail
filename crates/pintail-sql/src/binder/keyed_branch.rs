@@ -401,7 +401,7 @@ fn rewrite(
         }],
         tables: vec![branch.clone()],
         projection,
-        filter: plan.filters.iter().cloned().reduce(and_bound),
+        filter: crate::join_all(plan.filters.iter().cloned(), &and_bound),
         group_by: plan.keys.iter().map(column_expr).collect(),
         aggregates,
         windows: Vec::new(),
@@ -442,7 +442,7 @@ fn rewrite(
     for part in &mut kept {
         rebind(part, &branch, &plan.keys, &derived);
     }
-    join.condition = kept.into_iter().reduce(and_bound);
+    join.condition = crate::join_all(kept, &and_bound);
     join.table = derived.clone();
     for table in &mut query.tables {
         if same_relation(table, &branch) {

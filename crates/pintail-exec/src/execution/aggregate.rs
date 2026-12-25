@@ -3939,14 +3939,19 @@ pub(super) fn settled_aggregate_key(
             PullOperator::Scan { stream, .. } => stream.settled_identity(),
             PullOperator::Profiled { input, .. } => settled_plan_key(input),
             PullOperator::Filter {
-                input, predicate, ..
+                input,
+                predicate,
+                more,
+                ..
             } => {
-                let (directory, generation, signature) = settled_plan_key(input)?;
-                Some((
-                    directory,
-                    generation,
-                    format!("F({})|{signature}", predicate.deterministic_signature()?),
-                ))
+                let (directory, generation, mut signature) = settled_plan_key(input)?;
+                // Behind what is below, which is then not copied again.
+                for predicate in std::iter::once(predicate).chain(more) {
+                    signature.push_str("|F(");
+                    signature.push_str(&predicate.deterministic_signature()?);
+                    signature.push(')');
+                }
+                Some((directory, generation, signature))
             }
             // Every part of the join that decides which rows pair up is in
             // the key: the extra key columns of a composite key and the

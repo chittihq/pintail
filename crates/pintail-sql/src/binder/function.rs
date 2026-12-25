@@ -2424,13 +2424,11 @@ fn in_list_by_item(
             },
         );
     }
-    let either = alternatives
-        .into_iter()
-        .reduce(|left, right| Expr::BinaryOp {
-            left: Box::new(left),
-            op: BinaryOperator::Or,
-            right: Box::new(right),
-        })?;
+    let either = crate::join_all(alternatives, &|left, right| Expr::BinaryOp {
+        left: Box::new(left),
+        op: BinaryOperator::Or,
+        right: Box::new(right),
+    })?;
     Some(if negated {
         Expr::UnaryOp {
             op: UnaryOperator::Not,
@@ -2974,6 +2972,8 @@ pub(super) fn bind_case(
     if conditions.is_empty() {
         return Err(BindError::InvalidScalarFunction("CASE".to_owned()));
     }
+    let _branches = crate::depth::Descent::enter_case(conditions.len())
+        .ok_or(BindError::TooManyBranches(crate::depth::MAX_BRANCHES))?;
     let operand = operand
         .map(|expression| bind_expr_inner(expression, tables, aggregates, windows, subqueries))
         .transpose()?;

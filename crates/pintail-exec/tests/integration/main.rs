@@ -30,6 +30,7 @@ mod decimal_literal_filters;
 mod decimal_negative_range;
 mod decimal_scale_widening;
 mod declared_values;
+mod deep_statements;
 mod deferred_dependent_projection;
 mod dense_group_kernels;
 mod dependent_aggregate_argument;

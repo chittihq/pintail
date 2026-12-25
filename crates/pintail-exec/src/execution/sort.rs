@@ -521,9 +521,14 @@ pub(super) fn settled_top_k_key(
                 operator = input;
             }
             PullOperator::Filter {
-                input, predicate, ..
+                input,
+                predicate,
+                more,
+                ..
             } => {
-                write!(above, "F({})", predicate.deterministic_signature()?).ok()?;
+                for predicate in std::iter::once(predicate).chain(more) {
+                    write!(above, "F({})", predicate.deterministic_signature()?).ok()?;
+                }
                 operator = input;
             }
             PullOperator::HashAggregate {

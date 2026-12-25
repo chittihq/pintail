@@ -630,7 +630,7 @@ fn nest_bridge(plan: LogicalPlan, bridge: usize, target: usize) -> LogicalPlan {
                 outer.push(conjunct);
             }
         }
-        let inner = inner.into_iter().reduce(and_expr);
+        let inner = pintail_sql::join_all(inner, &and_expr);
         nested = Some(match nested {
             None => match inner {
                 None => right,
@@ -651,7 +651,7 @@ fn nest_bridge(plan: LogicalPlan, bridge: usize, target: usize) -> LogicalPlan {
         left: Box::new(preserved),
         right: Box::new(nested.expect("the bridge holds at least two joins")),
         kind: BoundJoinKind::Left,
-        condition: outer.into_iter().reduce(and_expr),
+        condition: pintail_sql::join_all(outer, &and_expr),
     };
     for (kind, right, condition) in rest.drain(..) {
         plan = LogicalPlan::Join {
@@ -1707,15 +1707,24 @@ fn fold_binary(
 /// cannot evaluate - an overflow - fails the same way at run time; its
 /// operands stay as written, so the error prints the expression the
 /// statement wrote, as `MySQL`'s does.
+///
+/// The operands are read and not taken, so that they are still there for
+/// that: a copy at every level would hold a chain of operators once per
+/// operator.
 fn fold_arithmetic(
     op: BinaryOp,
-    left: BoundExpr,
-    right: BoundExpr,
+    left: &BoundExpr,
+    right: &BoundExpr,
     data_type: Option<DataType>,
     nullable: bool,
 ) -> BoundExpr {
-    let (written_left, written_right) = (left.clone(), right.clone());
-    let folded = fold_binary(op, fold_expr(left), fold_expr(right), data_type, nullable);
+    let folded = fold_binary(
+        op,
+        fold_operand(left),
+        fold_operand(right),
+        data_type,
+        nullable,
+    );
     if let Some(value) = evaluate_constant(&folded) {
         return BoundExpr {
             nullable: matches!(value, Value::Null),
@@ -1723,20 +1732,34 @@ fn fold_arithmetic(
             kind: BoundExprKind::Literal(value),
         };
     }
-    if let BoundExprKind::Binary { left, right, .. } = &folded.kind
-        && matches!(left.kind, BoundExprKind::Literal(_))
-        && matches!(right.kind, BoundExprKind::Literal(_))
+    if let BoundExprKind::Binary {
+        left: folded_left,
+        right: folded_right,
+        ..
+    } = &folded.kind
+        && matches!(folded_left.kind, BoundExprKind::Literal(_))
+        && matches!(folded_right.kind, BoundExprKind::Literal(_))
     {
         return BoundExpr {
             kind: BoundExprKind::Binary {
                 op,
-                left: Box::new(written_left),
-                right: Box::new(written_right),
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
             },
             ..folded
         };
     }
     folded
+}
+
+/// Folds an operand of a binary node, copying only what is not one itself.
+fn fold_operand(expr: &BoundExpr) -> BoundExpr {
+    match &expr.kind {
+        BoundExprKind::Binary { op, left, right } if !is_exact_arithmetic(expr) => {
+            fold_arithmetic(*op, left, right, expr.data_type, expr.nullable)
+        }
+        _ => fold_expr(expr.clone()),
+    }
 }
 
 fn capture_timestamp_offsets(function: ScalarFunction, args: &mut [BoundExpr]) {
@@ -2019,15 +2042,13 @@ fn undeclared(mut expr: BoundExpr) -> BoundExpr {
     expr
 }
 
-fn fold_expr(expr: BoundExpr) -> BoundExpr {
-    pintail_sql::planning::check();
-    let expr = undeclared(expr);
-    // Keep exact-decimal arithmetic as a tree. The executor evaluates a
-    // chain as one reduced rational so enclosing operations see MySQL's
-    // unrounded division intermediates. Folding the inner node here would
-    // materialize it at its advertised scale and irreversibly lose those
-    // guard digits before the outer operation runs.
-    if matches!(expr.data_type, Some(DataType::Decimal { .. }))
+/// Exact-decimal arithmetic, which is kept as a tree. The executor
+/// evaluates a chain as one reduced rational so enclosing operations see
+/// `MySQL`'s unrounded division intermediates. Folding the inner node would
+/// materialize it at its advertised scale and irreversibly lose those guard
+/// digits before the outer operation runs.
+fn is_exact_arithmetic(expr: &BoundExpr) -> bool {
+    matches!(expr.data_type, Some(DataType::Decimal { .. }))
         && matches!(
             expr.kind,
             BoundExprKind::Binary {
@@ -2035,7 +2056,12 @@ fn fold_expr(expr: BoundExpr) -> BoundExpr {
                 ..
             }
         )
-    {
+}
+
+fn fold_expr(expr: BoundExpr) -> BoundExpr {
+    pintail_sql::planning::check();
+    let expr = undeclared(expr);
+    if is_exact_arithmetic(&expr) {
         return expr;
     }
     let folded = match expr.kind {
@@ -2069,7 +2095,7 @@ fn fold_expr(expr: BoundExpr) -> BoundExpr {
             nullable: expr.nullable,
         },
         BoundExprKind::Binary { op, left, right } => {
-            return fold_arithmetic(op, *left, *right, expr.data_type, expr.nullable);
+            return fold_arithmetic(op, &left, &right, expr.data_type, expr.nullable);
         }
         BoundExprKind::IsNull {
             expr: child,
@@ -2544,7 +2570,7 @@ fn push_predicates(plan: LogicalPlan) -> LogicalPlan {
                 }
             }
             push_implied_conditions(&mut input, &residual);
-            match residual.into_iter().reduce(and_expr) {
+            match pintail_sql::join_all(residual, &and_expr) {
                 None => input,
                 Some(predicate) => LogicalPlan::Filter {
                     input: Box::new(input),
@@ -2627,7 +2653,7 @@ fn sink_below_json_table(
             below.push(conjunct);
         }
     }
-    let source = match below.into_iter().reduce(and_expr) {
+    let source = match pintail_sql::join_all(below, &and_expr) {
         Some(predicate) => Box::new(LogicalPlan::Filter {
             input: source,
             predicate,
@@ -2639,7 +2665,7 @@ fn sink_below_json_table(
             input: source,
             apply,
         },
-        above.into_iter().reduce(and_expr),
+        pintail_sql::join_all(above, &and_expr),
     )
 }
 
@@ -2860,18 +2886,12 @@ fn factor_disjunction(expr: BoundExpr) -> Vec<BoundExpr> {
     if branches.iter().any(Vec::is_empty) {
         return shared_once;
     }
-    let rest = branches
-        .into_iter()
-        .filter_map(|branch| branch.into_iter().reduce(and_expr))
-        .reduce(|left, right| BoundExpr {
-            nullable: left.nullable || right.nullable,
-            data_type: Some(DataType::Boolean),
-            kind: BoundExprKind::Binary {
-                op: BinaryOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
-            },
-        });
+    let rest = pintail_sql::join_all(
+        branches
+            .into_iter()
+            .filter_map(|branch| pintail_sql::join_all(branch, &and_expr)),
+        &or_expr,
+    );
     shared_once.extend(rest);
     shared_once
 }
@@ -2945,17 +2965,18 @@ fn implied_conditions(disjunction: &BoundExpr) -> Vec<BoundExpr> {
     'tables: for table in tables {
         let mut shares = Vec::with_capacity(branches.len());
         for branch in &branches {
-            let Some(share) = branch
-                .iter()
-                .filter(|(owner, _)| owner == table)
-                .map(|(_, part)| part.clone())
-                .reduce(and_expr)
-            else {
+            let Some(share) = pintail_sql::join_all(
+                branch
+                    .iter()
+                    .filter(|(owner, _)| owner == table)
+                    .map(|(_, part)| part.clone()),
+                &and_expr,
+            ) else {
                 continue 'tables;
             };
             shares.push(share);
         }
-        implied.extend(shares.into_iter().reduce(or_expr));
+        implied.extend(pintail_sql::join_all(shares, &or_expr));
     }
     implied
 }
@@ -3161,7 +3182,7 @@ pub(crate) fn sink_resolved_conjuncts(scan: &mut Scan, predicate: BoundExpr) -> 
             residual.push(conjunct);
         }
     }
-    residual.into_iter().reduce(and_expr)
+    pintail_sql::join_all(residual, &and_expr)
 }
 
 fn push_conjunct(plan: &mut LogicalPlan, predicate: &BoundExpr) -> bool {
@@ -3412,19 +3433,17 @@ fn infer_joins(input: LogicalPlan, predicate: BoundExpr, filtered: bool) -> Logi
         // Removed high-index-first so the low index stays valid.
         let candidate = components.remove(right);
         let tree = components.remove(left);
-        let mut condition: Option<BoundExpr> = None;
+        let mut spanning = Vec::new();
         let mut kept = Vec::with_capacity(conjuncts.len());
         for (index, conjunct) in conjuncts.into_iter().enumerate() {
             if by.contains(&index) {
-                condition = Some(match condition {
-                    None => conjunct,
-                    Some(existing) => and_expr(existing, conjunct),
-                });
+                spanning.push(conjunct);
             } else {
                 kept.push(conjunct);
             }
         }
         conjuncts = kept;
+        let condition = pintail_sql::join_all(spanning, &and_expr);
         // The RIGHT side is the one hashed into memory; the left one probes
         // it. Cross-join reordering sorts inputs smallest-first, so merging in
         // index order put the smaller relation on the left and hashed the
@@ -3486,7 +3505,7 @@ fn infer_joins(input: LogicalPlan, predicate: BoundExpr, filtered: bool) -> Logi
         // one.
         _ => LogicalPlan::CrossJoin { inputs: components },
     };
-    if let Some(predicate) = conjuncts.into_iter().reduce(and_expr) {
+    if let Some(predicate) = pintail_sql::join_all(conjuncts, &and_expr) {
         plan = LogicalPlan::Filter {
             input: Box::new(plan),
             predicate,
@@ -3737,7 +3756,7 @@ fn reorder_inner_join_run(plan: LogicalPlan) -> LogicalPlan {
     if relations.len() < 3 || !(pinned || informed) || conjuncts.iter().any(is_volatile) {
         return plan;
     }
-    let Some(predicate) = conjuncts.into_iter().reduce(and_expr) else {
+    let Some(predicate) = pintail_sql::join_all(conjuncts, &and_expr) else {
         return plan;
     };
     let rebuilt = infer_joins(

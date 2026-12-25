@@ -531,3 +531,35 @@ fn a_narrow_window_decodes_one_block() {
     // One block can hold the window; the other twelve are skipped.
     assert_eq!(stats.blocks_value_skipped, 12, "{stats:?}");
 }
+
+/// More conditions than a scan stacks Filters for, and more branches than
+/// are kept as they are written, skip the blocks fewer of them skip.
+#[test]
+fn many_conditions_skip_what_few_skip() {
+    let fixture = Fixture::new();
+    let window = format!(
+        "seen >= '{}' AND seen < '{}'",
+        datetime(at(5 * BLOCK)),
+        datetime(at(5 * BLOCK + 100))
+    );
+    let many = |joined: &str, part: &dyn Fn(usize) -> String| {
+        (0..100).map(part).collect::<Vec<_>>().join(joined)
+    };
+    let (few, few_stats) = fixture.run(&format!("SELECT COUNT(*) FROM events WHERE {window}"));
+    let others = many(" AND ", &|part| format!("id <> {}", 90_000_000 + part));
+    for sql in [
+        format!("SELECT COUNT(*) FROM events WHERE {window} AND {others}"),
+        format!("SELECT COUNT(*) FROM events WHERE {others} AND {window}"),
+    ] {
+        let (rows, stats) = fixture.run(&sql);
+        assert_eq!(rows, few, "{sql}");
+        assert_eq!(
+            stats.blocks_value_skipped, few_stats.blocks_value_skipped,
+            "{sql}"
+        );
+    }
+    let either = many(" OR ", &|part| format!("({window} AND id <> {part})"));
+    let (rows, stats) = fixture.run(&format!("SELECT COUNT(*) FROM events WHERE {either}"));
+    assert_eq!(rows, few);
+    assert_eq!(stats.blocks_value_skipped, few_stats.blocks_value_skipped);
+}
