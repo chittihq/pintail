@@ -7456,6 +7456,39 @@ fn row_comparison(
 /// subquery once it is read for its count and extremes.
 const QUANTIFIED_TABLE: &str = "__quantified";
 const QUANTIFIED_VALUE: &str = "__value";
+const QUANTIFIED_OPERAND: &str = "__operand";
+
+/// Puts the operand and the subquery of a quantified comparison into the
+/// template [`bind_quantified`] writes for it.
+struct QuantifiedParts<'a> {
+    operand: &'a Expr,
+    values: &'a Query,
+}
+
+impl sqlparser::ast::VisitorMut for QuantifiedParts<'_> {
+    type Break = ();
+
+    // After its children, so nothing put in is looked at again.
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> std::ops::ControlFlow<()> {
+        if matches!(expr, Expr::Identifier(name) if name.value == QUANTIFIED_OPERAND) {
+            *expr = Expr::Nested(Box::new(self.operand.clone()));
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> std::ops::ControlFlow<()> {
+        if let TableFactor::Derived {
+            subquery,
+            alias: Some(alias),
+            ..
+        } = factor
+            && alias.name.value == QUANTIFIED_TABLE
+        {
+            **subquery = self.values.clone();
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
 
 /// `x op ANY (subquery)` and `x op ALL (subquery)`.
 ///
@@ -7535,9 +7568,12 @@ fn bind_quantified(
     if !name_quantified_value(values.body.as_mut(), numeric_left) {
         return Err(unsupported());
     }
-    let source = format!("FROM ({values}) AS {QUANTIFIED_TABLE}");
+    // The operand and the subquery go in as syntax trees below. Written out
+    // and read again they would lose a literal's backslashes, the precedence
+    // of `!`, and the order `DIV` was read in.
+    let source = format!("FROM (SELECT 1) AS {QUANTIFIED_TABLE}");
     let value = format!("{QUANTIFIED_TABLE}.{QUANTIFIED_VALUE}");
-    let x = format!("({left})");
+    let x = QUANTIFIED_OPERAND;
     let count = format!("(SELECT COUNT(*) {source})");
     let present = format!("(SELECT COUNT({value}) {source})");
     let lowest = format!("(SELECT MIN({value}) {source})");
@@ -7573,7 +7609,14 @@ fn bind_quantified(
         ),
         _ => return Err(unsupported()),
     };
-    let rewritten = crate::parse_expression(&sql).map_err(|_| unsupported())?;
+    let mut rewritten = crate::parse_expression(&sql).map_err(|_| unsupported())?;
+    let _ = sqlparser::ast::VisitMut::visit(
+        &mut rewritten,
+        &mut QuantifiedParts {
+            operand: left,
+            values: &values,
+        },
+    );
     // A subquery correlated to the outer row cannot be read as a derived
     // table; that shape stays unsupported rather than reporting a column
     // the user never wrote.

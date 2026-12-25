@@ -675,3 +675,23 @@ fn a_natural_join_does_not_pair_the_outer_rows() {
         );
     }
 }
+
+/// The operand and the subquery of ANY and ALL are read once, as written.
+#[test]
+fn a_quantified_comparison_keeps_its_operands() {
+    let fixture = fixture(1);
+    for (sql, expected) in [
+        ("5 < ANY (SELECT 10 DIV 2 + 3)", "1"),
+        ("(10 DIV 2 + 3) > ANY (SELECT 5)", "1"),
+        ("!2 + 3 > ANY (SELECT 1)", "1"),
+        ("3 > ALL (SELECT !p.id + 2 FROM parcels p)", "1"),
+        (r"'a\\x' = ALL (SELECT 'ax')", "0"),
+        (r"'ax' = ALL (SELECT 'a\\x')", "0"),
+    ] {
+        let (rows, _, _) = run(
+            &fixture,
+            &format!("SELECT IF({sql}, 1, 0) FROM parcels q WHERE q.id = 1"),
+        );
+        assert_eq!(rows, [[expected]], "{sql}");
+    }
+}
