@@ -129,6 +129,7 @@ fn project(
     catalog: &CatalogSnapshot,
     facts: &Described<'_>,
 ) -> Option<Column> {
+    pintail_sql::planning::check();
     let projection = query.projection.get(index)?;
     // Uniting the branches typed each integer column with the operation's
     // execution type; its own width is what the declarations unite by.

@@ -26,14 +26,13 @@ use pintail_types::{DataType, Value};
 
 use super::memo::DependentMemo;
 use super::{
-    DEPENDENT_SUBQUERY_EXECUTIONS, ExecError, Execution, MemoryScope, MemoryTracker,
-    PhysicalPlanner, PullOperator, ScanProvider, batch_row, dependent_subquery_memory_limit,
-    estimated_row_payload_bytes, record_dependent_memo, rows_to_columns, subquery_tables,
-    substitute_outer_query,
+    DEPENDENT_SUBQUERY_EXECUTIONS, ExecError, Execution, MemoryScope, MemoryTracker, PullOperator,
+    ScanProvider, batch_row, dependent_subquery_memory_limit, estimated_row_payload_bytes,
+    plan_subquery, record_dependent_memo, rows_to_columns, subquery_tables, substitute_outer_query,
 };
 use crate::collation::Collation;
 use crate::{
-    LogicalPlanner, Optimizer, RecordBatch,
+    RecordBatch,
     expression::{CompiledExpr, predicate_truth},
 };
 
@@ -140,15 +139,14 @@ fn derived_rows(
 ) -> Result<Vec<Value>, ExecError> {
     let mut query = join.query.clone();
     let mut key = Vec::new();
-    substitute_outer_query(&mut query, batch, row, join.input_columns, &mut key)?;
+    substitute_outer_query(&mut query, batch, row, join.input_columns, &mut key, memory)?;
     if let Some(values) = memo.get(QUERY_SLOT, &key) {
         return Ok(values);
     }
     memory.note_subquery("lateral execution", &subquery_tables(&query), 1);
     let memory_limit = dependent_subquery_memory_limit(memory, batch)?;
     DEPENDENT_SUBQUERY_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let logical = Optimizer::optimize(LogicalPlanner::plan(query));
-    let physical = PhysicalPlanner::plan(logical, collation)?;
+    let physical = plan_subquery(query, memory_limit, collation)?;
     let width = join.columns.len();
     if physical.output_fields().len() != width {
         return Err(ExecError::InvalidPhysicalPlan(

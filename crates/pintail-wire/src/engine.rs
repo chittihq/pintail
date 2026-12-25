@@ -9,7 +9,7 @@ use pintail_catalog::{
     CatalogSnapshot, DatabaseEntry, DatabaseId, TableEntry, TableId, TableStatistics,
 };
 use pintail_exec::{
-    ExecError, Execution, ExplainError, LogicalPlanner, Optimizer, PhysicalPlanner,
+    ExecError, Execution, ExplainError, LogicalPlanner, MemoryScope, Optimizer, PhysicalPlanner,
     SnapshotScanProvider, check_explain_analyze, explain_analyze_statement_with_deadline,
     explain_statement,
 };
@@ -243,6 +243,13 @@ pub enum SqlRejection {
     CollationMixOfSeveral,
     /// A spatial function refused its arguments, by `MySQL`'s class.
     Spatial(pintail_exec::SpatialError),
+    /// 1105: planning the statement took more than its memory limit, which
+    /// is what the limit's other refusals are.
+    PlanningMemory,
+    /// 1317: the statement was killed, or stopped to free memory.
+    Killed,
+    /// 3024: the statement ran past `max_execution_time`.
+    TimedOut,
     /// 1525: a typed literal whose text is not a value of its type.
     IncorrectValue,
     /// A regular expression was refused or its match stopped, by `MySQL`'s
@@ -1111,6 +1118,7 @@ impl ReplicaEngine {
             replica.facts(),
             &replica.database.name,
             true,
+            self.memory_limit,
         )
         .map_err(|_| Unclassified::Shape)?;
         let cost = build_provider(&replica)
@@ -1489,7 +1497,7 @@ impl ReplicaEngine {
         database_id: &str,
         sql: &str,
         max_rows: usize,
-        deadline: Option<Instant>,
+        mut deadline: Option<Instant>,
         mut sink: Option<&mut dyn RowSink>,
         lane: Lane,
     ) -> Result<Attempt, QueryError> {
@@ -1520,8 +1528,12 @@ impl ReplicaEngine {
         // Bound classification work itself. Large statements acquire general
         // capacity before parsing; small ones may qualify for the reserve.
         let (statement, classified, _permit) = if sql.len() <= 8192 {
-            let statement =
-                parse_statement(sql).map_err(|error| QueryError::Invalid(error.to_string()))?;
+            let statement = self.parse(sql)?;
+            deadline = hinted_deadline(
+                pintail_sql::max_execution_time_hint(&statement),
+                deadline,
+                started,
+            );
             crate::trace::mark("parsed");
             // Decided before classification, which binds and plans: a
             // statement that reads a table is declined for the price of
@@ -1570,8 +1582,12 @@ impl ReplicaEngine {
             (statement, classified.ok(), permit)
         } else {
             let permit = self.admission.try_admit().ok_or(QueryError::Overloaded)?;
-            let statement =
-                parse_statement(sql).map_err(|error| QueryError::Invalid(error.to_string()))?;
+            let statement = self.parse(sql)?;
+            deadline = hinted_deadline(
+                pintail_sql::max_execution_time_hint(&statement),
+                deadline,
+                started,
+            );
             (statement, None, permit)
         };
         // Writes are routed before any replica is loaded: a write needs no
@@ -1617,7 +1633,6 @@ impl ReplicaEngine {
         let table_count = replica.targets.len();
         crate::trace::mark("catalog");
         let execution_time_hint = pintail_sql::max_execution_time_hint(&statement);
-        let deadline = hinted_deadline(execution_time_hint, deadline, started);
         let facts = replica.facts();
         match execute_metadata(&statement, catalog, Some(&replica.database.name), facts) {
             Ok(result) => {
@@ -1679,6 +1694,7 @@ impl ReplicaEngine {
                             facts,
                             &replica.database.name,
                             true,
+                            self.memory_limit,
                         )?,
                     };
                     crate::trace::mark("prepared");
@@ -1737,11 +1753,11 @@ impl ReplicaEngine {
             // never started: nothing it explains runs.
             Statement::Explain { .. } if max_rows == DESCRIBE_ONLY => {
                 let database = Some(replica.database.name.as_str());
-                explain_statement(&statement, catalog, database)
+                explain_statement(&statement, catalog, database, self.memory_limit)
                     .map(drop)
                     .or_else(|error| match error {
                         ExplainError::Unsupported(_) => {
-                            check_explain_analyze(&statement, catalog, database)
+                            check_explain_analyze(&statement, catalog, database, self.memory_limit)
                         }
                         error => Err(error),
                     })
@@ -1996,8 +2012,15 @@ impl ReplicaEngine {
         optimize: bool,
         sink: Option<&mut dyn RowSink>,
     ) -> Result<Answer, QueryError> {
-        let prepared =
-            Self::prepare_select(statement, sql, catalog, facts, database_name, optimize)?;
+        let prepared = Self::prepare_select(
+            statement,
+            sql,
+            catalog,
+            facts,
+            database_name,
+            optimize,
+            self.memory_limit,
+        )?;
         crate::trace::mark("prepared");
         self.run_prepared(
             prepared,
@@ -2012,11 +2035,33 @@ impl ReplicaEngine {
         )
     }
 
+    /// Reads `sql` within the statement's memory and time.
+    fn parse(&self, sql: &str) -> Result<Statement, QueryError> {
+        pintail_exec::plan_within(self.memory_limit, || parse_statement(sql))
+            .map_err(query_execution_error)?
+            .map_err(|error| QueryError::Invalid(error.to_string()))
+    }
+
     /// Binds and plans one SELECT, keeping everything its response needs
     /// from binding. Admission classification prepares the statement it
     /// costs, and execution runs that same preparation rather than a
     /// second one.
     fn prepare_select(
+        statement: &Statement,
+        sql: &str,
+        catalog: &CatalogSnapshot,
+        facts: &SourceFacts,
+        database_name: &str,
+        optimize: bool,
+        memory_limit: usize,
+    ) -> Result<PreparedSelect, QueryError> {
+        pintail_exec::plan_within(memory_limit, || {
+            Self::bind_and_plan(statement, sql, catalog, facts, database_name, optimize)
+        })
+        .map_err(query_execution_error)?
+    }
+
+    fn bind_and_plan(
         statement: &Statement,
         sql: &str,
         catalog: &CatalogSnapshot,
@@ -2275,21 +2320,22 @@ impl ReplicaEngine {
         started: Instant,
         deadline: Option<Instant>,
     ) -> Result<QueryOutput, QueryError> {
-        let plan = explain_statement(statement, catalog, Some(database_name)).or_else(|error| {
-            // Another form of EXPLAIN. Any other error is the statement's
-            // own.
-            if !matches!(error, ExplainError::Unsupported(_)) {
-                return Err(error);
-            }
-            explain_analyze_statement_with_deadline(
-                statement,
-                catalog,
-                Some(database_name),
-                provider,
-                self.memory_limit,
-                deadline,
-            )
-        });
+        let plan = explain_statement(statement, catalog, Some(database_name), self.memory_limit)
+            .or_else(|error| {
+                // Another form of EXPLAIN. Any other error is the statement's
+                // own.
+                if !matches!(error, ExplainError::Unsupported(_)) {
+                    return Err(error);
+                }
+                explain_analyze_statement_with_deadline(
+                    statement,
+                    catalog,
+                    Some(database_name),
+                    provider,
+                    self.memory_limit,
+                    deadline,
+                )
+            });
         let plan = plan.map_err(query_explain_error)?;
         let mut stats = provider_stats(provider, table_count);
         stats.duration_ms = elapsed_ms(started);
@@ -2465,6 +2511,7 @@ fn hinted_deadline(
     match hinted {
         Some((hinted, limit_ms)) if deadline.is_none_or(|held| hinted < held) => {
             crate::interruption::note_hinted_limit(hinted, limit_ms, received);
+            pintail_exec::limit_statement_to(hinted);
             Some(hinted)
         }
         _ => deadline,
@@ -2688,6 +2735,13 @@ fn table_copy_is_complete(record: &pintail_meta::TableRecord) -> bool {
 fn query_execution_error(error: ExecError) -> QueryError {
     match error {
         ExecError::QueryTimedOut | ExecError::QueryCancelled => QueryError::Interrupted,
+        ExecError::MemoryLimitExceeded {
+            scope: MemoryScope::Planning | MemoryScope::PlanningTogether,
+            ..
+        } => QueryError::Rejected {
+            rejection: SqlRejection::PlanningMemory,
+            message: error.to_string(),
+        },
         ExecError::TableNotReady { .. } | ExecError::TableUnreadable { .. } => {
             QueryError::NotReady(error.to_string())
         }
@@ -2786,6 +2840,12 @@ fn query_explain_error(error: ExplainError) -> QueryError {
         }
         // What the statement itself is refused with.
         ExplainError::Bind(error) => query_bind_error(&error),
+        ExplainError::Exec(
+            error @ ExecError::MemoryLimitExceeded {
+                scope: MemoryScope::Planning | MemoryScope::PlanningTogether,
+                ..
+            },
+        ) => query_execution_error(error),
         error => QueryError::Invalid(error.to_string()),
     }
 }
@@ -2919,7 +2979,13 @@ fn collect_null_extended_columns(
     query: &BoundQuery,
     inherited: bool,
     columns: &mut BTreeSet<(DatabaseId, TableId, u32)>,
+    entered: &mut BTreeSet<(*const BoundQuery, bool)>,
 ) {
+    // A table expression is the same query for all its readers.
+    if !entered.insert((std::ptr::from_ref(query), inherited)) {
+        return;
+    }
+    pintail_sql::planning::check();
     for source in &query.from {
         if inherited {
             columns.extend(
@@ -2931,7 +2997,7 @@ fn collect_null_extended_columns(
             );
         }
         if let Some(input) = &source.base.input {
-            collect_null_extended_columns(input, inherited, columns);
+            collect_null_extended_columns(input, inherited, columns, entered);
         }
         for join in &source.joins {
             let right_extended =
@@ -2945,7 +3011,7 @@ fn collect_null_extended_columns(
                 );
             }
             if let Some(input) = &join.table.input {
-                collect_null_extended_columns(input, right_extended, columns);
+                collect_null_extended_columns(input, right_extended, columns, entered);
             }
         }
     }
@@ -2960,7 +3026,7 @@ fn source_result_nullability(
         return vec![None; query.projection.len()];
     }
     let mut null_extended = BTreeSet::new();
-    collect_null_extended_columns(query, false, &mut null_extended);
+    collect_null_extended_columns(query, false, &mut null_extended, &mut BTreeSet::new());
 
     query
         .projection

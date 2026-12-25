@@ -12,6 +12,7 @@ pintail-catalog.workspace = true
 pintail-types.workspace = true
 serde_json.workspace = true
 sqlparser.workspace = true
+tikv-jemalloc-ctl.workspace = true
 
 [lints]
 workspace = true

@@ -239,6 +239,7 @@ fn subquery_row(subquery: &Query, width: usize) -> Result<Vec<Expr>, BindError> 
     (0..width)
         .map(|index| {
             if independent {
+                crate::planning::check();
                 let mut column = whole.clone();
                 let SetExpr::Select(select) = column.body.as_mut() else {
                     unreachable!("an independent subquery is a SELECT");
@@ -269,6 +270,7 @@ fn subquery_row(subquery: &Query, width: usize) -> Result<Vec<Expr>, BindError> 
             else {
                 unreachable!("the template reads a derived table under an alias");
             };
+            crate::planning::check();
             **from = whole.clone();
             alias.columns = (0..width)
                 .map(|index| TableAliasColumnDef {
@@ -410,6 +412,7 @@ pub(super) fn in_list(
     };
     let mut any: Option<Expr> = None;
     for item in list {
+        crate::planning::check();
         if columns(item).is_none_or(|columns| columns.len() != width) {
             return Err(arity_error(width));
         }

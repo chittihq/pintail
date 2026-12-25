@@ -67,11 +67,11 @@ use super::memo::{DependentMemo, SubquerySlot};
 use super::{
     BatchStream, DEPENDENT_SET_EXECUTIONS, DependentRow, ExecError, Execution, MemoryTracker,
     PullOperator, RowsBatchStream, ScanProvider, dependent_subquery_memory_limit,
-    materialize_subquery, substitute_outer_query,
+    materialize_subquery, plan_subquery, substitute_outer_query,
 };
+use crate::RecordBatch;
 use crate::collation::Collation;
 use crate::logical::Scan;
-use crate::{LogicalPlanner, Optimizer, PhysicalPlanner, RecordBatch};
 
 /// The answers of every set-at-a-time subquery of one statement, by the
 /// subquery's text and outer columns.
@@ -386,6 +386,7 @@ fn value_over_nothing(query: &BoundQuery, context: &DependentRow<'_>) -> Option<
         context.row,
         context.columns,
         &mut Vec::new(),
+        context.memory,
     )
     .ok()?;
     over_nothing.filter = Some(BoundExpr {
@@ -421,6 +422,7 @@ fn outer_reads_resolve(query: &BoundQuery, context: &DependentRow<'_>) -> bool {
         context.row,
         context.columns,
         &mut Vec::new(),
+        context.memory,
     )
     .is_ok()
         && !super::bound_query_has_outer_refs(&substituted)
@@ -526,12 +528,12 @@ fn fill(
         tuples: &tuples,
     };
     DEPENDENT_SET_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let logical = Optimizer::optimize(LogicalPlanner::plan(query));
-    let physical = PhysicalPlanner::plan(logical, context.collation)?;
+    let limit = dependent_subquery_memory_limit(context.memory, context.batch)?;
+    let physical = plan_subquery(query, limit, context.collation)?;
     let mut execution = Execution::start_with_deadline(
         physical,
         &overlay,
-        dependent_subquery_memory_limit(context.memory, context.batch)?,
+        limit,
         context.memory.deadline,
         context.collation,
     )?;

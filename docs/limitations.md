@@ -31,9 +31,12 @@ stays readable as a list of things to fix.
   the 2 MiB a thread gets by default a chain of 74 plain steps answers and 77
   end the server, and 50 do where each step groups or filters. With
   `RUST_MIN_STACK` at 64 MiB, as the shipped `docker-compose.yml` has it,
-  1,000 answer. A step that reads the one before twice still doubles the
-  plan: with a join in each, 16 steps take 860 MB, 18 take 3.3 GB, and 20 end
-  a server with 4 GB.
+  1,000 answer.
+- A table expression is planned again for every reader, and an operand for
+  every comparison made of it, so a statement that nests them can need more
+  memory to be planned than its limit allows. It is then refused with error
+  1105, where MySQL answers: with a join of the step before with itself in
+  each step, at about 15 steps under the default 512 MB.
 - Derived tables nested more than 23 deep are refused as a parse error; MySQL
   answers 63.
 - A chain of more than 52 `RIGHT JOIN` ends the server on the default stack.

@@ -28,6 +28,7 @@ pub use spatial::{GeometryKind, SpatialFunction};
 mod metadata;
 mod mode;
 pub use mode::{DEFAULT_SQL_MODE, ParseMode, session_parse_mode, with_parse_mode};
+pub mod planning;
 mod prepared;
 pub use prepared::{PreparedCommand, PreparedSource, parse_prepared_command};
 mod request;
@@ -372,13 +373,17 @@ thread_local! {
 /// Where a word can begin an expression of its own, `CASE` or `CAST(`, the
 /// grammar tries that and reads the word as a name when it fails. Both ways
 /// read what follows, so words inside each other double the work every
-/// time: twenty took seconds, and no time limit applies yet. A statement
-/// that parses comes nowhere near this.
+/// time. So does a query in the second of two parentheses, `((SELECT ..) x
+/// JOIN ..)`, which is read once as a query and again as tables.
+///
+/// The statement's own memory and time stop it sooner where it has a time
+/// limit. This is for one that has none, and for the text that a connection
+/// reads before the statement is run: a few seconds of work.
 struct Attempts;
 
 impl Attempts {
-    const PER_TOKEN: usize = 16;
-    const ANY_STATEMENT: usize = 100_000;
+    const PER_TOKEN: usize = 256;
+    const ANY_STATEMENT: usize = 2_000_000;
 
     fn allow(tokens: usize) -> Self {
         let most = tokens
@@ -793,7 +798,7 @@ mod tests {
                 let started = std::time::Instant::now();
                 let _ = parse_statement(&sql);
                 assert!(
-                    started.elapsed().as_secs() < 5,
+                    started.elapsed().as_secs() < 60,
                     "{:?}: {sql}",
                     started.elapsed()
                 );
@@ -801,6 +806,13 @@ mod tests {
         }
         let error = parse_statement(&nested("CAST", 45)).expect_err("too many ways");
         assert!(error.to_string().contains("too many ways"), "{error}");
+        // Seven tables in two parentheses, each read twice, round a list.
+        let list = (0..5_000).map(|id| id.to_string()).collect::<Vec<_>>();
+        let inner = format!("SELECT id FROM t WHERE id IN ({})", list.join(","));
+        let joined = (0..7).fold(inner, |inner, level| {
+            format!("SELECT x{level}.id FROM (({inner}) x{level} JOIN u ON u.id = x{level}.id)")
+        });
+        assert!(parse_statement(&joined).is_ok());
         // What is read in one way is not counted by its nesting.
         assert!(parse_statement(&nested("DATE", 8)).is_ok());
         assert!(parse_statement(&nested("ABS", 40)).is_ok());
@@ -1021,6 +1033,7 @@ impl Dialect for PintailDialect {
     ) -> Option<Result<sqlparser::ast::Expr, ParserError>> {
         use sqlparser::ast::{Expr, UnaryOperator};
         use sqlparser::tokenizer::Token;
+        planning::check();
         // The one error that is not taken for another way to read it.
         if Attempts::exhausted() {
             return Some(Err(ParserError::RecursionLimitExceeded));

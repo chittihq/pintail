@@ -202,6 +202,7 @@ pub enum ExecError {
 }
 
 impl fmt::Display for ExecError {
+    #[allow(clippy::too_many_lines)] // one arm for each error
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedOperator(operator) => {
@@ -287,6 +288,32 @@ impl fmt::Display for ExecError {
                 "snapshot schema changed for database {} table {}: bound version {expected}, pinned version {actual}",
                 database_id.get(),
                 table_id.get()
+            ),
+            Self::MemoryLimitExceeded {
+                used,
+                limit,
+                scope: MemoryScope::Planning,
+                ..
+            } => write!(
+                formatter,
+                "planning the statement took {} MB, more than its memory limit of {} MB: a table \
+                 expression or an operand that is read many times is copied for every reader; \
+                 raise PINTAIL_QUERY_MEMORY_LIMIT_BYTES or read them fewer times",
+                used >> 20,
+                limit >> 20
+            ),
+            Self::MemoryLimitExceeded {
+                used,
+                limit,
+                scope: MemoryScope::PlanningTogether,
+                ..
+            } => write!(
+                formatter,
+                "the server has no memory left to plan the statement: {} MB are in use of the {} MB \
+                 that planning may fill; run it again when others have finished, or raise \
+                 PINTAIL_TOTAL_QUERY_MEMORY_LIMIT_BYTES",
+                used >> 20,
+                limit >> 20
             ),
             Self::MemoryLimitExceeded {
                 used,

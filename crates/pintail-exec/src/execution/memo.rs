@@ -411,28 +411,45 @@ fn classify_subqueries(expression: &BoundExpr, memoizable: &mut Vec<bool>) {
 /// Whether any expression anywhere in the query can answer differently on
 /// two evaluations of the same inputs.
 pub(super) fn query_is_volatile(query: &BoundQuery) -> bool {
-    query_calls(query, crate::optimizer::is_volatile_function)
+    query_calls(query, &Calls::new(crate::optimizer::is_volatile_function))
 }
 
 /// The optimizer's notion of volatility, extended through nested
 /// subqueries: a subquery is as volatile as its body.
 pub(super) fn expr_is_volatile(expression: &BoundExpr) -> bool {
-    expr_calls(expression, crate::optimizer::is_volatile_function)
+    expr_calls(
+        expression,
+        &Calls::new(crate::optimizer::is_volatile_function),
+    )
 }
 
 /// Whether reading `plan` assigns a user variable anywhere, so that a
 /// second reading would start from where the first one ended.
 pub(super) fn plan_assigns(plan: &PhysicalPlan) -> bool {
-    plan_calls(plan, |function| {
-        function == ScalarFunction::UserVariableAssign
-    })
+    plan_calls(
+        plan,
+        &Calls::new(|function| function == ScalarFunction::UserVariableAssign),
+    )
 }
 
-/// Which functions a walk looks for.
-type Call = fn(ScalarFunction) -> bool;
+/// Which functions a walk looks for, and the table expressions it has
+/// entered: several tables can share one, which is looked at once.
+struct Calls {
+    wanted: fn(ScalarFunction) -> bool,
+    entered: std::cell::RefCell<std::collections::HashSet<*const BoundQuery>>,
+}
+
+impl Calls {
+    fn new(wanted: fn(ScalarFunction) -> bool) -> Self {
+        Self {
+            wanted,
+            entered: std::cell::RefCell::default(),
+        }
+    }
+}
 
 /// Whether any expression anywhere in the query calls one of them.
-fn query_calls(query: &BoundQuery, call: Call) -> bool {
+fn query_calls(query: &BoundQuery, call: &Calls) -> bool {
     query
         .projection
         .iter()
@@ -461,7 +478,7 @@ fn query_calls(query: &BoundQuery, call: Call) -> bool {
             .is_some_and(|recursive| query_calls(&recursive.member, call))
 }
 
-fn aggregate_calls(aggregate: &BoundAggregate, call: Call) -> bool {
+fn aggregate_calls(aggregate: &BoundAggregate, call: &Calls) -> bool {
     aggregate
         .expr
         .as_ref()
@@ -472,7 +489,7 @@ fn aggregate_calls(aggregate: &BoundAggregate, call: Call) -> bool {
             .any(|(expression, _)| expr_calls(expression, call))
 }
 
-fn window_calls(window: &BoundWindow, call: Call) -> bool {
+fn window_calls(window: &BoundWindow, call: &Calls) -> bool {
     let function = match &window.function {
         WindowFunction::Aggregate(aggregate) => aggregate
             .expr
@@ -502,7 +519,7 @@ fn window_calls(window: &BoundWindow, call: Call) -> bool {
 }
 
 /// [`query_calls`] of a plan.
-fn plan_calls(plan: &PhysicalPlan, call: Call) -> bool {
+fn plan_calls(plan: &PhysicalPlan, call: &Calls) -> bool {
     let condition = |condition: &Option<BoundExpr>| {
         condition
             .as_ref()
@@ -605,19 +622,17 @@ fn plan_calls(plan: &PhysicalPlan, call: Call) -> bool {
 /// A FROM-clause relation calls what the query it is derived from does,
 /// or the document its table function reads. A table function's column
 /// defaults are constant text, so the document is its only expression.
-fn table_calls(table: &pintail_sql::BoundTable, call: Call) -> bool {
-    table
-        .input
-        .as_deref()
-        .is_some_and(|part| query_calls(part, call))
-        || table
-            .json_table
-            .as_ref()
-            .is_some_and(|function| expr_calls(&function.document, call))
+fn table_calls(table: &pintail_sql::BoundTable, call: &Calls) -> bool {
+    table.input.as_deref().is_some_and(|part| {
+        call.entered.borrow_mut().insert(std::ptr::from_ref(part)) && query_calls(part, call)
+    }) || table
+        .json_table
+        .as_ref()
+        .is_some_and(|function| expr_calls(&function.document, call))
 }
 
 /// [`query_calls`] of an expression, the bodies of its subqueries included.
-fn expr_calls(expression: &BoundExpr, call: Call) -> bool {
+fn expr_calls(expression: &BoundExpr, call: &Calls) -> bool {
     match &expression.kind {
         BoundExprKind::ScalarSubquery(query) | BoundExprKind::ExistsSubquery { query, .. } => {
             query_calls(query, call)
@@ -635,7 +650,7 @@ fn expr_calls(expression: &BoundExpr, call: Call) -> bool {
         // optimizer's own walk reads an aggregate or window slot under a
         // function as unknown, and `COALESCE(SUM(x), 0)` is not.
         BoundExprKind::Scalar { function, args } => {
-            call(*function) || args.iter().any(|part| expr_calls(part, call))
+            (call.wanted)(*function) || args.iter().any(|part| expr_calls(part, call))
         }
         BoundExprKind::Column(_)
         | BoundExprKind::GroupKey(_)

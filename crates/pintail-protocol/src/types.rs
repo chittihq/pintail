@@ -271,6 +271,8 @@ pub enum ErrorKind {
     /// concurrent queries so an operator reading the log is not sent
     /// hunting a connection limit that is not the cause.
     ErConCountError = 1040,
+    /// 3024: the statement ran past `max_execution_time`.
+    ErQueryTimeout = 3024,
     /// 1105: anything without a more specific code.
     ErUnknownError = 1105,
     /// 1052: an unqualified column name matches more than one input table.
@@ -403,6 +405,7 @@ impl ErrorKind {
             | Self::ErCantAggregate2Collations
             | Self::ErCantAggregateNCollations
             | Self::ErWrongValue
+            | Self::ErQueryTimeout
             | Self::ErRegexpIllegalArgument
             | Self::ErRegexpInvalidBackRef
             | Self::ErRegexpLookBehindLimit

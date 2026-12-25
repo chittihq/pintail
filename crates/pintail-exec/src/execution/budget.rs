@@ -42,6 +42,10 @@ pub enum MemoryScope {
     Query,
     /// The process-wide budget shared by every concurrent query.
     Server,
+    /// The query's own ceiling, reached while it was bound and planned.
+    Planning,
+    /// What all statements together may plan with.
+    PlanningTogether,
 }
 
 impl MemoryScope {
@@ -51,6 +55,8 @@ impl MemoryScope {
         match self {
             Self::Query => "query",
             Self::Server => "server",
+            Self::Planning => "planning",
+            Self::PlanningTogether => "server's planning",
         }
     }
 }
@@ -163,6 +169,24 @@ impl MemoryBudget {
                 limit: self.limit(),
                 scope: MemoryScope::Server,
             })
+    }
+
+    /// Takes `bytes` for planning, which leaves a quarter of the budget to
+    /// statements that run: one that plans is not refused by a full budget
+    /// alone, it would fill it.
+    pub(crate) fn reserve_for_planning(&self, bytes: usize) -> Result<(), ExecError> {
+        let limit = self.limit();
+        let most = limit - limit / 4;
+        let used = self.used();
+        if limit != 0 && used.saturating_add(bytes) > most {
+            return Err(ExecError::MemoryLimitExceeded {
+                used,
+                requested: bytes,
+                limit: most,
+                scope: MemoryScope::PlanningTogether,
+            });
+        }
+        self.reserve(bytes)
     }
 
     /// Returns `bytes` to the shared budget.

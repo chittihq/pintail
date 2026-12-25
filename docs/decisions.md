@@ -2188,3 +2188,41 @@ newer host needs a newer glibc than the bookworm base has), and the
 training needs no source server, so the build stays one self-contained
 step. Vector kernels keep their runtime dispatch (`PINTAIL_SIMD`), which
 is how the generic binary uses AVX2 and AVX-512 where they exist.
+
+### What planning takes is measured, not foreseen
+
+Binding and planning copy a table expression for every reader, an operand
+for every comparison made of it, and a query for every form it is rewritten
+to. The copies multiply where such things are inside each other, so a
+statement of a few hundred bytes could take gigabytes and end the server.
+Rules about a statement's shape were tried and dropped: each review found a
+shape they did not foresee, and they refused ordinary ones.
+
+The allocator counts for each thread what it hands out and takes back. The
+counts are read wherever a part of a statement is copied and at each step of
+binding, planning and parsing, which costs about a nanosecond. A statement is
+stopped when what it holds passes its own memory limit
+(`PINTAIL_QUERY_MEMORY_LIMIT_BYTES`), when planning would fill more than three
+quarters of the server's shared budget, when it has been given 256 times its
+limit in all, when its time is up, and when it is killed. Memory that another
+thread made and this one frees is not taken for room: what is held is counted
+from the least the thread has held since.
+
+- **`tikv-jemalloc-ctl` may be a normal dependency (owner decision,
+  2026-12-25).** It reads the counts through a safe interface; the
+  allocator itself was one already. With another allocator, as in a test
+  binary that does not set it, nothing is counted and nothing is stopped.
+- **A stop unwinds.** A copy cannot return an error, so the check unwinds to
+  the scope round the work, by the way that does not call the panic hook:
+  nothing is logged or reported. Any other panic goes on as before. What
+  binding changes outside itself is undone by guards, and a test stops a set
+  of statements at every check there is and runs others after each.
+- Memory answers 1105, as the limit does in a running statement, and time
+  3024, as in `MySQL`; before, time answered 1317, which is now only what a
+  statement answers that was killed or stopped to free memory. None of them
+  is a syntax error.
+- The parser reads some words twice, as an expression and as a name, and a
+  statement of such words inside each other doubles its work with each. It
+  is refused after two million operands and 256 for each token, which takes
+  one to two seconds. The time limit stops it sooner, but there may be none,
+  and a connection reads some statements before they run.

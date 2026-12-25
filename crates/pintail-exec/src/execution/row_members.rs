@@ -41,7 +41,6 @@ use pintail_types::{DataType, Value};
 
 use super::{Execution, ScanProvider, bound_query_has_outer_refs};
 use crate::collation::Collation;
-use crate::{LogicalPlanner, Optimizer, PhysicalPlanner};
 
 /// Member rows expanded into comparisons at most: every outer row compares
 /// with each of them.
@@ -137,11 +136,7 @@ fn materialize(
     collation: Collation,
 ) -> Option<Vec<Vec<Value>>> {
     let width = members.projection.len();
-    let physical = PhysicalPlanner::plan(
-        Optimizer::optimize(LogicalPlanner::plan(members.clone())),
-        collation,
-    )
-    .ok()?;
+    let physical = super::plan_subquery(members.clone(), memory_limit, collation).ok()?;
     if physical.output_fields().len() < width {
         return None;
     }

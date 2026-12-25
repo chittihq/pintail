@@ -194,6 +194,7 @@ fn branch(
     level: usize,
     source: Option<&str>,
 ) -> Result<Select, BindError> {
+    crate::planning::check();
     let mut branch = select.clone();
     branch.group_by = GroupByExpr::Expressions(groups[..level].to_vec(), Vec::new());
     for (index, item) in branch.projection.iter_mut().enumerate() {

@@ -361,6 +361,7 @@ impl LogicalPlanner {
     #[must_use]
     #[allow(clippy::too_many_lines)] // linear clause-to-operator assembly
     pub fn plan(query: BoundQuery) -> LogicalPlan {
+        pintail_sql::planning::check();
         let BoundQuery {
             from,
             tables: _,

@@ -1,9 +1,6 @@
 //! Query-owned external membership, installed after physical planning.
 
-use super::{
-    Collation, ExecError, Execution, LogicalPlanner, MemoryTracker, Optimizer, PhysicalPlanner,
-    ScanProvider, spill,
-};
+use super::{Collation, ExecError, Execution, MemoryTracker, ScanProvider, spill};
 use pintail_sql::{BoundQuery, MembershipError, MembershipLookup, PreparedMembership};
 use pintail_types::{DataType, Value};
 use std::{
@@ -559,7 +556,7 @@ pub(super) fn materialize_membership(
     value_type: Option<DataType>,
 ) -> Result<MaterializedMembership, ExecError> {
     super::DEPENDENT_SUBQUERY_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let plan = PhysicalPlanner::plan(Optimizer::optimize(LogicalPlanner::plan(query)), collation)?;
+    let plan = super::plan_subquery(query, limit, collation)?;
     if plan.output_fields().len() != 1 {
         return Err(ExecError::InvalidPhysicalPlan(
             "IN subquery must produce exactly one column",

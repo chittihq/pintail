@@ -37,6 +37,7 @@ fn lift_query(
     tables: &[BoundTable],
     next_id: &Cell<u64>,
 ) {
+    crate::planning::check();
     let mut replacements = Vec::new();
     let mut identities = Vec::new();
     let mut lifted = false;
@@ -297,6 +298,7 @@ fn rewrite_identities(
             }
         }
     }
+    crate::planning::check();
     let mut changed = false;
     query_expressions(query, &mut |expr| {
         changed |= rewrite(expr, identities, rewritten);

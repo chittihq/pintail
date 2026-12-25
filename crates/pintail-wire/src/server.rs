@@ -1562,16 +1562,23 @@ impl<F> StatementRun<F> {
                     }
                     // After rows went out the error follows them; before,
                     // it is the whole answer.
-                    Err(error) => match sink.as_ref() {
-                        Some(sink) if sink.streaming() => {
-                            sink.end(Err(&error));
-                            (None, Err(error))
+                    Err(error) => {
+                        let told = told(&error, interrupted.as_deref());
+                        match sink.as_ref() {
+                            Some(sink) if sink.streaming() => {
+                                sink.end(Err(&told));
+                                (None, Err(error))
+                            }
+                            _ => (Some(finish()(Err(told))), Err(error)),
                         }
-                        _ => (Some(finish()(Err(error.clone()))), Err(error)),
-                    },
+                    }
                 };
                 drop(sink.take());
-                let (mut listed, mut count) = statement_conditions(&rows, group_concat, division);
+                let raised = rows
+                    .as_ref()
+                    .map(|rows| *rows)
+                    .map_err(|error| told(error, interrupted.as_deref()));
+                let (mut listed, mut count) = statement_conditions(&raised, group_concat, division);
                 if rows.is_ok() {
                     count = count.saturating_add(conversion.1);
                     listed.extend(
@@ -4721,6 +4728,34 @@ fn is_expired(value: &str) -> bool {
     DateTime::parse_from_rfc3339(value).map_or(true, |expires| expires <= Utc::now())
 }
 
+/// `error` as the client is told it: a statement that ran out of time has a
+/// number of its own, and one that was stopped does not name a time limit.
+fn told(
+    error: &QueryError,
+    interrupted: Option<&crate::interruption::InterruptDiagnostics>,
+) -> QueryError {
+    use crate::interruption::InterruptCause;
+    let (QueryError::Interrupted, Some(interrupted)) = (error, interrupted) else {
+        return error.clone();
+    };
+    let (rejection, message) = match interrupted.cause {
+        InterruptCause::Timeout => (
+            SqlRejection::TimedOut,
+            "Query execution was interrupted, maximum statement execution time exceeded; raise \
+             max_execution_time to allow it more",
+        ),
+        InterruptCause::Cancelled => (SqlRejection::Killed, "Query execution was interrupted"),
+        InterruptCause::MemoryPressure => (
+            SqlRejection::Killed,
+            "Query execution was interrupted: the server ran short of memory",
+        ),
+    };
+    QueryError::Rejected {
+        rejection,
+        message: message.to_owned(),
+    }
+}
+
 fn error_kind(error: &QueryError) -> ErrorKind {
     match error {
         QueryError::DatabaseNotFound => ErrorKind::ErBadDbError,
@@ -4772,6 +4807,9 @@ fn error_kind(error: &QueryError) -> ErrorKind {
                 SpatialError::Unsupported => ErrorKind::ErNotSupportedYet,
             },
             SqlRejection::IncorrectValue => ErrorKind::ErWrongValue,
+            SqlRejection::PlanningMemory => ErrorKind::ErUnknownError,
+            SqlRejection::TimedOut => ErrorKind::ErQueryTimeout,
+            SqlRejection::Killed => ErrorKind::ErQueryInterrupted,
             SqlRejection::Regex(kind) => match kind {
                 RegexError::IllegalArgument => ErrorKind::ErRegexpIllegalArgument,
                 RegexError::InvalidBackReference => ErrorKind::ErRegexpInvalidBackRef,

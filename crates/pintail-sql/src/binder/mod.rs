@@ -355,6 +355,7 @@ impl<'catalog> Binder<'catalog> {
     }
 
     fn bind_query(&self, query: &Query, outer_ctes: &[BoundCte]) -> Result<BoundQuery, BindError> {
+        crate::planning::check();
         if query.fetch.is_some()
             || !query.locks.is_empty()
             || query.for_clause.is_some()
@@ -791,6 +792,7 @@ impl<'catalog> Binder<'catalog> {
 
     #[allow(clippy::too_many_lines)] // linear clause-binding sequence reads best unsplit
     fn bind_select(&self, select: &Select, ctes: &[BoundCte]) -> Result<BoundQuery, BindError> {
+        crate::planning::check();
         validate_select_shape(select)?;
 
         // An INNER join's ON and the WHERE clause filter the same rows, so a
@@ -4844,6 +4846,7 @@ fn bind_expr_inner(
     windows: &mut Option<&mut Vec<BoundWindow>>,
     subqueries: Option<&SubqueryResolver<'_>>,
 ) -> Result<BoundExpr, BindError> {
+    crate::planning::check();
     if let Some(value) = crate::system_variables::literal(expr) {
         return bind_literal(&value);
     }
@@ -9261,6 +9264,7 @@ fn selected_item<'a>(
     let table = tables.iter().find(|table| {
         table.table_id == column.table_id && table.relation_name == column.relation_name
     })?;
+    crate::planning::check();
     let query = table.input.as_deref()?;
     let selected = usize::try_from(column.column_id)
         .ok()
@@ -9367,6 +9371,7 @@ fn rollup_union(query: &BoundQuery) -> bool {
 }
 
 fn stored_column(column: &BoundColumn, tables: &[BoundTable]) -> bool {
+    crate::planning::check();
     if column.database_id != pintail_catalog::DatabaseId::new(u64::MAX) {
         return wide(Some(column.data_type));
     }

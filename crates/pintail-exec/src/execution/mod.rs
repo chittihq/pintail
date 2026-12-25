@@ -260,6 +260,22 @@ pub fn session_max_allowed_packet() -> usize {
     SESSION_MAX_ALLOWED_PACKET.get()
 }
 
+/// The cancellation handle of the statement this thread runs.
+pub(crate) fn thread_cancellation() -> Option<ExecutionCancellation> {
+    EXECUTION_CANCELLATION.with(|current| current.borrow().clone())
+}
+
+/// Plans a subquery while its statement runs, within `memory_limit`.
+fn plan_subquery(
+    query: BoundQuery,
+    memory_limit: usize,
+    collation: Collation,
+) -> Result<PhysicalPlan, ExecError> {
+    crate::plan_within(memory_limit, || {
+        PhysicalPlanner::plan(Optimizer::optimize(LogicalPlanner::plan(query)), collation)
+    })?
+}
+
 /// Runs synchronous query setup/execution with a cancellation handle that is
 /// captured by every [`MemoryTracker`] opened in the scope.
 pub fn with_execution_cancellation<T>(
@@ -4728,13 +4744,17 @@ fn substitute_outer_query(
     row: usize,
     columns: &[BoundColumn],
     key: &mut Vec<Value>,
+    memory: &MemoryTracker,
 ) -> Result<(), ExecError> {
     let outer = OuterRow {
         batch,
         row,
         columns,
     };
-    substitute_scoped_query(query, &outer, &mut Vec::new(), key)
+    // Every table expression the subquery reads is copied for every reader.
+    crate::plan_within(memory.limit, || {
+        substitute_scoped_query(query, &outer, &mut Vec::new(), key)
+    })?
 }
 
 fn substitute_outer_expr(
@@ -4979,6 +4999,7 @@ fn dependent_subquery_values_at(
         context.row,
         context.columns,
         &mut key,
+        context.memory,
     )?;
     if let Some(values) = memo.get(slot, &key) {
         return Ok(values);
@@ -5132,6 +5153,7 @@ pub(super) fn resolve_dependent_expr_subqueries(
                     context.row,
                     context.columns,
                     &mut key,
+                    context.memory,
                 )?;
                 resolved = Some(substituted);
             }
@@ -5680,8 +5702,7 @@ fn materialize_subquery_rows(
     any_width: bool,
 ) -> Result<Vec<Value>, ExecError> {
     DEPENDENT_SUBQUERY_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let logical = Optimizer::optimize(LogicalPlanner::plan(query));
-    let physical = PhysicalPlanner::plan(logical, collation)?;
+    let physical = plan_subquery(query, memory_limit, collation)?;
     let width = physical.output_fields().len();
     if width == 0 || (width != 1 && !any_width) {
         return Err(ExecError::InvalidPhysicalPlan(

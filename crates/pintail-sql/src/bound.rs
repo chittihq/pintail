@@ -392,7 +392,7 @@ pub struct BoundColumn {
 }
 
 /// A fully name-resolved and type-checked scalar expression.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct BoundExpr {
     /// Expression operation and operands.
     pub kind: BoundExprKind,
@@ -400,6 +400,19 @@ pub struct BoundExpr {
     pub data_type: Option<DataType>,
     /// Whether evaluating the expression can produce `NULL`.
     pub nullable: bool,
+}
+
+/// Every part of a bound statement holds expressions, so a copy of any of
+/// them is looked at here.
+impl Clone for BoundExpr {
+    fn clone(&self) -> Self {
+        crate::planning::check();
+        Self {
+            kind: self.kind.clone(),
+            data_type: self.data_type,
+            nullable: self.nullable,
+        }
+    }
 }
 
 /// Collects the collations one COMPARED expression contributes, applying the
@@ -2571,6 +2584,7 @@ impl BoundQuery {
     }
 
     fn any_column_unseen(&self, test: &dyn Fn(&BoundColumn) -> bool, seen: &Seen) -> bool {
+        crate::planning::check();
         let reads = |expr: &BoundExpr| expr.any_column_unseen(test, seen);
         let table_reads = |table: &BoundTable| {
             table.input.as_ref().is_some_and(|input| {

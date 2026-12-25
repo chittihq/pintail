@@ -22,6 +22,7 @@ pub fn explain_statement(
     statement: &Statement,
     catalog: &CatalogSnapshot,
     current_database: Option<&str>,
+    memory_limit: usize,
 ) -> Result<String, ExplainError> {
     let Statement::Explain {
         analyze: false,
@@ -36,13 +37,26 @@ pub fn explain_statement(
     else {
         return Err(ExplainError::Unsupported(statement.to_string()));
     };
-    let bound = Binder::new(catalog, current_database).bind(statement)?;
-    // The collation the binder resolved for this query travels with the plan
-    // from here on, so every operator compares text the same way.
-    let collation = Collation::from_mysql_name(bound.text_collation).unwrap_or_default();
-    let logical = Optimizer::optimize(LogicalPlanner::plan(bound));
-    let physical = PhysicalPlanner::plan(logical, collation)?;
+    let (physical, _) = plan_explained(statement, catalog, current_database, memory_limit)?;
     Ok(format_physical_plan(&physical))
+}
+
+/// The plan of the statement an `EXPLAIN` names, and the collation it
+/// compares text with.
+fn plan_explained(
+    statement: &Statement,
+    catalog: &CatalogSnapshot,
+    current_database: Option<&str>,
+    memory_limit: usize,
+) -> Result<(PhysicalPlan, Collation), ExplainError> {
+    crate::plan_within(memory_limit, || {
+        let bound = Binder::new(catalog, current_database).bind(statement)?;
+        // The collation the binder resolved for this query travels with the
+        // plan from here on, so every operator compares text the same way.
+        let collation = Collation::from_mysql_name(bound.text_collation).unwrap_or_default();
+        let logical = Optimizer::optimize(LogicalPlanner::plan(bound));
+        Ok((PhysicalPlanner::plan(logical, collation)?, collation))
+    })?
 }
 
 /// Executes an `EXPLAIN ANALYZE` query and includes actual storage-pruning
@@ -82,8 +96,9 @@ pub fn check_explain_analyze(
     statement: &Statement,
     catalog: &CatalogSnapshot,
     current_database: Option<&str>,
+    memory_limit: usize,
 ) -> Result<(), ExplainError> {
-    plan_analyzed(statement, catalog, current_database).map(|_| ())
+    plan_analyzed(statement, catalog, current_database, memory_limit).map(|_| ())
 }
 
 /// The plan an `EXPLAIN ANALYZE` runs, and the collation it compares text
@@ -92,6 +107,7 @@ fn plan_analyzed(
     statement: &Statement,
     catalog: &CatalogSnapshot,
     current_database: Option<&str>,
+    memory_limit: usize,
 ) -> Result<(PhysicalPlan, Collation), ExplainError> {
     let Statement::Explain {
         analyze: true,
@@ -106,12 +122,7 @@ fn plan_analyzed(
     else {
         return Err(ExplainError::Unsupported(statement.to_string()));
     };
-    let bound = Binder::new(catalog, current_database).bind(statement)?;
-    // The collation the binder resolved for this query travels with the plan
-    // from here on, so every operator compares text the same way.
-    let collation = Collation::from_mysql_name(bound.text_collation).unwrap_or_default();
-    let logical = Optimizer::optimize(LogicalPlanner::plan(bound));
-    Ok((PhysicalPlanner::plan(logical, collation)?, collation))
+    plan_explained(statement, catalog, current_database, memory_limit)
 }
 
 /// Executes `EXPLAIN ANALYZE` with an optional monotonic statement deadline.
@@ -128,7 +139,7 @@ pub fn explain_analyze_statement_with_deadline(
     memory_limit: usize,
     deadline: Option<Instant>,
 ) -> Result<String, ExplainError> {
-    let (physical, collation) = plan_analyzed(statement, catalog, current_database)?;
+    let (physical, collation) = plan_analyzed(statement, catalog, current_database, memory_limit)?;
     let mut execution = Execution::start_profiled(
         physical.clone(),
         provider,
@@ -496,7 +507,7 @@ mod tests {
                 .expect("parse");
 
         let explanation =
-            explain_statement(&statement, &catalog, Some("app")).expect("explanation");
+            explain_statement(&statement, &catalog, Some("app"), 256 << 20).expect("explanation");
         assert!(explanation.contains("Limit offset=0 count=5"));
         assert!(explanation.contains("Sort keys="));
         assert!(explanation.contains("top_k=Some(5)"));

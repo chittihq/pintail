@@ -35,7 +35,7 @@ rayon.workspace = true
 # The calibration measurement reads real allocation from the allocator the
 # server ships with (tests/memory_calibration.rs).
 tikv-jemallocator.workspace = true
-tikv-jemalloc-ctl.workspace = true
+tikv-jemalloc-ctl = { workspace = true, features = ["stats"] }
 
 [lints]
 workspace = true

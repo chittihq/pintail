@@ -85,9 +85,9 @@ use super::{
     DependentRow, ExecError, Execution, JoinKeyMode, KeyForm, MemoryTracker,
     dependent_subquery_memory_limit, substitute_outer_expr,
 };
+use crate::RecordBatch;
 use crate::collation::Collation;
 use crate::expression::{CompiledExpr, predicate_truth};
-use crate::{LogicalPlanner, Optimizer, PhysicalPlanner, RecordBatch};
 
 /// Inner rows one index holds at most. A table larger than this is read by
 /// the per-row path, whose key filter can prune what a full read cannot.
@@ -840,12 +840,8 @@ pub(super) fn build(plan: &IndexPlan, context: &DependentRow<'_>) -> Option<Subq
     }
     let (outer_keys, answer) = compile_for(plan, context)?;
     let modes = outer_keys.iter().map(|(_, mode)| *mode).collect::<Vec<_>>();
-    let physical = PhysicalPlanner::plan(
-        Optimizer::optimize(LogicalPlanner::plan(plan.materialize.clone())),
-        context.collation,
-    )
-    .ok()?;
     let limit = dependent_subquery_memory_limit(context.memory, context.batch).ok()?;
+    let physical = super::plan_subquery(plan.materialize.clone(), limit, context.collation).ok()?;
     let mut execution = Execution::start_with_deadline(
         physical,
         context.provider,
@@ -1008,12 +1004,8 @@ fn build_ordered(
     }
     let outer = CompiledExpr::compile(&ordered.outer, context.columns, context.collation).ok()?;
     let (outer_keys, answer) = compile_for(plan, context)?;
-    let physical = PhysicalPlanner::plan(
-        Optimizer::optimize(LogicalPlanner::plan(plan.materialize.clone())),
-        context.collation,
-    )
-    .ok()?;
     let limit = dependent_subquery_memory_limit(context.memory, context.batch).ok()?;
+    let physical = super::plan_subquery(plan.materialize.clone(), limit, context.collation).ok()?;
     let mut execution = Execution::start_with_deadline(
         physical,
         context.provider,
@@ -1132,12 +1124,8 @@ fn build_bound(
         return None;
     }
     let outer = CompiledExpr::compile(&bound.outer, context.columns, context.collation).ok()?;
-    let physical = PhysicalPlanner::plan(
-        Optimizer::optimize(LogicalPlanner::plan(plan.materialize.clone())),
-        context.collation,
-    )
-    .ok()?;
     let limit = dependent_subquery_memory_limit(context.memory, context.batch).ok()?;
+    let physical = super::plan_subquery(plan.materialize.clone(), limit, context.collation).ok()?;
     let mut execution = Execution::start_with_deadline(
         physical,
         context.provider,
