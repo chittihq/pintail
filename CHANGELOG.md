@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A long merge no longer holds up the replication of other tables.
+- Tables whose rows change after every flush are folded while changes keep
+  arriving.
+- A merge started by a flush no longer keeps the place of an earlier one.
+- Slow segment upgrades no longer add up under polling.
+
 ## [0.1.9] - 2026-12-25
 
 The full stable gate ran on it: the release candidate stages, the recovery
