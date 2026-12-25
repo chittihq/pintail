@@ -1402,6 +1402,37 @@ const goneBackAndUp = (ctx: Context) => pair(ctx, async (subject, primary, repli
   await subject.prove()
 })
 
+/** A table is copied for an account that may not ask where the log ends, while the stream stands before what the copy holds. The mark names transactions and no file. The earlier release reads it the same: rows of a table without a key are there once. */
+const goneBackWithAMark = (ctx: Context) => pair(ctx, async (subject, primary) => {
+  await statement(primary, "REVOKE REPLICATION CLIENT ON *.* FROM 'pintail'@'%'")
+  let open = () => {}
+  await ctx.stop()
+  subject.proxy.streamGate = new Promise<void>(resolve => { open = resolve })
+  const held = subject.proxy.heldStreams
+  try {
+    await ctx.start()
+    await until('a stream was asked for', async () => subject.proxy.heldStreams > held, 60_000)
+    await subject.sql("INSERT INTO k_notes VALUES(50,'before the copy'),(50,'before the copy'); UPDATE k_notes SET body='changed' WHERE n=1")
+    await subject.ask('/tables/k_notes/resync')
+    const mark = () => subject.meta(db => db.query("SELECT key,value FROM settings WHERE key LIKE 'cdc_snapshot_fence%k_notes'").all()) as { key: string; value: string }[]
+    await until('the copy', async () => (await subject.status()).tables.find(table => table.name === 'k_notes')?.state === 'streaming' && mark().length === 2, 60_000)
+    await ctx.stop()
+    const marks = mark()
+    ctx.check('server:the-mark-is-of-no-file', marks.some(({ value }) => value === ':0') && marks.some(({ value }) => /^:0\|.+:1-/.test(value)), JSON.stringify(marks))
+  } finally { subject.proxy.streamGate = undefined; open() }
+  await subject.sql("INSERT INTO k_notes VALUES(51,'after it')")
+  await ctx.goBack()
+  await statement(primary, "GRANT REPLICATION CLIENT ON *.* TO 'pintail'@'%'")
+  const wrong = await exact(subject, 'gone-back', 120_000)
+  await subject.sql("INSERT INTO k_notes VALUES(52,'written there')")
+  wrong.push(...await exact(subject, 'written-there'))
+  await ctx.upgrade()
+  await subject.sql("INSERT INTO k_notes VALUES(53,'up')")
+  wrong.push(...await exact(subject, 'up-again'))
+  ctx.check('server:what-the-copy-holds-is-there-once', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
 /** The same while polled, with two replicas behind the address, which the earlier release does not tell apart. */
 async function polledBackAndUp(ctx: Context) {
   const primary = new Source(), replicas = [954, 955].map(id => new Source(false, [`--server-id=${id}`]))
@@ -1661,6 +1692,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-other-mariadb', area: 'operator', long: true, promise, run: ctx => byPosition(ctx, 'mariadb:11.4') },
   ...!process.env.PINTAIL_RECOVERY_EARLIER ? [] : [
     { slug: 'server-back-and-up', area: 'operator' as const, long: true, promise, run: goneBackAndUp },
+    { slug: 'server-back-with-a-mark', area: 'operator' as const, long: true, promise, run: goneBackWithAMark },
     { slug: 'server-back-and-up-polled', area: 'operator' as const, long: true, promise, run: polledBackAndUp },
   ],
 ]
