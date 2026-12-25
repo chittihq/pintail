@@ -2248,7 +2248,14 @@ impl CompiledExpr {
                     args.get(index)
                         .map_or(0, |argument| argument.string_value_upper_bound(batch, row))
                 };
+                // Sized once: an argument that is a call has arguments of its
+                // own, and each time over would double with every level.
                 let first = bound(0);
+                let rest = || {
+                    args.iter()
+                        .skip(1)
+                        .map(|argument| argument.string_value_upper_bound(batch, row))
+                };
                 let text = match function {
                     ScalarFunction::UserVariableRead => {
                         let stored = match (variables, args.first()) {
@@ -2261,16 +2268,7 @@ impl CompiledExpr {
                     ScalarFunction::BitBytes(_) => 8,
                     ScalarFunction::EncodedCase { .. } | ScalarFunction::TextCharset(_, _) | ScalarFunction::RawText(_, _) | ScalarFunction::DecodeText(_) | ScalarFunction::CoerceText(_) | ScalarFunction::EncodeText(_) => first.saturating_mul(8),
                     ScalarFunction::PadTextBytes(_) => first.saturating_mul(2).saturating_add(4),
-                    ScalarFunction::Concat | ScalarFunction::ConcatWs => args
-                        .iter()
-                        .map(|argument| argument.string_value_upper_bound(batch, row))
-                        .fold(0_usize, usize::saturating_add),
-                    // Member text plus quotes/separators/braces per argument.
-                    ScalarFunction::JsonObject | ScalarFunction::JsonArray => args
-                        .iter()
-                        .map(|argument| argument.string_value_upper_bound(batch, row))
-                        .fold(0_usize, usize::saturating_add)
-                        .saturating_add(args.len().saturating_mul(8).saturating_add(2)),
+                    ScalarFunction::Concat | ScalarFunction::ConcatWs => rest().fold(first, usize::saturating_add),
                     ScalarFunction::Substring
                     | ScalarFunction::Trim
                     | ScalarFunction::Collate { .. }
@@ -2302,13 +2300,12 @@ impl CompiledExpr {
                     ScalarFunction::Cast(_) | ScalarFunction::DeclaredCast { .. } | ScalarFunction::NormalizeTimestampOffset | ScalarFunction::CalendarBound { .. } => first.max(128),
                     // Modification results hold the document plus every
                     // inserted value and separators; a merge holds both docs.
-                    ScalarFunction::JsonModify { .. }
+                    ScalarFunction::JsonObject
+                    | ScalarFunction::JsonArray
+                    | ScalarFunction::JsonModify { .. }
                     | ScalarFunction::JsonArrayModify { .. }
                     | ScalarFunction::JsonMergePreserve
-                    | ScalarFunction::JsonMergePatch => args
-                        .iter()
-                        .map(|argument| argument.string_value_upper_bound(batch, row))
-                        .fold(0_usize, usize::saturating_add)
+                    | ScalarFunction::JsonMergePatch => rest().fold(first, usize::saturating_add)
                         .saturating_add(args.len().saturating_mul(8).saturating_add(2)),
                     ScalarFunction::JsonQuote => first.saturating_mul(2).saturating_add(2),
                     ScalarFunction::JsonColumnValue { .. } => first.max(24),
@@ -2333,11 +2330,7 @@ impl CompiledExpr {
                         first.saturating_add(first.saturating_add(1).saturating_mul(bound(2)))
                     }
                     ScalarFunction::If => bound(1).max(bound(2)),
-                    ScalarFunction::Coalesce | ScalarFunction::Elt => args
-                        .iter()
-                        .map(|argument| argument.string_value_upper_bound(batch, row))
-                        .max()
-                        .unwrap_or(0),
+                    ScalarFunction::Coalesce | ScalarFunction::Elt => rest().fold(first, usize::max),
                     ScalarFunction::Now
                     | ScalarFunction::CurrentDate
                     | ScalarFunction::Date
