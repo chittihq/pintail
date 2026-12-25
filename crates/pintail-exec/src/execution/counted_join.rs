@@ -1460,7 +1460,11 @@ fn attempt(
         if let Some(batches) = kept.batches.take() {
             kept.bytes = 0;
             let left = match ahead {
-                Some(ahead) => ahead.into_operator(),
+                Some(ahead) => {
+                    // Its rows are in hand; the scan they came from goes.
+                    left.release_reservations(memory);
+                    ahead.into_operator()
+                }
                 None => left,
             };
             let right = PullOperator::Replayed {

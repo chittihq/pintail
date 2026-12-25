@@ -6041,9 +6041,17 @@ impl PullOperator {
                     input.release_reservations(memory);
                 }
             }
-            Self::Sort { input, state, .. } => {
+            Self::Sort {
+                input,
+                state,
+                fallback,
+                ..
+            } => {
                 if let Some(state) = state {
                     state.release(memory);
+                }
+                if let Some(narrowed) = fallback {
+                    narrowed.unnarrowed.release_reservations(memory);
                 }
                 input.release_reservations(memory);
             }
@@ -7041,6 +7049,8 @@ impl PullOperator {
                         memory,
                         *collation,
                     )?);
+                    left.release_reservations(memory);
+                    right.release_reservations(memory);
                 }
                 state
                     .as_mut()
@@ -7140,19 +7150,20 @@ impl PullOperator {
                     // index's bound but not toward the answer, and rows from
                     // outside the bound can still arrive: unless the `k`-th
                     // row lies within it, the narrowed read proves nothing.
-                    if let Some(mut narrowed) = fallback.take()
-                        && top_k.is_some_and(|k| !narrowed.proves(&sorted, k))
-                    {
-                        sorted.release(memory);
-                        drop(sorted);
-                        sorted = build_sort(
-                            &mut narrowed.unnarrowed,
-                            keys,
-                            *top_k,
-                            trim_to,
-                            memory,
-                            *collation,
-                        )?;
+                    if let Some(mut narrowed) = fallback.take() {
+                        if top_k.is_some_and(|k| !narrowed.proves(&sorted, k)) {
+                            sorted.release(memory);
+                            drop(sorted);
+                            sorted = build_sort(
+                                &mut narrowed.unnarrowed,
+                                keys,
+                                *top_k,
+                                trim_to,
+                                memory,
+                                *collation,
+                            )?;
+                        }
+                        narrowed.unnarrowed.release_reservations(memory);
                     }
                     *state = Some(sorted);
                 }
@@ -7361,6 +7372,7 @@ fn precompute_dependent_aggregate_arguments(
         }
     }
     record_dependent_memo(memo.finish(memory));
+    input.release_reservations(memory);
     let mut output_columns = columns;
     for (offset, expression) in dependent.into_iter().enumerate() {
         let column = dependent_argument_column(offset, expression);
@@ -7981,6 +7993,8 @@ fn build_node_nested_loop_join(
         memory,
         collation,
     )?;
+    left.release_reservations(memory);
+    right.release_reservations(memory);
     Ok((
         PullOperator::Sort {
             input: Box::new(PullOperator::Empty),
@@ -8045,6 +8059,7 @@ fn build_node_filter(
             }
         }
         record_dependent_memo(memo.finish(memory));
+        input.release_reservations(memory);
         return Ok((
             PullOperator::Rows {
                 rows,
@@ -8255,6 +8270,7 @@ fn build_node_project(
             }
         }
         record_dependent_memo(memo.finish(memory));
+        input.release_reservations(memory);
         return Ok((
             PullOperator::Rows {
                 rows,

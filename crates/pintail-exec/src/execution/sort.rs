@@ -425,7 +425,9 @@ pub(super) fn build_distinct(
             collation: uniform.unwrap_or(collation),
             key_collations,
         };
-        build_sort(&mut grouped, &keys, None, None, memory, collation)?
+        let sorted = build_sort(&mut grouped, &keys, None, None, memory, collation)?;
+        grouped.release_reservations(memory);
+        sorted
     } else {
         build_sort(input, &keys, None, None, memory, collation)?
     };
