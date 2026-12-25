@@ -1060,6 +1060,7 @@ async fn run_cdc_inner(
                 source = from;
                 end_at_open = end;
                 position.sent_by.clone_from(&server.name);
+                position.asked_at = begun.asked_at;
                 position.heads.clear();
                 stream_server = server.name;
                 stream_server_id = server.id;
@@ -5798,6 +5799,8 @@ struct Begun {
     /// Nothing is read from it, and everything copied, unless the file it opens
     /// tells of another history.
     copy: Option<place::Copy>,
+    /// What the server's clock showed before it was asked for its log.
+    asked_at: Option<u32>,
 }
 
 impl Begun {
@@ -5813,18 +5816,18 @@ impl Begun {
         Ok(begins)
     }
 
-    /// Whether the file it begins in, `begins`, has the name of that of
-    /// `place` and is another one.
-    async fn opens_another(&mut self, begins: &str, place: &LogPlace) -> bool {
-        if begins != place.file {
-            return false;
-        }
+    /// How the file began that it begins in. `None` where it fails before it
+    /// says so.
+    async fn began(&mut self) -> Option<(u32, u32)> {
         let next = self.stream.next().await;
-        let another = matches!(&next, Some(Ok(event))
-            if event.header().event_type_raw() == FORMAT_DESCRIPTION_EVENT
-                && place::is_another(place, event));
+        let began = match &next {
+            Some(Ok(event)) if event.header().event_type_raw() == FORMAT_DESCRIPTION_EVENT => {
+                place::dated_by(event)
+            }
+            _ => None,
+        };
         self.first.push_back(next);
-        another
+        began
     }
 }
 
@@ -5913,6 +5916,13 @@ async fn open_stream(
     } else {
         None
     };
+    let asked_at = if by_name {
+        connection
+            .query_first::<u32, _>("SELECT UNIX_TIMESTAMP()")
+            .await?
+    } else {
+        None
+    };
     let mut begun = Begun {
         stream: dump(connection, position.request(server_id, blocking)?).await?,
         first: ReadAlready::new(),
@@ -5920,6 +5930,7 @@ async fn open_stream(
         // The mode is ON by now, so it was before this file ends.
         owed_until: end.as_ref().filter(|_| owes).map(|end| end.file.clone()),
         copy: None,
+        asked_at,
     };
     if let Some(stand) = stand {
         // Nothing follows from a stream that fails before it begins.
@@ -5956,9 +5967,18 @@ async fn from_the_place(
     begins: &str,
 ) -> Result<Begun, CdcError> {
     let mut step = stand.begins(begins);
+    // Of the file it begins in, where that has the name of the place's.
+    let mut dated = None;
     if let (place::Step::Look, Some(place)) = (&step, stand.place()) {
-        let look = place::look(source, server, place).await?;
-        step = stand.seen(&look, begins);
+        if place.file == begins {
+            dated = begun.began().await;
+        }
+        step = if let Some(told) = stand.told_by_its_file(begins, dated) {
+            told
+        } else {
+            let look = place::look(source, server, place).await?;
+            stand.seen(&look, begins)
+        };
     }
     let place = match (step, stand.place()) {
         (place::Step::Copy(copy), _) => {
@@ -5970,7 +5990,7 @@ async fn from_the_place(
                 .request(server_id, blocking)?
                 .with_filename(place.file.as_bytes())
                 .with_pos(place.position);
-            let owed_until = begun.owed_until;
+            let (owed_until, asked_at) = (begun.owed_until, begun.asked_at);
             drop(begun.stream);
             // Behind an address with several servers, to the same one.
             let connection = pintail_probe::connect(source.again().pool()).await?;
@@ -5980,10 +6000,12 @@ async fn from_the_place(
                 at_the_place: true,
                 owed_until,
                 copy: None,
+                asked_at,
             };
             if begun.begins_in().await?.is_none() {
                 return Ok(begun);
             }
+            dated = begun.began().await;
             place
         }
         (_, Some(place)) if place.file == begins => place,
@@ -5991,7 +6013,7 @@ async fn from_the_place(
         _ => return Ok(begun),
     };
     // It was looked at on another connection, a moment ago.
-    if stand.is_recorded() && begun.opens_another(&place.file, place).await {
+    if stand.is_recorded() && place::is_another(place, dated) {
         begun.copy = Some(place::Copy {
             why: format!("the log was started over while {} was opened", place.file),
             started_over: true,
@@ -7842,7 +7864,8 @@ fn place_mark(
     ))
 }
 
-/// Moves the place, with nothing else, to the file the stream has come to.
+/// Moves the place, with nothing else, to the file the stream has come to, or
+/// says of it that no other file can pass for that one.
 /// Everything before is stored, and no transaction is open.
 fn follow_the_log(
     metadata: &mut MetaStore,
@@ -7856,6 +7879,7 @@ fn follow_the_log(
         || !at_rest
         || replaying
         || position.is_in_the_file_of(durable.place.as_ref())
+            && !position.outlives(durable.place.as_ref())
     {
         return Ok(());
     }
@@ -8394,6 +8418,8 @@ struct StreamPosition {
     without_effect: Option<MysqlGtidSet>,
     /// The server that sends the stream, in whose log `file` is.
     sent_by: Option<String>,
+    /// What its clock showed before it was asked for that.
+    asked_at: Option<u32>,
     /// How the files began that the stream has opened, the last ones.
     heads: Vec<lineage::LogHead>,
 }
@@ -8443,6 +8469,7 @@ impl StreamPosition {
                 touched: false,
                 without_effect: None,
                 sent_by: None,
+                asked_at: None,
                 heads: Vec::new(),
             }),
             "gtid" | "filepos" => Ok(Self {
@@ -8467,6 +8494,7 @@ impl StreamPosition {
                 touched: false,
                 without_effect: None,
                 sent_by: None,
+                asked_at: None,
                 heads: Vec::new(),
             }),
             "polling" => Err(CdcError::InvalidCheckpoint(
@@ -8624,6 +8652,7 @@ impl StreamPosition {
             file: file.to_owned(),
             position: pos,
             begun: place::begun(head),
+            outlived: head.tells() && self.asked_at.is_some_and(|now| now > head.begun),
         })
     }
 
@@ -8635,6 +8664,13 @@ impl StreamPosition {
                 (here.server, here.file, here.begun)
                     == (place.server.clone(), place.file.clone(), place.begun)
             })
+    }
+
+    /// Whether the file is known by now for one that no other can pass for,
+    /// which `place` does not say yet.
+    fn outlives(&self, place: Option<&LogPlace>) -> bool {
+        let here = self.place_at(&self.file, 0);
+        here.is_some_and(|here| here.outlived) && place.is_some_and(|place| !place.outlived)
     }
 
     /// What a checkpoint at this position records about its source, `floor`

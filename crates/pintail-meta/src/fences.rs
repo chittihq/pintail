@@ -141,6 +141,9 @@ pub struct LogPlace {
     pub position: u64,
     /// When the file was begun. `None` of a server that does not date it.
     pub begun: Option<FileBegun>,
+    /// Whether the file was read in a later second of the server's clock than
+    /// the one it was begun in. No other of its name can say it began then.
+    pub outlived: bool,
 }
 
 impl LogPlace {
@@ -154,7 +157,9 @@ impl LogPlace {
     #[must_use]
     pub fn encoded(&self) -> String {
         let begun = match self.begun {
-            Some(FileBegun::At(time, by)) => format!("{time} {by}"),
+            Some(FileBegun::At(time, by)) => {
+                format!("{time}{} {by}", if self.outlived { "+" } else { "" })
+            }
             Some(FileBegun::Until(time)) => format!("<={time} 0"),
             None => "0 0".to_owned(),
         };
@@ -166,6 +171,10 @@ impl LogPlace {
         let server = parts.next()?.to_owned();
         let position = parts.next()?.parse().ok()?;
         let time = parts.next()?;
+        let (time, outlived) = match time.strip_suffix('+') {
+            Some(time) => (time, true),
+            None => (time, false),
+        };
         let by = parts.next()?.parse::<u32>().ok()?;
         let begun = match time.strip_prefix("<=") {
             Some(time) => Some(FileBegun::Until(time.parse().ok()?)),
@@ -177,6 +186,7 @@ impl LogPlace {
             server,
             position,
             begun,
+            outlived,
             file: parts.next().filter(|file| !file.is_empty())?.to_owned(),
         })
     }

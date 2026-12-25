@@ -108,6 +108,7 @@ impl Stand {
                     file: file.to_owned(),
                     position: 4,
                     begun: begun(&head),
+                    outlived: false,
                 }),
         };
         Ok(Self {
@@ -170,6 +171,27 @@ impl Stand {
             Some(place) if is_before(place, begins) => Step::Look,
             _ => Step::AsBegun,
         }
+    }
+
+    /// The server begins in the file `begins`, which says that it `began` then.
+    /// That is enough where the place is in the file of that name, and no other
+    /// one can say the same: it is this one or it is not, and all of it is read.
+    /// `None` where the place has to be looked at.
+    pub(crate) fn told_by_its_file(&self, begins: &str, began: Option<(u32, u32)>) -> Option<Step> {
+        let place = self.place.as_ref();
+        let place = place.filter(|place| self.recorded && place.file == begins)?;
+        let alone = match place.begun? {
+            FileBegun::At(..) => place.outlived,
+            FileBegun::Until(then) => began?.0 < then,
+        };
+        if begins_as(place, began)? {
+            return alone.then_some(Step::AsBegun);
+        }
+        let look = Look::File {
+            begun: began,
+            readable: true,
+        };
+        Some(self.seen(&look, begins))
     }
 
     /// The server begins in the file `begins`, and has this at the place.
@@ -250,12 +272,16 @@ pub(crate) fn begins_in(event: &Event) -> Result<Option<String>, CdcError> {
     })
 }
 
-/// Whether a stream has opened another file than that of `place`, by the event
-/// that opens it: the log was started over since it was looked at.
-pub(crate) fn is_another(place: &LogPlace, event: &Event) -> bool {
+/// How the file began that a stream has opened, by the event that opens it.
+pub(crate) fn dated_by(event: &Event) -> Option<(u32, u32)> {
     let header = event.header();
-    let begun = (header.timestamp() != 0).then(|| (header.timestamp(), header.server_id()));
-    begins_as(place, begun) == Some(false)
+    (header.timestamp() != 0).then(|| (header.timestamp(), header.server_id()))
+}
+
+/// Whether a file that began then is another one than that of `place`: the log
+/// was started over since it was looked at.
+pub(crate) fn is_another(place: &LogPlace, began: Option<(u32, u32)>) -> bool {
+    begins_as(place, began) == Some(false)
 }
 
 /// Looks at what the server has at `place`.
@@ -341,6 +367,7 @@ mod tests {
                 file: "bin.000005".to_owned(),
                 position: 900,
                 begun,
+                outlived: false,
             }),
             recorded: begun.is_some(),
             owed: owed.collect(),
@@ -371,6 +398,26 @@ mod tests {
             for begins in ["bin.000005", "bin.000002"] {
                 assert_eq!(stand.seen(&file(70, true), begins), Step::AsBegun);
             }
+        }
+    }
+
+    #[test]
+    fn a_file_that_no_other_can_pass_for_is_not_looked_at() {
+        let file = "bin.000005";
+        for (begun, outlived, told) in [
+            (FileBegun::At(70, 1), true, true),
+            (FileBegun::At(70, 1), false, false),
+            (FileBegun::Until(71), false, true),
+            (FileBegun::Until(70), false, false),
+        ] {
+            let mut stand = stand(Some(begun), &[]);
+            stand.place.as_mut().expect("a place").outlived = outlived;
+            let same = stand.told_by_its_file(file, Some((70, 1)));
+            assert_eq!(same, told.then_some(Step::AsBegun), "{begun:?}");
+            let another = stand.told_by_its_file(file, Some((72, 1)));
+            assert!(matches!(another, Some(Step::Copy(copy)) if copy.started_over));
+            assert_eq!(stand.told_by_its_file(file, None), None);
+            assert_eq!(stand.told_by_its_file("bin.000006", Some((70, 1))), None);
         }
     }
 

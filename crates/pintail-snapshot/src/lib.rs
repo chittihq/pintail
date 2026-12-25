@@ -2323,6 +2323,7 @@ async fn marks_of(
             file,
             position,
             begun: now.map(FileBegun::Until),
+            outlived: false,
         };
         marks.push((SourceMark::Place, Some(place.encoded())));
     }

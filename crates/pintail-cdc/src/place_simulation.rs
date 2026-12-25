@@ -215,6 +215,8 @@ struct Simulation {
     /// Rows that nothing can tell the mirror of.
     excused: BTreeSet<u32>,
     copies: usize,
+    /// How often the file a stream began in told enough of the place.
+    spared: usize,
 }
 
 impl Simulation {
@@ -268,6 +270,7 @@ impl Simulation {
             asked: None,
             excused: BTreeSet::new(),
             copies: 0,
+            spared: 0,
         };
         for id in [1, 0] {
             simulation.begin_file(id, "bin", numbers[id]);
@@ -583,6 +586,7 @@ impl Simulation {
             file: server.last().name(),
             position: server.last().end(),
             begun: Some(FileBegun::Until(self.clock)),
+            outlived: false,
         };
         let (is, executed) = (server.last().is, set(&server.executed).to_string());
         let kept = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
@@ -802,15 +806,7 @@ impl Simulation {
         let begins = files[first].name();
         let mut step = stand.begins(&begins);
         if step == Step::Look {
-            let place = stand.place().expect("a place");
-            let look = self.servers[id]
-                .file(&place.file)
-                .map_or(Look::NoFile, |file| Look::File {
-                    begun: Some((file.begun, u32::try_from(id).expect("small"))),
-                    readable: file.can_be_read_from(place.position),
-                });
-            step = stand.seen(&look, &begins);
-            self.tell(|| format!("stands at {place:?}, sees {look:?}: {step:?}"));
+            step = self.look_at_the_place(&stand, &files[first]);
         }
         let (first, from) = match &step {
             Step::Copy(Copy { why, started_over }) => {
@@ -853,6 +849,27 @@ impl Simulation {
         })
     }
 
+    /// What follows from the place, where a stream begins in `first`.
+    fn look_at_the_place(&mut self, stand: &Stand, first: &File) -> Step {
+        let id = self.led_to;
+        let begins = first.name();
+        let number = u32::try_from(id).expect("small");
+        if let Some(told) = stand.told_by_its_file(&begins, Some((first.begun, number))) {
+            self.spared += 1;
+            self.tell(|| format!("{begins} tells: {told:?}"));
+            return told;
+        }
+        let place = stand.place().expect("a place");
+        let there = self.servers[id].file(&place.file);
+        let look = there.map_or(Look::NoFile, |file| Look::File {
+            begun: Some((file.begun, number)),
+            readable: file.can_be_read_from(place.position),
+        });
+        let step = stand.seen(&look, &begins);
+        self.tell(|| format!("stands at {place:?}, sees {look:?}: {step:?}"));
+        step
+    }
+
     /// Reads the log from `from` in the file `first`.
     fn read(
         &mut self,
@@ -865,6 +882,7 @@ impl Simulation {
     ) -> Result<bool, Ended> {
         let id = self.led_to;
         position.sent_by = Some(SERVERS[id].to_owned());
+        position.asked_at = Some(self.clock);
         let mut durable = DurablePoint {
             file: position.file.clone(),
             pos: position.pos,
@@ -1033,7 +1051,7 @@ impl Simulation {
         }
     }
 
-    fn run(&mut self, steps: usize) -> usize {
+    fn run(&mut self, steps: usize) -> (usize, usize) {
         self.cycle();
         for step in 1..=steps {
             self.step = step;
@@ -1061,7 +1079,7 @@ impl Simulation {
         }
         self.cycle();
         self.cycle();
-        self.copies
+        (self.copies, self.spared)
     }
 }
 
@@ -1079,8 +1097,8 @@ fn no_row_without_a_name_is_missed_and_nothing_is_copied_twice() {
         return;
     }
     let base = number("PINTAIL_PLACE_SIM_SEED_BASE", 1);
-    let copies = (base..base + number("PINTAIL_PLACE_SIM_SEEDS", 60))
+    let (copies, spared) = (base..base + number("PINTAIL_PLACE_SIM_SEEDS", 60))
         .map(|seed| Simulation::new(seed, false).run(steps))
-        .sum::<usize>();
-    println!("{copies} copies");
+        .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+    println!("{spared} looks spared, {copies} copies");
 }
