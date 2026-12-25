@@ -259,6 +259,7 @@ fn tokenize_mysql(
             expanded[index].span.end.column -= 1;
         }
     }
+    quote_qualified_names(&mut expanded);
     Ok(expanded)
 }
 
@@ -287,10 +288,10 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParseError> {
     refuse_deep_nesting(&tokens)?;
     combine_prefixed_strings(&mut tokens, dialect.1);
     read_bit_literals(&mut tokens);
-    read_qualified_names(&mut tokens);
     interval::rewrite(&mut tokens);
     call_forms::rewrite(&mut tokens)?;
     join_groups::rewrite(&mut tokens);
+    unquote_qualified_names(&mut tokens);
     let _attempts = Attempts::allow(tokens.len());
     let parsed = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
@@ -413,35 +414,42 @@ impl Drop for Attempts {
     }
 }
 
-/// A word after a period is a name, whatever it means elsewhere: `t.case`
-/// is a column. The grammar looks for an expression there first, one that
-/// begins with `CASE`, so the word is made an ordinary one. A function that
-/// is called with its schema keeps its meaning.
-fn read_qualified_names(tokens: &mut [sqlparser::tokenizer::TokenWithSpan]) {
+/// The quotes of a word that is a name for following a period. No text has
+/// them, so they can be taken off again.
+const QUALIFIED: char = '.';
+
+/// A word that directly follows a period is a name, whatever it means
+/// elsewhere: `t.case` and `t.from` are columns. It is put in quotes, so
+/// that no pass over the tokens takes it for a keyword. After a space or a
+/// comment it keeps its meaning, as it does in `MySQL`.
+///
+/// The part after `@@global.` is no column's name and is left alone.
+fn quote_qualified_names(tokens: &mut [sqlparser::tokenizer::TokenWithSpan]) {
     use sqlparser::{keywords::Keyword, tokenizer::Token};
-    let mut at = 0;
-    let mut qualified = false;
-    while at < tokens.len() {
-        let mut next = at + 1;
-        match &tokens[at].token {
-            Token::Whitespace(_) => {}
-            Token::Word(_) if qualified => {
-                while matches!(tokens.get(next), Some(token) if matches!(token.token, Token::Whitespace(_)))
-                {
-                    next += 1;
-                }
-                let called =
-                    matches!(tokens.get(next), Some(token) if token.token == Token::LParen);
-                if let Token::Word(word) = &mut tokens[at].token
-                    && !called
-                {
-                    word.keyword = Keyword::NoKeyword;
-                }
-                qualified = false;
-            }
-            token => qualified = *token == Token::Period,
+    for at in 1..tokens.len() {
+        let (before, rest) = tokens.split_at_mut(at);
+        if let Token::Word(word) = &mut rest[0].token
+            && word.quote_style.is_none()
+            && before[at - 1].token == Token::Period
+            && !matches!(before.get(at.wrapping_sub(2)), Some(token)
+                if matches!(&token.token, Token::Word(scope) if scope.value.starts_with("@@")))
+        {
+            word.quote_style = Some(QUALIFIED);
+            word.keyword = Keyword::NoKeyword;
         }
-        at = next;
+    }
+}
+
+/// Takes the quotes of [`quote_qualified_names`] off before the grammar
+/// reads the tokens. It knows a name by the word having no keyword, and a
+/// message shows the name as it was written.
+fn unquote_qualified_names(tokens: &mut [sqlparser::tokenizer::TokenWithSpan]) {
+    for token in tokens {
+        if let sqlparser::tokenizer::Token::Word(word) = &mut token.token
+            && word.quote_style == Some(QUALIFIED)
+        {
+            word.quote_style = None;
+        }
     }
 }
 
@@ -675,8 +683,10 @@ fn rebalance_integer_divide(expr: &mut sqlparser::ast::Expr) {
 /// read more clearly written as SQL than assembled node by node.
 pub(crate) fn parse_expression(sql: &str) -> Result<sqlparser::ast::Expr, ParseError> {
     let dialect = PintailDialect(MySqlDialect {}, session_parse_mode());
+    let mut tokens = tokenize_mysql(sql, &dialect)?;
+    unquote_qualified_names(&mut tokens);
     Parser::new(&dialect)
-        .with_tokens_with_locations(tokenize_mysql(sql, &dialect)?)
+        .with_tokens_with_locations(tokens)
         .parse_expr()
         .map_err(ParseError::from)
 }
@@ -712,7 +722,7 @@ mod tests {
         ] {
             let started = std::time::Instant::now();
             let names = vec![format!("t.{word}"); 200].join(" + ");
-            let sql = format!("SELECT {names}, t . {word} AS a FROM t WHERE t.{word} IS NOT NULL");
+            let sql = format!("SELECT {names} FROM t WHERE t.{word} IS NOT NULL");
             let read = parse_statement(&sql).unwrap_or_else(|error| panic!("{word}: {error}"));
             assert!(
                 read.to_string()
@@ -727,6 +737,38 @@ mod tests {
         // After a table's name the words mean what they do.
         assert!(parse_statement("SELECT t.a IS NULL, t.a DIV 2, t.a IN (1) FROM t").is_ok());
         assert!(parse_statement("SELECT app.date(1), t.* FROM app.t").is_ok());
+    }
+
+    /// Every pass over the tokens takes such a word for a name, so a
+    /// statement reads the same as with a word that means nothing.
+    #[test]
+    fn no_pass_takes_a_word_after_a_period_for_a_keyword() {
+        // `END-EXEC` is two words and a sign.
+        let words = sqlparser::keywords::ALL_KEYWORDS
+            .iter()
+            .copied()
+            .filter(|word| !word.contains('-'))
+            .chain(["DAY_HOUR", "WEIGHT_STRING", "MID", "0b01", "YEAR_MONTH"]);
+        for word in words {
+            for sql in [
+                "SELECT t.{}, t.n, (t.a + 1) * 2, (t.a, t.n) = (1, 2) FROM t",
+                "SELECT a.id FROM a JOIN t ON t.{} = a.id LEFT JOIN (b, c) ON b.x = c.x",
+                "SELECT a.id FROM a JOIN t ON t.{} = a.id LEFT JOIN b LEFT JOIN c ON c.x = b.x ON b.x = a.id",
+                "SELECT t.{} DIV 2, t.{} || t.n, INTERVAL(t.{}, 1, 2) FROM t",
+                "SELECT d + INTERVAL t.{} DAY, DATE_ADD(d, INTERVAL t.{} DAY_HOUR) FROM t WHERE t.{} IN (1, 2)",
+                "SELECT MID(t.b, t.{}, 1), CAST(t.{} AS CHAR), TRIM(t.{} FROM t.b) FROM app.{} t",
+                "SELECT /*! t.{}, */ (t.a + 1) * 2 FROM t ORDER BY t.{}, (t.a + 1) * 2 LIMIT 1",
+            ] {
+                let read = |word: &str| {
+                    parse_statement(&sql.replace("{}", word)).map(|read| read.to_string())
+                };
+                let plain = read("plain_name").unwrap_or_else(|error| panic!("{sql}: {error}"));
+                for word in [word.to_owned(), word.to_ascii_lowercase()] {
+                    let expected = plain.replace("plain_name", &word);
+                    assert_eq!(read(&word), Ok(expected), "{word}: {sql}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -12595,7 +12595,14 @@ enum SourceClause {
 }
 
 impl SourceClause {
-    fn opens(self, word: &str) -> bool {
+    /// Whether `word` is a keyword before the clause's first item. In quotes
+    /// it is a name.
+    fn opens(self, word: &sqlparser::tokenizer::Word) -> bool {
+        let keyword = word.value.to_ascii_uppercase();
+        word.quote_style.is_none() && self.opening_word(&keyword)
+    }
+
+    fn opening_word(self, word: &str) -> bool {
         match self {
             Self::Projection => matches!(
                 word,
@@ -12615,7 +12622,13 @@ impl SourceClause {
         }
     }
 
-    fn closes(self, word: &str) -> bool {
+    /// Whether `word` is a keyword behind the clause's last item.
+    fn closes(self, word: &sqlparser::tokenizer::Word) -> bool {
+        let keyword = word.value.to_ascii_uppercase();
+        word.quote_style.is_none() && self.closing_word(&keyword)
+    }
+
+    fn closing_word(self, word: &str) -> bool {
         let shared = matches!(
             word,
             "FROM"
@@ -12768,7 +12781,8 @@ fn source_text(sql: &str, expr: &Expr, clause: SourceClause) -> Option<String> {
     })?;
     // A scalar subquery's span may begin at its SELECT; the item begins at
     // the parenthesis before it.
-    if matches!(&tokens[at].token, Token::Word(word) if word.value.eq_ignore_ascii_case("SELECT"))
+    if matches!(&tokens[at].token, Token::Word(word)
+        if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("SELECT"))
         && let Some(paren) = tokens[..at]
             .iter()
             .rposition(|token| !matches!(token.token, Token::Whitespace(_)))
@@ -12797,7 +12811,7 @@ fn source_text(sql: &str, expr: &Expr, clause: SourceClause) -> Option<String> {
                 }
             }
             Token::Comma if skipped == 0 => separators.push((index, exited)),
-            Token::Word(word) if skipped == 0 && clause.opens(&word.value.to_ascii_uppercase()) => {
+            Token::Word(word) if skipped == 0 && clause.opens(word) => {
                 opener = Some(index);
                 item_depth = Some(exited);
                 break;
@@ -12840,9 +12854,7 @@ fn source_text(sql: &str, expr: &Expr, clause: SourceClause) -> Option<String> {
                 }
             }
             Token::Comma => skipped == 0 && closed == depth,
-            Token::Word(word) => {
-                skipped == 0 && closed == depth && clause.closes(&word.value.to_ascii_uppercase())
-            }
+            Token::Word(word) => skipped == 0 && closed == depth && clause.closes(word),
             Token::EOF | Token::SemiColon => true,
             _ => false,
         };

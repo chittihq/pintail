@@ -271,7 +271,11 @@ fn fold_literals(tokens: &mut [TokenWithSpan]) {
             Token::SingleQuotedString(value)
             | Token::DoubleQuotedString(value)
             | Token::Number(value, _) => unit.quantity(value),
-            Token::Word(word) if word.value.eq_ignore_ascii_case("NULL") => None,
+            Token::Word(word)
+                if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("NULL") =>
+            {
+                None
+            }
             _ => continue,
         };
         tokens[*literal].token = value.map_or_else(

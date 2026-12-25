@@ -203,7 +203,7 @@ pub fn select_variable_targets(sql: &str) -> Option<(String, Vec<String>)> {
 /// but never to a scalar subquery or a derived table's SELECT.
 fn query_output_into(tokens: &[&sqlparser::tokenizer::TokenWithSpan]) -> Option<usize> {
     use sqlparser::tokenizer::Token;
-    let set_operator = |token: &Token| matches!(token, Token::Word(word) if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|name| word.value.eq_ignore_ascii_case(name)));
+    let set_operator = |token: &Token| matches!(token, Token::Word(word) if word.quote_style.is_none() && ["UNION", "INTERSECT", "EXCEPT"].iter().any(|name| word.value.eq_ignore_ascii_case(name)));
     let mut parentheses = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         match &token.token {
@@ -222,7 +222,8 @@ fn query_output_into(tokens: &[&sqlparser::tokenizer::TokenWithSpan]) -> Option<
                 parentheses.pop()?;
             }
             Token::Word(word)
-                if word.value.eq_ignore_ascii_case("INTO")
+                if word.quote_style.is_none()
+                    && word.value.eq_ignore_ascii_case("INTO")
                     && parentheses.iter().all(|query| *query) =>
             {
                 let into_depth = parentheses.len();

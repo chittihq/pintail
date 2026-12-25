@@ -61,7 +61,8 @@ pub fn parse_prepared_command(sql: &str) -> Option<Result<PreparedCommand, Strin
         sqlparser::dialect::MySqlDialect {},
         crate::session_parse_mode(),
     );
-    let tokens = crate::tokenize_mysql(sql, &dialect).ok()?;
+    let mut tokens = crate::tokenize_mysql(sql, &dialect).ok()?;
+    crate::unquote_qualified_names(&mut tokens);
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let prepare = parser.parse_keyword(Keyword::PREPARE);
     let execute = !prepare && parser.parse_keyword(Keyword::EXECUTE);
