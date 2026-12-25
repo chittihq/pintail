@@ -2089,28 +2089,43 @@ async fn rows_read_while_some_transactions_get_no_name_are_not_stored() {
     for name in ["line", "spare"] {
         mirror.assert_exact(name);
     }
-    // A copy, that has read its first table by then.
-    let report = mirror.probe().await;
-    for name in ["first", "other"] {
-        mirror
-            .metadata()
-            .supersede_table_generation(DATABASE_ID, name, false)
-            .expect("the old copy goes");
+    // A copy, that has read its first table by then: of a mirror that knew
+    // the mode was ON, one that found it otherwise, and one that is polled. No
+    // stream comes past the last one.
+    for (begins, polled) in [
+        ("ON", false),
+        ("ON_PERMISSIVE", false),
+        ("ON_PERMISSIVE", true),
+    ] {
+        mirror.source(&format!("SET GLOBAL gtid_mode = {begins};"));
+        let metadata = mirror.metadata();
+        if polled {
+            metadata
+                .set_database_mode(DATABASE_ID, "polling", NOW)
+                .expect("polling");
+        }
+        let report = mirror.probe().await;
+        metadata
+            .begin_resnapshot(DATABASE_ID, None, NOW)
+            .expect("begin the copy");
+        let container = mirror.mysql.name.clone();
+        let meanwhile = std::sync::Mutex::new(Some(format!("{}{away}", swap("other", "spare"))));
+        let copied = mirror
+            .copy_watched(&report, &["first", "other"], move |_| {
+                if let Some(sql) = meanwhile.lock().expect("once").take() {
+                    super::query_container(&container, "mysql", &sql).expect("meanwhile");
+                }
+            })
+            .await;
+        let refused = copied.err().map(|error| error.to_string());
+        let refused = refused.unwrap_or_default();
+        assert_eq!(
+            refused.contains("gtid_mode"),
+            !polled,
+            "{begins}, polled {polled}: {refused}"
+        );
+        assert_eq!(refused.is_empty(), polled, "{refused}");
     }
-    let container = mirror.mysql.name.clone();
-    let meanwhile = std::sync::Mutex::new(Some(format!("{}{away}", swap("other", "spare"))));
-    let copied = mirror
-        .copy_watched(&report, &["first", "other"], move |_| {
-            if let Some(sql) = meanwhile.lock().expect("once").take() {
-                super::query_container(&container, "mysql", &sql).expect("meanwhile");
-            }
-        })
-        .await;
-    let refused = copied
-        .err()
-        .map(|error| error.to_string())
-        .unwrap_or_default();
-    assert!(refused.contains("gtid_mode"), "{refused}");
 }
 
 /// Rows that were read are stored with how far the source had got. A source

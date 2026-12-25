@@ -533,6 +533,13 @@ async fn run_snapshot_inner(
     for target in &mut targets {
         start_over_where_read_by_text(&metadata, database_id, target)?;
     }
+    let polled =
+        metadata
+            .database(database_id)?
+            .is_some_and(|database| match database.mode.as_str() {
+                "auto" => database.effective_mode.as_deref() == Some("polling"),
+                mode => mode == "polling",
+            });
     let (globally_consistent, consistency_warning) = match acquire_global_read_lock(
         &mut coordinator,
     )
@@ -594,10 +601,8 @@ async fn run_snapshot_inner(
             position,
             captured,
             fence.as_ref(),
-        )?;
-        Ok(fence.is_some())
+        )
     });
-    let marked = matches!(fenced, Ok(true));
     if let Err(error) = fenced {
         if globally_consistent {
             let _unlock = coordinator.query_drop("UNLOCK TABLES").await;
@@ -709,7 +714,7 @@ async fn run_snapshot_inner(
                         .collect(),
                     created: created.clone(),
                     captured: captured_position.clone(),
-                    marked,
+                    polled,
                     streamed: !matches!(position, SnapshotPosition::Unavailable),
                 },
                 transaction,
@@ -917,8 +922,8 @@ struct CopyOrigin {
     /// When each was created, asked just after the copy's position.
     created: BTreeMap<String, Option<String>>,
     captured: SnapshotPosition,
-    /// Whether that position makes a mark ([`place_of`]).
-    marked: bool,
+    /// Whether the database is polled: no stream comes past this copy then.
+    polled: bool,
     /// Whether a stream reads on from before this copy or from it.
     streamed: bool,
 }
@@ -988,7 +993,7 @@ async fn hold_table(
         if now != origin.captured {
             match place_of(&mut connection, &now, by_name).await? {
                 Some(now) => metadata.set_copy_mark(CopyMark::ReadTo, database_id, name, &now)?,
-                None if origin.marked => return Err(no_place_any_more()),
+                None if by_name && !origin.polled => return Err(no_place_any_more()),
                 None => {}
             }
         }
