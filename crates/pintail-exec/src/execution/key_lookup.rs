@@ -828,9 +828,14 @@ pub(super) struct KeyMembership {
 }
 
 impl KeyMembership {
-    /// Hands back what the subquery's keys reserved.
+    /// Hands back what the subquery's keys reserved, and what the inputs
+    /// still hold.
     pub(super) fn release(&mut self, memory: &MemoryTracker) {
         memory.release(std::mem::take(&mut self.reserved));
+        if let Some(lookup) = &mut self.lookup {
+            lookup.release(memory);
+        }
+        self.driving.release_reservations(memory);
     }
 
     pub(super) fn next_batch(
@@ -945,6 +950,7 @@ impl KeyMembership {
                 memory.reserve(bytes)?;
                 self.reserved = self.reserved.saturating_add(bytes);
             }
+            input.release_reservations(memory);
             members.sort_unstable();
             members.dedup();
             self.members = Some(members);
@@ -1284,9 +1290,17 @@ impl Lookup {
     /// for them, and an operator above it that keeps working would
     /// otherwise have less room than it is holding.
     pub(super) fn release(&mut self, memory: &MemoryTracker) {
-        if let Self::Built { rows, reserved, .. } = self {
+        if let Self::Built {
+            input,
+            rows,
+            reserved,
+        } = self
+        {
             *rows = Matches::new();
             memory.release(std::mem::take(reserved));
+            if let Some(input) = input {
+                input.release_reservations(memory);
+            }
         }
     }
 
@@ -1351,6 +1365,7 @@ impl Lookup {
         };
         if let Some(mut input) = input.take() {
             (*rows, *reserved) = read_table(&mut input, position, memory)?;
+            input.release_reservations(memory);
         }
         Ok(Found::Built(rows))
     }
