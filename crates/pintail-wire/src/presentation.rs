@@ -577,6 +577,26 @@ fn aggregate(
     column
 }
 
+/// Whether `query` joins the relation `reference` reads so that a row can
+/// lack it: on the right of a LEFT JOIN, which a RIGHT JOIN is written as,
+/// by itself or inside a parenthesized join.
+fn null_extended(reference: &BoundColumn, query: &BoundQuery) -> bool {
+    let reads = |name: &str| name.eq_ignore_ascii_case(&reference.relation_name);
+    query
+        .from
+        .iter()
+        .flat_map(|from| &from.joins)
+        .filter(|join| matches!(join.kind, BoundJoinKind::Left | BoundJoinKind::Scalar))
+        .any(|join| {
+            reads(&join.table.relation_name)
+                || join
+                    .table
+                    .columns
+                    .iter()
+                    .any(|column| reads(&column.relation_name))
+        })
+}
+
 #[allow(clippy::too_many_lines)]
 fn expression(
     expr: &BoundExpr,
@@ -635,10 +655,9 @@ fn expression(
                     if input.recursive.is_some() {
                         recursive_column(&mut column);
                     }
-                    if query.from.iter().flat_map(|from| &from.joins).any(|join| {
-                        join.kind == BoundJoinKind::Scalar
-                            && join.table.relation_name == reference.relation_name
-                    }) {
+                    // Here, on the reader's own copy: the column as its query
+                    // declares it is another reader's too.
+                    if null_extended(reference, query) {
                         column.colflags.set(ColumnFlags::NOT_NULL_FLAG, false);
                     }
                     return column;
@@ -671,12 +690,7 @@ fn expression(
                 if fact.unique_single && !key {
                     column.colflags |= ColumnFlags::from_bits(4 | 16384);
                 }
-                if query.from.iter().flat_map(|from| &from.joins).any(|join| {
-                    join.table
-                        .relation_name
-                        .eq_ignore_ascii_case(&reference.relation_name)
-                        && matches!(join.kind, BoundJoinKind::Left | BoundJoinKind::Scalar)
-                }) {
+                if null_extended(reference, query) {
                     column.colflags.set(ColumnFlags::NOT_NULL_FLAG, false);
                 }
                 let materialized = (!query.group_by.is_empty() && !ordered_group(query))

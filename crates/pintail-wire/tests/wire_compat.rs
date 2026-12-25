@@ -2636,6 +2636,132 @@ async fn large_result_cost() {
     replica.stop().await;
 }
 
+/// A column of a table that a row can lack is declared nullable, however
+/// the table is written, and only there. The declarations are `MySQL` 8.4's
+/// for the same table and rows, `N` for NOT NULL and `-` for nullable.
+#[allow(clippy::too_many_lines)] // one list of statements
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_of_an_optional_table_is_declared_nullable() {
+    let _serial = wire_serial();
+    let replica = LargeReplica::serve(2).await;
+    let pool = replica.pool();
+    let mut connection = pool.get_conn().await.expect("authenticated wire client");
+    let nothing = "NULL";
+    let cases: &[(&str, &[&str], &str)] = &[
+        (
+            "N--",
+            &["2", nothing, nothing],
+            "SELECT a.id, b.id, b.name FROM events a LEFT JOIN {table} b {next}",
+        ),
+        (
+            "N--",
+            &["2", nothing, nothing],
+            "SELECT a.id, b.id, b.name FROM {table} b RIGHT JOIN events a {next}",
+        ),
+        (
+            "NNN",
+            &["1", "2", "land"],
+            "SELECT a.id, b.id, b.name FROM events a JOIN {table} b {next}",
+        ),
+        (
+            "N--",
+            &["2", nothing, nothing],
+            "WITH c AS {table} SELECT a.id, b.id, b.name FROM c b RIGHT JOIN c a {next}",
+        ),
+        (
+            "N--",
+            &["2", nothing, nothing],
+            "SELECT a.id, b.id, b.name FROM events a LEFT JOIN (SELECT DISTINCT id, name FROM events) b {next}",
+        ),
+        (
+            "N--",
+            &["2", nothing, nothing],
+            "SELECT a.id, b.id, b.k FROM events a LEFT JOIN (SELECT id, COUNT(*) AS k FROM events GROUP BY id) b {next}",
+        ),
+        (
+            "N--",
+            &["2", nothing, nothing],
+            "SELECT a.id, b.id, b.name FROM events a LEFT JOIN (SELECT id, name FROM events UNION SELECT id, name FROM events) b {next}",
+        ),
+        (
+            "N--",
+            &["2", nothing, nothing],
+            "SELECT a.id, b.id, c.name FROM events a LEFT JOIN (events b JOIN {table} c ON c.id = b.id) {next}",
+        ),
+        (
+            "N--",
+            &["2", nothing, "2"],
+            "SELECT a.id, b.id, c.id FROM events a LEFT JOIN {table} b {next} LEFT JOIN {table} c ON c.id = a.id",
+        ),
+        (
+            "N-N",
+            &["2", nothing, "2"],
+            "SELECT a.id, b.id, c.id FROM events a LEFT JOIN {table} b {next} JOIN {table} c ON c.id = a.id",
+        ),
+        (
+            "N-NN-",
+            &["2", nothing, "0", "0", nothing],
+            "SELECT a.id, b.id + 1, IFNULL(b.id, 0), COALESCE(b.id, 0), CONCAT(b.name, 'x') FROM events a LEFT JOIN {table} b {next}",
+        ),
+        (
+            "NN-",
+            &["1", "2", "2"],
+            "SELECT COUNT(b.id), COUNT(*), MAX(b.id) FROM events a LEFT JOIN {table} b {next}",
+        ),
+        (
+            "N--",
+            &["2", nothing, nothing],
+            "SELECT d.x, d.y, d.name FROM (SELECT a.id AS x, b.id AS y, b.name FROM events a LEFT JOIN {table} b {next}) d",
+        ),
+        (
+            "N--",
+            &["1", "2", "land"],
+            "SELECT a.id, b.id, b.name FROM events a LEFT JOIN {table} b {next} WHERE b.id IS NOT NULL",
+        ),
+        (
+            "N-",
+            &["2", nothing],
+            "SELECT a.id, b.id FROM events a LEFT JOIN LATERAL (SELECT q.id FROM events q WHERE q.id = a.id + 1) b ON TRUE",
+        ),
+    ];
+    for (declared, last, sql) in cases {
+        let sql = sql
+            .replace("{table}", "(SELECT id, name FROM events)")
+            .replace("{next}", "ON b.id = a.id + 1")
+            + " ORDER BY 1";
+        let written: Vec<mysql_async::Row> = connection.query(&sql).await.expect(&sql);
+        let prepared: Vec<mysql_async::Row> = connection.exec(&sql, ()).await.expect(&sql);
+        for (protocol, rows) in [("text", written), ("prepared", prepared)] {
+            let row = rows.last().expect("a row");
+            let flags = row
+                .columns_ref()
+                .iter()
+                .map(|column| {
+                    if column.flags().contains(ColumnFlags::NOT_NULL_FLAG) {
+                        'N'
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>();
+            assert_eq!(flags, *declared, "{protocol}: {sql}");
+            let values = (0..row.len())
+                .map(|index| match row.as_ref(index).expect("a value") {
+                    mysql_async::Value::NULL => nothing.to_owned(),
+                    mysql_async::Value::Bytes(text) => String::from_utf8_lossy(text).into_owned(),
+                    mysql_async::Value::Int(number) => number.to_string(),
+                    mysql_async::Value::UInt(number) => number.to_string(),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(values, *last, "{protocol}: {sql}");
+        }
+    }
+    drop(connection);
+    pool.disconnect().await.ok();
+    replica.stop().await;
+}
+
 /// What a client is told of a column read through a name is that column's
 /// own declaration, and not the one of another reader or another column of
 /// the same query. The two readers of one table expression are selected
@@ -2649,14 +2775,13 @@ async fn two_readers_of_one_table_expression_keep_their_declarations() {
     let mut connection = pool.get_conn().await.expect("authenticated wire client");
     let text = ColumnType::MYSQL_TYPE_VAR_STRING;
     let integer = ColumnType::MYSQL_TYPE_LONGLONG;
-    // Name, type, length, UNSIGNED. `MySQL` also declares the columns of `a`
-    // NOT NULL and those of `b`, the right side of a LEFT JOIN, nullable;
-    // that is not compared, because `b`'s are declared NOT NULL here.
+    // Name, type, length, NOT NULL, UNSIGNED. The LEFT JOIN's right side
+    // can be NULL, whatever the source says of its columns.
     let expected = [
-        ("bn", text, 1020, false),
-        ("ai", integer, 20, true),
-        ("bi", integer, 20, true),
-        ("an", text, 1020, false),
+        ("bn", text, 1020, false, false),
+        ("ai", integer, 20, true, true),
+        ("bi", integer, 20, false, true),
+        ("an", text, 1020, true, false),
     ];
     for read in ["SELECT id, name", "SELECT DISTINCT id, name"] {
         let sql = format!(
@@ -2675,12 +2800,14 @@ async fn two_readers_of_one_table_expression_keep_their_declarations() {
                         column.name_str().into_owned(),
                         column.column_type(),
                         column.column_length(),
+                        column.flags().contains(ColumnFlags::NOT_NULL_FLAG),
                         column.flags().contains(ColumnFlags::UNSIGNED_FLAG),
                     )
                 })
                 .collect::<Vec<_>>();
-            let expected = expected
-                .map(|(name, kind, length, unsigned)| (name.to_owned(), kind, length, unsigned));
+            let expected = expected.map(|(name, kind, length, not_null, unsigned)| {
+                (name.to_owned(), kind, length, not_null, unsigned)
+            });
             assert_eq!(declared, expected, "{protocol}: {read}");
             let rows = rows
                 .into_iter()
