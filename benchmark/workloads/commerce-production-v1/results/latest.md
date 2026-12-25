@@ -1,32 +1,32 @@
 # commerce-production-v1 — ci profile
 
-Run: 2026-12-23T04:18:17.302Z → 2026-12-23T04:19:31.922Z. Engines: mysql, pintail. Scale: 0.01.
+Run: 2026-12-25T01:52:00.427Z → 2026-12-25T01:54:27.765Z. Engines: mysql, pintail. Scale: 0.01.
 
 ## Phase: cold
 
 | Query | Engine | Status | Median ms | p95 ms |
 |---|---|---|---:|---:|
-| q01-tenant-revenue | mysql | ok | 79.2 | 715.3 |
-| q01-tenant-revenue | pintail | ok | 4.2 | 55.1 |
-| q02-customer-history | mysql | ok | 1.6 | 4.2 |
-| q02-customer-history | pintail | ok | 5.8 | 12.8 |
-| q03-fulfillment-backlog | mysql | ok | 1.7 | 4.1 |
-| q03-fulfillment-backlog | pintail | ok | 2.6 | 5.7 |
-| q04-inventory-risk | mysql | ok | 2.5 | 4.7 |
-| q04-inventory-risk | pintail | ok | 5.0 | 6.3 |
-| q05-payment-failures | mysql | ok | 109.4 | 256.8 |
-| q05-payment-failures | pintail | ok | 6.3 | 79.7 |
-| q06-refund-rate | mysql | ok | 1818.2 | 2047.6 |
-| q06-refund-rate | pintail | ok | 193.5 | 225.5 |
-| q07-product-performance | mysql | ok | 2037.6 | 2078.3 |
-| q07-product-performance | pintail | ok | 358.7 | 459.8 |
-| q08-regional-cohorts | mysql | ok | 568.6 | 1306.4 |
-| q08-regional-cohorts | pintail | ok | 1066.9 | 1409.0 |
-| q09-order-lifecycle | mysql | ok | 413.2 | 425.3 |
-| q09-order-lifecycle | pintail | ok | 516.1 | 590.7 |
-| q10-wide-operational-join | mysql | ok | 1094.3 | 1870.0 |
-| q10-wide-operational-join | pintail | ok | 46.4 | 65.6 |
-| q11-dormant-customers | mysql | ok | 21.3 | 57.4 |
-| q11-dormant-customers | pintail | ok | 10.8 | 21.5 |
-| q12-per-customer-revenue | mysql | ok | 13.5 | 30.6 |
-| q12-per-customer-revenue | pintail | ok | 5.8 | 16.8 |
+| q01-tenant-revenue | mysql | ok | 149.2 | 1115.7 |
+| q01-tenant-revenue | pintail | ok | 14.6 | 189.5 |
+| q02-customer-history | mysql | ok | 7.6 | 20.2 |
+| q02-customer-history | pintail | ok | 42.9 | 49.4 |
+| q03-fulfillment-backlog | mysql | ok | 16.0 | 28.9 |
+| q03-fulfillment-backlog | pintail | ok | 9.0 | 30.3 |
+| q04-inventory-risk | mysql | ok | 6.8 | 12.6 |
+| q04-inventory-risk | pintail | ok | 20.0 | 32.5 |
+| q05-payment-failures | mysql | ok | 170.0 | 490.7 |
+| q05-payment-failures | pintail | ok | 27.0 | 166.0 |
+| q06-refund-rate | mysql | ok | 3287.6 | 5949.9 |
+| q06-refund-rate | pintail | ok | 496.4 | 502.6 |
+| q07-product-performance | mysql | ok | 2459.0 | 3116.4 |
+| q07-product-performance | pintail | ok | 467.9 | 469.0 |
+| q08-regional-cohorts | mysql | ok | 552.2 | 922.2 |
+| q08-regional-cohorts | pintail | ok | 1083.4 | 1096.3 |
+| q09-order-lifecycle | mysql | ok | 419.5 | 474.6 |
+| q09-order-lifecycle | pintail | ok | 596.1 | 603.1 |
+| q10-wide-operational-join | mysql | ok | 1039.0 | 1371.9 |
+| q10-wide-operational-join | pintail | ok | 114.3 | 123.6 |
+| q11-dormant-customers | mysql | ok | 28.5 | 80.3 |
+| q11-dormant-customers | pintail | ok | 19.3 | 27.4 |
+| q12-per-customer-revenue | mysql | ok | 24.3 | 32.0 |
+| q12-per-customer-revenue | pintail | ok | 9.5 | 25.5 |
