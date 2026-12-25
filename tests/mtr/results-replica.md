@@ -1,10 +1,10 @@
 # MySQL's regression suite against Pintail
 
-Measured 2026-12-23T07:59:41.406Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
+Measured 2026-12-25T03:12:46.257Z: `mysql-test/t` from mysql/mysql-server at `99960bf74fa9`, oracle MySQL 8.4.11, 633 files.
 
-Replay mode: replica. Source commit: 2c8539d939ead1fa6fea29b85a0f225125243bc8; source dirty: false. Binary SHA-256: 6 shard builds of the same commit.
+Replay mode: replica. Source commit: f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd; source dirty: false. Binary SHA-256: 6 shard builds of the same commit.
 
-**14,498 of 14,792 compared SELECTs match MySQL byte-for-byte** (98.0%; the 514 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.7%), **out of 23,119 SELECTs replayed** - 8,327 never reached a comparison, so this is a share of what could be compared and not of the suite. 283 differ in rows, 11 in column names only. 4,472 SELECTs Pintail could not run, 629 were not compared because their tables were changed by statements a local database cannot follow, 711 failed on MySQL itself, 1,977 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 24 read unsettled replica tables. 514 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 40,946 accepted, 0 rejected by Pintail, 2,419 outside the replayed subset.
+**14,502 of 14,796 compared SELECTs match MySQL byte-for-byte** (98.0%; the 515 session-diverged SELECTs are not in that percentage: counted as mismatches it is 94.7%), **out of 23,119 SELECTs replayed** - 8,323 never reached a comparison, so this is a share of what could be compared and not of the suite. 283 differ in rows, 11 in column names only. 4,465 SELECTs Pintail could not run, 629 were not compared because their tables were changed by statements a local database cannot follow, 711 failed on MySQL itself, 1,977 depend on the clock, session or server and were not compared. 0 waited past the replication deadline, 26 read unsettled replica tables. 515 did not match after Pintail and MySQL disagreed on a session statement, and say nothing while the sessions differ. Fixtures: 40,946 accepted, 0 rejected by Pintail, 2,419 outside the replayed subset.
 
 Column names are compared with rows. Row order is compared when the outer query has ORDER BY and the test did not ask for sorted results; otherwise rows are compared as multisets.
 
@@ -89,7 +89,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | ctype_filesystem | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 3 | 0 |
 | ctype_gb18030 | 395 | 18 | 0 | 0 | 198 | 0 | 0 | 79 | 0 | 0 | 22 | 12 | 60 |
 | ctype_gb18030_conversion | 41 | 1 | 0 | 0 | 6 | 0 | 0 | 23 | 0 | 0 | 5 | 0 | 0 |
-| ctype_gb18030_encoding_cn | 335 | 12 | 0 | 0 | 101 | 0 | 1 | 184 | 0 | 8 | 5 | 23 | 0 |
+| ctype_gb18030_encoding_cn | 335 | 15 | 0 | 0 | 98 | 0 | 1 | 184 | 0 | 8 | 5 | 23 | 0 |
 | ctype_gb18030_encoding_utf8 | 335 | 112 | 0 | 0 | 2 | 0 | 0 | 188 | 0 | 4 | 5 | 23 | 0 |
 | ctype_gb18030_ligatures | 185 | 3 | 0 | 0 | 9 | 0 | 0 | 53 | 0 | 0 | 2 | 118 | 0 |
 | ctype_gb2312 | 270 | 18 | 0 | 0 | 78 | 0 | 0 | 84 | 0 | 0 | 24 | 8 | 52 |
@@ -110,7 +110,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | ctype_ucs | 1347 | 350 | 9 | 0 | 20 | 0 | 0 | 674 | 0 | 5 | 59 | 216 | 0 |
 | ctype_ucs2_def | 13 | 1 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 0 | 3 | 0 |
 | ctype_ujis | 1443 | 22 | 0 | 0 | 209 | 0 | 0 | 1118 | 0 | 0 | 21 | 3 | 64 |
-| ctype_ujis_ucs2 | 1174 | 1 | 1 | 0 | 2 | 0 | 0 | 1168 | 0 | 0 | 2 | 0 | 0 |
+| ctype_ujis_ucs2 | 1174 | 1 | 1 | 0 | 0 | 0 | 0 | 1168 | 0 | 0 | 2 | 0 | 0 |
 | ctype_unicode900 | 168 | 70 | 0 | 0 | 25 | 0 | 0 | 41 | 0 | 0 | 16 | 12 | 0 |
 | ctype_unicode900_as_ci | 139 | 13 | 0 | 0 | 33 | 0 | 0 | 41 | 0 | 0 | 15 | 8 | 25 |
 | ctype_unicode900_as_cs | 168 | 45 | 0 | 0 | 50 | 0 | 0 | 41 | 0 | 0 | 16 | 12 | 0 |
@@ -237,7 +237,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | get_table_share | 116 | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 1 | 78 | 18 | 0 |
 | global_status_gr | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
 | gr_member_actions | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 0 |
-| grant2 | 464 | 1 | 1 | 0 | 0 | 12 | 6 | 121 | 0 | 51 | 10 | 241 | 0 |
+| grant2 | 464 | 1 | 0 | 0 | 0 | 12 | 6 | 121 | 0 | 51 | 10 | 241 | 1 |
 | grant3 | 117 | 0 | 0 | 0 | 0 | 0 | 2 | 11 | 0 | 5 | 5 | 70 | 0 |
 | grant4 | 83 | 0 | 0 | 0 | 0 | 0 | 0 | 22 | 0 | 7 | 0 | 51 | 0 |
 | greedy_optimizer | 147 | 0 | 0 | 0 | 0 | 0 | 5 | 103 | 0 | 10 | 10 | 9 | 0 |
@@ -329,7 +329,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | long_table_name | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | long_tmpdir | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | loose_scan | 47 | 1 | 0 | 0 | 2 | 0 | 0 | 35 | 0 | 0 | 0 | 9 | 0 |
-| lowercase_fs_off † | 62 | 0 | 0 | 0 | 1 | 0 | 1 | 10 | 0 | 12 | 3 | 33 | 0 |
+| lowercase_fs_off † | 62 | 1 | 0 | 0 | 0 | 0 | 1 | 10 | 0 | 12 | 3 | 33 | 0 |
 | lowercase_fs_on | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | lowercase_mixed_tmpdir | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
 | lowercase_table | 75 | 1 | 0 | 0 | 0 | 0 | 12 | 29 | 0 | 7 | 2 | 19 | 0 |
@@ -344,7 +344,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | max_statement_time | 122 | 12 | 2 | 0 | 0 | 0 | 1 | 64 | 0 | 6 | 15 | 8 | 0 |
 | mem_cnt_common | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | mem_cnt_sql_keys | 77 | 0 | 0 | 0 | 0 | 0 | 0 | 71 | 0 | 1 | 0 | 5 | 0 |
-| metadata | 87 | 24 | 0 | 0 | 15 | 0 | 1 | 36 | 0 | 4 | 5 | 0 | 0 |
+| metadata | 87 | 25 | 0 | 0 | 14 | 0 | 1 | 36 | 0 | 4 | 5 | 0 | 0 |
 | mtr_unit_tests | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | multi_statement | 11 | 3 | 0 | 0 | 0 | 0 | 3 | 1 | 0 | 2 | 0 | 2 | 0 |
 | multi_update | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 4 | 0 | 3 | 0 |
@@ -628,7 +628,7 @@ Column names are compared with rows. Row order is compared when the outer query 
 | window_functions_in2exists | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 | 0 |
 | window_functions_in2exists_hypergraph | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 8 | 0 |
 | window_functions_interesting_orders | 31 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 | 19 | 0 |
-| window_jsonaggs | 93 | 15 | 0 | 0 | 33 | 0 | 0 | 42 | 0 | 0 | 0 | 3 | 0 |
+| window_jsonaggs | 93 | 14 | 1 | 0 | 33 | 0 | 0 | 42 | 0 | 0 | 0 | 3 | 0 |
 | window_min_max | 295 | 113 | 1 | 0 | 6 | 0 | 3 | 161 | 0 | 1 | 1 | 6 | 0 |
 | window_std_var | 277 | 91 | 1 | 0 | 6 | 0 | 2 | 157 | 0 | 1 | 2 | 14 | 0 |
 | window_std_var_optimized | 277 | 91 | 1 | 0 | 6 | 0 | 2 | 157 | 0 | 1 | 2 | 14 | 0 |
@@ -680,4 +680,4 @@ None: the mirror followed the source through every file.
 | 24 | Error: unsupported expression: COLLATION(@a): the collation of a variable is not modelled |
 | 23 | Error: unsupported expression: COLLATION(_latin2 _): the collation of this expression is n |
 
-Per-file diffs for mismatches are written to `validate-out/mtr/runs/mxzudx76-51813/diffs/` (not committed).
+Per-file diffs for mismatches are written to `validate-out/mtr/runs/my2f0n8t-71987/diffs/` (not committed).

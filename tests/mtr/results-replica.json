@@ -5,19 +5,19 @@
   "ref": "99960bf74fa919347e4f4e3ca47672f333d6e91f",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "2c8539d939ead1fa6fea29b85a0f225125243bc8",
+    "sourceCommit": "f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd",
     "sourceDirty": false,
     "binarySha256": "6 shard builds of the same commit"
   },
-  "artifacts": "validate-out/mtr/runs/mxzudx76-51813",
-  "measuredAt": "2026-12-23T07:59:41.410Z",
+  "artifacts": "validate-out/mtr/runs/my2f0n8t-71987",
+  "measuredAt": "2026-12-25T03:12:46.260Z",
   "stalls": [],
   "totals": {
-    "exact": 14498,
-    "compared": 14792,
-    "queries": 20407,
+    "exact": 14502,
+    "compared": 14796,
+    "queries": 20405,
     "replayed": 23119,
-    "notCompared": 8327
+    "notCompared": 8323
   },
   "results": [
     {
@@ -1894,10 +1894,10 @@
       "file": "ctype_gb18030_encoding_cn",
       "statements": 335,
       "counts": {
-        "exact": 12,
+        "exact": 15,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 101,
+        "pintail-error": 98,
         "mysql-error": 1,
         "tainted": 0,
         "setup": 184,
@@ -1912,7 +1912,7 @@
       },
       "errorClasses": {
         "SESSION: Error: Unknown character set: _": 1,
-        "Error: unknown table mtr_ctype_gb18030_encoding_cn.����": 4,
+        "Error: unknown table mtr_ctype_gb18030_encoding_cn.����": 1,
         "Error: unknown table mtr_ctype_gb18030_encoding_cn.��һ": 77,
         "Error: unsupported expression: text collation gb18030_chinese_ci is unsupported; supported": 19,
         "Error: unknown table mtr_ctype_gb18030_encoding_cn.����һ": 1
@@ -2536,7 +2536,7 @@
         "exact": 1,
         "mismatch": 1,
         "name-mismatch": 0,
-        "pintail-error": 2,
+        "pintail-error": 0,
         "mysql-error": 0,
         "tainted": 0,
         "setup": 1168,
@@ -2546,12 +2546,10 @@
         "skipped": 0,
         "volatile": 0,
         "replica-lag": 0,
-        "replica-unsettled": 0,
+        "replica-unsettled": 2,
         "session-diverged": 0
       },
-      "errorClasses": {
-        "Error: unsupported expression: comparing text across collations ujis_bin, ujis_japanese_ci": 2
-      }
+      "errorClasses": {}
     },
     {
       "file": "ctype_unicode900",
@@ -5687,7 +5685,7 @@
       "statements": 464,
       "counts": {
         "exact": 1,
-        "mismatch": 1,
+        "mismatch": 0,
         "name-mismatch": 0,
         "pintail-error": 0,
         "mysql-error": 6,
@@ -5700,11 +5698,12 @@
         "volatile": 21,
         "replica-lag": 0,
         "replica-unsettled": 0,
-        "session-diverged": 0
+        "session-diverged": 1
       },
       "errorClasses": {
         "SESSION: Error: unknown column @@global.partial_revokes": 1,
-        "SESSION: Error: unknown column @@global.log_bin_trust_function_creators": 1
+        "SESSION: Error: unknown column @@global.log_bin_trust_function_creators": 1,
+        "SESSION: Error: replica is not ready: table t1 cannot be read: schema fingerprint mismatch: expecte": 1
       }
     },
     {
@@ -7851,10 +7850,10 @@
       "file": "lowercase_fs_off",
       "statements": 62,
       "counts": {
-        "exact": 0,
+        "exact": 1,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 1,
+        "pintail-error": 0,
         "mysql-error": 1,
         "tainted": 0,
         "setup": 10,
@@ -7868,9 +7867,7 @@
         "session-diverged": 0
       },
       "parserNote": "16 trailing lines without a delimiter were dropped",
-      "errorClasses": {
-        "Error: unknown table mtr_lowercase_fs_off.T1": 1
-      }
+      "errorClasses": {}
     },
     {
       "file": "lowercase_fs_on",
@@ -8188,10 +8185,10 @@
       "file": "metadata",
       "statements": 87,
       "counts": {
-        "exact": 24,
+        "exact": 25,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 15,
+        "pintail-error": 14,
         "mysql-error": 1,
         "tainted": 0,
         "setup": 36,
@@ -8205,7 +8202,6 @@
         "session-diverged": 0
       },
       "errorClasses": {
-        "Error: query engine failed: row _ has type UInt64; vector requires Int64": 1,
         "Error: unknown table mtr_metadata.v1": 6,
         "Error: unknown table mtr_metadata.v2": 2,
         "Error: unknown table mtr_metadata.v": 6
@@ -14829,8 +14825,8 @@
       "file": "window_jsonaggs",
       "statements": 93,
       "counts": {
-        "exact": 15,
-        "mismatch": 0,
+        "exact": 14,
+        "mismatch": 1,
         "name-mismatch": 0,
         "pintail-error": 33,
         "mysql-error": 0,
