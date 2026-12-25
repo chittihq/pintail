@@ -1360,8 +1360,8 @@ pub(crate) fn effective_mode(database: &DatabaseRecord, report: &ProbeReport) ->
 }
 
 /// What the status says of a paused table.
-pub(crate) const PAUSED: &str = "paused by its name: changes are skipped, not kept, until it is \
-     resumed; a table that is dropped and created again under this name stays paused";
+pub(crate) const PAUSED: &str = "paused: changes are skipped, not kept, until it is resumed; the \
+     pause stays when the table is dropped and created again, and moves with a rename";
 
 fn table_snapshot_status(
     metadata: &pintail_meta::MetaStore,
@@ -1941,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn the_status_of_a_paused_table_says_that_the_name_is_paused() {
+    fn the_status_of_a_paused_table_says_how_long_that_lasts() {
         let directory = tempfile::tempdir().expect("metadata directory");
         let metadata = MetaStore::open(&directory.path().join("pintail-meta.db")).expect("open");
         metadata
@@ -1965,7 +1965,7 @@ mod tests {
         };
         let statuses = said(&metadata);
         let held = statuses[0].as_str().expect("held");
-        assert!(held.contains("created again under this name stays paused"));
+        assert!(held.contains("stays when the table is dropped and created again"));
         assert!(statuses[1].is_null());
         metadata.resume_table("db-1", "held").expect("resume");
         assert!(said(&metadata)[0].is_null());

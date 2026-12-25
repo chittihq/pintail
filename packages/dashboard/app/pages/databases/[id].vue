@@ -473,7 +473,7 @@ function describeTable(table: TableSummary) {
                     v-if="table.paused"
                     data-testid="table-paused"
                     class="tone-warning ml-1.5"
-                    title="Held still by an operator. Changes on the source are skipped, not kept, while paused; resuming after any were skipped recopies the table. The pause belongs to the name: a table that is dropped and created again under it stays paused."
+                    title="Held still by an operator. Changes on the source are skipped, not kept, while paused; resuming after any were skipped recopies the table. The pause stays when the table is dropped and created again, and moves with a rename."
                   >paused</Badge>
                   <div v-if="progressOf(table)" data-testid="resnapshot-progress" class="mt-1.5 w-40">
                     <div class="bg-muted h-1.5 w-full overflow-hidden rounded-full">
