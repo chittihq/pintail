@@ -5932,6 +5932,9 @@ enum PullOperator {
     Replayed {
         batches: std::collections::VecDeque<(RecordBatch, usize)>,
         rest: Box<Self>,
+        /// All that `rest` was charged when it was taken over, which is
+        /// more than it knows of itself; nothing once it is read on.
+        held: usize,
     },
     /// Each input row beside the rows of a `JSON_TABLE` computed from it.
     JsonTable(Box<json_table::JsonTableOperator>),
@@ -5982,11 +5985,19 @@ impl PullOperator {
             Self::KeyLookupJoin(join) => join.release_reservations(memory),
             Self::KeyMembership(membership) => membership.release(memory),
             Self::JsonTable(operator) => operator.release(memory),
-            Self::Replayed { batches, rest } => {
+            Self::Replayed {
+                batches,
+                rest,
+                held,
+            } => {
                 for (_, bytes) in batches.drain(..) {
                     memory.release(bytes);
                 }
-                rest.release_reservations(memory);
+                if *held > 0 {
+                    memory.release(std::mem::take(held));
+                } else {
+                    rest.release_reservations(memory);
+                }
             }
             Self::CrossJoin { inputs, .. } | Self::UnionAll { inputs, .. } => {
                 for input in inputs {
@@ -6023,6 +6034,12 @@ impl PullOperator {
             | Self::Window { input, .. }
             | Self::Limit { input, .. } => input.release_reservations(memory),
         }
+    }
+
+    /// Drops an input that will not be read, and gives back what it holds.
+    fn discard(&mut self, memory: &MemoryTracker) {
+        self.release_reservations(memory);
+        *self = Self::Empty;
     }
 
     /// Find an unstarted scan below an inner-join input, translating the
@@ -6703,7 +6720,7 @@ impl PullOperator {
                             memory,
                         )?;
                         if prefetch.keys.is_some() && prefetch.batches.is_empty() {
-                            **right = PullOperator::Empty;
+                            right.discard(memory);
                         }
                         prefetch
                     } else {
@@ -6742,7 +6759,7 @@ impl PullOperator {
                         && !built.spilled()
                         && built.build.is_empty()
                     {
-                        **left = PullOperator::Empty;
+                        left.discard(memory);
                         crate::counters::count(|counters| {
                             counters.probes_skipped_empty_build += 1;
                         });
@@ -6953,13 +6970,18 @@ impl PullOperator {
                 project_batch(expressions, batch, memory).map(Some)
             }
             Self::JsonTable(operator) => operator.next_batch(memory),
-            Self::Replayed { batches, rest } => match batches.pop_front() {
-                Some((batch, bytes)) => {
+            Self::Replayed {
+                batches,
+                rest,
+                held,
+            } => {
+                if let Some((batch, bytes)) = batches.pop_front() {
                     memory.release(bytes);
-                    Ok(Some(batch))
+                    return Ok(Some(batch));
                 }
-                None => rest.next_batch(memory),
-            },
+                *held = 0;
+                rest.next_batch(memory)
+            }
             Self::Rows {
                 rows,
                 cursor,

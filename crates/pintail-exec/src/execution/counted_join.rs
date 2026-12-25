@@ -333,6 +333,8 @@ pub(super) struct Counted {
     pub(super) input: PullOperator,
     pub(super) columns: Vec<BoundColumn>,
     pub(super) aggregates: Vec<BoundAggregate>,
+    /// What its rows are charged.
+    charged: usize,
 }
 
 fn same_column(left: &BoundColumn, right: &BoundColumn) -> bool {
@@ -694,6 +696,7 @@ impl Ahead<'_> {
         PullOperator::Replayed {
             batches,
             rest: Box::new(PullOperator::Empty),
+            held: 0,
         }
     }
 }
@@ -901,6 +904,12 @@ pub(super) fn plan(
     if !plain {
         given_up(memory).retain(|join| join != input);
     }
+    // The sides are read and gone here too; only the counts are still held.
+    memory.release(
+        memory
+            .held_by_operators()
+            .saturating_sub(before.saturating_add(counted.charged)),
+    );
     sides.keep_own();
     Ok(Ok(counted))
 }
@@ -1168,8 +1177,11 @@ fn attempt(
     let (mut left, left_columns) =
         sides.watch(|| build_operator((**left).clone(), provider, memory, collation))?;
     let left_built = memory.held_by_operators().saturating_sub(before_left);
+    let before_right = memory.held_by_operators();
     let (mut right, right_columns) =
         sides.watch(|| build_operator((**right).clone(), provider, memory, collation))?;
+    // What the right side is charged, by what building and reading it adds.
+    let mut right_held = memory.held_by_operators().saturating_sub(before_right);
     if !reads_sides_apart(group_by, aggregates, &left_columns, &right_columns) {
         return Ok(None);
     }
@@ -1332,6 +1344,7 @@ fn attempt(
             ahead = Some(rows);
             if keys.is_empty() {
                 right = PullOperator::Empty;
+                memory.release(std::mem::take(&mut right_held));
             } else {
                 right.restrict_build_keys(right_key, mode, std::sync::Arc::new(keys));
             }
@@ -1356,7 +1369,12 @@ fn attempt(
         if !(room() || kept.let_go() && room()) {
             break 'read true;
         }
-        let Some(batch) = sides.watch(|| right.next_batch(memory))? else {
+        let before_pull = memory.held_by_operators();
+        let pulled = sides.watch(|| right.next_batch(memory))?;
+        right_held = right_held
+            .saturating_add(memory.held_by_operators())
+            .saturating_sub(before_pull);
+        let Some(batch) = pulled else {
             break 'read false;
         };
         memory.check_interruption()?;
@@ -1448,6 +1466,7 @@ fn attempt(
             let right = PullOperator::Replayed {
                 batches,
                 rest: Box::new(right),
+                held: right_held,
             };
             *built = Some(BuiltSides {
                 left: (left, left_columns),
@@ -1594,6 +1613,7 @@ fn attempt(
         },
         columns,
         aggregates,
+        charged: reserved,
     }))
 }
 
@@ -1608,7 +1628,7 @@ mod tests {
         Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchema, Value as Stored,
     };
 
-    use super::super::{MemoryTracker, PhysicalPlan, PhysicalPlanner};
+    use super::super::{MemoryTracker, PhysicalPlan, PhysicalPlanner, PullOperator};
     use crate::collation::Collation;
     use crate::{LogicalPlanner, Optimizer, SnapshotScanProvider, take_exec_counters};
 
@@ -1762,13 +1782,123 @@ mod tests {
             )
             .ok()?;
             let declined = take_exec_counters().counted_join_declined_rows;
-            let left = match counted {
-                Ok(_) => return Some((true, declined, memory.used())),
-                Err(None) => 0,
-                Err(Some(sides)) => drained(sides, &memory),
-            };
-            Some((false, declined, memory.used() - left))
+            let was_counted = counted.is_ok();
+            if let Err(Some(sides)) = counted {
+                drained(sides, &memory);
+            }
+            Some((was_counted, declined, memory.used()))
         })
+    }
+
+    /// A side a count gave up reading, and one that is not read because the
+    /// other is empty, give back all they hold, not only what the join knows
+    /// they were charged.
+    #[test]
+    fn a_side_that_is_not_read_on_is_given_back() {
+        const ROOMY: usize = 1 << 28;
+        // Nothing is left to join the costly side to.
+        let none = "(SELECT id, pair FROM readings WHERE note = 'none' GROUP BY id, pair)";
+        let sql = format!(
+            "SELECT a.id, COUNT(d.note) FROM {none} a LEFT JOIN {GROUPED_PAIRS} d \
+             ON a.pair = d.pair GROUP BY a.id"
+        );
+        with_plan(&sql, ROWS, |mut plan, provider| {
+            let PhysicalPlan::HashAggregate {
+                input,
+                group_by,
+                aggregates,
+            } = aggregate(&mut plan)
+            else {
+                unreachable!("an aggregate was found")
+            };
+            let memory = MemoryTracker::new(ROOMY);
+            memory.reserve(HELD_BEFORE).expect("room");
+            let collation = Collation::default();
+            let Ok(Err(Some(sides))) =
+                super::plan(input, group_by, aggregates, provider, &memory, collation)
+            else {
+                panic!("the sides are handed on")
+            };
+            assert!(memory.used() > HELD_BEFORE + 1_000_000, "{}", memory.used());
+            let mut join = super::super::build_join_over(
+                (**input).clone(),
+                sides,
+                provider,
+                &memory,
+                collation,
+            )
+            .expect("builds")
+            .0;
+            assert!(join.next_batch(&memory).expect("joins").is_none());
+            join.release_reservations(&memory);
+            // The scans of the side that was read, and no groups.
+            assert!(memory.used() < HELD_BEFORE + 10_000, "{}", memory.used());
+        });
+        // A count that is made is done with both sides.
+        with_plan(&beside(GROUPED, "few"), ROWS, |mut plan, provider| {
+            let PhysicalPlan::HashAggregate {
+                input,
+                group_by,
+                aggregates,
+            } = aggregate(&mut plan)
+            else {
+                unreachable!("an aggregate was found")
+            };
+            let memory = MemoryTracker::new(ROOMY);
+            memory.reserve(HELD_BEFORE).expect("room");
+            let collation = Collation::default();
+            let Ok(Ok(counted)) =
+                super::plan(input, group_by, aggregates, provider, &memory, collation)
+            else {
+                panic!("the join is counted")
+            };
+            assert_eq!(memory.used(), HELD_BEFORE + counted.charged);
+        });
+    }
+
+    /// The probe of a join that has nothing to join it to was read ahead of
+    /// it, and is let go with its charge.
+    #[test]
+    fn a_probe_that_is_not_read_is_given_back() {
+        let sql = "SELECT a.pair, COUNT(b.note) FROM readings a JOIN readings b \
+                   ON a.pair = b.pair GROUP BY a.pair";
+        with_plan(sql, ROWS, |mut plan, provider| {
+            let PhysicalPlan::HashAggregate { input, .. } = aggregate(&mut plan) else {
+                unreachable!("an aggregate was found")
+            };
+            let memory = MemoryTracker::new(1 << 28);
+            let mut join = super::super::build_operator(
+                (**input).clone(),
+                provider,
+                &memory,
+                Collation::default(),
+            )
+            .expect("builds")
+            .0;
+            let PullOperator::HashJoin {
+                left,
+                right,
+                probe_prefetch,
+                ..
+            } = &mut join
+            else {
+                panic!("a hash join")
+            };
+            *probe_prefetch = false;
+            let before = memory.used();
+            // More than a look at the probe takes.
+            memory.reserve(100 * 54_321).expect("room");
+            let batch = left.next_batch(&memory).expect("reads").expect("rows");
+            let unread = std::mem::replace(&mut **left, PullOperator::Empty);
+            **left = PullOperator::Replayed {
+                batches: vec![(batch, 54_321); 100].into(),
+                rest: Box::new(unread),
+                held: 0,
+            };
+            right.discard(&memory);
+            assert!(join.next_batch(&memory).expect("joins").is_none());
+            assert!(memory.used() < before + 10_000, "{}", memory.used());
+        });
     }
 
     /// What the join's sides keep charged once they are read to their ends
@@ -1799,21 +1929,17 @@ mod tests {
     }
 
     /// Reads the sides a count left the join to their ends: every row of
-    /// them is still there. What is then charged for them.
-    fn drained(sides: super::BuiltSides, memory: &MemoryTracker) -> usize {
+    /// them is still there. Then they are released.
+    fn drained(sides: super::BuiltSides, memory: &MemoryTracker) {
         assert_eq!(take_exec_counters().counted_join_sides_handed, 0, "taken");
-        let mut left = 0;
         for (mut side, _) in [sides.left, sides.right] {
             let mut rows = 0;
             while let Some(batch) = side.next_batch(memory).expect("reads on") {
                 rows += batch.visible_row_count() as u64;
             }
             assert!(rows == ROWS || rows == 2 * ROWS, "{rows}");
-            let used = memory.used();
             side.release_reservations(memory);
-            left += used - memory.used();
         }
-        left
     }
 
     fn joined(counted: &str, key: &str) -> String {
