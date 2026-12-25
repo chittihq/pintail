@@ -454,7 +454,7 @@ impl Binder<'_> {
                 name: name.clone(),
                 column_names: Vec::new(),
                 // Never read: a working table is scanned, not inlined.
-                query: bound.clone(),
+                query: super::SharedInput::new(bound.clone()),
                 working: Some(BoundTable {
                     database_id,
                     table_id,

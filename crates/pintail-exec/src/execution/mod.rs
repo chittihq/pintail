@@ -4668,97 +4668,11 @@ fn resolve_expr_subqueries(
 }
 
 fn bound_query_has_outer_refs(query: &BoundQuery) -> bool {
-    query
-        .projection
-        .iter()
-        .any(|projection| bound_expr_has_outer_refs(&projection.expr))
-        || query.filter.as_ref().is_some_and(bound_expr_has_outer_refs)
-        || query.group_by.iter().any(bound_expr_has_outer_refs)
-        || query.aggregates.iter().any(|aggregate| {
-            aggregate
-                .expr
-                .as_ref()
-                .is_some_and(bound_expr_has_outer_refs)
-                || aggregate
-                    .order_within
-                    .iter()
-                    .any(|(expression, _)| bound_expr_has_outer_refs(expression))
-        })
-        || query.windows.iter().any(bound_window_has_outer_refs)
-        || query.having.as_ref().is_some_and(bound_expr_has_outer_refs)
-        || query.from.iter().any(|source| {
-            source
-                .base
-                .input
-                .as_deref()
-                .is_some_and(bound_query_has_outer_refs)
-                || source.joins.iter().any(|join| {
-                    join.table
-                        .input
-                        .as_deref()
-                        .is_some_and(bound_query_has_outer_refs)
-                        || join
-                            .condition
-                            .as_ref()
-                            .is_some_and(bound_expr_has_outer_refs)
-                })
-        })
-        || query.union_all.iter().any(bound_query_has_outer_refs)
-        || query
-            .set_ops
-            .iter()
-            .any(|(_, right)| bound_query_has_outer_refs(right))
-        || query
-            .recursive
-            .as_deref()
-            .is_some_and(|recursive| bound_query_has_outer_refs(&recursive.member))
-}
-
-fn bound_window_has_outer_refs(window: &BoundWindow) -> bool {
-    let function = match &window.function {
-        WindowFunction::Aggregate(aggregate) => aggregate
-            .expr
-            .as_ref()
-            .is_some_and(bound_expr_has_outer_refs),
-        WindowFunction::Offset { expr, default, .. } => {
-            bound_expr_has_outer_refs(expr)
-                || default.as_deref().is_some_and(bound_expr_has_outer_refs)
-        }
-        WindowFunction::Extreme { expr, .. } => bound_expr_has_outer_refs(expr),
-        WindowFunction::RowNumber
-        | WindowFunction::Rank
-        | WindowFunction::DenseRank
-        | WindowFunction::NTile(_) => false,
-    };
-    function
-        || window.partition_by.iter().any(bound_expr_has_outer_refs)
-        || window
-            .order_by
-            .iter()
-            .any(|key| bound_expr_has_outer_refs(&key.expr))
+    query.any_column(&|column| column.outer)
 }
 
 fn bound_expr_has_outer_refs(expression: &BoundExpr) -> bool {
-    match &expression.kind {
-        BoundExprKind::Column(column) => column.outer,
-        BoundExprKind::PreparedIn { expr, .. }
-        | BoundExprKind::Unary { expr, .. }
-        | BoundExprKind::IsNull { expr, .. } => bound_expr_has_outer_refs(expr),
-        BoundExprKind::Binary { left, right, .. } => {
-            bound_expr_has_outer_refs(left) || bound_expr_has_outer_refs(right)
-        }
-        BoundExprKind::Scalar { args, .. } => args.iter().any(bound_expr_has_outer_refs),
-        BoundExprKind::ScalarSubquery(query) | BoundExprKind::ExistsSubquery { query, .. } => {
-            bound_query_has_outer_refs(query)
-        }
-        BoundExprKind::InSubquery { expr, query, .. } => {
-            bound_expr_has_outer_refs(expr) || bound_query_has_outer_refs(query)
-        }
-        BoundExprKind::GroupKey(_)
-        | BoundExprKind::Aggregate(_)
-        | BoundExprKind::Window(_)
-        | BoundExprKind::Literal(_) => false,
-    }
+    expression.any_column(&|column| column.outer)
 }
 
 fn expression_has_dependent_subquery(expression: &BoundExpr) -> bool {

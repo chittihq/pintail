@@ -1,4 +1,6 @@
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{
     AggregateFunction, BoundAggregate, BoundColumn, BoundExpr, BoundExprKind, BoundQuery,
@@ -76,7 +78,7 @@ fn lift_query(
         rewrite_slots(expr, group_count, &replacements);
     });
     if !identities.is_empty() {
-        rewrite_identities(query, &identities);
+        rewrite_identities(query, &identities, &mut Rewritten::new());
     }
     for branch in &mut query.union_all {
         lift_query(branch, outer, tables, next_id);
@@ -254,46 +256,83 @@ fn query_expressions(query: &mut BoundQuery, visit: &mut impl FnMut(&mut BoundEx
     }
 }
 
-fn rewrite_identities(query: &mut BoundQuery, identities: &[(BoundColumn, BoundColumn)]) {
-    fn rewrite(expr: &mut BoundExpr, identities: &[(BoundColumn, BoundColumn)]) {
+/// Queries read by several tables, each beside what it was rewritten to. The
+/// old one is held so that no other can be made in its place meanwhile.
+type Rewritten = HashMap<*const BoundQuery, (Arc<BoundQuery>, Arc<BoundQuery>)>;
+
+/// Gives the columns in `identities` their new ones throughout `query`, and
+/// returns whether it read any. A query that several tables share is
+/// rewritten once and stays shared.
+fn rewrite_identities(
+    query: &mut BoundQuery,
+    identities: &[(BoundColumn, BoundColumn)],
+    rewritten: &mut Rewritten,
+) -> bool {
+    fn rewrite(
+        expr: &mut BoundExpr,
+        identities: &[(BoundColumn, BoundColumn)],
+        rewritten: &mut Rewritten,
+    ) -> bool {
         match &mut expr.kind {
             BoundExprKind::Column(column) => {
-                if let Some((_, replacement)) =
-                    identities.iter().find(|(old, _)| same_column(old, column))
-                {
+                let new = identities.iter().find(|(old, _)| same_column(old, column));
+                if let Some((_, replacement)) = new {
                     *column = replacement.clone();
                 }
+                new.is_some()
             }
             BoundExprKind::ScalarSubquery(query) | BoundExprKind::ExistsSubquery { query, .. } => {
-                rewrite_identities(query, identities);
+                rewrite_identities(query, identities, rewritten)
             }
             BoundExprKind::InSubquery { expr, query, .. } => {
-                rewrite(expr, identities);
-                rewrite_identities(query, identities);
+                rewrite(expr, identities, rewritten)
+                    | rewrite_identities(query, identities, rewritten)
             }
-            _ => children(expr, &mut |child| rewrite(child, identities)),
+            _ => {
+                let mut changed = false;
+                children(expr, &mut |child| {
+                    changed |= rewrite(child, identities, rewritten);
+                });
+                changed
+            }
         }
     }
-    query_expressions(query, &mut |expr| rewrite(expr, identities));
+    let mut changed = false;
+    query_expressions(query, &mut |expr| {
+        changed |= rewrite(expr, identities, rewritten);
+    });
     for source in &mut query.from {
-        if let Some(input) = &mut source.base.input {
-            rewrite_identities(std::sync::Arc::make_mut(input), identities);
-        }
-        for join in &mut source.joins {
-            if let Some(input) = &mut join.table.input {
-                rewrite_identities(std::sync::Arc::make_mut(input), identities);
-            }
+        let tables =
+            std::iter::once(&mut source.base).chain(source.joins.iter_mut().map(|j| &mut j.table));
+        for input in tables.filter_map(|table| table.input.as_mut()) {
+            let old = Arc::clone(input);
+            let new = if let Some((_, new)) = rewritten.get(&Arc::as_ptr(&old)) {
+                Arc::clone(new)
+            } else {
+                let mut copy = BoundQuery::clone(&old);
+                let new = if rewrite_identities(&mut copy, identities, rewritten) {
+                    Arc::new(copy)
+                } else {
+                    Arc::clone(&old)
+                };
+                rewritten.insert(Arc::as_ptr(&old), (Arc::clone(&old), Arc::clone(&new)));
+                new
+            };
+            changed |= !Arc::ptr_eq(&old, &new);
+            *input = new;
         }
     }
     if let Some(recursive) = &mut query.recursive {
-        rewrite_identities(&mut recursive.member, identities);
+        changed |= rewrite_identities(&mut recursive.member, identities, rewritten);
     }
-    for branch in &mut query.union_all {
-        rewrite_identities(branch, identities);
+    for branch in query
+        .union_all
+        .iter_mut()
+        .chain(query.set_ops.iter_mut().map(|(_, branch)| branch))
+    {
+        changed |= rewrite_identities(branch, identities, rewritten);
     }
-    for (_, branch) in &mut query.set_ops {
-        rewrite_identities(branch, identities);
-    }
+    changed
 }
 
 /// Correlated predicates still read representative input columns after grouping.

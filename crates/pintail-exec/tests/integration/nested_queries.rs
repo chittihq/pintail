@@ -196,3 +196,44 @@ fn a_chain_of_queries_takes_memory_in_proportion_to_its_length() {
         assert!(peak < PEAK, "{case} held {peak} MB");
     }
 }
+
+/// A chain whose steps read the one before twice is small when it is bound,
+/// however long, and binding what reads it stays so. It is not planned here:
+/// a plan has a copy for every reader.
+#[test]
+fn binding_enters_a_shared_query_once() {
+    let columns = vec![
+        Column::new(1, "id", DataType::UInt64, false),
+        Column::new(2, "zone", DataType::Int64, false),
+    ];
+    let schema = TableSchema::new(1, columns).expect("schema");
+    let statistics = TableStatistics::with_row_count(8);
+    let entry = TableEntry::new(TableId::new(1), "parts", schema, statistics).expect("entry");
+    let database = DatabaseEntry::new(DatabaseId::new(1), "app", [entry]).expect("database");
+    let catalog = CatalogSnapshot::new([database]).expect("catalog");
+    let doubled = (1..=40)
+        .map(|id| {
+            let before = id - 1;
+            format!(
+                ", c{id} AS (SELECT x.id, y.zone FROM c{before} x JOIN c{before} y ON x.id = y.id)"
+            )
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    for read in [
+        "SELECT COUNT(*) FROM parts p, LATERAL (SELECT id FROM c40) d",
+        "SELECT (SELECT (SELECT SUM(o.id) FROM c40 LIMIT 1) FROM parts p LIMIT 1) FROM parts o",
+        "SELECT EXISTS (SELECT SUM(p.id), (SELECT 1) FROM c40) FROM parts p",
+    ] {
+        let sql = format!("WITH c0 AS (SELECT id, zone FROM parts){doubled} {read}");
+        let started = std::time::Instant::now();
+        let bound =
+            Binder::new(&catalog, Some("app")).bind(&parse_statement(&sql).expect("parses"));
+        assert!(bound.is_ok(), "{read}: {bound:?}");
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "{:?}: {read}",
+            started.elapsed()
+        );
+    }
+}

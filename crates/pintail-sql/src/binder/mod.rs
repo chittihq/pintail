@@ -21,7 +21,7 @@ use function::{
     ensure_supported_text_collation,
 };
 
-use std::{cell::Cell, fmt};
+use std::{cell::Cell, fmt, sync::Arc};
 
 use pintail_catalog::{CatalogSnapshot, DatabaseEntry, TableEntry};
 use pintail_types::{DataType, Value};
@@ -60,10 +60,60 @@ pub struct Binder<'catalog> {
 struct BoundCte {
     name: String,
     column_names: Vec<String>,
-    query: BoundQuery,
+    /// The body, as every table that reads it shares it.
+    query: SharedInput,
     /// Recursive self-reference target: scans of this table read the
     /// working delta instead of inlining the CTE body.
     working: Option<BoundTable>,
+}
+
+/// A query ready to be the input of tables.
+#[derive(Clone)]
+struct SharedInput {
+    query: Arc<BoundQuery>,
+    /// The columns that hand on the instant a TIMESTAMP stores.
+    instants: Vec<bool>,
+}
+
+impl SharedInput {
+    /// Makes a bound query the input of the tables that will read it.
+    fn new(mut input: BoundQuery) -> Self {
+        // ORDER BY over an unprojected column appends hidden trailing sort
+        // columns that the sort trims after ordering; they are not part of
+        // the derived table's row, so they get no column here.
+        let visible = input
+            .projection
+            .len()
+            .saturating_sub(input.hidden_sort_columns);
+        // A TIMESTAMP leaves a derived table as the instant it stores and
+        // is read in the session's zone by whoever selects it, so ordering,
+        // grouping and comparing outside still see instants. Branches of a
+        // set operation must agree on what they carry: they carry instants
+        // when every branch reads a stored TIMESTAMP there and the mode
+        // keeps instants in the union's copy, and the reading otherwise.
+        let mut instants = vec![false; visible];
+        if input.union_all.is_empty() && input.set_ops.is_empty() && input.recursive.is_none() {
+            for (index, projection) in input.projection.iter_mut().take(visible).enumerate() {
+                if let Some(stored) = stored_instant(&projection.expr).cloned() {
+                    projection.expr = stored;
+                    instants[index] = true;
+                }
+            }
+        } else if input.recursive.is_none()
+            && !crate::session_parse_mode().copies_temporals_by_reading()
+        {
+            for (index, carried) in instants.iter_mut().enumerate() {
+                if branches_read_instants(&input, index) {
+                    carry_branch_instants(&mut input, index);
+                    *carried = true;
+                }
+            }
+        }
+        Self {
+            query: Arc::new(input),
+            instants,
+        }
+    }
 }
 
 type SubqueryResolver<'resolver> = dyn Fn(&Query) -> Result<BoundQuery, BindError> + 'resolver;
@@ -369,7 +419,7 @@ impl<'catalog> Binder<'catalog> {
                         .iter()
                         .map(|column| column.name.value.clone())
                         .collect(),
-                    query: bound,
+                    query: SharedInput::new(bound),
                     working: None,
                 });
             }
@@ -560,7 +610,8 @@ impl<'catalog> Binder<'catalog> {
                 .iter()
                 .map(|column| column.name.value.clone())
                 .collect(),
-            query: anchor.clone(),
+            // Never read: a working table is scanned, not inlined.
+            query: SharedInput::new(anchor.clone()),
             working: Some(working.clone()),
         });
 
@@ -2874,7 +2925,7 @@ impl<'catalog> Binder<'catalog> {
             estimated_rows: None,
             key_column_ids: Vec::new(),
             column_statistics: None,
-            input: Some(std::sync::Arc::new(input)),
+            input: Some(Arc::new(input)),
             lateral: false,
             json_table: None,
         };
@@ -3131,7 +3182,7 @@ impl<'catalog> Binder<'catalog> {
                 }
                 return Ok(table);
             }
-            return Ok(self.bind_derived_table(
+            return Ok(self.derived_table(
                 cte.name.clone(),
                 relation_name,
                 &cte.column_names,
@@ -3194,47 +3245,31 @@ impl<'catalog> Binder<'catalog> {
         table_name: String,
         relation_name: String,
         column_names: &[String],
-        mut input: BoundQuery,
+        input: BoundQuery,
     ) -> BoundTable {
+        let input = SharedInput::new(input);
+        self.derived_table(table_name, relation_name, column_names, input)
+    }
+
+    fn derived_table(
+        &self,
+        table_name: String,
+        relation_name: String,
+        column_names: &[String],
+        input: SharedInput,
+    ) -> BoundTable {
+        let SharedInput {
+            query: input,
+            instants,
+        } = input;
         let table_id = self.next_derived_id.get();
         self.next_derived_id.set(table_id.saturating_sub(1));
         let table_id = pintail_catalog::TableId::new(table_id);
         let database_id = pintail_catalog::DatabaseId::new(u64::MAX);
-        // ORDER BY over an unprojected column appends hidden trailing sort
-        // columns that the sort trims after ordering; they are not part of
-        // the derived table's row, so they get no column here.
-        let visible = input
-            .projection
-            .len()
-            .saturating_sub(input.hidden_sort_columns);
-        // A TIMESTAMP leaves a derived table as the instant it stores and
-        // is read in the session's zone by whoever selects it, so ordering,
-        // grouping and comparing outside still see instants. Branches of a
-        // set operation must agree on what they carry: they carry instants
-        // when every branch reads a stored TIMESTAMP there and the mode
-        // keeps instants in the union's copy, and the reading otherwise.
-        let mut instants = vec![false; visible];
-        if input.union_all.is_empty() && input.set_ops.is_empty() && input.recursive.is_none() {
-            for (index, projection) in input.projection.iter_mut().take(visible).enumerate() {
-                if let Some(stored) = stored_instant(&projection.expr).cloned() {
-                    projection.expr = stored;
-                    instants[index] = true;
-                }
-            }
-        } else if input.recursive.is_none()
-            && !crate::session_parse_mode().copies_temporals_by_reading()
-        {
-            for (index, carried) in instants.iter_mut().enumerate() {
-                if branches_read_instants(&input, index) {
-                    carry_branch_instants(&mut input, index);
-                    *carried = true;
-                }
-            }
-        }
         let columns = input
             .projection
             .iter()
-            .take(visible)
+            .take(instants.len())
             .enumerate()
             .map(|(index, projection)| BoundColumn {
                 database_id,
@@ -3272,7 +3307,7 @@ impl<'catalog> Binder<'catalog> {
             estimated_rows: None,
             key_column_ids: Vec::new(),
             column_statistics: None,
-            input: Some(std::sync::Arc::new(input)),
+            input: Some(input),
             lateral: false,
             json_table: None,
         }

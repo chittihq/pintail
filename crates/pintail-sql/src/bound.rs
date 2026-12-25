@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use pintail_catalog::{DatabaseId, TableId};
 use pintail_types::{DataType, Value};
 
@@ -2519,25 +2521,35 @@ impl BoundExpr {
     }
 }
 
+/// The shared queries a walk has entered. The statement is borrowed while it
+/// lasts, so none of them moves.
+type Seen = RefCell<std::collections::HashSet<*const BoundQuery>>;
+
 impl BoundExpr {
     /// Whether any column this expression reads, at any depth, satisfies
     /// `test`.
     #[must_use]
     pub fn any_column(&self, test: &dyn Fn(&BoundColumn) -> bool) -> bool {
+        self.any_column_unseen(test, &RefCell::default())
+    }
+
+    fn any_column_unseen(&self, test: &dyn Fn(&BoundColumn) -> bool, seen: &Seen) -> bool {
         match &self.kind {
             BoundExprKind::Column(column) => test(column),
             BoundExprKind::PreparedIn { expr, .. }
             | BoundExprKind::Unary { expr, .. }
-            | BoundExprKind::IsNull { expr, .. } => expr.any_column(test),
+            | BoundExprKind::IsNull { expr, .. } => expr.any_column_unseen(test, seen),
             BoundExprKind::Binary { left, right, .. } => {
-                left.any_column(test) || right.any_column(test)
+                left.any_column_unseen(test, seen) || right.any_column_unseen(test, seen)
             }
-            BoundExprKind::Scalar { args, .. } => args.iter().any(|arg| arg.any_column(test)),
+            BoundExprKind::Scalar { args, .. } => {
+                args.iter().any(|arg| arg.any_column_unseen(test, seen))
+            }
             BoundExprKind::ScalarSubquery(query) | BoundExprKind::ExistsSubquery { query, .. } => {
-                query.any_column(test)
+                query.any_column_unseen(test, seen)
             }
             BoundExprKind::InSubquery { expr, query, .. } => {
-                expr.any_column(test) || query.any_column(test)
+                expr.any_column_unseen(test, seen) || query.any_column_unseen(test, seen)
             }
             BoundExprKind::GroupKey(_)
             | BoundExprKind::Aggregate(_)
@@ -2551,9 +2563,21 @@ impl BoundQuery {
     /// Whether any column read anywhere in this query - its own clauses,
     /// its derived inputs, its set-operation branches and the subqueries
     /// inside its expressions - satisfies `test`.
+    ///
+    /// A query that several tables share is looked at once.
     #[must_use]
     pub fn any_column(&self, test: &dyn Fn(&BoundColumn) -> bool) -> bool {
-        let reads = |expr: &BoundExpr| expr.any_column(test);
+        self.any_column_unseen(test, &RefCell::default())
+    }
+
+    fn any_column_unseen(&self, test: &dyn Fn(&BoundColumn) -> bool, seen: &Seen) -> bool {
+        let reads = |expr: &BoundExpr| expr.any_column_unseen(test, seen);
+        let table_reads = |table: &BoundTable| {
+            table.input.as_ref().is_some_and(|input| {
+                seen.borrow_mut().insert(std::sync::Arc::as_ptr(input))
+                    && input.any_column_unseen(test, seen)
+            })
+        };
         let window_reads = |window: &BoundWindow| {
             let function = match &window.function {
                 WindowFunction::Aggregate(aggregate) => aggregate.expr.as_ref().is_some_and(reads),
@@ -2580,25 +2604,23 @@ impl BoundQuery {
             || self.windows.iter().any(window_reads)
             || self.having.as_ref().is_some_and(reads)
             || self.from.iter().any(|source| {
-                source
-                    .base
-                    .input
-                    .as_deref()
-                    .is_some_and(|input| input.any_column(test))
+                table_reads(&source.base)
                     || source.joins.iter().any(|join| {
-                        join.table
-                            .input
-                            .as_deref()
-                            .is_some_and(|input| input.any_column(test))
-                            || join.condition.as_ref().is_some_and(reads)
+                        table_reads(&join.table) || join.condition.as_ref().is_some_and(reads)
                     })
             })
-            || self.union_all.iter().any(|branch| branch.any_column(test))
-            || self.set_ops.iter().any(|(_, right)| right.any_column(test))
+            || self
+                .union_all
+                .iter()
+                .any(|branch| branch.any_column_unseen(test, seen))
+            || self
+                .set_ops
+                .iter()
+                .any(|(_, right)| right.any_column_unseen(test, seen))
             || self
                 .recursive
                 .as_deref()
-                .is_some_and(|recursive| recursive.member.any_column(test))
+                .is_some_and(|recursive| recursive.member.any_column_unseen(test, seen))
     }
 
     /// Preserve a BIT declaration across direct derived and grouping projections.
