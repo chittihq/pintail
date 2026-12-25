@@ -69,10 +69,10 @@ pub enum SourceMark {
     /// The place in a server's log that the position stands for: [`LogPlace`].
     /// It counts at that position alone.
     Place,
-    /// The servers that were seen without `gtid_mode = ON`, with a space
-    /// between them. What one wrote then can be told in its own log alone, from
-    /// the place on. It is owed for until everything is copied, or until that
-    /// log is read past the time.
+    /// The servers that were seen without `gtid_mode = ON`: [`Owed`]. What one
+    /// wrote then can be told in its own log alone, from the place on. It is
+    /// owed for until everything is copied from it, or until that log is read
+    /// past the time.
     UnnamedOn,
 }
 
@@ -111,6 +111,25 @@ impl SourceMark {
     }
 }
 
+/// A server that did not give every transaction a GTID when it was seen.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Owed {
+    /// The server, by its UUID.
+    pub server: String,
+    /// Everything was copied from another one since. The rows here are that
+    /// one's then, and what this one wrote matters where it answers itself.
+    pub settled: bool,
+}
+
+/// When a file of a log was begun, in Unix seconds of its server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileBegun {
+    /// The file was opened, and says so: then, by the server of that number.
+    At(u32, u32),
+    /// A copy names the file and does not open it. It was there at that time.
+    Until(u32),
+}
+
 /// A place in the log of one server: all that says so, or nothing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogPlace {
@@ -120,9 +139,8 @@ pub struct LogPlace {
     pub file: String,
     /// The offset in it.
     pub position: u64,
-    /// When the file was begun, in Unix seconds, and by the server of which
-    /// number. A copy names the file and does not open it.
-    pub begun: Option<(u32, u32)>,
+    /// When the file was begun. `None` of a server that does not date it.
+    pub begun: Option<FileBegun>,
 }
 
 impl LogPlace {
@@ -135,25 +153,45 @@ impl LogPlace {
     /// The place as it is stored.
     #[must_use]
     pub fn encoded(&self) -> String {
-        let (at, by) = self.begun.unwrap_or_default();
-        format!("{} {} {at} {by} {}", self.server, self.position, self.file)
+        let begun = match self.begun {
+            Some(FileBegun::At(time, by)) => format!("{time} {by}"),
+            Some(FileBegun::Until(time)) => format!("<={time} 0"),
+            None => "0 0".to_owned(),
+        };
+        format!("{} {} {begun} {}", self.server, self.position, self.file)
     }
 
     fn decoded(stored: &str) -> Option<Self> {
         let mut parts = stored.splitn(5, ' ');
         let server = parts.next()?.to_owned();
         let position = parts.next()?.parse().ok()?;
-        let (at, by) = (
-            parts.next()?.parse::<u32>().ok()?,
-            parts.next()?.parse::<u32>().ok()?,
-        );
+        let time = parts.next()?;
+        let by = parts.next()?.parse::<u32>().ok()?;
+        let begun = match time.strip_prefix("<=") {
+            Some(time) => Some(FileBegun::Until(time.parse().ok()?)),
+            None => Some(time.parse().ok()?)
+                .filter(|time| *time != 0)
+                .map(|time| FileBegun::At(time, by)),
+        };
         Some(Self {
             server,
             position,
-            begun: (at != 0).then_some((at, by)),
+            begun,
             file: parts.next().filter(|file| !file.is_empty())?.to_owned(),
         })
     }
+}
+
+/// What stands behind a server that is owed for where it answers itself alone.
+const SETTLED: char = '*';
+
+/// The servers as they are stored, with a space between them.
+fn written(servers: &[Owed]) -> Option<String> {
+    let servers = servers.iter().map(|owed| {
+        let mark = if owed.settled { "*" } else { "" };
+        format!("{}{mark}", owed.server)
+    });
+    Some(servers.collect::<Vec<_>>().join(" ")).filter(|stored| !stored.is_empty())
 }
 
 /// What the server a database is of calls itself. It outlives the position,
@@ -656,29 +694,68 @@ impl MetaStore {
     /// # Errors
     ///
     /// Returns an error when the settings cannot be read.
-    pub fn servers_owed_for(&self, database_id: &str) -> Result<Vec<String>> {
+    pub fn servers_owed_for(&self, database_id: &str) -> Result<Vec<Owed>> {
         let stored = self.source_mark(SourceMark::UnnamedOn, database_id)?;
         let stored = stored.unwrap_or_default();
-        Ok(stored.split_whitespace().map(str::to_owned).collect())
+        let owed = |stored: &str| {
+            let server = stored.strip_suffix(SETTLED);
+            Owed {
+                server: server.unwrap_or(stored).to_owned(),
+                settled: server.is_some(),
+            }
+        };
+        Ok(stored.split_whitespace().map(owed).collect())
     }
 
-    /// Puts `server` among them, or takes it away.
+    /// Puts `server` among them, or takes it away. One that is there stays as
+    /// it is: two servers that answer in turn, one of them for hours without
+    /// `gtid_mode = ON`, would cost a copy each time the other one does.
     ///
     /// # Errors
     ///
     /// Returns an error when the settings cannot be read or written.
     pub fn owe_for_server(&self, database_id: &str, server: &str, owed: bool) -> Result<()> {
         let mut servers = self.servers_owed_for(database_id)?;
-        if servers.iter().any(|known| known == server) == owed {
+        if servers.iter().any(|known| known.server == server) == owed {
             return Ok(());
         }
         if owed {
-            servers.push(server.to_owned());
+            servers.push(Owed {
+                server: server.to_owned(),
+                settled: false,
+            });
         } else {
-            servers.retain(|known| known != server);
+            servers.retain(|known| known.server != server);
         }
-        let servers = Some(servers.join(" ")).filter(|servers| !servers.is_empty());
-        self.set_source_mark(SourceMark::UnnamedOn, database_id, servers.as_deref())
+        let stored = written(&servers);
+        self.set_source_mark(SourceMark::UnnamedOn, database_id, stored.as_deref())
+    }
+
+    /// What is owed once everything is copied from `server`: nothing for it,
+    /// but where `unnamed` it goes on without `gtid_mode = ON`, and for any
+    /// other one where that answers itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn owed_after_a_copy(
+        &self,
+        database_id: &str,
+        server: &str,
+        unnamed: bool,
+    ) -> Result<Option<String>> {
+        let mut servers = self.servers_owed_for(database_id)?;
+        servers.retain(|known| known.server != server);
+        for other in &mut servers {
+            other.settled = true;
+        }
+        if unnamed {
+            servers.push(Owed {
+                server: server.to_owned(),
+                settled: false,
+            });
+        }
+        Ok(written(&servers))
     }
 
     /// Whether the database is polled at the moment. A position in a log that

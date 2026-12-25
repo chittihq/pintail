@@ -34,7 +34,9 @@ pub use control::{
     InviteRecord, NewApiKey, NewAuditEvent, NewInvite, SyncRunRecord, TableRecord, UserRecord,
     WorkspaceMemberRecord, WorkspaceRecord,
 };
-pub use fences::{CopyMark, LogPlace, PolledSource, SPELLINGS_REASON, SnapshotFence, SourceMark};
+pub use fences::{
+    CopyMark, FileBegun, LogPlace, Owed, PolledSource, SPELLINGS_REASON, SnapshotFence, SourceMark,
+};
 pub use maintenance::AgePrune;
 
 const CURRENT_SCHEMA_VERSION: u32 = 26;
@@ -3517,6 +3519,8 @@ impl MetaStore {
         server: Option<&str>,
         now: &str,
     ) -> Result<()> {
+        // The copy may come from another server than those.
+        let owed = self.source_mark(SourceMark::UnnamedOn, database_id)?;
         let transaction = self
             .connection
             .unchecked_transaction()
@@ -3532,6 +3536,11 @@ impl MetaStore {
             .context("failed to clear source checkpoint")?;
         clear_cascade_queue(&transaction, database_id, None)?;
         fences::remove_all(&transaction, database_id)?;
+        if let Some(owed) = owed {
+            let (key, owed) = SourceMark::UnnamedOn.entry(database_id, owed);
+            self.set_setting(&key, &owed)?;
+            fences::follow_source_marks(&transaction, database_id)?;
+        }
         // How far polling had come at one server says nothing of the rows that
         // come from another.
         transaction

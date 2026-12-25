@@ -273,6 +273,28 @@ impl Mirror {
         .await
     }
 
+    /// Why a cycle would copy everything, which it is not allowed to.
+    async fn refusal(&self) -> String {
+        let (report, targets) = self.open();
+        let options = CdcOptions {
+            blocking: false,
+            auto_resnapshot: false,
+            ..CdcOptions::default()
+        };
+        let cycle = run_cdc(
+            &self.pool,
+            &self.metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            options,
+        );
+        match Box::pin(cycle).await {
+            Ok(_) => "nothing to copy for".to_owned(),
+            Err(error) => error.to_string(),
+        }
+    }
+
     async fn cycle(&self) {
         self.try_cycle().await.expect("catch-up");
     }
@@ -4176,24 +4198,29 @@ async fn transactions_without_a_name_in_files_of_their_own_are_not_stepped_over(
 }
 
 /// The logs of a source are numbered anew, which leaves it all of its history
-/// that this mirror needs. Only where the file this mirror stands in is not
-/// there, and later ones are, does that look like a purge: one copy is made
-/// then, and the reason given.
+/// that this mirror needs. What came after the place without a name is gone
+/// with the old log all the same, whatever number the new one has, so one copy
+/// is made, and the reason given. Then the mirror goes on.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn logs_that_are_numbered_anew_cost_no_copy_but_where_a_file_is_gone() {
+async fn logs_that_are_numbered_anew_cost_one_copy() {
     let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
     mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS; INSERT INTO line VALUES (1);");
     mirror.cycle().await;
-    for (id, number, higher) in [
-        (2, 1, false),
-        (3, 700, true),
-        (4, 700, false),
-        (5, 3, false),
+    for (id, number, why) in [
+        (2, 1, "is gone"),
+        (3, 700, "is gone"),
+        (4, 701, "the log was started over"),
+        (5, 3, "is gone"),
     ] {
+        // Files are dated to the second.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         mirror.renumber_logs(number);
+        let reason = mirror.refusal().await;
+        assert!(reason.contains(why), "numbered from {number}: {reason}");
+        assert!(reason.contains("where this mirror stands"), "{reason}");
         for (write, copied) in [
-            (String::new(), higher),
+            (String::new(), true),
             (
                 format!("FLUSH BINARY LOGS; INSERT INTO line VALUES ({id});"),
                 false,
@@ -4206,6 +4233,34 @@ async fn logs_that_are_numbered_anew_cost_no_copy_but_where_a_file_is_gone() {
             mirror.assert_exact("line");
         }
     }
+}
+
+/// An account that may not ask where the log ends pays a debt too, by reading
+/// the log to its last file. The next server costs no copy then.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_debt_is_paid_without_the_right_to_ask_for_the_end() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("INSERT INTO line VALUES (1);");
+    mirror.cycle().await;
+    mirror.revoke("REPLICATION CLIENT");
+    let owed = |mirror: &Mirror| {
+        mirror
+            .metadata()
+            .servers_owed_for(DATABASE_ID)
+            .expect("read")
+    };
+    mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE;");
+    let result = mirror.try_cycle_with(true).await.expect("a wait");
+    assert!(result.stream.waits_for_source);
+    drop(result);
+    assert_eq!(owed(&mirror).len(), 1);
+    mirror.source("SET GLOBAL gtid_mode = ON; INSERT INTO line VALUES (2);");
+    let result = mirror.try_cycle_with(true).await.expect("catch-up");
+    assert!(!result.recopied);
+    drop(result);
+    assert_eq!(owed(&mirror), []);
+    mirror.assert_exact("line");
 }
 
 /// The mode is taken down while a stream is open, which goes on until it comes
@@ -4252,4 +4307,198 @@ async fn an_open_stream_that_meets_a_transaction_without_a_name_waits() {
         drop(result);
         mirror.assert_exact("line");
     }
+}
+
+/// What a source wrote without a name after the mirror's place, in a log that
+/// is there no more when the mirror looks again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_log_that_is_started_over_takes_no_row_with_it() {
+    let down = "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE;";
+    let up = "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON;";
+    let mut lost = Vec::new();
+    let number = |mirror: &Mirror| {
+        let file = mirror.checkpoint().binlog_file.expect("a file");
+        let (_, number) = file.rsplit_once('.').expect("a number");
+        number.parse::<u32>().expect("a number")
+    };
+    for case in [
+        "lower",
+        "equal",
+        "higher",
+        "written after, lower",
+        "written after, the server begins in a file of the place's name",
+        "a copy's place, equal",
+        "a copy's place, written after, the server begins in a file of its name",
+        "another base name",
+    ] {
+        let mut mirror = if case == "another base name" {
+            Mirror::on(
+                restartable_source(),
+                "CREATE TABLE line (id INT PRIMARY KEY);",
+            )
+            .await
+        } else {
+            Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await
+        };
+        mirror.source(
+            "FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS; \
+             FLUSH BINARY LOGS; INSERT INTO line VALUES (1);",
+        );
+        mirror.cycle().await;
+        if case.starts_with("a copy's place") {
+            mirror.copy_everything_again().await;
+        }
+        let stands = number(&mirror);
+        let nameless = format!("{down} INSERT INTO line VALUES (20); {up}");
+        let after = case.contains("written after");
+        if !after {
+            mirror.source(&nameless);
+        }
+        match case {
+            "lower" | "written after, lower" => mirror.renumber_logs(1),
+            "equal" | "a copy's place, equal" => mirror.renumber_logs(stands),
+            "higher" => mirror.renumber_logs(stands + 50),
+            "another base name" => restart_with_other_logs(&mut mirror),
+            // Four steps of the mode, and a file each.
+            _ => mirror.renumber_logs(stands - 4),
+        }
+        if after {
+            mirror.source(&nameless);
+        }
+        let result = mirror.try_cycle_with(true).await.expect(case);
+        let (recopied, waits) = (result.recopied, result.stream.waits_for_source);
+        drop(result);
+        let here = mirror.mirrored("line");
+        assert!(recopied && !waits, "{case}");
+        if !here.contains(&"20".to_owned()) {
+            lost.push(case);
+        }
+    }
+    assert_eq!(
+        lost,
+        Vec::<&str>::new(),
+        "the row is not here, and nothing says so"
+    );
+}
+
+/// A source whose data outlives a restart, and whose log has the name of the
+/// server's own choice.
+fn restartable_source() -> MysqlContainer {
+    let name = format!("pintail-m4-restartable-{}", std::process::id());
+    let run = std::process::Command::new("docker")
+        .args(["run", "--detach", "--name", &name, "--publish", "0:3306"])
+        .args(["--env", "MYSQL_ROOT_PASSWORD=pintail-root"])
+        .args(["--env", "MYSQL_DATABASE=app", "mysql:8.4"])
+        .args(["--server-id=317", "--gtid-mode=ON"])
+        .args(["--enforce-gtid-consistency=ON"])
+        .output()
+        .expect("docker");
+    assert!(run.status.success(), "{run:?}");
+    ready(MysqlContainer {
+        name,
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        client: "mysql".to_owned(),
+    })
+}
+
+fn ready(mut source: MysqlContainer) -> MysqlContainer {
+    let mut answers = 0;
+    while answers < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        answers = if source.query_batch("SELECT 1;").is_ok() {
+            answers + 1
+        } else {
+            0
+        };
+    }
+    let port = std::process::Command::new("docker")
+        .args(["port", &source.name, "3306/tcp"])
+        .output()
+        .expect("docker");
+    let port = String::from_utf8(port.stdout).expect("text");
+    let port = port.lines().next().and_then(|line| line.rsplit(':').next());
+    source.port = port.expect("a port").parse().expect("a number");
+    source
+}
+
+fn restart_with_other_logs(mirror: &mut Mirror) {
+    let name = mirror.mysql.name.clone();
+    let config = "printf '[mysqld]\\nlog-bin=renamed\\n' > /etc/mysql/conf.d/log.cnf";
+    for arguments in [
+        vec!["exec", &name, "sh", "-c", config],
+        vec!["restart", &name],
+    ] {
+        let done = std::process::Command::new("docker")
+            .args(arguments)
+            .output()
+            .expect("docker");
+        assert!(done.status.success(), "{done:?}");
+    }
+    let source = MysqlContainer {
+        name: name.clone(),
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        client: "mysql".to_owned(),
+    };
+    let source = ready(source);
+    mirror.mysql.port = source.port;
+    std::mem::forget(source);
+    mirror.pool = super::source_pool(Opts::from_url(&mirror.mysql.dsn()).expect("DSN"));
+}
+
+/// A server refuses a transaction without a name on an open stream, and is gone
+/// before it is asked anything else. The next one has all the names, and the
+/// row, and its log does not tell of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_refusal_is_kept_when_the_server_is_gone_right_after_it() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("INSERT INTO line VALUES (1);");
+    mirror.cycle().await;
+    let (relay, pool) = mirror.relayed();
+    let (report, targets) = mirror.open();
+    let options = CdcOptions {
+        blocking: false,
+        follow: Some(std::time::Duration::from_secs(8)),
+        ..CdcOptions::default()
+    };
+    let cycle = Box::pin(run_cdc(
+        &pool,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        options,
+    ));
+    let writes = async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // The question after the refusal.
+        relay.cut_at("gtid_mode", 0);
+        mirror.source(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+             INSERT INTO line VALUES (20);",
+        );
+    };
+    let (ended, ()) = tokio::join!(cycle, writes);
+    assert!(relay.has_cut() && ended.is_err());
+    drop(ended);
+
+    let other = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let executed = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\\n', '');");
+    other
+        .query_batch(&format!(
+            "SET sql_log_bin = 0; CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; \
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%'; CREATE TABLE line (id INT PRIMARY KEY); \
+             INSERT INTO line VALUES (1),(20); SET GLOBAL gtid_purged = '+{}';",
+            executed.trim()
+        ))
+        .expect("the other server");
+    mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+    let result = mirror.try_cycle_with(true).await.expect("catch-up");
+    assert!(result.recopied && !result.stream.waits_for_source);
+    drop(result);
+    assert_eq!(mirror.mirrored("line"), ["1", "20"]);
 }

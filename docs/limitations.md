@@ -951,18 +951,22 @@ stays readable as a list of things to fix.
   polled. Under polling the copy of a single table is refused for as long, if
   the account lacks `REPLICATION CLIENT`.
 - A transaction that was written without a GTID costs one copy of everything
-  once `gtid_mode` is `ON` again. So does a source whose mode was seen, where
-  its log cannot show afterwards that there was none: after a switch to another
-  server, after `RESET BINARY LOGS`, or where the file the mirror stood in is
-  gone, as after a purge while the mirror was not running or was making a long
-  copy.
+  once `gtid_mode` is `ON` again. So does every case in which the source's log
+  cannot show that there was none, whether there was or not: after
+  `RESET BINARY LOGS`, at whatever number the new log begins, after a change of
+  the log's base name, where the file the mirror stood in was purged while it
+  was not running or was making a long copy, or lost its end in a crash; and
+  after a switch to another server while one was seen under another mode, or
+  back to that one. The log of Pintail gives the reason each time.
 - Such a transaction is missed without a word where the mirror neither saw the
-  mode nor has a place in that log: written on another server before a switch to
-  it; in a log that was started over and purged before the mirror looked, or by
-  an account that may not ask for the log files; or between a copy by an account
-  that lacks `REPLICATION CLIENT` and the first change after it. Take a forced
-  snapshot then. Releases 0.1.6 to 0.1.9 can miss it on the same server as well,
-  and an upgrade does not bring it back.
+  mode nor has a place in the log it is in: written on another server before a
+  switch to it; between a copy by an account that lacks `REPLICATION CLIENT` and
+  the first change after it; or before the first start of a release that keeps
+  the place, if the file is gone by then. So it is where the log was started
+  over within the second in which its file began or a copy was made, and the new
+  file can be read from the same offset on. Take a forced snapshot then.
+  Releases 0.1.6 to 0.1.9 can miss it on the same server as well, and an upgrade
+  does not bring it back.
 - A database whose DSN has `pool_max=1` cannot be copied, and neither can a
   table of it: a copy needs two connections, and waits for the second without
   end.

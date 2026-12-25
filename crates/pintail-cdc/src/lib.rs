@@ -787,7 +787,6 @@ async fn run_cdc_inner(
     let mut resnapshot_attempted = false;
     let mut handed_over = ChangedNames::default();
     let resnapshot_context = AutoResnapshotContext {
-        pool,
         metadata_path,
         database_id,
         report,
@@ -828,10 +827,13 @@ async fn run_cdc_inner(
     }
     // The position a copy of everything goes on from, where the source may be
     // copied from again.
+    // The server whose log was asked for. What follows from its answer is
+    // done with that one, whichever else answers at its address.
+    let mut asked: Option<Source>;
     macro_rules! recover {
         ($error:expr) => {
             match Box::pin(resnapshot_context.recover(
-                $error,
+                (asked.take().as_ref().map_or(pool, Source::pool), $error),
                 &mut targets,
                 &mut target_indexes,
                 &mut blocked_targets,
@@ -846,6 +848,7 @@ async fn run_cdc_inner(
         };
     }
     loop {
+        asked = None;
         // Every path back here - start, reconnect, recopy - rebuilt the
         // position from its checkpoint, which does not carry the floor.
         let stored_at_resume = stored_version_floor(target_indexes.values().map(|i| &targets[*i]));
@@ -1023,7 +1026,7 @@ async fn run_cdc_inner(
         let opened = tokio::time::timeout(
             options.stream_stall,
             Box::pin(open_stream(
-                pool,
+                (pool, &mut asked),
                 &metadata,
                 (database_id, &report.database),
                 &position,
@@ -2248,6 +2251,16 @@ async fn run_cdc_inner(
         } else {
             flush!();
         }
+        // It has such a transaction, whoever answers next.
+        let refused = stream_error.as_ref().is_some_and(is_of_a_nameless);
+        let unnamed = if refused {
+            if let Some(server) = &position.sent_by {
+                metadata.owe_for_server(database_id, server, true)?;
+            }
+            names_are_missing(source.pool()).await
+        } else {
+            Ok(false)
+        };
         close_source(source, options.stream_stall).await;
         if let Some(why) = other_log {
             guard::doubt_by_log(&metadata, database_id, stream_called.as_deref(), why)?;
@@ -2257,7 +2270,7 @@ async fn run_cdc_inner(
         if let Some(error) = stream_error {
             // A copy would not be the last one while the source writes such.
             // The next look finds the mode, and waits for it.
-            if is_of_a_nameless(&error) && names_are_missing(pool).await? {
+            if unnamed? {
                 let checkpoint = metadata.snapshot_checkpoint(database_id)?;
                 let checkpoint = checkpoint.ok_or_else(|| {
                     CdcError::InvalidCheckpoint("CDC position disappeared".to_owned())
@@ -2344,7 +2357,6 @@ async fn run_cdc_inner(
 }
 
 struct AutoResnapshotContext<'a> {
-    pool: &'a Pool,
     metadata_path: &'a Path,
     database_id: &'a str,
     report: &'a ProbeReport,
@@ -2355,7 +2367,7 @@ struct AutoResnapshotContext<'a> {
 impl AutoResnapshotContext<'_> {
     async fn recover(
         &self,
-        error: CdcError,
+        (pool, error): (&Pool, CdcError),
         targets: &mut Vec<CdcTarget>,
         target_indexes: &mut BTreeMap<String, usize>,
         blocked_targets: &mut BTreeSet<usize>,
@@ -2365,7 +2377,7 @@ impl AutoResnapshotContext<'_> {
         let metadata = &MetaStore::open(self.metadata_path)?;
         // Before anything is marked, emptied or retired.
         let admission = Box::pin(in_time(admit(
-            self.pool,
+            pool,
             self.metadata_path,
             self.database_id,
             &self.report.database,
@@ -5763,6 +5775,34 @@ struct Begun {
     owed_until: Option<String>,
 }
 
+impl Begun {
+    /// The file the stream begins in, by its first event. `None` where it
+    /// fails before it says so.
+    async fn begins_in(&mut self) -> Result<Option<String>, CdcError> {
+        let first = self.stream.next().await;
+        let begins = match &first {
+            Some(Ok(event)) => place::begins_in(event)?,
+            _ => None,
+        };
+        self.first.push_back(first);
+        Ok(begins)
+    }
+
+    /// Whether the file it begins in, `begins`, has the name of that of
+    /// `place` and is another one.
+    async fn opens_another(&mut self, begins: &str, place: &LogPlace) -> bool {
+        if begins != place.file {
+            return false;
+        }
+        let next = self.stream.next().await;
+        let another = matches!(&next, Some(Ok(event))
+            if event.header().event_type_raw() == FORMAT_DESCRIPTION_EVENT
+                && place::is_another(place, event));
+        self.first.push_back(next);
+        another
+    }
+}
+
 /// What a stream sent, as far as that was read already.
 type ReadAlready = VecDeque<Option<Result<mysql_async::binlog::events::Event, MysqlError>>>;
 
@@ -5791,9 +5831,10 @@ async fn said_in_time<T>(
 }
 
 /// Opens the log at `position` on a server that passes the guard; `None`
-/// where it does not. With `end`, says where that log ends.
+/// where it does not. With `end`, says where that log ends. That server is
+/// `asked` from there on, whatever comes of it.
 async fn open_stream(
-    pool: &Pool,
+    (pool, asked): (&Pool, &mut Option<Source>),
     metadata: &MetaStore,
     (database_id, database): (&str, &str),
     position: &StreamPosition,
@@ -5810,6 +5851,8 @@ async fn open_stream(
     let purpose = guard::Purpose::Stream;
     let (said, answer) = guard::ask(&mut connection, &known, database, purpose).await?;
     guard::note(metadata, database_id, &known, &said, &answer)?;
+    let source = guard::bound(connection.opts(), said.server.called.clone());
+    *asked = Some(source.again());
     match answer {
         guard::Answer::Stands(wait) => {
             if wait.mode.is_some() {
@@ -5845,7 +5888,6 @@ async fn open_stream(
     } else {
         None
     };
-    let source = guard::bound(connection.opts(), said.server.called.clone());
     let mut begun = Begun {
         stream: dump(connection, position.request(server_id, blocking)?).await?,
         first: ReadAlready::new(),
@@ -5854,14 +5896,11 @@ async fn open_stream(
         owed_until: end.as_ref().filter(|_| owes).map(|end| end.file.clone()),
     };
     if let Some(stand) = stand {
-        let first = begun.stream.next().await;
-        let begins = match &first {
-            Some(Ok(event)) => place::begins_in(event)?,
-            _ => None,
-        };
-        begun.first.push_back(first);
         // Nothing follows from a stream that fails before it begins.
-        if let Some(begins) = begins {
+        if let Some(begins) = begun.begins_in().await? {
+            if owes && begun.owed_until.is_none() {
+                begun.owed_until = place::last_file(&source, &said.server, &begins).await?;
+            }
             let places = (position, server_id, blocking);
             begun = from_the_place(&source, &said.server, &stand, places, begun, &begins).await?;
         }
@@ -5892,48 +5931,41 @@ async fn from_the_place(
 ) -> Result<Begun, CdcError> {
     let mut step = stand.begins(begins);
     if let (place::Step::Look, Some(place)) = (&step, stand.place()) {
-        let look = if place.file == begins {
-            let next = begun.stream.next().await;
-            let opened = match &next {
-                Some(Ok(event)) if event.header().event_type_raw() == FORMAT_DESCRIPTION_EVENT => {
-                    Some(place::opened(event))
-                }
-                _ => None,
-            };
-            begun.first.push_back(next);
-            // It fails before it says anything.
-            let Some(opened) = opened else {
-                return Ok(begun);
-            };
-            opened
-        } else {
-            place::look(source, server, place).await?
-        };
+        let look = place::look(source, server, place).await?;
         step = stand.seen(&look, begins);
     }
-    let (file, pos, at_the_place) = match (step, stand.place()) {
+    let place = match (step, stand.place()) {
         (place::Step::Copy(reason), _) => return Err(CdcError::NeedsResync { reason }),
-        (place::Step::AtThePlace, Some(place)) => (place.file.clone(), place.position, true),
-        (place::Step::FromTheStart, _) => match place::first_file(source).await? {
-            Some(first) if first != begins => (first, 4, false),
-            _ => return Ok(begun),
-        },
+        (place::Step::AtThePlace, Some(place)) => {
+            let request = position
+                .request(server_id, blocking)?
+                .with_filename(place.file.as_bytes())
+                .with_pos(place.position);
+            let owed_until = begun.owed_until;
+            drop(begun.stream);
+            // Behind an address with several servers, to the same one.
+            let connection = pintail_probe::connect(source.again().pool()).await?;
+            begun = Begun {
+                stream: dump(connection, request).await?,
+                first: ReadAlready::new(),
+                at_the_place: true,
+                owed_until,
+            };
+            if begun.begins_in().await?.is_none() {
+                return Ok(begun);
+            }
+            place
+        }
+        (_, Some(place)) if place.file == begins => place,
+        // No place, or one that is passed on the way.
         _ => return Ok(begun),
     };
-    let request = position
-        .request(server_id, blocking)?
-        .with_filename(file.as_bytes())
-        .with_pos(pos);
-    let owed_until = begun.owed_until;
-    drop(begun.stream);
-    // Behind an address with several servers, to the same one.
-    let connection = pintail_probe::connect(source.again().pool()).await?;
-    Ok(Begun {
-        stream: dump(connection, request).await?,
-        first: ReadAlready::new(),
-        at_the_place,
-        owed_until,
-    })
+    // It was looked at on another connection, a moment ago.
+    if stand.is_recorded() && begun.opens_another(&place.file, place).await {
+        let reason = format!("the log was started over while {} was opened", place.file);
+        return Err(CdcError::NeedsResync { reason });
+    }
+    Ok(begun)
 }
 
 async fn reconnect_from_checkpoint(
@@ -8268,7 +8300,8 @@ fn is_of_a_nameless(error: &MysqlError) -> bool {
         if server.code == 1236 && place::is_of_a_nameless(&server.message))
 }
 
-/// Whether the source does not give every transaction a GTID at the moment.
+/// Whether the server `pool` leads to does not give every transaction a GTID at
+/// the moment.
 async fn names_are_missing(pool: &Pool) -> Result<bool, CdcError> {
     let ask = async {
         let mut connection = pintail_probe::connect(pool).await?;

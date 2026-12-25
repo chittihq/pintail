@@ -31,7 +31,9 @@ use chrono::Utc;
 use mysql_async::{
     IsolationLevel, Pool, Row, Transaction, TxOpts, Value as MysqlValue, prelude::Queryable,
 };
-use pintail_meta::{CopyMark, LogPlace, MetaStore, SnapshotChunkStatus, SnapshotFence, SourceMark};
+use pintail_meta::{
+    CopyMark, FileBegun, LogPlace, MetaStore, SnapshotChunkStatus, SnapshotFence, SourceMark,
+};
 use pintail_probe::{ProbeReport, SourceColumn, SourceFlavor, SourceTable};
 use pintail_store::{StoreError, TableStore};
 use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, SchemaError, StoredRow, Value};
@@ -585,13 +587,17 @@ async fn run_snapshot_inner(
         &captured_position
     };
     let marks = marks_of(
+        &metadata,
+        database_id,
         &mut coordinator,
         &captured_position,
         report.server.flavor,
         copied_from,
     )
     .await;
-    let position = match preserve_handoff_position(&metadata, database_id, handed_on, &marks) {
+    let handed_on = marks
+        .and_then(|marks| preserve_handoff_position(&metadata, database_id, handed_on, &marks));
+    let position = match handed_on {
         Ok(position) => position,
         Err(error) => {
             if globally_consistent {
@@ -2279,55 +2285,62 @@ pub async fn server_name(connection: &mut mysql_async::Conn) -> Option<String> {
 /// position by file and offset is of, and for a stream that goes by the names
 /// of transactions the place in whose log it is. By that it finds the
 /// transactions that have none. A source that does not name all of them at the
-/// moment is noted.
+/// moment is noted. `None` takes a mark away.
+///
+/// The file is not opened, which would hold the lock for longer: that it was
+/// there at this time tells it from a later one of its name.
 async fn marks_of(
+    metadata: &MetaStore,
+    database_id: &str,
     connection: &mut mysql_async::Conn,
     position: &SnapshotPosition,
     flavor: SourceFlavor,
     copied_from: Option<String>,
-) -> Vec<(SourceMark, String)> {
+) -> Result<Vec<(SourceMark, Option<String>)>, SnapshotError> {
     let mut marks = Vec::new();
-    marks.extend(copied_from.map(|server| (SourceMark::CopiedFrom, server)));
+    marks.extend(copied_from.map(|server| (SourceMark::CopiedFrom, Some(server))));
     let SnapshotPosition::Gtid { file, position, .. } = position else {
-        return marks;
+        return Ok(marks);
     };
     if flavor != SourceFlavor::Mysql {
-        return marks;
+        return Ok(marks);
     }
     let Some(server) = server_name(connection).await else {
-        return marks;
+        return Ok(marks);
     };
     let mode = connection
         .query_first::<String, _>("SELECT @@GLOBAL.gtid_mode")
         .await;
-    if !matches!(mode, Ok(Some(mode)) if mode.eq_ignore_ascii_case("ON")) {
-        marks.push((SourceMark::UnnamedOn, server.clone()));
-    }
+    let unnamed = !matches!(mode, Ok(Some(mode)) if mode.eq_ignore_ascii_case("ON"));
+    let owed = metadata.owed_after_a_copy(database_id, &server, unnamed)?;
+    marks.push((SourceMark::UnnamedOn, owed));
     if let (Some(file), Some(position)) = (file.clone(), *position) {
-        let begun = None;
+        let now = connection
+            .query_first::<u32, _>("SELECT UNIX_TIMESTAMP()")
+            .await?;
         let place = LogPlace {
             server,
             file,
             position,
-            begun,
+            begun: now.map(FileBegun::Until),
         };
-        marks.push((SourceMark::Place, place.encoded()));
+        marks.push((SourceMark::Place, Some(place.encoded())));
     }
-    marks
+    Ok(marks)
 }
 
 fn preserve_handoff_position(
     metadata: &MetaStore,
     database_id: &str,
     position: &SnapshotPosition,
-    marks: &[(SourceMark, String)],
+    marks: &[(SourceMark, Option<String>)],
 ) -> Result<SnapshotPosition, SnapshotError> {
     let now = Utc::now().to_rfc3339();
     // Of the position kept, not of a later copy's: before it, so that no
     // position is ever there without it.
     if metadata.snapshot_checkpoint(database_id)?.is_none() {
         for (mark, value) in marks {
-            metadata.set_source_mark(*mark, database_id, Some(value))?;
+            metadata.set_source_mark(*mark, database_id, value.as_deref())?;
         }
     }
     match position {

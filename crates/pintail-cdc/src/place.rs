@@ -8,18 +8,28 @@
 //! to `ON` or from there. So where the server begins after the file this
 //! mirror stands in, the log is opened at the place itself, with the names
 //! beside it. The server then sends what is missing from there on, and refuses
-//! at a transaction without a name, which costs a copy of everything. A log
-//! that was started over is read from its first file in the same way.
+//! at a transaction without a name, which costs a copy of everything.
 //!
 //! Two things are kept for that. The place is one record, of a server, a file,
 //! how that began and the offset, and is written with the position or not at
-//! all: on another server, or in another file of the name, there is no place.
-//! And a server that was seen in such a mode is owed for: what it wrote then
-//! has to be read from the place in its own log, or everything is copied.
-//! Where that cannot be told, everything is copied once, and the log says why.
+//! all. And a server that was seen in such a mode is owed for: what it wrote
+//! then has to be read from the place in its own log.
+//!
+//! Where there is a place in the log of the server that answers, the mirror
+//! goes on only if that is still the same log: it has the file, that began
+//! when it did, and can be read from the offset on. A log that was started
+//! over, purged, cut short or renamed cannot show what came after the place,
+//! so everything is copied then, and the reason logged. The next place is one
+//! in the log as it is now, so that costs one copy. A server that does not
+//! date its files proves nothing and is not asked to.
+//!
+//! What another server was seen to write without a name could be here only by
+//! its log, which is read from the place, or by a copy. So it matters where
+//! there is no place, and until something was copied. For the server itself it
+//! matters until its own log was read, or it was copied from.
 
 use mysql_async::binlog::events::{Event, EventData};
-use pintail_meta::{LogPlace, MetaStore};
+use pintail_meta::{FileBegun, LogPlace, MetaStore, Owed};
 
 use crate::{
     CdcError, SourceServer, guard,
@@ -37,7 +47,7 @@ pub(crate) struct Stand {
     /// of that file is read then.
     recorded: bool,
     /// The servers that were seen without `gtid_mode = ON`.
-    owed: Vec<String>,
+    owed: Vec<Owed>,
     server: String,
 }
 
@@ -50,9 +60,6 @@ pub(crate) enum Step {
     Look,
     /// The log is opened at the place.
     AtThePlace,
-    /// The log was started over since, and is opened at the first file it has:
-    /// all of it is new here.
-    FromTheStart,
     /// Everything is copied, for this reason.
     Copy(String),
 }
@@ -60,8 +67,7 @@ pub(crate) enum Step {
 /// What a server has at a place in its log.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Look {
-    /// No such file. It was purged, or the log was started over and numbered
-    /// higher: nothing tells the two apart for certain.
+    /// No such file. It was purged, or the log was started over or renamed.
     NoFile,
     /// A file that began then, by the server of that number, where it says so,
     /// and whether it can be read from the offset on.
@@ -94,7 +100,8 @@ impl Stand {
                 }),
         };
         Ok(Self {
-            recorded: recorded.is_some() && place.is_some(),
+            recorded: recorded.is_some()
+                && place.as_ref().is_some_and(|place| place.begun.is_some()),
             place,
             owed: metadata.servers_owed_for(database_id)?,
             server: server.to_owned(),
@@ -105,47 +112,48 @@ impl Stand {
         self.place.as_ref()
     }
 
-    /// Whether a transaction without a name may be there that this server has
-    /// to show.
-    pub(crate) const fn owes(&self) -> bool {
-        !self.owed.is_empty()
+    /// Whether the place was recorded, and says which file it is in.
+    pub(crate) const fn is_recorded(&self) -> bool {
+        self.recorded
+    }
+
+    /// Whether this server was seen without `gtid_mode = ON`, and its log not
+    /// read past that.
+    pub(crate) fn owes(&self) -> bool {
+        self.owed.iter().any(|owed| owed.server == self.server)
+    }
+
+    /// The servers for which a transaction without a name may be missing that
+    /// the log of this one does not have to show.
+    fn unread(&self) -> Vec<&str> {
+        let counts = |owed: &&Owed| !owed.settled || owed.server == self.server;
+        let owed = self.owed.iter().filter(counts);
+        owed.map(|owed| owed.server.as_str()).collect()
     }
 
     /// Whether anything can follow from where the server begins.
-    pub(crate) const fn matters(&self) -> bool {
-        self.place.is_some() || self.owes()
+    pub(crate) fn matters(&self) -> bool {
+        self.place.is_some() || !self.unread().is_empty()
     }
 
     /// The server begins in the file `begins`.
     pub(crate) fn begins(&self, begins: &str) -> Step {
-        if self.owes() {
-            if self.owed.iter().any(|owed| *owed != self.server) {
-                return self.copy(&format!(
-                    "server {} answers now, whose log does not tell",
-                    self.server
-                ));
-            }
-            if !self.recorded {
-                return self.copy("the place in its log where this mirror stands is not known");
-            }
+        if self.recorded {
+            return Step::Look;
         }
-        let Some(place) = &self.place else {
-            return Step::AsBegun;
-        };
-        let same_log = log_base_name(&place.file) == log_base_name(begins);
-        if same_log && log_order(&place.file, 0) < log_order(begins, 0)
-            || self.recorded && place.file == begins
-        {
-            Step::Look
-        } else if self.owes() && place.file != begins {
-            self.copy(&format!(
-                "its log begins in {begins} now, before {}, where this mirror stands",
-                place.file
-            ))
-        } else if self.recorded && place.file != begins {
-            Step::FromTheStart
-        } else {
-            Step::AsBegun
+        let unread = self.unread();
+        if !unread.is_empty() {
+            return Step::Copy(format!(
+                "server {} did not have gtid_mode = ON for a while, and what it wrote without a \
+                 GTID cannot be told: this mirror has no place in the log of server {}, which \
+                 answers now",
+                unread.join(" and "),
+                self.server
+            ));
+        }
+        match &self.place {
+            Some(place) if is_before(place, begins) => Step::Look,
+            _ => Step::AsBegun,
         }
     }
 
@@ -154,62 +162,56 @@ impl Stand {
         let Some(place) = &self.place else {
             return Step::AsBegun;
         };
-        let (file, offset) = (&place.file, place.position);
-        // Its history is all there is of a log that was started over.
-        let (another, readable) = match look {
-            Look::NoFile => {
-                return if self.recorded {
-                    Step::Copy(format!(
-                        "the source goes on in {begins}, and {file}, where this mirror stands, \
-                         is gone: a transaction without a GTID after {file}:{offset} would \
-                         not be missed"
-                    ))
-                } else {
-                    Step::AsBegun
-                };
-            }
-            Look::File { begun, readable } => {
-                let another = place
-                    .begun
-                    .zip(*begun)
-                    .is_some_and(|(read, now)| read != now);
-                (another, *readable)
-            }
+        let why = match look {
+            Look::NoFile => "is gone",
+            Look::File { begun, readable } => match begins_as(place, *begun) {
+                Some(false) => "is another file now: the log was started over",
+                _ if !readable => "cannot be read from there on",
+                None if self.recorded => return Step::AsBegun,
+                _ if is_before(place, begins) => return Step::AtThePlace,
+                // It is read on the way, from its beginning.
+                _ => return Step::AsBegun,
+            },
         };
-        if another {
-            if self.owes() {
-                return self.copy(&format!("its log was started over since, as {file} shows"));
-            }
-            return if self.recorded {
-                Step::FromTheStart
-            } else {
-                Step::AsBegun
-            };
-        }
-        if file == begins {
+        if !self.recorded {
             return Step::AsBegun;
         }
-        if readable {
-            return Step::AtThePlace;
-        }
         Step::Copy(format!(
-            "the source goes on in {begins}, and cannot read its {file} from {offset} on, where \
-             this mirror stands: a transaction without a GTID after that would not be missed"
-        ))
-    }
-
-    fn copy(&self, why: &str) -> Step {
-        let owed = self.owed.join(" and ");
-        Step::Copy(format!(
-            "server {owed} did not have gtid_mode = ON for a while, and what it wrote without a \
-             GTID cannot be told: {why}"
+            "{}, where this mirror stands at {}, {why}, and the source goes on in {begins}: a \
+             transaction without a GTID after that would not be missed",
+            place.file, place.position
         ))
     }
 }
 
+/// Whether the log goes on after the file of `place` where it goes on in
+/// `begins`.
+fn is_before(place: &LogPlace, begins: &str) -> bool {
+    log_base_name(&place.file) == log_base_name(begins)
+        && log_order(&place.file, 0) < log_order(begins, 0)
+}
+
+/// Whether the file of `place` is the one of its name that began then, by the
+/// server of that number. `None` where one of the two is not known.
+///
+/// A server dates it to the second. One that is started over within the second
+/// in which the file began, or a copy was made, is told by the offset alone.
+fn begins_as(place: &LogPlace, begun: Option<(u32, u32)>) -> Option<bool> {
+    let (time, by) = begun?;
+    Some(match place.begun? {
+        FileBegun::At(then, whose) => (then, whose) == (time, by),
+        FileBegun::Until(then) => time <= then,
+    })
+}
+
 /// How a file began, where the server said so.
-pub(crate) fn begun(head: &LogHead) -> Option<(u32, u32)> {
+fn dated(head: &LogHead) -> Option<(u32, u32)> {
     head.tells().then_some((head.begun, head.server))
+}
+
+/// The same as a place records it.
+pub(crate) fn begun(head: &LogHead) -> Option<FileBegun> {
+    dated(head).map(|(time, by)| FileBegun::At(time, by))
 }
 
 /// Whether a log that is read up to the beginning of `file` was read up to that
@@ -228,14 +230,12 @@ pub(crate) fn begins_in(event: &Event) -> Result<Option<String>, CdcError> {
     })
 }
 
-/// What the file is that a stream has just begun, by the event that opens it.
-pub(crate) fn opened(event: &Event) -> Look {
+/// Whether a stream has opened another file than that of `place`, by the event
+/// that opens it: the log was started over since it was looked at.
+pub(crate) fn is_another(place: &LogPlace, event: &Event) -> bool {
     let header = event.header();
     let begun = (header.timestamp() != 0).then(|| (header.timestamp(), header.server_id()));
-    Look::File {
-        begun,
-        readable: true,
-    }
+    begins_as(place, begun) == Some(false)
 }
 
 /// Looks at what the server has at `place`.
@@ -250,26 +250,46 @@ pub(crate) async fn look(
     }
     if !opened.refused.as_deref().is_some_and(is_of_the_place) {
         return Ok(Look::File {
-            begun: opened.head.as_ref().and_then(begun),
+            begun: opened.head.as_ref().and_then(dated),
             readable: true,
         });
     }
     // The refusal can come before the file has said how it began.
     let opened = guard::open_log_of(source, server, &place.file, 4).await?;
     Ok(Look::File {
-        begun: opened.head.as_ref().and_then(begun),
+        begun: opened.head.as_ref().and_then(dated),
         readable: false,
     })
 }
 
-/// The first file the server has, where the account may ask for that.
-pub(crate) async fn first_file(source: &guard::Source) -> Result<Option<String>, CdcError> {
-    let mut connection = pintail_probe::connect(source.pool()).await?;
-    match guard::log_files(&mut connection).await {
-        Ok(files) => Ok(files.into_iter().next().map(|(file, _)| file)),
-        Err(CdcError::Mysql(mysql_async::Error::Server(_))) => Ok(None),
-        Err(error) => Err(error),
+/// The last file of the log that has `file`, for an account that may not ask
+/// for it: the one after which there is no other.
+pub(crate) async fn last_file(
+    source: &guard::Source,
+    server: &SourceServer,
+    file: &str,
+) -> Result<Option<String>, CdcError> {
+    /// So many it asks for at a time. The rest is for the next look.
+    const FILES: usize = 16;
+    let mut last = file.to_owned();
+    for _ in 0..FILES {
+        let Some(next) = next_file(&last) else {
+            return Ok(None);
+        };
+        let opened = guard::open_log_of(source, server, &next, 4).await?;
+        if opened.lacks_the_file() {
+            return Ok(Some(last));
+        }
+        last = next;
     }
+    Ok(None)
+}
+
+/// The name of the file after `file`.
+fn next_file(file: &str) -> Option<String> {
+    let (base, number) = file.rsplit_once('.')?;
+    let next = number.parse::<u64>().ok()?.checked_add(1)?;
+    Some(format!("{base}.{next:0width$}", width = number.len()))
 }
 
 /// Whether a server refuses because of where it is asked to begin. A
@@ -286,7 +306,71 @@ pub(crate) fn is_of_a_nameless(refusal: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_of_a_nameless;
+    use pintail_meta::{FileBegun, LogPlace, Owed};
+
+    use super::{Look, Stand, Step, is_of_a_nameless, next_file};
+
+    fn stand(begun: Option<FileBegun>, owed: &[(&str, bool)]) -> Stand {
+        let owed = owed.iter().map(|(server, settled)| Owed {
+            server: (*server).to_owned(),
+            settled: *settled,
+        });
+        Stand {
+            place: Some(LogPlace {
+                server: "a".to_owned(),
+                file: "bin.000005".to_owned(),
+                position: 900,
+                begun,
+            }),
+            recorded: begun.is_some(),
+            owed: owed.collect(),
+            server: "a".to_owned(),
+        }
+    }
+
+    fn file(time: u32, readable: bool) -> Look {
+        let begun = (time != 0).then_some((time, 1));
+        Look::File { begun, readable }
+    }
+
+    #[test]
+    fn only_the_same_log_is_read_on() {
+        let copies = |step: Step| matches!(step, Step::Copy(_));
+        for begun in [FileBegun::At(70, 1), FileBegun::Until(75)] {
+            let stand = stand(Some(begun), &[]);
+            for begins in ["bin.000005", "bin.000007", "bin.000002", "other.000001"] {
+                assert_eq!(stand.begins(begins), Step::Look);
+                assert!(copies(stand.seen(&Look::NoFile, begins)), "{begins}");
+                assert!(copies(stand.seen(&file(76, true), begins)), "{begins}");
+                assert!(copies(stand.seen(&file(70, false), begins)), "{begins}");
+                assert!(copies(stand.seen(&file(0, false), begins)), "{begins}");
+                // One that does not date its files would be copied for good.
+                assert_eq!(stand.seen(&file(0, true), begins), Step::AsBegun);
+            }
+            assert_eq!(stand.seen(&file(70, true), "bin.000007"), Step::AtThePlace);
+            for begins in ["bin.000005", "bin.000002"] {
+                assert_eq!(stand.seen(&file(70, true), begins), Step::AsBegun);
+            }
+        }
+    }
+
+    #[test]
+    fn another_server_is_owed_for_where_there_is_no_place() {
+        for owed in [("a", false), ("a", true), ("b", false), ("b", true)] {
+            let placed = stand(Some(FileBegun::At(70, 1)), &[owed]);
+            assert_eq!(placed.begins("bin.000005"), Step::Look);
+            let nowhere = stand(None, &[owed]);
+            let copies = matches!(nowhere.begins("bin.000005"), Step::Copy(_));
+            assert_eq!(copies, owed != ("b", true), "{owed:?}");
+        }
+    }
+
+    #[test]
+    fn files_are_numbered_on() {
+        assert_eq!(next_file("bin.000009").as_deref(), Some("bin.000010"));
+        assert_eq!(next_file("bin.999999").as_deref(), Some("bin.1000000"));
+        assert_eq!(next_file("bin"), None);
+    }
 
     #[test]
     fn a_transaction_without_a_name_says_nothing_against_the_place() {

@@ -157,7 +157,7 @@ const deletesThenUp = (ctx: Context) => pair(ctx, async subject => {
 /** Takes `source` through the steps of its GTID mode, each of which begins a new file of its log. */
 const throughModes = async (source: Source, ...modes: string[]) => { for (const mode of modes) await statement(source, `SET GLOBAL gtid_mode=${mode}`) }
 const down = ['ON_PERMISSIVE', 'OFF_PERMISSIVE'], up = ['ON_PERMISSIVE', 'ON']
-type Nameless = 'own-file' | 'own-file-then-named' | 'same-file' | 'through-off' | 'while-running' | 'long-while-running'
+type Nameless = 'own-file' | 'own-file-then-named' | 'same-file' | 'through-off' | 'then-started-over' | 'while-running' | 'long-while-running'
 /**
  * Transactions without a name count for nothing in what a source has executed,
  * and it steps over a file of its log that holds only such. The mirror begins
@@ -172,7 +172,11 @@ const nameless = (ctx: Context, how: Nameless) => alone(ctx, async (subject, sou
   await statement(source, how === 'same-file' ? `${put(20_001)}; SET gtid_next='ANONYMOUS'; ${put(20_000)}; SET gtid_next='AUTOMATIC'` : put(20_000))
   if (how === 'long-while-running') { await Bun.sleep(20_000); await statement(source, put(20_002)) }
   await throughModes(source, ...(how === 'same-file' ? ['ON'] : how === 'through-off' ? ['OFF_PERMISSIVE', ...up] : up))
-  if (how !== 'own-file' && how !== 'same-file') await statement(source, put(20_003))
+  if (!['own-file', 'same-file', 'then-started-over'].includes(how)) await statement(source, put(20_003))
+  if (how === 'then-started-over') {
+    const had = (await value(source, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')
+    await statement(source, `RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged='${had}'`)
+  }
   if (!running) await ctx.start()
   const wrong = await exact(subject, 'named-again', 90_000)
   const taken = await copied()
@@ -381,6 +385,39 @@ const namelessAfterASwitch = (ctx: Context) => pair(ctx, async (subject, primary
   ctx.check('server:nameless-writes-after-a-switch-are-not-lost', !wrong.length, wrong.join(' || '))
   await subject.prove()
 })
+/**
+ * Two servers answer at one address, now the one and now the other, and the mode of one is on its way
+ * for as long as an operator likes. The mirror waits where that one answers,
+ * and goes on where the other one does, without copying each time.
+ */
+const modeInTurn = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await level(primary, replica)
+  // What set the replica up is in both, as in two that were made from one.
+  const setUp = (await value(replica, `SELECT GTID_SUBTRACT(@@GLOBAL.gtid_executed,'${(await value(primary, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')}')`)).replaceAll('\n', '')
+  await statement(primary, `SET GLOBAL gtid_purged='+${setUp}'`)
+  const wrong = await exact(subject, 'landed')
+  const copied = await copies(subject)
+  await throughModes(primary, 'ON_PERMISSIVE')
+  // By turns, and then any of them for each connection.
+  for (let n = 0; n < 16; n++) {
+    subject.proxy.among = n < 8 ? [n % 2 ? replica : primary] : [primary, replica]
+    subject.proxy.cut(); subject.proxy.restore()
+    await subject.sql(`INSERT INTO a_side VALUES(${30_000 + n},${n},'in-turn')`)
+    await Bun.sleep(5_000)
+  }
+  const early = await copied()
+  await throughModes(primary, 'ON')
+  await subject.sql("INSERT INTO a_side VALUES(30100,1,'both-on')")
+  await level(primary, replica)
+  wrong.push(...await exact(subject, 'both-on', 90_000))
+  await Bun.sleep(20_000)
+  const late = await copied()
+  ctx.check('server:a-mode-on-its-way-beside-another-costs-one-copy', early.length <= 1, early.join(', '))
+  ctx.check('server:and-one-when-it-is-back', late.length <= early.length + 1, late.join(', '))
+  ctx.check('server:servers-in-turn-lose-nothing', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
 /** The wait is over, and the stream fails before it begins: that says nothing of what was written, and is tried again. */
 const waitEndsBadly = (ctx: Context, how: 'cut' | 'mode') => alone(ctx, async (subject, source) => {
   const copied = await copies(subject)
@@ -1965,7 +2002,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-balanced-three-at-random', area: 'operator', long: true, promise, run: balanced(3, true) },
   { slug: 'server-balanced-small-pool', area: 'operator', long: true, promise, run: balanced(2, false, '?pool_min=1&pool_max=2') },
   { slug: 'server-failover-after-deletes', area: 'operator', long: true, promise, run: afterDeletes },
-  ...(['own-file', 'own-file-then-named', 'same-file', 'through-off', 'while-running', 'long-while-running'] as const).map(how => (
+  ...(['own-file', 'own-file-then-named', 'same-file', 'through-off', 'then-started-over', 'while-running', 'long-while-running'] as const).map(how => (
     { slug: `server-nameless-${how}`, area: 'operator' as const, long: how !== 'own-file', promise, run: (ctx: Context) => nameless(ctx, how) })),
   { slug: 'server-mode-on-permissive', area: 'operator', long: true, promise, run: ctx => waitsForMode(ctx, 'ON_PERMISSIVE') },
   { slug: 'server-mode-off-permissive', area: 'operator', promise, run: ctx => waitsForMode(ctx, 'OFF_PERMISSIVE') },
@@ -1974,6 +2011,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-mode-then-failover', area: 'operator', long: true, promise, run: modeThenFailover },
   { slug: 'server-mode-back-then-cut', area: 'operator', long: true, promise, run: ctx => waitEndsBadly(ctx, 'cut') },
   { slug: 'server-mode-back-and-down', area: 'operator', long: true, promise, run: ctx => waitEndsBadly(ctx, 'mode') },
+  { slug: 'server-mode-in-turn', area: 'operator', long: true, promise, run: modeInTurn },
   { slug: 'server-nameless-after-a-switch', area: 'operator', long: true, promise, run: namelessAfterASwitch },
   { slug: 'server-at-rest-followed', area: 'operator', promise, run: ctx => atRest(ctx, 'followed') },
   { slug: 'server-at-rest-stopped', area: 'operator', long: true, promise, run: ctx => atRest(ctx, 'stopped') },

@@ -630,7 +630,7 @@ pub(crate) async fn unnamed_mode(connection: &mut Conn) -> Result<Option<String>
 }
 
 /// The log files of a server, and their sizes.
-pub(crate) async fn log_files(connection: &mut Conn) -> Result<Vec<(String, u64)>, CdcError> {
+async fn log_files(connection: &mut Conn) -> Result<Vec<(String, u64)>, CdcError> {
     Ok(connection
         .query::<mysql_async::Row, _>("SHOW BINARY LOGS")
         .await?
@@ -1294,7 +1294,7 @@ pub async fn admit(
 ) -> Result<Admission, CdcError> {
     // No handle of the control plane is held while the server is asked.
     let mut known = Known::of(&MetaStore::open(metadata_path)?, database_id)?;
-    let mut connection = pool.get_conn().await?;
+    let mut connection = pintail_probe::connect(pool).await?;
     let (mut said, mut answer) = ask(&mut connection, &known, database, Purpose::Tables).await?;
     // Behind a balancer the next connection may lead to a server that is
     // known. The one in question is noted, and keeps nobody from polling that.
