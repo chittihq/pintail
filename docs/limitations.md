@@ -946,7 +946,11 @@ stays readable as a list of things to fix.
   or from there (`ON_PERMISSIVE`) refuses to send its log by them, and once it
   is `ON` it refuses to send a transaction that was written without one. All
   tables are copied again each time, which under `ON_PERMISSIVE` is in every
-  cycle; use polling until the source is `ON`.
+  cycle; use polling until the source is `ON`. Under polling the copy of a single
+  table is refused for as long, if the account lacks `REPLICATION CLIENT`.
+- A database whose DSN has `pool_max=1` cannot be copied, and neither can a
+  table of it: a copy needs two connections, and waits for the second without
+  end.
 - A table whose conversion was not recorded, as by the releases from 0.1.7 up
   to the candidates of 0.1.8 or where the statement was kept out of the binary
   log, stores new text garbled until it is resynced. Under change capture such
