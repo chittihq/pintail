@@ -2636,6 +2636,71 @@ async fn large_result_cost() {
     replica.stop().await;
 }
 
+/// What a client is told of a column read through a name is that column's
+/// own declaration, and not the one of another reader or another column of
+/// the same query. The two readers of one table expression are selected
+/// crosswise, so a position means one column outside it and the other
+/// inside. The declarations are `MySQL` 8.4's for the same table.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_readers_of_one_table_expression_keep_their_declarations() {
+    let _serial = wire_serial();
+    let replica = LargeReplica::serve(2).await;
+    let pool = replica.pool();
+    let mut connection = pool.get_conn().await.expect("authenticated wire client");
+    let text = ColumnType::MYSQL_TYPE_VAR_STRING;
+    let integer = ColumnType::MYSQL_TYPE_LONGLONG;
+    // Name, type, length, UNSIGNED. `MySQL` also declares the columns of `a`
+    // NOT NULL and those of `b`, the right side of a LEFT JOIN, nullable;
+    // that is not compared, because `b`'s are declared NOT NULL here.
+    let expected = [
+        ("bn", text, 1020, false),
+        ("ai", integer, 20, true),
+        ("bi", integer, 20, true),
+        ("an", text, 1020, false),
+    ];
+    for read in ["SELECT id, name", "SELECT DISTINCT id, name"] {
+        let sql = format!(
+            "WITH c AS ({read} FROM events) \
+             SELECT b.name AS bn, a.id AS ai, b.id AS bi, a.name AS an \
+             FROM c a LEFT JOIN c b ON b.id = a.id + 1 ORDER BY a.id"
+        );
+        let written: Vec<mysql_async::Row> = connection.query(&sql).await.expect("text");
+        let prepared: Vec<mysql_async::Row> = connection.exec(&sql, ()).await.expect("prepared");
+        for (protocol, rows) in [("text", written), ("prepared", prepared)] {
+            let declared = rows[0]
+                .columns_ref()
+                .iter()
+                .map(|column| {
+                    (
+                        column.name_str().into_owned(),
+                        column.column_type(),
+                        column.column_length(),
+                        column.flags().contains(ColumnFlags::UNSIGNED_FLAG),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let expected = expected
+                .map(|(name, kind, length, unsigned)| (name.to_owned(), kind, length, unsigned));
+            assert_eq!(declared, expected, "{protocol}: {read}");
+            let rows = rows
+                .into_iter()
+                .map(mysql_async::from_row::<(Option<String>, u64, Option<u64>, String)>)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                [
+                    (Some("land".to_owned()), 1, Some(2), "launch".to_owned()),
+                    (None, 2, None, "land".to_owned()),
+                ],
+                "{protocol}: {read}"
+            );
+        }
+    }
+    drop(connection);
+    pool.disconnect().await.ok();
+    replica.stop().await;
+}
+
 /// A result past the streaming threshold arrives whole and in order over
 /// both protocols; one that fails part-way sends its error after the rows
 /// already streamed, and the connection carries on.
