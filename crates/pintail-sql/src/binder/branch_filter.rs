@@ -10,6 +10,7 @@
 //! only then is the condition moved here; every other query keeps its plan.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use sqlparser::ast::{Expr, Query, Select, SelectItem, SetExpr, SetOperator, TableFactor};
 
@@ -110,7 +111,7 @@ impl Binder<'_> {
             return false;
         };
         let mut conditions = conditions.into_iter();
-        filter_branches(&mut filtered, &mut conditions);
+        filter_branches(Arc::make_mut(&mut filtered), &mut conditions);
         for source in from.iter_mut() {
             if source.base.table_id == id {
                 source.base.input = Some(filtered.clone());
@@ -367,10 +368,10 @@ fn bound_branches<'a>(query: &'a BoundQuery, out: &mut Vec<&'a BoundQuery>) {
 /// [`bound_branches`] lists them.
 fn filter_branches(query: &mut BoundQuery, conditions: &mut impl Iterator<Item = BoundExpr>) {
     if wraps_operand(query) {
-        if let Some(operand) = query.from[0].base.input.as_deref_mut() {
-            filter_branches(operand, conditions);
+        if let Some(operand) = &mut query.from[0].base.input {
+            filter_branches(Arc::make_mut(operand), conditions);
         }
-        // The table list holds its own copy of the wrapped operand.
+        // The table list holds the wrapped operand as well.
         let operand = query.from[0].base.input.clone();
         if let Some(table) = query.tables.first_mut() {
             table.input = operand;

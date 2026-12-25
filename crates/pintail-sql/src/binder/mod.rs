@@ -2874,7 +2874,7 @@ impl<'catalog> Binder<'catalog> {
             estimated_rows: None,
             key_column_ids: Vec::new(),
             column_statistics: None,
-            input: Some(Box::new(input)),
+            input: Some(std::sync::Arc::new(input)),
             lateral: false,
             json_table: None,
         };
@@ -3272,7 +3272,7 @@ impl<'catalog> Binder<'catalog> {
             estimated_rows: None,
             key_column_ids: Vec::new(),
             column_statistics: None,
-            input: Some(Box::new(input)),
+            input: Some(std::sync::Arc::new(input)),
             lateral: false,
             json_table: None,
         }
@@ -3642,6 +3642,7 @@ fn release_wrapped_year(query: &mut BoundQuery, index: usize, target: DataType) 
     if from.base.relation_name != SET_OPERAND || !holds_clamped_year(input, index) {
         return;
     }
+    let input = std::sync::Arc::make_mut(input);
     let nullable = input.projection[index].expr.nullable;
     let inner = if integral(target) {
         target

@@ -622,7 +622,7 @@ fn lift_correlated(query: &BoundQuery, input: &BoundQuery) -> Option<BoundQuery>
         .partition(|conjunct| super::bound_expr_has_outer_refs(conjunct));
     let mut flat = query.clone();
     let derived = &mut flat.from.first_mut()?.base;
-    let mut inner = derived.input.take()?;
+    let mut inner = std::sync::Arc::unwrap_or_clone(derived.input.take()?);
     inner.filter = conjoin(kept.into_iter().cloned().collect());
     // Only the conjuncts read the outer row: nothing else of the derived
     // table may.
@@ -641,7 +641,7 @@ fn lift_correlated(query: &BoundQuery, input: &BoundQuery) -> Option<BoundQuery>
         }
         outside.push(conjunct);
     }
-    derived.input = Some(inner);
+    derived.input = Some(std::sync::Arc::new(inner));
     flat.filter = conjoin(flat.filter.take().into_iter().chain(outside).collect());
     Some(flat)
 }

@@ -175,8 +175,12 @@ pub struct BoundTable {
     pub column_statistics: Option<pintail_catalog::LazyColumnStatistics>,
     /// Bound input for a derived table or common table expression.
     ///
-    /// Catalog-backed tables leave this empty and become storage scans.
-    pub input: Option<Box<BoundQuery>>,
+    /// Catalog-backed tables leave this empty and become storage scans. It
+    /// is shared: a query holds each of its tables in its FROM list and in
+    /// its table list, and a table read through a name is in every query
+    /// that reads it, so a copy at each would double a chain of them with
+    /// every step.
+    pub input: Option<std::sync::Arc<BoundQuery>>,
     /// Whether `input` is a `LATERAL` derived table reading columns of the
     /// relations to its left in the same FROM clause. Those references are
     /// bound as outer columns; the table is evaluated once per distinct

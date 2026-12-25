@@ -100,6 +100,7 @@ mod mutated_scan_cost;
 mod mysql_scalar_parity;
 mod narrow_first_scan;
 mod negative_zero_extremes;
+mod nested_queries;
 mod no_unsigned_subtraction;
 mod null_rejected_outer_join;
 mod null_safe_join;

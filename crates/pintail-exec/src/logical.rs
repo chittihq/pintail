@@ -617,7 +617,7 @@ fn lateral_source_plan(from: Vec<BoundFrom>) -> LogicalPlan {
         };
         LogicalPlan::Lateral {
             input: Box::new(collapse(inputs)),
-            query,
+            query: Box::new(std::sync::Arc::unwrap_or_clone(query)),
             columns: table.columns,
             preserve_input,
             condition,
@@ -786,7 +786,7 @@ fn relation_plan(mut table: BoundTable) -> LogicalPlan {
     }
     if let Some(input) = table.input.take() {
         return LogicalPlan::Derived {
-            input: Box::new(LogicalPlanner::plan(*input)),
+            input: Box::new(LogicalPlanner::plan(std::sync::Arc::unwrap_or_clone(input))),
             columns: table.columns,
         };
     }

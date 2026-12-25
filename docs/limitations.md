@@ -26,12 +26,18 @@ stays readable as a list of things to fix.
 - Such a chain also takes memory that the query limits do not count: about
   380 MB for 1,000 terms of `OR`, 1.3 GB for 2,000, and twice that when each
   term is an `AND` of two. A container can run out of it and be ended.
-- Common table expressions that read one another in a chain double the memory
-  a statement needs with every step, and the query limits do not count that
-  either: 12 steps take 180 MB, 15 take 930 MB, 17 take 3.5 GB, and 18 end a
-  server with 4 GB, whatever `RUST_MIN_STACK` is. When each step reads the one
-  before twice, 10 steps do. MySQL answers 61. Join some of the steps into one
-  query, or store one of them in a local table.
+- Common table expressions that read one another in a chain are not limited
+  to MySQL's 62 steps; a longer chain needs more stack for every step. With
+  the 2 MiB a thread gets by default a chain of 74 plain steps answers and 77
+  end the server, and 50 do where each step groups or filters. With
+  `RUST_MIN_STACK` at 64 MiB, as the shipped `docker-compose.yml` has it,
+  1,000 answer. A step that reads the one before twice still doubles the
+  plan: with a join in each, 16 steps take 860 MB, 18 take 3.3 GB, and 20 end
+  a server with 4 GB.
+- Derived tables nested more than 23 deep are refused as a parse error; MySQL
+  answers 63.
+- A chain of more than 52 `RIGHT JOIN` ends the server on the default stack.
+  With `RUST_MIN_STACK` at 64 MiB about 1,200 answer.
 - A join of more than 61 tables is not refused, as it is in MySQL.
 - Correlated subqueries decorrelate when the inner side is a single filtered
   table and every correlated conjunct is a comparison spanning the two scopes

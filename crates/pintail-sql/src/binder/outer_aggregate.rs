@@ -277,11 +277,11 @@ fn rewrite_identities(query: &mut BoundQuery, identities: &[(BoundColumn, BoundC
     query_expressions(query, &mut |expr| rewrite(expr, identities));
     for source in &mut query.from {
         if let Some(input) = &mut source.base.input {
-            rewrite_identities(input, identities);
+            rewrite_identities(std::sync::Arc::make_mut(input), identities);
         }
         for join in &mut source.joins {
             if let Some(input) = &mut join.table.input {
-                rewrite_identities(input, identities);
+                rewrite_identities(std::sync::Arc::make_mut(input), identities);
             }
         }
     }

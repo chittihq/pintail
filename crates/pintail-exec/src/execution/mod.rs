@@ -4949,6 +4949,7 @@ fn substitute_scoped_query(
                 if table.lateral {
                     hidden.extend_from_slice(&preceding);
                 }
+                let input = std::sync::Arc::make_mut(input);
                 let result = substitute_scoped_query(input, outer, hidden, key);
                 hidden.truncate(enclosing);
                 result?;

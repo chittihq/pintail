@@ -114,7 +114,7 @@ impl Binder<'_> {
             estimated_rows: None,
             key_column_ids: Vec::new(),
             column_statistics: None,
-            input: Some(Box::new(placeholder)),
+            input: Some(Arc::new(placeholder)),
             lateral: false,
             json_table: Some(Arc::new(BoundJsonTable {
                 document,
