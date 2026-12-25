@@ -3001,6 +3001,13 @@ async fn apply_ddl_actions(
                             };
                             if !itself {
                                 metadata.follow_name(database_id, &new_name, &now)?;
+                                // Its row goes, and the pause is the table's.
+                                if let (None, Some(row)) = (old, &row)
+                                    && row.paused.is_some()
+                                    && !copied_since(metadata, database_id, row, place)?
+                                {
+                                    metadata.pause_table(database_id, &new_name)?;
+                                }
                             }
                             if let (None, Some(row)) = (old, row)
                                 && !copied_since(metadata, database_id, &row, place)?

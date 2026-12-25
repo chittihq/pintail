@@ -4067,3 +4067,30 @@ async fn a_paused_table_made_anew_is_opened_after_a_crash() {
     let recopied = metadata.resume_table(DATABASE_ID, "line").expect("resume");
     assert!(recopied, "it has missed a change");
 }
+
+/// A pause moves with a rename, also where the table was made anew just before
+/// and there is nothing of it here yet.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_paused_table_that_is_not_open_is_renamed_with_its_pause() {
+    let mirror = Mirror::of(
+        "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1); \
+         CREATE TABLE kept (id INT PRIMARY KEY);",
+    )
+    .await;
+    mirror.cycle().await;
+    let metadata = mirror.metadata();
+    metadata.pause_table(DATABASE_ID, "line").expect("pause");
+    mirror.source(
+        "DROP TABLE line; CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (7); \
+         RENAME TABLE line TO bill; INSERT INTO kept VALUES (1);",
+    );
+    mirror.cycle().await;
+    let paused = metadata.paused_tables(DATABASE_ID).expect("read");
+    assert_eq!(paused.into_iter().collect::<Vec<_>>(), ["bill"]);
+    mirror.source("INSERT INTO bill VALUES (8);");
+    mirror.cycle().await;
+    assert_eq!(mirror.mirrored("bill"), ["7"]);
+    assert!(metadata.resume_table(DATABASE_ID, "bill").expect("resume"));
+    mirror.assert_exact("kept");
+}
