@@ -234,3 +234,40 @@ fn a_name_inside_an_aggregate_is_the_column_an_alias_hides() {
         assert_eq!(first_column(sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn a_cte_with_a_column_list_counts_no_hidden_sort_key() {
+    for (sql, expected) in [
+        (
+            "WITH c (k) AS (SELECT p.id + 0 AS id FROM parts p ORDER BY p.id LIMIT 2) \
+             SELECT k FROM c ORDER BY k",
+            "1 2",
+        ),
+        (
+            "WITH c (k) AS (SELECT id FROM parts ORDER BY weight LIMIT 2) SELECT k FROM c ORDER BY k",
+            "3 5",
+        ),
+        (
+            "WITH c (n) AS (SELECT COUNT(*) AS zone FROM parts p GROUP BY p.zone \
+             ORDER BY p.zone LIMIT 2) SELECT n FROM c ORDER BY n",
+            "1 2",
+        ),
+        (
+            "WITH c (k) AS ((SELECT -id AS id FROM parts p ORDER BY p.id LIMIT 2) UNION ALL \
+             (SELECT -id AS id FROM parts p ORDER BY p.weight LIMIT 1)) SELECT k FROM c ORDER BY k",
+            "-3 -2 -1",
+        ),
+        (
+            "WITH RECURSIVE c (k) AS (SELECT -id AS id FROM parts p ORDER BY p.id LIMIT 2) \
+             SELECT k FROM c ORDER BY k",
+            "-2 -1",
+        ),
+        (
+            "WITH RECURSIVE c (k) AS ((SELECT -id AS id FROM parts p ORDER BY p.id LIMIT 1) \
+             UNION ALL SELECT k + 1 FROM c WHERE k < 1) SELECT k FROM c ORDER BY k",
+            "-1 0 1",
+        ),
+    ] {
+        assert_eq!(first_column(sql), expected, "{sql}");
+    }
+}

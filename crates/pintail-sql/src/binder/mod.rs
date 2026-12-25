@@ -352,14 +352,13 @@ impl<'catalog> Binder<'catalog> {
                     }
                     Err(error) => return Err(error),
                 };
-                if !cte.alias.columns.is_empty()
-                    && cte.alias.columns.len() != bound.projection.len()
-                {
+                let produced = bound.projection.len() - bound.hidden_sort_columns;
+                if !cte.alias.columns.is_empty() && cte.alias.columns.len() != produced {
                     return Err(BindError::IncompatibleSetOperation(format!(
                         "CTE {} declares {} columns but produces {}",
                         cte.alias.name.value,
                         cte.alias.columns.len(),
-                        bound.projection.len()
+                        produced
                     )));
                 }
                 ctes.push(BoundCte {
@@ -489,6 +488,11 @@ impl<'catalog> Binder<'catalog> {
             return Err(unsupported());
         };
         let mut anchor = self.bind_set_expr(&left, ctes)?;
+        // A lone anchor that sorts by a column it does not select holds that
+        // column too, and the working table has the selected ones only.
+        if anchor.hidden_sort_columns != 0 {
+            anchor = self.wrap_set_operand(anchor);
+        }
         if !cte.alias.columns.is_empty() && cte.alias.columns.len() != anchor.projection.len() {
             return Err(unsupported());
         }
