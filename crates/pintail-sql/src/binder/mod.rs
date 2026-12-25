@@ -1020,10 +1020,9 @@ impl<'catalog> Binder<'catalog> {
             .collect::<Vec<_>>();
         // HAVING resolves grouping columns before SELECT aliases; an alias
         // still outranks an unrelated source column with the same name.
-        let having_expr = select
-            .having
-            .as_ref()
-            .map(|expr| substitute_projection_aliases(expr, &select.projection, &group_by));
+        let having_expr = select.having.as_ref().map(|expr| {
+            substitute_projection_aliases(expr, &select.projection, &group_by, &tables)
+        });
         let having = having_expr
             .as_ref()
             .map(|expr| {
@@ -4468,7 +4467,7 @@ fn projection_subquery_aliases(
         debug_assert!(flow.is_continue());
         Some(SelectItem::ExprWithAlias { expr, alias: alias.clone() })
     }).collect::<Vec<_>>();
-    *having = substitute_projection_aliases(having, &aliases, &[]);
+    *having = substitute_projection_aliases(having, &aliases, &[], tables);
     query
 }
 
@@ -4536,15 +4535,22 @@ fn expanded_alias(expr: &Expr) -> bool {
 /// pointed it at a relation that scope does not hold, and
 /// `HAVING (SELECT c)` over an outer `GROUP BY c` failed with an unknown
 /// column.
+///
+/// The argument of an aggregate is read from the rows and not from the
+/// output, so a name there is a source column where one has it:
+/// `SELECT MAX(x) AS x .. HAVING MAX(x) > 1 ORDER BY MAX(x)`.
 fn substitute_projection_aliases(
     expr: &Expr,
     projection: &[SelectItem],
     group_by: &[BoundExpr],
+    tables: &[BoundTable],
 ) -> Expr {
     struct Substitute<'a> {
         projection: &'a [SelectItem],
         group_by: &'a [BoundExpr],
+        tables: &'a [BoundTable],
         depth: usize,
+        aggregates: usize,
     }
     impl sqlparser::ast::VisitorMut for Substitute<'_> {
         type Break = ();
@@ -4556,11 +4562,16 @@ fn substitute_projection_aliases(
             self.depth -= 1;
             std::ops::ControlFlow::Continue(())
         }
+        fn pre_visit_expr(&mut self, node: &mut Expr) -> std::ops::ControlFlow<()> {
+            self.aggregates += usize::from(rollup::is_aggregate(node));
+            std::ops::ControlFlow::Continue(())
+        }
         // After the node's children, as `visit_expressions_mut` rewrites: a
         // replacement is never visited again, so an alias whose expression
         // names itself (`ADDTIME(duration, ...) AS duration`) cannot expand
         // without end.
         fn post_visit_expr(&mut self, node: &mut Expr) -> std::ops::ControlFlow<()> {
+            self.aggregates -= usize::from(rollup::is_aggregate(node));
             let (projection, group_by) = (
                 self.projection,
                 if self.depth == 0 { self.group_by } else { &[] },
@@ -4582,6 +4593,8 @@ fn substitute_projection_aliases(
                 return std::ops::ControlFlow::Continue(());
             }
             if let Expr::Identifier(identifier) = node
+                && (self.aggregates == 0
+                    || bind_column(std::slice::from_ref(identifier), self.tables).is_err())
                 && let Some(aliased) = projection.iter().find_map(|item| match item {
                     SelectItem::ExprWithAlias { expr, alias }
                         if alias.value.eq_ignore_ascii_case(&identifier.value) =>
@@ -4602,7 +4615,9 @@ fn substitute_projection_aliases(
         &mut Substitute {
             projection,
             group_by,
+            tables,
             depth: 0,
+            aggregates: 0,
         },
     );
     debug_assert!(flow.is_continue());
@@ -12031,9 +12046,9 @@ fn bind_order_by(
             let expression = if has_subquery {
                 key.clone()
             } else if allow_hidden {
-                substitute_projection_aliases(key, &unshadowed, &bound.group_by)
+                substitute_projection_aliases(key, &unshadowed, &bound.group_by, &bound.tables)
             } else {
-                substitute_projection_aliases(key, aliases, &bound.group_by)
+                substitute_projection_aliases(key, aliases, &bound.group_by, &bound.tables)
             };
             let resolved = if grouped_column_behind_alias(key, visible, aliases, bound) {
                 Err(BindError::InvalidOrderBy(key.to_string()))

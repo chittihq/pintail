@@ -203,3 +203,34 @@ fn a_grouped_query_sorts_by_the_grouping_column_an_alias_hides() {
         assert_eq!(first_column(sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn a_name_inside_an_aggregate_is_the_column_an_alias_hides() {
+    for (sql, expected) in [
+        (
+            "SELECT SUM(id) AS id FROM parts GROUP BY zone ORDER BY SUM(id) DESC",
+            "12 6 3",
+        ),
+        (
+            "SELECT zone, MAX(id) AS id FROM parts GROUP BY zone ORDER BY MAX(id)",
+            "2 1 3",
+        ),
+        (
+            "SELECT zone, MAX(id) AS id FROM parts GROUP BY zone HAVING MAX(id) > 3 ORDER BY zone",
+            "1 3",
+        ),
+        // Beside the aggregate, HAVING reads the alias.
+        (
+            "SELECT zone, SUM(id) AS id FROM parts GROUP BY zone HAVING MAX(id) > 3 AND id > 6 ORDER BY zone",
+            "3",
+        ),
+        ("SELECT MAX(id) AS id FROM parts ORDER BY MAX(id)", "6"),
+        // The alias is no aggregate here, and the column is meant all the same.
+        (
+            "SELECT zone DIV 2 AS weight FROM parts GROUP BY zone DIV 2 ORDER BY SUM(weight)",
+            "1 0",
+        ),
+    ] {
+        assert_eq!(first_column(sql), expected, "{sql}");
+    }
+}
