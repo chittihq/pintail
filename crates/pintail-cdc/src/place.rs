@@ -19,7 +19,8 @@
 //! goes on only if that is still the same log: it has the file, that began
 //! when it did, and can be read from the offset on. A log that was started
 //! over, purged, cut short or renamed cannot show what came after the place,
-//! so everything is copied then, and the reason logged. The next place is one
+//! so everything is copied then, and the reason logged, unless the server has
+//! another history now, which is for an operator to say. The next place is one
 //! in the log as it is now, so that costs one copy. A server that does not
 //! date its files proves nothing and is not asked to.
 //!
@@ -61,7 +62,17 @@ pub(crate) enum Step {
     /// The log is opened at the place.
     AtThePlace,
     /// Everything is copied, for this reason.
-    Copy(String),
+    Copy(Copy),
+}
+
+/// Why everything has to be copied. It is not at once: a server whose history
+/// is another one now loses the place too, and there an operator decides. The
+/// file that the stream opens says whether it is that.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Copy {
+    pub(crate) why: String,
+    /// The log is another one for certain, and not only purged or cut short.
+    pub(crate) started_over: bool,
 }
 
 /// What a server has at a place in its log.
@@ -143,13 +154,17 @@ impl Stand {
         }
         let unread = self.unread();
         if !unread.is_empty() {
-            return Step::Copy(format!(
+            let why = format!(
                 "server {} did not have gtid_mode = ON for a while, and what it wrote without a \
                  GTID cannot be told: this mirror has no place in the log of server {}, which \
                  answers now",
                 unread.join(" and "),
                 self.server
-            ));
+            );
+            return Step::Copy(Copy {
+                why,
+                started_over: false,
+            });
         }
         match &self.place {
             Some(place) if is_before(place, begins) => Step::Look,
@@ -161,6 +176,10 @@ impl Stand {
     pub(crate) fn seen(&self, look: &Look, begins: &str) -> Step {
         let Some(place) = &self.place else {
             return Step::AsBegun;
+        };
+        let started_over = match look {
+            Look::NoFile => !is_before(place, begins),
+            Look::File { begun, .. } => begins_as(place, *begun) == Some(false),
         };
         let why = match look {
             Look::NoFile => "is gone",
@@ -176,11 +195,12 @@ impl Stand {
         if !self.recorded {
             return Step::AsBegun;
         }
-        Step::Copy(format!(
+        let why = format!(
             "{}, where this mirror stands at {}, {why}, and the source goes on in {begins}: a \
              transaction without a GTID after that would not be missed",
             place.file, place.position
-        ))
+        );
+        Step::Copy(Copy { why, started_over })
     }
 }
 

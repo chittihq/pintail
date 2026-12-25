@@ -178,6 +178,19 @@ const nameless = (ctx: Context, how: Nameless) => alone(ctx, async (subject, sou
     await statement(source, `RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged='${had}'`)
   }
   if (!running) await ctx.start()
+  if (how === 'then-started-over') {
+    // Level is said only when the row is here, not while it is asked for or copied.
+    const early: string[] = []
+    let looks = 0
+    for (const end = Date.now() + 60_000; Date.now() < end; looks++) {
+      const { caught_up, watermark } = (await subject.status()).replication
+      const here = Number((await subject.replicaRows('SELECT COUNT(*) FROM a_side WHERE id=20000').catch(() => [[0]]))[0]?.[0])
+      if (caught_up && !here) early.push(String(watermark))
+      if (caught_up && here) break
+      await Bun.sleep(20)
+    }
+    ctx.check('server:level-only-with-the-row', !early.length && looks > 1, `${looks} looks, ${early.join(', ')}`)
+  }
   const wrong = await exact(subject, 'named-again', 90_000)
   const taken = await copied()
   if (!running) ctx.check('server:nameless-writes-cost-one-copy', taken.length === 1, taken.join(', '))
@@ -230,7 +243,7 @@ const atRest = (ctx: Context, how: 'followed' | 'stopped' | 'earlier') => alone(
   wrong.push(...await exact(subject, 'written-after'))
   const taken = [...early, ...await copied()]
   ctx.check('server:a-source-at-rest-costs-what-it-must', taken.length === (how === 'stopped' ? 1 : 0), taken.join(', '))
-  if (how === 'stopped') ctx.check('server:the-log-says-why', taken.some(line => /where this mirror stands, is gone/.test(line)), taken.join(', '))
+  if (how === 'stopped') ctx.check('server:the-log-says-why', taken.some(line => /where this mirror stands at \d+, is gone/.test(line)), taken.join(', '))
   ctx.check('server:a-source-at-rest-is-exact', !wrong.length, wrong.join(' || '))
   await subject.prove()
 })
@@ -1847,13 +1860,13 @@ const hangsAndPurged = (ctx: Context) => pair(ctx, async (subject, primary, repl
   wrong.push(...await exact(subject, 'goes-on'))
   const again = await copied()
   const asked = ctx.reports.filter(report => report.level === 'error').map(report => report.message)
-  const gone = (line: string) => /cdc\.resnapshot .*where this mirror stands, is gone/.test(line)
+  const gone = (line: string) => /cdc\.resnapshot .*where this mirror stands at \d+, is gone/.test(line)
   ctx.check('server:a-purge-is-no-reset', !wrong.length && asked.every(gone), [...wrong, ...asked].join(' || '))
   ctx.check('server:a-purged-place-costs-one-copy', again.length === 1 && again.every(gone), again.join(' || '))
   await subject.prove()
 })
 
-/** The log goes on in another file while the mirror is stopped, and the last one it read cannot be looked at: somebody removed it from the disk, where the server still lists it, or the account may not ask any more. The stream needs neither. */
+/** The log goes on in another file while the mirror is stopped, and the last one it read cannot be looked at: somebody removed it from the disk, where the server still lists it, or the account may not ask any more. The stream needs no list. What a removed file held after the place cannot be told, so everything is copied once. */
 const unseenFile = (how: 'removed' | 'unlisted') => (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await promote(replica)
   // Opened twice, a file is known by its beginning.
@@ -1879,8 +1892,10 @@ const unseenFile = (how: 'removed' | 'unlisted') => (ctx: Context) => pair(ctx, 
   wrong.push(...await exact(subject, 'goes-on'))
   const again = await copied()
   const wait = (await subject.status()).replication.waiting_for_source
-  const told = ctx.reports.filter(report => report.level === 'error').map(report => report.message.slice(0, 200))
-  ctx.check('server:a-file-that-is-not-shown-stops-nothing', !wrong.length && !again.length && !wait && !told.length, [...wrong, ...again, ...told, wait?.message ?? ''].join(' || '))
+  const told = ctx.reports.filter(report => report.level === 'error').map(report => report.message)
+  const why = (line: string) => how === 'removed' && /cdc\.resnapshot .*where this mirror stands at \d+, cannot be read from there on/.test(line)
+  ctx.check('server:a-file-that-is-not-shown-stops-nothing', !wrong.length && !wait && told.every(why), [...wrong, ...told, wait?.message ?? ''].join(' || '))
+  ctx.check('server:a-file-that-is-removed-costs-one-copy', again.length === (how === 'removed' ? 1 : 0) && again.every(why), again.join(' || '))
   await subject.prove()
 })
 

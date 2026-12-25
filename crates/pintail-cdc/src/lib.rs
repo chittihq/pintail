@@ -981,7 +981,7 @@ async fn run_cdc_inner(
         // What a table's copy holds is measured against the source's log,
         // once that is known to be this mirror's.
         let end_at_open;
-        let (first_event, at_the_place, mut owed_until);
+        let (first_event, at_the_place, mut owed_until, copy_due);
         // Where a statement of the log is looked up: at the server that sent it.
         let source;
         macro_rules! settle_fences {
@@ -1056,6 +1056,7 @@ async fn run_cdc_inner(
                 first_event = begun.first;
                 at_the_place = begun.at_the_place;
                 owed_until = begun.owed_until;
+                copy_due = begun.copy;
                 source = from;
                 end_at_open = end;
                 position.sent_by.clone_from(&server.name);
@@ -1110,6 +1111,9 @@ async fn run_cdc_inner(
         };
         let mirrored = Database::new(&report.database, server_names);
         let mut stream_error = None;
+        // Whether the server's history was looked at before everything is
+        // copied from it.
+        let mut judged = false;
         let mut other_log = None;
         let mut log_known = false;
         // MariaDB writes end_log_pos 0 on every event inside a transaction -
@@ -2169,16 +2173,9 @@ async fn run_cdc_inner(
                             head.clone(),
                             !log_known,
                         )?;
-                        let (why, last, further) = match said {
-                            lineage::Reopened::Fine => (None, None, false),
-                            lineage::Reopened::StartedOver { why, last } => {
-                                (Some(why), last, false)
-                            }
-                            lineage::Reopened::Further { why, last } => {
-                                (Some(why), Some(last), true)
-                            }
-                        };
-                        if let Some(why) = why {
+                        let lost = copy_due.as_ref().filter(|copy| copy.started_over);
+                        let doubt = said.doubt(lost.map(|copy| copy.why.as_str()));
+                        if let Some((why, last, further)) = doubt {
                             // Of the server that sends this log, whichever
                             // else answers at its address.
                             if Box::pin(in_time(guard::history_is_gone(
@@ -2193,6 +2190,10 @@ async fn run_cdc_inner(
                                 other_log = Some(why);
                                 break;
                             }
+                            if copy_due.is_some() {
+                                judged = true;
+                                break;
+                            }
                             if further {
                                 lineage::log_opened_by_name(&metadata, database_id, head, false)?;
                             } else {
@@ -2201,6 +2202,10 @@ async fn run_cdc_inner(
                         }
                     } else if let Some(why) = lineage::log_opened(&metadata, database_id, head)? {
                         other_log = Some(why);
+                        break;
+                    }
+                    if copy_due.is_some() {
+                        judged = true;
                         break;
                     }
                     if tells || position.gtid_set.is_some() {
@@ -2266,6 +2271,23 @@ async fn run_cdc_inner(
             guard::doubt_by_log(&metadata, database_id, stream_called.as_deref(), why)?;
             drop(stream);
             stand_still!();
+        }
+        // Nothing was read from it: the stream ends at the file it opened.
+        if let Some(copy) = copy_due
+            && stream_error.is_none()
+        {
+            drop(stream);
+            if !judged {
+                let error = std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the binlog stream ended before it opened a file",
+                );
+                return Err(CdcError::Mysql(error.into()));
+            }
+            position = recover!(CdcError::NeedsResync { reason: copy.why });
+            pending = PendingTransaction::default();
+            reconnect_attempts = 0;
+            continue;
         }
         if let Some(error) = stream_error {
             // A copy would not be the last one while the source writes such.
@@ -5773,6 +5795,9 @@ struct Begun {
     at_the_place: bool,
     /// Once this file is reached, a debt to the server is paid: see [`place`].
     owed_until: Option<String>,
+    /// Nothing is read from it, and everything copied, unless the file it opens
+    /// tells of another history.
+    copy: Option<place::Copy>,
 }
 
 impl Begun {
@@ -5894,6 +5919,7 @@ async fn open_stream(
         at_the_place: false,
         // The mode is ON by now, so it was before this file ends.
         owed_until: end.as_ref().filter(|_| owes).map(|end| end.file.clone()),
+        copy: None,
     };
     if let Some(stand) = stand {
         // Nothing follows from a stream that fails before it begins.
@@ -5935,7 +5961,10 @@ async fn from_the_place(
         step = stand.seen(&look, begins);
     }
     let place = match (step, stand.place()) {
-        (place::Step::Copy(reason), _) => return Err(CdcError::NeedsResync { reason }),
+        (place::Step::Copy(copy), _) => {
+            begun.copy = Some(copy);
+            return Ok(begun);
+        }
         (place::Step::AtThePlace, Some(place)) => {
             let request = position
                 .request(server_id, blocking)?
@@ -5950,6 +5979,7 @@ async fn from_the_place(
                 first: ReadAlready::new(),
                 at_the_place: true,
                 owed_until,
+                copy: None,
             };
             if begun.begins_in().await?.is_none() {
                 return Ok(begun);
@@ -5962,8 +5992,10 @@ async fn from_the_place(
     };
     // It was looked at on another connection, a moment ago.
     if stand.is_recorded() && begun.opens_another(&place.file, place).await {
-        let reason = format!("the log was started over while {} was opened", place.file);
-        return Err(CdcError::NeedsResync { reason });
+        begun.copy = Some(place::Copy {
+            why: format!("the log was started over while {} was opened", place.file),
+            started_over: true,
+        });
     }
     Ok(begun)
 }

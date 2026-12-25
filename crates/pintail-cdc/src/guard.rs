@@ -1138,6 +1138,18 @@ fn is_an_answer(error: &CdcError) -> bool {
     matches!(error, CdcError::Mysql(error) if pintail_probe::is_an_answer(error))
 }
 
+/// Whether a server whose log was started over has numbered transactions that
+/// were `applied` a second time: it has them, and not from `elsewhere`, where
+/// they are purged or came from its own source.
+pub(crate) fn has_given_out_again(
+    applied: &MysqlGtidSet,
+    executed: &MysqlGtidSet,
+    elsewhere: &MysqlGtidSet,
+) -> bool {
+    let here = applied.minus(&applied.minus(executed));
+    !here.minus(elsewhere).is_empty()
+}
+
 /// Whether the server called `server`, whose log was started over since this
 /// mirror read it - up to `last`, if it is back before that - means to have in
 /// its log what was applied from there. It does not where it was told that all of
@@ -1185,7 +1197,6 @@ pub(crate) async fn history_is_gone(
         .await?
         .unwrap_or_default();
     let executed = executed_by(&mut connection).await?;
-    let here = applied.minus(&applied.minus(&executed));
     // A server that was restored and made a replica writes what it gets from
     // there to a new log, and that is the history it had.
     let received = upstream(&mut connection)
@@ -1193,7 +1204,7 @@ pub(crate) async fn history_is_gone(
         .received
         .unwrap_or_default();
     let elsewhere = MysqlGtidSet::parse(&purged)?.and(&received);
-    if here.minus(&elsewhere).is_empty() {
+    if !has_given_out_again(applied, &executed, &elsewhere) {
         return Ok(false);
     }
     let Some(last) = last.filter(|_| !further) else {

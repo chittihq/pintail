@@ -48,6 +48,15 @@ async function plannedBeforePurge(ctx: Context) {
   ctx.noDiagnostic(/table=basket_notes.*(a foreign-key action|is being recopied)/)
 }
 /** A source rebuilt by an upgrade or a restore renumbers its binlogs but keeps every transaction; the GTID set alone says where to resume. */
+/**
+ * The history is kept, and a log that was started over cannot show whether a
+ * transaction without a GTID came after the place: one copy, for that reason.
+ */
+export function oneCopyForTheLog(ctx: Context) {
+  const taken = ctx.logLines(/cdc\.resnapshot db=/)
+  ctx.check('renumber:one-copy-for-the-log-alone', taken.length === 1 && /where this mirror stands at \d+, is gone, and the source goes on in/.test(taken[0]), taken.join(' || '))
+}
+
 async function renumberedBinlogs(ctx: Context) {
   await ctx.sql('FLUSH BINARY LOGS; FLUSH BINARY LOGS')
   const before = ctx.commits
@@ -75,7 +84,7 @@ async function renumberedBinlogs(ctx: Context) {
   await until('writes after the renumbering', async () => ctx.commits >= resumed + 20)
   await ctx.stopChurn()
   await ctx.converge('after-renumber')
-  ctx.noDiagnostic(/cdc\.resnapshot/)
+  oneCopyForTheLog(ctx)
   await ctx.startChurn()
 }
 /**

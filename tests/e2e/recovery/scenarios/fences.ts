@@ -2,6 +2,7 @@ import mysql from 'mysql2/promise'
 import { operatorApi, retiredAsExpected, until, type Context, type Scenario } from '../harness'
 import { seedStandard } from '../schema'
 import { post } from './operator'
+import { oneCopyForTheLog } from './purge'
 
 /** crates/pintail-cdc/src/fence.rs: what a table's copy holds, whatever its name does and whenever the process dies. */
 const pair = `CREATE TABLE bin_live(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO bin_live VALUES(1,'was live'),(2,'was live'),(3,'was live');
@@ -147,7 +148,7 @@ async function quietAcrossRenumbering(ctx: Context) {
   await ctx.startChurn()
   await ctx.start()
   await settled(ctx, 'after-renumber')
-  ctx.noDiagnostic(/cdc\.resnapshot/)
+  oneCopyForTheLog(ctx)
 }
 
 /** The stream stands before a TRUNCATE and the rows after it, the copy behind them, and the same process goes on. */

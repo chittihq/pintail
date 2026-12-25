@@ -3,7 +3,7 @@
 //! A seeded generator plays the servers and their operator: writes with and
 //! without a name, the steps of `gtid_mode`, new log files, purges, logs that
 //! are started over at any number or under another name, a log that lost its
-//! end, a switch to the other server and back, and an address where the two
+//! end, a server that is reset and gives its numbers out again, a switch to the other server and back, and an address where the two
 //! answer in turn. The mirror looks at the one it is led to as a cycle does,
 //! over the real control plane, the real record of the place and the real
 //! decisions about it; the server's side of a dump is the model's. A look is
@@ -13,8 +13,10 @@
 //! What has to hold, by what the servers have and not by what the mirror
 //! believes: one that says it is caught up has every row of the server it
 //! reads, but for those that nothing could tell it of; and every copy has a
-//! reason that is a fact, and that an earlier copy has not dealt with. What
-//! cannot be told is said in one place, [`Simulation::untold`].
+//! reason that is a fact, and that an earlier copy has not dealt with; and
+//! nothing is taken from a server with another history before an operator was
+//! asked. What cannot be told is said in two places, [`Simulation::untold`] and
+//! [`Simulation::shows_another_log`].
 //!
 //! `PINTAIL_PLACE_SIM_SEEDS`, `PINTAIL_PLACE_SIM_SEED_BASE` and
 //! `PINTAIL_PLACE_SIM_STEPS` widen a run; `PINTAIL_PLACE_SIM_SEED` replays one
@@ -28,9 +30,10 @@ use pintail_probe::SourceFlavor;
 use crate::{
     ApplyBatch, DurablePoint, StreamPosition, checkpoint_settings, follow_the_log,
     gtid::MysqlGtidSet,
-    lineage::{self, LogHead, Reopened},
+    guard,
+    lineage::{self, LogHead},
     pay_what_is_owed,
-    place::{Look, Stand, Step},
+    place::{Copy, Look, Stand, Step},
 };
 
 const DATABASE: &str = "db";
@@ -110,6 +113,11 @@ struct Server {
     /// Those with a name that are in the log or were.
     logged: Names,
     executed: Names,
+    /// Those of them that are in no file any more, as the server says.
+    purged: Names,
+    /// Which history it is: a server can be reset, and number its transactions
+    /// from the first one on again.
+    history: u32,
     rows: BTreeSet<u32>,
     /// The rows of transactions without a name that its log had.
     nameless: BTreeSet<u32>,
@@ -156,6 +164,16 @@ enum Seen {
     BeforeACopy,
 }
 
+/// How a file of the server `id` says that it began.
+fn head_of(id: usize, file: &File) -> LogHead {
+    LogHead {
+        file: file.name(),
+        begun: file.begun,
+        server: u32::try_from(id).expect("small"),
+        sent_by: Some(SERVERS[id].to_owned()),
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)] // independent facts of one run
 struct Simulation {
     seed: u64,
@@ -189,6 +207,11 @@ struct Simulation {
     seen: BTreeMap<usize, Seen>,
     /// The rows whose transactions were refused, each of which is copied once.
     refused: BTreeSet<(usize, u32)>,
+    /// How many histories there were, and which one the rows here are of.
+    histories: u32,
+    taken: u32,
+    /// The server that an operator was asked about.
+    asked: Option<usize>,
     /// Rows that nothing can tell the mirror of.
     excused: BTreeSet<u32>,
     copies: usize,
@@ -213,6 +236,8 @@ impl Simulation {
             files: Vec::new(),
             logged: Names::new(),
             executed: Names::new(),
+            purged: Names::new(),
+            history: 0,
             rows: BTreeSet::new(),
             nameless: BTreeSet::new(),
             next: 1,
@@ -238,6 +263,9 @@ impl Simulation {
             stands_on: None,
             seen: BTreeMap::new(),
             refused: BTreeSet::new(),
+            histories: 0,
+            taken: 0,
+            asked: None,
             excused: BTreeSet::new(),
             copies: 0,
         };
@@ -323,7 +351,8 @@ impl Simulation {
         self.next_file();
         let server = &mut self.servers[self.led_to];
         let last = server.files.len() - 1;
-        server.files.drain(..last);
+        let gone = server.files.drain(..last).flat_map(|file| file.events);
+        server.purged.extend(gone.filter_map(|event| event.name));
         self.tell(|| "all but the last file purged".to_owned());
     }
 
@@ -345,7 +374,34 @@ impl Simulation {
         let server = &mut self.servers[id];
         server.files.clear();
         server.logged.clear();
+        server.purged = server.executed.clone();
         self.begin_file(id, base, number);
+    }
+
+    /// The server is reset and its history not put back: it goes on writing,
+    /// and gives each number out again, up to those the mirror has and past.
+    fn reset(&mut self) {
+        let id = self.led_to;
+        let server = &mut self.servers[id];
+        if server.mode != ON || server.executed.iter().any(|(whose, _)| *whose != id) {
+            return;
+        }
+        let base = server.last().base;
+        let last = std::mem::replace(&mut server.next, 1);
+        server.files.clear();
+        server.logged.clear();
+        server.executed.clear();
+        server.purged.clear();
+        self.histories += 1;
+        server.history = self.histories;
+        self.tell(|| format!("{id} is reset"));
+        self.begin_file(id, base, 1);
+        for _ in 0..last + self.rng.below(3) {
+            if self.rng.chance(40) {
+                self.next_file();
+            }
+            self.write(true);
+        }
     }
 
     /// The server crashes, and what it wrote last without a name is not in its
@@ -366,28 +422,40 @@ impl Simulation {
     fn replicate(&mut self) {
         let from = self.led_to;
         let to = 1 - from;
-        let files = self.servers[from].files.iter();
+        let same = self.servers[from].history == self.servers[to].history;
+        let files = self.servers[from].files.iter().filter(|_| same);
         let events = files.flat_map(|file| &file.events).cloned();
         for event in events.collect::<Vec<_>>() {
             let server = &self.servers[to];
-            if server.rows.contains(&event.row) || event.name.is_none() && server.mode == ON {
+            let has = event
+                .name
+                .map_or(server.mode == ON, |name| server.executed.contains(&name));
+            if has || server.rows.contains(&event.row) {
                 continue;
             }
             let length = self.length();
             self.servers[to].log(event.name, event.row, length);
         }
         let (names, rows) = (&self.servers[from].executed, &self.servers[from].rows);
-        if names.is_subset(&self.servers[to].executed) {
+        if same && names.is_subset(&self.servers[to].executed) {
             return;
         }
-        // What it needs was purged: it is set up from a backup, then.
+        // What it needs was purged, or was reset: it is set up from a backup.
         let (names, rows) = (names.clone(), rows.clone());
         let nameless = self.servers[from].nameless.clone();
+        let history = self.servers[from].history;
         self.start_over(to);
         let to = &mut self.servers[to];
+        if !same {
+            to.executed.clear();
+            to.rows.clear();
+            to.nameless.clear();
+            to.history = history;
+        }
         to.executed.extend(names);
         to.rows.extend(rows);
         to.nameless.extend(nameless);
+        to.purged = to.executed.clone();
     }
 
     fn switch(&mut self) {
@@ -494,6 +562,7 @@ impl Simulation {
     }
 
     fn copy_for(&mut self, refused: Option<(usize, u32)>, why: &str) -> Result<(), Ended> {
+        self.takes_its_own_history();
         self.tell(|| format!("copies: {why}"));
         self.tick()?;
         self.metadata
@@ -549,6 +618,8 @@ impl Simulation {
                 )
                 .expect("a position");
             self.stands_on = self.rights.then_some(id);
+            self.taken = self.servers[id].history;
+            self.asked = None;
             // The rows are read in transactions that were opened with it.
             self.rows = self.servers[id].rows.clone();
             self.tick()?;
@@ -563,6 +634,91 @@ impl Simulation {
         self.metadata
             .set_source_mark(mark, DATABASE, value)
             .expect("a mark");
+    }
+
+    /// Nothing is taken from a server that has another history than it had,
+    /// before somebody was asked.
+    fn takes_its_own_history(&self) {
+        let server = &self.servers[self.led_to];
+        if server.history != self.taken {
+            self.fail("rows are taken from a server that was reset, and nobody was asked");
+        }
+    }
+
+    /// Whether the log shows that it is another one than that of the place,
+    /// where a stream begins in `begins`. It does not where the mirror has no
+    /// place in it, where files of later numbers are all there is, as after a
+    /// purge, or where the file of the name can be the same by what it says.
+    /// Nor does it help where the server counts all of its numbers as purged.
+    fn shows_another_log(&self, begins: &File, applied: &MysqlGtidSet) -> bool {
+        let server = &self.servers[self.led_to];
+        let Some(place) = self.placed().filter(|_| self.stands_on == Some(server.id)) else {
+            return false;
+        };
+        let shows = if let Some(file) = server.file(&place.file) {
+            match place.begun.expect("it is dated") {
+                FileBegun::At(time, _) => time != file.begun,
+                FileBegun::Until(time) => file.begun > time,
+            }
+        } else {
+            let number = place.file.rsplit_once('.').expect("a number").1;
+            !place.file.starts_with(begins.base)
+                || begins.number < number.parse().expect("a number")
+        };
+        shows && !applied.minus(&set(&server.purged)).is_empty()
+    }
+
+    /// The history of the server is judged by the file it opened. Says whether
+    /// it is another one, and somebody has to be asked.
+    fn is_another(&self, head: &LogHead, first: bool, lost: Option<&str>) -> bool {
+        let id = self.led_to;
+        let said = lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), first);
+        let doubt = said.expect("the heads").doubt(lost);
+        let Some((_, before, further)) = doubt else {
+            return false;
+        };
+        let record = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
+        let applied = record.expect("a position").gtid_set.expect("by name");
+        let applied = MysqlGtidSet::parse(&applied).expect("names");
+        let server = &self.servers[id];
+        let same = |last: &LogHead| {
+            let file = server.file(&last.file);
+            file.map(|file| file.begun == last.begun)
+        };
+        // The questions of `history_is_gone`.
+        let is_same = before.as_ref().map(same);
+        if further && is_same != Some(Some(false)) {
+            return self.is_known(head, further, lost);
+        }
+        let (executed, purged) = (set(&server.executed), set(&server.purged));
+        if !guard::has_given_out_again(&applied, &executed, &purged)
+            || !further && is_same == Some(Some(true))
+        {
+            return self.is_known(head, further, lost);
+        }
+        true
+    }
+
+    /// Nothing is said against the log: it is known by this file from here on,
+    /// where it is read.
+    fn is_known(&self, head: &LogHead, further: bool, lost: Option<&str>) -> bool {
+        if lost.is_none() {
+            if further {
+                lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), false)
+                    .expect("further");
+            } else {
+                lineage::log_renumbered(&self.metadata, DATABASE, head.clone()).expect("anew");
+            }
+        }
+        false
+    }
+
+    /// The stream ends where somebody is asked.
+    fn asks(&mut self) -> Result<bool, Ended> {
+        self.tick()?;
+        self.tell(|| "asks an operator".to_owned());
+        self.asked = Some(self.led_to);
+        Ok(false)
     }
 
     /// Waits for the mode, or for the server.
@@ -582,6 +738,7 @@ impl Simulation {
     }
 
     /// One cycle. `Ok(true)` where it ends caught up.
+    #[allow(clippy::too_many_lines)] // one look, in the order of its steps
     fn look(&mut self) -> Result<bool, Ended> {
         let id = self.led_to;
         if self.copying {
@@ -603,6 +760,15 @@ impl Simulation {
             return self.waits();
         }
         self.tick()?;
+        if self.asked == Some(id) {
+            if self.rng.chance(50) {
+                return Ok(false);
+            }
+            // A forced snapshot that names it.
+            self.taken = self.servers[id].history;
+            self.copy("somebody said so")?;
+            return self.look();
+        }
 
         let stand = Stand::of(&self.metadata, DATABASE, SERVERS[id], &position.file)
             .expect("where it stands");
@@ -617,6 +783,13 @@ impl Simulation {
             .iter()
             .rposition(|file| set(&file.before).minus(&applied).is_empty())
             .filter(|_| set(&gone).minus(&applied).is_empty());
+        let another = self.servers[id].history != self.taken;
+        if another && !first.is_some_and(|first| self.shows_another_log(&files[first], &applied)) {
+            // It is taken for the server it was, and what it has under the old
+            // numbers is not read.
+            self.taken = self.servers[id].history;
+            self.excused.extend(self.servers[id].rows.iter().copied());
+        }
         let Some(first) = first else {
             self.copy("transactions that are needed were purged")?;
             return self.look();
@@ -640,7 +813,13 @@ impl Simulation {
             self.tell(|| format!("stands at {place:?}, sees {look:?}: {step:?}"));
         }
         let (first, from) = match &step {
-            Step::Copy(why) => {
+            Step::Copy(Copy { why, started_over }) => {
+                self.tick()?;
+                let head = head_of(id, &files[first]);
+                let shown = started_over.then_some(why.as_str());
+                if self.is_another(&head, true, shown) {
+                    return self.asks();
+                }
                 let placed = self.placed();
                 if placed.as_ref().is_some_and(|place| self.has(place))
                     || placed.is_none() && !self.has_to_copy_without_a_place()
@@ -698,13 +877,11 @@ impl Simulation {
             let begins = index == first;
             position.goes_on_in(file.name());
             self.or_rest(position, &mut durable, files)?;
-            let head = LogHead {
-                file: file.name(),
-                begun: file.begun,
-                server: u32::try_from(id).expect("small"),
-                sent_by: Some(SERVERS[id].to_owned()),
-            };
-            self.head_is_known(&head, begins);
+            let head = head_of(id, file);
+            if self.is_another(&head, begins, None) {
+                return self.asks();
+            }
+            self.takes_its_own_history();
             let first = begins && !at_the_place;
             let before = durable.place.clone().filter(|_| first);
             position.opened(head, before.as_ref(), first);
@@ -737,6 +914,8 @@ impl Simulation {
         }
         self.rest(position, &mut durable, files);
         self.stands_on = Some(id);
+        self.taken = self.servers[id].history;
+        self.asked = None;
         Ok(true)
     }
 
@@ -823,22 +1002,6 @@ impl Simulation {
         durable.place = position.place_at(&position.file, position.pos);
     }
 
-    /// The server's history is all there, so a log that was started over is
-    /// known by the files it has now.
-    fn head_is_known(&self, head: &LogHead, first: bool) {
-        let said = lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), first);
-        match said.expect("the heads") {
-            Reopened::Fine => {}
-            Reopened::StartedOver { .. } => {
-                lineage::log_renumbered(&self.metadata, DATABASE, head.clone()).expect("anew");
-            }
-            Reopened::Further { .. } => {
-                lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), false)
-                    .expect("further");
-            }
-        }
-    }
-
     fn cycle(&mut self) {
         if self.rng.chance(35) {
             self.fuse = Some((self.rng.below(14), self.rng.chance(60)));
@@ -884,7 +1047,8 @@ impl Simulation {
                 43..61 => self.step_mode(true),
                 61..64 => self.purge(),
                 64..67 => self.start_over(self.led_to),
-                67..69 => self.lose_the_end(),
+                67 => self.lose_the_end(),
+                68 => self.reset(),
                 69..74 => self.switch(),
                 74 => self.answer_in_turn(),
                 75 => self.rights = !self.rights,

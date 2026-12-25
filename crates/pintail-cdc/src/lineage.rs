@@ -636,6 +636,20 @@ pub(crate) enum Reopened {
     Further { why: String, last: LogHead },
 }
 
+impl Reopened {
+    /// Why the server has to be asked for its history before anything is taken
+    /// from it, the last file of it that was read, and whether its log goes on
+    /// after that. `lost` is why the place in its log is in another one, where
+    /// that is certain: a file that was opened once may not be known yet.
+    pub(crate) fn doubt(self, lost: Option<&str>) -> Option<(String, Option<LogHead>, bool)> {
+        match self {
+            Self::StartedOver { why, last } => Some((why, last, false)),
+            Self::Further { why, last } if lost.is_none() => Some((why, Some(last), true)),
+            Self::Fine | Self::Further { .. } => lost.map(|why| (why.to_owned(), None, false)),
+        }
+    }
+}
+
 /// The same as [`log_opened`] for a stream by the names of transactions,
 /// which goes on in another server's log as well: only files that one server
 /// sent say anything of each other.

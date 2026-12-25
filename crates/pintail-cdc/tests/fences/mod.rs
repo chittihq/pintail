@@ -4259,7 +4259,7 @@ async fn a_debt_is_paid_without_the_right_to_ask_for_the_end() {
     let result = mirror.try_cycle_with(true).await.expect("catch-up");
     assert!(!result.recopied);
     drop(result);
-    assert_eq!(owed(&mirror), []);
+    assert!(owed(&mirror).is_empty());
     mirror.assert_exact("line");
 }
 
@@ -4485,6 +4485,97 @@ async fn a_refusal_is_kept_when_the_server_is_gone_right_after_it() {
     assert!(relay.has_cut() && ended.is_err());
     drop(ended);
 
+    let other = second_server(&mirror, "(1),(20)");
+    mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+    let result = mirror.try_cycle_with(true).await.expect("catch-up");
+    assert!(result.recopied && !result.stream.waits_for_source);
+    drop(result);
+    assert_eq!(mirror.mirrored("line"), ["1", "20"]);
+}
+
+/// The log was started over, and the connection is lost while the server is
+/// asked for its history. Nothing is stored by then, and the next look comes to
+/// the same.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_look_cut_before_the_verdict_leaves_everything_as_it_was() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("FLUSH BINARY LOGS; INSERT INTO line VALUES (1);");
+    mirror.cycle().await;
+    mirror.source(
+        "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+         INSERT INTO line VALUES (20); \
+         SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON;",
+    );
+    mirror.renumber_logs(1);
+    let stored = |mirror: &Mirror| {
+        let metadata = mirror.metadata();
+        (
+            mirror.checkpoint(),
+            metadata.log_place(DATABASE_ID).expect("the place"),
+            metadata.servers_owed_for(DATABASE_ID).expect("the debts"),
+        )
+    };
+    let before = stored(&mirror);
+    assert!(before.1.is_some());
+    let (relay, pool) = mirror.relayed();
+    let direct = std::mem::replace(&mut mirror.pool, pool);
+    relay.cut_at("gtid_purged", 0);
+    assert!(mirror.try_cycle_with(true).await.is_err());
+    assert!(relay.has_cut());
+    assert_eq!(stored(&mirror), before);
+    assert_eq!(mirror.mirrored("line"), ["1"]);
+    mirror.pool = direct;
+    for copied in [true, false] {
+        let result = mirror.try_cycle_with(true).await.expect("catch-up");
+        assert_eq!(result.recopied, copied);
+        drop(result);
+        mirror.assert_exact("line");
+    }
+}
+
+/// A server is seen without `gtid_mode = ON`, and everything copied from
+/// another one, which lacks what the first one wrote then. Back at the first
+/// one, its log has no place of this mirror any more, so it is copied from.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_copy_from_another_server_does_not_settle_what_the_first_one_wrote() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("INSERT INTO line VALUES (1);");
+    mirror.cycle().await;
+    mirror.source(
+        "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+         INSERT INTO line VALUES (20);",
+    );
+    let result = mirror.try_cycle_with(true).await.expect("a wait");
+    assert!(result.stream.waits_for_source);
+    drop(result);
+    mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON;");
+
+    let other = second_server(&mirror, "(1)");
+    let elsewhere = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+    let first = std::mem::replace(&mut mirror.pool, elsewhere);
+    for copied in [true, false] {
+        let result = mirror.try_cycle_with(true).await.expect("the other server");
+        assert_eq!(result.recopied, copied);
+        drop(result);
+        assert_eq!(mirror.mirrored("line"), ["1"]);
+    }
+    mirror.pool = first;
+    for copied in [true, false] {
+        let result = mirror
+            .try_cycle_with(true)
+            .await
+            .expect("the first one again");
+        assert!(!result.stream.waits_for_source);
+        assert_eq!(result.recopied, copied, "back at the first one");
+        drop(result);
+        mirror.assert_exact("line");
+    }
+}
+
+/// Another server with `rows` that has executed what the source has.
+fn second_server(mirror: &Mirror, rows: &str) -> MysqlContainer {
     let other = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
     let executed = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\\n', '');");
     other
@@ -4492,13 +4583,19 @@ async fn a_refusal_is_kept_when_the_server_is_gone_right_after_it() {
             "SET sql_log_bin = 0; CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; \
              GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
                ON *.* TO 'pintail'@'%'; CREATE TABLE line (id INT PRIMARY KEY); \
-             INSERT INTO line VALUES (1),(20); SET GLOBAL gtid_purged = '+{}';",
+             INSERT INTO line VALUES {rows}; SET GLOBAL gtid_purged = '+{}';",
             executed.trim()
         ))
         .expect("the other server");
-    mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
-    let result = mirror.try_cycle_with(true).await.expect("catch-up");
-    assert!(result.recopied && !result.stream.waits_for_source);
-    drop(result);
-    assert_eq!(mirror.mirrored("line"), ["1", "20"]);
+    // What set it up is in both, as in two that were made from one.
+    let own = other
+        .query_batch(&format!(
+            "SELECT REPLACE(GTID_SUBTRACT(@@GLOBAL.gtid_executed, '{}'), '\\n', '');",
+            executed.trim()
+        ))
+        .expect("its own");
+    if !own.trim().is_empty() {
+        mirror.source(&format!("SET GLOBAL gtid_purged = '+{}';", own.trim()));
+    }
+    other
 }
