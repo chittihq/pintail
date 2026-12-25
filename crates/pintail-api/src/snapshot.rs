@@ -208,6 +208,9 @@ struct TableSnapshotStatus {
     completed_chunks: usize,
     total_chunks: usize,
     last_error: Option<String>,
+    /// Present while an operator holds the table still: what that means.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused: Option<&'static str>,
     /// Present when rows an earlier binary stored may hold wrong values
     /// (decoded wrong by change capture, or read as NULL in a `NOT NULL`
     /// column added in place without a recorded fill): which columns, and
@@ -1356,6 +1359,10 @@ pub(crate) fn effective_mode(database: &DatabaseRecord, report: &ProbeReport) ->
     }
 }
 
+/// What the status says of a paused table.
+pub(crate) const PAUSED: &str = "paused by its name: changes are skipped, not kept, until it is \
+     resumed; a table that is dropped and created again under this name stays paused";
+
 fn table_snapshot_status(
     metadata: &pintail_meta::MetaStore,
     table: TableRecord,
@@ -1375,6 +1382,7 @@ fn table_snapshot_status(
         completed_chunks,
         total_chunks: chunks.len(),
         last_error: table.last_error,
+        paused: table.paused.map(|_| PAUSED),
         resync_advised,
     })
 }
@@ -1930,6 +1938,37 @@ mod tests {
         assert!(copy_has_to_wait(id, ""));
         forget_failed_copies(id);
         assert!(!copy_has_to_wait(id, ""), "an operator acted");
+    }
+
+    #[test]
+    fn the_status_of_a_paused_table_says_that_the_name_is_paused() {
+        let directory = tempfile::tempdir().expect("metadata directory");
+        let metadata = MetaStore::open(&directory.path().join("pintail-meta.db")).expect("open");
+        metadata
+            .upsert_database("db-1", "app", b"mysql://source", "2026-12-25T00:00:00Z")
+            .expect("register database");
+        for name in ["held", "moving"] {
+            metadata
+                .upsert_snapshot_table("db-1", name, None, None)
+                .expect("table");
+        }
+        metadata.pause_table("db-1", "held").expect("pause");
+        let said = |metadata: &MetaStore| {
+            let tables = metadata.tables("db-1").expect("tables").into_iter();
+            tables
+                .map(|table| {
+                    let status = super::table_snapshot_status(metadata, table, None);
+                    let status = status.unwrap_or_else(|_| panic!("a status"));
+                    serde_json::to_value(status).expect("JSON")["paused"].clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        let statuses = said(&metadata);
+        let held = statuses[0].as_str().expect("held");
+        assert!(held.contains("created again under this name stays paused"));
+        assert!(statuses[1].is_null());
+        metadata.resume_table("db-1", "held").expect("resume");
+        assert!(said(&metadata)[0].is_null());
     }
 
     #[test]

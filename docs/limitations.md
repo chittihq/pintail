@@ -1244,7 +1244,9 @@ stays readable as a list of things to fix.
   batch still lands. Changes skipped while a table is paused are not
   kept anywhere: resuming recopies the table instead of replaying them,
   and for a keyless table that recopy waits on the keyless policy the
-  same way a quarantine does.
+  same way a quarantine does. The pause belongs to the table's name: a table
+  that is dropped and created again under it is copied as it is then, and
+  stays paused.
 - Adding or removing a stable key is therefore a safe resnapshot boundary, not
   an in-place identity change. After the replacement generation is published,
   the refreshed probe promotes the table to row-level primary/unique-key CDC or

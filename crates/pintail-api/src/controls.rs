@@ -1099,7 +1099,7 @@ pub(crate) async fn pause(
     state.publish(ApiEvent::database(
         "table.pause",
         &database_id,
-        format!("{table} is paused: its changes are skipped, not kept, until it is resumed"),
+        format!("{table} is {}", snapshot::PAUSED),
     ));
     Ok(Json(TablePause {
         table,
