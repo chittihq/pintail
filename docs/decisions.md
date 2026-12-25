@@ -2220,32 +2220,51 @@ counts are read wherever a part of a statement is copied and at each step of
 binding, planning and parsing, which costs about a nanosecond. A statement is
 stopped when what it holds passes its own memory limit
 (`PINTAIL_QUERY_MEMORY_LIMIT_BYTES`), when the server's shared budget has no
-room for it, when it has been given 256 times its
-limit in all, when its time is up, and when it is killed. Memory that another
-thread made and this one frees is not taken for room: what is held is counted
-from the least the thread has held since.
+room for it, when it has been given 256 times its limit in all, when its time
+is up, and when it is killed. Memory that another thread made and this one
+frees is not taken for room: what is held is counted from the least the thread
+has held since.
 
 - **A plan is charged for as long as it is there.** What planning holds beyond
-  the first 8 to 16 MB is taken from the shared budget in the statement's name
+  the first 8 to 16 MB is taken from the shared budget in the statement's name,
   and what the plan and its operators hold, about twice the plan, stays charged
-  until the statement ends. All plans
-  together may have three quarters of the budget, so that statements which
-  plan cannot fill it. Where there is no room, cached blocks are given back
-  and planning waits like an operator does.
+  until the statement ends. All plans together may have three quarters of the
+  budget, so that statements which plan cannot fill it. Where there is no room,
+  cached blocks are given back and planning waits like an operator does.
 - A kept plan is counted with what it was measured to hold, and one of more
   than 2 MB is not kept.
+- **Who counts what, and from when to when.**
+  - *Reading, binding, planning:* the thread's counters, from the first token
+    to the finished plan, in one scope for reading the text and one for
+    binding and planning, each up to the statement's memory limit. Copies of
+    a query or a plan that are made while the statement runs are in scopes of
+    their own.
+  - *The syntax, the plan and the operators made of it:* the shared budget, in
+    the statement's name, from when they are made until the statement ends:
+    what the syntax and the plan were measured to hold, and the plan once more
+    for its operators, all beyond the first 8 to 16 MB.
+  - *Rows, tables of joins and groups, sorts:* the operators themselves, from
+    when they take the memory until they give it back, up to the memory limit
+    and in the shared budget. This is what it was before.
+  - *Plans kept for later:* the plan cache, up to its own size.
+- **What no one counts:** the first 8 to 16 MB of each scope; what operators
+  hold beyond the size of the plan before they read rows; one copy of a
+  subquery that is answered row by row; the text itself; memory the allocator
+  has back and the system not yet; and stacks. The process can therefore hold
+  more than the shared budget says. The watchdog looks at the process as a
+  whole and ends the largest statement when it nears its limit.
 - **Not one scope for the whole statement.** Rows are made on the thread that
   runs the statement and freed by the one that sends them, so to that count a
-  long answer would hold all it ever sent. Reading, binding and planning are
-  inside scopes, also where a subquery is planned while its statement runs;
-  operators keep their own accounts.
+  long answer would hold all it ever sent.
 - Text is read on a connection's own task only where it is short and takes a
   few milliseconds. Whatever takes more, in any of the ways a statement comes
   in, is read by a worker within the statement's time and memory.
 - That no copy goes unseen cannot be told from the source, as a copy of a
   large part looks like one of a small one. A test gives a large operand to
-  every function the binder names and to each clause that is written out more
-  than once, and measures the most that is taken between two looks.
+  every function and to each clause that is written out more than once, and
+  measures the most that is taken between two looks. It reads the names of
+  the functions out of the binder's source, so a new one is in it without
+  being listed; a new clause has to be added.
 - **`tikv-jemalloc-ctl` may be a normal dependency (owner decision,
   2026-12-25).** It reads the counts through a safe interface; the
   allocator itself was one already. With another allocator, as in a test
