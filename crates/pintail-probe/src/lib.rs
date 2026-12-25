@@ -1279,10 +1279,17 @@ fn limited(pace: Option<&Pace>, flavor: SourceFlavor, select: &str) -> String {
     )
 }
 
-/// Whether the server ended a statement at its limit: 3024 is `MySQL`'s way to
-/// say it, and 1969 `MariaDB`'s.
-fn out_of_time(error: &ProbeError) -> bool {
-    matches!(error, ProbeError::Mysql(mysql_async::Error::Server(said)) if matches!(said.code, 1969 | 3024))
+/// Whether the server ended a statement at its limit, `took` after the first
+/// was sent: 3024 is `MySQL`'s way to say it, and 1969 `MariaDB`'s. Up to 5.7,
+/// and in the first releases of 8.0, `MySQL` says 1028 if it was sorting by
+/// then, as it does of a sort that fails for another reason.
+fn out_of_time(error: &ProbeError, limit: Duration, took: Duration) -> bool {
+    match error {
+        ProbeError::Mysql(mysql_async::Error::Server(said)) => {
+            matches!(said.code, 1969 | 3024) || (said.code == 1028 && took >= limit)
+        }
+        _ => false,
+    }
 }
 
 fn not_in_time(why: String) -> ProbeError {
@@ -1321,7 +1328,7 @@ pub async fn probe_shapes(
         None => Err(not_in_time(
             "the source did not say in time what its tables look like".to_owned(),
         )),
-        Some(Err(error)) if out_of_time(&error) => {
+        Some(Err(error)) if out_of_time(&error, limit, began.elapsed()) => {
             let next = patience().cut_off(whose, limit);
             Err(not_in_time(format!(
                 "the source was still at it after {limit:?} when asked what its tables look \
@@ -2527,6 +2534,29 @@ mod tests {
             Some(false)
         };
         assert_eq!(pace.keeps(asked, at_work).await, Some(()));
+    }
+
+    #[test]
+    fn a_sort_that_ran_out_of_time_is_told_from_one_that_failed() {
+        use super::{Duration, ProbeError, out_of_time};
+        let said = |code| {
+            ProbeError::Mysql(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: "Sort aborted".to_owned(),
+                state: "HY000".to_owned(),
+            }))
+        };
+        let limit = Duration::from_mins(2);
+        for (code, took, expected) in [
+            (3024, 120, true),
+            (1969, 120, true),
+            (1028, 120, true),
+            (1028, 30, false),
+            (1064, 120, false),
+        ] {
+            let took = Duration::from_secs(took);
+            assert_eq!(out_of_time(&said(code), limit, took), expected, "{code}");
+        }
     }
 
     #[test]

@@ -833,15 +833,23 @@ async fn a_source_that_is_slow_to_say_what_its_tables_are_gets_the_time() {
         write!(sql, "CREATE TABLE wide_{n} ({columns} id INT PRIMARY KEY);").expect("a string");
         sql
     });
-    for (image, client) in [("mysql:8.4", "mysql"), ("mariadb:11", "mariadb")] {
+    for (image, client) in [
+        ("mysql:8.4", "mysql"),
+        ("mysql:5.7", "mysql"),
+        ("mariadb:11", "mariadb"),
+    ] {
         let arguments = [
             "--server-id=313",
             "--log-bin=mysql-bin",
             "--binlog-format=ROW",
         ];
-        let source =
-            MysqlContainer::start_variant(&format!("slow-{client}"), image, client, &arguments)
-                .unwrap_or_else(|error| panic!("{error}"));
+        let source = MysqlContainer::start_variant(
+            &format!("slow-{}", image.replace(':', "-")),
+            image,
+            client,
+            &arguments,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
         let line = "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1);";
         let mirror = Mirror::on(source, line).await;
         mirror.source(&format!("SET sql_log_bin = 0; {tables}"));
@@ -851,7 +859,7 @@ async fn a_source_that_is_slow_to_say_what_its_tables_are_gets_the_time() {
             mirror.mysql.dsn()
         );
         let pool = super::source_pool(Opts::from_url(&alone).expect("DSN"));
-        let whose = format!("slow-{client}");
+        let whose = format!("slow-{}", image.replace(':', "-"));
         pintail_probe::give_shapes(&whose, std::time::Duration::from_millis(1));
         let mut cut_off = 0;
         while let Err(error) = pintail_probe::probe_shapes(&pool, &whose, "app", Vec::new()).await {
