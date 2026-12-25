@@ -66,9 +66,16 @@ pub enum SourceMark {
     /// The transactions applied that changed nothing mirrored, of the
     /// servers and tags none of whose transactions has.
     WithoutEffect,
+    /// The server in whose log the place beside the names of the transactions
+    /// is. Empty where it does not say, and [`SourceMark::NO_PLACE`] where
+    /// there is none and transactions without a name may have gone by.
+    PlaceOf,
 }
 
 impl SourceMark {
+    /// See [`SourceMark::PlaceOf`].
+    pub const NO_PLACE: &'static str = "-";
+
     /// What a backup calls it.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -77,15 +84,17 @@ impl SourceMark {
             Self::CopiedFrom => "copied_from",
             Self::VersionFloor => "version_floor",
             Self::WithoutEffect => "without_effect",
+            Self::PlaceOf => "place_of",
         }
     }
 
     /// All of them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::LogHeads,
         Self::CopiedFrom,
         Self::VersionFloor,
         Self::WithoutEffect,
+        Self::PlaceOf,
     ];
 
     /// The mark as a checkpoint writes it beside its position.

@@ -4119,3 +4119,81 @@ async fn a_copy_without_marks_for_polling_is_no_place_for_a_stream() {
     mirror.copy_everything_again().await;
     assert_eq!(kind(&mirror), "polling");
 }
+
+/// Transactions without a name in log files of their own, which a source steps
+/// over: read once by a stream that stood before them, and once after a copy
+/// that was made among them. Logs that were numbered anew say nothing of that,
+/// and cost no copy, whichever way the numbers went.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires mysql:8.4 and mysql:5.7 on the configured Docker host"]
+async fn transactions_without_a_name_in_files_of_their_own_are_not_stepped_over() {
+    let down = "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE;";
+    let up = "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON;";
+    for image in ["mysql:8.4", "mysql:5.7"] {
+        let arguments = [
+            "--server-id=316",
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+            "--gtid-mode=ON",
+            "--enforce-gtid-consistency=ON",
+        ];
+        let source = MysqlContainer::start_variant("nameless", image, "mysql", &arguments)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let line = "CREATE TABLE line (id INT PRIMARY KEY); INSERT INTO line VALUES (1);";
+        let mut mirror = Mirror::on(source, line).await;
+        mirror.cycle().await;
+        let recopied = async |mirror: &Mirror| {
+            let result = mirror.try_cycle_with(true).await.expect(image);
+            result.recopied
+        };
+        mirror.source(&format!("{down} INSERT INTO line VALUES (2); {up}"));
+        assert!(recopied(&mirror).await, "{image}");
+        mirror.assert_exact("line");
+        assert!(!recopied(&mirror).await, "{image}: once is enough");
+
+        mirror.source(&format!("{down} INSERT INTO line VALUES (3);"));
+        mirror.copy_everything_again().await;
+        mirror.source(&format!(
+            "INSERT INTO line VALUES (4); {up} INSERT INTO line VALUES (5);"
+        ));
+        assert!(recopied(&mirror).await, "{image}: after a copy");
+        mirror.assert_exact("line");
+
+        // A copy among them that nothing was written after, and one of an
+        // account that cannot say how far it had got.
+        mirror.source(&format!("{down} INSERT INTO line VALUES (6);"));
+        mirror.copy_everything_again().await;
+        mirror.source(&format!("{up} INSERT INTO line VALUES (7);"));
+        assert!(!recopied(&mirror).await, "{image}: nothing was missed");
+        mirror.assert_exact("line");
+        mirror.revoke("REPLICATION CLIENT");
+        mirror.source(down);
+        mirror.copy_everything_again().await;
+        mirror.source(&format!("INSERT INTO line VALUES (8); {up}"));
+        assert!(recopied(&mirror).await, "{image}: without a place");
+        mirror.assert_exact("line");
+    }
+}
+
+/// The logs of a source are numbered anew, lower or higher than the file this
+/// mirror stands in: all it has of its history is there, and is read on from.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn logs_that_are_numbered_anew_cost_no_copy() {
+    let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS; INSERT INTO line VALUES (1);");
+    mirror.cycle().await;
+    for (id, number) in [(2, 1), (3, 700), (4, 700), (5, 3)] {
+        mirror.renumber_logs(number);
+        for write in [
+            String::new(),
+            format!("FLUSH BINARY LOGS; INSERT INTO line VALUES ({id});"),
+        ] {
+            mirror.source(&format!("{write} SELECT 1;"));
+            let result = mirror.try_cycle_with(true).await.expect("catch-up");
+            assert!(!result.recopied, "numbered from {number}");
+            drop(result);
+            mirror.assert_exact("line");
+        }
+    }
+}

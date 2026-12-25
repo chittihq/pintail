@@ -288,13 +288,13 @@ impl Said {
 #[derive(Clone, Debug)]
 pub(crate) struct Opened {
     /// How the file began, as far as the server came to say it.
-    head: Option<LogHead>,
+    pub(crate) head: Option<LogHead>,
     /// Why it cannot be read from the place, though there is such a file.
-    refused: Option<String>,
+    pub(crate) refused: Option<String>,
 }
 
 impl Opened {
-    fn lacks_the_file(&self) -> bool {
+    pub(crate) fn lacks_the_file(&self) -> bool {
         let why = self.refused.as_deref().unwrap_or_default();
         why.contains("Could not find first log")
     }
@@ -625,6 +625,16 @@ async fn open_log(
     position: u64,
 ) -> Result<Opened, CdcError> {
     let source = bound(connection.opts(), server.called.clone());
+    open_log_of(&source, server, file, position).await
+}
+
+/// [`open_log`], of the `server` that `source` leads to.
+pub(crate) async fn open_log_of(
+    source: &Source,
+    server: &SourceServer,
+    file: &str,
+    position: u64,
+) -> Result<Opened, CdcError> {
     // A number of its own: a server ends the stream of a replica when
     // another of the same number comes.
     let number = generated_server_id(&format!("{file} {:?}", std::time::SystemTime::now()));

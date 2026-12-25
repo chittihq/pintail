@@ -514,6 +514,22 @@ pub(crate) fn heads_read(
         .unwrap_or_default())
 }
 
+/// How `file` of the log of `server` began when a stream opened it, certain or
+/// not.
+pub(crate) fn beginning_in(
+    metadata: &MetaStore,
+    database_id: &str,
+    server: &str,
+    file: &str,
+) -> Result<Option<LogHead>, CdcError> {
+    let stored = metadata
+        .source_mark(SourceMark::LogHeads, database_id)?
+        .and_then(|stored| serde_json::from_str::<LogHeads>(&stored).ok())
+        .unwrap_or_default();
+    let of_it = |head: &LogHead| head.file == file && head.sent_by.as_deref() == Some(server);
+    Ok(stored.heads.into_iter().find(of_it))
+}
+
 /// Why the log that has `opened` is not the one that had `known`.
 pub(crate) fn another_beginning(opened: &LogHead, known: &LogHead) -> String {
     format!(

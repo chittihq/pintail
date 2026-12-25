@@ -575,12 +575,22 @@ async fn run_snapshot_inner(
     // Polling goes on from any copy. A stream that is turned on before the
     // first poll would not, where the tables get no mark as `place_of` has it:
     // it begins with a copy of its own then, as after a poll.
-    let unplaced = polled
-        && matches!(
-            place_of(&mut coordinator, &captured_position, true).await,
-            Ok(None)
-        );
-    let handed_on = if unplaced {
+    let unplaced = matches!(
+        place_of(&mut coordinator, &captured_position, true).await,
+        Ok(None)
+    );
+    // Whose log the place is in, for a stream that goes by the names of
+    // transactions: beside them it finds the ones that have none.
+    let place_in = match (&captured_position, report.server.flavor) {
+        (SnapshotPosition::Gtid { file: Some(_), .. }, SourceFlavor::Mysql) => {
+            server_name(&mut coordinator).await
+        }
+        (SnapshotPosition::Gtid { file: None, .. }, SourceFlavor::Mysql) if unplaced => {
+            Some(SourceMark::NO_PLACE.to_owned())
+        }
+        _ => None,
+    };
+    let handed_on = if polled && unplaced {
         &SnapshotPosition::Unavailable
     } else {
         &captured_position
@@ -590,6 +600,7 @@ async fn run_snapshot_inner(
         database_id,
         handed_on,
         copied_from.as_deref(),
+        place_in.as_deref(),
     ) {
         Ok(position) => position,
         Err(error) => {
@@ -2279,12 +2290,20 @@ fn preserve_handoff_position(
     database_id: &str,
     position: &SnapshotPosition,
     copied_from: Option<&str>,
+    place_in: Option<&str>,
 ) -> Result<SnapshotPosition, SnapshotError> {
     let now = Utc::now().to_rfc3339();
     // Of the position kept, not of a later copy's: before it, so that no
     // position is ever there without it.
-    if copied_from.is_some() && metadata.snapshot_checkpoint(database_id)?.is_none() {
-        metadata.set_source_mark(SourceMark::CopiedFrom, database_id, copied_from)?;
+    if metadata.snapshot_checkpoint(database_id)?.is_none() {
+        for (mark, server) in [
+            (SourceMark::CopiedFrom, copied_from),
+            (SourceMark::PlaceOf, place_in),
+        ] {
+            if server.is_some() {
+                metadata.set_source_mark(mark, database_id, server)?;
+            }
+        }
     }
     match position {
         SnapshotPosition::Gtid {

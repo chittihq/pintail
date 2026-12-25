@@ -154,6 +154,101 @@ const deletesThenUp = (ctx: Context) => pair(ctx, async subject => {
   await subject.prove()
 })
 
+/** Takes `source` through the steps of its GTID mode, each of which begins a new file of its log. */
+const throughModes = async (source: Source, ...modes: string[]) => { for (const mode of modes) await statement(source, `SET GLOBAL gtid_mode=${mode}`) }
+const down = ['ON_PERMISSIVE', 'OFF_PERMISSIVE'], up = ['ON_PERMISSIVE', 'ON']
+type Nameless = 'own-file' | 'own-file-then-named' | 'same-file' | 'through-off' | 'while-running' | 'long-while-running'
+/**
+ * Transactions without a name count for nothing in what a source has executed,
+ * and it steps over a file of its log that holds only such. The mirror begins
+ * at its own place then, is refused there, and copies everything once.
+ */
+const nameless = (ctx: Context, how: Nameless) => alone(ctx, async (subject, source) => {
+  const put = (id: number) => `INSERT INTO ${subject.schema}.a_side VALUES(${id},1,'nameless')`
+  const running = how.endsWith('running')
+  const copied = await copies(subject)
+  if (!running) await ctx.stop()
+  await throughModes(source, ...(how === 'same-file' ? ['ON_PERMISSIVE'] : how === 'through-off' ? [...down, 'OFF'] : down))
+  await statement(source, how === 'same-file' ? `${put(20_001)}; SET gtid_next='ANONYMOUS'; ${put(20_000)}; SET gtid_next='AUTOMATIC'` : put(20_000))
+  if (how === 'long-while-running') { await Bun.sleep(20_000); await statement(source, put(20_002)) }
+  await throughModes(source, ...(how === 'same-file' ? ['ON'] : how === 'through-off' ? ['OFF_PERMISSIVE', ...up] : up))
+  if (how !== 'own-file' && how !== 'same-file') await statement(source, put(20_003))
+  if (!running) await ctx.start()
+  const wrong = await exact(subject, 'named-again', 90_000)
+  const taken = await copied()
+  if (!running) ctx.check('server:nameless-writes-cost-one-copy', taken.length === 1, taken.join(', '))
+  await statement(source, `${put(20_009)}; DELETE FROM ${subject.schema}.a_side WHERE id=20000`)
+  wrong.push(...await exact(subject, 'written-after'))
+  ctx.check('server:nameless-writes-are-not-lost', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+/** One server of the scenario's own, and a mirror that is level with it. */
+async function alone(ctx: Context, body: (subject: Subject, source: Source) => Promise<void>) {
+  const source = new Source()
+  try {
+    await source.start()
+    const subject = new Subject(ctx, 'int', 'cdc', source)
+    await withSubject(ctx, subject, async () => {
+      await subject.seed()
+      await subject.sql(keyless('seed'))
+      await subject.land()
+      await subject.sql(round(1))
+      const wrong = await exact(subject, 'level')
+      if (wrong.length) throw new Error(wrong.join())
+      await body(subject, source)
+    })
+  } finally { await source.close() }
+}
+const purgeAll = async (source: Source) => {
+  const [logs] = await source.root.query({ sql: 'SHOW BINARY LOGS', rowsAsArray: true })
+  await statement(source, `PURGE BINARY LOGS TO '${(logs as unknown[][]).at(-1)![0]}'`)
+}
+const nextFiles = (source: Source) => statement(source, 'FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS')
+/**
+ * A source at rest begins new files and drops the old ones. The place of the
+ * mirror follows, and nothing is copied. Where it could not, as it did not run,
+ * the files in between may have held a transaction without a name. A place an
+ * earlier release left did not follow, and says nothing.
+ */
+const atRest = (ctx: Context, how: 'followed' | 'stopped' | 'earlier') => alone(ctx, async (subject, source) => {
+  const file = () => subject.meta(db => db.query('SELECT binlog_file FROM checkpoints WHERE db_id=?').get(subject.id)) as { binlog_file: string }
+  const before = file().binlog_file
+  const copied = await copies(subject)
+  if (how === 'stopped') await ctx.stop()
+  await nextFiles(source)
+  if (how === 'followed') await until('the place follows', async () => file().binlog_file > before, 30_000)
+  if (how === 'earlier') await Bun.sleep(5_000)
+  await purgeAll(source)
+  const early = how === 'stopped' ? [] : await copied()
+  await (how === 'stopped' ? ctx.start() : how === 'earlier' ? ctx.upgrade() : ctx.restart())
+  const wrong = await exact(subject, 'at-rest')
+  await subject.sql(round(2))
+  wrong.push(...await exact(subject, 'written-after'))
+  const taken = [...early, ...await copied()]
+  ctx.check('server:a-source-at-rest-costs-what-it-must', taken.length === (how === 'stopped' ? 1 : 0), taken.join(', '))
+  if (how === 'stopped') ctx.check('server:the-log-says-why', taken.some(line => /was purged/.test(line)), taken.join(', '))
+  ctx.check('server:a-source-at-rest-is-exact', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+/** Everything as usual under both releases and between them, and not one copy. */
+const ordinaryUpgrade = (ctx: Context) => alone(ctx, async (subject, source) => {
+  const copied = await copies(subject)
+  const taken: string[] = [], wrong: string[] = []
+  let n = 2
+  for (const [what, step] of [['restart', () => ctx.restart()], ['upgrade', () => ctx.upgrade()], ['restart', () => ctx.restart()], ['back', () => ctx.goBack()], ['up-again', () => ctx.upgrade()]] as const) {
+    for (const when of ['before', 'meanwhile']) {
+      if (when === 'before') await nextFiles(source)
+      taken.push(...(when === 'before' ? [] : await copied()))
+      if (when === 'before') await subject.sql(round(n++))
+      wrong.push(...await exact(subject, `${what}-${when}`))
+      if (when === 'before') { await nextFiles(source); taken.push(...await copied()); await step() }
+    }
+  }
+  ctx.check('server:releases-change-without-a-copy', !taken.length, taken.join(', '))
+  ctx.check('server:releases-change-without-a-loss', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
 /** What the mirror serves, by a number that every row and change of `round` moves. */
 const served = async (subject: Subject) => JSON.stringify(await subject.replicaRows('SELECT COUNT(*),SUM(seq),MAX(id) FROM a_side'))
 /** Watches a mirror that has to stand still: what it claimed, served and said meanwhile. */
@@ -1731,6 +1826,10 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-balanced-three-at-random', area: 'operator', long: true, promise, run: balanced(3, true) },
   { slug: 'server-balanced-small-pool', area: 'operator', long: true, promise, run: balanced(2, false, '?pool_min=1&pool_max=2') },
   { slug: 'server-failover-after-deletes', area: 'operator', long: true, promise, run: afterDeletes },
+  ...(['own-file', 'own-file-then-named', 'same-file', 'through-off', 'while-running', 'long-while-running'] as const).map(how => (
+    { slug: `server-nameless-${how}`, area: 'operator' as const, long: how !== 'own-file', promise, run: (ctx: Context) => nameless(ctx, how) })),
+  { slug: 'server-at-rest-followed', area: 'operator', promise, run: ctx => atRest(ctx, 'followed') },
+  { slug: 'server-at-rest-stopped', area: 'operator', long: true, promise, run: ctx => atRest(ctx, 'stopped') },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },
@@ -1738,6 +1837,8 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-other-by-file', area: 'operator', promise, run: ctx => byPosition(ctx) },
   { slug: 'server-other-mariadb', area: 'operator', long: true, promise, run: ctx => byPosition(ctx, 'mariadb:11.4') },
   ...!process.env.PINTAIL_RECOVERY_EARLIER ? [] : [
+    { slug: 'server-up-at-rest', area: 'operator' as const, earlier: true, long: true, promise, run: (ctx: Context) => atRest(ctx, 'earlier') },
+    { slug: 'server-up-ordinary', area: 'operator' as const, earlier: true, long: true, promise, run: ordinaryUpgrade },
     { slug: 'server-up-after-deletes', area: 'operator' as const, earlier: true, long: true, promise, run: deletesThenUp },
     { slug: 'server-back-and-up', area: 'operator' as const, long: true, promise, run: goneBackAndUp },
     { slug: 'server-back-with-a-mark', area: 'operator' as const, long: true, promise, run: goneBackWithAMark },

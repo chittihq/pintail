@@ -37,6 +37,7 @@ pub use inventory::{
     store_live_probe,
 };
 mod narrowing;
+mod place;
 mod rowimage;
 mod shape;
 #[cfg(test)]
@@ -945,6 +946,15 @@ async fn run_cdc_inner(
                 }
             };
         }
+        // The same, and lets the place follow a log that went on to its next
+        // file without a transaction. Left behind, it would be in a file that
+        // is purged one day.
+        macro_rules! come_to_rest {
+            () => {
+                flush!();
+                follow_the_log(&mut metadata, database_id, &position, &mut durable)?;
+            };
+        }
         // Closes the open transaction into the batch. One that spilled is
         // staged in the stores a piece at a time, and the transactions
         // before it have to be stored first: see `seal_transaction`.
@@ -965,6 +975,7 @@ async fn run_cdc_inner(
         // What a table's copy holds is measured against the source's log,
         // once that is known to be this mirror's.
         let end_at_open;
+        let first_event;
         // Where a statement of the log is looked up: at the server that sent it.
         let source;
         macro_rules! settle_fences {
@@ -1034,9 +1045,11 @@ async fn run_cdc_inner(
         });
         let mut stream = match opened {
             Ok(None) => stand_still!(),
-            Ok(Some((stream, server, end, from))) => {
+            Ok(Some(((stream, first), server, end, from))) => {
+                first_event = first;
                 source = from;
                 end_at_open = end;
+                position.sent_by.clone_from(&server.name);
                 stream_server = server.name;
                 stream_server_id = server.id;
                 stream_called = server.called;
@@ -1098,8 +1111,7 @@ async fn run_cdc_inner(
         let mut logged_position = position.pos;
         // What the stream handed over while a batch was being stored and
         // the read-ahead left for the loop below to act on.
-        let mut held_back: Option<Option<Result<mysql_async::binlog::events::Event, MysqlError>>> =
-            None;
+        let mut held_back = first_event;
         // Ends the catch-up where it stands: the stream is between
         // transactions and everything closed has been stored.
         macro_rules! end_catch_up {
@@ -1373,7 +1385,7 @@ async fn run_cdc_inner(
                     BATCHES_READ_AHEAD.fetch_add(1, Ordering::Relaxed);
                     account!(outcome?);
                     if yielding {
-                        flush!();
+                        come_to_rest!();
                         end_catch_up!();
                     }
                     true
@@ -1557,6 +1569,7 @@ async fn run_cdc_inner(
                 };
                 let Some(next) = arrived else {
                     phases.read += waiting.elapsed();
+                    come_to_rest!();
                     close_stream(stream, database_id, options.stream_stall).await?;
                     close_source(source, options.stream_stall).await;
                     pintail_log::log_debug!(
@@ -2205,7 +2218,7 @@ async fn run_cdc_inner(
                         .is_some_and(|maximum| cycle_started.elapsed() >= maximum));
             let spent = options.max_commits.is_some_and(|maximum| closed >= maximum);
             if yielding || spent {
-                flush!();
+                come_to_rest!();
                 end_catch_up!();
             }
             if batch.is_due(options.max_commits) {
@@ -2214,7 +2227,11 @@ async fn run_cdc_inner(
         }
         // However the stream ended, the transactions it closed are stored
         // before anything rebuilds the position from the checkpoint.
-        flush!();
+        if other_log.is_none() && !pending.has_mutations() {
+            come_to_rest!();
+        } else {
+            flush!();
+        }
         close_source(source, options.stream_stall).await;
         if let Some(why) = other_log {
             guard::doubt_by_log(&metadata, database_id, stream_called.as_deref(), why)?;
@@ -5706,7 +5723,15 @@ async fn log_end_on(connection: &mut mysql_async::Conn) -> Option<SourceLogEnd> 
 
 /// A stream, the server that sends it, where its log ended before that, and
 /// the way to ask that server more.
-type OpenedStream = (BinlogStream, SourceServer, Option<SourceLogEnd>, Source);
+type OpenedStream = (
+    (BinlogStream, FirstEvent),
+    SourceServer,
+    Option<SourceLogEnd>,
+    Source,
+);
+
+/// What a stream sent first, where that was read already.
+type FirstEvent = Option<Option<Result<mysql_async::binlog::events::Event, MysqlError>>>;
 
 /// How long a server may take to answer the guard inside a cycle, or a
 /// question about one table that a schema statement waits for. One that takes
@@ -5771,12 +5796,81 @@ async fn open_stream(
         None
     };
     let source = guard::bound(connection.opts(), said.server.called.clone());
-    let request = position.request(server_id, blocking)?;
-    let stream = connection
+    let by_name = matches!(position.kind, PositionKind::MysqlGtid);
+    if by_name && place::is_owed(metadata, database_id)? {
+        let reason = "the tables were copied while the source did not give all its transactions \
+                      a GTID, by an account that may not ask where the log ends, and what was \
+                      written since cannot be told"
+            .to_owned();
+        return Err(CdcError::NeedsResync { reason });
+    }
+    let stream = dump(connection, position.request(server_id, blocking)?).await?;
+    let ours = match said.server.name.as_deref().filter(|_| by_name) {
+        Some(server) => place::ours(metadata, database_id, server, &position.file)?,
+        None => None,
+    };
+    let opened = match ours {
+        Some(ours) => {
+            let places = (position, server_id, blocking);
+            stream_from_the_place(pool, &source, &said.server, &ours, places, stream).await?
+        }
+        None => (stream, None),
+    };
+    Ok(Some((opened, said.server, end, source)))
+}
+
+async fn dump(
+    connection: mysql_async::Conn,
+    request: BinlogStreamRequest<'_>,
+) -> Result<BinlogStream, CdcError> {
+    connection
         .get_binlog_stream(request)
         .await
-        .map_err(CdcError::Mysql)?;
-    Ok(Some((stream, said.server, end, source)))
+        .map_err(CdcError::Mysql)
+}
+
+/// `stream`, which begins where the server chose by the names of the
+/// transactions, or one from the place this mirror stands at in the same log,
+/// where the server would step over a part of it.
+async fn stream_from_the_place(
+    pool: &Pool,
+    source: &Source,
+    server: &SourceServer,
+    ours: &place::Ours,
+    (position, server_id, blocking): (&StreamPosition, u32, bool),
+    mut stream: BinlogStream,
+) -> Result<(BinlogStream, FirstEvent), CdcError> {
+    let first = stream.next().await;
+    let begins = match &first {
+        Some(Ok(event)) => place::begins_in(event)?,
+        _ => None,
+    };
+    let (file, pos) = (position.file.as_str(), position.pos);
+    let Some(begins) = begins.filter(|begins| place::steps_over(file, begins)) else {
+        return Ok((stream, Some(first)));
+    };
+    let request = match place::look(source, server, ours, file, pos).await? {
+        place::Found::Another => return Ok((stream, Some(first))),
+        place::Found::Log => position.request_at_the_place(server_id, blocking)?,
+        place::Found::Nothing => {
+            if ours.leaves_a_gap() && !place::started_over(&mut stream).await? {
+                let reason = format!(
+                    "the source goes on in {begins}, and {file}, where this mirror stands, was \
+                     purged: a transaction without a GTID after {file}:{pos} would not be missed"
+                );
+                return Err(CdcError::NeedsResync { reason });
+            }
+            position.request(server_id, blocking)?
+        }
+    };
+    drop(stream);
+    let mut connection = pintail_probe::connect(pool).await?;
+    let answers = server_identity(&mut connection).await;
+    if answers.name != server.name {
+        let why = "another server answered than the one whose log is read";
+        return Err(CdcError::Mysql(std::io::Error::other(why).into()));
+    }
+    Ok((dump(connection, request).await?, None))
 }
 
 async fn reconnect_from_checkpoint(
@@ -7576,6 +7670,51 @@ fn flush_batch(
     Ok(flushed)
 }
 
+/// Moves the place, with nothing else, to the file the stream has come to.
+/// Everything before is stored, and no transaction is open.
+fn follow_the_log(
+    metadata: &mut MetaStore,
+    database_id: &str,
+    position: &StreamPosition,
+    durable: &mut DurablePoint,
+) -> Result<(), CdcError> {
+    let at_rest = !position.open && position.pending_gtid.is_none();
+    let replaying = durable.stored_at_resume > durable.floor;
+    if !matches!(position.kind, PositionKind::MysqlGtid)
+        || !at_rest
+        || replaying
+        || position.file == durable.file
+    {
+        return Ok(());
+    }
+    let place = position.checkpoint()?;
+    let record = SnapshotCheckpointRecord {
+        kind: place.kind,
+        gtid_set: place.gtid_set,
+        binlog_file: Some(place.binlog_file),
+        binlog_pos: Some(place.binlog_pos),
+    };
+    metadata.commit_cdc_checkpoint_recording(
+        database_id,
+        &record,
+        &[],
+        &Utc::now().to_rfc3339(),
+        None,
+        None,
+        &[],
+        &checkpoint_settings(
+            &ApplyBatch::default(),
+            database_id,
+            &record,
+            position,
+            position.floor,
+        ),
+    )?;
+    durable.file.clone_from(&position.file);
+    durable.pos = position.pos;
+    Ok(())
+}
+
 /// What a checkpoint writes beside its position: the settings its
 /// statements established, that the marks follow the stream to it, and what
 /// the position keeps about its source.
@@ -7592,6 +7731,7 @@ fn checkpoint_settings(
         .cloned()
         .chain([MetaStore::marks_followed_entry(database_id, checkpoint)])
         .chain(position.marks(database_id, floor))
+        .chain(position.place_mark(database_id))
         .collect()
 }
 
@@ -8052,6 +8192,8 @@ struct StreamPosition {
     /// The transactions applied that did not, of the servers and tags none
     /// of whose transactions did: see [`SourceMark::WithoutEffect`].
     without_effect: Option<MysqlGtidSet>,
+    /// The server that sends the stream, in whose log `file` is.
+    sent_by: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -8098,6 +8240,7 @@ impl StreamPosition {
                 slot_bits: SLOT_BITS,
                 touched: false,
                 without_effect: None,
+                sent_by: None,
             }),
             "gtid" | "filepos" => Ok(Self {
                 kind: PositionKind::FilePosition,
@@ -8120,6 +8263,7 @@ impl StreamPosition {
                 slot_bits: SLOT_BITS,
                 touched: false,
                 without_effect: None,
+                sent_by: None,
             }),
             "polling" => Err(CdcError::InvalidCheckpoint(
                 "polling checkpoint cannot start CDC".to_owned(),
@@ -8154,6 +8298,20 @@ impl StreamPosition {
             request = request.with_non_blocking();
         }
         Ok(request)
+    }
+
+    /// The same by the names of transactions, but from the file and offset
+    /// this mirror stands at and not from where the source chooses. Only for
+    /// the log they are of: see [`place`].
+    fn request_at_the_place(
+        &self,
+        server_id: u32,
+        blocking: bool,
+    ) -> Result<BinlogStreamRequest<'_>, CdcError> {
+        Ok(self
+            .request(server_id, blocking)?
+            .with_filename(self.file.as_bytes())
+            .with_pos(self.pos))
     }
 
     /// The file and offset a resume names, or `None` when the GTID set alone
@@ -8236,6 +8394,14 @@ impl StreamPosition {
             CdcError::Decode("binlog event position exceeds the version range".to_owned())
         })?;
         Ok((u64::from(file_index) << 48) | (u64::from(event_position) << 16) | u64::from(ordinal))
+    }
+
+    /// In whose log the place is, for a stream by the names of transactions.
+    fn place_mark(&self, database_id: &str) -> Option<(String, String)> {
+        matches!(self.kind, PositionKind::MysqlGtid).then(|| {
+            let server = self.sent_by.clone().unwrap_or_default();
+            SourceMark::PlaceOf.entry(database_id, server)
+        })
     }
 
     /// What a checkpoint at this position records about its source, `floor`
