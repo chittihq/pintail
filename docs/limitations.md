@@ -1379,6 +1379,12 @@ stays readable as a list of things to fix.
   simulation with a flush a cycle this happened with 100 columns beside 460
   busy tables, and with 400 beside 230 when every fourth flush held only new
   rows; not with 400 beside 230 when all changed old rows, nor with 200.
+- A table that 0.1.9 or an earlier release left with a change between the
+  versions of its oldest rows is folded again once its oldest segments, as many
+  as are older than all the others, fit one merge. When more of them hang
+  together than a merge may hold open, its changes are merged with each other
+  first, and until then its reads resolve row by row. A forced snapshot of the
+  table ends it.
 - Segment consolidation of disjoint key ranges waits for the live segment count
   to reach `compaction_file_pressure` (16 by default), so below that threshold
   an append-only table accumulates one segment per memtable flush.

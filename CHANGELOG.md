@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   arriving.
 - A merge started by a flush no longer keeps the place of an earlier one.
 - Slow segment upgrades no longer add up under polling.
+- A merge no longer takes the oldest rows of a table from under a change it
+  leaves out. Every read of such a table resolved its rows one by one until a
+  later merge took all of them. A table an earlier release left like that is
+  folded in its next turns.
 
 ## [0.1.9] - 2026-12-25
 
