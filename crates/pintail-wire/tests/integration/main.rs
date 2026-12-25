@@ -4,6 +4,7 @@
 
 mod common;
 mod local_writes;
+mod nested_columns;
 mod published_generation;
 mod replica_cache;
 mod retained_writer_locks;

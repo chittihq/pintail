@@ -1,4 +1,7 @@
 //! Result declarations are derived before optimization changes physical carriers.
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use pintail_catalog::CatalogSnapshot;
 use pintail_protocol::{Column, ColumnFlags, ColumnType};
 use pintail_sql::{
@@ -10,11 +13,36 @@ use pintail_types::{DataType, Value, same_in_any_case};
 
 use crate::engine::QueryField;
 
+/// The source's facts, and what has been worked out from them for one
+/// statement.
+struct Described<'a> {
+    facts: &'a SourceFacts,
+    /// The output columns described so far, by where their query is held and
+    /// their position in it. A column is asked for once for every mention of
+    /// it, and every mention in the query it reads asks again: without this
+    /// a chain of queries that each name a column twice takes twice as long
+    /// with every step. The statement is borrowed for as long as this lives,
+    /// so no query is moved.
+    columns: RefCell<HashMap<(*const BoundQuery, usize), Option<Column>>>,
+}
+
+impl std::ops::Deref for Described<'_> {
+    type Target = SourceFacts;
+
+    fn deref(&self) -> &SourceFacts {
+        self.facts
+    }
+}
+
 pub(crate) fn columns(
     query: &BoundQuery,
     catalog: &CatalogSnapshot,
     facts: &SourceFacts,
 ) -> Vec<Column> {
+    let facts = &Described {
+        facts,
+        columns: RefCell::default(),
+    };
     query
         .projection
         .iter()
@@ -83,7 +111,23 @@ fn projected(
     query: &BoundQuery,
     index: usize,
     catalog: &CatalogSnapshot,
-    facts: &SourceFacts,
+    facts: &Described<'_>,
+) -> Option<Column> {
+    let key = (std::ptr::from_ref(query), index);
+    if let Some(known) = facts.columns.borrow().get(&key) {
+        return known.clone();
+    }
+    let column = project(query, index, catalog, facts);
+    facts.columns.borrow_mut().insert(key, column.clone());
+    column
+}
+
+/// [`projected`], worked out.
+fn project(
+    query: &BoundQuery,
+    index: usize,
+    catalog: &CatalogSnapshot,
+    facts: &Described<'_>,
 ) -> Option<Column> {
     let projection = query.projection.get(index)?;
     // Uniting the branches typed each integer column with the operation's
@@ -256,7 +300,7 @@ fn int_rank(
     expr: &BoundExpr,
     query: &BoundQuery,
     catalog: &CatalogSnapshot,
-    facts: &SourceFacts,
+    facts: &Described<'_>,
 ) -> u8 {
     match &expr.kind {
         // Beside a value of the other sign the column is converted.
@@ -420,7 +464,7 @@ fn aggregate(
     aggregate: &BoundAggregate,
     query: &BoundQuery,
     catalog: &CatalogSnapshot,
-    facts: &SourceFacts,
+    facts: &Described<'_>,
 ) -> Column {
     let expr = BoundExpr {
         kind: BoundExprKind::Literal(Value::Null),
@@ -538,7 +582,7 @@ fn expression(
     expr: &BoundExpr,
     query: &BoundQuery,
     catalog: &CatalogSnapshot,
-    facts: &SourceFacts,
+    facts: &Described<'_>,
 ) -> Column {
     // A session-zone reading presents as the column it reads.
     if let Some(source) = expr.session_timestamp_source() {

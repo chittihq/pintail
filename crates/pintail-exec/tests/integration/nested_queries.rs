@@ -186,10 +186,8 @@ fn a_chain_of_queries_takes_memory_in_proportion_to_its_length() {
             .and_then(|(_, answer)| answer.split_once("; "))
             .unwrap_or_else(|| panic!("{case} gave no answer: {text}"));
         println!("{case}: {answer:?}");
-        assert!(
-            answer.0.contains('8') && answer.0.contains("28"),
-            "{case}: {answer:?}"
-        );
+        // Eight rows, and the sum of their ids.
+        assert_eq!(answer.0, "Int64(8),Utf8(\"28\")", "{case}");
         let peak = answer
             .1
             .trim_end_matches(" MB")
