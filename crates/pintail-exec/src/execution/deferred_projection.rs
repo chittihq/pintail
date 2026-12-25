@@ -142,6 +142,7 @@ fn leading_rows(
     memory: &MemoryTracker,
     collation: Collation,
 ) -> Result<Vec<Vec<Value>>, ExecError> {
+    let before = memory.held_by_operators();
     let source = PullOperator::Rows {
         rows,
         cursor: 0,
@@ -173,7 +174,16 @@ fn leading_rows(
         }
     }
     limited.release_reservations(memory);
+    drop(limited);
+    give_back_beyond(before, memory);
     Ok(kept)
+}
+
+/// Gives back what operators that are gone by now still hold beyond
+/// `before`: a plan released early knows of its joins and scans, not of the
+/// groups or the sorted rows it made.
+fn give_back_beyond(before: usize, memory: &MemoryTracker) {
+    memory.release(memory.held_by_operators().saturating_sub(before));
 }
 
 fn payload_bytes(rows: &[Vec<Value>]) -> usize {
@@ -211,6 +221,7 @@ pub(super) fn build(
         }
     };
     let keep = usize::try_from(offset.saturating_add(count)).unwrap_or(usize::MAX);
+    let before = memory.held_by_operators();
     let (mut input, columns) = build_operator(*input, provider, memory, collation)?;
     let width = expressions.len();
     let visible = width.saturating_sub(trim);
@@ -319,6 +330,7 @@ pub(super) fn build(
     input.release_reservations(memory);
     drop(input);
     record_dependent_memo(eager_memo.finish(memory));
+    give_back_beyond(before.saturating_add(reserved), memory);
     let mut survivors = leading_rows(
         candidates,
         &candidate_types,

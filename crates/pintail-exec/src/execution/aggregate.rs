@@ -3514,6 +3514,7 @@ fn fold_span(
                 let mut one_shot = PullOperator::Scan {
                     stream: Box::new(OneShotStream { batch: Some(batch) }),
                     expected_types: fold.types.clone(),
+                    charged: 0,
                 };
                 build_hash_aggregate_scan(
                     &mut one_shot,
@@ -3639,6 +3640,7 @@ fn try_grouped_segment_fold(
             let mut one_shot = PullOperator::Scan {
                 stream: Box::new(OneShotStream { batch: Some(batch) }),
                 expected_types: fold.types.clone(),
+                charged: 0,
             };
             let rows = build_hash_aggregate_scan(
                 &mut one_shot,
@@ -4114,6 +4116,7 @@ pub(super) fn build_hash_aggregate(
             let mut one_shot = PullOperator::Scan {
                 stream: Box::new(OneShotStream { batch: Some(batch) }),
                 expected_types: delta.types.clone(),
+                charged: 0,
             };
             let delta_rows = build_hash_aggregate_scan(
                 &mut one_shot,
@@ -4915,9 +4918,11 @@ fn count_join_pairs(
                 .map(ColumnVector::data_type)
                 .collect()
         });
+        right.release_reservations(memory);
         **right = PullOperator::Scan {
             stream: Box::new(ReplayStream { batches: held }),
             expected_types,
+            charged: 0,
         };
         return Ok(None);
     }

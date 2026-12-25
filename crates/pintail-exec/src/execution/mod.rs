@@ -29,6 +29,8 @@ mod row_members;
 mod small_group_fold;
 mod sort;
 mod sparse_keys;
+#[cfg(test)]
+mod stopped;
 mod switches;
 mod two_pass;
 mod ungrouped_fold;
@@ -3239,6 +3241,25 @@ impl MemoryTracker {
     }
 }
 
+/// Charges a scan for what the rows it holds ready grew by in a pull, or
+/// gives back what they shrank by. `charged` follows what it is charged.
+fn charge_ready_rows(
+    memory: &MemoryTracker,
+    charged: &mut usize,
+    before: usize,
+    after: usize,
+) -> Result<(), ExecError> {
+    if after > before {
+        memory.reserve(after - before)?;
+        *charged = charged.saturating_add(after - before);
+    } else {
+        let less = (before - after).min(*charged);
+        memory.release(less);
+        *charged -= less;
+    }
+    Ok(())
+}
+
 /// Keeps a batch the operator above gave back during a fused round.
 fn keep_returned(kept: &std::sync::Mutex<Vec<(u64, RecordBatch)>>, order: u64, batch: RecordBatch) {
     kept.lock()
@@ -5806,6 +5827,8 @@ enum PullOperator {
     Scan {
         stream: Box<dyn BatchStream>,
         expected_types: Vec<DataType>,
+        /// What is charged for the rows the stream holds ready.
+        charged: usize,
     },
     CrossJoin {
         inputs: Vec<Self>,
@@ -5978,8 +6001,8 @@ impl PullOperator {
     /// accounting is square before the tracker settles up.
     fn release_reservations(&mut self, memory: &MemoryTracker) {
         match self {
-            // A leaf holds no reservation of its own past its stream.
-            Self::Empty | Self::OneRow { .. } | Self::Scan { .. } | Self::Rows { .. } => {}
+            Self::Empty | Self::OneRow { .. } | Self::Rows { .. } => {}
+            Self::Scan { charged, .. } => memory.release(std::mem::take(charged)),
             // A key-lookup join keeps the lookup table it read whole, and
             // its driving input may hold reservations of its own.
             Self::KeyLookupJoin(join) => join.release_reservations(memory),
@@ -6448,6 +6471,7 @@ impl PullOperator {
             Self::Scan {
                 stream,
                 expected_types,
+                charged,
             } => {
                 memory
                     .ensure_transient(stream.next_batch_memory_upper_bound(memory.remaining()))?;
@@ -6457,12 +6481,7 @@ impl PullOperator {
                     validate_scan_batch(&batch, expected_types)?;
                     fold(batch, place)
                 });
-                let retained_after = stream.retained_bytes();
-                if retained_after > retained_before {
-                    memory.reserve(retained_after - retained_before)?;
-                } else {
-                    memory.release(retained_before - retained_after);
-                }
+                charge_ready_rows(memory, charged, retained_before, stream.retained_bytes())?;
                 round
             }
             Self::Filter {
@@ -6589,17 +6608,13 @@ impl PullOperator {
             Self::Scan {
                 stream,
                 expected_types,
+                charged,
             } => {
                 memory
                     .ensure_transient(stream.next_batch_memory_upper_bound(memory.remaining()))?;
                 let retained_before = stream.retained_bytes();
                 let batch = stream.next_batch(memory.remaining())?;
-                let retained_after = stream.retained_bytes();
-                if retained_after > retained_before {
-                    memory.reserve(retained_after - retained_before)?;
-                } else {
-                    memory.release(retained_before - retained_after);
-                }
+                charge_ready_rows(memory, charged, retained_before, stream.retained_bytes())?;
                 let Some(batch) = batch else {
                     return Ok(None);
                 };
@@ -7626,7 +7641,8 @@ fn build_node_scan(
         Some(runs) => runs,
         None => provider.open_scan(&scan, memory.remaining())?,
     };
-    memory.reserve(stream.retained_bytes())?;
+    let charged = stream.retained_bytes();
+    memory.reserve(charged)?;
     // The scan's own evaluation stands in for these Filters only
     // where it compared text as they do.
     let storage = stream.prefilter_collation() == Some(collation);
@@ -7636,6 +7652,7 @@ fn build_node_scan(
     let mut operator = PullOperator::Scan {
         stream,
         expected_types,
+        charged,
     };
     for predicate in crate::expression::pair_column_ranges(predicates) {
         operator = PullOperator::Filter {
