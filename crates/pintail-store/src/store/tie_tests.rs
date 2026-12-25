@@ -472,7 +472,8 @@ fn random_merges_never_change_what_a_table_answers() {
 /// What the planner itself does over random tables, with limits so small that
 /// its windows, its cut plans and its merges of piles all come up: the table
 /// answers as a plain map does after every merge and none is discarded. No
-/// large base stops being one, and what a key range is folded into is bases.
+/// large base stops being one, whichever rule chose the merge, what a merge
+/// makes of one is bases, and so is what a key range is folded into.
 /// Changes merged with each other leave no more files than they were. Once
 /// nothing is written the merges come to an end, and nothing lies over
 /// anything else then. Now and then the table is opened by a process that
@@ -568,7 +569,6 @@ fn planned_merges_never_change_what_a_table_answers() {
                     None
                 };
                 let whole = table.compaction_plan().unwrap();
-                let mut tier = false;
                 let plan = if let Some(plan) = piled {
                     for_piles += 1;
                     plan
@@ -582,19 +582,13 @@ fn planned_merges_never_change_what_a_table_answers() {
                     let whole = whole.unwrap();
                     windows += usize::from(whole.window.is_some());
                     let few = plan.indices.len() < whole.indices.len();
-                    // A few of one size, chosen without a look at the bases.
-                    tier = !few && whole.window.is_none() && !whole.catching_up;
                     if few {
                         cut += 1;
                         cut_windows += usize::from(whole.window.is_some());
                     }
                     plan
                 };
-                let bases = if tier {
-                    Vec::new()
-                } else {
-                    large_bases(&table, &plan.indices)
-                };
+                let bases = Bases::before(&table, &plan);
                 let files = |table: &TableStore| {
                     let segments = table.manifest.segments.iter();
                     segments
@@ -630,10 +624,7 @@ fn planned_merges_never_change_what_a_table_answers() {
                 let expected = expected.cloned().collect::<Vec<_>>();
                 assert_eq!(table.snapshot().scan().unwrap(), expected, "{what}");
                 assert_eq!(visible(&table.snapshot()), expected, "{what}");
-                let still = large_bases(&table, &[]);
-                for base in bases {
-                    assert!(still.contains(&base), "{base} is no base any more: {what}");
-                }
+                bases.assert_kept(&table, &what);
                 if plan.bases.is_empty() {
                     // A flush may hold more rows than an output does.
                     let written = files(&table);
@@ -905,26 +896,300 @@ fn a_base_with_one_huge_row_is_folded_while_flushes_go_on() {
     assert!(folds > 5, "{folds} folds in 20 turns, {files} files");
 }
 
-/// The files of the segments that fill at least half an output, are not among
-/// `inputs` and lie under everything that shares keys with them.
-fn large_bases(table: &TableStore, inputs: &[usize]) -> Vec<String> {
-    let segments = &table.manifest.segments;
-    let under_all = |index: usize| {
-        let base = &segments[index];
-        base.unique_keys
-            && segments.iter().enumerate().all(|(place, other)| {
-                place == index
-                    || other.min_key > base.max_key
-                    || other.max_key < base.min_key
-                    || other.min_version > base.max_version
-                    || (other.min_version == base.max_version && place > index)
-            })
-    };
+/// The bases of a table as a read finds them.
+fn bases_of(table: &TableStore) -> Vec<usize> {
+    let scan = Arc::new(segment::ScanFiles::for_segments(table.segment_count()));
+    let segments = table.manifest.segments.iter().enumerate();
+    let segments = segments
+        .map(|(place, meta)| meta.reading_in(&scan, place))
+        .collect::<Vec<_>>();
+    let is_base = snapshot::bases_among(&segments.iter().collect::<Vec<_>>());
     (0..segments.len())
-        .filter(|index| !inputs.contains(index) && under_all(*index))
-        .filter(|index| segments[*index].row_count * 2 > table.options.max_compaction_rows)
-        .map(|index| segments[index].file_name.clone())
+        .filter(|index| is_base[*index])
         .collect()
+}
+
+/// What a merge has to leave of the bases a table has.
+struct Bases {
+    /// The files that were there.
+    files: std::collections::HashSet<String>,
+    /// The large bases left out of it.
+    left_out: Vec<String>,
+    /// The keys it takes, if a base is among its inputs, and whether a large
+    /// one is.
+    taken: Option<(PrimaryKey, PrimaryKey, bool)>,
+}
+
+impl Bases {
+    fn before(table: &TableStore, plan: &CompactionPlan) -> Self {
+        let segments = &table.manifest.segments;
+        let is_large =
+            |index: &usize| segments[*index].row_count * 2 > table.options.max_compaction_rows;
+        let (taken, left_out) = bases_of(table)
+            .into_iter()
+            .partition::<Vec<_>, _>(|index| plan.indices.contains(index));
+        // A fold of one key range writes what it takes beyond it as it was.
+        let whole = !plan.divides && plan.window.as_ref().is_none_or(|window| !window.folds);
+        let inputs = || plan.indices.iter().map(|index| &segments[*index]);
+        Self {
+            files: segments.iter().map(|meta| meta.file_name.clone()).collect(),
+            left_out: left_out
+                .iter()
+                .filter(|index| is_large(index))
+                .map(|index| segments[*index].file_name.clone())
+                .collect(),
+            taken: (whole && !taken.is_empty()).then(|| {
+                (
+                    inputs().map(|meta| meta.min_key.clone()).min().unwrap(),
+                    inputs().map(|meta| meta.max_key.clone()).max().unwrap(),
+                    taken.iter().any(is_large),
+                )
+            }),
+        }
+    }
+
+    fn assert_kept(&self, table: &TableStore, what: &str) {
+        let segments = &table.manifest.segments;
+        let bases = bases_of(table);
+        for index in 0..segments.len() {
+            let is_base = bases.contains(&index);
+            assert_eq!(pile::is_base(segments, index), is_base, "{index}: {what}");
+        }
+        let still = |file: &String| {
+            bases
+                .iter()
+                .any(|index| segments[*index].file_name == *file)
+        };
+        for base in &self.left_out {
+            assert!(still(base), "{base} is no base any more: {what}");
+        }
+        let Some((low, high, large)) = &self.taken else {
+            return;
+        };
+        let written = segments
+            .iter()
+            .filter(|meta| !self.files.contains(&meta.file_name));
+        // A few new rows may go into changes over a base that stays.
+        let over_another = bases.iter().any(|index| {
+            let base = &segments[*index];
+            self.files.contains(&base.file_name) && base.min_key <= *high && base.max_key >= *low
+        });
+        for output in written {
+            assert!(
+                still(&output.file_name) || (!large && over_another),
+                "{} was made of a base and is none: {what}",
+                output.file_name
+            );
+        }
+    }
+}
+
+/// One segment of a table: its keys, every how many of them, the oldest and
+/// the newest version, and how long its rows are.
+type Given = (std::ops::RangeInclusive<u64>, usize, u64, u64, usize);
+
+/// Text that compresses little, so that a file is as large as its rows.
+fn noise(dice: &mut Dice, length: usize) -> String {
+    let letter = |_| char::from(b'!' + u8::try_from(dice.roll(90)).unwrap());
+    (0..length).map(letter).collect()
+}
+
+fn table_given(directory: &Path, options: StoreOptions, given: &[Given]) -> TableStore {
+    let mut dice = Dice(1);
+    let mut table = TableStore::open(directory, schema(KeyMode::Primary), options).unwrap();
+    for (keys, step, oldest, newest, length) in given {
+        for (at, id) in keys.clone().step_by(*step).enumerate() {
+            let version = if at == 0 { *oldest } else { *newest };
+            let body = noise(&mut dice, *length);
+            table.memtable.apply(&row(id, &body, version, false));
+        }
+        table.last_sequence += 1;
+        table.flush().unwrap();
+    }
+    table
+}
+
+/// Segments of one size with one of another size between them, which the
+/// rules that go by size or by the row budget would leave out: older than
+/// some of the others, as old, or between the versions of one of them. Every
+/// merge leaves the table with its bases, until it is at rest.
+#[test]
+#[allow(clippy::too_many_lines)] // the lists of segments
+fn no_merge_takes_the_last_base_from_under_a_change() {
+    let (large, small) = (400, 40);
+    let base = (0..=1_000, 5, 1, 1, large);
+    let far = |version| (500..=1_000, 5, version, version, large);
+    let cases: Vec<(&str, u64, u64, Vec<Given>)> = vec![
+        (
+            "an older change of other keys",
+            100_000,
+            100_000,
+            vec![
+                base.clone(),
+                (0..=400, 5, 2, 2, small),
+                far(3),
+                far(4),
+                far(5),
+            ],
+        ),
+        (
+            "one version for all changes",
+            100_000,
+            100_000,
+            vec![
+                base.clone(),
+                (0..=400, 5, 2, 2, small),
+                far(2),
+                far(2),
+                far(2),
+            ],
+        ),
+        (
+            "a change between the versions of another",
+            100_000,
+            100_000,
+            vec![
+                (501..=600, 1, 1, 1, large),
+                (601..=800, 2, 1, 1, large),
+                (801..=1_000, 2, 1, 1, large),
+                (501..=1_000, 5, 15, 15, small),
+                (501..=1_000, 5, 10, 20, large),
+            ],
+        ),
+        (
+            "a later change as new as the newest input",
+            100_000,
+            100_000,
+            vec![
+                (1..=1_000, 5, 1, 1, large),
+                (1_001..=2_000, 5, 1, 1, large),
+                (2_001..=3_000, 5, 1, 1, large),
+                (1..=3_000, 15, 10, 10, large),
+                (1..=3_000, 15, 5, 10, small),
+            ],
+        ),
+        (
+            "a change that reaches past the newest input, refused twice",
+            1_200,
+            2_000,
+            vec![
+                (1..=1_000, 3, 1, 1, large),
+                (1..=1_000, 3, 15, 25, large),
+                (1..=1_000, 3, 15, 25, large),
+                (1..=1_000, 3, 15, 25, large),
+                (2..=1_000, 2, 10, 30, small),
+            ],
+        ),
+        (
+            "a cluster cut by the row budget",
+            1_000,
+            2_000,
+            vec![
+                (1..=1_000, 2, 1, 1, small),
+                (501..=1_000, 1, 10, 10, small),
+                (1..=400, 1, 20, 20, small),
+            ],
+        ),
+        (
+            "changes from beside a newer base",
+            100_000,
+            300,
+            vec![
+                (1..=399, 2, 1, 1, 4 * large),
+                (400..=600, 1, 1, 50, 4 * large),
+                (601..=1_000, 2, 1, 1, 4 * large),
+                (300..=1_000, 14, 55, 55, 2 * large),
+                (300..=1_000, 14, 58, 58, 2 * large),
+                (300..=1_000, 14, 60, 60, 2 * large),
+                (1..=399, 8, 10, 62, 2 * large),
+            ],
+        ),
+    ];
+    for (case, budget, output, given) in cases {
+        for background_compaction in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let options = StoreOptions {
+                max_compaction_input_rows: budget,
+                max_compaction_rows: output,
+                background_compaction,
+                // Nothing is merged while the table is written.
+                compaction_disk_reserve_bytes: u64::MAX,
+                ..options(4)
+            };
+            let mut table = table_given(directory.path(), options, &given);
+            table.options.compaction_disk_reserve_bytes = 0;
+            let expected = table.snapshot().scan().unwrap();
+            let mut steps = 0;
+            while let Some(plan) = table.compaction_step().unwrap() {
+                let bases = Bases::before(&table, &plan);
+                let what = format!("{case}, step {steps}: {plan:?}");
+                if background_compaction {
+                    table.spawn_planned_merge(&plan).unwrap();
+                    table.settle_background_merge();
+                } else {
+                    table.merge_inline(&plan).unwrap();
+                }
+                bases.assert_kept(&table, &what);
+                assert!(!bases_of(&table).is_empty(), "no base is left: {what}");
+                assert_reads(&table, &expected, &what);
+                steps += 1;
+                assert!(steps < 20, "no end: {what}");
+            }
+            assert!(steps > 0, "{case}");
+        }
+    }
+}
+
+/// A table an earlier build left without a base: a fold went under a change
+/// whose versions lie between those it took. As many flushes come between
+/// two of its merges as one may hold open, and it is folded all the same.
+#[test]
+fn a_busy_table_without_a_base_gets_one_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut given = (0..4)
+        .map(|part| (part * 500..=part * 500 + 499, 1, 1, 20, 20))
+        .collect::<Vec<Given>>();
+    given.push((0..=1_999, 7, 10, 30, 20));
+    let options = StoreOptions {
+        max_compaction_rows: 500,
+        max_compaction_input_rows: 3_000,
+        ..options(1_000)
+    };
+    let mut table = table_given(directory.path(), options, &given);
+    assert!(bases_of(&table).is_empty(), "as the earlier build left it");
+    let mut model = BTreeMap::new();
+    for row in table.snapshot().scan().unwrap() {
+        apply_latest_by_id(&mut model, &row);
+    }
+    let (mut first, mut most) = (None, 0);
+    for turn in 0..40_u64 {
+        for flush in 0..9 {
+            let version = 31 + turn * 9 + flush;
+            for key in 0..5 {
+                let id = (version * 7_919 + key * 397) % 2_000;
+                let row = row(id, "changed", version, false);
+                apply_latest_by_id(&mut model, &row);
+                table.memtable.apply(&row);
+            }
+            table.last_sequence += 1;
+            table.flush().unwrap();
+        }
+        // Eight open, as of a table with a thousand columns.
+        pile::note_failure(directory.path(), 16, true);
+        let plan = table.compaction_step().unwrap().unwrap();
+        let bases = Bases::before(&table, &plan);
+        table.merge_inline(&plan).unwrap();
+        bases.assert_kept(&table, &format!("turn {turn}: {plan:?}"));
+        table.reclaim_obsolete_segments().unwrap();
+        if first.is_none() && !bases_of(&table).is_empty() {
+            first = Some(turn);
+        }
+        most = most.max(table.segment_count());
+    }
+    let told = format!("a base after turn {first:?}, {most} files at most");
+    assert!(first.is_some_and(|turn| turn < 3), "{told}");
+    let expected = model.into_values().collect::<Vec<_>>();
+    assert_reads(&table, &expected, &told);
 }
 
 /// Of a key's rows the greatest version's, and of equal ones the last.

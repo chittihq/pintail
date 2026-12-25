@@ -48,6 +48,16 @@ against this page.
    pile, whichever cycle started them. Whoever removes or replaces a table's
    directory ends its merge first, and so does a stream asked to stop. Without
    the lock a closing writer waits for the merge, as it always did.
+   Whichever rule chose it, a merge that takes a base writes bases: nothing it
+   leaves out reaches among its keys with rows older than its newest, or as new
+   and earlier in the manifest. One of segments of one size that would is passed
+   over, and a pair that overlaps is folded with all its cluster, or a key range
+   of it. Only a few new rows, a base as well, may go into changes over a larger
+   base that stays. Changes merged with each other keep off the bases beside
+   them. Earlier builds could take the last base from under a change; reads then
+   resolve row by row, and such a table was merged but not folded while many
+   flushes came between two turns. It gets a base from its oldest segments in
+   its next turns, if as many as hold together fit one merge.
 3. **A window folds the oldest changes first**, the lowest keys first among
    those as old, over as many bases as fit the row budget. Only the changes
    that reach the window count against it, with what has to be read for their

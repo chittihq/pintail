@@ -1281,26 +1281,11 @@ impl TableSnapshot {
     ) -> Option<(Vec<segment::SegmentMeta>, super::layer::LayerRows)> {
         let mut by_age = cluster.iter().collect::<Vec<_>>();
         by_age.sort_by_key(|meta| (meta.min_version, meta.max_version, meta.scan_place()));
-        // No row of a base wins over one of another segment for the same key
-        // when the oldest of those it overlaps lies over it: of equal versions
-        // a read takes the later segment's. So no two bases overlap, and what
-        // is no base is at least as new as every base it reaches.
-        let spans = by_age.iter().map(|meta| Span {
-            low: &meta.min_key,
-            high: &meta.max_key,
-            rank: (meta.min_version, meta.scan_place()),
-        });
-        let oldest_beside = least_beside(&spans.collect::<Vec<_>>());
+        let are_bases = bases_among(&by_age);
         let mut bases: Vec<segment::SegmentMeta> = Vec::new();
         let mut newer: Vec<segment::SegmentMeta> = Vec::new();
-        for (meta, oldest) in by_age.iter().zip(oldest_beside) {
-            let under_everything =
-                oldest.is_none_or(|oldest| oldest > (meta.max_version, meta.scan_place()));
-            if meta.unique_keys
-                && *start <= meta.min_key
-                && meta.max_key <= *end
-                && under_everything
-            {
+        for (meta, is_base) in by_age.iter().zip(are_bases) {
+            if is_base && *start <= meta.min_key && meta.max_key <= *end {
                 bases.push((*meta).clone());
             } else {
                 newer.push((*meta).clone());
@@ -1731,6 +1716,25 @@ impl TableSnapshot {
 
 /// Says, at debug, why a merge cluster is read row by row: the shape of its
 /// segments, oldest first, is what decides whether it can be layered.
+/// Which of `segments` are bases, for a read of all their keys. No row of a
+/// base wins over one of another segment for the same key when the oldest of
+/// those it overlaps lies over it: of equal versions a read takes the later
+/// segment's. So no two bases overlap, and what is no base is at least as new
+/// as every base it reaches.
+pub(super) fn bases_among(segments: &[&segment::SegmentMeta]) -> Vec<bool> {
+    let spans = segments.iter().map(|meta| Span {
+        low: &meta.min_key,
+        high: &meta.max_key,
+        rank: (meta.min_version, meta.scan_place()),
+    });
+    let oldest_beside = least_beside(&spans.collect::<Vec<_>>());
+    let is_base = |(meta, oldest): (&&segment::SegmentMeta, Option<(u64, usize)>)| {
+        meta.unique_keys
+            && oldest.is_none_or(|oldest| oldest > (meta.max_version, meta.scan_place()))
+    };
+    segments.iter().zip(oldest_beside).map(is_base).collect()
+}
+
 fn log_unlayered_cluster(by_age: &[&segment::SegmentMeta]) {
     if !pintail_log::enabled(pintail_log::DEBUG) {
         return;

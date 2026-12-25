@@ -3148,7 +3148,7 @@ impl TableStore {
                     || !ranges_overlap(&selected)
                     || splits_a_layer(&selected, &candidates)
                     || waits_for_a_fold(&selected, &candidates)
-                    || self.buries_a_base(&selected, &candidates)
+                    || self.buries_a_base(&selected)
                 {
                     continue;
                 }
@@ -3174,7 +3174,7 @@ impl TableStore {
                 }
                 if widened.len() > selected.len()
                     && !splits_a_layer(&widened, &candidates)
-                    && !self.buries_a_base(&widened, &candidates)
+                    && !self.buries_a_base(&widened)
                 {
                     return Ok(Some(plan_for(&widened)));
                 }
@@ -3233,7 +3233,16 @@ impl TableStore {
             plan.catching_up |=
                 self.rows_of(&plan.indices) > self.options.max_compaction_input_rows;
         }
-        Ok(self.cut_to_fit(&mut plan)?.then_some(plan))
+        if !self.cut_to_fit(&mut plan)? {
+            return Ok(None);
+        }
+        // Changes are merged with each other beside bases they do not reach:
+        // one output over all their keys would lie over some of those with
+        // rows older than they are.
+        if plan.window.is_none() && !plan.divides {
+            plan.window = self.off_the_bases_beside(&plan.indices);
+        }
+        Ok(Some(plan))
     }
 
     /// How large each segment is, as merges for fewer files see it. What the
@@ -3330,6 +3339,17 @@ impl TableStore {
         Ok(())
     }
 
+    /// The bases that what a merge of `taken` writes has to keep off, if any.
+    fn off_the_bases_beside(&self, taken: &[usize]) -> Option<MergeWindow> {
+        let left_out = self.bases_beside(taken);
+        (!left_out.is_empty()).then(|| MergeWindow {
+            folds: false,
+            low: None,
+            high: None,
+            left_out: left_out_of(&self.manifest.segments, left_out, taken.last().copied()),
+        })
+    }
+
     /// Cuts a plan down to what one merge may hold open at one key, in inputs
     /// and in bytes of their blocks. What is left out is merged by a later
     /// pass, over fewer layers than this one.
@@ -3422,13 +3442,7 @@ impl TableStore {
         };
         // Not every segment that reaches the range is an input any more, so
         // nothing is folded and no delete is dropped for the range's sake.
-        let left_out = self.bases_beside(&taken);
-        plan.window = (!left_out.is_empty()).then(|| MergeWindow {
-            folds: false,
-            low: None,
-            high: None,
-            left_out: left_out_of(segments, left_out, taken.last().copied()),
-        });
+        plan.window = self.off_the_bases_beside(&taken);
         plan.indices = taken;
         plan.bases = Vec::new();
         plan.beside = Vec::new();
@@ -3460,8 +3474,9 @@ impl TableStore {
 
     /// Of `changes` over `bases`, the oldest: as many as one merge may hold
     /// open with the bases, or one layer. What stays lies over all that is written,
-    /// so what was a base is one again. `None` without bases, or when what
-    /// is older and what is newer cannot be told apart.
+    /// so what was a base is one again. Without any base, as earlier builds
+    /// could leave a table, the oldest of all that is there, which is one then.
+    /// `None` when what is older and what is newer cannot be told apart.
     fn oldest_changes(
         &self,
         bases: &[usize],
@@ -3469,9 +3484,6 @@ impl TableStore {
         most_open: usize,
     ) -> Option<Vec<usize>> {
         let segments = &self.manifest.segments;
-        if bases.is_empty() {
-            return None;
-        }
         let mut by_age = changes.to_vec();
         by_age.sort_by_key(|index| {
             let change = &segments[*index];
@@ -3498,20 +3510,17 @@ impl TableStore {
                     || over.min_version > newest
                     || (over.min_version == newest && Some(index) > taken.last())
             });
-            (stay_over && passed_by(segments, &taken).is_empty()).then(|| oldest.to_vec())
+            let base_again = !bases.is_empty() || pile::writes_a_base(segments, &taken);
+            (stay_over && base_again && passed_by(segments, &taken).is_empty())
+                .then(|| oldest.to_vec())
         })
     }
 
     /// The bases that a merge of `taken` alone would leave under some of its
     /// rows only. Small ones do not count: they are merged away before long.
     fn bases_beside(&self, taken: &[usize]) -> Vec<usize> {
-        let segments = &self.manifest.segments;
-        let rows = self.options.max_compaction_rows;
-        let bytes = self.options.max_compaction_output_bytes;
-        pile::bases_in_the_way(segments, taken, |index| {
-            let known = segments[index].known_decoded();
-            segments[index].row_count.saturating_mul(2) > rows
-                || known.is_none_or(|known| known.rows.saturating_mul(2) > bytes)
+        pile::bases_in_the_way(&self.manifest.segments, taken, |index| {
+            self.is_worth_keeping(index)
         })
     }
 
@@ -3709,7 +3718,7 @@ impl TableStore {
                 // A cluster the budget cannot take whole is folded a key
                 // range at a time rather than a few of its segments at a
                 // time.
-                if splits_a_layer(&cluster, candidates) {
+                if splits_a_layer(&cluster, candidates) || self.buries_a_base(&cluster) {
                     if let Some(plan) = self.windowed_plan(candidates, &cluster) {
                         return Some(plan);
                     }
@@ -3897,30 +3906,41 @@ impl TableStore {
         Some(plan)
     }
 
-    /// Whether merging `selected` would leave a base of its own no base: a
-    /// segment left out reaches over the same keys with versions between those
-    /// of the inputs. The output is then not under it, a fold has no base
-    /// there any more, and changes are merged with each other for good.
-    fn buries_a_base(
-        &self,
-        selected: &[&CompactionCandidate],
-        candidates: &[CompactionCandidate],
-    ) -> bool {
-        let Some(newest) = selected.iter().map(|member| member.max_version).max() else {
-            return false;
-        };
-        candidates.iter().any(|left| {
-            left.min_version < newest
-                && left.max_version > newest
-                && selected.iter().any(|member| member.overlaps(left))
-                && selected.iter().all(|member| member.index != left.index)
-        }) && selected
+    /// Whether merging `selected` would leave the keys of a base of its own
+    /// without one: what it writes, with what goes along for its ties, does
+    /// not lie under all that is left out. Without a base a read resolves row
+    /// by row, and changes are merged with each other and never folded.
+    ///
+    /// A few new rows are a base as well. Those may go into changes over a
+    /// larger base that stays where it is.
+    fn buries_a_base(&self, selected: &[&CompactionCandidate]) -> bool {
+        let segments = &self.manifest.segments;
+        let mut taken = selected
             .iter()
-            .any(|member| pile::is_base(&self.manifest.segments, member.index))
+            .map(|member| member.index)
+            .collect::<Vec<_>>();
+        widen_for_ties(segments, &mut taken);
+        if pile::writes_a_base(segments, &taken) {
+            return false;
+        }
+        let mut bases = taken
+            .iter()
+            .filter(|index| pile::is_base(segments, **index))
+            .peekable();
+        bases.peek().is_some()
+            && (bases.any(|index| self.is_worth_keeping(*index))
+                || !pile::lies_over_a_base(segments, &taken))
     }
 
-    /// Reports whether one candidate window fits the configured size tier and
-    /// per-pass row budget.
+    /// Whether a base is large enough for a merge of others to keep off it.
+    fn is_worth_keeping(&self, index: usize) -> bool {
+        let known = self.manifest.segments[index].known_decoded();
+        let rows = self.options.max_compaction_rows;
+        let bytes = self.options.max_compaction_output_bytes;
+        self.manifest.segments[index].row_count.saturating_mul(2) > rows
+            || known.is_none_or(|known| known.rows.saturating_mul(2) > bytes)
+    }
+
     fn admits_window(&self, window: &[&CompactionCandidate]) -> bool {
         let sizes = window.iter().map(|candidate| candidate.size);
         let (Some(smallest), Some(largest)) = (sizes.clone().min(), sizes.max()) else {
@@ -4871,8 +4891,9 @@ fn append_row_id(key: &PrimaryKey) -> Result<u64, StoreError> {
 /// Whether a merge of the `selected` segments may drop its tombstones:
 /// nothing left out of it could hold an older version of a key they delete.
 /// A segment left out is harmless when its keys lie outside the merged
-/// span, or when every row it holds is newer than every merged row - its
-/// row for a key then wins over the tombstone whether that is kept or not.
+/// span, or when every row it holds is newer than every merged row, or as new
+/// and further on in the manifest - its row for a key then wins over the
+/// tombstone whether that is kept or not.
 fn merge_drops_tombstones(segments: &[segment::SegmentMeta], selected: &[usize]) -> bool {
     let chosen = selected
         .iter()
@@ -4890,5 +4911,10 @@ fn merge_drops_tombstones(segments: &[segment::SegmentMeta], selected: &[usize])
         .iter()
         .enumerate()
         .filter(|(index, _)| !chosen.contains(index))
-        .all(|(_, meta)| meta.max_key < *low || meta.min_key > *high || meta.min_version > newest)
+        .all(|(index, meta)| {
+            meta.max_key < *low
+                || meta.min_key > *high
+                || meta.min_version > newest
+                || (meta.min_version == newest && Some(&index) > selected.iter().max())
+        })
 }

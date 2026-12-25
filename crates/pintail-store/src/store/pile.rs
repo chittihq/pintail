@@ -213,6 +213,43 @@ pub(super) fn is_base(segments: &[SegmentMeta], index: usize) -> bool {
         })
 }
 
+/// Whether what a merge of `taken` writes is a base wherever it reaches: all
+/// that is left out there is newer, or as new and further on, so that no
+/// delete is kept for its sake.
+pub(super) fn writes_a_base(segments: &[SegmentMeta], taken: &[usize]) -> bool {
+    let inputs = || taken.iter().map(|index| &segments[*index]);
+    let (Some(low), Some(high), Some(newest)) = (
+        inputs().map(|input| &input.min_key).min(),
+        inputs().map(|input| &input.max_key).max(),
+        inputs().map(|input| input.max_version).max(),
+    ) else {
+        return true;
+    };
+    segments.iter().enumerate().all(|(index, left)| {
+        left.min_version > newest
+            || left.max_key < *low
+            || left.min_key > *high
+            || (left.min_version == newest && Some(&index) > taken.last())
+            || taken.binary_search(&index).is_ok()
+    })
+}
+
+/// Whether a base that a merge of `taken` leaves out lies under all it writes,
+/// somewhere among its keys.
+pub(super) fn lies_over_a_base(segments: &[SegmentMeta], taken: &[usize]) -> bool {
+    let inputs = || taken.iter().map(|index| &segments[*index]);
+    let low = inputs().map(|input| &input.min_key).min();
+    let high = inputs().map(|input| &input.max_key).max();
+    let oldest = inputs().map(|input| input.min_version).min();
+    segments.iter().enumerate().any(|(index, left)| {
+        Some(over_from(segments, index, taken.last().copied())) <= oldest
+            && Some(&left.min_key) <= high
+            && Some(&left.max_key) >= low
+            && taken.binary_search(&index).is_err()
+            && is_base(segments, index)
+    })
+}
+
 /// The version from which on all rows of an output lie over `base`. The output
 /// takes the place of its `last` input: in front of the base, rows as old as
 /// the base are not over it.
