@@ -1273,6 +1273,9 @@ fn spill_resident(
             partitions.build_files[target].append(&key, &values, memory)?;
         }
     }
+    // Drained maps keep their slots, which the caller gives the charge back
+    // for.
+    build.clear();
     Ok(())
 }
 
@@ -5784,7 +5787,9 @@ mod tests {
             null_safe: false,
         };
         let key = CompiledExpr::Column(0);
-        for limit in [4 << 20, 5 << 20, 6 << 20, 64 << 20] {
+        // Refused before the table holds a row, and spilled once it holds
+        // them all.
+        for limit in [4 << 20, 5 << 20, 6 << 20, 8 << 20, 64 << 20] {
             let memory = MemoryTracker::new(limit);
             memory.reserve(OTHERS).expect("room");
             let mut state = super::build_hash_join_state(
@@ -5810,6 +5815,14 @@ mod tests {
                 "under {limit} bytes"
             );
             if spilled {
+                assert!(
+                    state
+                        .build
+                        .partitions
+                        .iter()
+                        .all(|partition| partition.capacity() == 0),
+                    "the table it was before is freed under {limit} bytes"
+                );
                 // The least and the greatest key are all it still holds.
                 assert!(state.build_reserved < 1_024, "{}", state.build_reserved);
             }
