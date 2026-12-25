@@ -2254,6 +2254,15 @@ has held since.
   has back and the system not yet; and stacks. The process can therefore hold
   more than the shared budget says. The watchdog looks at the process as a
   whole and ends the largest statement when it nears its limit.
+- **There is no margin at the top.** The operators of a join over hardly any
+  rows take up to four times what its plan does, where twice is charged: a
+  chain of 32,000 joins made the process hold 1.2 GB under a limit of 256 MB
+  for the statement. With 16 and with 32 clients that all send statements just
+  under the limit, a server in a container of 4,096 MB held between 3.6 GB and
+  all of it, in four of the last six runs up to the last megabyte. It lived
+  through every run and answered each ordinary statement beside them, where
+  the version before ended each time.
+  The budget's size was left as it is.
 - **Not one scope for the whole statement.** Rows are made on the thread that
   runs the statement and freed by the one that sends them, so to that count a
   long answer would hold all it ever sent.
