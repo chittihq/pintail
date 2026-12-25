@@ -2670,8 +2670,9 @@ impl SkewReplay {
                 let Some((key, row)) = self.probes.next_entry()? else {
                     return Ok(None);
                 };
-                self.reserved = estimated_row_payload_bytes(&row).saturating_add(key.heap_bytes());
-                memory.reserve(self.reserved)?;
+                let bytes = estimated_row_payload_bytes(&row).saturating_add(key.heap_bytes());
+                memory.reserve(bytes)?;
+                self.reserved = bytes;
                 self.current = Some((key, row));
                 self.cursor = 0;
                 self.entries = None;
@@ -4267,8 +4268,9 @@ fn prepare_hash_join_left(
         }
         let row_bytes = estimated_batch_row_bytes(batch, row)?;
         memory.ensure_transient(row_bytes.saturating_add(key_memory))?;
-        state.left_reserved = row_bytes.saturating_sub(size_of::<Vec<Value>>());
-        memory.reserve(state.left_reserved)?;
+        let left_bytes = row_bytes.saturating_sub(size_of::<Vec<Value>>());
+        memory.reserve(left_bytes)?;
+        state.left_reserved = left_bytes;
         state.left_values = Some(batch_row(batch, row)?);
         state.match_index = 0;
         return Ok(true);
@@ -5947,6 +5949,68 @@ mod tests {
                 "it was stopped in one key's rows"
             );
         }
+    }
+
+    /// A reservation that is refused is not given back: a cancellation can
+    /// come at any of them.
+    #[test]
+    fn a_join_cancelled_as_it_probes_gives_back_no_more_than_it_took() {
+        use super::{JoinKeyMode, KeyForm, PullOperator, next_hash_join_batch};
+        use crate::execution::{ExecutionCancellation, with_execution_cancellation};
+        use crate::expression::CompiledExpr;
+        use pintail_sql::BoundJoinKind;
+        use pintail_types::{DataType, Value};
+
+        const OTHERS: usize = 100_000;
+        let rows = |keys: std::ops::Range<u64>| PullOperator::Rows {
+            rows: keys.map(|_| vec![Value::Utf8("x".repeat(100))]).collect(),
+            cursor: 0,
+            column_types: vec![DataType::Utf8],
+        };
+        let mode = JoinKeyMode {
+            form: KeyForm::CollatedText(Collation::default()),
+            null_safe: false,
+        };
+        let key = CompiledExpr::Column(0);
+        let mut stopped = 0;
+        for checks in 0..100 {
+            let cancellation = ExecutionCancellation::new();
+            let memory =
+                with_execution_cancellation(cancellation.clone(), || MemoryTracker::new(1 << 20));
+            memory.reserve(OTHERS).expect("room");
+            let mut state = super::build_hash_join_state(
+                &mut rows(0..4_000),
+                &key,
+                mode,
+                &[],
+                0,
+                &memory,
+                Collation::default(),
+            )
+            .expect("builds");
+            // Every key is the same, so its partition is replayed.
+            assert!(state.grace.is_some(), "it is partitioned");
+            let mut left = rows(0..2);
+            cancellation.cancel_after(checks);
+            let ended = next_hash_join_batch(
+                &mut left,
+                BoundJoinKind::Semi,
+                &key,
+                mode,
+                &[],
+                1,
+                &[DataType::Utf8],
+                None,
+                &[],
+                None,
+                &mut state,
+                &memory,
+            );
+            stopped += usize::from(ended.is_err());
+            state.release_all(&memory);
+            assert!(memory.used() >= OTHERS, "cancelled at check {checks}");
+        }
+        assert!(stopped > 20, "{stopped}");
     }
 
     #[test]

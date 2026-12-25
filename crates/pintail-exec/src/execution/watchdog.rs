@@ -20,6 +20,9 @@ struct QueryState {
     waiting: AtomicBool,
     /// Registration order: a larger number is a younger query.
     sequence: u64,
+    /// How many more checks find the query live, where a test says so.
+    #[cfg(test)]
+    checks_left: AtomicUsize,
 }
 
 impl Default for QueryState {
@@ -31,6 +34,8 @@ impl Default for QueryState {
             bytes: AtomicUsize::new(0),
             waiting: AtomicBool::new(false),
             sequence: 0,
+            #[cfg(test)]
+            checks_left: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -68,7 +73,34 @@ impl ExecutionCancellation {
     /// Whether cancellation has been requested.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
+        #[cfg(test)]
+        self.count_check();
         self.state.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Cancels the query at its check number `checks` from here, counted
+    /// over all of its threads: a statement can be stopped at any of them.
+    #[cfg(test)]
+    pub(super) fn cancel_after(&self, checks: usize) {
+        self.state.checks_left.store(checks, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn checks_left(&self) -> usize {
+        self.state.checks_left.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn count_check(&self) {
+        let left = self
+            .state
+            .checks_left
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                (left != usize::MAX).then(|| left.saturating_sub(1))
+            });
+        if left == Ok(0) {
+            self.cancel();
+        }
     }
 
     /// Whether the memory watchdog requested the cancellation.
