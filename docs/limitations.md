@@ -945,12 +945,13 @@ stays readable as a list of things to fix.
   MySQL cannot represent losslessly - narrowing utf8mb4 to a charset without
   those characters - does change values, and the replica keeps the originals
   until the table is resnapshotted.
-- Change capture by GTIDs needs `gtid_mode = ON`. A source that is on its way to
-  or from there (`ON_PERMISSIVE`) refuses to send its log by them, and once it
-  is `ON` it refuses to send a transaction that was written without one. All
-  tables are copied again each time, which under `ON_PERMISSIVE` is in every
-  cycle; use polling until the source is `ON`. Under polling the copy of a single
-  table is refused for as long, if the account lacks `REPLICATION CLIENT`.
+- Change capture by GTIDs needs `gtid_mode = ON` throughout. Under any other
+  mode all tables are copied again in every cycle, and a transaction written
+  without a GTID can be missed without a word, also after the mode is `ON`
+  again: the source passes over a log file that holds only such transactions.
+  After the mode was changed and is `ON` again, take a forced snapshot; use
+  polling for as long as it is not. Under polling the copy of a single table is
+  refused for as long, if the account lacks `REPLICATION CLIENT`.
 - A database whose DSN has `pool_max=1` cannot be copied, and neither can a
   table of it: a copy needs two connections, and waits for the second without
   end.
@@ -1251,8 +1252,10 @@ stays readable as a list of things to fix.
   batch still lands. Changes skipped while a table is paused are not
   kept anywhere: resuming recopies the table instead of replaying them,
   and for a keyless table that recopy waits on the keyless policy the
-  same way a quarantine does. The pause stays when the table is dropped and created
-  again, which is copied as it is then, and moves with a rename.
+  same way a quarantine does. The pause stays when the table is dropped and
+  created again, which is copied as it is then, and moves with a rename. On a
+  source that tells `foo` from `Foo`, a new table whose name differs only in
+  case from a dropped paused one takes over its pause.
 - Adding or removing a stable key is therefore a safe resnapshot boundary, not
   an in-place identity change. After the replacement generation is published,
   the refreshed probe promotes the table to row-level primary/unique-key CDC or
@@ -1514,6 +1517,12 @@ but may be wrong.
   one that cannot be reached: no copy, comparison or polling cycle begins.
 - By file and offset, releases before 0.1.9 could lose rows after the source
   had restarted. An upgrade does not bring them back: a forced snapshot does.
+- Releases 0.1.7 to 0.1.9 could lose rows after a switch to another server, or
+  to a new GTID tag, where the last changes before it were deletes that had been
+  flushed and merged. An upgrade copies everything again where such a release
+  left a trace of it, which now and then is not needed. After a first switch
+  there is often no trace: take a forced snapshot once if the source changed
+  servers under one of those releases.
 - Transactions of a replica that is read for a while count as the mirror's
   history once one of them changed the mirrored database. Going back to a
   primary that never got them then makes the mirror wait for them, and ask in
