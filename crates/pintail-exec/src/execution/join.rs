@@ -4,7 +4,10 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    },
 };
 
 use pintail_sql::{BoundColumn, BoundExpr, BoundJoinKind, BoundOrderKey};
@@ -959,8 +962,11 @@ pub(super) struct HashJoinState {
     /// Probe batches read so far, so a join stopped early by a LIMIT does
     /// not first probe a pool-wide round of batches it never needed.
     probe_batches: usize,
-    /// Whether a round read the probe side to its end.
-    probe_done: bool,
+    /// Whether the probe side was read to its end. It is not asked again.
+    input_done: bool,
+    /// Halvings of a round on the pool: one for each that made more output
+    /// than there was room for.
+    narrowed: u32,
     /// Bytes the build-side key filter's set holds, released once the
     /// probe is exhausted.
     filter_reserved: usize,
@@ -972,6 +978,25 @@ pub(super) struct HashJoinState {
 }
 
 impl HashJoinState {
+    /// The next probe batch: one read ahead first, whose charge is given
+    /// back before the probe makes its own.
+    fn next_input(
+        &mut self,
+        left: &mut PullOperator,
+        memory: &MemoryTracker,
+    ) -> Result<Option<RecordBatch>, ExecError> {
+        if let Some((batch, bytes)) = self.prefetched.pop_front() {
+            memory.release(bytes);
+            return Ok(Some(batch));
+        }
+        if self.input_done {
+            return Ok(None);
+        }
+        let next = left.next_batch(memory)?;
+        self.input_done = next.is_none();
+        Ok(next)
+    }
+
     /// A finished resident build holding `held` bytes, about to be probed.
     fn resident(build: PartitionedBuild, key_bounds: (Value, Value), held: usize) -> Self {
         Self {
@@ -989,7 +1014,8 @@ impl HashJoinState {
             prefetched: VecDeque::new(),
             ready: VecDeque::new(),
             probe_batches: 0,
-            probe_done: false,
+            input_done: false,
+            narrowed: 0,
             filter_reserved: 0,
             build_reserved: held,
         }
@@ -1182,6 +1208,7 @@ impl HashJoinState {
         self.clear_left(memory);
         self.batch = None;
         self.row = 0;
+        self.match_index = 0;
         memory.release(self.batch_reserved);
         self.batch_reserved = 0;
     }
@@ -1850,7 +1877,8 @@ pub(super) fn build_hash_join_state(
         prefetched: VecDeque::new(),
         ready: VecDeque::new(),
         probe_batches: 0,
-        probe_done: false,
+        input_done: false,
+        narrowed: 0,
         filter_reserved: 0,
         build_reserved,
     })
@@ -3350,14 +3378,7 @@ fn load_probe_batch(
     memory: &MemoryTracker,
 ) -> Result<bool, ExecError> {
     state.clear_batch(memory);
-    let next = match state.prefetched.pop_front() {
-        Some((batch, bytes)) => {
-            memory.release(bytes);
-            Some(batch)
-        }
-        None => left.next_batch(memory)?,
-    };
-    let Some(batch) = next else {
+    let Some(batch) = state.next_input(left, memory)? else {
         memory.release(state.filter_reserved);
         state.filter_reserved = 0;
         return Ok(false);
@@ -3415,14 +3436,17 @@ fn next_parallel_probe(
         memory.release(bytes);
         return Ok(Pooled::Served(Some(output)));
     }
-    if state.probe_done {
-        return Ok(Pooled::Served(None));
-    }
-    let width = rayon::current_num_threads();
+    let width = rayon::current_num_threads() >> state.narrowed.min(31);
     let idle = state
         .batch
         .as_ref()
         .is_none_or(|batch| state.row >= batch.row_count());
+    if idle && state.input_done && state.prefetched.is_empty() {
+        state.clear_batch(memory);
+        memory.release(state.filter_reserved);
+        state.filter_reserved = 0;
+        return Ok(Pooled::Served(None));
+    }
     if !idle
         || width < 2
         || state.probe_batches < SERIAL_PROBE_BATCHES
@@ -3435,15 +3459,7 @@ fn next_parallel_probe(
         let mut round = Vec::with_capacity(width);
         let mut round_bytes = 0_usize;
         while round.len() < width {
-            let next = match state.prefetched.pop_front() {
-                Some((batch, bytes)) => {
-                    memory.release(bytes);
-                    Some(batch)
-                }
-                None => left.next_batch(memory)?,
-            };
-            let Some(batch) = next else {
-                state.probe_done = true;
+            let Some(batch) = state.next_input(left, memory)? else {
                 break;
             };
             let bytes = batch.estimated_bytes();
@@ -3461,33 +3477,54 @@ fn next_parallel_probe(
             round.push(batch);
         }
         let build = &state.build;
+        let room = RoundRoom {
+            memory,
+            left: AtomicUsize::new(memory.remaining() / 2),
+        };
         let probed = round
             .par_iter()
             .map(|batch| {
-                WorkerWarnings::capture(|| probe_whole_batch(probe, build, batch, residual, memory))
+                WorkerWarnings::capture(|| probe_whole_batch(probe, build, batch, residual, &room))
             })
             .collect::<Vec<_>>();
         memory.release(round_bytes);
-        for (outputs, warnings) in probed {
+        let mut probed = round.into_iter().zip(probed);
+        for (batch, (outputs, warnings)) in probed.by_ref() {
             warnings.replay();
-            for output in outputs? {
-                // Charged while it waits where the ceiling has room. Each output
-                // already passed the check the serial probe makes of its one
-                // output, so a round never fails a query the serial probe answers.
-                let bytes = output.estimated_bytes();
-                let held = if memory.reserve(bytes).is_ok() {
-                    bytes
-                } else {
-                    0
-                };
-                state.ready.push_back((output, held));
+            let (outputs, rest) = outputs?;
+            state.ready.extend(outputs);
+            if let Some((row, match_index)) = rest {
+                // There was no room for more. The serial probe goes on from
+                // here, and what was made of the batches after this one is
+                // made again in its turn.
+                state.batch_row_bytes = probe_row_bytes(&batch);
+                state.batch_reserved = held_bytes(&batch, memory);
+                state.batch = Some(batch);
+                state.row = row;
+                state.match_index = match_index;
+                state.narrowed += 1;
+                crate::counters::count(|counters| {
+                    counters.probe_rounds_cut = counters.probe_rounds_cut.saturating_add(1);
+                });
+                break;
             }
+        }
+        for (batch, (outputs, _)) in probed.rev() {
+            for (output, held) in outputs.into_iter().flat_map(|(outputs, _)| outputs) {
+                drop(output);
+                memory.release(held);
+            }
+            let held = held_bytes(&batch, memory);
+            state.prefetched.push_front((batch, held));
         }
         if let Some((output, bytes)) = state.ready.pop_front() {
             memory.release(bytes);
             return Ok(Pooled::Served(Some(output)));
         }
-        if state.probe_done {
+        if state.batch.is_some() {
+            return Ok(Pooled::Serial);
+        }
+        if state.input_done && state.prefetched.is_empty() {
             memory.release(state.filter_reserved);
             state.filter_reserved = 0;
             return Ok(Pooled::Served(None));
@@ -3496,15 +3533,52 @@ fn next_parallel_probe(
     }
 }
 
-/// Every output batch of one probe batch, in the order the serial probe
-/// emits them.
+/// Charges `batch` where the ceiling has room for it: what was charged.
+fn held_bytes(batch: &RecordBatch, memory: &MemoryTracker) -> usize {
+    let bytes = batch.estimated_bytes();
+    if memory.reserve(bytes).is_ok() {
+        bytes
+    } else {
+        0
+    }
+}
+
+/// Room the outputs of a round have together: half of what the statement
+/// has left as it starts, as the operators above need some too.
+struct RoundRoom<'memory> {
+    memory: &'memory MemoryTracker,
+    left: AtomicUsize,
+}
+
+impl RoundRoom<'_> {
+    /// Charges an output: what was charged, or `None` where there is no room
+    /// for it.
+    fn take(&self, bytes: usize) -> Option<usize> {
+        self.left
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .ok()?;
+        self.memory.reserve(bytes).ok().map(|()| bytes)
+    }
+}
+
+/// The outputs of a probe batch with what each is charged, and the row and
+/// the match to go on from if there was no room for all.
+type ProbedBatch = (Vec<(RecordBatch, usize)>, Option<(usize, usize)>);
+
+/// The output batches of one probe batch, in the order the serial probe
+/// emits them, up to the first there is no room for. That one is kept as
+/// well: it passed the check the serial probe makes of its one output, so a
+/// round never fails a query the serial probe answers.
 fn probe_whole_batch(
     probe: &Probe<'_>,
     build: &PartitionedBuild,
     batch: &RecordBatch,
     residual: Option<&ResidualReads>,
-    memory: &MemoryTracker,
-) -> Result<Vec<RecordBatch>, ExecError> {
+    room: &RoundRoom<'_>,
+) -> Result<ProbedBatch, ExecError> {
+    let memory = room.memory;
     let (mut row, mut match_index) = (0, 0);
     let row_bytes = probe_row_bytes(batch);
     let mut outputs = Vec::new();
@@ -3523,9 +3597,13 @@ fn probe_whole_batch(
                 probe_residual_chunk(probe, build, batch, row_bytes, &mut row, reads, memory)?
             }
         };
-        match next {
-            Some(output) => outputs.push(output),
-            None => return Ok(outputs),
+        let Some(output) = next else {
+            return Ok((outputs, None));
+        };
+        let held = room.take(output.estimated_bytes());
+        outputs.push((output, held.unwrap_or(0)));
+        if held.is_none() {
+            return Ok((outputs, Some((row, match_index))));
         }
     }
 }
@@ -5700,7 +5778,8 @@ mod tests {
             prefetched: VecDeque::new(),
             ready: VecDeque::new(),
             probe_batches: 0,
-            probe_done: false,
+            input_done: false,
+            narrowed: 0,
             filter_reserved: 0,
             build_reserved: 0,
         };
@@ -5755,7 +5834,8 @@ mod tests {
             prefetched: VecDeque::new(),
             ready: VecDeque::new(),
             probe_batches: 0,
-            probe_done: false,
+            input_done: false,
+            narrowed: 0,
             filter_reserved: 0,
             build_reserved: 0,
         };

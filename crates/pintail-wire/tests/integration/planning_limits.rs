@@ -1065,6 +1065,29 @@ fn what_is_copied_while_a_statement_runs_is_looked_at() {
     });
 }
 
+/// A join in which one value matches every row on both sides makes far more
+/// rows than it reads. What it makes ahead on the pool is counted.
+#[test]
+fn a_join_that_multiplies_its_rows_ends_within_its_memory() {
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine().with_memory_limit(256 * MB);
+        for value in ["1", "'one'"] {
+            let ones = repeat(700, " UNION ALL ", |_| format!("SELECT {value} AS id"));
+            let sql = format!(
+                "WITH w0 AS ({ones}), \
+                 w1 AS (SELECT x.id FROM w0 x JOIN w0 y ON x.id = y.id), \
+                 w2 AS (SELECT x.id FROM w1 x JOIN w0 y ON x.id = y.id) \
+                 SELECT MAX(CONCAT(x.id, y.id)) FROM w2 x JOIN w0 y ON x.id = y.id"
+            );
+            ends_within_its_limits(&engine, value, &sql);
+            if let Some(peak) = peak() {
+                assert!(peak < 800, "{value}: {peak} MB");
+            }
+        }
+    });
+}
+
 /// Statements that take seconds to describe, plan or compile end soon after
 /// their time does, wherever they are.
 #[test]

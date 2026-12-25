@@ -18,7 +18,7 @@ stays readable as a list of things to fix.
   Chains of `AND` and `OR`, `IN` lists and rows of `VALUES` have no such limit,
   only that of memory.
 - The time to plan grows with the square of some long expressions: a `CASE` of
-  20,000 branches takes about 20 seconds, and 4,000 columns added up take 8.
+  20,000 branches takes 10 to 20 seconds.
 - The server reserves 128 MiB of address space for the stack of each thread
   that runs statements, up to about 40 GB with 256 connections. It uses only
   what a statement needs. On a host that does not allow memory to be promised

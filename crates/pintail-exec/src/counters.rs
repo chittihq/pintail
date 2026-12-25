@@ -57,6 +57,9 @@ pub struct ExecCounters {
     /// `IN (subquery)` tests of a constant answered by asking the subquery
     /// about that constant alone.
     pub membership_point_queries: u64,
+    /// Rounds a join probed on the pool and ended early, as their output
+    /// had no room.
+    pub probe_rounds_cut: u64,
     /// Row constructor `IN (subquery)` tests whose members were read once
     /// and compared with each outer row, in place of a subquery per row.
     pub row_members_expanded: u64,
@@ -186,6 +189,7 @@ thread_local! {
             lookup_rows_joined: 0,
             membership_rows_looked_up: 0,
             membership_point_queries: 0,
+            probe_rounds_cut: 0,
             row_members_expanded: 0,
             range_windows_in_range: 0,
             range_windows_bounded: 0,

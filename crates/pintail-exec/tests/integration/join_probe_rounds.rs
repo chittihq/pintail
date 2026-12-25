@@ -186,6 +186,12 @@ impl Fixture {
     }
 
     fn run(&self, sql: &str) -> Vec<String> {
+        let mut rows = Vec::new();
+        self.each_row(1 << 31, sql, |row| rows.push(row));
+        rows
+    }
+
+    fn each_row(&self, memory: usize, sql: &str, mut take: impl FnMut(String)) {
         let snapshots = self
             .tables
             .iter()
@@ -207,14 +213,13 @@ impl Fixture {
         )
         .expect("plan");
         let mut execution =
-            Execution::start(physical, &provider, 1 << 31, Collation::default()).expect("start");
-        let mut rows = Vec::new();
+            Execution::start(physical, &provider, memory, Collation::default()).expect("start");
         while let Some(batch) = execution
             .next_batch()
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
         {
             for row in batch.selection().selected_rows() {
-                rows.push(format!(
+                take(format!(
                     "{:?}",
                     (0..batch.columns().len())
                         .map(|column| batch
@@ -225,7 +230,6 @@ impl Fixture {
                 ));
             }
         }
-        rows
     }
 }
 
@@ -264,6 +268,38 @@ fn a_round_on_the_pool_answers_as_the_serial_probe_does() {
         assert_eq!(serial.len(), pooled.len(), "{sql}");
         assert!(serial == pooled, "{sql}: the rows or their order moved");
     }
+}
+
+/// A round whose output has no room ends where the room does, and the join
+/// goes on from there: the same rows in the same order.
+#[test]
+fn a_round_without_room_for_its_output_answers_the_same() {
+    use std::hash::{Hash, Hasher};
+    let fixture = Fixture::new(48_000);
+    let answer = |megabytes: usize| {
+        let mut hash = std::hash::DefaultHasher::new();
+        let mut rows = 0_u64;
+        let _ = pintail_exec::take_exec_counters();
+        fixture.each_row(
+            megabytes << 20,
+            "SELECT m.id, n.id, o.id, m.since FROM members m \
+             JOIN members n ON n.team % 3 = m.team % 3 AND n.id <= 30 \
+             JOIN members o ON o.team % 3 = m.team % 3 AND o.id <= 90",
+            |row| {
+                row.hash(&mut hash);
+                rows += 1;
+            },
+        );
+        let cut = pintail_exec::take_exec_counters().probe_rounds_cut;
+        println!("{megabytes} MB: {rows} rows, {cut} rounds cut");
+        ((rows, hash.finish()), cut)
+    };
+    let (all, uncut) = answer(1 << 14);
+    assert_eq!(uncut, 0);
+    assert!(all.0 > 5_000_000);
+    let (rows, cut) = answer(90);
+    assert_eq!(all, rows, "the rows or their order moved");
+    assert!(cut > 0, "no round was cut");
 }
 
 #[test]

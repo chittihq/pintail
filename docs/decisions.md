@@ -2248,8 +2248,9 @@ has held since.
     and in the shared budget. This is what it was before.
   - *Plans kept for later:* the plan cache, up to its own size.
 - **What no one counts:** the first 8 to 16 MB of each scope; what operators
-  hold beyond the size of the plan before they read rows; one copy of a
-  subquery that is answered row by row; the text itself; memory the allocator
+  hold beyond the size of the plan before they read rows; one batch of a
+  join's rows for each thread of the pool; one copy of a subquery that is
+  answered row by row; the text itself; memory the allocator
   has back and the system not yet; and stacks. The process can therefore hold
   more than the shared budget says. The watchdog looks at the process as a
   whole and ends the largest statement when it nears its limit.
