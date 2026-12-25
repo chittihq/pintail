@@ -546,7 +546,7 @@ fn append_value(
 // budget and spill scope; callers retain either literals or one owned index.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn materialize_membership(
-    query: BoundQuery,
+    query: impl FnOnce() -> BoundQuery,
     provider: &dyn ScanProvider,
     limit: usize,
     deadline: Option<std::time::Instant>,
@@ -556,7 +556,7 @@ pub(super) fn materialize_membership(
     value_type: Option<DataType>,
 ) -> Result<MaterializedMembership, ExecError> {
     super::DEPENDENT_SUBQUERY_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (plan, _held) = super::plan_subquery(|| query, limit, collation)?;
+    let (plan, _held) = super::plan_subquery(query, limit, collation)?;
     if plan.output_fields().len() != 1 {
         return Err(ExecError::InvalidPhysicalPlan(
             "IN subquery must produce exactly one column",

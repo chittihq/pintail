@@ -155,7 +155,11 @@ pub(super) fn build(
     if !dependent_index::plain_expression(needle) {
         return Err("the tested value holds a subquery");
     }
-    let any = planned(&question(query, None))?;
+    let asked = |extra| {
+        super::copy_within(context.memory.limit(), || planned(&question(query, extra)))
+            .unwrap_or(Err("its questions take more memory than there is"))
+    };
+    let any = asked(None)?;
     let (keys, reads_beyond_keys) = dependent_index::shape(&any);
     if !reads_beyond_keys {
         return Err(SHARED_MEMBERS);
@@ -187,24 +191,21 @@ pub(super) fn build(
     {
         return Err("its member compares under another collation as a key");
     }
-    let hit = planned(&question(query, Some(equality)))?;
+    let hit = asked(Some(equality))?;
     if dependent_index::shape(&hit).0 != keys + 1 {
         return Err("its member is not a key against the tested value");
     }
     let null_member = member
         .nullable
         .then(|| {
-            planned(&question(
-                query,
-                Some(BoundExpr {
-                    data_type: Some(DataType::Boolean),
-                    nullable: false,
-                    kind: BoundExprKind::IsNull {
-                        expr: Box::new(member.clone()),
-                        negated: false,
-                    },
-                }),
-            ))
+            asked(Some(BoundExpr {
+                data_type: Some(DataType::Boolean),
+                nullable: false,
+                kind: BoundExprKind::IsNull {
+                    expr: Box::new(member.clone()),
+                    negated: false,
+                },
+            }))
         })
         .transpose()?;
     let needle = CompiledExpr::compile(needle, context.columns, context.collation)

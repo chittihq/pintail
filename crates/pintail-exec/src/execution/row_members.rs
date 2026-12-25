@@ -58,27 +58,31 @@ pub(super) fn expand(
 ) -> Option<BoundExpr> {
     let (members, filter) = shape(query)?;
     let rows = materialize(members, provider, memory_limit, deadline, collation)?;
-    let mut any: Option<BoundExpr> = None;
-    for row in &rows {
-        let mut condition = filter.clone();
-        if !substitute(&mut condition, row, &query.from[0].base)
-            || !same_collations(filter, &condition)
-        {
-            return None;
-        }
-        any = Some(match any {
-            None => condition,
-            Some(previous) => BoundExpr {
-                nullable: previous.nullable || condition.nullable,
-                data_type: Some(DataType::Boolean),
-                kind: BoundExprKind::Binary {
-                    op: BinaryOp::Or,
-                    left: Box::new(previous),
-                    right: Box::new(condition),
+    let any = super::copy_within(memory_limit, || {
+        let mut any: Option<BoundExpr> = None;
+        for row in &rows {
+            let mut condition = filter.clone();
+            if !substitute(&mut condition, row, &query.from[0].base)
+                || !same_collations(filter, &condition)
+            {
+                return None;
+            }
+            any = Some(match any {
+                None => condition,
+                Some(previous) => BoundExpr {
+                    nullable: previous.nullable || condition.nullable,
+                    data_type: Some(DataType::Boolean),
+                    kind: BoundExprKind::Binary {
+                        op: BinaryOp::Or,
+                        left: Box::new(previous),
+                        right: Box::new(condition),
+                    },
                 },
-            },
-        });
-    }
+            });
+        }
+        Some(any)
+    })
+    .ok()??;
     crate::counters::count(|counters| {
         counters.row_members_expanded = counters.row_members_expanded.saturating_add(1);
     });

@@ -10,7 +10,7 @@ use crate::common;
 
 use common::{DATABASE, Replica, row};
 use pintail_exec::{ExecError, ExecutionCancellation, MemoryScope, plan_within};
-use pintail_sql::planning::{check, largest_step, stopping_at};
+use pintail_sql::planning::{check, checks_outside, largest_step, stopping_at};
 use pintail_wire::{QueryError, ReplicaEngine};
 
 const MB: usize = 1 << 20;
@@ -1000,4 +1000,102 @@ fn large_plans_are_not_kept() {
         assert_eq!(kept.entries, entries + 1, "{kept:?}");
         assert!(kept.bytes > 2_048, "{kept:?}");
     });
+}
+
+/// Copies of a whole query or plan are made inside a scope while a statement
+/// runs as well. What answers a subquery for one row after the other keeps
+/// one copy of it, which is not made in one; there are six rows.
+#[test]
+fn what_is_copied_while_a_statement_runs_is_looked_at() {
+    const PARTS: usize = 400;
+    // A sum, a product, a column and a number.
+    const PIECES: usize = 4;
+    type Shape = fn(&str) -> String;
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine();
+        // Parts that read the outer row, so that nothing folds them, and how
+        // many copies are kept.
+        let shapes: &[(&str, usize, Shape)] = &[
+            ("explain analyze", 0, |sum| {
+                format!("EXPLAIN ANALYZE SELECT a.id + {sum} AS s FROM a")
+            }),
+            ("lateral", 0, |sum| {
+                format!(
+                    "SELECT a.id, d.s FROM a, LATERAL (SELECT MAX(b.id + {sum}) AS s FROM b \
+                     WHERE b.id < a.id) d"
+                )
+            }),
+            ("scalar", 1, |sum| {
+                format!(
+                    "SELECT a.id, (SELECT b.id + {sum} FROM b WHERE b.id >= a.id \
+                     ORDER BY b.id LIMIT 1) AS s FROM a"
+                )
+            }),
+            // What is left of the condition is written with each row's values, one
+            // after the other, beside the copy the index has.
+            ("exists", 8, |sum| {
+                format!(
+                    "SELECT a.id FROM a WHERE EXISTS (SELECT b.body FROM b WHERE b.id < a.id \
+                     AND b.id + {sum} > 1 ORDER BY b.id LIMIT 1)"
+                )
+            }),
+            ("not in", 1, |sum| {
+                format!(
+                    "SELECT a.id FROM a WHERE a.id NOT IN (SELECT b.id + {sum} FROM b \
+                     WHERE b.body = a.body LIMIT 2)"
+                )
+            }),
+        ];
+        for (name, kept, shape) in shapes {
+            let copied = |parts: usize| {
+                let sum = repeat(parts, " + ", |part| format!("a.id * {part}"));
+                let sql = unseen(&shape(&format!("({sum})")));
+                let (ended, copies) = checks_outside(|| answer(&engine, &sql));
+                ended.unwrap_or_else(|error| panic!("{name}: {error}"));
+                copies as usize
+            };
+            let (few, many) = (copied(4), copied(PARTS));
+            println!("{name}: {few} and {many}");
+            assert!(
+                many < few + kept * PARTS * PIECES + PARTS,
+                "{name}: {few} and {many} parts copied"
+            );
+        }
+    });
+}
+
+/// The server's watchdog sees a statement that is being planned, and can end
+/// it when memory runs short.
+#[test]
+fn the_watchdog_ends_a_statement_that_plans() {
+    pintail_exec::shared_memory_budget().set_limit(1_000 * MB);
+    let (holding, held) = std::sync::mpsc::channel();
+    let statement = ExecutionCancellation::new();
+    let handle = statement.clone();
+    let planner = std::thread::spawn(move || {
+        pintail_exec::with_execution_cancellation(handle, || {
+            plan_within(400 * MB, || {
+                let held = hold(100, MB);
+                holding.send(()).expect("test");
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_secs(20) {
+                    check();
+                    std::hint::spin_loop();
+                }
+                held.len()
+            })
+            .map(|(held, _)| held)
+        })
+    });
+    held.recv().expect("planner");
+    let ended = pintail_exec::cancel_query_under_memory_pressure(990 * MB, 1_000 * MB);
+    assert!(ended.is_some_and(|held| held >= 80 * MB), "{ended:?}");
+    let outcome = planner.join().expect("no panic");
+    assert!(
+        matches!(outcome, Err(ExecError::QueryCancelled)),
+        "{outcome:?}"
+    );
+    assert!(statement.is_cancelled_for_memory());
+    assert_eq!(pintail_exec::shared_memory_budget().used(), 0);
 }

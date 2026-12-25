@@ -281,6 +281,12 @@ fn plan_subquery(
     Ok((plan?, held.with_operators()?))
 }
 
+/// Runs `work`, which copies parts of a query while its statement runs,
+/// within `memory_limit`.
+fn copy_within<T>(memory_limit: usize, work: impl FnOnce() -> T) -> Result<T, ExecError> {
+    crate::plan_within(memory_limit, work).map(|(copied, _held)| copied)
+}
+
 /// Runs synchronous query setup/execution with a cancellation handle that is
 /// captured by every [`MemoryTracker`] opened in the scope.
 pub fn with_execution_cancellation<T>(
@@ -4501,7 +4507,7 @@ fn resolve_expr_subqueries(
         BoundExprKind::ScalarSubquery(query) if bound_query_has_outer_refs(query) => {}
         BoundExprKind::ScalarSubquery(query) => {
             let values = materialize_subquery(
-                (**query).clone(),
+                || (**query).clone(),
                 provider,
                 memory_limit.saturating_sub(*retained_bytes),
                 deadline,
@@ -4534,7 +4540,7 @@ fn resolve_expr_subqueries(
         }
         BoundExprKind::ExistsSubquery { query, negated } => {
             let values = materialize_subquery_rows(
-                (**query).clone(),
+                || (**query).clone(),
                 provider,
                 memory_limit.saturating_sub(*retained_bytes),
                 deadline,
@@ -4577,16 +4583,18 @@ fn resolve_expr_subqueries(
                 .unwrap_or(collation);
             // A constant operand asks about the rows that could equal it,
             // not about every row the subquery selects.
-            let asked = key_lookup::point_membership(expr, query).map_or_else(
-                || (**query).clone(),
-                |point| {
-                    crate::counters::count(|counters| {
-                        counters.membership_point_queries =
-                            counters.membership_point_queries.saturating_add(1);
-                    });
-                    point
-                },
-            );
+            let asked = || {
+                key_lookup::point_membership(expr, query).map_or_else(
+                    || (**query).clone(),
+                    |point| {
+                        crate::counters::count(|counters| {
+                            counters.membership_point_queries =
+                                counters.membership_point_queries.saturating_add(1);
+                        });
+                        point
+                    },
+                )
+            };
             // Answered once for the whole query, so a large set is worth
             // indexing: each probe then costs a hash lookup rather than a
             // comparison per member.
@@ -5024,7 +5032,7 @@ fn dependent_subquery_values_at(
         .memory
         .note_subquery("per-row execution", &subquery_tables(&query), 1);
     let values = materialize_subquery(
-        query,
+        || query,
         context.provider,
         dependent_subquery_memory_limit(context.memory, context.batch)?,
         context.memory.deadline,
@@ -5190,7 +5198,7 @@ pub(super) fn resolve_dependent_expr_subqueries(
                             1,
                         );
                         match membership::materialize_membership(
-                            resolved,
+                            || resolved,
                             context.provider,
                             dependent_subquery_memory_limit(context.memory, context.batch)?,
                             context.memory.deadline,
@@ -5476,7 +5484,11 @@ fn dependent_answer_from_index(
         return Ok(None);
     }
     let state = memo.indexes.entry(slot).or_insert_with(|| {
-        dependent_index::plan(query, form).unwrap_or_else(|reason| {
+        copy_within(context.memory.limit(), || {
+            dependent_index::plan(query, form)
+        })
+        .unwrap_or(Err("planning it takes more memory than there is"))
+        .unwrap_or_else(|reason| {
             context
                 .memory
                 .note_decline("no hash index", reason, &subquery_tables(query));
@@ -5686,7 +5698,7 @@ pub(super) fn record_dependent_memo(stats: memo::DependentMemoStats) {
 }
 
 fn materialize_subquery(
-    query: pintail_sql::BoundQuery,
+    query: impl FnOnce() -> BoundQuery,
     provider: &dyn ScanProvider,
     memory_limit: usize,
     deadline: Option<Instant>,
@@ -5708,7 +5720,7 @@ fn materialize_subquery(
 /// only whether a row is there and so accepts a select list of any length;
 /// a scalar or IN subquery is one column by definition.
 fn materialize_subquery_rows(
-    query: pintail_sql::BoundQuery,
+    query: impl FnOnce() -> BoundQuery,
     provider: &dyn ScanProvider,
     memory_limit: usize,
     deadline: Option<Instant>,
@@ -5717,7 +5729,7 @@ fn materialize_subquery_rows(
     any_width: bool,
 ) -> Result<Vec<Value>, ExecError> {
     DEPENDENT_SUBQUERY_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (physical, _held) = plan_subquery(|| query, memory_limit, collation)?;
+    let (physical, _held) = plan_subquery(query, memory_limit, collation)?;
     let width = physical.output_fields().len();
     if width == 0 || (width != 1 && !any_width) {
         return Err(ExecError::InvalidPhysicalPlan(

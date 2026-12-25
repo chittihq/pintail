@@ -63,6 +63,7 @@ thread_local! {
     static GATE: RefCell<Option<Gate>> = const { RefCell::new(None) };
     static STOP_AT: Cell<Option<u32>> = const { Cell::new(None) };
     static CHECKED: Cell<u32> = const { Cell::new(0) };
+    static OUTSIDE: Cell<Option<u32>> = const { Cell::new(None) };
     static STEPS: Cell<Option<Steps>> = const { Cell::new(None) };
 }
 
@@ -135,6 +136,8 @@ pub fn check() {
         } else {
             SCOPE.set(Some(scope));
         }
+    } else if let Some(count) = OUTSIDE.get() {
+        OUTSIDE.set(Some(count + 1));
     }
 }
 
@@ -252,4 +255,21 @@ pub fn largest_step<T>(work: impl FnOnce() -> T) -> (T, u64) {
     let _reset = Reset;
     let answer = work();
     (answer, STEPS.get().map_or(0, |steps| steps.largest))
+}
+
+/// For tests of what is copied where nothing looks: runs `work` and returns
+/// how many checks came from outside of any scope. Each part of a bound
+/// statement that is copied is one.
+#[doc(hidden)]
+pub fn checks_outside<T>(work: impl FnOnce() -> T) -> (T, u32) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OUTSIDE.set(None);
+        }
+    }
+    OUTSIDE.set(Some(0));
+    let _reset = Reset;
+    let answer = work();
+    (answer, OUTSIDE.get().unwrap_or(0))
 }

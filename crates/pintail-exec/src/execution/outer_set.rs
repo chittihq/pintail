@@ -399,7 +399,7 @@ fn value_over_nothing(query: &BoundQuery, context: &DependentRow<'_>) -> Option<
         nullable: false,
     });
     let values = materialize_subquery(
-        over_nothing,
+        || over_nothing,
         context.provider,
         dependent_subquery_memory_limit(context.memory, context.batch).ok()?,
         context.memory.deadline,
@@ -501,7 +501,7 @@ fn fill(
     let mut charges = Charges::new(context.memory);
     charges.reserve(tuple_bytes(&tuples, &shared.empty))?;
 
-    let mut query = form.query.clone();
+    let mut query = super::copy_within(context.memory.limit(), || form.query.clone())?;
     let count = u64::try_from(tuples.len()).unwrap_or(u64::MAX);
     let sized = |table: &mut BoundTable| {
         if set
