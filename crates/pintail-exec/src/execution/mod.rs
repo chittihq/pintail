@@ -6082,6 +6082,19 @@ impl PullOperator {
         }
     }
 
+    /// What the scan a fused round reads is charged for the rows it holds
+    /// ready: the scan's own to give back, whoever measures around a round.
+    fn ready_rows_charged(&self) -> usize {
+        match self {
+            Self::Scan { charged, .. } => *charged,
+            Self::Filter { input, .. }
+            | Self::KeyFilter { input, .. }
+            | Self::Project { input, .. }
+            | Self::Profiled { input, .. } => input.ready_rows_charged(),
+            _ => 0,
+        }
+    }
+
     /// Drops an input that will not be read, and gives back what it holds.
     fn discard(&mut self, memory: &MemoryTracker) {
         self.release_reservations(memory);

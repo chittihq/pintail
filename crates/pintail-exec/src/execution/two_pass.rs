@@ -4173,11 +4173,14 @@ impl FusedRounds {
                 return Ok(());
             };
             if let TwoPassKeySource::DateParts { parts } = shape.keys {
-                let before = memory.used();
+                let before = memory.used().saturating_sub(input.ready_rows_charged());
                 let outcome = self.run_dates(input, ahead, shape, parts, slots, memory);
-                *state.group_reserved = state
-                    .group_reserved
-                    .saturating_add(memory.used().saturating_sub(before));
+                *state.group_reserved = state.group_reserved.saturating_add(
+                    memory
+                        .used()
+                        .saturating_sub(input.ready_rows_charged())
+                        .saturating_sub(before),
+                );
                 return outcome;
             }
             // The first window charges the pool's partials; until then
@@ -4185,7 +4188,9 @@ impl FusedRounds {
             if state.pool.reserved == 0 {
                 return Ok(());
             }
-            let before = memory.used();
+            // The rounds read the input too: the rows its scan holds ready
+            // are the scan's to give back, not the groups'.
+            let before = memory.used().saturating_sub(input.ready_rows_charged());
             let text = match (shape.keys, state.intern.as_ref()) {
                 (TwoPassKeySource::Text { .. }, Some(intern)) => {
                     // The driver's window checks the table against the
@@ -4210,9 +4215,12 @@ impl FusedRounds {
                 text.as_ref(),
                 memory,
             );
-            *state.group_reserved = state
-                .group_reserved
-                .saturating_add(memory.used().saturating_sub(before));
+            *state.group_reserved = state.group_reserved.saturating_add(
+                memory
+                    .used()
+                    .saturating_sub(input.ready_rows_charged())
+                    .saturating_sub(before),
+            );
             return outcome;
         }
         if self.range_wanted(shape, state.dense.is_some(), state.range)
