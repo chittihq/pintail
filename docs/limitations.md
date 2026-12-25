@@ -12,6 +12,27 @@ stays readable as a list of things to fix.
 
 ### SQL surface
 
+- A very long statement can end the server, and every connection with it. It
+  takes a login. With the 2 MiB a thread's stack gets by default it happens
+  at about 200 terms in one chain of `OR` or `+`, 200 pairs in
+  `(a, b) IN ((1, 2), ..)`, 190 rows of `VALUES ROW(..)` or branches of
+  `UNION ALL`, 400 items in an `IN` list that mixes numbers and strings for an
+  integer column, and 1,100 to 1,300 for `AND`, `CASE` and `COUNT(DISTINCT
+  a, b, ..)`. The shipped `docker-compose.yml` sets `RUST_MIN_STACK` to
+  64 MiB, which raises these limits: chains of `OR`, `AND`, `+`, `UNION ALL`
+  and `CASE` then answer 3,000. Another deployment has to set
+  `RUST_MIN_STACK=67108864` itself. An `IN` list whose items are all of one
+  type is not affected, up to the 20,000 tried.
+- Such a chain also takes memory that the query limits do not count: about
+  380 MB for 1,000 terms of `OR`, 1.3 GB for 2,000, and twice that when each
+  term is an `AND` of two. A container can run out of it and be ended.
+- Common table expressions that read one another in a chain double the memory
+  a statement needs with every step, and the query limits do not count that
+  either: 12 steps take 180 MB, 15 take 930 MB, 17 take 3.5 GB, and 18 end a
+  server with 4 GB, whatever `RUST_MIN_STACK` is. When each step reads the one
+  before twice, 10 steps do. MySQL answers 61. Join some of the steps into one
+  query, or store one of them in a local table.
+- A join of more than 61 tables is not refused, as it is in MySQL.
 - Correlated subqueries decorrelate when the inner side is a single filtered
   table and every correlated conjunct is a comparison spanning the two scopes
   (equalities key the hash join; ranges ride the residual or nested loop);

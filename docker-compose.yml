@@ -14,7 +14,7 @@
 
 services:
   pintail:
-    image: ghcr.io/chittihq/pintail:${PINTAIL_VERSION:-0.1.8}
+    image: ghcr.io/chittihq/pintail:${PINTAIL_VERSION:-0.1.9}
     # A columnar scan opens the segment files it reads, and every
     # concurrent spilling query holds a bounded handful of run files.
     # Docker's default soft limit of 1024 is a desktop default, not a
@@ -81,8 +81,13 @@ services:
     environment:
       # Surfaces the deployed release through SELECT VERSION() and the
       # health endpoint, so a deployment identifies its build on the wire.
-      PINTAIL_BUILD_VERSION: ${PINTAIL_VERSION:-0.1.8}
+      PINTAIL_BUILD_VERSION: ${PINTAIL_VERSION:-0.1.9}
       PINTAIL_DATA_DIR: /var/lib/pintail
+      # The stack of each server thread, 64 MiB; the system reserves it and
+      # uses only what a statement needs. With the usual 2 MiB a statement
+      # with a few hundred conditions chained by OR ends the server. See
+      # docs/limitations.md.
+      RUST_MIN_STACK: ${RUST_MIN_STACK:-67108864}
       # Spill defaults under the data directory, so it shares that mount
       # unless PINTAIL_SPILL_DATA below points it elsewhere.
       PINTAIL_SPILL_DIR: /var/lib/pintail/spill

@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-25
+
+The full stable gate ran on it: the release candidate stages, the recovery
+suite, the 20M-row benchmark, TPC-H and acceptance, then freshness and
+acceptance again on the banked tree. Benchmark, TPC-H and acceptance figures
+were measured on 16-vCPU hosts; the harness caps each engine at 8 CPUs and
+8 GB.
+
 The metadata schema stays at version 26 and the segment format at version 8,
 so this release, 0.1.8 and 0.1.8-rc4 open each other's directories. An older
 one started again has its own faults again, and does not ask before it copies
@@ -33,6 +41,11 @@ key.
 
 ### Changed
 
+- `docker-compose.yml` sets `RUST_MIN_STACK` to 64 MiB for the server's
+  threads. A statement with about 200 conditions chained by `OR` ended the
+  server. 3,000 are answered with it if the memory is there; the limitations
+  list what else is affected and what the setting does not help against. A
+  deployment with a compose file of its own has to add the line.
 - Another MySQL server behind the same address no longer replaces the mirror
   unasked. Before a table is emptied, copied, compared or retired, Pintail
   looks whether the source is the server the rows here came from, or one that
