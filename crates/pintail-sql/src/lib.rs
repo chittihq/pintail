@@ -287,13 +287,16 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParseError> {
     refuse_deep_nesting(&tokens)?;
     combine_prefixed_strings(&mut tokens, dialect.1);
     read_bit_literals(&mut tokens);
+    read_qualified_names(&mut tokens);
     interval::rewrite(&mut tokens);
     call_forms::rewrite(&mut tokens)?;
     join_groups::rewrite(&mut tokens);
-    let mut statements = Parser::new(&dialect)
+    let _attempts = Attempts::allow(tokens.len());
+    let parsed = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
-        .parse_statements()
-        .map_err(ParseError::from)?;
+        .parse_statements();
+    Attempts::within()?;
+    let mut statements = parsed.map_err(ParseError::from)?;
     // sqlparser's MySQL dialect parses the right side of DIV with a full
     // `parse_expr`, swallowing every lower-precedence continuation
     // (`a DIV b AND c` becomes `a DIV (b AND c)`). Rebalance those nodes to
@@ -355,6 +358,91 @@ pub(crate) fn count_preparse_work(tokens: usize) {
 #[cfg(test)]
 pub(crate) fn take_preparse_work() -> u64 {
     PREPARSE_WORK.replace(0)
+}
+
+thread_local! {
+    /// The operands the grammar has started to read in the statement being
+    /// parsed, and the most it may.
+    static ATTEMPTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, usize::MAX)) };
+}
+
+/// How often the grammar may start to read an operand of one statement.
+///
+/// Where a word can begin an expression of its own, `CASE` or `CAST(`, the
+/// grammar tries that and reads the word as a name when it fails. Both ways
+/// read what follows, so words inside each other double the work every
+/// time: twenty took seconds, and no time limit applies yet. A statement
+/// that parses comes nowhere near this.
+struct Attempts;
+
+impl Attempts {
+    const PER_TOKEN: usize = 16;
+    const ANY_STATEMENT: usize = 100_000;
+
+    fn allow(tokens: usize) -> Self {
+        let most = tokens
+            .saturating_mul(Self::PER_TOKEN)
+            .saturating_add(Self::ANY_STATEMENT);
+        ATTEMPTS.set((0, most));
+        Self
+    }
+
+    /// Counts one, and whether it is too many.
+    fn exhausted() -> bool {
+        let (taken, most) = ATTEMPTS.get();
+        ATTEMPTS.set((taken.saturating_add(1), most));
+        taken >= most
+    }
+
+    fn within() -> Result<(), ParserError> {
+        let (taken, most) = ATTEMPTS.get();
+        if taken > most {
+            return Err(ParserError::ParserError(
+                "the statement can be read in too many ways: words that begin an expression are \
+                 nested in one another"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Attempts {
+    fn drop(&mut self) {
+        ATTEMPTS.set((0, usize::MAX));
+    }
+}
+
+/// A word after a period is a name, whatever it means elsewhere: `t.case`
+/// is a column. The grammar looks for an expression there first, one that
+/// begins with `CASE`, so the word is made an ordinary one. A function that
+/// is called with its schema keeps its meaning.
+fn read_qualified_names(tokens: &mut [sqlparser::tokenizer::TokenWithSpan]) {
+    use sqlparser::{keywords::Keyword, tokenizer::Token};
+    let mut at = 0;
+    let mut qualified = false;
+    while at < tokens.len() {
+        let mut next = at + 1;
+        match &tokens[at].token {
+            Token::Whitespace(_) => {}
+            Token::Word(_) if qualified => {
+                while matches!(tokens.get(next), Some(token) if matches!(token.token, Token::Whitespace(_)))
+                {
+                    next += 1;
+                }
+                let called =
+                    matches!(tokens.get(next), Some(token) if token.token == Token::LParen);
+                if let Token::Word(word) = &mut tokens[at].token
+                    && !called
+                {
+                    word.keyword = Keyword::NoKeyword;
+                }
+                qualified = false;
+            }
+            token => qualified = *token == Token::Period,
+        }
+        at = next;
+    }
 }
 
 /// `0b0101` is a bit literal, the same value as `b'0101'`. The tokenizer
@@ -616,6 +704,69 @@ mod tests {
     use super::{ParseError, parse_statement, parse_statements};
 
     #[test]
+    fn a_word_after_a_period_is_a_name() {
+        use super::parse_statement;
+        for word in [
+            "case", "interval", "not", "binary", "cast", "convert", "exists", "position", "date",
+            "select", "from", "end", "is", "div", "in",
+        ] {
+            let started = std::time::Instant::now();
+            let names = vec![format!("t.{word}"); 200].join(" + ");
+            let sql = format!("SELECT {names}, t . {word} AS a FROM t WHERE t.{word} IS NOT NULL");
+            let read = parse_statement(&sql).unwrap_or_else(|error| panic!("{word}: {error}"));
+            assert!(
+                read.to_string()
+                    .starts_with(&format!("SELECT t.{word} + t.{word}"))
+            );
+            assert!(
+                started.elapsed().as_secs() < 2,
+                "{word}: {:?}",
+                started.elapsed()
+            );
+        }
+        // After a table's name the words mean what they do.
+        assert!(parse_statement("SELECT t.a IS NULL, t.a DIV 2, t.a IN (1) FROM t").is_ok());
+        assert!(parse_statement("SELECT app.date(1), t.* FROM app.t").is_ok());
+    }
+
+    #[test]
+    fn a_statement_that_can_be_read_in_many_ways_is_refused_soon() {
+        use super::parse_statement;
+        let nested = |word: &str, count: usize| {
+            format!(
+                "SELECT {}1{}",
+                format!("{word}(").repeat(count),
+                ")".repeat(count)
+            )
+        };
+        let open = |word: &str| format!("SELECT {}1", format!("{word}(").repeat(45));
+        for word in [
+            "CASE", "INTERVAL", "CAST", "CONVERT", "POSITION", "OVERLAY", "DATE", "CEIL",
+        ] {
+            for sql in [
+                nested(word, 45),
+                open(word),
+                format!("SELECT {}", vec![word; 45].join(" + ")),
+            ] {
+                let started = std::time::Instant::now();
+                let _ = parse_statement(&sql);
+                assert!(
+                    started.elapsed().as_secs() < 5,
+                    "{:?}: {sql}",
+                    started.elapsed()
+                );
+            }
+        }
+        let error = parse_statement(&nested("CAST", 45)).expect_err("too many ways");
+        assert!(error.to_string().contains("too many ways"), "{error}");
+        // What is read in one way is not counted by its nesting.
+        assert!(parse_statement(&nested("DATE", 8)).is_ok());
+        assert!(parse_statement(&nested("ABS", 40)).is_ok());
+        let long = vec!["CASE WHEN a = 1 THEN INTERVAL(1, 2) ELSE CAST(b AS CHAR) END"; 3_000];
+        assert!(parse_statement(&format!("SELECT {} FROM t", long.join(", "))).is_ok());
+    }
+
+    #[test]
     fn mysql_literals_drop_unknown_escape_prefixes_without_changing_control_bytes() {
         use sqlparser::tokenizer::Token;
         let dialect = super::PintailDialect(
@@ -828,6 +979,10 @@ impl Dialect for PintailDialect {
     ) -> Option<Result<sqlparser::ast::Expr, ParserError>> {
         use sqlparser::ast::{Expr, UnaryOperator};
         use sqlparser::tokenizer::Token;
+        // The one error that is not taken for another way to read it.
+        if Attempts::exhausted() {
+            return Some(Err(ParserError::RecursionLimitExceeded));
+        }
         let op = match parser.peek_token().token {
             Token::Plus => UnaryOperator::Plus,
             Token::Minus => UnaryOperator::Minus,
