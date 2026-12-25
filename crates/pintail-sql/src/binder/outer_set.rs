@@ -127,6 +127,30 @@ fn inner_join(relation: TableFactor, condition: Expr) -> Join {
     }
 }
 
+/// Whether `join` pairs columns by name with one the outer rows carry: a
+/// USING that names it, and any NATURAL join, which takes in whatever the
+/// tables to its left have.
+fn pairs_by_name(join: &Join, relations: &[(String, Vec<BoundColumn>)]) -> bool {
+    let (JoinOperator::Join(constraint)
+    | JoinOperator::Inner(constraint)
+    | JoinOperator::Left(constraint)
+    | JoinOperator::LeftOuter(constraint)) = &join.join_operator
+    else {
+        return true;
+    };
+    match constraint {
+        JoinConstraint::Natural => true,
+        JoinConstraint::Using(names) => names.iter().any(|name| {
+            let name = name.0.last().and_then(|part| part.as_ident());
+            relations
+                .iter()
+                .flat_map(|(_, columns)| columns)
+                .any(|column| name.is_none_or(|name| name.value.eq_ignore_ascii_case(&column.name)))
+        }),
+        JoinConstraint::On(_) | JoinConstraint::None => false,
+    }
+}
+
 impl Binder<'_> {
     /// The set-at-a-time form of `query`, whose per-row binding is `bound`
     /// and whose outer scope is `visible`; the reason there is none when the
@@ -296,6 +320,13 @@ impl Binder<'_> {
         }
         if relations.is_empty() {
             return Err("it names no outer column by its relation");
+        }
+        if source
+            .joins
+            .iter()
+            .any(|join| pairs_by_name(join, &relations))
+        {
+            return Err("it joins by column names the outer rows have too");
         }
 
         let database_id = DatabaseId::new(u64::MAX);

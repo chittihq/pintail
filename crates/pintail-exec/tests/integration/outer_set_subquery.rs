@@ -534,3 +534,27 @@ fn a_subquery_with_nothing_to_join_the_outer_rows_on_stays_per_row() {
         assert_eq!(row[1], expected.to_string(), "parcel {parcel}");
     }
 }
+
+/// An aggregate and a membership over a NATURAL join, too: the outer rows'
+/// columns are not among the ones it pairs.
+#[test]
+fn a_natural_join_does_not_pair_the_outer_rows() {
+    let fixture = fixture(PARCELS);
+    let natural = "scans s NATURAL JOIN (SELECT id AS zone_id, -1 AS weight FROM zones) z \
+                   WHERE s.parcel_id = p.id AND p.weight >= 0";
+    let plain = "scans s INNER JOIN zones z ON z.id = s.zone_id \
+                 WHERE s.parcel_id = p.id AND p.weight >= 0";
+    for item in ["(SELECT COUNT(*) FROM {})", "1 IN (SELECT s.ok FROM {})"] {
+        let sql = |from: &str| {
+            format!(
+                "SELECT p.id, {} FROM parcels p ORDER BY p.id",
+                item.replace("{}", from)
+            )
+        };
+        assert_eq!(
+            run(&fixture, &sql(natural)).0,
+            run(&fixture, &sql(plain)).0,
+            "{item}"
+        );
+    }
+}
