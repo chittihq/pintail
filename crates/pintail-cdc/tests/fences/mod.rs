@@ -3982,3 +3982,44 @@ async fn a_table_passed_over_while_reading_ahead_moves_no_version() {
     let ran = String::from_utf8_lossy(&output.stdout);
     assert!(ran.contains("1 passed"), "{ran}");
 }
+
+impl Mirror {
+    /// Everything that can be merged is, as it is at the end of the cycles
+    /// after a write.
+    fn merge_everything(&self) {
+        for target in self.open().1 {
+            let mut store = target.into_store();
+            store.flush().expect("flush");
+            while store.compact().expect("merge").input_segments() > 0 {}
+        }
+    }
+}
+
+/// The newest change of the tables is a delete, and a merge drops it: no row
+/// is left that says how far the versions went. The first transactions of a
+/// promoted replica, whose numbers begin at one, still go above it, and none
+/// of their rows is taken for one the tables have applied.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_promoted_servers_rows_go_above_a_delete_that_was_merged_away() {
+    let mirror = Mirror::of(
+        "CREATE TABLE line (id INT PRIMARY KEY, v INT); INSERT INTO line VALUES (1,1);\
+         CREATE TABLE kept (id INT PRIMARY KEY, v INT); INSERT INTO kept VALUES (1,1);",
+    )
+    .await;
+    mirror.source("INSERT INTO line VALUES (2,2),(3,3); UPDATE kept SET v = 2;");
+    mirror.cycle().await;
+    mirror.merge_everything();
+    mirror.source("DELETE FROM line WHERE id = 3; DELETE FROM line WHERE id = 2;");
+    mirror.cycle().await;
+    mirror.merge_everything();
+    for number in 1..=3 {
+        mirror.source(&format!(
+            "SET gtid_next = 'e1d2c3b4-a5f6-4789-8abc-0000000009a1:{number}'; \
+             INSERT INTO line VALUES ({number}0,{number}); SET gtid_next = 'AUTOMATIC';"
+        ));
+    }
+    mirror.cycle().await;
+    mirror.assert_exact("line");
+    mirror.assert_exact("kept");
+}

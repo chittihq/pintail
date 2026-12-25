@@ -108,6 +108,52 @@ const promoted = (ctx: Context) => pair(ctx, async (subject, primary, replica) =
   await subject.prove()
 })
 
+/** The last changes are deletes alone, and merged away: no row says any more how far the versions went. */
+async function deletesLast(subject: Subject) {
+  subject.ctx.env.PINTAIL_MEMTABLE_KB = '1'
+  await subject.ctx.restart()
+  for (const from of [8140, 8060]) {
+    await subject.sql(`DELETE FROM a_side WHERE id BETWEEN ${from} AND ${from + 59}`)
+    await exact(subject, `without ${from}`)
+  }
+  await Bun.sleep(15_000)
+}
+/** The first transactions of the promoted replica have low numbers. Their rows are taken all the same. */
+const afterDeletes = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  await deletesLast(subject)
+  await level(primary, replica)
+  const copied = await copies(subject)
+  await promote(replica)
+  await pointAt(subject, replica)
+  const wrong: string[] = []
+  for (let n = 0; n < 4; n++) {
+    await subject.sql(`INSERT INTO a_side VALUES(${8300 + n},${n},'after the deletes')`)
+    wrong.push(...await exact(subject, `write-${n}`, 20_000))
+  }
+  await subject.sql("UPDATE a_side SET body='later' WHERE id IN (3,8300)")
+  wrong.push(...await exact(subject, 'after-a-change', 20_000))
+  const again = await copied()
+  ctx.check('server:rows-after-merged-deletes-are-taken', !wrong.length, wrong.join(' || '))
+  ctx.check('server:a-failover-after-deletes-copies-nothing', !again.length, again.join(', '))
+  await subject.prove()
+})
+/** A mirror an earlier release left with deletes as its last changes goes on from there on the same server. */
+const deletesThenUp = (ctx: Context) => pair(ctx, async subject => {
+  await deletesLast(subject)
+  const copied = await copies(subject)
+  await ctx.upgrade()
+  const wrong = await exact(subject, 'up')
+  await subject.sql(round(2))
+  wrong.push(...await exact(subject, 'written-after'))
+  await ctx.restart()
+  await subject.sql(round(3))
+  wrong.push(...await exact(subject, 'after-a-restart'))
+  const again = await copied()
+  ctx.check('server:an-upgrade-after-deletes-copies-nothing', !again.length, again.join(', '))
+  ctx.check('server:an-upgrade-after-deletes-is-exact', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
 /** What the mirror serves, by a number that every row and change of `round` moves. */
 const served = async (subject: Subject) => JSON.stringify(await subject.replicaRows('SELECT COUNT(*),SUM(seq),MAX(id) FROM a_side'))
 /** Watches a mirror that has to stand still: what it claimed, served and said meanwhile. */
@@ -1684,6 +1730,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-balanced-at-random', area: 'operator', long: true, promise, run: balanced(2, true) },
   { slug: 'server-balanced-three-at-random', area: 'operator', long: true, promise, run: balanced(3, true) },
   { slug: 'server-balanced-small-pool', area: 'operator', long: true, promise, run: balanced(2, false, '?pool_min=1&pool_max=2') },
+  { slug: 'server-failover-after-deletes', area: 'operator', long: true, promise, run: afterDeletes },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
   { slug: 'server-tables-back-after-purges', area: 'operator', promise, run: ctx => backAgain(ctx, 'purges') },
@@ -1691,6 +1738,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-other-by-file', area: 'operator', promise, run: ctx => byPosition(ctx) },
   { slug: 'server-other-mariadb', area: 'operator', long: true, promise, run: ctx => byPosition(ctx, 'mariadb:11.4') },
   ...!process.env.PINTAIL_RECOVERY_EARLIER ? [] : [
+    { slug: 'server-up-after-deletes', area: 'operator' as const, earlier: true, long: true, promise, run: deletesThenUp },
     { slug: 'server-back-and-up', area: 'operator' as const, long: true, promise, run: goneBackAndUp },
     { slug: 'server-back-with-a-mark', area: 'operator' as const, long: true, promise, run: goneBackWithAMark },
     { slug: 'server-back-and-up-polled', area: 'operator' as const, long: true, promise, run: polledBackAndUp },

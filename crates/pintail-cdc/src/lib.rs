@@ -5559,12 +5559,16 @@ fn new_table_matches(table: &str, options: &CdcOptions) -> bool {
     included && !excluded
 }
 
-/// The highest row version `targets` hold. Of the tables the stream follows:
-/// one that was dropped keeps its rows, which no transaction will meet.
+/// The highest row version `targets` have applied. Of the tables the stream
+/// follows: one that was dropped keeps its rows, which no transaction will
+/// meet.
+///
+/// Not the highest one stored: a delete that a merge dropped is stored nowhere,
+/// and a table takes no row at or below its version for a new one.
 fn stored_version_floor<'a>(targets: impl IntoIterator<Item = &'a CdcTarget>) -> u64 {
     targets
         .into_iter()
-        .filter_map(|target| target.store.snapshot().max_row_version())
+        .map(|target| target.store.applied_version())
         .max()
         .unwrap_or(0)
 }
@@ -7227,6 +7231,11 @@ fn resume_floor(
 /// alone. Applied again, those transactions would version above their own
 /// rows, and a table without a key would hold them twice.
 ///
+/// Up to 0.1.9 the floor fell when a merge dropped the newest delete, and the
+/// transactions of a promoted server then versioned at or below what the tables
+/// had applied, which leaves them out. A checkpoint recorded lower than that is
+/// the trace of it, and only another copy brings those rows back.
+///
 /// Rows version by the numbers of their transactions. Where they had to go
 /// higher, the checkpoint recorded how high (`recorded`). `stored` is the
 /// highest version of the tables the stream goes on with.
@@ -7240,13 +7249,18 @@ fn rows_past_the_position(
     let stored = stored.min(position.floor);
     let slot = |version: u64| version >> position.slot_bits;
     let numbered = applied.highest().saturating_add(position.carry);
-    let recorded = recorded
-        .and_then(|floor| floor.parse().ok())
-        .map_or(0, slot);
-    (slot(stored) > numbered.max(recorded)).then(|| {
+    let recorded = recorded.and_then(|floor| floor.parse::<u64>().ok());
+    (slot(stored) > numbered.max(recorded.map_or(0, slot))).then(|| {
+        // The floor of a release that took it from the rows stored alone.
+        let beside = recorded.map_or_else(String::new, |floor| {
+            format!(
+                ". Or an earlier release numbered the transactions of another server from \
+                 {floor} on, below a delete it had applied, and left their rows out"
+            )
+        });
         format!(
-            "the tables hold rows up to version {stored}, past every transaction the position \
-             names: it is older than they are"
+            "the tables have applied changes up to version {stored}, past every transaction the \
+             position names: it is older than they are{beside}"
         )
     })
 }
