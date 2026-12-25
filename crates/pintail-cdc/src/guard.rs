@@ -858,10 +858,13 @@ pub(crate) fn note(
         let now = Known::of(metadata, database_id)?;
         #[cfg(test)]
         tests::meanwhile();
-        if matches!(answer, Answer::Stands(_))
-            && !known.knows(said.name())
-            && now.knows(said.name())
-        {
+        // An answer that goes by what was known of this one then, and is not
+        // known any more or only now, says nothing. The next poll asks again.
+        let judged = match answer {
+            Answer::Stands(_) => now.knows(said.name()) && !known.knows(said.name()),
+            Answer::Passes { .. } => known.knows(said.name()) && !now.knows(said.name()),
+        };
+        if judged {
             return Ok(());
         }
         noted(metadata, database_id, &now, said, answer)
@@ -2013,6 +2016,48 @@ mod tests {
         if let Some(act) = MEANWHILE.take() {
             act();
         }
+    }
+
+    /// A server passes as any host does, and just then an operator takes that
+    /// back. It was not looked at for anything else, and is asked about.
+    #[test]
+    fn a_word_taken_back_beside_a_poll_lets_no_server_in() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("meta.db");
+        let metadata = MetaStore::open(&path).expect("open");
+        let now = "2026-12-25T00:00:00Z";
+        metadata
+            .upsert_database("db-1", "app", b"unused", now)
+            .expect("a database");
+        metadata
+            .update_database_probe("db-1", "{}", "polling", now)
+            .expect("the mode");
+        metadata
+            .upsert_snapshot_table("db-1", "t", None, None)
+            .expect("a table");
+        let ask = |server: &str| {
+            let known = Known::of(&metadata, "db-1").expect("known");
+            let mut now = said(server, "");
+            now.executed = None;
+            let answer = decide(&known, &now, Purpose::Tables, Utc::now());
+            (known, now, answer)
+        };
+        let poll = |server: &str| {
+            let (known, now, answer) = ask(server);
+            note(&metadata, "db-1", &known, &now, &answer).expect("noted");
+            matches!(answer, Answer::Passes { .. })
+        };
+        let (one, two, three) = ("one:3306/7", "two:3306/7", "three:3306/7");
+        assert!(poll(one) && !poll(two));
+        assert!(same_data(&metadata, "db-1", two).expect("stored"));
+        assert!(any_host(&metadata, "db-1", Some(two)).expect("stored"));
+        let (known, said, answer) = ask(three);
+        assert!(matches!(answer, Answer::Passes { .. }));
+        assert!(any_host(&metadata, "db-1", None).expect("taken back"));
+        note(&metadata, "db-1", &known, &said, &answer).expect("noted");
+        let also = metadata.polled_source("db-1").expect("read").also;
+        assert_eq!(also, [two]);
+        assert!(poll(one) && !poll(three), "it is asked about");
     }
 
     /// An operator answers just as a poll stores what follows from the server
