@@ -75,6 +75,18 @@ pub(crate) fn forget(database_id: &str) {
 const ASKED_AGAIN_AFTER: Duration = Duration::from_mins(5);
 const ASKED_AGAIN_AFTER_AT_MOST: Duration = Duration::from_hours(12);
 
+/// A copy of the table has finished: its text was read as the source has it, and
+/// the copy recorded what that is in.
+pub(crate) fn copied(database_id: &str, table: &str) {
+    for ((_, id), known) in known().iter_mut() {
+        if id == database_id
+            && let Known::Asked(tables) | Known::Settled(tables) = known
+        {
+            tables.retain(|name, _| !name.eq_ignore_ascii_case(table));
+        }
+    }
+}
+
 /// What a cycle that has read to the end of the log has left to do.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Due {

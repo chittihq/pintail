@@ -1540,8 +1540,9 @@ async fn a_table_read_in_the_character_set_it_had_is_named_until_it_is_resynced(
     source(&format!(
         "CREATE USER IF NOT EXISTS 'pintail'@'%' IDENTIFIED BY 'pintail';\
          GRANT SELECT, RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'pintail'@'%';\
-         {}{}{}",
+         {}{}{}{}",
         table("past_the_log"),
+        table("past_and_back"),
         table("in_the_log"),
         table("left_alone"),
     ));
@@ -1586,6 +1587,7 @@ async fn a_table_read_in_the_character_set_it_had_is_named_until_it_is_resynced(
     // One conversion the log has, still to be read when the source is asked.
     source(
         "SET sql_log_bin = 0; ALTER TABLE past_the_log CONVERT TO CHARACTER SET utf8mb4;\
+         ALTER TABLE past_and_back CONVERT TO CHARACTER SET utf8mb4;\
          SET sql_log_bin = 1; ALTER TABLE in_the_log CONVERT TO CHARACTER SET utf8mb4;\
          INSERT INTO past_the_log VALUES (2, 'caf\u{e9}', 'a');\
          INSERT INTO in_the_log VALUES (2, 'caf\u{e9}', 'a');\
@@ -1624,12 +1626,21 @@ async fn a_table_read_in_the_character_set_it_had_is_named_until_it_is_resynced(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(named, [(json!("past_the_log"), garbled)]);
+    let past_the_log = (json!("past_the_log"), garbled.clone());
+    assert_eq!(
+        named,
+        [(json!("past_and_back"), garbled), past_the_log.clone()]
+    );
     assert_ne!(text("past_the_log", 2).await, json!("caf\u{e9}"));
     for table in ["in_the_log", "left_alone"] {
         assert_eq!(text(table, 2).await, json!("caf\u{e9}"), "{table}");
     }
 
+    // A copy of a table that is by then as its recorded schema has it records
+    // no other, and puts it right all the same.
+    source("SET sql_log_bin = 0; ALTER TABLE past_and_back CONVERT TO CHARACTER SET latin1;");
+    copy("/tables/past_and_back/resync", None).await;
+    assert_eq!(advice().await, [past_the_log]);
     copy("/tables/past_the_log/resync", None).await;
     assert!(advice().await.is_empty(), "after its resync");
     source("INSERT INTO past_the_log VALUES (3, 'caf\u{e9}', 'a');");

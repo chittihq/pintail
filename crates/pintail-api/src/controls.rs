@@ -649,6 +649,7 @@ fn finish_table_resnapshot(
                 // succeeded without clearing the flag.
                 match metadata.finish_table_resnapshot(database_id, table_name, state_name) {
                     Ok(()) => {
+                        crate::stream_charsets::copied(database_id, table_name);
                         // Only a table that actually left 'needs_resync' has
                         // its dead letters superseded by the recopy. Clearing
                         // before (or despite) a failed transition would lose

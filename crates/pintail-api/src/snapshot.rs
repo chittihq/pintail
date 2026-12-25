@@ -1022,6 +1022,7 @@ async fn run_snapshot_job(
             metadata
                 .finish_table_resnapshot(database_id, name, table_state)
                 .map_err(display)?;
+            crate::stream_charsets::copied(database_id, name);
             metadata
                 .clear_dlq_for_table(database_id, name)
                 .map_err(display)?;
