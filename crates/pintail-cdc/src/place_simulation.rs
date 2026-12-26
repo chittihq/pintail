@@ -995,12 +995,16 @@ impl Simulation {
         if Some(server.history) == self.read_of[server.id] {
             // A log that was started over, and told of its history, looks like
             // that where it has purged more of its own since than was read here,
-            // or where what is in it by now was read here from another server.
-            let own = set(&server.purged).numbered_by(SERVERS[server.id], true);
+            // or where what it numbered itself, and is in it by now, was read
+            // here from another server.
+            let own = |set: &MysqlGtidSet| set.numbered_by(SERVERS[server.id], true);
+            let (purged, applied) = (own(&set(&server.purged)), own(&self.applied()));
             let place = self.placed();
             let anew = place.as_ref().is_none_or(|place| !self.has(place));
-            let elsewhere = place.is_none_or(|place| !place.ahead.is_empty());
-            if !anew || !elsewhere && own.minus(&self.applied()).is_empty() {
+            let elsewhere = place.is_none_or(|place| !place.ahead.is_empty())
+                && !applied.minus(&purged).is_empty();
+            let is_what_it_was = !anew || !elsewhere && purged.minus(&applied).is_empty();
+            if is_what_it_was {
                 self.fail("somebody is asked about a server that is what it was");
             }
         }

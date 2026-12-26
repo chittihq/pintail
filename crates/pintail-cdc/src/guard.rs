@@ -1621,7 +1621,10 @@ pub(crate) async fn judged_by(
         // A server that was restored and made a replica writes what it gets from
         // there to a new log, and that is the history it had.
         let received = server.received().await?;
-        let again = has_given_out_again(&read, &executed, &purged.and(&received));
+        // It gives out its own numbers alone. What others numbered it can have
+        // from any of them, also from one that it does not follow any more.
+        let numbered = read.numbered_by(name, true);
+        let again = has_given_out_again(&numbered, &executed, &purged.and(&received));
         let Some(why) = &certain else {
             // A purge takes the files away a moment before it counts what was in
             // them.
@@ -1744,7 +1747,11 @@ pub(crate) async fn takes_it_back(
     doubted: &DoubtedServer,
 ) -> bool {
     let again = !doubted.for_good && is_as_it_was(server, &doubted.read).await;
-    again || matches!(has_it_put_back(server, known).await, Ok(true))
+    again
+        || matches!(
+            has_it_put_back(server, known, &doubted.server).await,
+            Ok(true)
+        )
 }
 
 /// Whether the log has the places that were `read`.
@@ -1765,12 +1772,17 @@ async fn is_as_it_was(server: &mut impl Tells, read: &[PlaceRead]) -> bool {
     read.iter().any(|place| place.needed)
 }
 
-/// Whether the server says that it had all that was applied here before its
-/// log was begun. That is certain only while the first file is there.
-async fn has_it_put_back(server: &mut impl Tells, known: &Known) -> Result<bool, CdcError> {
+/// Whether the server says that it had all of its own that was applied here
+/// before its log was begun. That is certain only while the first file is there.
+async fn has_it_put_back(
+    server: &mut impl Tells,
+    known: &Known,
+    name: &str,
+) -> Result<bool, CdcError> {
     let Some(applied) = known.applied() else {
         return Ok(false);
     };
+    let applied = applied.numbered_by(name, true);
     let purged = server.purged().await?.and(&server.received().await?);
     Ok(applied.minus(&purged).is_empty() && has_its_first_file(&server.files().await?))
 }
