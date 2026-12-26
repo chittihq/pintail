@@ -566,6 +566,59 @@ fn query(dice: &mut Dice, depth: usize) -> String {
     }
 }
 
+/// Steps that each read the one before twice take little to plan, few rows and several times their plan for the operators.
+#[test]
+fn operators_are_counted_as_they_are_built() {
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine().with_memory_limit(256 * MB);
+        // As the generator below made it, seed 37001078.
+        let sql = "WITH w0 AS (WITH w0 AS (((SELECT t.id FROM b t) UNION ALL (SELECT t.id FROM b \
+             t)) UNION ALL (SELECT t.id FROM a t LEFT JOIN a u ON u.id = t.id AND NULL) \
+             UNION ALL (SELECT t.id FROM a t GROUP BY t.id, t.id + 0 WITH ROLLUP)), w1 AS \
+             (SELECT x.id FROM w0 x RIGHT JOIN w0 y ON x.id = y.id) SELECT id FROM w1), w1 \
+             AS (SELECT x.id FROM w0 x JOIN w0 y ON x.id = y.id), w2 AS (SELECT x.id FROM \
+             w1 x JOIN w1 y ON x.id = y.id), w3 AS (SELECT x.id FROM w2 x JOIN w2 y ON x.id \
+             = y.id), w4 AS (SELECT x.id FROM w3 x RIGHT JOIN w3 y ON x.id = y.id), w5 AS \
+             (SELECT x.id FROM w4 x JOIN w4 y ON x.id = y.id), w6 AS (SELECT x.id FROM w5 x \
+             RIGHT JOIN w5 y ON x.id = y.id), w7 AS (SELECT x.id FROM w6 x LEFT JOIN w6 y \
+             ON x.id = y.id), w8 AS (SELECT x.id FROM w7 x LEFT JOIN w7 y ON x.id = y.id), \
+             w9 AS (SELECT x.id FROM w8 x RIGHT JOIN w8 y ON x.id = y.id), w10 AS (SELECT \
+             x.id FROM w9 x RIGHT JOIN w9 y ON x.id = y.id), w11 AS (SELECT x.id FROM w10 x \
+             LEFT JOIN w10 y ON x.id = y.id), w12 AS (SELECT x.id FROM w11 x LEFT JOIN w11 \
+             y ON x.id = y.id) SELECT id FROM w12";
+        let before = peak();
+        let ended = answer(&engine, sql);
+        let text = ended.expect_err("more than the limit").to_string();
+        assert!(text.contains("planning the statement took"), "{text}");
+        assert_eq!(pintail_exec::shared_memory_budget().used(), 0);
+        if let (Some(before), Some(after)) = (before, peak()) {
+            println!("{before} MB before, {after} MB after");
+            assert!(after - before < 900, "{before} MB before, {after} MB after");
+        }
+    });
+}
+
+/// Each round of a recursion builds its operators anew and drops the last
+/// round's: they are not added up.
+#[test]
+fn the_rounds_of_a_recursion_do_not_add_up() {
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine().with_memory_limit(32 * MB);
+        let joined = (0..12).fold(String::new(), |mut text, index| {
+            write!(text, " JOIN a j{index} ON j{index}.id = 1").expect("text");
+            text
+        });
+        let sql = format!(
+            "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL \
+             SELECT r.n + 1 FROM r{joined} WHERE r.n < 900) SELECT COUNT(*) FROM r"
+        );
+        let ended = answer(&engine, &sql);
+        assert!(ended.is_ok(), "{ended:?}");
+    });
+}
+
 /// Any construct inside any other. Many of them are no valid statement;
 /// they end as well.
 #[test]

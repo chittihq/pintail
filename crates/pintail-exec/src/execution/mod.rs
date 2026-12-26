@@ -2833,6 +2833,8 @@ pub struct MemoryTracker {
     given_up: std::sync::Arc<std::sync::Mutex<Vec<PhysicalPlan>>>,
     /// What the statement's dependent subqueries did, for its profile.
     subqueries: std::sync::Arc<SubqueryLog>,
+    /// What the operators built under this tracker hold before they read.
+    operators: std::sync::Arc<crate::planning::Operators>,
 }
 
 /// What a statement's dependent subqueries did: each event with what it
@@ -2903,6 +2905,7 @@ impl Clone for MemoryTracker {
             kept: std::sync::atomic::AtomicUsize::new(0),
             given_up: std::sync::Arc::clone(&self.given_up),
             subqueries: std::sync::Arc::clone(&self.subqueries),
+            operators: std::sync::Arc::clone(&self.operators),
         }
     }
 }
@@ -2942,6 +2945,11 @@ impl PartialEq for MemoryTracker {
 impl Eq for MemoryTracker {}
 
 impl MemoryTracker {
+    /// Charges the statement for `size` bytes of an operator it builds.
+    fn built(&self, size: usize) -> Result<(), ExecError> {
+        self.operators.built(size)
+    }
+
     /// Constructs a tracker with a hard byte limit.
     #[must_use]
     pub fn new(limit: usize) -> Self {
@@ -2963,6 +2971,10 @@ impl MemoryTracker {
         Self {
             limit,
             deadline,
+            operators: std::sync::Arc::new(crate::planning::Operators::new(
+                limit,
+                Some(cancellation.clone()),
+            )),
             cancellation: Some(cancellation),
             used: std::sync::atomic::AtomicUsize::new(0),
             peak: std::sync::atomic::AtomicUsize::new(0),
@@ -2994,6 +3006,7 @@ impl MemoryTracker {
             kept: std::sync::atomic::AtomicUsize::new(0),
             given_up: std::sync::Arc::clone(&self.given_up),
             subqueries: std::sync::Arc::clone(&self.subqueries),
+            operators: std::sync::Arc::clone(&self.operators),
         }
     }
 
@@ -3017,6 +3030,7 @@ impl MemoryTracker {
             kept: std::sync::atomic::AtomicUsize::new(0),
             given_up: std::sync::Arc::clone(&self.given_up),
             subqueries: std::sync::Arc::clone(&self.subqueries),
+            operators: std::sync::Arc::clone(&self.operators),
         }
     }
 
@@ -7456,13 +7470,21 @@ fn build_join_over(
     })
 }
 
-/// Runs `construct`, and under a profile records it as the node `label` names
-/// and wraps what it built for its pulls to be recorded there too.
+/// Counts the operator `construct` builds, runs it, and under a profile
+/// records it as the node `label` names and wraps what it built for its pulls
+/// to be recorded there too.
 fn build_recorded(
     memory: &MemoryTracker,
     label: Option<String>,
     construct: impl FnOnce() -> Result<(PullOperator, Vec<BoundColumn>), ExecError>,
 ) -> Result<(PullOperator, Vec<BoundColumn>), ExecError> {
+    // Its own box and its place in its parent.
+    let mut size = 2 * size_of::<PullOperator>();
+    if memory.profile.is_some() {
+        // The recorder's box, and the record in a list that doubles.
+        size += size_of::<PullOperator>() + 2 * size_of::<OperatorProfile>();
+    }
+    memory.built(size)?;
     let (Some(sink), Some(label)) = (memory.profile.as_ref(), label) else {
         return construct();
     };
@@ -7682,6 +7704,7 @@ fn build_node_scan(
         Some(runs) => runs,
         None => provider.open_scan(&scan, memory.remaining())?,
     };
+    memory.built(size_of_val(stream.as_ref()))?;
     let charged = stream.retained_bytes();
     memory.reserve(charged)?;
     // The scan's own evaluation stands in for these Filters only
@@ -8137,13 +8160,19 @@ fn build_node_hash_aggregate(
     };
     // Counts over a join on an inequality are taken from how many
     // rows each left row pairs with; the join is not run.
+    let before = memory.operators.held();
     let (input, columns) =
         match counted_join::plan(&input, &group_by, &aggregates, provider, memory, collation)? {
             Ok(counted) => {
                 aggregates = counted.aggregates;
                 (counted.input, counted.columns)
             }
-            Err(None) => build_operator(*input, provider, memory, collation)?,
+            Err(None) => {
+                // What it built to look at is gone.
+                memory.operators.back_to(before);
+                build_operator(*input, provider, memory, collation)?
+            }
+            // The sides it built go on in the join, and stay counted.
             Err(Some(sides)) => build_join_over(*input, sides, provider, memory, collation)?,
         };
     let (input, columns) = precompute_dependent_aggregate_arguments(
@@ -8392,6 +8421,7 @@ fn build_node_recursive(
             column_types: &column_types,
             delta: &delta,
         };
+        let before = memory.operators.held();
         let (mut member_op, _) = build_operator((*member).clone(), &overlay, memory, collation)?;
         delta = drain_recursive_rows(
             &mut member_op,
@@ -8401,6 +8431,8 @@ fn build_node_recursive(
             memory,
             collation,
         )?;
+        drop(member_op);
+        memory.operators.back_to(before);
     }
     if let (Some(limit), Some(wanted)) = (limit, wanted) {
         rows.truncate(wanted);

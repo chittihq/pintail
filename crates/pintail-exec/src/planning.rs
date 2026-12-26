@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
 
 use pintail_sql::planning::{Gate, Reason, Taken, within};
 
@@ -85,8 +86,9 @@ impl PlanHeld {
         bytes(self.bytes)
     }
 
-    /// Charges a plan that is about to run for its operators as well, which
-    /// hold about as much as the plan they are made of.
+    /// Charges a plan that is about to run for what its operators copy out of
+    /// it, expressions and columns, which is about as much as the plan. The
+    /// operators themselves are counted as they are built.
     ///
     /// # Errors
     ///
@@ -94,6 +96,65 @@ impl PlanHeld {
     pub fn with_operators(mut self) -> Result<Self, ExecError> {
         self.charged.cover(self.bytes.saturating_mul(2))?;
         Ok(self)
+    }
+}
+
+/// What the operators of one execution hold before they read a row, charged
+/// as they are built. A join of few rows takes little for its rows and
+/// several times its plan for its operators, so the plan's size does not
+/// tell it.
+#[derive(Debug)]
+pub(crate) struct Operators {
+    /// What they may hold: the statement's limit, whatever is left of it
+    /// for the rows a worker reads.
+    most: u64,
+    state: Mutex<(u64, Charged)>,
+}
+
+impl Operators {
+    pub(crate) fn new(memory_limit: usize, statement: Option<ExecutionCancellation>) -> Self {
+        Self {
+            most: u64::try_from(memory_limit).unwrap_or(u64::MAX).max(LEAST),
+            state: Mutex::new((
+                0,
+                Charged {
+                    bytes: 0,
+                    statement,
+                },
+            )),
+        }
+    }
+
+    /// Counts `size` bytes more.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecError::MemoryLimitExceeded`], or what the shared budget says.
+    pub(crate) fn built(&self, size: usize) -> Result<(), ExecError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (held, charged) = &mut *state;
+        *held = held.saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
+        if *held > self.most {
+            return Err(ExecError::MemoryLimitExceeded {
+                used: bytes(*held),
+                requested: 0,
+                limit: bytes(self.most),
+                scope: MemoryScope::Planning,
+            });
+        }
+        charged.cover(*held)
+    }
+
+    /// The bytes counted so far.
+    pub(crate) fn held(&self) -> u64 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// Counts what was built since `held` no longer: it is gone.
+    pub(crate) fn back_to(&self, held: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = held;
+        state.1.settle(held);
     }
 }
 
