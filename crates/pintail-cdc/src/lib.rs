@@ -784,6 +784,8 @@ async fn run_cdc_inner(
     let mut stream_called: Option<String>;
     let mut server_names;
     let mut reconnecting_since: Option<std::time::Instant> = None;
+    // A catch-up that ends with the log reads a file once more for a gap.
+    let mut reads_again = false;
     let mut resnapshot_attempted = false;
     let mut handed_over = ChangedNames::default();
     let resnapshot_context = AutoResnapshotContext {
@@ -1138,16 +1140,13 @@ async fn run_cdc_inner(
                     observed.end =
                         source_log_end(pool, database_id, options.stream_stall, &position).await;
                     let read_to = logged_position.max(position.pos);
-                    let end = observed.end.as_ref();
-                    if end.is_some_and(|end| end.shows_a_gap(&position, read_to)) {
-                        pintail_log::log_warn!(
-                            "cdc db={database_id} the source has executed transactions that are \
-                             neither here nor in its log after the place: the next look reads its \
-                             file from the beginning"
-                        );
-                        position.whole = false;
-                        follow_the_log(&mut metadata, database_id, &position, &mut durable)?;
-                    }
+                    note_a_gap(
+                        (&mut metadata, database_id),
+                        observed.end.as_ref(),
+                        &mut position,
+                        read_to,
+                        &mut durable,
+                    )?;
                 }
                 pintail_log::log_debug!(
                     "cdc cycle done db={database_id} events={events_read} commits={commits} \
@@ -1543,7 +1542,8 @@ async fn run_cdc_inner(
                                     .await
                         {
                             observed.end = Some(end.clone());
-                            if owed(&end) {
+                            // What is missing before the place does not come.
+                            if owed(&end) && !end.shows_a_gap(&position, read_to) {
                                 FOLLOWS_EXTENDED.fetch_add(1, Ordering::Relaxed);
                                 pintail_log::log_debug!(
                                     "cdc db={database_id} window closed at {}:{read_to} with \
@@ -1593,6 +1593,13 @@ async fn run_cdc_inner(
                 let Some(next) = arrived else {
                     phases.read += waiting.elapsed();
                     come_to_rest!();
+                    note_a_gap(
+                        (&mut metadata, database_id),
+                        observed.end.as_ref(),
+                        &mut position,
+                        read_to,
+                        &mut durable,
+                    )?;
                     close_stream(stream, database_id, options.stream_stall).await?;
                     close_source(source, options.stream_stall).await;
                     pintail_log::log_debug!(
@@ -2330,6 +2337,17 @@ async fn run_cdc_inner(
             return Err(CdcError::Decode(
                 "binlog stream ended inside a source transaction".to_owned(),
             ));
+        }
+        // One that began at a place says nothing of what is before it.
+        if at_the_place && !reads_again {
+            let end = source_log_end(pool, database_id, options.stream_stall, &position).await;
+            let read_to = logged_position.max(position.pos);
+            let place = (&mut metadata, database_id);
+            if note_a_gap(place, end.as_ref(), &mut position, read_to, &mut durable)? {
+                reads_again = true;
+                pending = PendingTransaction::default();
+                continue;
+            }
         }
         // The one line that separates "the stream delivered nothing" from
         // "the stream delivered events this cycle declined to act on" - the
@@ -7552,6 +7570,32 @@ impl SourceLogEnd {
             && read_to >= self.pos
             && position.is_in_the_file_of(position.place_at(&self.file, read_to).as_ref())
     }
+}
+
+/// At the `end` of a look at the log: a place that turns out to have something
+/// missing before it is noted as that, and the next look reads its file from
+/// the beginning. Says whether that is so.
+///
+/// A log that was started over can have another file of that name, begun within
+/// the same second. It opens at the old offset, and what stands before that is
+/// passed over.
+fn note_a_gap(
+    (metadata, database_id): (&mut MetaStore, &str),
+    end: Option<&SourceLogEnd>,
+    position: &mut StreamPosition,
+    read_to: u64,
+    durable: &mut DurablePoint,
+) -> Result<bool, CdcError> {
+    if !position.whole || !end.is_some_and(|end| end.shows_a_gap(position, read_to)) {
+        return Ok(false);
+    }
+    pintail_log::log_warn!(
+        "cdc db={database_id} the source has executed transactions that are neither here nor in \
+         its log after the place: the next look reads its file from the beginning"
+    );
+    position.whole = false;
+    follow_the_log(metadata, database_id, position, durable)?;
+    Ok(true)
 }
 
 /// What a running catch-up has seen of its source, for [`StreamOutcome`].

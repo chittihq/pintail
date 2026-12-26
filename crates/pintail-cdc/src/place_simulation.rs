@@ -32,11 +32,12 @@ use pintail_meta::{LogPlace, MetaStore, SnapshotCheckpointRecord, SourceMark};
 use pintail_probe::SourceFlavor;
 
 use crate::{
-    ApplyBatch, CdcError, DurablePoint, StreamPosition, Until, checkpoint_settings, follow_the_log,
+    ApplyBatch, CdcError, DurablePoint, SourceLogEnd, StreamPosition, Until, checkpoint_settings,
+    follow_the_log,
     gtid::MysqlGtidSet,
     guard::{self, Known, Opened, Tells},
     lineage::{self, LogHead},
-    pay_what_is_owed,
+    note_a_gap, pay_what_is_owed,
     place::{self, Before, Open, Stand},
 };
 
@@ -1509,6 +1510,7 @@ impl Simulation {
     }
 
     /// Reads the log from `from` in the file `first`.
+    #[allow(clippy::too_many_lines)] // one look, in the order of its steps
     fn read(
         &mut self,
         position: &mut StreamPosition,
@@ -1586,15 +1588,28 @@ impl Simulation {
                 self.or_rest(position, &mut durable, &files)?;
             }
         }
-        let applied = position.gtid_set.as_ref().expect("by name");
-        let has_a_gap = !self.server().committed().minus(applied).is_empty();
-        if has_a_gap {
-            // As a stream that was read to the end it asks for. The next look
-            // reads the file from its beginning.
-            self.tell(|| "the server has more than its log says after the place".to_owned());
-            position.whole = false;
-        }
         self.rest(position, &mut durable, &files);
+        // As a stream that was read to the end it asks for.
+        let end = SourceLogEnd {
+            file: self.server().last().name(),
+            pos: self.server().last().end(),
+            gtid_set: Some(self.server().committed()),
+            clock_offset_ms: None,
+            diverged: false,
+        };
+        let read_to = position.pos.max(end.pos);
+        let place = (&mut self.metadata, DATABASE);
+        let has_a_gap = note_a_gap(place, Some(&end), position, read_to, &mut durable)
+            .expect("the end of a look");
+        if has_a_gap {
+            self.tell(|| "the server has more than its log says after the place".to_owned());
+            self.note_the_place(position, &files);
+        } else if !end.gtid_set.as_ref().is_some_and(|held| {
+            let applied = position.gtid_set.as_ref().expect("by name");
+            held.minus(applied).is_empty()
+        }) {
+            self.fail("read to the end, and something is missing without a word");
+        }
         self.stands_on = Some(id);
         if let Some(read) = &mut self.read_of[id] {
             *read = self.taken;

@@ -1710,6 +1710,11 @@ async fn a_truncate_the_copy_was_made_after_does_not_empty_it() {
              INSERT INTO busy VALUES ({0});",
             from + 500
         ));
+        if round == 3 {
+            // Both logs were started over by now, and a fast host does that
+            // within one second.
+            mirror.takes_the_file_for_its_own();
+        }
         mirror.cycle().await;
         for table in ["keyed", "keyless", "busy"] {
             mirror.assert_exact(table);
@@ -5111,6 +5116,87 @@ async fn a_table_without_its_copy_does_not_keep_a_debt_open() {
     }
     assert!(mirror.flagged("bag"), "it was copied all the same");
     assert!(copies.len() <= 2, "copied in a circle: {copies:?}");
+}
+
+impl Mirror {
+    /// The file the mirror stands in is taken for the one of that name that the
+    /// source has now, as where both began within one second.
+    fn takes_the_file_for_its_own(&self) {
+        let metadata = self.metadata();
+        let place = metadata.log_place(DATABASE_ID).expect("read");
+        let mut place = place.expect("a place");
+        let (_, number) = place.file.rsplit_once('.').expect("a number");
+        let heads = heads_of(self, &[number.parse().expect("a number")]);
+        let number_after = |key: &str| {
+            let (_, rest) = heads.split_once(key).expect(key);
+            let digits = rest.chars().take_while(char::is_ascii_digit);
+            digits.collect::<String>().parse::<u32>().expect("a number")
+        };
+        place.begun = (number_after("\"begun\":"), number_after("\"server\":"));
+        for (mark, value) in [
+            (pintail_meta::SourceMark::Place, place.encoded()),
+            (pintail_meta::SourceMark::LogHeads, heads),
+        ] {
+            metadata
+                .set_source_mark(mark, DATABASE_ID, Some(&value))
+                .expect("a mark");
+        }
+    }
+}
+
+/// A log is started over, with its history put back, within the second in which
+/// the file before it began, and under the same name. It opens at the old
+/// offset, and what stands before that would be missing without a word.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_log_started_over_within_the_second_is_read_from_its_beginning() {
+    for followed in [false, true] {
+        let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        // Both begin with the history before them, so their offsets are alike.
+        let start_over = || {
+            let applied = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\n', '');");
+            mirror.source(&format!(
+                "RESET BINARY LOGS AND GTIDS TO 7; SET GLOBAL gtid_purged = '{}';",
+                applied.trim()
+            ));
+        };
+        start_over();
+        mirror.copy_everything_again().await;
+        mirror.write(1..3);
+        mirror.cycle().await;
+        start_over();
+        mirror.write(10..60);
+        mirror.takes_the_file_for_its_own();
+        if followed {
+            let (report, targets) = mirror.open();
+            let result = Box::pin(run_cdc(
+                &mirror.pool,
+                &mirror.metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                CdcOptions {
+                    blocking: false,
+                    follow: Some(std::time::Duration::from_secs(1)),
+                    ..CdcOptions::default()
+                },
+            ))
+            .await
+            .expect("a followed cycle");
+            assert!(!result.recopied);
+            assert!(
+                matches!(
+                    result.stream.watermark,
+                    pintail_cdc::Watermark::Behind { .. }
+                ),
+                "{:?}",
+                result.stream.watermark
+            );
+        }
+        assert_eq!(mirror.looks().await, (false, false), "followed: {followed}");
+        mirror.assert_exact("line");
+        assert_eq!(mirror.mirrored("line").len(), 52);
+    }
 }
 
 /// The server cannot open the file the mirror stands in. It is an ordinary
