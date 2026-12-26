@@ -1612,6 +1612,9 @@ but may be wrong.
   projections; wrapped in another expression they fall back to
   MYSQL_TYPE_VAR_STRING, because the wrapper's shape owns the result.
 
+- `BETWEEN` of a text with one bound that is text and one that is a number
+  compares otherwise than MySQL: `'a' BETWEEN '2' AND 1` is 1 where MySQL
+  answers 0.
 - `BETWEEN` whose bounds are JSON values compares by the JSON ladder, as
   `=` and `<` do. MySQL answers it another way: `j BETWEEN k AND k` is 0
   there for a `1` between two `1.0`, where `j = k` is 1.
