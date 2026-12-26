@@ -38,8 +38,12 @@ code that cannot ask for more.
 
 Every thread that runs statements therefore has a stack of 128 MiB (owner
 decision, 2026-12-25), which the largest statement the limits let through does
-not fill. The limits are on what makes a tree deep. Chains of `AND` and `OR`
-are balanced instead, so their length does not count.
+not fill. The limits are on what makes a tree deep: operators and queries as
+they are written, and the levels of the plan, which are worked out from the
+bound query itself whenever it becomes the input of another. A test takes each
+way in which one query comes to stand inside another to just below the limit,
+on such a stack. Chains of `AND` and `OR` are balanced instead, and so is every
+condition that is built from a list, so their length does not count.
 
 ### SQLite is control-plane storage only
 

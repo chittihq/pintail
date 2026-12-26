@@ -382,6 +382,7 @@ impl LogicalPlanner {
             recursive,
             outer_set: _,
             outer_set_refusal: _,
+            levels: _,
         } = query;
 
         // Sorting a joined result materializes projected decimal values in

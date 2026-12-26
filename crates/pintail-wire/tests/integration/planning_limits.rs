@@ -61,7 +61,7 @@ fn unseen(sql: &str) -> String {
 fn on_a_large_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
-            .stack_size(256 * MB)
+            .stack_size(pintail_exec::STATEMENT_STACK_BYTES)
             .spawn_scoped(scope, work)
             .expect("thread")
             .join()
@@ -616,6 +616,36 @@ fn the_rounds_of_a_recursion_do_not_add_up() {
         );
         let ended = answer(&engine, &sql);
         assert!(ended.is_ok(), "{ended:?}");
+    });
+}
+
+/// A statement is as deep as it is, however often it is asked and whatever
+/// its thread was asked before.
+#[test]
+fn no_statement_grows_with_the_ones_before_it() {
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine();
+        let deep = format!(
+            "WITH c0 AS (SELECT 1 AS a){} SELECT a FROM c2000",
+            repeat(2_000, "", |step| format!(
+                ", c{} AS (SELECT a FROM c{step})",
+                step + 1
+            ))
+        );
+        for sql in ORDINARY {
+            let expected = answer(&engine, sql).expect(sql);
+            for time in 0..1_100 {
+                let again = answer(&engine, &unseen(sql));
+                assert_eq!(again.as_ref().ok(), Some(&expected), "{time}: {sql}");
+            }
+            let refused = answer(&engine, &unseen(&deep)).expect_err("too deep");
+            assert!(
+                refused.to_string().contains("nested too deeply"),
+                "{refused}"
+            );
+            assert_eq!(answer(&engine, &unseen(sql)).expect(sql), expected, "{sql}");
+        }
     });
 }
 

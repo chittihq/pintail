@@ -200,7 +200,81 @@ fn statement(case: &str) -> String {
             "SELECT MAX(CASE {} ELSE 5 END) FROM parts",
             chain(20_000, " ", |id| format!("WHEN id = {} THEN 1", id + 10))
         ),
+        other if other.starts_with("most_deep_") => deep_plan(other),
         "between" => format!("SELECT 1 {}", "BETWEEN 0 AND 1 ".repeat(100_000)),
+        other => panic!("no case {other}"),
+    }
+}
+
+/// `most_deep_<way>_<steps>`: the ways in which a query comes to stand inside
+/// another, repeated.
+fn deep_plan(case: &str) -> String {
+    let steps = |first: &str, count: usize, step: &dyn Fn(usize) -> String| {
+        (0..count).fold(first.to_owned(), |mut text, id| {
+            text.push_str(", ");
+            text.push_str(&step(id));
+            text
+        })
+    };
+    let (way, count) = case
+        .strip_prefix("most_deep_")
+        .and_then(|case| case.rsplit_once('_'))
+        .expect("a way and its steps");
+    let count = count.parse::<usize>().expect("steps");
+    match way {
+        // Every other UNION puts all before it into a derived table.
+        "union" => "SELECT 1 AS a".to_owned() + &" UNION SELECT 1 UNION ALL SELECT 1".repeat(count),
+        // The subquery is bound alone first, which fails.
+        "exists" => format!(
+            "WITH {} SELECT COUNT(*) FROM c{count}",
+            steps("c0 AS (SELECT id FROM parts)", count, &|id| format!(
+                "c{} AS (SELECT x.id FROM c{id} x WHERE EXISTS \
+                 (SELECT 1 FROM parts WHERE parts.id = x.id))",
+                id + 1
+            ))
+        ),
+        "recursive" => format!(
+            "WITH RECURSIVE {} SELECT COUNT(*) FROM r{count}",
+            steps(
+                "r0 (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r0 WHERE n < 1)",
+                count,
+                &|id| {
+                    let next = id + 1;
+                    format!(
+                        "r{next} (n) AS (SELECT n FROM r{id} UNION ALL \
+                         SELECT n + 1 FROM r{next} WHERE n < 1)"
+                    )
+                }
+            )
+        ),
+        // The joins are those of the second branch.
+        "branch" => format!(
+            "WITH {} SELECT COUNT(*) FROM c{count}",
+            steps("c0 AS (SELECT 1 AS id)", count, &|id| format!(
+                "c{} AS (SELECT 1 AS id FROM parts WHERE id < 0 UNION ALL \
+                 SELECT x.id FROM c{id} x{})",
+                id + 1,
+                chain(20, "", |join| format!(
+                    " LEFT JOIN parts j{join} ON j{join}.id = x.id"
+                ))
+            ))
+        ),
+        "except" => format!(
+            "WITH {} SELECT COUNT(*) FROM c{count}",
+            steps("c0 AS (SELECT 1 AS id)", count, &|id| format!(
+                "c{} AS (SELECT id FROM c{id}{})",
+                id + 1,
+                " EXCEPT SELECT 0".repeat(100)
+            ))
+        ),
+        "sum" => format!(
+            "WITH {} SELECT MAX(id) FROM c{count}",
+            steps("c0 AS (SELECT 1 AS id)", count, &|id| format!(
+                "c{} AS (SELECT id{} AS id FROM c{id})",
+                id + 1,
+                " + 1".repeat(100)
+            ))
+        ),
         other => panic!("no case {other}"),
     }
 }
@@ -356,5 +430,96 @@ fn many_conditions_keep_the_order_they_are_written_in() {
             others(count)
         );
         assert!(run(&sql).is_err(), "{count}");
+    }
+}
+
+/// Just below the limit a statement answers on the stack a server has, and
+/// above it, by little or by much, it is refused.
+fn is_held_to_the_limit(way: &str, below: usize, above: [usize; 2]) {
+    let answer = in_a_process(&format!("most_deep_{way}_{below}"));
+    assert!(answer.starts_with("Ok("), "{way} {below}: {answer}");
+    for steps in above {
+        let answer = in_a_process(&format!("most_deep_{way}_{steps}"));
+        assert!(
+            answer.contains("nested too deeply"),
+            "{way} {steps}: {answer}"
+        );
+    }
+}
+
+#[test]
+fn unions_that_wrap_what_is_before_them_are_counted() {
+    is_held_to_the_limit("union", 1000, [1100, 9999]);
+}
+
+#[test]
+fn a_subquery_that_does_not_bind_alone_loses_no_levels() {
+    is_held_to_the_limit("exists", 500, [1100, 10000]);
+}
+
+#[test]
+fn recursive_table_expressions_that_read_one_another_are_counted() {
+    is_held_to_the_limit("recursive", 1000, [1100, 10000]);
+}
+
+#[test]
+fn joins_of_a_later_branch_are_counted() {
+    is_held_to_the_limit("branch", 46, [50, 900]);
+}
+
+#[test]
+fn chains_of_except_inside_one_another_are_counted() {
+    is_held_to_the_limit("except", 38, [42, 400]);
+}
+
+#[test]
+fn an_expression_that_grows_from_step_to_step_ends_in_order() {
+    let answer = in_a_process("most_deep_sum_1000");
+    assert!(answer.starts_with("Ok("), "{answer}");
+}
+
+fn binds(sql: &str) -> Result<(), String> {
+    let (database, table) = (DatabaseId::new(1), TableId::new(1));
+    let entry = TableEntry::new(table, "parts", schema(), TableStatistics::with_row_count(8))
+        .expect("entry");
+    let catalog =
+        CatalogSnapshot::new([DatabaseEntry::new(database, "app", [entry]).expect("database")])
+            .expect("catalog");
+    let statement = parse_statement(sql).map_err(|error| error.to_string())?;
+    Binder::new(&catalog, Some("app"))
+        .bind(&statement)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+const NOT_DEEP: &[&str] = &[
+    "WITH RECURSIVE d (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM d WHERE n < 30) SELECT n FROM d",
+    "SELECT id FROM parts UNION SELECT zone FROM parts UNION ALL SELECT 1",
+];
+
+/// A statement is as deep as it is, however often it is asked.
+#[test]
+fn a_statement_is_no_deeper_for_being_asked_again() {
+    for sql in NOT_DEEP {
+        for time in 1..=1_100 {
+            assert_eq!(binds(sql), Ok(()), "the {time}th time: {sql}");
+        }
+    }
+}
+
+/// And whatever its thread bound before it.
+#[test]
+fn a_statement_is_no_deeper_after_a_deep_one() {
+    for sql in NOT_DEEP {
+        std::thread::Builder::new()
+            .stack_size(pintail_exec::STATEMENT_STACK_BYTES)
+            .spawn(move || {
+                let refused = binds(&statement("tables"));
+                assert!(refused.is_err_and(|error| error.contains("nested too deeply")));
+                assert_eq!(binds(sql), Ok(()), "{sql}");
+            })
+            .expect("thread")
+            .join()
+            .expect("no panic");
     }
 }

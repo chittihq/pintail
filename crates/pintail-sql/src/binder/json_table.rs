@@ -391,5 +391,6 @@ fn placeholder_query(columns: &[BoundColumn]) -> BoundQuery {
         recursive: None,
         outer_set: None,
         outer_set_refusal: None,
+        levels: 0,
     }
 }

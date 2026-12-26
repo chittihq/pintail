@@ -405,6 +405,7 @@ fn rewrite(
         recursive: None,
         outer_set: None,
         outer_set_refusal: None,
+        levels: 0,
     };
     let mut derived = derive(
         target.table_name.clone(),

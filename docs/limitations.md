@@ -23,8 +23,13 @@ stays readable as a list of things to fix.
   that runs statements, up to about 40 GB with 256 connections. It uses only
   what a statement needs. On a host that does not allow memory to be promised
   beyond what there is, it does not start, and says so.
-- Common table expressions that read one another in a chain are limited to
-  about 1,000 steps, not to MySQL's 62, and to fewer where each step joins.
+- The plan of a statement may have 1,024 levels. A query inside another is
+  one, whether it is there as a table expression, a derived table, a subquery
+  or the first part of a `UNION` that goes on with the other of `DISTINCT` and
+  `ALL`. So is each join beside it, and four `EXCEPT` or `INTERSECT` of a
+  chain are one together. Beyond that it is refused with error 1064: common
+  table expressions that read one another end at about 1,000 steps, and at
+  fewer where each step joins.
 - A table expression is planned again for every reader, and an operand for
   every comparison made of it, so a statement that nests them can need more
   memory to be planned than its limit allows. It is then refused with error

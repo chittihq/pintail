@@ -73,9 +73,6 @@ struct SharedInput {
     query: Arc<BoundQuery>,
     /// The columns that hand on the instant a TIMESTAMP stores.
     instants: Vec<bool>,
-    /// How deep its plan is. A table that reads it through its name is not
-    /// bound inside it.
-    levels: usize,
 }
 
 impl SharedInput {
@@ -112,10 +109,10 @@ impl SharedInput {
                 }
             }
         }
+        input.levels = input.plan_levels();
         Self {
             query: Arc::new(input),
             instants,
-            levels: crate::depth::PlanLevels::last(),
         }
     }
 }
@@ -230,6 +227,7 @@ impl<'catalog> Binder<'catalog> {
         };
         let named = session_database::rewrite(query, self.current_database);
         let mut bound = self.bind_query(named.as_ref().unwrap_or(query), &[])?;
+        within_levels(bound.plan_levels())?;
         deduplicate_union_by_instants(&mut bound);
         // sql_select_limit caps a statement's own result when the statement
         // sets no LIMIT; subqueries and a written LIMIT are untouched.
@@ -371,19 +369,6 @@ impl<'catalog> Binder<'catalog> {
 
     fn bind_query(&self, query: &Query, outer_ctes: &[BoundCte]) -> Result<BoundQuery, BindError> {
         crate::planning::check();
-        let plan = crate::depth::PlanLevels::enter();
-        let bound = self.bind_query_level(query, outer_ctes)?;
-        let own = bound.from.iter().map(|source| 1 + source.joins.len());
-        plan.leave(own.sum::<usize>().max(1))
-            .ok_or(BindError::TooDeep(crate::depth::MAX_PLAN_DEPTH))?;
-        Ok(bound)
-    }
-
-    fn bind_query_level(
-        &self,
-        query: &Query,
-        outer_ctes: &[BoundCte],
-    ) -> Result<BoundQuery, BindError> {
         if query.fetch.is_some()
             || !query.locks.is_empty()
             || query.for_clause.is_some()
@@ -440,6 +425,9 @@ impl<'catalog> Binder<'catalog> {
                         produced
                     )));
                 }
+                let query = SharedInput::new(bound);
+                // Each may read the one before it.
+                within_levels(query.query.levels)?;
                 ctes.push(BoundCte {
                     name: cte.alias.name.value.clone(),
                     column_names: cte
@@ -448,7 +436,7 @@ impl<'catalog> Binder<'catalog> {
                         .iter()
                         .map(|column| column.name.value.clone())
                         .collect(),
-                    query: SharedInput::new(bound),
+                    query,
                     working: None,
                 });
             }
@@ -797,6 +785,8 @@ impl<'catalog> Binder<'catalog> {
             || all && left.union_distinct
         {
             left = self.wrap_set_operand(left);
+            // Every other one of a chain puts the ones before it inside.
+            within_levels(left.plan_levels())?;
         }
         unify_union_layout(&mut left, &mut right)?;
         if !all {
@@ -855,6 +845,7 @@ impl<'catalog> Binder<'catalog> {
             recursive: None,
             outer_set: None,
             outer_set_refusal: None,
+            levels: 0,
         }
     }
 
@@ -1463,6 +1454,7 @@ impl<'catalog> Binder<'catalog> {
             recursive: None,
             outer_set: None,
             outer_set_refusal: None,
+            levels: 0,
             windows,
             limit: None,
         })
@@ -2962,6 +2954,7 @@ impl<'catalog> Binder<'catalog> {
             recursive: None,
             outer_set: None,
             outer_set_refusal: None,
+            levels: 0,
         };
         let table_id = self.next_derived_id.get();
         self.next_derived_id.set(table_id.saturating_sub(1));
@@ -3310,11 +3303,9 @@ impl<'catalog> Binder<'catalog> {
         column_names: &[String],
         input: SharedInput,
     ) -> BoundTable {
-        crate::depth::PlanLevels::contain(input.levels);
         let SharedInput {
             query: input,
             instants,
-            levels: _,
         } = input;
         let table_id = self.next_derived_id.get();
         self.next_derived_id.set(table_id.saturating_sub(1));
@@ -4901,6 +4892,14 @@ fn bind_aggregate_expr(
 }
 
 /// Goes one level down a tree being bound, where it is not too deep.
+/// Refuses a plan of more `levels` than the stack holds.
+fn within_levels(levels: usize) -> Result<(), BindError> {
+    if levels > crate::depth::MAX_PLAN_DEPTH {
+        return Err(BindError::TooDeep(crate::depth::MAX_PLAN_DEPTH));
+    }
+    Ok(())
+}
+
 fn descend() -> Result<crate::depth::Descent, BindError> {
     crate::depth::Descent::enter(1).ok_or(BindError::TooDeep(crate::depth::MAX_TREE_DEPTH))
 }

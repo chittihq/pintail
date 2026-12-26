@@ -123,6 +123,7 @@ fn question(query: &BoundQuery, extra: Option<BoundExpr>) -> BoundQuery {
         hidden_sort_columns: 0,
         outer_set: None,
         outer_set_refusal: None,
+        levels: 0,
         ..query.clone()
     }
 }

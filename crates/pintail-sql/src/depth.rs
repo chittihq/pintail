@@ -37,6 +37,10 @@ pub(crate) const MAX_BRANCHES: usize = 20_000;
 /// included.
 pub(crate) const MAX_PLAN_DEPTH: usize = 1_024;
 
+/// How many EXCEPT and INTERSECT of one chain take as much stack as a query
+/// inside another. Each is a level of the plan and does little on it.
+pub(crate) const OPERATIONS_IN_A_LEVEL: usize = 4;
+
 /// Chains of AND or OR up to this long stay as written.
 const LONG_CHAIN: usize = 64;
 
@@ -185,47 +189,6 @@ impl Descent {
 impl Drop for Descent {
     fn drop(&mut self) {
         self.counter.set(self.outer);
-    }
-}
-
-thread_local! {
-    /// The deepest plan of a query bound inside the one being bound.
-    static INSIDE: Cell<usize> = const { Cell::new(0) };
-    /// The depth of the plan of the query bound last.
-    static LAST: Cell<usize> = const { Cell::new(0) };
-}
-
-/// How many queries and joins are inside each other in a plan. Each is a
-/// level of it, and a plan is walked and run by functions that call
-/// themselves.
-pub(crate) struct PlanLevels {
-    outer: usize,
-}
-
-impl PlanLevels {
-    /// Starts a query.
-    pub(crate) fn enter() -> Self {
-        Self {
-            outer: INSIDE.replace(0),
-        }
-    }
-
-    /// Ends a query with `own` levels of its own, `None` where its plan is
-    /// deeper than [`MAX_PLAN_DEPTH`].
-    pub(crate) fn leave(self, own: usize) -> Option<()> {
-        let levels = own + INSIDE.get();
-        LAST.set(levels);
-        INSIDE.set(self.outer.max(levels));
-        (levels <= MAX_PLAN_DEPTH).then_some(())
-    }
-
-    /// A query of `levels`, bound before, is inside the one being bound.
-    pub(crate) fn contain(levels: usize) {
-        INSIDE.set(INSIDE.get().max(levels));
-    }
-
-    pub(crate) fn last() -> usize {
-        LAST.get()
     }
 }
 

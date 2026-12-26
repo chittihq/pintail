@@ -2479,6 +2479,9 @@ pub struct BoundQuery {
     /// Defaults to [`DEFAULT_TEXT_COLLATION`] for a query that reads no text,
     /// where it is never consulted.
     pub text_collation: &'static str,
+    /// How many levels its plan has, once it is the input of tables; zero
+    /// before that. A table that reads it through its name adds its own.
+    pub levels: usize,
 }
 
 impl BoundExpr {
@@ -2575,6 +2578,38 @@ impl BoundExpr {
         self.any_column_unseen(test, &RefCell::default())
     }
 
+    /// Calls `visit` for each subquery this expression holds, not for those
+    /// inside them.
+    fn each_subquery(&self, visit: &dyn Fn(&BoundQuery)) {
+        crate::planning::visit();
+        match &self.kind {
+            BoundExprKind::ScalarSubquery(query) | BoundExprKind::ExistsSubquery { query, .. } => {
+                visit(query);
+            }
+            BoundExprKind::InSubquery { expr, query, .. } => {
+                expr.each_subquery(visit);
+                visit(query);
+            }
+            BoundExprKind::PreparedIn { expr, .. }
+            | BoundExprKind::Unary { expr, .. }
+            | BoundExprKind::IsNull { expr, .. } => expr.each_subquery(visit),
+            BoundExprKind::Binary { left, right, .. } => {
+                left.each_subquery(visit);
+                right.each_subquery(visit);
+            }
+            BoundExprKind::Scalar { args, .. } => {
+                for arg in args {
+                    arg.each_subquery(visit);
+                }
+            }
+            BoundExprKind::Column(_)
+            | BoundExprKind::GroupKey(_)
+            | BoundExprKind::Aggregate(_)
+            | BoundExprKind::Window(_)
+            | BoundExprKind::Literal(_) => {}
+        }
+    }
+
     fn any_column_unseen(&self, test: &dyn Fn(&BoundColumn) -> bool, seen: &Seen) -> bool {
         match &self.kind {
             BoundExprKind::Column(column) => test(column),
@@ -2614,13 +2649,80 @@ impl BoundQuery {
 
     fn any_column_unseen(&self, test: &dyn Fn(&BoundColumn) -> bool, seen: &Seen) -> bool {
         crate::planning::check();
-        let reads = |expr: &BoundExpr| expr.any_column_unseen(test, seen);
-        let table_reads = |table: &BoundTable| {
+        self.any_own_part(&|expr| expr.any_column_unseen(test, seen), &|table| {
             table.input.as_ref().is_some_and(|input| {
                 seen.borrow_mut().insert(std::sync::Arc::as_ptr(input))
                     && input.any_column_unseen(test, seen)
             })
+        }) || self
+            .union_all
+            .iter()
+            .any(|branch| branch.any_column_unseen(test, seen))
+            || self
+                .set_ops
+                .iter()
+                .any(|(_, right)| right.any_column_unseen(test, seen))
+            || self
+                .recursive
+                .as_deref()
+                .is_some_and(|recursive| recursive.member.any_column_unseen(test, seen))
+    }
+
+    /// How many levels the plan of this query has: queries inside each
+    /// other, by whatever way one gets into another, and the joins of each.
+    /// A plan is walked, copied and run by functions that call themselves.
+    ///
+    /// It is worked out from the query as it is. Whether a part of it was
+    /// bound more than once, and what was bound before, makes no difference.
+    pub(crate) fn plan_levels(&self) -> usize {
+        crate::planning::visit();
+        let inside = std::cell::Cell::new(0);
+        let holds = |levels: usize| {
+            inside.set(inside.get().max(levels));
+            false
         };
+        self.any_own_part(
+            &|expr| {
+                expr.each_subquery(&|query| {
+                    holds(query.plan_levels());
+                });
+                false
+            },
+            &|table| {
+                table.input.as_ref().is_some_and(|input| {
+                    holds(match input.levels {
+                        0 => input.plan_levels(),
+                        levels => levels,
+                    })
+                })
+            },
+        );
+        let joined = self.from.iter().map(|source| 1 + source.joins.len());
+        let mut deepest = joined.sum::<usize>().max(1) + inside.get();
+        for branch in &self.union_all {
+            deepest = deepest.max(branch.plan_levels());
+        }
+        if let Some(recursive) = &self.recursive {
+            deepest = deepest.max(recursive.member.plan_levels());
+        }
+        for (_, right) in &self.set_ops {
+            deepest = deepest.max(right.plan_levels());
+        }
+        deepest
+            + self
+                .set_ops
+                .len()
+                .div_ceil(crate::depth::OPERATIONS_IN_A_LEVEL)
+    }
+
+    /// Whether `reads` holds for an expression of this query's own clauses
+    /// or `table_reads` for a table of its FROM clause. Its branches are not
+    /// looked at.
+    fn any_own_part(
+        &self,
+        reads: &dyn Fn(&BoundExpr) -> bool,
+        table_reads: &dyn Fn(&BoundTable) -> bool,
+    ) -> bool {
         let window_reads = |window: &BoundWindow| {
             let function = match &window.function {
                 WindowFunction::Aggregate(aggregate) => aggregate.expr.as_ref().is_some_and(reads),
@@ -2652,18 +2754,6 @@ impl BoundQuery {
                         table_reads(&join.table) || join.condition.as_ref().is_some_and(reads)
                     })
             })
-            || self
-                .union_all
-                .iter()
-                .any(|branch| branch.any_column_unseen(test, seen))
-            || self
-                .set_ops
-                .iter()
-                .any(|(_, right)| right.any_column_unseen(test, seen))
-            || self
-                .recursive
-                .as_deref()
-                .is_some_and(|recursive| recursive.member.any_column_unseen(test, seen))
     }
 
     /// Preserve a BIT declaration across direct derived and grouping projections.

@@ -5398,6 +5398,7 @@ fn hollow_query() -> BoundQuery {
         recursive: None,
         outer_set: None,
         outer_set_refusal: None,
+        levels: 0,
         text_collation: pintail_sql::DEFAULT_TEXT_COLLATION,
     }
 }

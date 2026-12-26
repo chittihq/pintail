@@ -744,6 +744,7 @@ fn materialize_query(
         recursive: None,
         outer_set: None,
         outer_set_refusal: None,
+        levels: 0,
         text_collation: query.text_collation,
     }
 }
