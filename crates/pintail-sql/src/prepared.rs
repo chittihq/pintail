@@ -1,5 +1,5 @@
 //! Connection-scoped SQL prepared statement commands.
-use sqlparser::ast::{Expr, Value};
+use sqlparser::ast::Value;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
@@ -25,9 +25,9 @@ pub enum PreparedSource {
     Variable(String),
 }
 
-fn variable(expression: Expr) -> Result<String, String> {
-    if let Expr::Identifier(identifier) = expression
-        && let Some(name) = identifier.value.strip_prefix('@')
+fn variable(parser: &mut Parser<'_>) -> Result<String, String> {
+    if let Token::Word(word) = parser.next_token().token
+        && let Some(name) = word.value.strip_prefix('@')
         && !name.is_empty()
         && !name.starts_with('@')
     {
@@ -93,24 +93,31 @@ pub fn parse_prepared_command(sql: &str) -> Option<Result<PreparedCommand, Strin
             parser
                 .expect_keyword(Keyword::FROM)
                 .map_err(|error| error.to_string())?;
-            let expression = parser.parse_expr().map_err(|error| error.to_string())?;
-            let source = match expression {
-                Expr::Value(value) => match value.value {
+            // Nothing else is allowed here, so no expression is read.
+            let source = if matches!(
+                parser.peek_token_ref().token,
+                Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)
+            ) {
+                match parser
+                    .parse_value()
+                    .map_err(|error| error.to_string())?
+                    .value
+                {
                     Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
                         PreparedSource::Literal(text)
                     }
                     _ => return Err("expected statement text or a user variable".into()),
-                },
-                expression => PreparedSource::Variable(variable(expression)?),
+                }
+            } else {
+                PreparedSource::Variable(variable(&mut parser)?)
             };
             PreparedCommand::Prepare { name, source }
         } else if execute {
             let mut variables = Vec::new();
             if parser.parse_keyword(Keyword::USING) {
                 loop {
-                    variables.push(variable(
-                        parser.parse_expr().map_err(|error| error.to_string())?,
-                    )?);
+                    crate::planning::check();
+                    variables.push(variable(&mut parser)?);
                     if !parser.consume_token(&Token::Comma) {
                         break;
                     }
@@ -139,6 +146,32 @@ mod tests {
         let sql = format!("/* app */ SELECT 1 FROM t WHERE {list}");
         assert_eq!(parse_prepared_command(&sql), None);
         assert!(crate::parse_statement(&sql).is_ok());
+    }
+
+    /// Text and variables are all that is read, so that what can be read in
+    /// many ways or is deep takes no longer than its length.
+    #[test]
+    fn a_source_or_parameter_that_is_no_text_or_variable_is_refused_at_once() {
+        let nested = |word: &str| format!("{}1{}", format!("{word}(").repeat(45), ")".repeat(45));
+        let sums = vec!["1"; 200_000].join(" + ");
+        let started = std::time::Instant::now();
+        for command in ["PREPARE s FROM ", "EXECUTE s USING "] {
+            for operand in [nested("CAST"), nested("CASE"), nested(""), sums.clone()] {
+                let read = parse_prepared_command(&format!("{command}{operand}"));
+                assert!(matches!(read, Some(Err(_))), "{command}{read:?}");
+            }
+        }
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert_eq!(
+            parse_prepared_command("PREPARE s FROM 'SELECT ' '1'"),
+            Some(Ok(PreparedCommand::Prepare {
+                name: "s".into(),
+                source: PreparedSource::Literal("SELECT 1".into())
+            }))
+        );
+        for sql in ["PREPARE s FROM 'SELECT 1' + 1", "EXECUTE s USING @a + 1"] {
+            assert!(parse_prepared_command(sql).unwrap().is_err(), "{sql}");
+        }
     }
 
     #[test]
