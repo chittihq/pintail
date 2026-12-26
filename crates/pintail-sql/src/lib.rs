@@ -910,11 +910,9 @@ mod tests {
             ] {
                 let started = std::time::Instant::now();
                 let _ = parse_statement(&sql);
-                assert!(
-                    started.elapsed().as_secs() < 60,
-                    "{:?}: {sql}",
-                    started.elapsed()
-                );
+                let taken = started.elapsed();
+                println!("{taken:?} {}", &sql[..20]);
+                assert!(taken.as_secs() < 5, "{taken:?}: {sql}");
             }
         }
         let error = parse_statement(&nested("CAST", 45)).expect_err("too many ways");
