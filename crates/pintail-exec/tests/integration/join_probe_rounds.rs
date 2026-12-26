@@ -191,7 +191,23 @@ impl Fixture {
         rows
     }
 
-    fn each_row(&self, memory: usize, sql: &str, mut take: impl FnMut(String)) {
+    fn try_run(&self, memory: usize, sql: &str) -> Result<Vec<String>, String> {
+        let mut rows = Vec::new();
+        self.try_each_row(memory, sql, |row| rows.push(row))?;
+        Ok(rows)
+    }
+
+    fn each_row(&self, memory: usize, sql: &str, take: impl FnMut(String)) {
+        self.try_each_row(memory, sql, take)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+
+    fn try_each_row(
+        &self,
+        memory: usize,
+        sql: &str,
+        mut take: impl FnMut(String),
+    ) -> Result<(), String> {
         let snapshots = self
             .tables
             .iter()
@@ -212,12 +228,9 @@ impl Fixture {
             Collation::default(),
         )
         .expect("plan");
-        let mut execution =
-            Execution::start(physical, &provider, memory, Collation::default()).expect("start");
-        while let Some(batch) = execution
-            .next_batch()
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        {
+        let mut execution = Execution::start(physical, &provider, memory, Collation::default())
+            .map_err(|error| error.to_string())?;
+        while let Some(batch) = execution.next_batch().map_err(|error| error.to_string())? {
             for row in batch.selection().selected_rows() {
                 take(format!(
                     "{:?}",
@@ -230,6 +243,7 @@ impl Fixture {
                 ));
             }
         }
+        Ok(())
     }
 }
 
@@ -300,6 +314,101 @@ fn a_round_without_room_for_its_output_answers_the_same() {
     let (rows, cut) = answer(90);
     assert_eq!(all, rows, "the rows or their order moved");
     assert!(cut > 0, "no round was cut");
+}
+
+/// Workers share what the statement has left, so one of them can lack what
+/// it would have alone: whatever limit the serial probe answers under, the
+/// pool answers under too, with the same rows and the same end.
+#[test]
+fn a_round_refuses_nothing_that_the_serial_probe_answers() {
+    // Batches of two rows that each meet the whole other side, which is
+    // wide: a step takes about fifty megabytes and makes thirty, so where
+    // one of the first steps is charged a second one has too little.
+    let few = (1..=16)
+        .map(|id| {
+            format!(
+                "SELECT id, team * 0 AS one FROM steps WHERE id IN ({}, {})",
+                id * 2,
+                id * 2 + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let sql = format!(
+        "SELECT m.id, n.id, LENGTH(n.wide) FROM ({few}) m \
+         JOIN (SELECT id, id * 0 AS one, REPEAT('x', 3000) AS wide FROM members) n \
+         ON n.one = m.one AND n.id + m.id < 9600"
+    );
+    let limits = (108..=124).step_by(4).collect::<Vec<_>>();
+    let answer = |fixture: &Fixture, megabytes: usize| {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        let mut rows = 0_u64;
+        fixture
+            .try_each_row(megabytes << 20, &sql, |row| {
+                row.hash(&mut hash);
+                rows += 1;
+            })
+            .map(|()| (rows, hash.finish()))
+    };
+    let fixture = Fixture::new(16_000);
+    let serial = on_one_thread(|| {
+        let fixture = Fixture::new(16_000);
+        limits
+            .iter()
+            .map(|megabytes| answer(&fixture, *megabytes))
+            .collect::<Vec<_>>()
+    });
+    let mut answered = 0;
+    for (megabytes, serial) in limits.iter().zip(serial) {
+        for _ in 0..3 {
+            let pooled = answer(&fixture, *megabytes);
+            println!("{megabytes} MB: {serial:?} and {pooled:?}");
+            match (&serial, &pooled) {
+                (Ok(serial), Ok(pooled)) => {
+                    assert!(serial == pooled, "{megabytes} MB: other rows");
+                    answered += 1;
+                }
+                (Ok(_), Err(error)) => panic!("{megabytes} MB: only the pool refuses: {error}"),
+                (Err(_), _) => {}
+            }
+        }
+    }
+    assert!(answered > 0, "the serial probe answered under no limit");
+}
+
+/// A row that fails behind the ones a LIMIT asks for is not reached.
+#[test]
+fn a_round_does_not_fail_on_rows_the_serial_probe_never_reaches() {
+    // Eight batches, of which the seventh holds the first row that fails.
+    let parts = (0..8)
+        .map(|part| {
+            format!(
+                "SELECT id FROM members WHERE id >= {} AND id < {}",
+                part * 6_000,
+                (part + 1) * 6_000
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let failing = &format!(
+        "SELECT m.id, n.id FROM ({parts}) m \
+         JOIN members n ON n.id = m.id AND 9223372036854775807 + (m.id + n.id >= 80000) > 0"
+    );
+    let limited = format!("{failing} LIMIT 20000");
+    let fixture = Fixture::new(48_000);
+    let serial = on_one_thread(|| {
+        let fixture = Fixture::new(48_000);
+        [failing, &limited].map(|sql| fixture.try_run(1 << 31, sql))
+    });
+    assert!(
+        serial[0].is_err() && serial[1].is_ok(),
+        "{:?}",
+        serial[0].as_ref().err()
+    );
+    for (sql, serial) in [failing, &limited].iter().zip(serial) {
+        assert!(fixture.try_run(1 << 31, sql) == serial, "{sql}");
+    }
 }
 
 #[test]

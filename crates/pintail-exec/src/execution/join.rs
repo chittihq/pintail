@@ -997,6 +997,18 @@ impl HashJoinState {
         Ok(next)
     }
 
+    /// Gives back what the batches read ahead are charged, so that the
+    /// serial probe has the room it would have without them: whether there
+    /// was anything. A round reads no more than a part of what is left.
+    fn uncharge_ahead(&mut self, memory: &MemoryTracker) -> bool {
+        let mut charged = 0_usize;
+        for (_, bytes) in &mut self.prefetched {
+            charged = charged.saturating_add(std::mem::take(bytes));
+        }
+        memory.release(charged);
+        charged > 0
+    }
+
     /// A finished resident build holding `held` bytes, about to be probed.
     fn resident(build: PartitionedBuild, key_bounds: (Value, Value), held: usize) -> Self {
         Self {
@@ -3384,7 +3396,12 @@ fn load_probe_batch(
         return Ok(false);
     };
     let batch_bytes = batch.estimated_bytes();
-    memory.reserve(batch_bytes)?;
+    if let Err(short) = memory.reserve(batch_bytes) {
+        if !state.uncharge_ahead(memory) {
+            return Err(short);
+        }
+        memory.reserve(batch_bytes)?;
+    }
     state.batch_reserved = batch_bytes;
     state.batch_row_bytes = batch_bytes / batch.row_count().max(1);
     state.probe_batches += 1;
@@ -3458,12 +3475,15 @@ fn next_parallel_probe(
     loop {
         let mut round = Vec::with_capacity(width);
         let mut round_bytes = 0_usize;
+        let most = memory.remaining() / 4;
         while round.len() < width {
             let Some(batch) = state.next_input(left, memory)? else {
                 break;
             };
             let bytes = batch.estimated_bytes();
-            if !round.is_empty() && memory.reserve(bytes).is_err() {
+            if !round.is_empty()
+                && (round_bytes.saturating_add(bytes) > most || memory.reserve(bytes).is_err())
+            {
                 // The round is as large as the ceiling allows; this batch
                 // opens the next one.
                 state.prefetched.push_front((batch, 0));
@@ -3491,12 +3511,11 @@ fn next_parallel_probe(
         let mut probed = round.into_iter().zip(probed);
         for (batch, (outputs, warnings)) in probed.by_ref() {
             warnings.replay();
-            let (outputs, rest) = outputs?;
-            state.ready.extend(outputs);
-            if let Some((row, match_index)) = rest {
-                // There was no room for more. The serial probe goes on from
-                // here, and what was made of the batches after this one is
-                // made again in its turn.
+            let mut made = outputs?;
+            state.ready.extend(made.outputs.drain(..));
+            if let Some((row, match_index)) = made.rest {
+                // The serial probe goes on from here, and what was made of
+                // the batches after this one is made again in its turn.
                 state.batch_row_bytes = probe_row_bytes(&batch);
                 state.batch_reserved = held_bytes(&batch, memory);
                 state.batch = Some(batch);
@@ -3510,10 +3529,7 @@ fn next_parallel_probe(
             }
         }
         for (batch, (outputs, _)) in probed.rev() {
-            for (output, held) in outputs.into_iter().flat_map(|(outputs, _)| outputs) {
-                drop(output);
-                memory.release(held);
-            }
+            drop(outputs);
             let held = held_bytes(&batch, memory);
             state.prefetched.push_front((batch, held));
         }
@@ -3563,26 +3579,53 @@ impl RoundRoom<'_> {
     }
 }
 
-/// The outputs of a probe batch with what each is charged, and the row and
-/// the match to go on from if there was no room for all.
-type ProbedBatch = (Vec<(RecordBatch, usize)>, Option<(usize, usize)>);
+/// What a worker made of one probe batch.
+struct ProbedBatch<'memory> {
+    memory: &'memory MemoryTracker,
+    /// Its outputs with what each is charged. Whatever is not taken from
+    /// here gives its charge back, however the round ends.
+    outputs: Vec<(RecordBatch, usize)>,
+    /// The row and the match the serial probe goes on from, if the worker
+    /// did not come to the end.
+    rest: Option<(usize, usize)>,
+}
+
+impl Drop for ProbedBatch<'_> {
+    fn drop(&mut self) {
+        for (output, held) in self.outputs.drain(..) {
+            drop(output);
+            self.memory.release(held);
+        }
+    }
+}
 
 /// The output batches of one probe batch, in the order the serial probe
 /// emits them, up to the first there is no room for. That one is kept as
-/// well: it passed the check the serial probe makes of its one output, so a
-/// round never fails a query the serial probe answers.
-fn probe_whole_batch(
+/// well: it passed the check the serial probe makes of its one output.
+///
+/// A step that fails is left to the serial probe, with what it warned of.
+/// Several workers share what the statement has left, so a step can lack
+/// memory here that it has when it is the only one, and a LIMIT may end the
+/// statement before a row that fails is reached. A round therefore fails no
+/// query that the serial probe answers; only a statement that was stopped
+/// ends here.
+fn probe_whole_batch<'memory>(
     probe: &Probe<'_>,
     build: &PartitionedBuild,
     batch: &RecordBatch,
     residual: Option<&ResidualReads>,
-    room: &RoundRoom<'_>,
-) -> Result<ProbedBatch, ExecError> {
+    room: &RoundRoom<'memory>,
+) -> Result<ProbedBatch<'memory>, ExecError> {
     let memory = room.memory;
     let (mut row, mut match_index) = (0, 0);
     let row_bytes = probe_row_bytes(batch);
-    let mut outputs = Vec::new();
+    let mut probed = ProbedBatch {
+        memory,
+        outputs: Vec::new(),
+        rest: None,
+    };
     loop {
+        let (before, warned) = ((row, match_index), super::WarningMark::here());
         let next = match residual {
             None => probe_columns_chunk(
                 probe,
@@ -3592,18 +3635,28 @@ fn probe_whole_batch(
                 &mut row,
                 &mut match_index,
                 memory,
-            )?,
+            ),
             Some(reads) => {
-                probe_residual_chunk(probe, build, batch, row_bytes, &mut row, reads, memory)?
+                probe_residual_chunk(probe, build, batch, row_bytes, &mut row, reads, memory)
             }
         };
-        let Some(output) = next else {
-            return Ok((outputs, None));
+        let output = match next {
+            Ok(Some(output)) => output,
+            Ok(None) => return Ok(probed),
+            Err(stopped @ (ExecError::QueryCancelled | ExecError::QueryTimedOut)) => {
+                return Err(stopped);
+            }
+            Err(_) => {
+                drop(warned.take_since());
+                probed.rest = Some(before);
+                return Ok(probed);
+            }
         };
         let held = room.take(output.estimated_bytes());
-        outputs.push((output, held.unwrap_or(0)));
+        probed.outputs.push((output, held.unwrap_or(0)));
         if held.is_none() {
-            return Ok((outputs, Some((row, match_index))));
+            probed.rest = Some((row, match_index));
+            return Ok(probed);
         }
     }
 }
@@ -3630,7 +3683,9 @@ fn next_hash_join_columns(
             return Ok(None);
         }
         let batch = state.batch.as_ref().expect("probe batch loaded");
-        if let Some(output) = probe_columns_chunk(
+        let before = (state.row, state.match_index);
+        let warned = super::WarningMark::here();
+        match probe_columns_chunk(
             probe,
             &state.build,
             batch,
@@ -3638,8 +3693,16 @@ fn next_hash_join_columns(
             &mut state.row,
             &mut state.match_index,
             memory,
-        )? {
-            return Ok(Some(output));
+        ) {
+            Err(ExecError::MemoryLimitExceeded { .. }) if state.uncharge_ahead(memory) => {
+                drop(warned.take_since());
+                (state.row, state.match_index) = before;
+            }
+            output => {
+                if let Some(output) = output? {
+                    return Ok(Some(output));
+                }
+            }
         }
     }
 }
@@ -3750,7 +3813,8 @@ fn next_hash_join_residual_columns(
             return Ok(None);
         }
         let batch = state.batch.as_ref().expect("probe batch loaded");
-        if let Some(output) = probe_residual_chunk(
+        let (before, warned) = (state.row, super::WarningMark::here());
+        match probe_residual_chunk(
             probe,
             &state.build,
             batch,
@@ -3758,8 +3822,16 @@ fn next_hash_join_residual_columns(
             &mut state.row,
             reads,
             memory,
-        )? {
-            return Ok(Some(output));
+        ) {
+            Err(ExecError::MemoryLimitExceeded { .. }) if state.uncharge_ahead(memory) => {
+                drop(warned.take_since());
+                state.row = before;
+            }
+            output => {
+                if let Some(output) = output? {
+                    return Ok(Some(output));
+                }
+            }
         }
     }
 }
