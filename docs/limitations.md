@@ -963,10 +963,27 @@ stays readable as a list of things to fix.
   switch to it; between a copy by an account that lacks `REPLICATION CLIENT` and
   the first change after it; or before the first start of a release that keeps
   the place, if the file is gone by then. So it is where the log was started
-  over within the second in which its file began or a copy was made, and the new
-  file can be read from the same offset on. Take a forced snapshot then.
+  over within the second, by the server's clock, in which the file before it
+  began, under the same name, and can be read from the same offset on. And
+  servers that answer in turn at one address, each with rows that only it wrote
+  without a GTID, are copied once each and no more: a row that only one of them
+  has can be missing while that one answers. Take a forced snapshot then.
   Releases 0.1.6 to 0.1.9 can miss it on the same server as well, and an upgrade
   does not bring it back.
+- A source that was reset, and gives the numbers of its transactions out again,
+  is copied or read on without a question where nothing tells it from the source
+  it was. Its log has only later files than the one the mirror stood in, and
+  every transaction that was read counts as purged there, as after an ordinary
+  purge; or it was reset in the second in which that file began; or the mirror
+  has read none of its files yet, as after an upgrade or a switch to it. And
+  the question comes where nothing was lost, if the log was started over and
+  its history put back, and then transactions of that server were purged that
+  the mirror had not read, or were read from another server. Confirming the
+  source in the status, or a forced snapshot that names it, ends that.
+- When one table is copied by itself, and another server answers than the others
+  were copied from, everything may be copied again at the next look: where one
+  of the servers was ever seen under another `gtid_mode`, the table may lack what
+  was written there without a GTID.
 - A database whose DSN has `pool_max=1` cannot be copied, and neither can a
   table of it: a copy needs two connections, and waits for the second without
   end.
