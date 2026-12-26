@@ -5220,21 +5220,7 @@ async fn a_question_by_file_and_offset_stays_open() {
         for began in ["from the first file on", "with the same file again"] {
             let case = (image, began);
             let maria = image.starts_with("mariadb");
-            let mut arguments = vec![
-                "--server-id=311",
-                "--log-bin=mysql-bin",
-                "--binlog-format=ROW",
-                "--binlog-row-image=FULL",
-            ];
-            arguments.push(if maria {
-                // It purges nothing without a replica otherwise.
-                "--loose-slave-connections-needed-for-purge=0"
-            } else {
-                "--gtid-mode=OFF"
-            });
-            let client = if maria { "mariadb" } else { "mysql" };
-            let source = MysqlContainer::start_variant("by-offset", image, client, &arguments);
-            let source = source.unwrap_or_else(|error| panic!("{error}"));
+            let source = source_by_offset(image);
             let mirror = Mirror::on(source, "CREATE TABLE line (id INT PRIMARY KEY);").await;
             if began.starts_with("from") {
                 mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS;");
@@ -5500,26 +5486,71 @@ async fn a_log_started_over_within_the_second_is_read_from_its_beginning() {
     }
 }
 
+/// A source without transactions that have names, whose log is read by file and
+/// offset.
+fn source_by_offset(image: &str) -> MysqlContainer {
+    let maria = image.starts_with("mariadb");
+    let arguments = [
+        "--server-id=311",
+        "--log-bin=mysql-bin",
+        "--binlog-format=ROW",
+        "--binlog-row-image=FULL",
+        if maria {
+            // It purges nothing without a replica otherwise.
+            "--loose-slave-connections-needed-for-purge=0"
+        } else {
+            "--gtid-mode=OFF"
+        },
+    ];
+    let client = if maria { "mariadb" } else { "mysql" };
+    MysqlContainer::start_variant("by-offset", image, client, &arguments)
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
 /// The server cannot open the file the mirror stands in. It is an ordinary
 /// source all the same, and nobody is asked. A moment costs nothing, nor does
 /// the last file of the log, where a copy would stand in the same one. Any other
 /// costs one copy.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[ignore = "requires the configured Docker host, mysql:8.4 and mariadb:11 images"]
 async fn a_file_that_cannot_be_opened_is_no_other_history() {
     let mut said = Vec::new();
-    for (case, expected) in [
-        ("for a moment", "(false, false)"),
-        ("the last file", "not read"),
-        ("one before", "(true, false)"),
-    ] {
-        let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
-        mirror.write(1..4);
-        mirror.cycle().await;
+    let read = [
+        "by GTIDs",
+        "by GTIDs without a place",
+        "mysql:8.4",
+        "mariadb:11",
+    ];
+    for (how, (case, expected)) in read.into_iter().flat_map(|how| {
+        [
+            ("for a moment", "(false, false)"),
+            ("the last file", "not read"),
+            ("one before", "(true, false)"),
+        ]
+        // MariaDB does not list its files then, and nothing is made of that.
+        .map(|(case, expected)| match how {
+            "mariadb:11" => (how, (case, "not read")),
+            _ => (how, (case, expected)),
+        })
+    }) {
+        let by_name = how.starts_with("by GTIDs");
+        let schema = "CREATE TABLE line (id INT PRIMARY KEY);";
+        let mirror = if by_name {
+            Mirror::of(schema).await
+        } else {
+            Mirror::on(source_by_offset(how), schema).await
+        };
+        for id in 1..4 {
+            mirror.write(id..id + 1);
+            mirror.cycle().await;
+        }
         mirror.write(4..6);
         let file = mirror.checkpoint().binlog_file.expect("a file");
         if case == "one before" {
             mirror.source("FLUSH BINARY LOGS;");
+        }
+        if how.ends_with("without a place") {
+            mirror.stands_nowhere();
         }
         let name = mirror.mysql.name.clone();
         let mode = move |mode: &str| {
@@ -5538,25 +5569,34 @@ async fn a_file_that_cannot_be_opened_is_no_other_history() {
                 mode("640");
             })
         });
-        let looked = match mirror.try_cycle_with(true).await {
-            Ok(result) => format!("{:?}", (result.recopied, result.stream.waits_for_source)),
-            Err(CdcError::Mysql(_)) => "not read".to_owned(),
-            Err(error) => error.to_string(),
-        };
+        // The last one stays so for more than one cycle.
+        let cycles = if case == "the last file" { 2 } else { 1 };
+        let mut looked = Vec::new();
+        for _ in 0..cycles {
+            looked.push(match mirror.try_cycle_with(true).await {
+                Ok(result) => {
+                    format!("{:?}", (result.recopied, result.stream.waits_for_source))
+                }
+                Err(CdcError::Mysql(error)) => {
+                    eprintln!("{how} {case}: {error}");
+                    "not read".to_owned()
+                }
+                Err(error) => error.to_string(),
+            });
+        }
         if let Some(back) = back {
             back.join().expect("readable again");
         }
-        if looked != expected {
-            said.push((case, looked));
+        let asked = mirror.metadata().source_wait(DATABASE_ID).expect("read");
+        if looked.iter().any(|looked| looked != expected) || asked.is_some() {
+            said.push((how, case, looked, asked));
             continue;
         }
-        let asked = mirror.metadata().source_wait(DATABASE_ID).expect("read");
-        assert_eq!(asked, None, "{case}");
         mode("640");
         assert_eq!(
             mirror.looks().await,
             (false, false),
-            "{case}: readable again"
+            "{how} {case}: readable again"
         );
         mirror.assert_exact("line");
     }

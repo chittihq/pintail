@@ -405,10 +405,7 @@ impl Opened {
     /// Whether the server has such a file and cannot open it, which says
     /// nothing of what is in it.
     pub(crate) fn is_unreadable(&self) -> bool {
-        let refused = self.refused.as_deref().map(str::to_ascii_lowercase);
-        refused.is_some_and(|why| {
-            why.contains("could not open log") || why.contains("failed to open log")
-        })
+        self.refused.as_deref().is_some_and(is_unreadable)
     }
 
     /// Whether it cannot be read because of the place. A transaction without a
@@ -417,6 +414,12 @@ impl Opened {
         let refused = self.refused.as_deref();
         refused.is_some_and(|why| !crate::place::is_of_a_nameless(why))
     }
+}
+
+/// Whether a server refuses its log because it cannot open the file.
+pub(crate) fn is_unreadable(refusal: &str) -> bool {
+    let refusal = refusal.to_ascii_lowercase();
+    refusal.contains("could not open log") || refusal.contains("failed to open log")
 }
 
 /// How often a file is asked for that its server cannot open for a moment, a
@@ -452,7 +455,8 @@ fn retention(logs: &[(String, u64)], file: &str, position: u64) -> Retention {
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(file))
     {
-        return if position <= *size {
+        // A server that cannot open a file lists it as empty, which none is.
+        return if position <= *size || *size == 0 {
             Retention::Kept
         } else {
             Retention::Another
@@ -799,6 +803,23 @@ async fn open_log(
 ) -> Result<Opened, CdcError> {
     let source = bound(connection.opts(), server.called.clone());
     open_log_of(&source, server, file, position).await
+}
+
+/// [`open_log_of`], again where the server cannot open the file for a moment.
+pub(crate) async fn opens_in_time(
+    source: &Source,
+    server: &SourceServer,
+    (file, position): (&str, u64),
+) -> Result<Opened, CdcError> {
+    let mut opened = open_log_of(source, server, file, position).await?;
+    for _ in 1..READABLE_WITHIN {
+        if !opened.is_unreadable() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        opened = open_log_of(source, server, file, position).await?;
+    }
+    Ok(opened)
 }
 
 /// [`open_log`], of the `server` that `source` leads to.

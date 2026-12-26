@@ -246,14 +246,8 @@ pub(crate) async fn look(
     server: &SourceServer,
     place: &LogPlace,
 ) -> Result<Option<&'static str>, CdcError> {
-    let mut opened = guard::open_log_of(source, server, &place.file, place.position).await?;
-    for _ in 1..guard::READABLE_WITHIN {
-        if !opened.is_unreadable() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        opened = guard::open_log_of(source, server, &place.file, place.position).await?;
-    }
+    let at = (place.file.as_str(), place.position);
+    let opened = guard::opens_in_time(source, server, at).await?;
     if opened.is_unreadable() {
         return Ok(Some(UNREADABLE));
     }

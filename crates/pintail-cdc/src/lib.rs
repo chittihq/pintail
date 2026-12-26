@@ -835,12 +835,16 @@ async fn run_cdc_inner(
     macro_rules! recover {
         ($error:expr) => {
             match Box::pin(resnapshot_context.recover(
-                (asked.take().as_ref().map_or(pool, Source::pool), $error),
+                (
+                    asked.take().as_ref().map_or(pool, Source::pool),
+                    $error,
+                    &position,
+                ),
                 &mut targets,
                 &mut target_indexes,
                 &mut blocked_targets,
                 &paused_targets,
-                &mut resnapshot_attempted,
+                (&mut resnapshot_attempted, &mut reads_again),
             ))
             .await?
             {
@@ -2386,12 +2390,12 @@ struct AutoResnapshotContext<'a> {
 impl AutoResnapshotContext<'_> {
     async fn recover(
         &self,
-        (pool, error): (&Pool, CdcError),
+        (pool, error, position): (&Pool, CdcError, &StreamPosition),
         targets: &mut Vec<CdcTarget>,
         target_indexes: &mut BTreeMap<String, usize>,
         blocked_targets: &mut BTreeSet<usize>,
         paused_targets: &BTreeSet<usize>,
-        attempted: &mut bool,
+        (attempted, read_again): (&mut bool, &mut bool),
     ) -> Result<Option<StreamPosition>, CdcError> {
         let metadata = &MetaStore::open(self.metadata_path)?;
         // Before anything is marked, emptied or retired.
@@ -2407,6 +2411,15 @@ impl AutoResnapshotContext<'_> {
         let Admission::Passes(source) = admission else {
             return Ok(None);
         };
+        if matches!(&error, CdcError::NeedsResync { reason } if guard::is_unreadable(reason))
+            && !std::mem::replace(read_again, true)
+            && can_be_opened(&source, position).await?
+        {
+            let checkpoint = metadata.snapshot_checkpoint(self.database_id)?;
+            return checkpoint
+                .map(|at| StreamPosition::from_checkpoint(at, self.report.server.flavor))
+                .transpose();
+        }
         metadata.mark_database_needs_resync(self.database_id, &error.to_string())?;
         if !self.enabled || *attempted {
             return Err(error);
@@ -6070,6 +6083,44 @@ async fn open_by_name(
     Ok((begun, end))
 }
 
+/// The source could not open a file of its log for a stream at `position`. Says
+/// whether it can by now, and the stream only has to be opened again. An error
+/// where it is the last file: a copy would stand in the same one, and be of no
+/// more use. Where the account may not ask which is the last, the one after it
+/// is looked for.
+async fn can_be_opened(source: &Source, position: &StreamPosition) -> Result<bool, CdcError> {
+    let mut connection = pintail_probe::connect(source.pool()).await?;
+    let server = server_identity(&mut connection).await;
+    let end = log_end_on(&mut connection).await;
+    drop(connection);
+    let by_name = matches!(position.kind, PositionKind::MysqlGtid);
+    let at = match &end {
+        // By their names the server begins in its last file.
+        Some(end) if by_name => (end.file.clone(), end.pos),
+        _ if position.file.is_empty() => return Ok(false),
+        _ => (position.file.clone(), position.pos),
+    };
+    if !guard::opens_in_time(source, &server, (&at.0, at.1))
+        .await?
+        .is_unreadable()
+    {
+        return Ok(true);
+    }
+    let last = match end {
+        Some(end) => Some(end.file),
+        None => place::last_file(source, &server, &at.0).await?,
+    };
+    if last.as_ref() == Some(&at.0) {
+        return Err(cannot_open_the_last(&at.0));
+    }
+    Ok(false)
+}
+
+fn cannot_open_the_last(file: &str) -> CdcError {
+    let why = format!("{file}, the last file of the log, {}", place::UNREADABLE);
+    CdcError::Mysql(std::io::Error::other(why).into())
+}
+
 /// The stream that has `begun` at `place` says that it cannot go on from there,
 /// for this reason. The place is looked at: the refusal can come before the
 /// file has said how it began, or be one of a moment, and the log is opened
@@ -6095,9 +6146,14 @@ async fn look_at_the_place(
         return Ok(());
     };
     // A copy would stand in the same file, and be of no more use.
-    if why == place::UNREADABLE && end.as_ref() == Some(&place.file) {
-        let why = format!("{}, the last file of the log, {why}", place.file);
-        return Err(CdcError::Mysql(std::io::Error::other(why).into()));
+    if why == place::UNREADABLE {
+        let last = match &end {
+            Some(end) => Some(end.clone()),
+            None => place::last_file(source, server, &place.file).await?,
+        };
+        if last.as_ref() == Some(&place.file) {
+            return Err(cannot_open_the_last(&place.file));
+        }
     }
     Err(CdcError::NeedsResync {
         reason: place::is_lost(place, why, end.as_deref()),
