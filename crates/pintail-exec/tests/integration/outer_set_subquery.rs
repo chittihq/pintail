@@ -758,6 +758,36 @@ fn an_outer_value_beside_an_aggregate_keeps_the_form() {
     }
 }
 
+/// The values over no rows are charged at what each of them holds. Where they
+/// do not fit into the statement's memory, the form is given up and its
+/// charge returned: the rows are then answered alone, until their answers
+/// fill the memory in turn.
+#[test]
+fn outer_values_over_no_rows_are_charged() {
+    let fixture = fixture(220);
+    let of = |length: u32| {
+        format!(
+            "SELECT COUNT(*) FROM parcels p WHERE LENGTH((SELECT CONCAT(COUNT(*), \
+             RPAD('x', IF(p.id = 1, 1, {length}), 'x')) FROM scans s \
+             WHERE s.parcel_id = p.id AND s.id > 5000)) > 2"
+        )
+    };
+    let (rows, taken, sets) = run(&fixture, &of(100));
+    assert_eq!((rows, sets), (vec![vec!["219".to_owned()]], 1));
+    assert!(taken <= 221, "{taken} values were taken");
+    // 328 MB against a limit of 256 MiB.
+    let before = dependent_subquery_executions();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(&fixture, &of(1_500_000))
+    }))
+    .expect_err("the values do not fit");
+    let message = refused.downcast_ref::<String>().expect("a message");
+    assert!(message.contains("memory limit exceeded"), "{message}");
+    // About 160 values fit, once for the form and once more for the rows.
+    let taken = dependent_subquery_executions() - before;
+    assert!(taken > 280, "{taken} values were taken");
+}
+
 /// `COUNT(*)` over no rows is a row, so an EXISTS of it holds for every pair
 /// of an outer join.
 #[test]

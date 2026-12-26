@@ -524,7 +524,14 @@ fn fill(
         return Ok(Filled::TooFew);
     }
     let mut charges = Charges::new(context.memory);
-    charges.reserve(tuple_bytes(&tuples, &shared.empty))?;
+    // Where the value over no rows is each outer row's own, it is charged as
+    // it is taken.
+    let empty = if form.varies_over_nothing {
+        &Value::Null
+    } else {
+        &shared.empty
+    };
+    charges.reserve(tuple_bytes(&tuples, empty))?;
 
     let mut query = super::copy_within(context.memory.limit(), || form.query.clone())?;
     size_relations(&mut query, &set.relations, tuples.len());
@@ -590,21 +597,25 @@ fn fill(
     }
     drop(execution);
     charges.reserve(grown)?;
-    for ((tuple, value), (batch, row)) in tuples.into_iter().zip(values).zip(places) {
-        let value = match value {
-            Some(value) => value,
-            None if form.varies_over_nothing => {
+    if form.varies_over_nothing {
+        for (value, (batch, row)) in values.iter_mut().zip(places) {
+            if value.is_none() {
                 let place = DependentRow {
                     batch,
                     row,
                     ..*context
                 };
-                value_over_nothing(written, &place).ok_or(ExecError::InvalidBatch(
+                let taken = value_over_nothing(written, &place).ok_or(ExecError::InvalidBatch(
                     "a subquery's value over no rows could not be taken",
-                ))?
+                ))?;
+                charges.reserve(taken.heap_bytes())?;
+                *value = Some(taken);
             }
-            None => shared.empty.clone(),
-        };
+        }
+    }
+    // Nothing is kept before all of it is charged.
+    for (tuple, value) in tuples.into_iter().zip(values) {
+        let value = value.unwrap_or_else(|| shared.empty.clone());
         shared.answers.insert(tuple, value);
     }
     charges.keep();
