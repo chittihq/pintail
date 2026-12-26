@@ -1269,17 +1269,31 @@ fn expression(
             }
             if *function == ScalarFunction::Field {
                 column.colflags.set(ColumnFlags::NOT_NULL_FLAG, true);
+            } else if *function == ScalarFunction::If {
+                column.colflags.set(
+                    ColumnFlags::NOT_NULL_FLAG,
+                    inputs[1..]
+                        .iter()
+                        .all(|input| input.colflags.contains(ColumnFlags::NOT_NULL_FLAG)),
+                );
             } else if !matches!(
                 function,
                 ScalarFunction::Coalesce | ScalarFunction::NullIf | ScalarFunction::If
-            ) && !inputs.is_empty()
+            ) && (!inputs.is_empty() || declared_nullable(function, args))
             {
                 column.colflags.set(
                     ColumnFlags::NOT_NULL_FLAG,
-                    inputs
-                        .iter()
-                        .all(|input| input.colflags.contains(ColumnFlags::NOT_NULL_FLAG))
-                        && !function.answers_null(args),
+                    // The collation two texts are compared by is written
+                    // around them and declares nothing.
+                    args.iter().zip(&inputs).all(|(arg, input)| {
+                        input.colflags.contains(ColumnFlags::NOT_NULL_FLAG)
+                            || matches!(&arg.kind, BoundExprKind::Scalar {
+                                function: ScalarFunction::Collate { .. },
+                                args,
+                            } if expression(&args[0], query, catalog, facts)
+                                .colflags
+                                .contains(ColumnFlags::NOT_NULL_FLAG))
+                    }) && !declared_nullable(function, args),
                 );
             }
         }
@@ -1309,6 +1323,13 @@ fn expression(
         }
         _ => {}
     }
+    if let BoundExprKind::Unary { expr: operand, .. } = &expr.kind {
+        let operand = expression(operand, query, catalog, facts);
+        column.colflags.set(
+            ColumnFlags::NOT_NULL_FLAG,
+            operand.colflags.contains(ColumnFlags::NOT_NULL_FLAG),
+        );
+    }
     if query
         .from
         .iter()
@@ -1318,6 +1339,144 @@ fn expression(
         column.colflags.set(ColumnFlags::NOT_NULL_FLAG, false);
     }
     column
+}
+
+/// Whether `MySQL` 8.4 declares the function's column nullable though no
+/// argument is, which is not whether it answers NULL: `FROM_DAYS` can and is
+/// declared NOT NULL, and `SIN` cannot and is not. Under a strict `sql_mode`
+/// every function whose answer is text is declared nullable as well.
+#[allow(clippy::too_many_lines)] // a flat list reads best unsplit
+fn declared_nullable(function: &ScalarFunction, args: &[BoundExpr]) -> bool {
+    use ScalarFunction as F;
+    let from_json = args
+        .first()
+        .is_some_and(|argument| argument.data_type == Some(DataType::Json));
+    match function {
+        F::Sqrt
+        | F::Exp
+        | F::Power
+        | F::Ln
+        | F::LogBase
+        | F::Log2
+        | F::Log10
+        | F::Asin
+        | F::Acos
+        | F::Atan
+        | F::Atan2
+        | F::Sin
+        | F::Cos
+        | F::Tan
+        | F::Cot
+        | F::Space
+        | F::FromBase64
+        | F::Elt
+        | F::Conv
+        | F::Bin
+        | F::Oct
+        | F::Unhex
+        | F::Sha2
+        | F::InetAton
+        | F::InetNtoa
+        | F::Inet6Aton
+        | F::Inet6Ntoa
+        | F::RegexpSubstr
+        | F::RegexpReplace
+        | F::WeightString { .. }
+        | F::JsonExtract { .. }
+        | F::JsonUnquote
+        | F::JsonValue
+        | F::JsonSearch
+        | F::JsonKeys
+        | F::JsonLength
+        | F::JsonContains
+        | F::JsonContainsPath
+        | F::JsonType
+        | F::JsonDepth
+        | F::JsonValid
+        | F::JsonObject
+        | F::JsonArray
+        | F::JsonQuote
+        | F::JsonModify { .. }
+        | F::JsonRemove
+        | F::JsonArrayModify { .. }
+        | F::JsonMergePreserve
+        | F::JsonMergePatch
+        | F::Date
+        | F::Time
+        | F::DatePart(_)
+        | F::ExtractTime { .. }
+        | F::ExtractMicros { .. }
+        | F::PackedDateParts { .. }
+        | F::DateFormat
+        | F::TimeFormat
+        | F::DateInterval { .. }
+        | F::DateDiff
+        | F::TimestampDiff { .. }
+        | F::TimestampDiffMicros
+        | F::DayName
+        | F::MonthName
+        | F::LastDay
+        | F::ToDays
+        | F::ToSeconds
+        | F::YearWeek
+        | F::TimeToSec
+        | F::SecToTime
+        | F::MakeTime
+        | F::MakeDate
+        | F::AddTime
+        | F::SubTime
+        | F::TimeDiff
+        | F::StrToDate
+        | F::FromUnixTime
+        | F::ConvertTz
+        | F::UuidToBin
+        | F::BinToUuid
+        | F::IsUuid
+        | F::Spatial(_)
+        | F::UserVariableRead => true,
+        F::Cast(target) | F::DeclaredCast { target, .. } => match target {
+            DataType::Date32
+            | DataType::DateTime64 { .. }
+            | DataType::Time64 { .. }
+            | DataType::Year
+            | DataType::Json => true,
+            DataType::Utf8 | DataType::Binary => {
+                from_json || pintail_sql::session_parse_mode().strict
+            }
+            _ => false,
+        },
+        F::Concat
+        | F::ConcatWs
+        | F::Replace
+        | F::Insert
+        | F::Repeat
+        | F::Lpad
+        | F::Rpad
+        | F::ToBase64
+        | F::Hex
+        | F::Md5
+        | F::Sha1
+        | F::Upper
+        | F::Lower
+        | F::Trim
+        | F::TrimPattern { .. }
+        | F::Left
+        | F::Right
+        | F::Substring
+        | F::SubstringIndex
+        | F::Reverse
+        | F::Char
+        | F::Soundex
+        | F::Format
+        | F::DecodeText(_)
+        | F::CoerceText(_)
+        | F::EncodeText(_)
+        | F::PadTextBytes(_)
+        | F::Collate { .. }
+        | F::JsonPretty
+        | F::Uuid => pintail_sql::session_parse_mode().strict,
+        _ => false,
+    }
 }
 
 fn mysql80(facts: &SourceFacts) -> bool {

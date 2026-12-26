@@ -238,6 +238,126 @@ fn no_function_hides_the_null_it_answers() {
     assert!(refused.len() < 20, "{refused:#?}");
 }
 
+/// A column of a function over what is never NULL is declared as `MySQL`
+/// 8.4 declares it, which goes by the function and, for text, by whether the
+/// `sql_mode` is strict. Measured for each.
+#[test]
+#[allow(clippy::too_many_lines)] // the lists read best beside each other
+fn a_functions_column_is_declared_as_mysql_does() {
+    const NULLABLE: &[&str] = &[
+        "SIN(t.id)",
+        "ATAN(t.id)",
+        "ATAN(t.id, 2)",
+        "SQRT(t.id)",
+        "t.id / 2",
+        "MOD(t.id, 2)",
+        "SPACE(t.id)",
+        "FROM_BASE64(t.body)",
+        "ELT(t.id, 'a')",
+        "BIN(t.id)",
+        "OCT(t.id)",
+        "UNHEX(t.body)",
+        "SHA2(t.body, 256)",
+        "INET_ATON(t.body)",
+        "REGEXP_SUBSTR(t.body, 'a')",
+        "REGEXP_REPLACE(t.body, 'a', 'b')",
+        "JSON_TYPE('1')",
+        "JSON_VALID(t.body)",
+        "JSON_OBJECT('a', t.id)",
+        "JSON_ARRAY(t.id)",
+        "JSON_QUOTE(t.body)",
+        "JSON_SET('{}', '$.a', t.id)",
+        "JSON_REMOVE('{}', '$.a')",
+        "JSON_MERGE_PATCH('{}', '{}')",
+        "DATE(t.body)",
+        "YEAR(DATE '2020-01-01')",
+        "TIMESTAMP(DATE '2020-01-01')",
+        "DATEDIFF('2020-01-01', '2020-01-01')",
+        "SEC_TO_TIME(t.id)",
+        "CAST(t.id AS YEAR)",
+        "CAST(DATE '2020-01-01' AS DATETIME)",
+        "IS_UUID(t.body)",
+        "ST_X(ST_GeomFromText('POINT(1 1)'))",
+        "ST_NumPoints(ST_GeomFromText('POINT(1 1)'))",
+        "CASE WHEN t.id > 1 THEN 1 END",
+    ];
+    const NOT_NULL: &[&str] = &[
+        "ABS(t.id)",
+        "t.id + 1",
+        "-t.id",
+        "NOT t.id",
+        "LENGTH(t.body)",
+        "CRC32(t.body)",
+        "LOCATE('a', t.body)",
+        "FROM_DAYS(t.id)",
+        "PERIOD_ADD(202001, t.id)",
+        "FIELD(t.id, 1)",
+        "CAST(t.body AS SIGNED)",
+        "CAST(t.id AS DECIMAL(5,2))",
+        "IF(t.id > 1, 1, 2)",
+        "IF(t.id > 1, t.body, 'x')",
+        "COALESCE(t.id, 1)",
+        "GREATEST(t.id, 1)",
+    ];
+    const NULLABLE_IF_STRICT: &[&str] = &[
+        "CONCAT(t.body, 'x')",
+        "CONCAT('[', TRIM(t.body), ']')",
+        "CONCAT_WS('-', t.body, t.id)",
+        "REPLACE(t.body, 'a', 'b')",
+        "INSERT(t.body, 1, 1, 'x')",
+        "REPEAT(t.body, 2)",
+        "LPAD(t.body, 5, 'x')",
+        "RPAD(t.body, 5, 'x')",
+        "TO_BASE64(t.body)",
+        "HEX(t.body)",
+        "MD5(t.body)",
+        "SHA1(t.body)",
+        "UPPER(t.body)",
+        "LOWER(t.body)",
+        "TRIM(t.body)",
+        "LTRIM(t.body)",
+        "LEFT(t.body, 2)",
+        "RIGHT(t.body, 2)",
+        "SUBSTRING(t.body, 2)",
+        "SUBSTRING_INDEX(t.body, 'b', 1)",
+        "REVERSE(t.body)",
+        "CHAR(t.id)",
+        "SOUNDEX(t.body)",
+        "FORMAT(t.id, 1)",
+        "CONVERT(t.body USING latin1)",
+        "t.body COLLATE utf8mb4_bin",
+        "CAST(t.id AS CHAR)",
+        "CAST(t.id AS BINARY(3))",
+        "UUID()",
+    ];
+    let replica = Replica::seed();
+    let engine = replica.engine();
+    let mut wrong = Vec::new();
+    for (mode, strict) in [("", false), ("STRICT_TRANS_TABLES", true)] {
+        for (expressions, nullable) in [
+            (NULLABLE, true),
+            (NOT_NULL, false),
+            (NULLABLE_IF_STRICT, strict),
+        ] {
+            for expression in expressions {
+                let mode = pintail_sql::ParseMode::from_sql_mode(mode);
+                let answer = pintail_sql::with_parse_mode(mode, || {
+                    engine.execute(DATABASE, &format!("SELECT {expression} FROM {ROWS} t"), 100)
+                })
+                .unwrap_or_else(|error| panic!("{expression}: {error}"));
+                let declared = answer.fields[0]
+                    .wire_column
+                    .as_ref()
+                    .expect("a declaration");
+                if declared.colflags.contains(ColumnFlags::NOT_NULL_FLAG) == nullable {
+                    wrong.push(format!("{expression}, strict {strict}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `TIMESTAMP(text)` is the text as a cast reads it: no day is taken that
 /// its month does not have.
 #[test]
