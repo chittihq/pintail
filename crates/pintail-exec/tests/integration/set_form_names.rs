@@ -30,8 +30,8 @@ fn tables() -> Vec<Table> {
         ("t", &["id", "k", "x"], vec![vec![1, 1, 7], vec![2, 2, 7]]),
         (
             "u",
-            &["id", "t_id", "b", "y"],
-            vec![vec![1, 1, 7, 1], vec![2, 2, 8, 1]],
+            &["id", "t_id", "b", "y", "day"],
+            vec![vec![1, 1, 7, 1, 5], vec![2, 2, 8, 1, 5]],
         ),
         (
             "w",
@@ -290,4 +290,19 @@ fn a_bare_key_is_the_select_item_called_so() {
         (&first("y AS b", "b"), true, &format!("1,1 2,1 {nulls}")),
         (&first("y", "b DESC"), true, &format!("1,1 2,1 {nulls}")),
     ]);
+}
+
+/// A unit or a type is a keyword, whatever columns there are.
+#[test]
+fn a_keyword_argument_is_no_column() {
+    let days = "'2024-01-01', '2024-01-08'";
+    answers(&[(
+        &count(&format!(
+            "FROM t JOIN u ON t_id = t.id AND TIMESTAMPDIFF(DAY, {days}) = 7 WHERE t.k = l.k \
+             AND TIMESTAMPDIFF(DAY, {days}) = x AND TIMESTAMPADD(DAY, y, '2024-01-01') > '2024' \
+             AND y < l.b"
+        )),
+        true,
+        TWO,
+    )]);
 }

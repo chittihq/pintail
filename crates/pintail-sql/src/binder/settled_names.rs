@@ -13,8 +13,9 @@
 use std::ops::{ControlFlow, Range};
 
 use sqlparser::ast::{
-    Expr, Ident, JoinConstraint, JoinOperator, OrderByExpr, Query, Select, SelectItem, TableFactor,
-    TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator,
+    OrderByExpr, Query, Select, SelectItem, TableFactor, TableWithJoins, Visit, VisitMut, Visitor,
+    VisitorMut,
 };
 
 use super::{Binder, BoundCte};
@@ -90,6 +91,8 @@ impl Tables {
             tables: &'a Tables,
             seen: Range<usize>,
             subqueries: usize,
+            /// The arguments that are keywords, of the calls being visited.
+            keywords: Vec<Expr>,
         }
         impl VisitorMut for Names<'_> {
             type Break = &'static str;
@@ -101,9 +104,21 @@ impl Tables {
                 self.subqueries -= 1;
                 ControlFlow::Continue(())
             }
+            fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+                if let Some(keyword) = keyword(expr) {
+                    let none = Expr::value(sqlparser::ast::Value::Null);
+                    self.keywords.push(std::mem::replace(keyword, none));
+                }
+                ControlFlow::Continue(())
+            }
             // After the children: what a name is replaced by is not visited.
             fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
                 crate::planning::check();
+                if let Some(place) = keyword(expr)
+                    && let Some(keyword) = self.keywords.pop()
+                {
+                    *place = keyword;
+                }
                 let Expr::Identifier(name) = expr else {
                     return ControlFlow::Continue(());
                 };
@@ -128,6 +143,7 @@ impl Tables {
             tables: self,
             seen,
             subqueries: 0,
+            keywords: Vec::new(),
         };
         match node.visit(&mut names) {
             ControlFlow::Continue(()) => Ok(()),
@@ -181,6 +197,32 @@ fn has_bare_names<T: Visit>(node: &T) -> bool {
         }
     }
     node.visit(&mut Bare).is_break()
+}
+
+/// The argument of a call that is a keyword, though it is read as a name:
+/// the unit of `TIMESTAMPDIFF` and `TIMESTAMPADD` and the type of
+/// `GET_FORMAT`.
+fn keyword(expr: &mut Expr) -> Option<&mut Expr> {
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    let [name] = function.name.0.as_slice() else {
+        return None;
+    };
+    let name = &name.as_ident()?.value;
+    if !["TIMESTAMPDIFF", "TIMESTAMPADD", "GET_FORMAT"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    let FunctionArguments::List(list) = &mut function.args else {
+        return None;
+    };
+    match list.args.first_mut() {
+        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) => Some(first),
+        _ => None,
+    }
 }
 
 /// What a select item is called, and what it stands for.
