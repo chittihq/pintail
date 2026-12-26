@@ -1079,16 +1079,41 @@ pub(super) fn bind_scalar_function(
         // combine into the instant they name.
         "TIMESTAMP" if matches!(args.len(), 1 | 2) => {
             let first = args.remove(0);
+            let target = DataType::DateTime64 {
+                fsp: temporal_argument_precision(&first),
+            };
+            // Text that is no date is NULL, as in a cast that is written.
+            let text = matches!(first.data_type, Some(DataType::Utf8));
+            let function = if text {
+                ScalarFunction::DeclaredCast {
+                    target,
+                    characters: None,
+                }
+            } else {
+                ScalarFunction::Cast(target)
+            };
+            if text && args.is_empty() {
+                return bind_scalar(function, vec![first]);
+            }
+            let mut operands = vec![first];
+            if text {
+                // A time is added to a date with a zero month or day in
+                // every mode, and to 30 February in one only.
+                let mode = crate::session_parse_mode();
+                let policy = (u64::from(mode.allow_invalid_dates) << 2)
+                    | (u64::from(mode.time_truncate_fractional) << 3);
+                operands.push(BoundExpr {
+                    data_type: Some(DataType::UInt64),
+                    nullable: false,
+                    kind: BoundExprKind::Literal(Value::UInt64(policy)),
+                });
+            }
             let datetime = BoundExpr {
-                data_type: Some(DataType::DateTime64 {
-                    fsp: temporal_argument_precision(&first),
-                }),
+                data_type: Some(target),
                 nullable: true,
                 kind: BoundExprKind::Scalar {
-                    function: ScalarFunction::Cast(DataType::DateTime64 {
-                        fsp: temporal_argument_precision(&first),
-                    }),
-                    args: vec![first],
+                    function,
+                    args: operands,
                 },
             };
             if args.is_empty() {
@@ -3580,11 +3605,22 @@ fn integer_reads(function: ScalarFunction, args: Vec<BoundExpr>) -> Vec<BoundExp
         .collect()
 }
 
-#[allow(clippy::too_many_lines)] // a flat type-dispatch table reads best unsplit
 pub(super) fn bind_scalar(
     function: ScalarFunction,
     args: Vec<BoundExpr>,
 ) -> Result<BoundExpr, BindError> {
+    let mut bound = typed_scalar(function, args)?;
+    // A value alone can make it NULL, whatever its arguments are.
+    if let BoundExprKind::Scalar { function, args } = &bound.kind
+        && function.answers_null(args)
+    {
+        bound.nullable = true;
+    }
+    Ok(bound)
+}
+
+#[allow(clippy::too_many_lines)] // a flat type-dispatch table reads best unsplit
+fn typed_scalar(function: ScalarFunction, args: Vec<BoundExpr>) -> Result<BoundExpr, BindError> {
     let args = if matches!(
         function,
         ScalarFunction::Abs { .. }

@@ -156,6 +156,14 @@ fn a_null_from_values_is_not_outside_of_a_list() {
         );
         assert_eq!(run(&sql).0, Ok(1), "{sql}");
     }
+    // A constant that is no date is NULL for every row.
+    for unknown in ["DATE('2020-13-01')", "YEAR('x')", "TO_DAYS('')"] {
+        let sql = format!(
+            "SELECT a.id FROM amounts a WHERE {unknown} NOT IN \
+             (SELECT b.id + 100 FROM amounts b WHERE b.id = a.id)"
+        );
+        assert_eq!(run(&sql).0, Ok(0), "{sql}");
+    }
     let steps = "WITH RECURSIVE c (n, m) AS \
          (SELECT 1, 1 UNION ALL SELECT n + 1, NULL FROM c WHERE n < 3) \
          SELECT a.id FROM amounts a WHERE a.id + 10 NOT IN (SELECT c.m FROM c WHERE c.n = a.id)";
