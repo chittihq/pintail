@@ -989,6 +989,24 @@ impl Simulation {
         Ok(true)
     }
 
+    /// Of the files that were read in this log, one is there as it was and
+    /// another is not, which no log does by itself: it was started over, and has
+    /// come to a file of that number within the same second.
+    fn speaks_for_both(&self) -> bool {
+        let server = self.server();
+        let read = self.metadata.source_mark(SourceMark::LogHeads, DATABASE);
+        let read = read.expect("a mark").unwrap_or_default();
+        let is_read = |file: &File, begun: &str| {
+            let sent_by = SERVERS[server.id];
+            let head = format!("\"file\":\"{}\",\"begun\":{begun}", file.name());
+            read.split("},{")
+                .any(|of| of.contains(&head) && of.contains(sent_by))
+        };
+        let same = |file: &File| is_read(file, &format!("{},", file.begun));
+        let mut files = server.files.iter();
+        files.clone().any(same) && files.any(|file| is_read(file, "") && !same(file))
+    }
+
     /// The stream or the copy ends where somebody is asked.
     fn asks(&mut self) -> Result<bool, Ended> {
         let server = self.server();
@@ -1004,7 +1022,7 @@ impl Simulation {
             let elsewhere = place.is_none_or(|place| !place.ahead.is_empty())
                 && !applied.minus(&purged).is_empty();
             let is_what_it_was = !anew || !elsewhere && purged.minus(&applied).is_empty();
-            if is_what_it_was {
+            if is_what_it_was && !self.speaks_for_both() {
                 self.fail("somebody is asked about a server that is what it was");
             }
         }
@@ -1258,8 +1276,10 @@ impl Simulation {
         self.alone[table] = unnamed.then_some(id);
         self.repairs += 1;
         for seen in self.seen.values_mut().filter(|_| !is_the_rest) {
-            // Of the others nothing is said by those that this one lacks.
-            seen.copied[table].clear();
+            // Of the others nothing is said by those that this one lacks. It
+            // was copied from this one before, and is not whole until it is
+            // again.
+            seen.copied[table].retain(|from| *from == id);
         }
         self.tick()?;
         let visible = self.server().visible();
