@@ -36,6 +36,8 @@ const nonce = Date.now().toString(36)
 /// PINTAIL_E2E_MYSQL_IMAGE=mysql:8.0 runs the older-major leg (the reuse
 /// path recreates a keep-container whose image differs).
 const MYSQL_IMAGE = process.env.PINTAIL_E2E_MYSQL_IMAGE ?? 'mysql:8.4'
+/// The sql_mode of the source and of every session with Pintail.
+const SQL_MODE = 'NO_ENGINE_SUBSTITUTION'
 const KEEP_MYSQL = process.env.PINTAIL_E2E_KEEP_MYSQL === '1'
 /// Base binlog row metadata for the whole gate. MySQL's own default is
 /// MINIMAL, so that is the production shape the gate runs by default;
@@ -4615,6 +4617,9 @@ async function startPintail(queryMemoryLimit?: number, extraEnv: Record<string, 
         // Test cadence: every adoption/auto-include/re-probe wait in the
         // lifecycle phases is a multiple of the supervisor interval.
         PINTAIL_SUPERVISOR_INTERVAL_MS: SUPERVISOR_MS,
+        // The source's own mode, set below: MySQL declares the columns of text
+        // functions by whether it is strict.
+        PINTAIL_SQL_MODE: SQL_MODE,
         PINTAIL_SIDE_INDEX_TRACE: '1',
         // jemalloc keeps freed pages for ten seconds by default, and on macOS
         // that shows up in RSS as if it were live; the memory-pressure phase
@@ -4683,7 +4688,7 @@ async function main() {
     '--gtid-mode=ON',
     '--enforce-gtid-consistency=ON',
     '--default-time-zone=+00:00',
-    '--sql-mode=NO_ENGINE_SUBSTITUTION',
+    `--sql-mode=${SQL_MODE}`,
   )
   mysqlStarted = true
   const mysqlPort = await publishedPort(mysqlName, 3306)
