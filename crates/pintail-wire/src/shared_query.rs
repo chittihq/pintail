@@ -265,6 +265,14 @@ impl SharedQueries {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             match &state.outcome {
+                // KILL, a client that is gone or the server's memory: the
+                // caller's own execution says which, and it does so before
+                // it reads anything.
+                _ if pintail_exec::statement_is_cancelled() => {
+                    state.followers -= 1;
+                    self.counters.fell_back.fetch_add(1, Ordering::Relaxed);
+                    return Join::Alone;
+                }
                 Outcome::Ready(output) => {
                     let output = Arc::clone(output);
                     state.followers -= 1;
@@ -651,6 +659,42 @@ mod tests {
              waited {waited:?}"
         );
         assert_eq!(coordinator.stats().fell_back, 1);
+    }
+
+    /// A statement that is stopped while it waits does not sit out the
+    /// other's execution, and is not given its answer either.
+    #[test]
+    fn a_stopped_waiter_leaves_at_once_and_takes_no_answer() {
+        let coordinator = coordinator();
+        for (sql, finishes) in [("SELECT 41", false), ("SELECT 42", true)] {
+            let key = key(sql);
+            let Join::Lead(leader) = coordinator.join(&key, None) else {
+                panic!("leads");
+            };
+            let cancellation = pintail_exec::ExecutionCancellation::new();
+            let (left, joined) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn({
+                let (coordinator, key) = (Arc::clone(&coordinator), key.clone());
+                let cancellation = cancellation.clone();
+                move || {
+                    let joined = pintail_exec::with_execution_cancellation(cancellation, || {
+                        coordinator.join(&key, None)
+                    });
+                    left.send(matches!(joined, Join::Alone)).expect("a reader");
+                }
+            });
+            until("the waiter to park", || coordinator.followers(&key) == 1);
+            cancellation.cancel();
+            if finishes {
+                leader.succeeded(&output(1));
+                assert_eq!(joined.recv(), Ok(true), "a stopped statement was answered");
+            } else {
+                // The leader is still at it.
+                assert_eq!(joined.recv_timeout(Duration::from_secs(10)), Ok(true));
+                drop(leader);
+            }
+            waiter.join().expect("waiter");
+        }
     }
 
     #[test]

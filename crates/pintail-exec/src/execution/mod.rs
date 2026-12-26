@@ -265,6 +265,18 @@ pub(crate) fn thread_cancellation() -> Option<ExecutionCancellation> {
     EXECUTION_CANCELLATION.with(|current| current.borrow().clone())
 }
 
+/// Whether the statement this thread runs was told to stop, by KILL, by its
+/// client going away or by the memory watchdog.
+#[must_use]
+pub fn statement_is_cancelled() -> bool {
+    EXECUTION_CANCELLATION.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(ExecutionCancellation::is_cancelled)
+    })
+}
+
 /// Plans a subquery while its statement runs, within `memory_limit`. What
 /// comes with the plan is to be kept for as long as it runs.
 fn plan_subquery(
