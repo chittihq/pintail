@@ -42,6 +42,10 @@ stays readable as a list of things to fix.
   and its rows, each by itself, so a statement can make the server hold several
   times the limit. A server with 4 GB has no room left when 16 or more clients
   send statements just under the limit at once.
+- Many large joins at once can take more memory than is counted. With 32
+  clients that each joined four tables of 1.5 million rows of about 200 bytes,
+  a server with 4 GB and the default limits ran out of memory in 6 of 8 runs.
+  With 16 it did not, and refused some of the statements.
 - The text `EXECUTE` makes of a prepared statement and its variables is held
   more than once while the statement runs, and only making it counts against
   the memory limits. Several connections that execute with variables of tens
@@ -71,17 +75,6 @@ stays readable as a list of things to fix.
   membership sides must be provably non-nullable, because with a possible
   NULL MySQL's three-valued `NOT IN` diverges from an anti join, and those
   shapes reject.
-- A column written without its table can be taken for the wrong one in a
-  correlated subquery over a join, without an error. It takes a column of the
-  second or a later table of the subquery that the outer query's table has as
-  well: `(SELECT COUNT(*) FROM a JOIN b ON b.a_id = a.id WHERE a.k = o.k AND
-  a.x = v)` can read `v` from `o` where MySQL reads it from `b`. `IN`,
-  `EXISTS` and `ORDER BY ... LIMIT 1` are affected alike. Write the table
-  before the column.
-- `ORDER BY o.k` in a scalar subquery with `LIMIT 1`, where `o` is the outer
-  table, reads the column `k` of the subquery's own table if that has one, and
-  can so take another row than MySQL. If it has none, the subquery is refused
-  with error 1054.
 - A subquery in `GROUP BY` that itself holds a part executed for each row, a
   correlated `LATERAL` table or a correlated subquery with `LIMIT`, is refused
   with error 1105 ("unresolved subquery reached expression compilation"),
@@ -198,9 +191,6 @@ stays readable as a list of things to fix.
   built again, and a warning raised over its rows can be reported twice, if
   what was read of the right side passed a sixteenth of the query's memory or
   the left side was being read already.
-- A `LATERAL` body that puts an outer column beside an aggregate is refused:
-  `LATERAL (SELECT DATEDIFF(o.d, MAX(p.d)) FROM p ...)` fails with "neither
-  grouped nor aggregated", where MySQL answers.
 - `CHAR(... USING ...)` over a column can reserve far more memory than it
   needs: `HEX(CHAR(id, 300 USING utf32))` over 100,000 rows asks for 13 GB and
   fails at a 4 GB limit.
@@ -643,6 +633,10 @@ stays readable as a list of things to fix.
   error 1111: the same subquery in WHERE (`WHERE c = (SELECT MIN(c))`), and
   one that mixes such an aggregate with one reading no column
   (`(SELECT SUM(c) + COUNT(*))`).
+- With a FROM, an aggregate over columns of the outer query alone is
+  evaluated in the subquery, where MySQL evaluates it in the outer query:
+  `(SELECT SUM(o.x) FROM t WHERE ...)` can answer something else than MySQL,
+  or answer where MySQL reports error 1242.
 - `COUNT(DISTINCT x)` over an expression that reads no column and differs
   from row to row (`UUID()`, `UUID_SHORT()`, `RAND()`) counts every row.
   MySQL's answer depends on its plan: 1 in an ungrouped query, every row
@@ -1392,7 +1386,12 @@ stays readable as a list of things to fix.
 - `DATABASE()` and `SCHEMA()` selected beside a table answer the session's
   database, but their result metadata is that of the name itself: `NOT
   NULL` and as long as the name, where MySQL reports a nullable column as
-  long as the longest name it allows.
+  long as the longest name it allows. `GET_FORMAT` is declared `NOT NULL`,
+  too, and so are `USER()`, `CHARSET()` and `COLLATION()` under a strict
+  `sql_mode`, where MySQL says nullable. `MAKE_SET` and `EXPORT_SET` are
+  declared nullable, where MySQL says `NOT NULL`.
+- `FROM_DAYS(n)` is NULL for `n` from 3,652,425 to 3,652,499, as in MySQL, but
+  `FROM_DAYS(n) NOT IN (SELECT ...)` can leave out such a row that MySQL keeps.
 - `caching_sha2_password` serves both the fast-auth exchange and the
   full-authentication fallback (RSA key exchange toward a per-process
   keypair, or cleartext from a client that trusts its transport), validated

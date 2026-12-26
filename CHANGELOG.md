@@ -75,7 +75,9 @@ its `gtid_mode` was changed.
   columns from the optional side of an outer join through a derived table, a
   table expression, parentheses or a `LATERAL` table, and `LAG` and `LEAD` with
   a default over a nullable column. A client that relied on `NOT NULL` read a
-  wrong value for the NULL.
+  wrong value for the NULL. Text functions such as `CONCAT` and `REPLACE` are
+  nullable under a strict `sql_mode` alone, and functions that always have a
+  value (`LENGTH(x)`, `ABS(x)`) follow their argument.
 
 ### Fixed
 
@@ -116,7 +118,17 @@ its `gtid_mode` was changed.
   without `GROUP BY` always has a row.
 - `(SELECT COUNT(*) + o.id FROM t WHERE t.k = o.id)` is answered. It was refused
   under `ONLY_FULL_GROUP_BY`, and without that mode it was NULL for an outer row
-  that `t` has no match for.
+  that `t` has no match for. A `LATERAL` table that puts an outer column beside
+  an aggregate is answered as well.
+- A column written without its table in a correlated subquery over a join is
+  taken from the subquery's own tables, as in MySQL. A condition on a column of
+  the second or a later table that the outer row has as well could read the
+  outer row's: a scalar `COUNT`, `IN`, `EXISTS` and `ORDER BY ... LIMIT 1` then
+  counted, found or returned other rows. A column merged by `USING` or `NATURAL`
+  in a join in parentheses had the same fault.
+- `ORDER BY o.k` in a subquery, with `o` a table of the outer query, sorts by
+  nothing, as in MySQL. It sorted by a select item of that name, so that `LIMIT`
+  took another row, or was refused with error 1054.
 - `ORDER BY` a column of a `LATERAL` set operation that selects an outer `ENUM`
   sorts by its text, as in MySQL. It sorted by the place in the declaration.
 - Long and deep statements no longer end the server: a few hundred conditions
@@ -181,6 +193,9 @@ its `gtid_mode` was changed.
 - The memory of a statement no longer doubles with every step of a chain of
   common table expressions or of derived tables inside each other. 18 steps
   ended a server with 4 GB.
+- A correlated subquery that puts a column of the outer query beside an
+  aggregate (`(SELECT COUNT(*) * o.rate FROM t WHERE t.k = o.id)`) is answered
+  for all outer rows at once.
 - A schema statement in the stream reads the shapes only of the tables it is
   about, and none for a `TRUNCATE`, a `DROP` or a table that is not mirrored.
   The stream waits for that.
