@@ -345,6 +345,8 @@ struct Simulation {
     /// What there was when everything was copied from a server.
     dealt_with: BTreeMap<usize, News>,
     made: Option<Made>,
+    /// The rows that a copy of everything was to bring, until it is whole.
+    to_come: BTreeSet<u32>,
     copies: usize,
     questions: usize,
     unseen: usize,
@@ -419,6 +421,7 @@ impl Simulation {
             repairs: 0,
             dealt_with: BTreeMap::new(),
             made: None,
+            to_come: BTreeSet::new(),
             copies: 0,
             questions: 0,
             unseen: 0,
@@ -1037,6 +1040,7 @@ impl Simulation {
         }
         let executed = self.server().committed();
         let visible = self.server().visible();
+        self.to_come.clone_from(&visible);
         let place = LogPlace {
             server: SERVERS[id].to_owned(),
             file: file.name(),
@@ -1048,6 +1052,10 @@ impl Simulation {
         // In the order the copy writes them.
         self.mark(SourceMark::UnnamedOn, owed.as_deref());
         self.made = Some((id, in_turn, unnamed));
+        // It is kept from here on, also where the copy goes no further.
+        if unnamed {
+            self.sees(id);
+        }
         if let Some(seen) = self.seen.get_mut(&id) {
             seen.again = unnamed;
         }
@@ -1073,14 +1081,12 @@ impl Simulation {
             .expect("a position");
         self.stands_on = rights.then_some(id);
         self.read_of[id] = Some(self.taken);
-        if unnamed {
-            self.sees(id);
-        }
         for table in 0..TABLES.len() {
             self.tick()?;
             self.has_copied(table, &visible);
         }
         self.settles_what_was_seen();
+        self.to_come.clear();
         self.copies += 1;
         // The rows of a table are another server's, unless they are as good.
         self.repairs += u32::from(!in_turn);
@@ -1154,13 +1160,17 @@ impl Simulation {
             .retain(|row| table_of(*row) != table || !visible.contains(row));
         // What another one wrote without a name, and was not seen to, can be
         // here by a copy alone. Nothing tells that this server lacks it.
-        let lost = self.rows.difference(&visible);
+        let lost = self.rows.union(&self.to_come);
+        let lost = lost.filter(|row| !visible.contains(row));
         let lost = lost.filter(|row| table_of(**row) == table);
         let lost = lost.filter(|row| !self.seen.contains_key(&self.wrote[row]));
         self.excused.extend(lost);
         self.has_copied(table, &visible);
-        if is_the_rest && self.unfinished().is_empty() {
-            self.settles_what_was_seen();
+        if self.unfinished().is_empty() {
+            self.to_come.clear();
+            if is_the_rest {
+                self.settles_what_was_seen();
+            }
         }
         self.tick()
     }
@@ -1211,10 +1221,12 @@ impl Simulation {
         let mut server = self.servers[self.led_to].clone();
         let known = (&applied, None, None);
         let judged = guard::judged_by(&mut server, known, Some(&doubted), name);
-        if self.runtime.block_on(judged).expect("an answer").is_some() {
+        let judged = self.runtime.block_on(judged).expect("an answer");
+        if let guard::Judged::Another(why) = judged {
+            self.tell(|| format!("doubted, {doubted:?}, applied {applied}: {why}"));
             return true;
         }
-        if doubted.further {
+        if doubted.further && judged == guard::Judged::Goes {
             lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), false)
                 .expect("further");
         } else {
@@ -1336,6 +1348,11 @@ impl Simulation {
                 self.fail(&format!("the place is there: {what}"));
             }
             return self.recovers(&what);
+        }
+        if place.is_some_and(|place| !self.has(place)) {
+            // Another file, of the same second, passes for the one of the
+            // place. What is read of that log can come out later.
+            self.read_of[id] = None;
         }
         self.tick()?;
         let named = |name: &str| files.iter().position(|file| file.name() == name);
@@ -1544,6 +1561,7 @@ impl Simulation {
         if !position.heads.iter().any(|head| head.file == place.file) {
             return;
         }
+        self.stands_on = Some(self.led_to);
         if let Some(file) = files.iter().find(|file| file.name() == place.file) {
             self.is_at(&place, file.is);
         }

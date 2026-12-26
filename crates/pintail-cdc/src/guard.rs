@@ -1274,7 +1274,23 @@ pub(crate) async fn another_history(
         .heads
         .iter()
         .rfind(|head| head.tells() && head.sent_by.as_deref() == Some(name));
-    judged_by(server, (applied, recorded, head), None, name).await
+    let judged = judged_by(server, (applied, recorded, head), None, name).await?;
+    Ok(match judged {
+        Judged::Another(why) => Some(why),
+        Judged::NewLog | Judged::Goes => None,
+    })
+}
+
+/// What the log of a server says of its history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Judged {
+    /// It is another one, for this reason: an operator decides.
+    Another(String),
+    /// The log was started over, and nothing that was read is numbered again.
+    /// None of the files that were read of it says anything any more.
+    NewLog,
+    /// Nothing is said against it.
+    Goes,
 }
 
 /// [`another_history`], by the place that is `recorded` in this log, the last
@@ -1284,12 +1300,12 @@ pub(crate) async fn judged_by(
     (applied, recorded, head): (&MysqlGtidSet, Option<&LogPlace>, Option<&LogHead>),
     doubted: Option<&Doubted>,
     name: &str,
-) -> Result<Option<String>, CdcError> {
+) -> Result<Judged, CdcError> {
     let head = doubted.map_or(head, |doubted| Some(&doubted.last));
     let (file, position, begun) = match (recorded, head) {
         (Some(at), _) => (at.file.as_str(), at.position, at.begun),
         (None, Some(head)) => (head.file.as_str(), 4, (head.begun, head.server)),
-        (None, None) => return Ok(None),
+        (None, None) => return Ok(Judged::Goes),
     };
     let shows = match shown_by_its_log(server, (file, position, begun)).await {
         Err(error) if is_an_answer(&error) => Shows::Gone,
@@ -1301,14 +1317,14 @@ pub(crate) async fn judged_by(
         (shows, _) => shows,
     };
     let certain = match shows {
-        Shows::Nothing => return Ok(None),
+        Shows::Nothing => return Ok(Judged::Goes),
         Shows::Another(why) => Some(why),
         Shows::Gone => None,
     };
     let read = match recorded {
         _ if certain.is_some() => applied.clone(),
         Some(at) => applied.minus(&MysqlGtidSet::parse(&at.ahead)?),
-        None => return Ok(None),
+        None => return Ok(Judged::Goes),
     };
     let mut looks = 0;
     loop {
@@ -1326,12 +1342,14 @@ pub(crate) async fn judged_by(
                 server.pause().await;
                 continue;
             }
-            return Ok(again.then(|| {
-                format!(
+            return Ok(if again {
+                Judged::Another(format!(
                     "its {file}, where this mirror stands, is gone, and it does not count all \
                      that was read there as purged"
-                )
-            }));
+                ))
+            } else {
+                Judged::Goes
+            });
         };
         // What it numbered itself and purged since cannot be told from what had
         // those numbers before, once it has purged more than was read here.
@@ -1340,7 +1358,11 @@ pub(crate) async fn judged_by(
         let past = !own.minus(applied).is_empty()
             && !applied.numbered_by(name, true).is_empty()
             && !has_its_first_file(&server.files().await?);
-        return Ok((again || past).then(|| why.clone()));
+        return Ok(if again || past {
+            Judged::Another(why.clone())
+        } else {
+            Judged::NewLog
+        });
     }
 }
 
@@ -1425,7 +1447,7 @@ pub(crate) async fn is_another_history(
     server: (Option<&str>, Option<&str>),
     applied: &MysqlGtidSet,
     doubted: &Doubted,
-) -> Result<Option<String>, CdcError> {
+) -> Result<Judged, CdcError> {
     let mut connection = pintail_probe::connect(pool).await?;
     let answers = server_identity(&mut connection).await;
     if (answers.called.as_deref(), answers.name.as_deref()) != server {

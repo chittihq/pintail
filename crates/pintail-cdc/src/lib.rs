@@ -2187,18 +2187,18 @@ async fn run_cdc_inner(
                             // Of the server that sends this log, whichever
                             // else answers at its address.
                             let server = (stream_called.as_deref(), stream_server.as_deref());
-                            let another = Box::pin(in_time(guard::is_another_history(
+                            let judged = Box::pin(in_time(guard::is_another_history(
                                 source.pool(),
                                 server,
                                 applied,
                                 &doubted,
                             )))
                             .await?;
-                            if another.is_some() {
-                                other_log = another;
+                            if let guard::Judged::Another(why) = judged {
+                                other_log = Some(why);
                                 break;
                             }
-                            if doubted.further {
+                            if doubted.further && judged == guard::Judged::Goes {
                                 lineage::log_opened_by_name(&metadata, database_id, head, false)?;
                             } else {
                                 lineage::log_renumbered(&metadata, database_id, head)?;

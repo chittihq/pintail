@@ -4703,6 +4703,10 @@ async fn what_is_owed_outlives_a_copy_that_was_cut_short() {
         ("repaired from another one", true),
         ("whole, and repaired from another one", true),
         ("begun anew at another one", true),
+        (
+            "seen after a whole one, and repaired from another one",
+            true,
+        ),
         ("repaired from the same", false),
     ] {
         let mut mirror = Mirror::of(line).await;
@@ -4712,18 +4716,29 @@ async fn what_is_owed_outlives_a_copy_that_was_cut_short() {
             "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
              INSERT INTO line VALUES (20);",
         );
-        assert_eq!(mirror.looks().await, (false, true), "{case}");
+        let seen_after = case.starts_with("seen after");
+        if !seen_after {
+            assert_eq!(mirror.looks().await, (false, true), "{case}");
+        }
         mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON;");
         let other = second_server(&mirror, "(1)");
         other
             .query_batch("SET sql_log_bin = 0; CREATE TABLE kept (id INT PRIMARY KEY);")
             .expect("the other table");
+        if seen_after {
+            // The copy brings the row. Then the server is seen so once more.
+            mirror.copy_everything_again().await;
+            assert_eq!(mirror.looks().await, (false, false), "{case}");
+            mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE;");
+            assert_eq!(mirror.looks().await, (false, true), "{case}");
+            mirror.source("SET GLOBAL gtid_mode = ON;");
+        }
 
         let first = mirror.probe().await;
         if case.starts_with("whole") {
             mirror.copy_everything_again().await;
             assert_eq!(mirror.looks().await, (false, false), "{case}");
-        } else {
+        } else if !seen_after {
             mirror
                 .metadata()
                 .begin_resnapshot(DATABASE_ID, None, NOW)

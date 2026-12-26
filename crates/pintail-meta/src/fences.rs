@@ -906,32 +906,36 @@ impl MetaStore {
     ///
     /// Returns an error when the settings cannot be read or written.
     pub fn a_table_is_copied_from(&self, database_id: &str, server: &str) -> Result<()> {
-        let owed = self.servers_owed_for(database_id)?;
-        let mixed = owed
+        let mut servers = self.servers_owed_for(database_id)?;
+        let mixed = servers
             .iter()
             .any(|known| known.copying.as_deref().is_some_and(|from| from != server));
+        for known in &mut servers {
+            known.in_part |= known.server == server;
+            if mixed {
+                known.copying = None;
+                known.in_turn = false;
+                known.settled_by.clear();
+                known.since = false;
+            } else if known.copying.is_none() {
+                known.settled_by.retain(|by| by == server);
+                known.since &= known.settled_by.contains(&known.server);
+            }
+        }
+        // What a copy brought of a transaction without a GTID goes with the
+        // table, and is before the place. Whether the server that wrote it was
+        // seen so before that copy or after it makes no difference. Where
+        // nothing is owed the place stays: without it, and without a copy, what
+        // comes after it would not be told of either.
         let place = self.log_place(database_id)?.map(|place| place.server);
-        let says_nothing = place.filter(|place| place != server).is_some_and(|place| {
-            mixed || owed.iter().any(|known| known.settled_by.contains(&place))
+        let says_nothing = place.is_some_and(|place| {
+            place != server && servers.iter().any(|known| known.counts_at(&place))
         });
         // Before the debt: without a place it counts whatever becomes of this.
         if says_nothing {
             self.set_source_mark(SourceMark::Place, database_id, None)?;
         }
-        self.change_owed(database_id, |servers| {
-            for known in servers {
-                known.in_part |= known.server == server;
-                if mixed {
-                    known.copying = None;
-                    known.in_turn = false;
-                    known.settled_by.clear();
-                    known.since = false;
-                } else if known.copying.is_none() {
-                    known.settled_by.retain(|by| by == server);
-                    known.since &= known.settled_by.contains(&known.server);
-                }
-            }
-        })
+        self.change_owed(database_id, |before| *before = servers)
     }
 
     /// Whether the database is polled at the moment. A position in a log that
@@ -1214,6 +1218,26 @@ mod tests {
             .expect("noted");
         assert_eq!(mirror.owed(), ["a:[]"]);
         assert_eq!(mirror.metadata.log_place("db").expect("read"), None);
+    }
+
+    /// What `a` wrote so is in the table that comes from it, and the place in
+    /// the log of `b` tells of what comes after.
+    #[test]
+    fn a_place_stays_where_nothing_is_owed() {
+        let mirror = Mirror::new();
+        let metadata = &mirror.metadata;
+        metadata.owe_for_server("db", "a").expect("owed");
+        mirror.copies("a");
+        let mut place = metadata.log_place("db").expect("read").expect("a place");
+        place.server = "b".to_owned();
+        metadata
+            .set_source_mark(SourceMark::Place, "db", Some(&place.encoded()))
+            .expect("the place");
+        metadata.a_table_is_copied_from("db", "a").expect("noted");
+        assert_eq!(metadata.log_place("db").expect("read"), Some(place));
+        metadata.a_table_is_copied_from("db", "c").expect("noted");
+        assert_eq!(mirror.owed(), ["a:[]"]);
+        assert_eq!(metadata.log_place("db").expect("read"), None);
     }
 
     /// Each of three servers was seen so. They cost one copy each, and a copy
