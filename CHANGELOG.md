@@ -6,8 +6,166 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+The metadata schema stays at version 26 and the segment format at version 8,
+so this version and 0.1.9 open each other's directories. An older one started
+again has its own faults again.
+
+Two faults of earlier releases can have left changes out that an upgrade does
+not always bring back: see the first two entries under Fixed. Take a forced
+snapshot after the upgrade, and not before, if the source changed servers or
+its `gtid_mode` was changed.
+
+### Added
+
+- A table whose source converted it to another character set without that being
+  recorded here is named by the advice to resync, in the log and in its status
+  (`resync_advised`, reason `streamed_in_another_character_set`). Text written
+  since the conversion is stored garbled there until the table is resynced.
+  The source is asked for its character sets once after each start.
+- The snapshot status says for each paused table what the pause does and how
+  long it lasts (`paused`).
+
+### Changed
+
+- A statement that runs out of time answers error 3024, as in MySQL. It was
+  1317, which is now only the answer of a statement that was killed or stopped
+  to free memory. A client that looks for 1317 to notice a time-out has to look
+  for 3024.
+- A join of more than 61 tables is refused with error 1116, as in MySQL.
+- `+`, `-` and `*` with one unsigned side are declared `BIGINT UNSIGNED`, as in
+  MySQL, and a result below zero is refused with error 1690 where it is a column
+  of the result: `u - 5`, `5 - u`, `COUNT(*) - u`, `MAX(u) - 500` and `u * -1`
+  over an `INT UNSIGNED` column `u`. 0.1.9 did so for two unsigned sides alone
+  and answered these with a negative number. `SUM(u) - 5`, `COUNT(*) - 500` and
+  `CAST(u AS SIGNED) - 5` have a sign and are answered. `NO_UNSIGNED_SUBTRACTION`
+  in the session's `sql_mode` gives a difference its sign back, and does nothing
+  for `*`.
+- While a source that is followed by GTIDs has another `gtid_mode` than `ON`,
+  Pintail waits. The tables answer with the rows they have, nothing is copied,
+  and `waiting_for_source` in the status says which mode the source is in and
+  what to do. It goes on by itself once the mode is `ON`. Up to now everything
+  was copied again in every cycle. A source that is to stay in another mode has
+  to be polled.
+- With GTIDs, a source whose binary log was started over with its history put
+  back is copied once, with the reason in the log. The copy is needed because a
+  transaction without a GTID in the old log could not be told.
+- A pause stays with the name of its table. A paused table that is dropped and
+  created again is copied as it is then and stays paused, and a rename takes the
+  pause along. Changes to such a table were applied until the end of that
+  replication cycle, and a rename or a crash at the wrong moment ended the pause
+  or left the table without the changes it had passed over.
+- Reading and planning a statement counts against its memory limit, its time
+  limit and the server's memory budget, and `KILL QUERY` stops them. A statement
+  that needs too much is refused with error 1105, which says which limit it was.
+  Such statements could end the server before.
+- A statement may be nested 4,000 levels deep, its plan 1,024, and a `CASE` may
+  have 20,000 branches, a query 20,000 set operations and a statement 1,000,000
+  words and operators. Beyond that it is refused with error 1064.
+- Threads that run statements reserve a stack of 128 MiB of address space each
+  and use only what a statement needs. `RUST_MIN_STACK` is no longer needed. A
+  host that does not let a process reserve more memory than there is
+  (`vm.overcommit_memory = 2`, or a limit by `ulimit -v`) can be unable to start
+  the server, which then says what to change.
+- `PREPARE ... FROM` and `EXECUTE ... USING` take a text or a user variable and
+  nothing else. Other expressions were read there, which MySQL refuses.
+- A reserved word behind a period and a space or a comment (`t . from`) is a
+  syntax error, as in MySQL. Directly behind the period it is a name.
+- More result columns are declared nullable, as in MySQL: functions that can
+  answer NULL for values (`SQRT(x)`, `x / y`), a constant cast to a date or time,
+  columns from the optional side of an outer join through a derived table, a
+  table expression, parentheses or a `LATERAL` table, and `LAG` and `LEAD` with
+  a default over a nullable column. A client that relied on `NOT NULL` read a
+  wrong value for the NULL.
+
 ### Fixed
 
+- With GTIDs, the first changes after a switch to another server are no longer
+  left out. It happened where the last changes to the mirrored tables before the
+  switch were deletes that had been stored and merged, usually a large clean-up,
+  and the new server numbered its transactions from one; a new GTID tag did the
+  same. The database read as caught up. Releases 0.1.7 to 0.1.9 have the fault.
+  Where one of them left a trace of it the upgrade copies everything again and
+  says why. After a first switch there is often none.
+- Transactions that a source wrote without a GTID while its `gtid_mode` was not
+  `ON` are no longer passed over once it is `ON` again. Where the log cannot show
+  that there were none, everything is copied once, with the reason in the log.
+  The database read as caught up without them. Releases 0.1.6 to 0.1.9 have the
+  fault, and an upgrade does not bring such rows back.
+- `t.from` in a select list no longer takes the parentheses off a later item:
+  `SELECT t.from, (t.a + 1) * 2 FROM t` answered `t.a + 1 * 2`. A column named
+  like another clause word (`t.limit`) could have a later part of the `FROM`
+  clause refused, and one named like an `INTERVAL` unit was read as the unit.
+  A word directly behind a period is a name now.
+- A comparison takes `IN`, `BETWEEN`, `LIKE`, `REGEXP`, `MEMBER OF` and `SOUNDS
+  LIKE` as its right side, as in MySQL: `a = b IN (0, 5)` is `a = (b IN (0, 5))`
+  and was read as `(a = b) IN (0, 5)`. The upper bound of a `BETWEEN` takes
+  them as well. Statements with parentheses were right.
+- `DIV` binds like `*` and `/` everywhere. `x DIV y <> ALL (SELECT ...)`, `DIV`
+  before `ANY`, `IS TRUE`, `IS FALSE`, `IS UNKNOWN` and `MEMBER OF`, and `DIV`
+  before `RLIKE` compared the divisor instead of the quotient, and `a BETWEEN b
+  DIV c AND d` was a syntax error.
+- `NOT IN` with a correlated subquery leaves out a row whose value is NULL
+  because of a division by zero (`x / y`, `x DIV y`, `x % y NOT IN (SELECT
+  ...)`), a constant that is no date, a `TIMESTAMP(text)`, or a column of a
+  recursive table expression that is NULL in a later step. Such rows were
+  returned.
+- `TIMESTAMP('2024-02-30')` is NULL, as a cast is. It answered a day that does
+  not exist.
+- `LEFT JOIN ... ON ... AND EXISTS (SELECT COUNT(*) ...)` with a correlated
+  subquery keeps the rows for which the subquery finds nothing. An aggregate
+  without `GROUP BY` always has a row.
+- `(SELECT COUNT(*) + o.id FROM t WHERE t.k = o.id)` is answered. It was refused
+  under `ONLY_FULL_GROUP_BY`, and without that mode it was NULL for an outer row
+  that `t` has no match for.
+- `ORDER BY` a column of a `LATERAL` set operation that selects an outer `ENUM`
+  sorts by its text, as in MySQL. It sorted by the place in the declaration.
+- Long and deep statements no longer end the server: a few hundred conditions
+  chained by `OR`, rows of `VALUES` or branches of `UNION ALL` without
+  `RUST_MIN_STACK`, very many conditions in a correlated `IN` or `EXISTS`, and
+  table expressions, `ROLLUP`s or `NOT IN` inside each other. They are answered,
+  or refused by the limits under Changed.
+- The time limit and `KILL QUERY` reach a statement while it is read, bound,
+  planned and described, while a very long expression is computed, and while it
+  waits for the answer of an identical one. Text that takes long to read no
+  longer holds up other connections.
+- Statements that took time out of proportion to their length: words with two
+  readings in a chain (twenty uses of a column written `t.case` took 3.6 s),
+  `CONCAT` inside `CONCAT`, `CASE` with thousands of branches, a chain of
+  queries that names a column twice in each, and thousands of parameters.
+- A join, a scan, a sort or a membership test that ends early, as below a
+  `LIMIT`, gives back the memory it was charged, and no more than that. A
+  statement could be refused memory it had, or the server could let in more
+  than its budget. What a join makes ahead on several threads is counted as it
+  is made.
+- `EXPLAIN` of a statement that is refused gives that statement's error. It
+  complained about the form of the `EXPLAIN`.
+- `&&` is read as `AND` everywhere.
+- `SELECT id + offset` is labelled as written and not `id +`.
+- A sort with `LIMIT` over an integer column, and a counted join that was given
+  up, no longer report a warning twice.
+- A repair of rows that a cascade changed, or a full comparison, that reads a
+  table under a name another table is about to get has that table copied once
+  the stream reads the rename. It kept the rows of the other table and read as
+  healthy. Rows are no longer stored when the source goes away before it has
+  said how far its log had got.
+- An account without `REPLICATION CLIENT` can resync a single table of a source
+  that is followed by GTIDs. It was refused every time.
+- A source that takes the connection and says nothing no longer holds up the
+  stream at a schema statement without end, and one that needs more than two
+  minutes to describe its tables is given more time instead of being asked again
+  for ever.
+- Whether a source's log was started over is asked again when the source was too
+  busy to say, as at too many connections. The question was dropped for good, and
+  the mirror went on reading.
+- `DROP COLUMN` takes the column out of the indexes that the mirror lists, and
+  a schema statement about one table no longer sets back what was read of
+  another: an index or a key added meanwhile, or on MariaDB the number of
+  columns, which cost a copy of the table.
+- A table that waits for its copy because its files do not match its schema is
+  reported once, and its status keeps the first reason.
+- For a polled database, an operator's answer that a server has the same data is
+  no longer followed by the same question, or lost, when a poll stores its
+  result at that moment.
 - A long merge no longer holds up the replication of other tables.
 - Tables whose rows change after every flush are folded while changes keep
   arriving.
@@ -17,6 +175,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   leaves out. Every read of such a table resolved its rows one by one until a
   later merge took all of them. A table an earlier release left like that is
   folded in its next turns.
+
+### Performance
+
+- The memory of a statement no longer doubles with every step of a chain of
+  common table expressions or of derived tables inside each other. 18 steps
+  ended a server with 4 GB.
+- A schema statement in the stream reads the shapes only of the tables it is
+  about, and none for a `TRUNCATE`, a `DROP` or a table that is not mirrored.
+  The stream waits for that.
+- The order of a join of many tables is found without comparing all pairs again
+  at each step, which took five seconds and 30 GB of memory taken and given back
+  for 61 tables.
+- A grouped `COUNT` over a join that turns out not to pay goes on with the
+  sides it has read. A side that is a derived table, an aggregate or a join did
+  its work twice.
+- A set operation copies a text column only where it can be an `ENUM` or `SET`
+  or is computed.
+- Tables with tens of thousands of small files under one wide change are read
+  without comparing every pair of files, which took minutes before the first
+  row.
+- Very wide rows are stored in smaller blocks, so that a merge can take more
+  than two layers at a time and does not write the same rows about five times.
 
 ## [0.1.9] - 2026-12-25
 
