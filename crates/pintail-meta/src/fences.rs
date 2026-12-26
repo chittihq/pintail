@@ -100,6 +100,10 @@ impl SourceMark {
         Self::UnnamedOn,
     ];
 
+    /// Those that release 0.1.9 does not know. It moves the position, copies
+    /// tables and follows the marks it has, and leaves these as they were.
+    const SINCE_0_1_9: [Self; 2] = [Self::Place, Self::UnnamedOn];
+
     /// The mark as a checkpoint writes it beside its position.
     #[must_use]
     pub fn entry(self, database_id: &str, value: String) -> (String, String) {
@@ -342,6 +346,12 @@ fn marks_at_key(database_id: &str) -> String {
     format!("cdc.source_marks_at.{database_id}")
 }
 
+/// The same for the marks that release 0.1.9 does not know, which follows the
+/// key above and not this one.
+fn later_marks_at_key(database_id: &str) -> String {
+    format!("cdc.later_marks_at.{database_id}")
+}
+
 /// The database's position as text; empty before its first copy has one.
 fn position(connection: &Connection, database_id: &str) -> Result<String> {
     connection
@@ -372,27 +382,65 @@ fn marks_count(connection: &Connection, database_id: &str) -> Result<bool> {
     Ok(at == position(connection, database_id)?)
 }
 
+/// Whether those count that release 0.1.9 does not know: it did not move the
+/// position since.
+fn later_marks_count(connection: &Connection, database_id: &str) -> Result<bool> {
+    let at = read(connection, &later_marks_at_key(database_id))?;
+    Ok(at == Some(position(connection, database_id)?))
+}
+
+/// What is still owed after release 0.1.9 has moved the position: all of it.
+/// Nothing says which tables that one has copied, and from where.
+fn owed_again(stored: &str) -> Option<String> {
+    let servers = stored.split(';').filter_map(read_owed).map(|owed| Owed {
+        server: owed.server,
+        ..Owed::default()
+    });
+    written(&servers.collect::<Vec<_>>())
+}
+
 /// Before the position moves, or a mark is written: drops the marks an
 /// earlier release left behind the position it moved.
 pub(crate) fn settle_source_marks(connection: &Connection, database_id: &str) -> Result<()> {
-    if marks_count(connection, database_id)? {
+    if !marks_count(connection, database_id)? {
+        return remove_source_marks(connection, database_id);
+    }
+    if later_marks_count(connection, database_id)? {
         return Ok(());
     }
-    remove_source_marks(connection, database_id)
+    let owed = SourceMark::UnnamedOn.key(database_id);
+    let again = read(connection, &owed)?.and_then(|stored| owed_again(&stored));
+    for mark in SourceMark::SINCE_0_1_9 {
+        connection
+            .execute(
+                "DELETE FROM settings WHERE key = ?1",
+                [mark.key(database_id)],
+            )
+            .context("failed to clear what an earlier release has left")?;
+    }
+    if let Some(again) = again {
+        connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                (&owed, again),
+            )
+            .context("failed to keep what is owed")?;
+    }
+    Ok(())
 }
 
 /// After it: the marks that are there are of the position as it stands now.
 pub(crate) fn follow_source_marks(connection: &Connection, database_id: &str) -> Result<()> {
-    connection
-        .execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (
-                marks_at_key(database_id),
-                position(connection, database_id)?,
-            ),
-        )
-        .context("failed to follow the source's marks")?;
+    let at = position(connection, database_id)?;
+    for key in [marks_at_key(database_id), later_marks_at_key(database_id)] {
+        connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, &at),
+            )
+            .context("failed to follow the source's marks")?;
+    }
     Ok(())
 }
 
@@ -400,7 +448,7 @@ fn remove_source_marks(connection: &Connection, database_id: &str) -> Result<()>
     for key in SourceMark::ALL
         .map(|mark| mark.key(database_id))
         .into_iter()
-        .chain([marks_at_key(database_id)])
+        .chain([marks_at_key(database_id), later_marks_at_key(database_id)])
     {
         connection
             .execute("DELETE FROM settings WHERE key = ?1", [&key])
@@ -735,10 +783,15 @@ impl MetaStore {
         let Some(value) = self.setting(&mark.key(database_id))? else {
             return Ok(None);
         };
-        Ok(
-            (!self.is_polled(database_id)? && marks_count(&self.connection, database_id)?)
-                .then_some(value),
-        )
+        if self.is_polled(database_id)? || !marks_count(&self.connection, database_id)? {
+            return Ok(None);
+        }
+        Ok(match mark {
+            _ if later_marks_count(&self.connection, database_id)? => Some(value),
+            SourceMark::UnnamedOn => owed_again(&value),
+            SourceMark::Place => None,
+            _ => Some(value),
+        })
     }
 
     /// The place the position of `database_id` stands for, where that was
@@ -1080,7 +1133,10 @@ impl MetaStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogPlace, Owed, SourceMark, read_owed, written};
+    use super::{
+        LogPlace, Owed, SourceMark, marks_at_key, position, read_owed,
+        written,
+    };
     use crate::MetaStore;
 
     const NOW: &str = "2026-12-26T00:00:00Z";
@@ -1314,6 +1370,38 @@ mod tests {
         assert_eq!(mirror.owed(), ["a:[a] again"]);
         metadata.read_what_was_owed("db", "a").expect("paid");
         assert_eq!(mirror.owed(), ["a:[a]"]);
+    }
+
+    /// Release 0.1.9 has opened the data in between: it moved the position and
+    /// followed the marks it knows, from whichever server.
+    #[test]
+    fn what_an_earlier_release_leaves_is_not_taken_for_settled() {
+        for moved in [false, true] {
+            let mirror = Mirror::new();
+            let metadata = &mirror.metadata;
+            metadata.owe_for_server("db", "a").expect("owed");
+            mirror.copies("a");
+            assert_eq!(mirror.owed(), ["a:[a]"]);
+            if moved {
+                metadata
+                    .connection
+                    .execute("UPDATE checkpoints SET gtid_set = 'a:1-9'", [])
+                    .expect("it moves on");
+                let at = position(&metadata.connection, "db").expect("read");
+                metadata
+                    .set_setting(&marks_at_key("db"), &at)
+                    .expect("and follows");
+            }
+            let expected = if moved { "a:[]" } else { "a:[a]" };
+            assert_eq!(mirror.owed(), [expected]);
+            assert_eq!(metadata.log_place("db").expect("read").is_some(), !moved);
+            // Nor by what is written next.
+            metadata
+                .set_source_mark(SourceMark::LogHeads, "db", Some("{}"))
+                .expect("a mark");
+            assert_eq!(mirror.owed(), [expected]);
+            assert_eq!(metadata.log_place("db").expect("read").is_some(), !moved);
+        }
     }
 
     #[test]
