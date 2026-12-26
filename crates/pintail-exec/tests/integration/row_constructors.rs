@@ -213,9 +213,12 @@ fn a_long_row_orders_as_the_columns_that_differ() {
             let compared = |between: usize| {
                 let equal = ", 7".repeat(between);
                 let row = format!("(a{equal}, b) {op} ({first}{equal}, {last})");
-                let nested = format!("((a, 5){equal}, b) {op} (({first}, 5){equal}, {last})");
+                let nested = [4, 5, 6].map(|second| {
+                    format!("((a, 5){equal}, b) {op} (({first}, {second}){equal}, {last})")
+                });
                 run(&format!(
-                    "SELECT id, {row}, NOT {row}, {nested}, ({row}) IS NULL FROM pairs ORDER BY id"
+                    "SELECT id, {row}, NOT {row}, {}, ({row}) IS NULL FROM pairs ORDER BY id",
+                    nested.join(", ")
                 ))
             };
             let short = compared(0);

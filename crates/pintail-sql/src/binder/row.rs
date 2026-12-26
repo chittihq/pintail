@@ -401,8 +401,10 @@ fn lexicographic(mut pairs: Vec<(Expr, Expr)>, op: &BinaryOperator) -> Expr {
 ///
 /// Few columns are each inside the one before. Many would be as deep as the
 /// row is long, so they stand beside each other: `COALESCE` takes the first
-/// column that is not equal, for which 0 and 1 are its answer and 2 is NULL,
-/// the answer of a column that compares with NULL. No comparison is written
+/// answer there is, 0 or 1, or 2 for NULL. A column that decides answers 1,
+/// one whose order is unknown NULL, though a row inside it may be known to
+/// differ, one that is not equal 0, and one that is equal leaves the answer
+/// to the next. No comparison is written
 /// more than once, as it may warn, assign to a variable or read a subquery,
 /// and a column that decides is not compared for equality, as in the form
 /// for few.
@@ -420,10 +422,11 @@ pub(super) fn decided_in_order(columns: Vec<(Expr, Expr)>, last: Expr) -> Expr {
     let answered = |answer: Expr| call("IFNULL", vec![answer, number("2")]);
     let mut first = columns
         .into_iter()
-        .map(|(decides, equal)| {
-            // Equal is NULL, and the next column is asked.
-            let differs = call("NULLIF", vec![answered(equal), number("1")]);
-            call("IF", vec![decides, number("1"), differs])
+        .flat_map(|(decides, equal)| {
+            [
+                call("NULLIF", vec![answered(decides), number("0")]),
+                call("NULLIF", vec![answered(equal), number("1")]),
+            ]
         })
         .collect::<Vec<_>>();
     first.push(answered(last));
