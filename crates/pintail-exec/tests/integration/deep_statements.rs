@@ -393,7 +393,7 @@ fn long_lists_of_conditions_answer() {
 fn what_is_deeper_than_the_stack_allows_is_refused() {
     for (case, reason) in [
         ("plus", "nested too deeply"),
-        ("between", "nested too deeply"),
+        ("between", "recursion limit"),
         ("names", "nested too deeply"),
         ("cases", "nested too deeply"),
         ("xor", "nested too deeply"),

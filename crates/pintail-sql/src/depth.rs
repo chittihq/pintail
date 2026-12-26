@@ -146,11 +146,6 @@ pub(crate) fn with_stack_for<T>(levels: usize, work: impl FnOnce() -> T) -> T {
     stacker::grow(levels.saturating_mul(LEVEL).max(1 << 20), work)
 }
 
-/// Runs `work`, which calls itself, with more stack when little is left.
-pub(crate) fn with_more_stack<T>(work: impl FnOnce() -> T) -> T {
-    stacker::maybe_grow(64 << 10, 1 << 20, work)
-}
-
 thread_local! {
     static DESCENT: Cell<usize> = const { Cell::new(0) };
     static BRANCHES: Cell<usize> = const { Cell::new(0) };

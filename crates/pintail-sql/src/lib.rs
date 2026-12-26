@@ -332,21 +332,9 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParseError> {
         Attempts::within()?;
         parsed.map_err(ParseError::from)
     })?;
-    // sqlparser's MySQL dialect parses the right side of DIV with a full
-    // `parse_expr`, swallowing every lower-precedence continuation
-    // (`a DIV b AND c` becomes `a DIV (b AND c)`). Rebalance those nodes to
-    // MySQL's grammar, where DIV binds at multiplicative precedence.
-    for statement in &mut statements {
-        let flow: ControlFlow<()> = sqlparser::ast::visit_expressions_mut(statement, |expr| {
-            rebalance_integer_divide(expr);
-            ControlFlow::Continue(())
-        });
-        debug_assert!(flow.is_continue());
-        // After the repair, which takes a chain on the right for one that
-        // DIV swallowed. The grammar and its walks grow their stack on the
-        // heap; what comes after this does not.
-        depth::balance(statement);
-    }
+    // The grammar and its walks grow their stack on the heap; what comes
+    // after this does not.
+    statements.iter_mut().for_each(depth::balance);
     depth::measure(statements).map_err(ParseError::from)
 }
 
@@ -648,192 +636,6 @@ fn combine_prefixed_strings(
     }
 }
 
-/// Repairs sqlparser's `MySQL` `DIV` misparse. The dialect parses the right
-/// side of `DIV` with a full-precedence `parse_expr`, swallowing every
-/// looser-binding continuation (`a DIV b AND c` becomes `a DIV (b AND c)`,
-/// and the damage cascades up through enclosing comparisons). A legitimate
-/// left-associative parse never places a bare looser-binding construct as a
-/// right child — explicit parentheses arrive as `Expr::Nested` — so any
-/// such shape is rotated back to `MySQL`'s grammar.
-#[allow(clippy::too_many_lines)] // one exhaustive swallowed-construct match
-fn rebalance_integer_divide(expr: &mut sqlparser::ast::Expr) {
-    use sqlparser::ast::{BinaryOperator, Expr};
-
-    /// `MySQL` operator precedence (higher binds tighter) for the operators
-    /// the `MySQL` dialect can produce. Unknown operators never rotate.
-    fn precedence(op: &BinaryOperator) -> Option<u8> {
-        match op {
-            BinaryOperator::Or => Some(1),
-            BinaryOperator::Xor => Some(2),
-            BinaryOperator::And => Some(3),
-            BinaryOperator::Eq
-            | BinaryOperator::NotEq
-            | BinaryOperator::Lt
-            | BinaryOperator::LtEq
-            | BinaryOperator::Gt
-            | BinaryOperator::GtEq
-            | BinaryOperator::Spaceship
-            | BinaryOperator::Regexp => Some(COMPARISON_PRECEDENCE),
-            BinaryOperator::BitwiseOr => Some(6),
-            BinaryOperator::BitwiseAnd => Some(7),
-            BinaryOperator::PGBitwiseShiftLeft | BinaryOperator::PGBitwiseShiftRight => Some(8),
-            BinaryOperator::Plus | BinaryOperator::Minus => Some(9),
-            BinaryOperator::Multiply
-            | BinaryOperator::Divide
-            | BinaryOperator::Modulo
-            | BinaryOperator::MyIntegerDivide => Some(10),
-            BinaryOperator::BitwiseXor => Some(11),
-            _ => None,
-        }
-    }
-    /// `IS NULL`, `BETWEEN`, `IN`, and `LIKE` sit in `MySQL`'s comparison band.
-    const COMPARISON_PRECEDENCE: u8 = 5;
-
-    fn rebuilt(left: Box<Expr>, op: BinaryOperator, right: Box<Expr>) -> Box<Expr> {
-        let mut node = Expr::BinaryOp { left, op, right };
-        // Once for every operator that DIV swallowed.
-        depth::with_more_stack(|| rebalance_integer_divide(&mut node));
-        Box::new(node)
-    }
-
-    loop {
-        let Expr::BinaryOp { op, .. } = &*expr else {
-            return;
-        };
-        let Some(parent) = precedence(op) else {
-            return;
-        };
-        let placeholder = Expr::value(sqlparser::ast::Value::Null);
-        let Expr::BinaryOp { left, op, right } = std::mem::replace(expr, placeholder) else {
-            unreachable!("matched a binary operator above");
-        };
-        *expr = match *right {
-            Expr::BinaryOp {
-                left: swallowed,
-                op: continuation,
-                right: rest,
-            } if precedence(&continuation).is_some_and(|inner| inner <= parent) => Expr::BinaryOp {
-                left: rebuilt(left, op, swallowed),
-                op: continuation,
-                right: rest,
-            },
-            Expr::IsNull(swallowed) if COMPARISON_PRECEDENCE <= parent => {
-                Expr::IsNull(rebuilt(left, op, swallowed))
-            }
-            Expr::IsNotNull(swallowed) if COMPARISON_PRECEDENCE <= parent => {
-                Expr::IsNotNull(rebuilt(left, op, swallowed))
-            }
-            Expr::IsTrue(swallowed) if COMPARISON_PRECEDENCE <= parent => {
-                Expr::IsTrue(rebuilt(left, op, swallowed))
-            }
-            Expr::IsNotTrue(swallowed) if COMPARISON_PRECEDENCE <= parent => {
-                Expr::IsNotTrue(rebuilt(left, op, swallowed))
-            }
-            Expr::IsFalse(swallowed) if COMPARISON_PRECEDENCE <= parent => {
-                Expr::IsFalse(rebuilt(left, op, swallowed))
-            }
-            Expr::IsNotFalse(swallowed) if COMPARISON_PRECEDENCE <= parent => {
-                Expr::IsNotFalse(rebuilt(left, op, swallowed))
-            }
-            Expr::IsUnknown(swallowed) if COMPARISON_PRECEDENCE <= parent => {
-                Expr::IsUnknown(rebuilt(left, op, swallowed))
-            }
-            Expr::IsNotUnknown(swallowed) if COMPARISON_PRECEDENCE <= parent => {
-                Expr::IsNotUnknown(rebuilt(left, op, swallowed))
-            }
-            Expr::AnyOp {
-                left: swallowed,
-                compare_op,
-                right,
-                is_some,
-            } if COMPARISON_PRECEDENCE <= parent => Expr::AnyOp {
-                left: rebuilt(left, op, swallowed),
-                compare_op,
-                right,
-                is_some,
-            },
-            Expr::AllOp {
-                left: swallowed,
-                compare_op,
-                right,
-            } if COMPARISON_PRECEDENCE <= parent => Expr::AllOp {
-                left: rebuilt(left, op, swallowed),
-                compare_op,
-                right,
-            },
-            Expr::RLike {
-                negated,
-                expr: swallowed,
-                pattern,
-                regexp,
-            } if COMPARISON_PRECEDENCE <= parent => Expr::RLike {
-                negated,
-                expr: rebuilt(left, op, swallowed),
-                pattern,
-                regexp,
-            },
-            Expr::MemberOf(member) if COMPARISON_PRECEDENCE <= parent => {
-                Expr::MemberOf(sqlparser::ast::MemberOf {
-                    value: rebuilt(left, op, member.value),
-                    array: member.array,
-                })
-            }
-            Expr::Between {
-                expr: swallowed,
-                negated,
-                low,
-                high,
-            } if COMPARISON_PRECEDENCE <= parent => Expr::Between {
-                expr: rebuilt(left, op, swallowed),
-                negated,
-                low,
-                high,
-            },
-            Expr::InList {
-                expr: swallowed,
-                list,
-                negated,
-            } if COMPARISON_PRECEDENCE <= parent => Expr::InList {
-                expr: rebuilt(left, op, swallowed),
-                list,
-                negated,
-            },
-            Expr::InSubquery {
-                expr: swallowed,
-                subquery,
-                negated,
-            } if COMPARISON_PRECEDENCE <= parent => Expr::InSubquery {
-                expr: rebuilt(left, op, swallowed),
-                subquery,
-                negated,
-            },
-            Expr::Like {
-                negated,
-                any,
-                expr: swallowed,
-                pattern,
-                escape_char,
-            } if COMPARISON_PRECEDENCE <= parent => Expr::Like {
-                negated,
-                any,
-                expr: rebuilt(left, op, swallowed),
-                pattern,
-                escape_char,
-            },
-            other => {
-                *expr = Expr::BinaryOp {
-                    left,
-                    op,
-                    right: Box::new(other),
-                };
-                return;
-            }
-        };
-        // The rotation may expose another swallowed continuation at the new
-        // top-level operator; loop until the node is stable.
-    }
-}
-
 /// Parses one expression under the session's dialect, for rewrites that
 /// read more clearly written as SQL than assembled node by node.
 pub(crate) fn parse_expression(sql: &str) -> Result<sqlparser::ast::Expr, ParseError> {
@@ -907,6 +709,69 @@ mod tests {
             let bare = bare.matches("MyIntegerDivide, right: Identifier").count();
             assert!(written.contains("MyIntegerDivide, right: Identifier"));
             assert_eq!(bare, 1, "{tail}");
+        }
+    }
+
+    /// Each is read as with the parentheses beside it.
+    #[test]
+    fn operators_bind_as_closely_as_in_mysql() {
+        for (bare, grouped) in [
+            ("1 = 2 IN (0, 5)", "1 = (2 IN (0, 5))"),
+            ("1 = 2 NOT IN (SELECT 2)", "1 = (2 NOT IN (SELECT 2))"),
+            ("1 <=> 2 BETWEEN 1 AND 3", "1 <=> (2 BETWEEN 1 AND 3)"),
+            ("1 = 'a' LIKE 'a'", "1 = ('a' LIKE 'a')"),
+            ("1 <> 'a' NOT REGEXP 'a'", "1 <> ('a' NOT REGEXP 'a')"),
+            ("1 = 2 MEMBER OF ('[2]')", "1 = (2 MEMBER OF ('[2]'))"),
+            ("1 = 7 DIV 2 RLIKE '3'", "1 = ((7 DIV 2) RLIKE '3')"),
+            ("2 IN (1, 2) = 1", "(2 IN (1, 2)) = 1"),
+            ("1 = 2 IS NULL", "(1 = 2) IS NULL"),
+            ("1 IS NULL = 0", "(1 IS NULL) = 0"),
+            ("1 = 2 = 0", "(1 = 2) = 0"),
+            ("3 BETWEEN 4 DIV 2 AND 5", "3 BETWEEN (4 DIV 2) AND 5"),
+            (
+                "3 BETWEEN 1 AND 9 DIV 2 AND 1",
+                "(3 BETWEEN 1 AND (9 DIV 2)) AND 1",
+            ),
+            (
+                "2 BETWEEN 1 AND 7 REGEXP '[0-2]' = 0",
+                "(2 BETWEEN 1 AND (7 REGEXP '[0-2]')) = 0",
+            ),
+            (
+                "1 NOT BETWEEN 1 AND 5 IN (1, 1)",
+                "1 NOT BETWEEN 1 AND (5 IN (1, 1))",
+            ),
+            (
+                "1 BETWEEN 0 AND 2 BETWEEN 3 AND 4",
+                "1 BETWEEN 0 AND (2 BETWEEN 3 AND 4)",
+            ),
+            ("7 DIV 2 DIV 3", "(7 DIV 2) DIV 3"),
+            ("1 + 7 DIV 2 * 3", "1 + ((7 DIV 2) * 3)"),
+            ("7 DIV 2 | 1 = 3 OR 0", "(((7 DIV 2) | 1) = 3) OR 0"),
+            ("NOT 7 DIV 2 = 3", "NOT ((7 DIV 2) = 3)"),
+            ("7 DIV -2 ^ 1", "7 DIV ((-2) ^ 1)"),
+            ("4 DIV 2 SOUNDS LIKE 2", "(4 DIV 2) SOUNDS LIKE 2"),
+            ("1 = 'a' SOUNDS LIKE 'a'", "1 = ('a' SOUNDS LIKE 'a')"),
+        ] {
+            let read = |text: &str| {
+                use sqlparser::ast::{Expr, visit_expressions_mut};
+                let mut statement = parse_statement(&format!("SELECT {text}"))
+                    .unwrap_or_else(|error| panic!("{text}: {error}"));
+                let _: std::ops::ControlFlow<()> = visit_expressions_mut(&mut statement, |expr| {
+                    while let Expr::Nested(inner) = expr {
+                        *expr = std::mem::replace(
+                            &mut **inner,
+                            Expr::value(sqlparser::ast::Value::Null),
+                        );
+                    }
+                    std::ops::ControlFlow::Continue(())
+                });
+                // Without the places in the text, which differ.
+                format!("{statement:?}")
+                    .split("Location(")
+                    .map(|part| part.split_once(')').map_or(part, |(_, rest)| rest))
+                    .collect::<String>()
+            };
+            assert_eq!(read(bare), read(grouped), "{bare}");
         }
     }
 
@@ -1137,7 +1002,13 @@ struct PintailDialect(MySqlDialect, ParseMode);
 enum WordOperator {
     /// `a MOD b`, the remainder, binding as `%` does.
     Modulo,
-    /// `a SOUNDS LIKE b`: whether the two sound alike, binding as `=` does.
+    /// `a DIV b`, which the grammar reads with everything that follows as
+    /// its divisor.
+    IntegerDivide,
+    /// `a [NOT] BETWEEN b AND c`, whose upper bound may itself be a
+    /// predicate, `c IN (..)` or `c LIKE d`.
+    Between { negated: bool },
+    /// `a SOUNDS LIKE b`: whether the two sound alike, binding as LIKE does.
     SoundsLike,
 }
 
@@ -1152,6 +1023,18 @@ fn word_operator(parser: &Parser) -> Option<WordOperator> {
     }
     if word.value.eq_ignore_ascii_case("MOD") {
         return Some(WordOperator::Modulo);
+    }
+    if word.value.eq_ignore_ascii_case("DIV") {
+        return Some(WordOperator::IntegerDivide);
+    }
+    if word.value.eq_ignore_ascii_case("BETWEEN") {
+        return Some(WordOperator::Between { negated: false });
+    }
+    if word.value.eq_ignore_ascii_case("NOT")
+        && matches!(&parser.peek_nth_token_ref(1).token, Token::Word(next)
+            if next.quote_style.is_none() && next.value.eq_ignore_ascii_case("BETWEEN"))
+    {
+        return Some(WordOperator::Between { negated: true });
     }
     (word.value.eq_ignore_ascii_case("SOUNDS")
         && matches!(&parser.peek_nth_token_ref(1).token, Token::Word(next)
@@ -1225,6 +1108,12 @@ impl Dialect for PintailDialect {
         if matches!(precedence, sqlparser::dialect::Precedence::Xor) {
             return 7;
         }
+        // `a = b IN (..)` compares `a` with what the predicate says: IN,
+        // BETWEEN, LIKE, REGEXP and MEMBER OF bind closer than a comparison,
+        // which in turn binds as IS NULL does, whichever comes first.
+        if matches!(precedence, sqlparser::dialect::Precedence::Eq) {
+            return 18;
+        }
         if self.1.high_not_precedence
             && matches!(precedence, sqlparser::dialect::Precedence::UnaryNot)
         {
@@ -1269,8 +1158,11 @@ impl Dialect for PintailDialect {
         }
         if let Some(operator) = word_operator(parser) {
             return Some(Ok(self.prec_value(match operator {
-                WordOperator::Modulo => sqlparser::dialect::Precedence::MulDivModOp,
-                WordOperator::SoundsLike => sqlparser::dialect::Precedence::Eq,
+                WordOperator::Modulo | WordOperator::IntegerDivide => {
+                    sqlparser::dialect::Precedence::MulDivModOp
+                }
+                WordOperator::Between { .. } => sqlparser::dialect::Precedence::Between,
+                WordOperator::SoundsLike => sqlparser::dialect::Precedence::Like,
             })));
         }
         (self.1.pipes_as_concat
@@ -1291,6 +1183,22 @@ impl Dialect for PintailDialect {
         if matches!(operator, WordOperator::SoundsLike) {
             let _ = parser.next_token();
         }
+        if let WordOperator::Between { negated } = operator {
+            if negated {
+                let _ = parser.next_token();
+            }
+            let bounds = parser.parse_subexpr(precedence).and_then(|low| {
+                parser.expect_keyword_is(sqlparser::keywords::Keyword::AND)?;
+                let comparison = self.prec_value(sqlparser::dialect::Precedence::Eq);
+                Ok((low, parser.parse_subexpr(comparison)?))
+            });
+            return Some(bounds.map(|(low, high)| Expr::Between {
+                expr: Box::new(expr.clone()),
+                negated,
+                low: Box::new(low),
+                high: Box::new(high),
+            }));
+        }
         Some(
             parser
                 .parse_subexpr(precedence)
@@ -1300,6 +1208,12 @@ impl Dialect for PintailDialect {
                         op: BinaryOperator::Modulo,
                         right: Box::new(right),
                     },
+                    WordOperator::IntegerDivide => Expr::BinaryOp {
+                        left: Box::new(expr.clone()),
+                        op: BinaryOperator::MyIntegerDivide,
+                        right: Box::new(right),
+                    },
+                    WordOperator::Between { .. } => unreachable!("read above"),
                     WordOperator::SoundsLike => Expr::BinaryOp {
                         left: Box::new(sound_of(expr.clone())),
                         op: BinaryOperator::Eq,

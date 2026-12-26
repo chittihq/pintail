@@ -31,10 +31,10 @@ stack that runs out ends the process: it is no error that could be handled.
 `stacker` runs such work on a larger stack made for it. Growing the stack
 needs code this workspace forbids itself, `sqlparser-rs` already brings the
 crate, and it is the second engine-adjacent exception the owner approved, on
-2026-12-25. It is used where a statement is parsed, a tree too deep to be
-bound is dropped, and `DIV` is repaired. It does not replace the limits on how
-deep a statement gets, because copying and dropping a bound query is generated
-code that cannot ask for more.
+2026-12-25. It is used where a statement is parsed and where a tree too deep to
+be bound is dropped. It does not replace the limits on how deep a statement
+gets, because copying and dropping a bound query is generated code that cannot
+ask for more.
 
 Every thread that runs statements therefore has a stack of 128 MiB (owner
 decision, 2026-12-25), which the largest statement the limits let through does
