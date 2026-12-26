@@ -695,3 +695,19 @@ fn a_quantified_comparison_keeps_its_operands() {
         assert_eq!(rows, [[expected]], "{sql}");
     }
 }
+
+/// `COUNT(*)` over no rows is a row, so an EXISTS of it holds for every pair
+/// of an outer join.
+#[test]
+fn an_exists_of_an_aggregate_in_an_outer_join_always_holds() {
+    let fixture = fixture(6);
+    let sql = "SELECT p.id, z.id FROM parcels p LEFT JOIN zones z ON z.id = p.id AND EXISTS \
+               (SELECT COUNT(*) FROM scans s WHERE s.parcel_id = p.id AND s.zone_id = z.open) \
+               ORDER BY p.id";
+    let zones = run(&fixture, sql)
+        .0
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(zones, ["1", "2", "3", "4", "NULL", "NULL"]);
+}

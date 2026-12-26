@@ -2194,6 +2194,8 @@ impl<'catalog> Binder<'catalog> {
                 && inner.from[0].joins.is_empty()
                 && matches!(inner.group_by, GroupByExpr::Expressions(ref exprs, _) if exprs.is_empty())
                 && inner.having.is_none()
+                // An aggregate yields a row over nothing as well.
+                && !inner.projection.iter().any(select_item_has_aggregate)
                 && subquery.limit_clause.is_none()
                 && subquery.order_by.is_none();
             if !simple {
