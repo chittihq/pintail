@@ -2360,7 +2360,7 @@ async fn marks_of(
             .unwrap_or_default(),
     };
     if let (Some(file), Some(position)) = (file.clone(), *position)
-        && let Some(begun) = file_begun(pool, &server, &file).await?
+        && let Some(begun) = file_begun(pool, &server, (&file, position)).await?
     {
         let place = LogPlace {
             server,
@@ -2378,10 +2378,16 @@ async fn marks_of(
 /// When `file` in the log of `server` was begun, and by the server of which
 /// number, as its first event says. `None` where it is not dated, or the
 /// account may not read the log.
+///
+/// It is opened at the `position` of the copy, where it ends for now: a server
+/// says how the file began there too, and has nothing more to send. From its
+/// first byte on it would send all of it, and behind a proxy can go on with
+/// that for a minute after the connection was closed. It keeps the file from
+/// being purged for as long.
 async fn file_begun(
     pool: &Pool,
     server: &str,
-    file: &str,
+    (file, position): (&str, u64),
 ) -> Result<Option<(u32, u32)>, SnapshotError> {
     /// The lock is held for as long.
     const WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
@@ -2399,7 +2405,7 @@ async fn file_begun(
             let number = log_reader_number(connection.id());
             let request = mysql_async::BinlogStreamRequest::new(number)
                 .with_filename(file.as_bytes())
-                .with_pos(4)
+                .with_pos(position)
                 .with_non_blocking();
             let mut stream = connection.get_binlog_stream(request).await?;
             while let Some(event) = stream.next().await {
