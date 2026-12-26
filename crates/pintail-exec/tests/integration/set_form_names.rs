@@ -397,6 +397,47 @@ fn a_key_that_is_the_outer_rows_sorts_by_nothing() {
     ]);
 }
 
+/// A table that does not bind alone may have a column of any name, so a name
+/// beside it is not written with the one other table that has it: a join
+/// may merge the two.
+#[test]
+fn a_name_beside_a_table_of_unknown_columns_is_left_alone() {
+    let nulls = "2,NULL 3,NULL 4,NULL 5,NULL 6,NULL 7,NULL 8,NULL";
+    let none = "2,0 3,0 4,0 5,0 6,0 7,0 8,0";
+    for unknown in [
+        "JOIN LATERAL (SELECT t.x AS y) d ON 1 = 1",
+        "JOIN JSON_TABLE(CONCAT('[', t.x, ']'), '$[*]' COLUMNS (y INT PATH '$')) d ON 1 = 1",
+    ] {
+        // No row of `u` has a `y` of 7, and it is the first table's that counts.
+        for merged in [
+            "LEFT JOIN u USING (y)",
+            "NATURAL LEFT JOIN (SELECT y FROM u) n",
+        ] {
+            let inner = format!("FROM t {unknown} {merged} WHERE t.k = l.k AND t.k = 1 AND y = 7");
+            answers(&[
+                (&count(&inner), false, &format!("1,1 {none}")),
+                (
+                    &format!("SELECT l.id, (SELECT MAX(y) {inner}) FROM l ORDER BY 1"),
+                    false,
+                    &format!("1,7 {nulls}"),
+                ),
+                (
+                    &format!(
+                        "SELECT l.id, (SELECT y {inner} ORDER BY y LIMIT 1) FROM l ORDER BY 1"
+                    ),
+                    false,
+                    &format!("1,7 {nulls}"),
+                ),
+                (
+                    &format!("SELECT l.id FROM l WHERE EXISTS (SELECT 1 {inner}) ORDER BY 1"),
+                    false,
+                    "1",
+                ),
+            ]);
+        }
+    }
+}
+
 /// A key of a set operation is no column of the outer row, whatever its first
 /// branch is: `MySQL` refuses it (1250).
 #[test]

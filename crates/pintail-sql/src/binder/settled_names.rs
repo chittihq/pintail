@@ -68,7 +68,7 @@ impl Tables {
         let Some(table) = having.next() else {
             // The outer row's, which another of the tables would take for its
             // own once they all stand beside each other.
-            return if self.unknown || self.elsewhere(name, seen) {
+            return if self.elsewhere(name, seen) {
                 Err(UNCERTAIN)
             } else {
                 Ok(None)
@@ -272,6 +272,11 @@ impl Binder<'_> {
         };
         for source in &select.from {
             self.bind_leaves(source, ctes, &mut tables);
+        }
+        // Any name could be a column of a table whose columns are not known,
+        // alone or merged by a join.
+        if tables.unknown {
+            return Err(UNCERTAIN);
         }
         let mut end = 0;
         for source in &mut select.from {
