@@ -972,14 +972,16 @@ stays readable as a list of things to fix.
   does not bring it back.
 - A source that was reset, and gives the numbers of its transactions out again,
   is copied or read on without a question where nothing tells it from the source
-  it was. Its log has only later files than the one the mirror stood in, and
-  every transaction that was read counts as purged there, as after an ordinary
-  purge; or it was reset in the second in which that file began; or the mirror
-  has read none of its files yet, as after an upgrade or a switch to it. And
-  the question comes where nothing was lost, if the log was started over and
-  its history put back, and then transactions of that server were purged that
-  the mirror had not read, or were read from another server. Confirming the
-  source in the status, or a forced snapshot that names it, ends that.
+  it was. That is so where it counts every transaction that was read here as
+  purged, as an ordinary source does after a purge, or after its log was started
+  over and its history put back; where it was reset in the second in which the
+  file the mirror stands in began; and where the mirror has no place in its log,
+  as after an upgrade from a release that kept none, or a switch to that server,
+  and has read none of the files it has now. On the other hand the question
+  comes where nothing was lost, if the log was started over and its history put
+  back, and then transactions of that server were purged that the mirror had not
+  read, or were read from another server. Confirming the source in the status,
+  or a forced snapshot that names it, ends that.
 - When one table is copied by itself, and another server answers than the others
   were copied from, everything may be copied again at the next look: where one
   of the servers was ever seen under another `gtid_mode`, the table may lack what
