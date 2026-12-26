@@ -2057,10 +2057,9 @@ impl ScalarFunction {
                     )
                 };
                 calendar(*target)
-                    && args.first().is_some_and(|argument| {
-                        !argument.data_type.is_some_and(calendar)
-                            && !matches!(argument.kind, BoundExprKind::Literal(_))
-                    })
+                    && args
+                        .first()
+                        .is_some_and(|argument| !argument.data_type.is_some_and(calendar))
             }
             _ => false,
         }

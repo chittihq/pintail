@@ -100,6 +100,8 @@ fn no_column_with_a_null_is_declared_not_null() {
         "SELECT CAST(body AS DATE), TIME(body), TO_DAYS(body), UNHEX(body), INET_ATON(body), \
          MAKEDATE(2020, id - 1), JSON_VALUE('{}', '$.a') FROM a"
             .to_owned(),
+        "SELECT CAST('2024-02-30' AS DATE), CAST('x' AS DATETIME), CAST('25:61:00' AS TIME)"
+            .to_owned(),
         format!("{steps} SELECT x.id, c.m FROM a x JOIN (a y JOIN c ON c.n = y.id) ON y.id = x.id"),
         format!("{steps} SELECT n, m FROM c"),
     ] {
