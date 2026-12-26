@@ -391,24 +391,87 @@ fn a_round_does_not_fail_on_rows_the_serial_probe_never_reaches() {
         })
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
-    let failing = &format!(
-        "SELECT m.id, n.id FROM ({parts}) m \
-         JOIN members n ON n.id = m.id AND 9223372036854775807 + (m.id + n.id >= 80000) > 0"
-    );
-    let limited = format!("{failing} LIMIT 20000");
     let fixture = Fixture::new(48_000);
-    let serial = on_one_thread(|| {
-        let fixture = Fixture::new(48_000);
-        [failing, &limited].map(|sql| fixture.try_run(1 << 31, sql))
-    });
-    assert!(
-        serial[0].is_err() && serial[1].is_ok(),
-        "{:?}",
-        serial[0].as_ref().err()
-    );
-    for (sql, serial) in [failing, &limited].iter().zip(serial) {
-        assert!(fixture.try_run(1 << 31, sql) == serial, "{sql}");
+    // In the join, and in what it reads.
+    for failing in [
+        &format!(
+            "SELECT m.id, n.id FROM ({parts}) m \
+             JOIN members n ON n.id = m.id AND 9223372036854775807 + (m.id + n.id >= 80000) > 0"
+        ),
+        &format!(
+            "SELECT m.id, n.id, m.big FROM \
+             (SELECT id, 9223372036854775807 + (id >= 40000) AS big FROM ({parts}) p) m \
+             JOIN members n ON n.id = m.id"
+        ),
+    ] {
+        let limited = format!("{failing} LIMIT 20000");
+        let serial = on_one_thread(|| {
+            let fixture = Fixture::new(48_000);
+            [failing, &limited].map(|sql| fixture.try_run(1 << 31, sql))
+        });
+        assert!(
+            serial[0].is_err() && serial[1].is_ok(),
+            "{:?}",
+            serial[0].as_ref().err()
+        );
+        for (sql, serial) in [failing, &limited].iter().zip(serial) {
+            assert!(fixture.try_run(1 << 31, sql) == serial, "{sql}");
+        }
     }
+}
+
+/// What a round has read ahead takes no room from the operators that make
+/// the batches after it.
+#[test]
+fn a_round_leaves_its_input_the_room_the_serial_probe_leaves() {
+    // Wide batches a round reads ahead, and behind them the batches of
+    // another join, each of which takes far more to make.
+    let plain = (0..12)
+        .map(|part| {
+            format!(
+                "SELECT id, REPEAT('y', 3000) AS wide FROM members WHERE id >= {} AND id < {}",
+                part * 1_000,
+                (part + 1) * 1_000
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let sql = format!(
+        "SELECT m.id, LENGTH(m.wide) + LENGTH(o.team) FROM ({plain} UNION ALL \
+         SELECT x.id + n.id, n.wide FROM steps x \
+         JOIN (SELECT id, id * 0 AS one, REPEAT('x', 3000) AS wide FROM members) n \
+         ON n.one = x.team * 0 AND n.id + x.id < 9600 WHERE x.id < 4) m \
+         JOIN members o ON o.id = m.id"
+    );
+    let limits = (96..=200).step_by(8).collect::<Vec<_>>();
+    let answer = |fixture: &Fixture, megabytes: usize| {
+        let mut rows = 0_u64;
+        fixture
+            .try_each_row(megabytes << 20, &sql, |_| rows += 1)
+            .map(|()| rows)
+    };
+    let fixture = Fixture::new(16_000);
+    let serial = on_one_thread(|| {
+        let fixture = Fixture::new(16_000);
+        limits
+            .iter()
+            .map(|megabytes| answer(&fixture, *megabytes))
+            .collect::<Vec<_>>()
+    });
+    let mut answered = 0;
+    for (megabytes, serial) in limits.iter().zip(serial) {
+        let pooled = answer(&fixture, *megabytes);
+        println!("{megabytes} MB: {serial:?} and {pooled:?}");
+        match (&serial, &pooled) {
+            (Ok(serial), Ok(pooled)) => {
+                assert_eq!(serial, pooled, "{megabytes} MB");
+                answered += 1;
+            }
+            (Ok(_), Err(error)) => panic!("{megabytes} MB: only the pool refuses: {error}"),
+            (Err(_), _) => {}
+        }
+    }
+    assert!(answered > 0, "the serial probe answered under no limit");
 }
 
 #[test]

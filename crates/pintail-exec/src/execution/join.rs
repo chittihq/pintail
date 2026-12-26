@@ -964,6 +964,10 @@ pub(super) struct HashJoinState {
     probe_batches: usize,
     /// Whether the probe side was read to its end. It is not asked again.
     input_done: bool,
+    /// What the probe side failed with while a round was read ahead. It is
+    /// the statement's error once the batches before it are probed, and none
+    /// if the statement ends before that.
+    input_failed: Option<ExecError>,
     /// Halvings of a round on the pool: one for each that made more output
     /// than there was room for.
     narrowed: u32,
@@ -988,6 +992,9 @@ impl HashJoinState {
         if let Some((batch, bytes)) = self.prefetched.pop_front() {
             memory.release(bytes);
             return Ok(Some(batch));
+        }
+        if let Some(error) = self.input_failed.take() {
+            return Err(error);
         }
         if self.input_done {
             return Ok(None);
@@ -1027,6 +1034,7 @@ impl HashJoinState {
             ready: VecDeque::new(),
             probe_batches: 0,
             input_done: false,
+            input_failed: None,
             narrowed: 0,
             filter_reserved: 0,
             build_reserved: held,
@@ -1890,6 +1898,7 @@ pub(super) fn build_hash_join_state(
         ready: VecDeque::new(),
         probe_batches: 0,
         input_done: false,
+        input_failed: None,
         narrowed: 0,
         filter_reserved: 0,
         build_reserved,
@@ -3473,29 +3482,7 @@ fn next_parallel_probe(
     }
     state.clear_batch(memory);
     loop {
-        let mut round = Vec::with_capacity(width);
-        let mut round_bytes = 0_usize;
-        let most = memory.remaining() / 4;
-        while round.len() < width {
-            let Some(batch) = state.next_input(left, memory)? else {
-                break;
-            };
-            let bytes = batch.estimated_bytes();
-            if !round.is_empty()
-                && (round_bytes.saturating_add(bytes) > most || memory.reserve(bytes).is_err())
-            {
-                // The round is as large as the ceiling allows; this batch
-                // opens the next one.
-                state.prefetched.push_front((batch, 0));
-                break;
-            }
-            if round.is_empty() {
-                memory.reserve(bytes)?;
-            }
-            round_bytes = round_bytes.saturating_add(bytes);
-            state.probe_batches += 1;
-            round.push(batch);
-        }
+        let (round, round_bytes) = read_round(left, state, memory, width)?;
         let build = &state.build;
         let room = RoundRoom {
             memory,
@@ -3547,6 +3534,62 @@ fn next_parallel_probe(
         }
         // A round whose rows all found nothing reads the next one.
     }
+}
+
+/// Up to `width` probe batches to probe at once, and what they are charged.
+/// None are left where the input has ended.
+fn read_round(
+    left: &mut PullOperator,
+    state: &mut HashJoinState,
+    memory: &MemoryTracker,
+    width: usize,
+) -> Result<(Vec<RecordBatch>, usize), ExecError> {
+    let mut round = Vec::with_capacity(width);
+    let mut round_bytes = 0_usize;
+    let most = memory.remaining() / 4;
+    while round.len() < width {
+        // The input has the room it would have if nothing were read
+        // ahead, so what the round holds, a quarter of what is left at
+        // most, is not charged while the input works.
+        memory.release(round_bytes);
+        let next = state.next_input(left, memory);
+        let charged = memory.reserve(round_bytes).is_ok();
+        if !charged {
+            round_bytes = 0;
+        }
+        let batch = match next {
+            Ok(Some(batch)) => batch,
+            Ok(None) => break,
+            Err(error) if round.is_empty() => return Err(error),
+            Err(stopped @ (ExecError::QueryCancelled | ExecError::QueryTimedOut)) => {
+                memory.release(round_bytes);
+                return Err(stopped);
+            }
+            Err(error) => {
+                // The batches before it may be all the statement needs.
+                state.input_failed = Some(error);
+                break;
+            }
+        };
+        let bytes = batch.estimated_bytes();
+        if !round.is_empty()
+            && (!charged
+                || round_bytes.saturating_add(bytes) > most
+                || memory.reserve(bytes).is_err())
+        {
+            // The round is as large as the ceiling allows; this batch
+            // opens the next one.
+            state.prefetched.push_front((batch, 0));
+            break;
+        }
+        if round.is_empty() {
+            memory.reserve(bytes)?;
+        }
+        round_bytes = round_bytes.saturating_add(bytes);
+        state.probe_batches += 1;
+        round.push(batch);
+    }
+    Ok((round, round_bytes))
 }
 
 /// Charges `batch` where the ceiling has room for it: what was charged.
@@ -5854,6 +5897,7 @@ mod tests {
             ready: VecDeque::new(),
             probe_batches: 0,
             input_done: false,
+            input_failed: None,
             narrowed: 0,
             filter_reserved: 0,
             build_reserved: 0,
@@ -5910,6 +5954,7 @@ mod tests {
             ready: VecDeque::new(),
             probe_batches: 0,
             input_done: false,
+            input_failed: None,
             narrowed: 0,
             filter_reserved: 0,
             build_reserved: 0,
