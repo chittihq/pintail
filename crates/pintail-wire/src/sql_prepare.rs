@@ -127,15 +127,7 @@ impl Backend {
         // it is NULL or an empty text.
         let length = variables
             .iter()
-            .map(|name| match values.get(name) {
-                Some(
-                    Value::SingleQuotedString(text)
-                    | Value::DoubleQuotedString(text)
-                    | Value::Number(text, _),
-                ) => text.len().max("NULL".len()),
-                Some(Value::HexStringLiteral(text)) => text.len() + "X''".len(),
-                _ => "NULL".len(),
-            })
+            .map(|name| parameter_length(values.get(name)))
             .fold(statement.sql.len(), usize::saturating_add);
         let work = {
             let statement = statement.clone();
@@ -159,6 +151,20 @@ impl Backend {
             Ok(Err(error)) => Response::Error(ErrorKind::ErWrongArguments, error),
             Err(error) => Response::Error(super::error_kind(&error), error.to_string()),
         }
+    }
+}
+
+/// The least that a variable takes in the text of the statement it is a
+/// parameter of; one that is not set is NULL.
+fn parameter_length(value: Option<&Value>) -> usize {
+    match value {
+        Some(
+            Value::SingleQuotedString(text)
+            | Value::DoubleQuotedString(text)
+            | Value::Number(text, _),
+        ) => text.len().max("NULL".len()),
+        Some(Value::HexStringLiteral(text)) => text.len() + "X''".len(),
+        _ => "NULL".len(),
     }
 }
 
@@ -549,6 +555,31 @@ mod tests {
         }
     }
 
+    /// A long value of any kind is counted for what it is in the text, or
+    /// the text is made where no limit is looked at.
+    #[test]
+    fn a_long_variable_is_counted_by_its_length() {
+        use pintail_types::{DataType, Value};
+        for (value, data_type) in [
+            (Value::Utf8("x".repeat(5_000)), DataType::Utf8),
+            (Value::Binary(vec![7; 5_000]), DataType::Binary),
+            (
+                Value::Utf8("1".repeat(5_000)),
+                DataType::Decimal {
+                    precision: 65,
+                    scale: 0,
+                },
+            ),
+        ] {
+            let literal = crate::server::user_variable_literal(value, Some(data_type));
+            let (counted, made) = (
+                super::parameter_length(Some(&literal)),
+                literal.to_string().len(),
+            );
+            assert!(counted + 2 >= made, "{data_type:?}: {counted} of {made}");
+        }
+    }
+
     /// Its last parameter and the text itself count as well, and a parameter
     /// that is NULL is one like any other.
     #[tokio::test(flavor = "multi_thread")]
@@ -562,16 +593,10 @@ mod tests {
                 pagination: Vec::new(),
             })
         };
-        let values = std::collections::HashMap::from([
-            (
-                "text".to_owned(),
-                sqlparser::ast::Value::SingleQuotedString("x".repeat(1 << 20)),
-            ),
-            (
-                "bytes".to_owned(),
-                sqlparser::ast::Value::HexStringLiteral("78".repeat(1 << 19)),
-            ),
-        ]);
+        let values = std::collections::HashMap::from([(
+            "text".to_owned(),
+            sqlparser::ast::Value::SingleQuotedString("x".repeat(1 << 20)),
+        )]);
         let mut made = 0;
         for parameters in 1..=40 {
             let held = crate::engine::read_within(32 << 20, || {
@@ -589,12 +614,6 @@ mod tests {
             }
         }
         assert!((1..40).contains(&made), "{made}");
-        backend.session.lock().expect("session").user_variables = std::sync::Arc::new(values);
-        let bytes = vec!["bytes".to_owned(); 60];
-        match backend.execute_named(statement(60), bytes).await {
-            Response::Error(_, message) => assert!(message.contains("memory"), "{message}"),
-            _ => panic!("sixty megabytes of a statement in thirty-two"),
-        }
         let unset = vec!["unset".to_owned(); 2_000_000];
         match backend.execute_named(statement(1), unset).await {
             Response::Error(_, message) => assert!(message.contains("memory"), "{message}"),
