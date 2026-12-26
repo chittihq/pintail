@@ -1877,6 +1877,36 @@ mod tests {
         }
     }
 
+    /// A later file than any that was read is one more of the same log, and one
+    /// of a log that was started over is all that is known of that.
+    #[test]
+    fn a_log_that_was_started_over_is_known_by_its_new_files_alone() {
+        let head = |number: u32| LogHead {
+            file: format!("bin.{number:06}"),
+            begun: 100 + number,
+            server: 1,
+            sent_by: Some(A.to_owned()),
+        };
+        for (judged, kept) in [(Judged::Goes, vec![1, 3]), (Judged::NewLog, vec![3])] {
+            let directory = tempfile::tempdir().expect("directory");
+            let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+            // Read twice, it is certain that the server says the same.
+            for _ in 0..2 {
+                let said = log_opened_by_name(&metadata, "db-1", head(1), true).expect("read");
+                assert_eq!(said, None);
+            }
+            let doubted = log_opened_by_name(&metadata, "db-1", head(3), true).expect("read");
+            let doubted = doubted.expect("a doubt");
+            assert!(doubted.further);
+            is_known_by(&metadata, "db-1", &doubted, &judged, head(3)).expect("known");
+            let said = log_opened_by_name(&metadata, "db-1", head(3), true).expect("read");
+            assert_eq!(said, None);
+            let read = heads_read(&metadata, "db-1").expect("the heads");
+            let kept = kept.into_iter().map(head).collect::<Vec<_>>();
+            assert_eq!(read, kept, "{judged:?}");
+        }
+    }
+
     fn after(applied: &str) -> Place {
         Place::Transactions(MysqlGtidSet::parse(applied).expect("a set"))
     }

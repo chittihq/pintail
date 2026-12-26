@@ -1199,6 +1199,21 @@ mod tests {
         assert_eq!(mirror.owed(), ["a:[a]"]);
     }
 
+    /// One table cannot be copied for now. The end of the copy settles what is
+    /// owed all the same, and the table owes again when it comes from elsewhere.
+    #[test]
+    fn a_copy_that_leaves_a_table_out_settles_what_is_owed() {
+        let mirror = Mirror::new();
+        let metadata = &mirror.metadata;
+        metadata.owe_for_server("db", "a").expect("owed");
+        mirror.begins("b");
+        mirror.is_whole("one");
+        metadata.settle_after_a_copy("db").expect("the end");
+        assert_eq!(mirror.owed(), ["a:[b]"]);
+        metadata.a_table_is_copied_from("db", "c").expect("noted");
+        assert_eq!(mirror.owed(), ["a:[]"]);
+    }
+
     #[test]
     fn the_rest_of_a_copy_from_another_server_settles_nothing() {
         let mirror = Mirror::new();
