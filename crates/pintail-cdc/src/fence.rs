@@ -294,6 +294,7 @@ mod tests {
             file: file.to_owned(),
             pos,
             gtid_set: set.map(|set| MysqlGtidSet::parse(&format!("{SERVER}:{set}")).expect("set")),
+            server: None,
             clock_offset_ms: None,
             diverged: false,
         };

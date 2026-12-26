@@ -1605,6 +1605,7 @@ impl Simulation {
             file: self.server().last().name(),
             pos: self.server().last().end(),
             gtid_set: Some(self.server().committed()),
+            server: Some(SERVERS[id].to_owned()),
             clock_offset_ms: None,
             diverged: false,
         };

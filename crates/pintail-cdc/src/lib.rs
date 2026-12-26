@@ -2344,10 +2344,10 @@ async fn run_cdc_inner(
         }
         // One that began at a place says nothing of what is before it.
         if at_the_place && !reads_again {
-            let end = source_log_end(pool, database_id, options.stream_stall, &position).await;
             let read_to = logged_position.max(position.pos);
             let place = (&mut metadata, database_id);
-            if note_a_gap(place, end.as_ref(), &mut position, read_to, &mut durable)? {
+            let end = end_at_open.as_ref();
+            if note_a_gap(place, end, &mut position, read_to, &mut durable)? {
                 reads_again = true;
                 pending = PendingTransaction::default();
                 continue;
@@ -5774,6 +5774,12 @@ async fn log_end_on(connection: &mut mysql_async::Conn) -> Option<SourceLogEnd> 
                 .flatten()
                 .and_then(|set| MysqlGtidSet::parse(&set).ok())
                 .filter(|set| !set.is_empty());
+            let server = if gtid_set.is_some() {
+                let name = connection.query_first::<String, _>("SELECT @@server_uuid");
+                name.await.ok().flatten()
+            } else {
+                None
+            };
             let clock_offset_ms = connection
                 .query_first::<i64, _>("SELECT CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)")
                 .await
@@ -5784,6 +5790,7 @@ async fn log_end_on(connection: &mut mysql_async::Conn) -> Option<SourceLogEnd> 
                 file,
                 pos,
                 gtid_set,
+                server,
                 clock_offset_ms,
                 diverged: false,
             });
@@ -6001,7 +6008,8 @@ async fn open_by_name(
     // The log ends in the last of its files, or goes on: either way all that is
     // executed by now is in none after that.
     let asks = owes || ahead.minus(&before.executed) != ahead;
-    let end = if end || asks {
+    // A catch-up that reads to the end compares it with this one.
+    let end = if end || asks || !blocking {
         log_end_on(&mut connection)
             .await
             .map(|end| end.seen_from(position))
@@ -7502,6 +7510,9 @@ struct SourceLogEnd {
     pos: u64,
     /// The transactions the source had executed, when it numbers them.
     gtid_set: Option<MysqlGtidSet>,
+    /// Who said so, where it numbers them. The address can lead to another one
+    /// than sends the stream.
+    server: Option<String>,
     /// The source's clock less this host's, in milliseconds.
     clock_offset_ms: Option<i64>,
     /// The replica held a transaction the source did not name when it was
@@ -7618,7 +7629,8 @@ impl SourceLogEnd {
 
     /// Whether the log was read to this end from the place on, and lacks what
     /// the server had executed by then: that is before the place, which is one
-    /// in another file than it was.
+    /// in another file than it was. The end of another server's log says nothing
+    /// of that, though its file can have the same name.
     fn shows_a_gap(&self, position: &StreamPosition, read_to: u64) -> bool {
         let behind = self.standing(position, read_to);
         matches!(
@@ -7626,7 +7638,9 @@ impl SourceLogEnd {
             Watermark::Behind {
                 transactions: Some(_)
             }
-        ) && position.file == self.file
+        ) && self.server.is_some()
+            && self.server == position.sent_by
+            && position.file == self.file
             && read_to >= self.pos
             && position.is_in_the_file_of(position.place_at(&self.file, read_to).as_ref())
     }
@@ -9338,6 +9352,7 @@ mod tests {
             file: file.to_owned(),
             pos,
             gtid_set: super::MysqlGtidSet::parse(&format!("{SERVER}:{set}")).ok(),
+            server: Some(SERVER.to_owned()),
             clock_offset_ms: Some(2_000),
             diverged: false,
         };

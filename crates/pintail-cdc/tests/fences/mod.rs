@@ -5639,6 +5639,160 @@ impl Mirror {
     }
 }
 
+/// Leads each connection to one of several servers, by turns that nobody can
+/// tell, as a balancer does.
+fn balanced(sources: &[&MysqlContainer]) -> Pool {
+    let ports = sources.iter().map(|source| source.port).collect::<Vec<_>>();
+    let host = sources[0].host.trim_matches(['[', ']']).to_owned();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("an address");
+    let port = listener.local_addr().expect("a port").port();
+    std::thread::spawn(move || {
+        let mut turn = 7_u64;
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            turn = turn
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let next = usize::try_from(turn >> 40).expect("small") % ports.len();
+            let Ok(server) = std::net::TcpStream::connect((host.as_str(), ports[next])) else {
+                return;
+            };
+            let ways = [
+                (client.try_clone(), server.try_clone()),
+                (Ok(server), Ok(client)),
+            ];
+            for (from, to) in ways {
+                let (Ok(mut from), Ok(mut to)) = (from, to) else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    let _ended = std::io::copy(&mut from, &mut to);
+                    let _closed = to.shutdown(std::net::Shutdown::Both);
+                    let _closed = from.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    let dsn = format!("mysql://pintail:pintail@127.0.0.1:{port}/app");
+    super::source_pool(Opts::from_url(&dsn).expect("DSN"))
+}
+
+/// Two servers answer at one address, and write their logs under one name. What
+/// the one says of the end of its log is no gap in that of the other, whose
+/// offsets are higher.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+#[allow(clippy::too_many_lines)] // two servers, and what they write meanwhile
+async fn the_end_of_another_log_is_no_gap() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    let other = second_server(&mirror, "(1)");
+    mirror.source("SET sql_log_bin = 0; INSERT INTO line VALUES (1);");
+    let shared = "cccccccc-0000-4000-8000-00000000000c";
+    let on_both = |number: u32, here: &str, there: &str| {
+        let named = |statement: &str| {
+            format!(
+                "SET gtid_next = '{shared}:{number}'; {statement}; SET gtid_next = 'AUTOMATIC';"
+            )
+        };
+        // The replica is a moment ahead of what the other one shows.
+        other.query_batch(&named(there)).expect("there");
+        mirror.source(&named(here));
+    };
+    on_both(1, "CREATE DATABASE pad", "CREATE DATABASE pad");
+    let table = "CREATE TABLE pad.pad (v LONGTEXT)";
+    on_both(2, table, table);
+    for number in 3..9 {
+        on_both(
+            number,
+            "INSERT INTO pad.pad VALUES (REPEAT('x', 1000000))",
+            "INSERT INTO pad.pad VALUES ('x')",
+        );
+    }
+    let end = |source: &MysqlContainer| {
+        let said = source
+            .query_batch("SHOW BINARY LOG STATUS;")
+            .expect("the end");
+        said.split('\t').next().expect("a file").to_owned()
+    };
+    while end(&other) < end(&mirror.mysql) {
+        other.query_batch("FLUSH BINARY LOGS;").expect("a rotation");
+    }
+    while end(&mirror.mysql) < end(&other) {
+        mirror.source("FLUSH BINARY LOGS;");
+    }
+    on_both(
+        9,
+        "INSERT INTO pad.pad VALUES (REPEAT('x', 1000000))",
+        "INSERT INTO pad.pad VALUES ('x')",
+    );
+    mirror.copy_everything_again().await;
+    let (here, there) = (mirror.mysql.dsn(), other.dsn());
+    let pool = balanced(&[&mirror.mysql, &other]);
+    let busy = std::sync::atomic::AtomicBool::new(true);
+    let write = |dsn: String, late: u64| {
+        let busy = &busy;
+        async move {
+            use mysql_async::prelude::Queryable as _;
+            let root = dsn.replace("pintail:pintail@", "root:pintail-root@");
+            let pool = Pool::new(Opts::from_url(&root).expect("DSN"));
+            let mut connection = pool.get_conn().await.expect("a connection");
+            tokio::time::sleep(std::time::Duration::from_millis(late)).await;
+            for number in 10_u32.. {
+                if !busy.load(std::sync::atomic::Ordering::SeqCst) {
+                    return number;
+                }
+                connection
+                    .query_drop(format!("SET gtid_next = '{shared}:{number}'"))
+                    .await
+                    .expect("a name");
+                connection
+                    .query_drop(format!("INSERT INTO app.line VALUES ({number})"))
+                    .await
+                    .expect("a row");
+                tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+            }
+            0
+        }
+    };
+    mirror.pool = pool;
+    let looks = async {
+        let mut whole = String::new();
+        let mut recopied = 0;
+        for _ in 0..60 {
+            let (report, targets) = mirror.open();
+            let result = Box::pin(run_cdc(
+                &mirror.pool,
+                &mirror.metadata_path,
+                DATABASE_ID,
+                &report,
+                targets,
+                CdcOptions {
+                    blocking: false,
+                    follow: Some(std::time::Duration::from_millis(120)),
+                    ..CdcOptions::default()
+                },
+            ))
+            .await
+            .expect("a followed cycle");
+            recopied += usize::from(result.recopied);
+            let place = mirror.metadata().log_place(DATABASE_ID).expect("read");
+            whole.push(match place {
+                Some(place) if place.whole => '.',
+                Some(_) => 'x',
+                None => '-',
+            });
+        }
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        (whole, recopied)
+    };
+    let ((whole, recopied), _, _) = tokio::join!(looks, write(there, 0), write(here, 40));
+    assert_eq!(recopied, 0, "{whole}");
+    assert!(
+        !whole.contains('x'),
+        "read from the beginning again: {whole}"
+    );
+}
+
 /// The address leads once to a server that has nothing to do with the source,
 /// and has no GTIDs. What that one writes is missing nowhere: an ordinary
 /// failover later costs no copy for it.
