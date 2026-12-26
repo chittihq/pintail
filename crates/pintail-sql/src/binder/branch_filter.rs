@@ -377,10 +377,14 @@ fn filter_branches(query: &mut BoundQuery, conditions: &mut impl Iterator<Item =
             table.input = operand;
         }
     } else if let Some(condition) = conditions.next() {
-        query.filter = Some(match query.filter.take() {
-            Some(filter) => and_bound(filter, condition),
-            None => condition,
-        });
+        // One condition after another arrives here, so the filter is put
+        // together anew: added on top, each would make it a level deeper.
+        let mut parts = Vec::new();
+        if let Some(filter) = query.filter.take() {
+            super::pre_aggregate::conjuncts(filter, &mut parts);
+        }
+        parts.push(condition);
+        query.filter = crate::join_all(parts, &and_bound);
     }
     for branch in &mut query.union_all {
         filter_branches(branch, conditions);

@@ -19,6 +19,8 @@ fn schema() -> TableSchema {
         vec![
             Column::new(1, "id", DataType::UInt64, false),
             Column::new(2, "zone", DataType::Int64, false),
+            Column::new(3, "kind", DataType::Utf8, false)
+                .with_enum_labels(Some(vec!["whole".to_owned(), "half".to_owned()])),
         ],
     )
     .expect("schema")
@@ -34,7 +36,11 @@ fn run(sql: &str) -> Result<String, String> {
                 .map(|id| {
                     StoredRow::new(
                         PrimaryKey::new(vec![KeyPart::UInt64(id)]).expect("key"),
-                        vec![Value::UInt64(id), Value::Int64(3)],
+                        vec![
+                            Value::UInt64(id),
+                            Value::Int64(3),
+                            Value::Utf8("half".to_owned()),
+                        ],
                         id + 1,
                         false,
                     )
@@ -235,6 +241,16 @@ fn statement(case: &str) -> String {
                 "SELECT COUNT(*) FROM parts a WHERE EXISTS (SELECT 1 FROM parts b WHERE {conditions})"
             )
         }
+        "member_correlated" => format!(
+            "SELECT COUNT(*) FROM parts a WHERE a.zone IN (SELECT b.zone FROM parts b WHERE {})",
+            chain(20_000, " AND ", |_| "b.id = a.id".to_owned())
+        ),
+        // Each condition is moved into both branches.
+        "branches" => format!(
+            "SELECT COUNT(*) FROM (SELECT id, kind FROM parts WHERE id < 4 \
+             UNION ALL SELECT id, kind FROM parts WHERE id > 3) u WHERE {}",
+            chain(10_000, " AND ", |id| format!("kind <> {}", id + 3))
+        ),
         "between" => format!("SELECT 1 {}", "BETWEEN 0 AND 1 ".repeat(100_000)),
         other => panic!("no case {other}"),
     }
@@ -434,7 +450,15 @@ fn rows_of_many_columns_are_compared() {
 
 #[test]
 fn subqueries_with_many_conditions_answer() {
-    for case in ["exists", "exists_first", "scalar", "member", "correlated"] {
+    for case in [
+        "exists",
+        "exists_first",
+        "scalar",
+        "member",
+        "correlated",
+        "member_correlated",
+        "branches",
+    ] {
         assert_eq!(in_a_process(case), "Ok(\"Int64(8)\")", "{case}");
     }
 }

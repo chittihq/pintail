@@ -1686,7 +1686,7 @@ impl<'catalog> Binder<'catalog> {
                 right: Box::new(projected_value),
             },
         };
-        let mut condition = membership;
+        let mut conditions = vec![membership];
         for conjunct in correlated {
             let bound = bind_expr(conjunct, tables, None).map_err(|_| {
                 tables.pop();
@@ -1696,8 +1696,10 @@ impl<'catalog> Binder<'catalog> {
                 tables.pop();
                 return Err(unsupported());
             }
-            condition = and_bound(condition, bound);
+            conditions.push(bound);
         }
+        let condition =
+            crate::join_all(conditions, &and_bound).expect("the membership is one of them");
         let Some(last) = join_chain(from, Some(&condition)) else {
             tables.pop();
             return Err(unsupported());
