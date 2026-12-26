@@ -1,30 +1,31 @@
 use super::{
-    Backend, pagination_placeholders, parameter_literal, placeholder_offsets,
-    placeholder_preview_literals, record_prepared_refused, substitute_parameters,
+    Backend, pagination_placeholders, parameter_literal, preview_literals, record_prepared_refused,
+    substitute_parameters,
 };
 use pintail_protocol::{BinaryValue, ErrorKind, OkPacket, Response};
 use pintail_sql::{ParseMode, PreparedCommand, PreparedSource, with_parse_mode};
 use sqlparser::ast::Value;
+use std::sync::Arc;
 
 pub(super) struct NamedStatement {
     sql: String,
     mode: ParseMode,
-    /// Where its parameters are that count rows, by offset in the text.
-    pagination: Vec<usize>,
+    /// For each of its parameters whether it counts rows.
+    pagination: Vec<bool>,
 }
 
 impl Backend {
-    /// Checks a text to prepare, and says where its parameters are that
-    /// count rows.
+    /// Checks a text to prepare, and says which of its parameters count
+    /// rows.
     async fn read_preparable(
         &self,
         sql: &str,
         mode: ParseMode,
-    ) -> Result<Result<Vec<usize>, String>, super::QueryError> {
+    ) -> Result<Result<Vec<bool>, String>, super::QueryError> {
         self.read_ahead(sql, move |sql| {
             with_parse_mode(mode, || {
                 let pagination = pagination_placeholders(sql);
-                let preview = substitute_parameters(sql, &placeholder_preview_literals(sql))?;
+                let preview = substitute_parameters(sql, &preview_literals(&pagination))?;
                 pintail_sql::parse_statement(&preview)
                     .map(|_| pagination)
                     .map_err(|error| error.to_string())
@@ -82,34 +83,17 @@ impl Backend {
                 self.prepared_bytes += sql.len();
                 self.named_prepared.insert(
                     name,
-                    NamedStatement {
+                    Arc::new(NamedStatement {
                         sql,
                         mode,
                         pagination,
-                    },
+                    }),
                 );
             }
             PreparedCommand::Execute { name, variables } => {
-                let Some(statement) = self.named_prepared.get(&name) else {
-                    return unknown_statement(&name);
-                };
-                let parameters = match self.session.lock() {
-                    Ok(session) => with_parse_mode(statement.mode, || {
-                        variable_literals(statement, &variables, &session.user_variables)
-                    }),
-                    Err(error) => Err(error.to_string()),
-                };
-                let sql = parameters.and_then(|parameters| {
-                    with_parse_mode(statement.mode, || {
-                        substitute_parameters(&statement.sql, &parameters)
-                    })
-                });
-                return match sql {
-                    Ok(sql) => {
-                        self.text_answer(&sql, Some(statement.mode), &statement.sql)
-                            .await
-                    }
-                    Err(error) => Response::Error(ErrorKind::ErWrongArguments, error),
+                return match self.named_prepared.get(&name).cloned() {
+                    Some(statement) => self.execute_named(statement, variables).await,
+                    None => unknown_statement(&name),
                 };
             }
             PreparedCommand::Deallocate { name } => {
@@ -125,6 +109,54 @@ impl Backend {
             session.condition_count = 0;
         }
         Response::Ok(OkPacket::default(), String::new())
+    }
+
+    async fn execute_named(
+        &mut self,
+        statement: Arc<NamedStatement>,
+        variables: Vec<String>,
+    ) -> Response {
+        let values = match self.session.lock() {
+            Ok(session) => session.user_variables.clone(),
+            Err(error) => {
+                return Response::Error(ErrorKind::ErWrongArguments, error.to_string());
+            }
+        };
+        // A variable may be read by many parameters, so the text can be far
+        // longer than what it is made of.
+        let length = variables
+            .iter()
+            .filter_map(|name| match values.get(name) {
+                Some(
+                    Value::SingleQuotedString(text)
+                    | Value::DoubleQuotedString(text)
+                    | Value::Number(text, _),
+                ) => Some(text.len()),
+                _ => None,
+            })
+            .fold(statement.sql.len(), usize::saturating_add);
+        let work = {
+            let statement = statement.clone();
+            move || {
+                with_parse_mode(statement.mode, || {
+                    let parameters = variable_literals(&statement, &variables, &values)?;
+                    substitute_parameters(&statement.sql, &parameters)
+                })
+            }
+        };
+        let sql = if length <= crate::engine::INLINE_STATEMENT_BYTES {
+            Ok(work())
+        } else {
+            self.within_limits(work).await
+        };
+        match sql {
+            Ok(Ok(sql)) => {
+                self.text_answer(&sql, Some(statement.mode), &statement.sql)
+                    .await
+            }
+            Ok(Err(error)) => Response::Error(ErrorKind::ErWrongArguments, error),
+            Err(error) => Response::Error(super::error_kind(&error), error.to_string()),
+        }
     }
 }
 
@@ -146,16 +178,13 @@ fn variable_literals(
     variables: &[String],
     values: &std::collections::HashMap<String, Value>,
 ) -> Result<Vec<String>, String> {
-    let pagination = &statement.pagination;
-    let offsets = placeholder_offsets(&statement.sql);
     variables
         .iter()
         .enumerate()
         .map(|(index, name)| {
             let value = values.get(name).unwrap_or(&Value::Null);
-            let count = offsets
-                .get(index)
-                .is_some_and(|offset| pagination.contains(offset));
+            let count = statement.pagination.get(index) == Some(&true);
+            pintail_sql::planning::check();
             match value {
                 Value::Null if count => Ok("0".to_owned()),
                 Value::SingleQuotedString(_) | Value::DoubleQuotedString(_) if count => {
@@ -488,6 +517,33 @@ mod tests {
             backend.query(b"EXECUTE item").await,
             Response::Error(..)
         ));
+    }
+
+    /// A variable that many parameters read makes a text far longer than
+    /// what it is made of; it is made within the statement's memory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_text_execute_makes_counts_against_the_statements_memory() {
+        let (_directory, mut backend) = local_backend();
+        backend.query_memory_limit = 32 << 20;
+        let sql = format!("PREPARE s FROM 'SELECT {}'", vec!["?"; 1_000].join(", "));
+        assert!(matches!(
+            backend.query(sql.as_bytes()).await,
+            Response::Ok(..)
+        ));
+        let execute = format!("EXECUTE s USING {}", vec!["@text"; 1_000].join(", "));
+        for (length, answers) in [(10, true), (1 << 20, false)] {
+            std::sync::Arc::make_mut(&mut backend.session.lock().unwrap().user_variables).insert(
+                "text".into(),
+                sqlparser::ast::Value::SingleQuotedString("x".repeat(length)),
+            );
+            let response = backend.query(execute.as_bytes()).await;
+            match response {
+                Response::Error(_, message) => {
+                    assert!(!answers && message.contains("memory"), "{message}");
+                }
+                _ => assert!(answers, "{length}"),
+            }
+        }
     }
 
     #[tokio::test]

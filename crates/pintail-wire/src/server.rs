@@ -1085,7 +1085,7 @@ struct Backend {
     /// thread, which runs it if it is kept and still small.
     small_read_shapes: Mutex<std::collections::HashSet<u64>>,
     prepared: BTreeMap<u32, Prepared>,
-    named_prepared: BTreeMap<String, sql_prepare::NamedStatement>,
+    named_prepared: BTreeMap<String, std::sync::Arc<sql_prepare::NamedStatement>>,
     /// Statement text held by `prepared`, so the byte ceiling is a counter
     /// rather than a walk of the map on every PREPARE.
     prepared_bytes: usize,
@@ -2019,6 +2019,16 @@ impl Backend {
                 return Ok(answer);
             }
         }
+        let sql = sql.to_owned();
+        self.within_limits(move || read(&sql)).await
+    }
+
+    /// Does `work` for a statement on a worker, within the memory and time
+    /// the statement may take.
+    async fn within_limits<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, QueryError> {
         let limit_ms = self
             .session
             .lock()
@@ -2031,11 +2041,11 @@ impl Backend {
         }
         let _running = RunningQueryGuard::register(self.connection_id, &cancellation);
         let mut cancel_on_drop = CancelExecutionOnDrop::new(cancellation.clone());
-        let (sql, memory_limit) = (sql.to_owned(), self.query_memory_limit);
+        let memory_limit = self.query_memory_limit;
         let statement = cancellation.clone();
         let answer = tokio::task::spawn_blocking(move || {
             pintail_exec::with_execution_cancellation(cancellation, || {
-                crate::engine::read_within(memory_limit, || read(&sql))
+                crate::engine::read_within(memory_limit, work)
             })
         })
         .await
@@ -3368,11 +3378,11 @@ impl Handler for Backend {
         let (parameters, preview, limit_parameters, integer_cast_parameters, parameter_columns) =
             self.read_ahead(sql, move |sql| {
                 pintail_sql::with_parse_mode(parse_mode, || {
-                    let previews = placeholder_preview_literals(sql);
+                    let pagination = pagination_placeholders(sql);
                     (
-                        placeholder_count(sql),
-                        substitute_parameters(sql, &previews),
-                        previews.iter().map(|preview| preview == "0").collect(),
+                        pagination.len(),
+                        substitute_parameters(sql, &preview_literals(&pagination)),
+                        pagination,
                         integer_cast_parameters(sql),
                         parameter_columns(sql),
                     )
@@ -5530,44 +5540,57 @@ fn is_session_command(sql: &str) -> bool {
     .any(|prefix| command.starts_with(prefix))
 }
 
-fn placeholder_count(sql: &str) -> usize {
-    placeholder_offsets(sql).len()
-}
-
 /// Prepared-statement metadata is derived before parameter types or values are
 /// available. `NULL` is the least opinionated preview literal for ordinary
 /// expressions, but `MySQL` requires `LIMIT`/`OFFSET` to be integer-valued even at
 /// prepare time. Track clause context at each nesting depth so only pagination
 /// placeholders receive a zero preview.
-fn placeholder_preview_literals(sql: &str) -> Vec<String> {
-    let pagination = pagination_placeholders(sql);
-    placeholder_offsets(sql)
-        .into_iter()
-        .map(|offset| {
-            if pagination.contains(&offset) {
-                "0"
-            } else {
-                "NULL"
-            }
-            .to_owned()
-        })
+fn preview_literals(pagination: &[bool]) -> Vec<String> {
+    pagination
+        .iter()
+        .map(|counts_rows| if *counts_rows { "0" } else { "NULL" }.to_owned())
         .collect()
 }
 
-/// The byte offsets of the placeholders that are a LIMIT or OFFSET count,
-/// read from the parsed statement's own LIMIT and OFFSET nodes, in every
-/// query block. A name that spells a pagination keyword (`t.offset`,
-/// `AS offset`, `docs.limit`) is never one; a statement that does not parse
-/// has none.
-fn pagination_placeholders(sql: &str) -> Vec<usize> {
-    use sqlparser::ast::{Expr, LimitClause, Query, Value, Visit, Visitor};
-    struct Pagination<'a> {
-        sql: &'a str,
-        offsets: Vec<usize>,
+/// The placeholders of a statement by where the parser says a token is, its
+/// line and its character in that line, both from one: found in one walk
+/// through the text, however many there are.
+fn placeholder_positions(sql: &str) -> std::collections::HashMap<(u64, u64), usize> {
+    let mut offsets = placeholder_offsets(sql).into_iter().enumerate().peekable();
+    let mut positions = std::collections::HashMap::with_capacity(offsets.len());
+    let (mut line, mut column) = (1, 1);
+    for (at, character) in sql.char_indices() {
+        let Some((index, offset)) = offsets.peek() else {
+            break;
+        };
+        if *offset == at {
+            pintail_sql::planning::visit();
+            positions.insert((line, column), *index);
+            offsets.next();
+        }
+        if character == '\n' {
+            (line, column) = (line + 1, 1);
+        } else {
+            column += 1;
+        }
     }
-    impl Visitor for Pagination<'_> {
+    positions
+}
+
+/// For each placeholder whether it is a LIMIT or OFFSET count, read from the
+/// parsed statement's own LIMIT and OFFSET nodes, in every query block. A
+/// name that spells a pagination keyword (`t.offset`, `AS offset`,
+/// `docs.limit`) is never one; a statement that does not parse has none.
+fn pagination_placeholders(sql: &str) -> Vec<bool> {
+    use sqlparser::ast::{Expr, LimitClause, Query, Value, Visit, Visitor};
+    struct Pagination {
+        positions: std::collections::HashMap<(u64, u64), usize>,
+        counts_rows: Vec<bool>,
+    }
+    impl Visitor for Pagination {
         type Break = ();
         fn pre_visit_query(&mut self, query: &Query) -> std::ops::ControlFlow<()> {
+            pintail_sql::planning::visit();
             let counts: Vec<&Expr> = match &query.limit_clause {
                 Some(LimitClause::LimitOffset { limit, offset, .. }) => limit
                     .iter()
@@ -5579,24 +5602,27 @@ fn pagination_placeholders(sql: &str) -> Vec<usize> {
             for count in counts {
                 if let Expr::Value(value) = count
                     && matches!(value.value, Value::Placeholder(_))
-                    && let Some(at) =
-                        byte_offset(self.sql, value.span.start.line, value.span.start.column)
+                    && let Some(index) = self
+                        .positions
+                        .get(&(value.span.start.line, value.span.start.column))
                 {
-                    self.offsets.push(at);
+                    self.counts_rows[*index] = true;
                 }
             }
             std::ops::ControlFlow::Continue(())
         }
     }
-    let Ok(statement) = pintail_sql::parse_statement(sql) else {
-        return Vec::new();
-    };
+    let positions = placeholder_positions(sql);
     let mut pagination = Pagination {
-        sql,
-        offsets: Vec::new(),
+        counts_rows: vec![false; positions.len()],
+        positions,
     };
-    let _ = statement.visit(&mut pagination);
-    pagination.offsets
+    if !pagination.positions.is_empty()
+        && let Ok(statement) = pintail_sql::parse_statement(sql)
+    {
+        let _ = statement.visit(&mut pagination);
+    }
+    pagination.counts_rows
 }
 
 /// The width `MySQL` gives a string parameter it has no declared type for:
@@ -5624,7 +5650,7 @@ fn parameter_columns(sql: &str) -> Vec<Option<ParameterColumn>> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Vec::new();
     };
-    let offsets = placeholder_offsets(sql);
+    let positions = placeholder_positions(sql);
     let mut columns = Vec::new();
     for item in &select.projection {
         let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
@@ -5632,12 +5658,13 @@ fn parameter_columns(sql: &str) -> Vec<Option<ParameterColumn>> {
         };
         let mut parameters = Vec::new();
         let _ = visit_expressions(expr, |expr| {
+            pintail_sql::planning::visit();
             if let Expr::Value(value) = expr
                 && matches!(value.value, Value::Placeholder(_))
-                && let Some(at) = byte_offset(sql, value.span.start.line, value.span.start.column)
-                && let Some(index) = offsets.iter().position(|offset| *offset == at)
+                && let Some(index) =
+                    positions.get(&(value.span.start.line, value.span.start.column))
             {
-                parameters.push(index);
+                parameters.push(*index);
             }
             std::ops::ControlFlow::<()>::Continue(())
         });
@@ -5647,21 +5674,6 @@ fn parameter_columns(sql: &str) -> Vec<Option<ParameterColumn>> {
         }));
     }
     columns
-}
-
-/// The byte offset of a one-based line and character column.
-fn byte_offset(sql: &str, line: u64, column: u64) -> Option<usize> {
-    let line = usize::try_from(line.checked_sub(1)?).ok()?;
-    let start = if line == 0 {
-        0
-    } else {
-        sql.match_indices('\n').nth(line - 1)?.0 + 1
-    };
-    let column = usize::try_from(column.checked_sub(1)?).ok()?;
-    sql[start..]
-        .char_indices()
-        .nth(column)
-        .map(|(at, _)| start + at)
 }
 
 /// `MySQL`'s character width for an expression over string parameters, for
@@ -5952,6 +5964,7 @@ fn substitute_parameters(sql: &str, parameters: &[String]) -> Result<String, Str
         String::with_capacity(sql.len() + parameters.iter().map(String::len).sum::<usize>());
     let mut start = 0;
     for (offset, value) in offsets.into_iter().zip(parameters) {
+        pintail_sql::planning::visit();
         output.push_str(&sql[start..offset]);
         output.push_str(value);
         start = offset + 1;
@@ -6686,8 +6699,8 @@ mod tests {
 
     use super::{
         LOGIN_TIMEOUT, RunningQueryGuard, Session, Sha256, compatibility_query, kill_query,
-        mysql_column, placeholder_offsets, placeholder_preview_literals, substitute_parameters,
-        verify_caching_sha2, verify_native_password, wire_key_matches_cleartext,
+        mysql_column, placeholder_offsets, substitute_parameters, verify_caching_sha2,
+        verify_native_password, wire_key_matches_cleartext,
     };
     use crate::QueryField;
 
@@ -7204,6 +7217,49 @@ mod tests {
         );
         assert!(literal(1, &text("2.5"), NEWDECIMAL).is_err());
         assert!(literal(1, &BinaryValue::Double(2.0), DOUBLE).is_err());
+    }
+
+    fn placeholder_preview_literals(sql: &str) -> Vec<String> {
+        super::preview_literals(&super::pagination_placeholders(sql))
+    }
+
+    /// Each parameter is found where it is, over lines and characters of
+    /// several bytes, and a hundred thousand take no longer than their
+    /// text.
+    #[test]
+    fn many_parameters_are_found_in_one_walk() {
+        let list = |count: usize| {
+            (0..count)
+                .map(|id| match id % 3 {
+                    0 => "?",
+                    1 => "'\u{e9}?\u{1f600}', ?",
+                    _ => "\n CONCAT(?, '\u{e9}')",
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let sql = format!("SELECT {} FROM t\nLIMIT ?, ?", list(9));
+        let columns = super::parameter_columns(&sql);
+        let found = columns
+            .iter()
+            .flatten()
+            .flat_map(|column| column.parameters.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(found, (0..9).collect::<Vec<_>>());
+        assert_eq!(columns.len(), 12);
+        let mut expected = vec!["NULL"; 9];
+        expected.extend(["0", "0"]);
+        assert_eq!(placeholder_preview_literals(&sql), expected);
+
+        let sql = format!("SELECT {} FROM t", list(100_000));
+        let started = std::time::Instant::now();
+        assert_eq!(super::pagination_placeholders(&sql).len(), 100_000);
+        assert_eq!(
+            super::parameter_columns(&sql).iter().flatten().count(),
+            100_000
+        );
+        let taken = started.elapsed();
+        assert!(taken.as_secs() < 20, "{taken:?}");
     }
 
     #[test]
