@@ -133,6 +133,7 @@ impl Backend {
                     | Value::DoubleQuotedString(text)
                     | Value::Number(text, _),
                 ) => text.len().max("NULL".len()),
+                Some(Value::HexStringLiteral(text)) => text.len() + "X''".len(),
                 _ => "NULL".len(),
             })
             .fold(statement.sql.len(), usize::saturating_add);
@@ -561,10 +562,16 @@ mod tests {
                 pagination: Vec::new(),
             })
         };
-        let values = std::collections::HashMap::from([(
-            "text".to_owned(),
-            sqlparser::ast::Value::SingleQuotedString("x".repeat(1 << 20)),
-        )]);
+        let values = std::collections::HashMap::from([
+            (
+                "text".to_owned(),
+                sqlparser::ast::Value::SingleQuotedString("x".repeat(1 << 20)),
+            ),
+            (
+                "bytes".to_owned(),
+                sqlparser::ast::Value::HexStringLiteral("78".repeat(1 << 19)),
+            ),
+        ]);
         let mut made = 0;
         for parameters in 1..=40 {
             let held = crate::engine::read_within(32 << 20, || {
@@ -582,6 +589,12 @@ mod tests {
             }
         }
         assert!((1..40).contains(&made), "{made}");
+        backend.session.lock().expect("session").user_variables = std::sync::Arc::new(values);
+        let bytes = vec!["bytes".to_owned(); 60];
+        match backend.execute_named(statement(60), bytes).await {
+            Response::Error(_, message) => assert!(message.contains("memory"), "{message}"),
+            _ => panic!("sixty megabytes of a statement in thirty-two"),
+        }
         let unset = vec!["unset".to_owned(); 2_000_000];
         match backend.execute_named(statement(1), unset).await {
             Response::Error(_, message) => assert!(message.contains("memory"), "{message}"),
