@@ -65,6 +65,11 @@ stays readable as a list of things to fix.
   membership sides must be provably non-nullable, because with a possible
   NULL MySQL's three-valued `NOT IN` diverges from an anti join, and those
   shapes reject.
+- A subquery in `GROUP BY` that itself holds a part executed for each row, a
+  correlated `LATERAL` table or a correlated subquery with `LIMIT`, is refused
+  with error 1105 ("unresolved subquery reached expression compilation"),
+  where MySQL answers. The same subquery is answered in the select list,
+  `WHERE`, `HAVING` and `ORDER BY`.
 - A subquery in a LEFT (or RIGHT) join's ON condition that reaches the
   join's preserved side, and is not a non-negated `IN` or `EXISTS` over one
   table correlated by equalities, runs on the dependent join path: the
