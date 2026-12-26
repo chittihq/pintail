@@ -123,16 +123,17 @@ impl Backend {
             }
         };
         // A variable may be read by many parameters, so the text can be far
-        // longer than what it is made of.
+        // longer than what it is made of. Each parameter is work, also where
+        // it is NULL or an empty text.
         let length = variables
             .iter()
-            .filter_map(|name| match values.get(name) {
+            .map(|name| match values.get(name) {
                 Some(
                     Value::SingleQuotedString(text)
                     | Value::DoubleQuotedString(text)
                     | Value::Number(text, _),
-                ) => Some(text.len()),
-                _ => None,
+                ) => text.len().max("NULL".len()),
+                _ => "NULL".len(),
             })
             .fold(statement.sql.len(), usize::saturating_add);
         let work = {
@@ -184,8 +185,7 @@ fn variable_literals(
         .map(|(index, name)| {
             let value = values.get(name).unwrap_or(&Value::Null);
             let count = statement.pagination.get(index) == Some(&true);
-            pintail_sql::planning::check();
-            match value {
+            let literal = match value {
                 Value::Null if count => Ok("0".to_owned()),
                 Value::SingleQuotedString(_) | Value::DoubleQuotedString(_) if count => {
                     Err("Incorrect arguments to EXECUTE".to_owned())
@@ -197,7 +197,9 @@ fn variable_literals(
                     parameter_literal(&BinaryValue::Bytes(text.as_bytes().to_vec()))
                 }
                 value => Ok(value.to_string()),
-            }
+            };
+            pintail_sql::planning::check();
+            literal
         })
         .collect()
 }
@@ -543,6 +545,47 @@ mod tests {
                 }
                 _ => assert!(answers, "{length}"),
             }
+        }
+    }
+
+    /// Its last parameter and the text itself count as well, and a parameter
+    /// that is NULL is one like any other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn all_of_the_text_execute_makes_is_counted() {
+        let (_directory, mut backend) = local_backend();
+        backend.query_memory_limit = 32 << 20;
+        let statement = |parameters: usize| {
+            std::sync::Arc::new(super::NamedStatement {
+                sql: format!("SELECT {}", vec!["?"; parameters].join(", ")),
+                mode: pintail_sql::ParseMode::default(),
+                pagination: Vec::new(),
+            })
+        };
+        let values = std::collections::HashMap::from([(
+            "text".to_owned(),
+            sqlparser::ast::Value::SingleQuotedString("x".repeat(1 << 20)),
+        )]);
+        let mut made = 0;
+        for parameters in 1..=40 {
+            let held = crate::engine::read_within(32 << 20, || {
+                let statement = statement(parameters);
+                let names = vec!["text".to_owned(); parameters];
+                let literals =
+                    super::variable_literals(&statement, &names, &values).expect("literals");
+                let text = super::super::substitute_parameters(&statement.sql, &literals)
+                    .expect("as many parameters");
+                literals.iter().map(String::capacity).sum::<usize>() + text.capacity()
+            });
+            if let Ok(held) = held {
+                assert!(held <= 33 << 20, "{parameters}: {held} bytes were held");
+                made += 1;
+            }
+        }
+        assert!((1..40).contains(&made), "{made}");
+        let unset = vec!["unset".to_owned(); 2_000_000];
+        match backend.execute_named(statement(1), unset).await {
+            Response::Error(_, message) => assert!(message.contains("memory"), "{message}"),
+            _ => panic!("two million parameters for one"),
         }
     }
 

@@ -5972,6 +5972,8 @@ fn substitute_parameters(sql: &str, parameters: &[String]) -> Result<String, Str
     }
     let mut output =
         String::with_capacity(sql.len() + parameters.iter().map(String::len).sum::<usize>());
+    // All of the text is taken here, and nothing of it written yet.
+    pintail_sql::planning::check();
     let mut start = 0;
     for (offset, value) in offsets.into_iter().zip(parameters) {
         pintail_sql::planning::visit();
