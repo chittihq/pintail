@@ -1582,15 +1582,22 @@ const balanced = (count: 2 | 3, random: boolean, limits = '') => async (ctx: Con
       if (limits) await subject.configure({ dsn: subject.dsn() + limits })
       subject.proxy.among = replicas
       subject.proxy.random = random
-      // Until each is known: a job that meets a new one is refused there.
-      await until('all are known', async () => (subject.meta(db => db.query("SELECT value FROM settings WHERE key='cdc.source_also.' || ?").get(subject.id)) as any)?.value.split('\n').length === count - 1, 60_000)
+      const cycles = () => (subject.ctx.logLines(/supervisor cycle .*kind=polling/)).length
+      const known = () => (subject.meta(db => db.query("SELECT value FROM settings WHERE key='cdc.source_also.' || ?").get(subject.id)) as any)?.value.split('\n').length ?? 0
+      // Until each is known: a job that meets a new one is refused there. Each cycle meets one, at random or in turn, however long it takes: of three in turn the last comes with the third, and that one stays unmet in 40 at random is one case in five millions.
+      const met = cycles()
+      let ended = Date.now()
+      for (let polled = 0; known() !== count - 1;) {
+        await Bun.sleep(200)
+        if (cycles() - met > polled) { polled = cycles() - met; ended = Date.now() }
+        if (polled >= 40 || Date.now() - ended > 60_000) throw new Error(`${known()} of ${count - 1} others are known after ${polled} polls, the last ${Date.now() - ended} ms ago`)
+      }
       const seen = new Set((await subject.activity()).map(run => run.id))
       const faults = new Set<string>()
       const look = async () => {
         const status = await subject.status()
         if (status.replication.waiting_for_source) faults.add(status.replication.waiting_for_source.message)
       }
-      const cycles = () => (subject.ctx.logLines(/supervisor cycle .*kind=polling/)).length
       const before = cycles()
       // Each checksums the large table, as its times differ from server to server. One that hangs is a fault, and one that takes long is not.
       let last = Date.now()
@@ -1755,6 +1762,43 @@ const goneBackWithAMark = (ctx: Context) => pair(ctx, async (subject, primary) =
   await subject.sql("INSERT INTO k_notes VALUES(53,'up')")
   wrong.push(...await exact(subject, 'up-again'))
   ctx.check('server:what-the-copy-holds-is-there-once', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
+
+/**
+ * The copy of a quiet table is ahead of the stream when another server takes
+ * over, whose log has other files and offsets. What the copy holds is told by
+ * the names of the transactions there, and what comes after it is applied, a
+ * TRUNCATE and a change of the table among it. Nothing is copied.
+ */
+const quietAcrossAFailover = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
+  const marks = () => subject.meta(db => db.query("SELECT value FROM settings WHERE key LIKE 'cdc_snapshot_fence%k_notes'").all()) as { value: string }[]
+  let open = () => {}
+  await ctx.stop()
+  subject.proxy.streamGate = new Promise<void>(resolve => { open = resolve })
+  const held = subject.proxy.heldStreams
+  try {
+    await ctx.start()
+    await until('a stream was asked for', async () => subject.proxy.heldStreams > held, 60_000)
+    await subject.sql("INSERT INTO k_notes VALUES(50,'before the copy'),(50,'before the copy'); UPDATE k_notes SET body='changed' WHERE n=1")
+    await subject.ask('/tables/k_notes/resync')
+    await until('the copy', async () => (await subject.status()).tables.find(table => table.name === 'k_notes')?.state === 'streaming' && marks().length > 0, 60_000)
+    await ctx.stop()
+    ctx.check('server:the-copy-is-ahead-of-the-stream', marks().length > 0, JSON.stringify(marks()))
+  } finally { subject.proxy.streamGate = undefined; open() }
+  await subject.sql("INSERT INTO k_notes VALUES(51,'after the copy')")
+  await level(primary, replica)
+  await promote(replica)
+  await statement(replica, `USE ${subject.schema}; TRUNCATE TABLE k_notes; INSERT INTO k_notes VALUES(60,'after'),(60,'after'); ALTER TABLE k_notes ADD COLUMN extra INT DEFAULT 5`)
+  await ctx.start()
+  const copied = await copies(subject)
+  await pointAt(subject, replica)
+  const wrong = await exact(subject, 'on-the-other-server')
+  await subject.sql("INSERT INTO k_notes VALUES(61,'later',6); INSERT INTO a_side VALUES(7300,1,'later')")
+  wrong.push(...await exact(subject, 'written-there'))
+  const taken = await copied()
+  ctx.check('server:a-copy-ahead-of-the-stream-goes-over', !wrong.length && !taken.length, [...wrong, ...taken].join(' || '))
+  await until('the mark is gone', async () => marks().length === 0, 30_000)
   await subject.prove()
 })
 
@@ -2027,6 +2071,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-mode-back-then-cut', area: 'operator', long: true, promise, run: ctx => waitEndsBadly(ctx, 'cut') },
   { slug: 'server-mode-back-and-down', area: 'operator', long: true, promise, run: ctx => waitEndsBadly(ctx, 'mode') },
   { slug: 'server-mode-in-turn', area: 'operator', long: true, promise, run: modeInTurn },
+  { slug: 'renumbered-binlogs-quiet-table', area: 'operator', long: true, promise: 'crates/pintail-cdc/src/fence.rs: a fence goes once the checkpoint has passed it', run: quietAcrossAFailover },
   { slug: 'server-nameless-after-a-switch', area: 'operator', long: true, promise, run: namelessAfterASwitch },
   { slug: 'server-at-rest-followed', area: 'operator', promise, run: ctx => atRest(ctx, 'followed') },
   { slug: 'server-at-rest-stopped', area: 'operator', long: true, promise, run: ctx => atRest(ctx, 'stopped') },

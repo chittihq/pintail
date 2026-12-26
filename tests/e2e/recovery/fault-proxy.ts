@@ -67,7 +67,8 @@ export class FaultProxy {
               // A statement is executed for the first time right after it is prepared.
               if (!statements.has(id)) statements.set(id, prepared)
               sql = statements.get(id)
-            } else if (packet[0] === 0x12 || packet[0] === 0x1e) {
+            // A stream stays open for what comes. A short look at the log, which a copy takes too, ends with it and says so.
+            } else if (packet[0] === 0x12 && !(packet.readUInt16LE(5) & 1) || packet[0] === 0x1e && !(packet.readUInt16LE(1) & 1)) {
               if (this.streamPace) { paced = true; this.streams++ }
               if (this.streamGate) { this.heldStreams++; await this.streamGate }
             }

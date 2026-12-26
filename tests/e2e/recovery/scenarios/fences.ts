@@ -2,7 +2,6 @@ import mysql from 'mysql2/promise'
 import { operatorApi, retiredAsExpected, until, type Context, type Scenario } from '../harness'
 import { seedStandard } from '../schema'
 import { post } from './operator'
-import { oneCopyForTheLog } from './purge'
 
 /** crates/pintail-cdc/src/fence.rs: what a table's copy holds, whatever its name does and whenever the process dies. */
 const pair = `CREATE TABLE bin_live(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO bin_live VALUES(1,'was live'),(2,'was live'),(3,'was live');
@@ -136,21 +135,6 @@ async function rotatedWhileDown(ctx: Context) {
   await ctx.start()
   await settled(ctx, 'after-the-rotation')
 }
-/** A quiet table included mid-stream, then a source whose logs start over: a failover, or a restore. */
-async function quietAcrossRenumbering(ctx: Context) {
-  await ctx.sql("FLUSH BINARY LOGS; FLUSH BINARY LOGS; CREATE TABLE quiet(id BIGINT PRIMARY KEY,value VARCHAR(32)); INSERT INTO quiet VALUES(1,'before')")
-  await ctx.stopChurn()
-  await ctx.converge('before-renumber')
-  await ctx.stop()
-  const executed = String((await ctx.rows('SELECT @@GLOBAL.gtid_executed'))[0][0])
-  await ctx.sql(`RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged = ${mysql.escape(executed)}`)
-  await ctx.sql("TRUNCATE TABLE quiet; INSERT INTO quiet VALUES(2,'after'); ALTER TABLE quiet ADD COLUMN note VARCHAR(8) DEFAULT 'n'")
-  await ctx.startChurn()
-  await ctx.start()
-  await settled(ctx, 'after-renumber')
-  oneCopyForTheLog(ctx)
-}
-
 /** The stream stands before a TRUNCATE and the rows after it, the copy behind them, and the same process goes on. */
 async function truncatedBeforeTheCopy(ctx: Context, form: 'resync' | 'partial-snapshot') {
   const truncated = `TRUNCATE TABLE refilled; INSERT INTO refilled VALUES ${Array.from({ length: 100 }, (_, i) => `(${1000 + i},'after')`).join(',')}`
@@ -212,5 +196,4 @@ export const fenceScenarios: Scenario[] = [
   ...(['database', 'new-table'] as const).map(form => ({ slug: `first-copy-of-a-${form}-swapped-while-down`, area: form === 'database' ? 'operator' as const : 'schema' as const, proxy: true,
     promise: 'crates/pintail-snapshot/src/lib.rs: a copy taken up again does not mix two tables', run: (ctx: Context) => firstCopySwappedWhileDown(ctx, form) })),
   { slug: 'names-rotated-while-down', area: 'schema', seed: seeded(pair), promise: 'crates/pintail-cdc/src/fence.rs: a copy belongs to a name, and holds what the source did to that name', run: rotatedWhileDown },
-  { slug: 'renumbered-binlogs-quiet-table', area: 'purge', promise: 'crates/pintail-cdc/src/fence.rs: a fence goes once the checkpoint has passed it', run: quietAcrossRenumbering },
 ]
