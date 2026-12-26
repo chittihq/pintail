@@ -5226,9 +5226,12 @@ async fn a_question_by_file_and_offset_stays_open() {
                 "--binlog-format=ROW",
                 "--binlog-row-image=FULL",
             ];
-            if !maria {
-                arguments.push("--gtid-mode=OFF");
-            }
+            arguments.push(if maria {
+                // It purges nothing without a replica otherwise.
+                "--loose-slave-connections-needed-for-purge=0"
+            } else {
+                "--gtid-mode=OFF"
+            });
             let client = if maria { "mariadb" } else { "mysql" };
             let source = MysqlContainer::start_variant("by-offset", image, client, &arguments);
             let source = source.unwrap_or_else(|error| panic!("{error}"));
@@ -5271,6 +5274,8 @@ async fn a_question_by_file_and_offset_stays_open() {
                 "PURGE BINARY LOGS TO 'mysql-bin.{:06}';",
                 stands + 2
             ));
+            let left = mirror.source("SHOW BINARY LOGS;");
+            assert!(!left.contains(&format!("mysql-bin.{stands:06}")), "{left}");
             for look in 0..2 {
                 let looked = mirror.looks().await;
                 if looked != (false, true) || mirror.mirrored("line") != before {
@@ -5283,6 +5288,135 @@ async fn a_question_by_file_and_offset_stays_open() {
         }
     }
     assert_eq!(forgotten, [], "nobody has answered");
+}
+
+/// When a log file began, as the server says it at `position` of `file`, and
+/// how long it took to come to the end of what it sent.
+async fn begun_by_the_stream(
+    pool: &Pool,
+    (file, position): (&str, u64),
+) -> (Vec<(u32, u32)>, usize, std::time::Duration) {
+    use futures_util::StreamExt as _;
+
+    let connection = pool.get_conn().await.expect("a connection");
+    let asked = std::time::Instant::now();
+    let request = mysql_async::BinlogStreamRequest::new(4_000_000_000 + connection.id() % 1000)
+        .with_filename(file.as_bytes())
+        .with_pos(position)
+        .with_non_blocking();
+    let mut stream = connection.get_binlog_stream(request).await.expect("a log");
+    let (mut begun, mut others) = (Vec::new(), 0);
+    while let Some(event) = stream.next().await {
+        let event = event.expect("an event");
+        let header = event.header();
+        match header.event_type_raw() {
+            0x0f => begun.push((header.timestamp(), header.server_id())),
+            _ => others += 1,
+        }
+    }
+    (begun, others, asked.elapsed())
+}
+
+/// A copy asks at its own position how the file began. A server says there what
+/// it says at the first byte, of a file that it began at its start and of one
+/// that came by a rotation, and has nothing more to send: it answers at once, and
+/// leaves nothing behind that keeps the file from being purged.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires mysql:5.7, mysql:8.0, mysql:8.4 and mariadb:11 on the configured Docker host"]
+async fn a_log_file_says_at_its_end_how_it_began() {
+    for image in ["mysql:5.7", "mysql:8.0", "mysql:8.4", "mariadb:11"] {
+        let maria = image.starts_with("mariadb");
+        let client = if maria { "mariadb" } else { "mysql" };
+        let mut arguments = vec![
+            "--server-id=311",
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+        ];
+        if maria {
+            // It purges nothing without a replica otherwise.
+            arguments.push("--loose-slave-connections-needed-for-purge=0");
+        } else {
+            arguments.extend(["--gtid-mode=ON", "--enforce-gtid-consistency=ON"]);
+        }
+        let source = MysqlContainer::start_variant("begun", image, client, &arguments);
+        let source = source.unwrap_or_else(|error| panic!("{error}"));
+        source
+            .query_batch(
+                "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; \
+                 GRANT ALL PRIVILEGES ON *.* TO 'pintail'@'%'; \
+                 CREATE TABLE wide (id INT PRIMARY KEY, v LONGTEXT);",
+            )
+            .expect("the source");
+        let relay = Relay::start(&source);
+        let direct = super::source_pool(Opts::from_url(&source.dsn()).expect("DSN"));
+        let through = super::source_pool(Opts::from_url(&relay.dsn()).expect("relay DSN"));
+        let status = if matches!(image, "mysql:8.4") {
+            "SHOW BINARY LOG STATUS;"
+        } else {
+            "SHOW MASTER STATUS;"
+        };
+        for (how, first) in [("a start", 1), ("a rotation", 100)] {
+            for id in first..first + 12 {
+                source
+                    .query_batch(&format!(
+                        "INSERT INTO wide VALUES ({id}, REPEAT('x', 1000000));"
+                    ))
+                    .expect("rows");
+            }
+            // The rows are of another second than the file.
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            source
+                .query_batch(&format!(
+                    "INSERT INTO wide VALUES ({}, 'last');",
+                    first + 50
+                ))
+                .expect("a row");
+            let said = source.query_batch(status).expect("the end");
+            let mut said = said.split('\t');
+            let file = said.next().expect("a file").trim().to_owned();
+            let end = said.next().and_then(|end| end.trim().parse::<u64>().ok());
+            let end = end.expect("an offset");
+            assert!(end > 12_000_000, "{image} {how}: {end}");
+            let (from_the_first, sent, _) = begun_by_the_stream(&direct, (&file, 4)).await;
+            assert!(sent > 12, "{image} {how}: {sent}");
+            assert_eq!(from_the_first.len(), 1, "{image} {how}");
+            assert_ne!(from_the_first[0].0, 0, "{image} {how}");
+            for (way, pool) in [("directly", &direct), ("through a proxy", &through)] {
+                let (at_the_end, sent, took) = begun_by_the_stream(pool, (&file, end)).await;
+                assert_eq!(at_the_end, from_the_first, "{image} {how} {way}");
+                assert!(sent <= 2, "{image} {how} {way}: {sent} events more");
+                assert!(took.as_millis() < 1000, "{image} {how} {way}: {took:?}");
+                let left = source
+                    .query_batch(
+                        "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                         WHERE COMMAND LIKE 'Binlog Dump%';",
+                    )
+                    .expect("the sessions");
+                assert_eq!(left.trim(), "0", "{image} {how} {way}: it waits on");
+            }
+            source
+                .query_batch("FLUSH BINARY LOGS;")
+                .expect("a rotation");
+            let said = source.query_batch(status).expect("the end");
+            let next = said.split('\t').next().expect("a file").trim().to_owned();
+            // MariaDB keeps a file until what is in it is on the disk, which it
+            // finds out in the background.
+            let looks = if maria { 20 } else { 1 };
+            let mut left = String::new();
+            for look in 0..looks {
+                if look > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                left = source
+                    .query_batch(&format!("PURGE BINARY LOGS TO '{next}'; SHOW BINARY LOGS;"))
+                    .expect("a purge");
+                if !left.contains(&file) {
+                    break;
+                }
+            }
+            assert!(!left.contains(&file), "{image} {how}: {left}");
+        }
+    }
 }
 
 impl Mirror {

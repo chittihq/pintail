@@ -166,12 +166,15 @@ impl Stand {
     }
 }
 
-/// Why everything has to be copied where the file of `place` began then, or
-/// the server did not say. `None` where it is the one that was read.
+/// Why everything has to be copied where the file of `place` says that it began
+/// then. `None` where it is the one that was read. A place is recorded only in a
+/// file that said when it began, so one that does not say it is no proof.
 pub(crate) fn another_file(place: &LogPlace, begun: Option<(u32, u32)>) -> Option<&'static str> {
-    begun
-        .is_some_and(|begun| begun != place.begun)
-        .then_some("is another file now: the log was started over")
+    match begun {
+        Some(begun) if begun == place.begun => None,
+        Some(_) => Some("is another file now: the log was started over"),
+        None => Some("does not say any more when it was begun"),
+    }
 }
 
 /// Why everything has to be copied where the server refuses its log at the
@@ -257,13 +260,15 @@ pub(crate) async fn look(
     if opened.lacks_the_file() {
         return Ok(Some("is gone"));
     }
-    let another = another_file(place, opened.head.as_ref().and_then(dated));
+    let head = opened.head.as_ref();
+    let another = head.and_then(|head| another_file(place, dated(head)));
     if another.is_some() || !opened.is_refused_there() {
         return Ok(another);
     }
     // The refusal can come before the file has said how it began.
     let opened = guard::open_log_of(source, server, &place.file, 4).await?;
-    let another = another_file(place, opened.head.as_ref().and_then(dated));
+    let head = opened.head.as_ref();
+    let another = head.and_then(|head| another_file(place, dated(head)));
     Ok(another.or(Some("cannot be read from there on")))
 }
 
@@ -350,8 +355,7 @@ mod tests {
     fn no_clock_says_that_a_file_is_the_same() {
         let place = place(true);
         assert_eq!(another_file(&place, Some((70, 1))), None);
-        // One that does not date its files would be copied for good.
-        assert_eq!(another_file(&place, None), None);
+        assert!(another_file(&place, None).is_some(), "no proof");
         for other in [(69, 1), (71, 1), (70, 2)] {
             assert!(another_file(&place, Some(other)).is_some(), "{other:?}");
         }
