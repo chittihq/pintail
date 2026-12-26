@@ -1107,6 +1107,22 @@ impl MetaStore {
         })
     }
 
+    /// A table of the database is about to be copied from `server` by itself,
+    /// `unnamed` being whether that one is without `gtid_mode = ON`. What it
+    /// wrote then is in that table and not in the others, or the table is from
+    /// before it: that is owed for first, as the place in another server's log
+    /// says nothing of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read or written.
+    pub fn a_table_comes_from(&self, database_id: &str, server: &str, unnamed: bool) -> Result<()> {
+        if unnamed {
+            self.owe_for_server(database_id, server)?;
+        }
+        self.a_table_is_copied_from(database_id, server)
+    }
+
     /// A table of the database is about to be copied from `server` by itself.
     /// Where the others are from another one, not all of what was written there
     /// without a GTID is here any more, and what is settled by that is owed

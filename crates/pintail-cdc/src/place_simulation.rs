@@ -364,6 +364,9 @@ struct Simulation {
     /// What there was when everything was copied from a server.
     dealt_with: BTreeMap<usize, News>,
     made: Option<Made>,
+    /// The server that a table came from by itself while that one was without
+    /// `gtid_mode = ON`: what it alone wrote is in there.
+    alone: [Option<usize>; 2],
     /// The rows that a copy of everything was to bring, until it is whole.
     to_come: BTreeSet<u32>,
     /// The last copy came to its end without the rows of the table that has no
@@ -447,6 +450,7 @@ impl Simulation {
             repairs: 0,
             dealt_with: BTreeMap::new(),
             made: None,
+            alone: [None; 2],
             to_come: BTreeSet::new(),
             deferred: false,
             busy: None,
@@ -763,6 +767,7 @@ impl Simulation {
         }
         self.stands_on = None;
         self.seen.clear();
+        self.alone = [None; 2];
         self.tell(|| "the place was not recorded".to_owned());
     }
 
@@ -1090,6 +1095,7 @@ impl Simulation {
         self.asked = None;
         self.open.remove(&id);
         self.last_read = [const { None }; 3];
+        self.alone = [None; 2];
         self.deferred = false;
         self.tick()?;
         let locked = self.busy != Some(true) && self.rng.chance(70);
@@ -1240,15 +1246,12 @@ impl Simulation {
             .begin_table_resnapshot(DATABASE, TABLES[table])
             .expect("begin");
         self.tick()?;
-        self.metadata
-            .a_table_is_copied_from(DATABASE, SERVERS[self.led_to])
-            .expect("what is owed");
         let id = self.led_to;
-        if self.server().mode != ON {
-            self.metadata
-                .owe_for_server(DATABASE, SERVERS[id])
-                .expect("a debt");
-        }
+        let unnamed = self.server().mode != ON;
+        self.metadata
+            .a_table_comes_from(DATABASE, SERVERS[id], unnamed)
+            .expect("what is owed");
+        self.alone[table] = unnamed.then_some(id);
         self.repairs += 1;
         for seen in self.seen.values_mut().filter(|_| !is_the_rest) {
             // Of the others nothing is said by those that this one lacks.
@@ -1638,6 +1641,10 @@ impl Simulation {
 
     /// The log of the server was read past the time: all that it wrote is here.
     fn is_paid(&mut self, id: usize) {
+        // What only that one has is a matter between the servers by now.
+        self.alone.iter_mut().for_each(|from| {
+            from.take_if(|from| *from == id);
+        });
         let Some(seen) = self.seen.get_mut(&id) else {
             return;
         };
@@ -1773,6 +1780,17 @@ impl Simulation {
                     .collect::<Vec<_>>();
                 if !missing.is_empty() {
                     self.fail(&format!("caught up without the rows {missing:?}"));
+                }
+                let visible = self.server().visible();
+                let more = self.rows.difference(&visible).filter(|row| {
+                    let from = self.alone[table_of(**row)];
+                    from.is_some_and(|from| from != self.led_to && self.wrote[*row] == from)
+                });
+                let more = more.collect::<Vec<_>>();
+                if !more.is_empty() {
+                    self.fail(&format!(
+                        "caught up with the rows {more:?} of another server"
+                    ));
                 }
                 if let (Some(before), Some(now)) = (place, self.placed())
                     && copies == self.copies

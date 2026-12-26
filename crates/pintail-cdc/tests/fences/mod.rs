@@ -5745,6 +5745,34 @@ async fn a_table_copied_from_a_server_without_names_owes_for_the_others() {
     assert_eq!(mirror.mirrored("side"), ["1", "20"]);
 }
 
+/// One table is copied from another server than the mirror stands at, which is
+/// without `gtid_mode = ON`. What that one alone has is in the table then, and
+/// the place in the log of the first one says nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_from_a_server_without_names_ends_the_place_at_another() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    let other = second_server(&mirror, "(1)");
+    mirror.source("SET sql_log_bin = 0; INSERT INTO line VALUES (1);");
+    mirror.copy_everything_again().await;
+    mirror.cycle().await;
+    other
+        .query_batch(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+             INSERT INTO line VALUES (20);",
+        )
+        .expect("without a name");
+    let here = mirror.pool.clone();
+    mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+    let now = mirror.probe().await;
+    mirror.recopy(&now, "line").await.expect("one table");
+    mirror.pool = here;
+    let looked = mirror.looks().await;
+    assert!(!looked.1);
+    assert_eq!(mirror.mirrored("line"), ["1"], "{looked:?}");
+    assert_eq!(mirror.looks().await, (false, false), "and no more");
+}
+
 /// Another server with `rows` that has executed what the source has.
 fn second_server(mirror: &Mirror, rows: &str) -> MysqlContainer {
     let other = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));

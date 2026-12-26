@@ -2342,10 +2342,8 @@ async fn marks_of(
         // One of the tables, beside others that were copied before. Where it
         // has to wait for the lock nothing is read, and nothing is changed.
         if reads {
-            metadata.a_table_is_copied_from(database_id, &server)?;
-        }
-        // What it writes meanwhile is in that table, and not in the others.
-        if unnamed {
+            metadata.a_table_comes_from(database_id, &server, unnamed)?;
+        } else if unnamed {
             metadata.owe_for_server(database_id, &server)?;
         }
         return Ok(marks);
