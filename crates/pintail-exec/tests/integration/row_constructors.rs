@@ -197,3 +197,51 @@ fn rows_in_subqueries() {
     );
     assert!(bind("SELECT id FROM pairs WHERE (a, b) IN (SELECT id FROM pairs)").is_err());
 }
+
+/// Rows of many columns are compared by another form than short ones. Equal
+/// columns in between change no answer, and no comparison is made more often
+/// for them: each value that is no number warns as it does in the short row.
+#[test]
+fn a_long_row_orders_as_the_columns_that_differ() {
+    let values = ["NULL", "1", "2"];
+    let warnings = || pintail_exec::take_session_conversion_warnings().1;
+    for op in ["<", "<=", ">", ">="] {
+        for (first, last) in values
+            .iter()
+            .flat_map(|first| values.map(|last| (first, last)))
+        {
+            let compared = |between: usize| {
+                let equal = ", 7".repeat(between);
+                let row = format!("(a{equal}, b) {op} ({first}{equal}, {last})");
+                let nested = format!("((a, 5){equal}, b) {op} (({first}, 5){equal}, {last})");
+                run(&format!(
+                    "SELECT id, {row}, NOT {row}, {nested}, ({row}) IS NULL FROM pairs ORDER BY id"
+                ))
+            };
+            let short = compared(0);
+            for between in [62, 63, 64, 65, 400] {
+                assert_eq!(compared(between), short, "{between}: {first} {op} {last}");
+            }
+        }
+        // Equal to the other row's first column, less and greater.
+        for other in [1, 2, 0] {
+            let warned = |between: usize| {
+                let equal = ", 7".repeat(between);
+                let _ = warnings();
+                let _ = run(&format!(
+                    "SELECT id, ('1x'{equal}, a) {op} ({other}{equal}, 2) FROM pairs"
+                ));
+                warnings()
+            };
+            let short = warned(0);
+            assert!(short > 0);
+            for between in [63, 64, 65, 400] {
+                assert!(
+                    (1..=short).contains(&warned(between)),
+                    "{op} {other}: {between} columns in between warn {} times for {short}",
+                    warned(between)
+                );
+            }
+        }
+    }
+}

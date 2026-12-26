@@ -7569,13 +7569,11 @@ fn row_comparison(
             } else {
                 BinaryOperator::Gt
             };
-            crate::depth::decided_in_order(
+            row::decided_in_order(
                 (0..last)
                     .map(|index| (pair(index, strict.clone()), pair(index, BinaryOperator::Eq)))
                     .collect(),
                 pair(last, operator.clone()),
-                &|left, right| join(left, BinaryOperator::And, right),
-                &|left, right| join(left, BinaryOperator::Or, right),
             )
         }
     })

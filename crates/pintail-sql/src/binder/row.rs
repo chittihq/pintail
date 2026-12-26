@@ -27,9 +27,9 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Query,
-    Select, SelectItem, SetExpr, TableAliasColumnDef, TableFactor, Visit, Visitor,
-    helpers::attached_token::AttachedToken,
+    BinaryOperator, CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    FunctionArguments, Ident, ObjectName, Query, Select, SelectItem, SetExpr, TableAliasColumnDef,
+    TableFactor, Visit, Visitor, helpers::attached_token::AttachedToken,
 };
 
 use super::BindError;
@@ -392,12 +392,67 @@ fn lexicographic(mut pairs: Vec<(Expr, Expr)>, op: &BinaryOperator) -> Expr {
             )
         })
         .collect();
-    crate::depth::decided_in_order(
-        columns,
-        last,
-        &|left, right| binary(left, BinaryOperator::And, right),
-        &|left, right| binary(left, BinaryOperator::Or, right),
+    decided_in_order(columns, last)
+}
+
+/// The order of two rows, decided by their first columns that differ: each
+/// of `columns` says whether it decides and whether it is equal, and `last`
+/// is what holds where all of them are equal.
+///
+/// Few columns are each inside the one before. Many would be as deep as the
+/// row is long, so they stand beside each other: `COALESCE` takes the first
+/// column that is not equal, for which 0 and 1 are its answer and 2 is NULL,
+/// the answer of a column that compares with NULL. No comparison is written
+/// more than once, as it may warn, assign to a variable or read a subquery,
+/// and a column that decides is not compared for equality, as in the form
+/// for few.
+pub(super) fn decided_in_order(columns: Vec<(Expr, Expr)>, last: Expr) -> Expr {
+    if columns.len() <= crate::depth::LONG_CHAIN {
+        return columns.into_iter().rfold(last, |rest, (decides, equal)| {
+            binary(
+                decides,
+                BinaryOperator::Or,
+                binary(equal, BinaryOperator::And, rest),
+            )
+        });
+    }
+    let number = |digit: &str| Expr::value(sqlparser::ast::Value::Number(digit.to_owned(), false));
+    let answered = |answer: Expr| call("IFNULL", vec![answer, number("2")]);
+    let mut first = columns
+        .into_iter()
+        .map(|(decides, equal)| {
+            // Equal is NULL, and the next column is asked.
+            let differs = call("NULLIF", vec![answered(equal), number("1")]);
+            call("IF", vec![decides, number("1"), differs])
+        })
+        .collect::<Vec<_>>();
+    first.push(answered(last));
+    binary(
+        call("NULLIF", vec![call("COALESCE", first), number("2")]),
+        BinaryOperator::Eq,
+        number("1"),
     )
+}
+
+fn call(name: &str, arguments: Vec<Expr>) -> Expr {
+    crate::planning::check();
+    Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: arguments
+                .into_iter()
+                .map(|argument| FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)))
+                .collect(),
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    })
 }
 
 /// `row [NOT] IN (row, ...)`, rewritten into row equalities; `None` when
