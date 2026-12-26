@@ -5113,6 +5113,69 @@ async fn a_table_without_its_copy_does_not_keep_a_debt_open() {
     assert!(copies.len() <= 2, "copied in a circle: {copies:?}");
 }
 
+/// The server cannot open the file the mirror stands in. It is an ordinary
+/// source all the same, and nobody is asked. A moment costs nothing, nor does
+/// the last file of the log, where a copy would stand in the same one. Any other
+/// costs one copy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_file_that_cannot_be_opened_is_no_other_history() {
+    let mut said = Vec::new();
+    for (case, expected) in [
+        ("for a moment", "(false, false)"),
+        ("the last file", "not read"),
+        ("one before", "(true, false)"),
+    ] {
+        let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.write(1..4);
+        mirror.cycle().await;
+        mirror.write(4..6);
+        let file = mirror.checkpoint().binlog_file.expect("a file");
+        if case == "one before" {
+            mirror.source("FLUSH BINARY LOGS;");
+        }
+        let name = mirror.mysql.name.clone();
+        let mode = move |mode: &str| {
+            let done = std::process::Command::new("docker")
+                .args(["exec", "--user", "root", &name, "chmod", mode])
+                .arg(format!("/var/lib/mysql/{file}"))
+                .status()
+                .expect("docker");
+            assert!(done.success());
+        };
+        mode("000");
+        let back = (case == "for a moment").then(|| {
+            let mode = mode.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                mode("640");
+            })
+        });
+        let looked = match mirror.try_cycle_with(true).await {
+            Ok(result) => format!("{:?}", (result.recopied, result.stream.waits_for_source)),
+            Err(CdcError::Mysql(_)) => "not read".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        if let Some(back) = back {
+            back.join().expect("readable again");
+        }
+        if looked != expected {
+            said.push((case, looked));
+            continue;
+        }
+        let asked = mirror.metadata().source_wait(DATABASE_ID).expect("read");
+        assert_eq!(asked, None, "{case}");
+        mode("640");
+        assert_eq!(
+            mirror.looks().await,
+            (false, false),
+            "{case}: readable again"
+        );
+        mirror.assert_exact("line");
+    }
+    assert_eq!(said, []);
+}
+
 /// Another server with `rows` that has executed what the source has.
 fn second_server(mirror: &Mirror, rows: &str) -> MysqlContainer {
     let other = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));

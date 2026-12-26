@@ -6005,12 +6005,15 @@ async fn open_by_name(
     let begins = match (stand.place(), &opens) {
         (Some(place), place::Open::AtThePlace) => {
             if let Some(why) = begun.lost(place, said.server.id).await? {
-                let mut connection = pintail_probe::connect(source.again().pool()).await?;
-                let end = log_end_on(&mut connection).await;
-                // A refusal can come before the file has said how it began.
-                let look = place::look(source, &said.server, place).await?;
-                let why = look.unwrap_or(why);
-                return Err(lost(place, why, end.as_ref().map(|end| end.file.as_str())));
+                let places = (position, server_id, blocking);
+                Box::pin(look_at_the_place(
+                    source,
+                    &said.server,
+                    places,
+                    (place, why),
+                    &mut begun,
+                ))
+                .await?;
             }
             Some(place.file.clone())
         }
@@ -6048,6 +6051,40 @@ async fn open_by_name(
         read_what_is_passed_over(source, &said.server, stand, places, &mut begun, &begins).await?;
     }
     Ok((begun, end))
+}
+
+/// The stream that has `begun` at `place` says that it cannot go on from there,
+/// for this reason. The place is looked at: the refusal can come before the
+/// file has said how it began, or be one of a moment, and the log is opened
+/// there again then.
+async fn look_at_the_place(
+    source: &Source,
+    server: &SourceServer,
+    (position, server_id, blocking): (&StreamPosition, u32, bool),
+    (place, why): (&LogPlace, &'static str),
+    begun: &mut Begun,
+) -> Result<(), CdcError> {
+    let mut connection = pintail_probe::connect(source.again().pool()).await?;
+    let end = log_end_on(&mut connection).await.map(|end| end.file);
+    let mut look = place::look(source, server, place).await?;
+    if look.is_none() {
+        let request = at_the_place(position, place, server_id, blocking)?;
+        let connection = pintail_probe::connect(source.again().pool()).await?;
+        begun.stream = dump(connection, request).await?;
+        begun.first.clear();
+        look = begun.lost(place, server.id).await?.map(|_| why);
+    }
+    let Some(why) = look else {
+        return Ok(());
+    };
+    // A copy would stand in the same file, and be of no more use.
+    if why == place::UNREADABLE && end.as_ref() == Some(&place.file) {
+        let why = format!("{}, the last file of the log, {why}", place.file);
+        return Err(CdcError::Mysql(std::io::Error::other(why).into()));
+    }
+    Err(CdcError::NeedsResync {
+        reason: place::is_lost(place, why, end.as_deref()),
+    })
 }
 
 /// A server steps over files that have no transaction with a name. Where it has

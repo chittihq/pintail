@@ -327,6 +327,15 @@ impl Opened {
         self.refused.as_deref().is_some_and(lacks_the_file)
     }
 
+    /// Whether the server has such a file and cannot open it, which says
+    /// nothing of what is in it.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        let refused = self.refused.as_deref().map(str::to_ascii_lowercase);
+        refused.is_some_and(|why| {
+            why.contains("could not open log") || why.contains("failed to open log")
+        })
+    }
+
     /// Whether it cannot be read because of the place. A transaction without a
     /// name right there is refused as well, and is what a place is kept for.
     pub(crate) fn is_refused_there(&self) -> bool {
@@ -334,6 +343,10 @@ impl Opened {
         refused.is_some_and(|why| !crate::place::is_of_a_nameless(why))
     }
 }
+
+/// How often a file is asked for that its server cannot open for a moment, a
+/// second apart.
+pub(crate) const READABLE_WITHIN: usize = 3;
 
 /// Whether a server refuses its log because it has no such file.
 pub(crate) fn lacks_the_file(refusal: &str) -> bool {
@@ -634,7 +647,8 @@ fn log(
                 };
             }
             // Nothing but its name is known, or the file has no date.
-            if let Some(why) = opened.and_then(|opened| opened.refused.as_ref()) {
+            let refused = opened.filter(|opened| !opened.is_unreadable());
+            if let Some(why) = refused.and_then(|opened| opened.refused.as_ref()) {
                 let why = format!("its log cannot be read at {file}:{position}: {why}");
                 return Err(by_its_log(known, called, why));
             }
@@ -1217,7 +1231,8 @@ enum Shows {
     Shorter(String),
     /// The file is not there, and later ones are, as after a purge.
     Gone,
-    /// It was not looked at: the account may not.
+    /// It was not looked at: the account may not, or the server itself cannot
+    /// open it.
     Unseen,
 }
 
@@ -1503,7 +1518,17 @@ async fn shown_by_its_log(
             ))
         })
     };
-    let opened = server.opens(file, position).await?;
+    let mut opened = server.opens(file, position).await?;
+    for _ in 1..READABLE_WITHIN {
+        if !opened.is_unreadable() {
+            break;
+        }
+        server.pause().await;
+        opened = server.opens(file, position).await?;
+    }
+    if opened.is_unreadable() {
+        return Ok(Shows::Unseen);
+    }
     if opened.lacks_the_file() {
         let logs = server.files().await?;
         // An account that may not ask for the files is not told.

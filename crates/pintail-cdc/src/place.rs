@@ -233,6 +233,9 @@ pub(crate) fn dated_by(event: &Event) -> Option<(u32, u32)> {
     (header.timestamp() != 0).then(|| (header.timestamp(), header.server_id()))
 }
 
+/// What a server says that has a file and cannot open it.
+pub(crate) const UNREADABLE: &str = "cannot be opened by the source";
+
 /// What became of `place`, by a look at it. `None` where the log can be read
 /// from there on.
 pub(crate) async fn look(
@@ -240,7 +243,17 @@ pub(crate) async fn look(
     server: &SourceServer,
     place: &LogPlace,
 ) -> Result<Option<&'static str>, CdcError> {
-    let opened = guard::open_log_of(source, server, &place.file, place.position).await?;
+    let mut opened = guard::open_log_of(source, server, &place.file, place.position).await?;
+    for _ in 1..guard::READABLE_WITHIN {
+        if !opened.is_unreadable() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        opened = guard::open_log_of(source, server, &place.file, place.position).await?;
+    }
+    if opened.is_unreadable() {
+        return Ok(Some(UNREADABLE));
+    }
     if opened.lacks_the_file() {
         return Ok(Some("is gone"));
     }
