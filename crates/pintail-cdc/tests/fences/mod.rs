@@ -4929,6 +4929,107 @@ async fn a_source_that_was_reset_leaves_no_trace_before_the_verdict() {
     assert_eq!(mirror.mirrored("line"), ["1"]);
 }
 
+/// What is kept of the log files with these numbers once a stream has opened
+/// them, as they say of themselves.
+fn heads_of(mirror: &Mirror, files: &[u32]) -> String {
+    let server = mirror.source("SELECT @@server_uuid;");
+    let heads = files.iter().map(|number| {
+        let begins = mirror.source(&format!(
+            "SHOW BINLOG EVENTS IN 'mysql-bin.{number:06}' LIMIT 1;"
+        ));
+        let number_of_server = begins.split('\t').nth(3).expect("a server").to_owned();
+        let begun = std::process::Command::new("docker")
+            .args(["exec", &mirror.mysql.name, "sh", "-c"])
+            .arg(format!(
+                "od -An -tu4 -j4 -N4 $(mysql -uroot -ppintail-root -Ne 'SELECT @@log_bin_basename' \
+                 2>/dev/null).{number:06}"
+            ))
+            .output()
+            .expect("docker");
+        let begun = String::from_utf8(begun.stdout).expect("text");
+        format!(
+            r#"{{"file":"mysql-bin.{number:06}","begun":{},"server":{number_of_server},"sent_by":"{}"}}"#,
+            begun.trim(),
+            server.trim()
+        )
+    });
+    format!(
+        r#"{{"proven":true,"heads":[{}]}}"#,
+        heads.collect::<Vec<_>>().join(",")
+    )
+}
+
+impl Mirror {
+    /// The account may hold so many connections at once.
+    fn limit(&mut self, connections: u32) {
+        self.source(&format!(
+            "ALTER USER 'pintail'@'%' WITH MAX_USER_CONNECTIONS {connections};"
+        ));
+        self.pool = super::source_pool(Opts::from_url(&self.mysql.dsn()).expect("DSN"));
+    }
+}
+
+/// An account at the limit of its connections is refused a look at the log.
+/// That says nothing about the log of an ordinary source.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_look_that_is_refused_says_nothing_against_a_source() {
+    let mut doubted = Vec::new();
+    let wait = |mirror: &Mirror| {
+        let wait = pintail_cdc::SourceWait::of(&mirror.metadata(), DATABASE_ID).expect("read");
+        wait.map(|wait| wait.to_string())
+    };
+    // A table is to be read, with one connection left.
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    mirror.limit(1);
+    let admitted = pintail_cdc::admit(
+        &mirror.pool,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        "app",
+        None,
+        1,
+    );
+    if matches!(admitted.await, Ok(pintail_cdc::Admission::Stands(_))) || wait(&mirror).is_some() {
+        doubted.push(format!("a table is to be read: {:?}", wait(&mirror)));
+    }
+    // The process dies when it has come to the next file, and before that was
+    // stored as its place. There is enough to read for the stream to stay open.
+    let mut mirror = Mirror::of(
+        "CREATE TABLE line (id INT PRIMARY KEY); CREATE TABLE wide (id INT PRIMARY KEY, v LONGTEXT);",
+    )
+    .await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    let place = file_number(&mirror);
+    for id in 0..30 {
+        mirror.source(&format!(
+            "INSERT INTO wide VALUES ({id}, REPEAT('x', 1000000));"
+        ));
+    }
+    mirror.source("FLUSH BINARY LOGS;");
+    mirror.write(4..6);
+    mirror
+        .metadata()
+        .set_source_mark(
+            pintail_meta::SourceMark::LogHeads,
+            DATABASE_ID,
+            Some(&heads_of(&mirror, &[place, place + 1])),
+        )
+        .expect("the files it has opened");
+    mirror.limit(2);
+    for look in 0..2 {
+        let looked = mirror.looks().await;
+        if looked != (false, false) {
+            doubted.push(format!("after a crash, look {look}: {:?}", wait(&mirror)));
+        }
+    }
+    assert_eq!(doubted, Vec::<String>::new());
+    mirror.assert_exact("line");
+}
+
 /// A keyless table that cannot be copied, as the global read lock is not to be
 /// had, stays without its copy. The others are whole, and what is owed is
 /// settled by that: two servers that answer in turn are copied once each.

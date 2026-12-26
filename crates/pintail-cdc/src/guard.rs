@@ -867,10 +867,7 @@ pub(crate) async fn ask(
                 said.upstream = upstream(connection).await?;
             }
             if purpose == Purpose::Tables && !polled && known.lacks(&said).is_empty() {
-                let mut asked = Asked {
-                    connection,
-                    server: &said.server,
-                };
+                let mut asked = Asked::new(connection, &said.server);
                 if let Some(name) = &said.server.name {
                     said.another = Box::pin(another_history(&mut asked, known, name)).await?;
                 }
@@ -1196,6 +1193,8 @@ enum Shows {
     Another(String),
     /// The file is not there, and later ones are, as after a purge.
     Gone,
+    /// It was not looked at: the account may not.
+    Unseen,
 }
 
 /// What a server can be asked of its log.
@@ -1213,6 +1212,12 @@ pub(crate) trait Tells {
 struct Asked<'a> {
     connection: &'a mut Conn,
     server: &'a SourceServer,
+}
+
+impl<'a> Asked<'a> {
+    fn new(connection: &'a mut Conn, server: &'a SourceServer) -> Self {
+        Self { connection, server }
+    }
 }
 
 impl Tells for Asked<'_> {
@@ -1240,6 +1245,89 @@ impl Tells for Asked<'_> {
             .await?
             .received
             .unwrap_or_default())
+    }
+
+    async fn pause(&mut self) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// A server that sends a stream meanwhile. It is asked on one connection at a
+/// time beside that: an account can have a limit that leaves no more.
+struct AskedBeside<'a> {
+    pool: &'a Pool,
+    /// The same server, for the log.
+    source: Source,
+    server: &'a SourceServer,
+}
+
+impl AskedBeside<'_> {
+    /// How often it is asked again. A server counts a connection for a moment
+    /// after it was closed.
+    const TRIES: usize = 5;
+
+    async fn has_no_room(tries: &mut usize, error: &CdcError) -> bool {
+        *tries += 1;
+        let again = *tries < Self::TRIES && is_a_limit(error);
+        if again {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        again
+    }
+
+    async fn connect(&self) -> Result<Conn, CdcError> {
+        let mut tries = 0;
+        loop {
+            match pintail_probe::connect(self.pool).await {
+                Err(error) => {
+                    let error = CdcError::Mysql(error);
+                    if !Self::has_no_room(&mut tries, &error).await {
+                        return Err(error);
+                    }
+                }
+                Ok(connection) => return Ok(connection),
+            }
+        }
+    }
+}
+
+impl Tells for AskedBeside<'_> {
+    async fn opens(&mut self, file: &str, position: u64) -> Result<Opened, CdcError> {
+        let mut tries = 0;
+        loop {
+            match open_log_of(&self.source, self.server, file, position).await {
+                Err(error) if Self::has_no_room(&mut tries, &error).await => {}
+                opened => return opened,
+            }
+        }
+    }
+
+    async fn files(&mut self) -> Result<Vec<(String, u64)>, CdcError> {
+        let mut connection = self.connect().await?;
+        let files = Asked::new(&mut connection, self.server).files().await;
+        connection.disconnect().await?;
+        files
+    }
+
+    async fn purged(&mut self) -> Result<MysqlGtidSet, CdcError> {
+        let mut connection = self.connect().await?;
+        let purged = purged_by(&mut connection).await;
+        connection.disconnect().await?;
+        purged
+    }
+
+    async fn executed(&mut self) -> Result<MysqlGtidSet, CdcError> {
+        let mut connection = self.connect().await?;
+        let executed = executed_by(&mut connection).await;
+        connection.disconnect().await?;
+        executed
+    }
+
+    async fn received(&mut self) -> Result<MysqlGtidSet, CdcError> {
+        let mut connection = self.connect().await?;
+        let received = Asked::new(&mut connection, self.server).received().await;
+        connection.disconnect().await?;
+        received
     }
 
     async fn pause(&mut self) {
@@ -1308,7 +1396,12 @@ pub(crate) async fn judged_by(
         (None, None) => return Ok(Judged::Goes),
     };
     let shows = match shown_by_its_log(server, (file, position, begun)).await {
-        Err(error) if is_an_answer(&error) => Shows::Gone,
+        // An account that may not read the log is not told of it. One that has
+        // all the connections it may have is asked again another time, and so is
+        // the server where a stream that has the right doubts it.
+        Err(error) if is_an_answer(&error) && !is_a_limit(&error) && doubted.is_none() => {
+            Shows::Unseen
+        }
         shows => shows?,
     };
     // The file it opened says so already, where the last one is not there.
@@ -1317,7 +1410,7 @@ pub(crate) async fn judged_by(
         (shows, _) => shows,
     };
     let certain = match shows {
-        Shows::Nothing => return Ok(Judged::Goes),
+        Shows::Nothing | Shows::Unseen => return Ok(Judged::Goes),
         Shows::Another(why) => Some(why),
         Shows::Gone => None,
     };
@@ -1422,6 +1515,11 @@ async fn shown_by_its_log(
     })
 }
 
+/// Whether an account was refused for the connections it has already.
+fn is_a_limit(error: &CdcError) -> bool {
+    matches!(error, CdcError::Mysql(MysqlError::Server(said)) if matches!(said.code, 1203 | 1226))
+}
+
 /// Whether no file of a log with these was purged since it was started.
 fn has_its_first_file(files: &[(String, u64)]) -> bool {
     let first = files.first().and_then(|(name, _)| name.rsplit_once('.'));
@@ -1455,8 +1553,11 @@ pub(crate) async fn is_another_history(
             std::io::Error::other("another server answered than sends the log").into(),
         ));
     }
-    let mut asked = Asked {
-        connection: &mut connection,
+    let source = bound(connection.opts(), answers.called.clone());
+    connection.disconnect().await?;
+    let mut asked = AskedBeside {
+        pool,
+        source,
         server: &answers,
     };
     let name = server.1.unwrap_or_default();
