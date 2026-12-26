@@ -201,6 +201,40 @@ fn statement(case: &str) -> String {
             chain(20_000, " ", |id| format!("WHEN id = {} THEN 1", id + 10))
         ),
         other if other.starts_with("most_deep_") => deep_plan(other),
+        // Rows of 3,000 columns, equal but for the last one.
+        other if other.starts_with("wide_") => {
+            let columns =
+                |first: &str, last: &str| format!("({first}{}, {last})", ", id + 0".repeat(2_998));
+            let (left, right) = (columns("id", "zone"), columns("id", "id"));
+            let condition = match other {
+                "wide_less" => format!("{left} < {right}"),
+                "wide_at_most" => format!("{left} <= {right}"),
+                "wide_equal" => format!("{left} = {right}"),
+                "wide_unequal" => format!("{left} <> {right}"),
+                "wide_same" => format!("{left} <=> {right}"),
+                "wide_listed" => format!("{left} IN ({right}, {})", columns("id", "9")),
+                other => panic!("no case {other}"),
+            };
+            format!("SELECT COUNT(*) FROM parts WHERE {condition}")
+        }
+        // Rewritten into joins and lookups, by the ways there are.
+        "exists" | "exists_first" | "scalar" | "member" => {
+            let conditions = chain(180_000, " AND ", |id| format!("b.id <> {}", id + 10));
+            let inner = format!("FROM parts b WHERE b.id = a.id AND {conditions}");
+            let condition = match case {
+                "exists" => format!("EXISTS (SELECT 1 {inner})"),
+                "exists_first" => format!("EXISTS (SELECT 1 {inner} LIMIT 1)"),
+                "scalar" => format!("(SELECT COUNT(*) {inner}) = 1"),
+                _ => format!("a.zone IN (SELECT b.zone {inner})"),
+            };
+            format!("SELECT COUNT(*) FROM parts a WHERE {condition}")
+        }
+        "correlated" => {
+            let conditions = chain(5_000, " AND ", |_| "b.id = a.id".to_owned());
+            format!(
+                "SELECT COUNT(*) FROM parts a WHERE EXISTS (SELECT 1 FROM parts b WHERE {conditions})"
+            )
+        }
         "between" => format!("SELECT 1 {}", "BETWEEN 0 AND 1 ".repeat(100_000)),
         other => panic!("no case {other}"),
     }
@@ -376,6 +410,32 @@ fn long_lists_that_are_rewritten_answer() {
             format!("Ok(\"Int64({answer})\")"),
             "{case}"
         );
+    }
+}
+
+/// The last columns are 3 and the id, which is 0 to 7.
+#[test]
+fn rows_of_many_columns_are_compared() {
+    for (case, answer) in [
+        ("wide_less", 4),
+        ("wide_at_most", 5),
+        ("wide_equal", 1),
+        ("wide_unequal", 7),
+        ("wide_same", 1),
+        ("wide_listed", 1),
+    ] {
+        assert_eq!(
+            in_a_process(case),
+            format!("Ok(\"Int64({answer})\")"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn subqueries_with_many_conditions_answer() {
+    for case in ["exists", "exists_first", "scalar", "member", "correlated"] {
+        assert_eq!(in_a_process(case), "Ok(\"Int64(8)\")", "{case}");
     }
 }
 

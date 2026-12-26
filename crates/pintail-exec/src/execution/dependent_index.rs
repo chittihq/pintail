@@ -1485,7 +1485,7 @@ fn holds_only_subqueries(expression: &BoundExpr) -> bool {
 }
 
 fn conjoin(conjuncts: Vec<BoundExpr>) -> Option<BoundExpr> {
-    conjuncts.into_iter().reduce(|left, right| BoundExpr {
+    pintail_sql::join_all(conjuncts, &|left: BoundExpr, right: BoundExpr| BoundExpr {
         data_type: Some(DataType::Boolean),
         nullable: left.nullable || right.nullable,
         kind: BoundExprKind::Binary {

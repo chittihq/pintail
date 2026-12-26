@@ -1535,18 +1535,16 @@ impl<'catalog> Binder<'catalog> {
         // the inner table and the outer scope; together they become the
         // (possibly multi-key) join condition.
         let inner_key = relation_key(&inner_table);
-        let mut condition: Option<BoundExpr> = None;
+        let mut equalities = Vec::with_capacity(correlated.len());
         for conjunct in correlated {
             let bound = bind_expr(conjunct, &scope, None).map_err(|_| unsupported())?;
             if !is_correlation_equality(&bound, &inner_key) {
                 return Err(unsupported());
             }
-            condition = Some(match condition {
-                None => bound,
-                Some(existing) => and_bound(existing, bound),
-            });
+            equalities.push(bound);
         }
-        let mut condition = condition.expect("correlated conjuncts are non-empty");
+        let mut condition =
+            crate::join_all(equalities, &and_bound).expect("correlated conjuncts are non-empty");
         let mut inner_table = inner_table;
         if collides {
             // More candidates than relations, so one is always free.
@@ -2020,14 +2018,11 @@ impl<'catalog> Binder<'catalog> {
         conditions.extend(outer_only);
         let mut scope = tables.clone();
         scope.push(derived_table.clone());
-        let mut condition: Option<BoundExpr> = None;
-        for conjunct in &conditions {
-            let bound = bind_expr(conjunct, &scope, None).map_err(|_| unsupported())?;
-            condition = Some(match condition {
-                None => bound,
-                Some(existing) => and_bound(existing, bound),
-            });
-        }
+        let bound = conditions
+            .iter()
+            .map(|conjunct| bind_expr(conjunct, &scope, None).map_err(|_| unsupported()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let condition = crate::join_all(bound, &and_bound);
         let Some(last) = join_chain(from, condition.as_ref()) else {
             return Err(unsupported());
         };
@@ -2530,22 +2525,16 @@ impl<'catalog> Binder<'catalog> {
             column.using_shadowed = true;
         }
         tables.push(derived.clone());
-        let condition_ast = keys
-            .iter()
-            .map(|(name, outer_side)| Expr::BinaryOp {
-                left: Box::new(Expr::CompoundIdentifier(vec![
-                    Ident::new(alias.clone()),
-                    Ident::new(name.clone()),
-                ])),
-                op: BinaryOperator::Eq,
-                right: Box::new((*outer_side).clone()),
-            })
-            .reduce(|left, right| Expr::BinaryOp {
-                left: Box::new(left),
-                op: BinaryOperator::And,
-                right: Box::new(right),
-            })
-            .expect("correlation keys are non-empty");
+        let equalities = keys.iter().map(|(name, outer_side)| Expr::BinaryOp {
+            left: Box::new(Expr::CompoundIdentifier(vec![
+                Ident::new(alias.clone()),
+                Ident::new(name.clone()),
+            ])),
+            op: BinaryOperator::Eq,
+            right: Box::new((*outer_side).clone()),
+        });
+        let condition_ast =
+            crate::join_all(equalities, &and_ast).expect("correlation keys are non-empty");
         let condition = match bind_expr(&condition_ast, tables, None) {
             Ok(condition) => condition,
             Err(error) => {
@@ -2991,7 +2980,7 @@ impl<'catalog> Binder<'catalog> {
         item_wildcard: &mut Vec<BoundColumn>,
         tables: &mut [BoundTable],
     ) -> Result<BoundExpr, BindError> {
-        let mut condition: Option<BoundExpr> = None;
+        let mut equalities = Vec::with_capacity(columns.len());
         let mut front = Vec::with_capacity(columns.len());
         for name in columns {
             let left_matches = item_wildcard
@@ -3020,11 +3009,7 @@ impl<'catalog> Binder<'catalog> {
                     Ident::new(right_column.name.clone()),
                 ])),
             };
-            let bound = bind_expr(&equality, tables, None)?;
-            condition = Some(match condition {
-                None => bound,
-                Some(existing) => and_bound(existing, bound),
-            });
+            equalities.push(bind_expr(&equality, tables, None)?);
             // Move the left occurrence to the join-column block up front.
             item_wildcard.retain(|column| {
                 !(column.relation_name == left.relation_name && column.name == left.name)
@@ -3058,7 +3043,7 @@ impl<'catalog> Binder<'catalog> {
                 })
                 .cloned(),
         );
-        Ok(condition.expect("USING joins carry at least one column"))
+        Ok(crate::join_all(equalities, &and_bound).expect("USING joins carry at least one column"))
     }
 
     /// Binds one FROM-clause relation. `preceding` holds the relations to
@@ -7143,20 +7128,9 @@ fn hoist_inner_join_subqueries(select: &Select) -> Option<Select> {
     if moved.is_empty() {
         return None;
     }
-    let mut selection = select.selection.clone();
-    for conjunct in moved {
-        selection = Some(match selection {
-            None => conjunct,
-            Some(existing) => Expr::BinaryOp {
-                left: Box::new(existing),
-                op: BinaryOperator::And,
-                right: Box::new(conjunct),
-            },
-        });
-    }
     let mut rewritten = select.clone();
     rewritten.from = from;
-    rewritten.selection = selection;
+    rewritten.selection = crate::join_all(rewritten.selection.into_iter().chain(moved), &and_ast);
     Some(rewritten)
 }
 
@@ -7581,9 +7555,11 @@ fn row_comparison(
             } else {
                 BinaryOperator::Or
             };
-            (1..lefts.len()).fold(pair(0, operator.clone()), |joined, index| {
-                join(joined, connective.clone(), pair(index, operator.clone()))
-            })
+            crate::join_all(
+                (0..lefts.len()).map(|index| pair(index, operator.clone())),
+                &|left, right| join(left, connective.clone(), right),
+            )
+            .expect("a row has columns")
         }
         _ => {
             let strict = if matches!(operator, BinaryOperator::Lt | BinaryOperator::LtEq) {
@@ -7591,19 +7567,14 @@ fn row_comparison(
             } else {
                 BinaryOperator::Gt
             };
-            (0..last)
-                .rev()
-                .fold(pair(last, operator.clone()), |decided, index| {
-                    join(
-                        pair(index, strict.clone()),
-                        BinaryOperator::Or,
-                        join(
-                            pair(index, BinaryOperator::Eq),
-                            BinaryOperator::And,
-                            decided,
-                        ),
-                    )
-                })
+            crate::depth::decided_in_order(
+                (0..last)
+                    .map(|index| (pair(index, strict.clone()), pair(index, BinaryOperator::Eq)))
+                    .collect(),
+                pair(last, operator.clone()),
+                &|left, right| join(left, BinaryOperator::And, right),
+                &|left, right| join(left, BinaryOperator::Or, right),
+            )
         }
     })
 }

@@ -2564,7 +2564,18 @@ pub(super) fn bind_in_list(
     // executor about tuples. The natural predicate for composite-key tables
     // (found by a customer addressing one).
     if let Expr::Tuple(subject) = expr {
-        let mut alternatives: Option<BoundExpr> = None;
+        let joined = |op: BinaryOp| {
+            move |left: BoundExpr, right: BoundExpr| BoundExpr {
+                nullable: left.nullable || right.nullable,
+                data_type: Some(DataType::Boolean),
+                kind: BoundExprKind::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            }
+        };
+        let mut alternatives = Vec::with_capacity(list.len());
         for item in list {
             let Expr::Tuple(values) = item else {
                 return Err(BindError::UnsupportedExpression(format!(
@@ -2578,7 +2589,7 @@ pub(super) fn bind_in_list(
                     subject.len()
                 )));
             }
-            let mut conjunction: Option<BoundExpr> = None;
+            let mut equalities = Vec::with_capacity(subject.len());
             for (column, value) in subject.iter().zip(values) {
                 let left = bind_expr_inner(column, tables, aggregates, windows, subqueries)?;
                 let right = bind_expr_inner(value, tables, aggregates, windows, subqueries)?;
@@ -2593,34 +2604,15 @@ pub(super) fn bind_in_list(
                     return Err(BindError::InvalidScalarFunction("IN".to_owned()));
                 }
                 let equality = equality_expr_converting(left, right, None)?;
-                conjunction = Some(match conjunction {
-                    None => equality,
-                    Some(existing) => BoundExpr {
-                        nullable: existing.nullable || equality.nullable,
-                        data_type: Some(DataType::Boolean),
-                        kind: BoundExprKind::Binary {
-                            op: BinaryOp::And,
-                            left: Box::new(existing),
-                            right: Box::new(equality),
-                        },
-                    },
-                });
+                equalities.push(equality);
             }
-            let conjunction = conjunction.expect("row constructors are non-empty");
-            alternatives = Some(match alternatives {
-                None => conjunction,
-                Some(existing) => BoundExpr {
-                    nullable: existing.nullable || conjunction.nullable,
-                    data_type: Some(DataType::Boolean),
-                    kind: BoundExprKind::Binary {
-                        op: BinaryOp::Or,
-                        left: Box::new(existing),
-                        right: Box::new(conjunction),
-                    },
-                },
-            });
+            alternatives.push(
+                crate::join_all(equalities, &joined(BinaryOp::And))
+                    .expect("row constructors are non-empty"),
+            );
         }
-        let bound = alternatives.expect("IN lists are non-empty");
+        let bound =
+            crate::join_all(alternatives, &joined(BinaryOp::Or)).expect("IN lists are non-empty");
         if negated {
             return Ok(BoundExpr {
                 nullable: bound.nullable,

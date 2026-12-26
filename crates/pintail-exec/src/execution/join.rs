@@ -5140,11 +5140,14 @@ fn loop_key_filter(
             right: Box::new(right),
         },
     };
-    keys.iter()
-        .map(|(left, right)| binary(pintail_sql::BinaryOp::Equal, left.clone(), right.clone()))
-        .reduce(|left, right| binary(pintail_sql::BinaryOp::And, left, right))
-        .map(|expression| CompiledExpr::compile(&expression, columns, collation))
-        .transpose()
+    let equalities = keys
+        .iter()
+        .map(|(left, right)| binary(pintail_sql::BinaryOp::Equal, left.clone(), right.clone()));
+    pintail_sql::join_all(equalities, &|left, right| {
+        binary(pintail_sql::BinaryOp::And, left, right)
+    })
+    .map(|expression| CompiledExpr::compile(&expression, columns, collation))
+    .transpose()
 }
 
 /// The compiled equality keys a dependent join buckets its right input by,

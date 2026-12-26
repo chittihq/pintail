@@ -59,7 +59,7 @@ pub(super) fn expand(
     let (members, filter) = shape(query)?;
     let rows = materialize(members, provider, memory_limit, deadline, collation)?;
     let any = super::copy_within(memory_limit, || {
-        let mut any: Option<BoundExpr> = None;
+        let mut conditions = Vec::with_capacity(rows.len());
         for row in &rows {
             let mut condition = filter.clone();
             if !substitute(&mut condition, row, &query.from[0].base)
@@ -67,20 +67,19 @@ pub(super) fn expand(
             {
                 return None;
             }
-            any = Some(match any {
-                None => condition,
-                Some(previous) => BoundExpr {
-                    nullable: previous.nullable || condition.nullable,
-                    data_type: Some(DataType::Boolean),
-                    kind: BoundExprKind::Binary {
-                        op: BinaryOp::Or,
-                        left: Box::new(previous),
-                        right: Box::new(condition),
-                    },
-                },
-            });
+            conditions.push(condition);
         }
-        Some(any)
+        Some(pintail_sql::join_all(conditions, &|left, right| {
+            BoundExpr {
+                nullable: left.nullable || right.nullable,
+                data_type: Some(DataType::Boolean),
+                kind: BoundExprKind::Binary {
+                    op: BinaryOp::Or,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            }
+        }))
     })
     .ok()??;
     crate::counters::count(|counters| {

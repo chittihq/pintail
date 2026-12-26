@@ -312,9 +312,49 @@ pub fn join_all<T>(parts: impl IntoIterator<Item = T>, join: &impl Fn(T, T) -> T
     parts.pop()
 }
 
+/// The order of two rows, decided by their first columns that differ: each
+/// column of `columns` says whether it decides and whether it is equal, and
+/// `last` is what holds where all of them are equal.
+///
+/// Few columns are each inside the one before. Many are halved: the first
+/// half decides, or it is equal and the second half does. That is the same
+/// for every value, NULL included, since AND and OR distribute over one
+/// another in three-valued logic as well.
+pub(crate) fn decided_in_order<T: Clone>(
+    mut columns: Vec<(T, T)>,
+    last: T,
+    and: &impl Fn(T, T) -> T,
+    or: &impl Fn(T, T) -> T,
+) -> T {
+    if columns.len() <= LONG_CHAIN {
+        return columns
+            .into_iter()
+            .rfold(last, |rest, (decides, equal)| or(decides, and(equal, rest)));
+    }
+    while columns.len() > 1 {
+        let mut halved = Vec::with_capacity(columns.len().div_ceil(2));
+        let mut rest = columns.into_iter();
+        while let Some((decides, equal)) = rest.next() {
+            crate::planning::check();
+            halved.push(match rest.next() {
+                Some((next, next_equal)) => (
+                    or(decides, and(equal.clone(), next)),
+                    and(equal, next_equal),
+                ),
+                None => (decides, equal),
+            });
+        }
+        columns = halved;
+    }
+    match columns.pop() {
+        Some((decides, equal)) => or(decides, and(equal, last)),
+        None => last,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{LONG_CHAIN, MAX_TREE_DEPTH, join_all};
+    use super::{LONG_CHAIN, MAX_TREE_DEPTH, decided_in_order, join_all};
     use crate::parse_statement;
     use sqlparser::ast::{Expr, SetExpr, Statement};
 
@@ -393,6 +433,53 @@ mod tests {
         assert!(refused(&format!("SELECT (({half})) + {half}")));
         let names = vec!["t.on"; MAX_TREE_DEPTH + 2].join(" + ");
         assert!(refused(&format!("SELECT {names} FROM t")));
+    }
+
+    /// Halved or not, the first column that differs decides, and one that is
+    /// NULL leaves it open: against the plain definition, over columns that
+    /// are less, equal, greater or unknown.
+    #[test]
+    fn many_columns_decide_as_few_do() {
+        let and = |left: Option<bool>, right: Option<bool>| match (left, right) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        let or = |left: Option<bool>, right: Option<bool>| match (left, right) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+        let kinds = [
+            (Some(false), Some(true)),
+            (Some(true), Some(false)),
+            (Some(false), Some(false)),
+            (None, None),
+        ];
+        let mut state = 7_u64;
+        for round in 0..4_000 {
+            let count = LONG_CHAIN - 2 + round % 40;
+            let columns = (0..count)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    // Mostly equal, so that later columns matter.
+                    let drawn = usize::try_from(state >> 58).expect("small");
+                    kinds[drawn.saturating_sub(60)]
+                })
+                .collect::<Vec<_>>();
+            for last in [Some(false), Some(true), None] {
+                let expected = columns.iter().rfold(last, |rest, (decides, equal)| {
+                    or(*decides, and(*equal, rest))
+                });
+                assert_eq!(
+                    decided_in_order(columns.clone(), last, &and, &or),
+                    expected,
+                    "{columns:?}"
+                );
+            }
+        }
     }
 
     #[test]

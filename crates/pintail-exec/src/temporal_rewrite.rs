@@ -805,20 +805,22 @@ fn rewrite_comparison(expr: &BoundExpr) -> Option<BoundExpr> {
                 ranges.push(literal_days(subject.unit, value)?);
             }
             let column = subject.column;
-            let mut terms = ranges.into_iter().map(|range| {
-                if *negated {
-                    outside(column, range)
-                } else {
-                    inside(column, range)
-                }
-            });
-            let first = terms.next()??;
+            let terms = ranges
+                .into_iter()
+                .map(|range| {
+                    if *negated {
+                        outside(column, range)
+                    } else {
+                        inside(column, range)
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
             let join = if *negated {
                 BinaryOp::And
             } else {
                 BinaryOp::Or
             };
-            terms.try_fold(first, |acc, term| Some(logical(join, acc, term?)))
+            pintail_sql::join_all(terms, &|left, right| logical(join, left, right))
         }
         _ => None,
     }

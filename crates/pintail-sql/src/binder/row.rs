@@ -147,11 +147,13 @@ pub(super) fn comparison(
         .collect::<Vec<_>>();
     Ok(Some(match op {
         BinaryOperator::Eq | BinaryOperator::Spaceship => all(pairs, op),
-        BinaryOperator::NotEq => pairs
-            .into_iter()
-            .map(|(left, right)| binary(left, BinaryOperator::NotEq, right))
-            .reduce(|left, right| binary(left, BinaryOperator::Or, right))
-            .ok_or_else(|| arity_error(0))?,
+        BinaryOperator::NotEq => crate::join_all(
+            pairs
+                .into_iter()
+                .map(|(left, right)| binary(left, BinaryOperator::NotEq, right)),
+            &|left, right| binary(left, BinaryOperator::Or, right),
+        )
+        .ok_or_else(|| arity_error(0))?,
         _ => lexicographic(pairs, op),
     }))
 }
@@ -359,11 +361,13 @@ pub(super) fn values_rows(values: &sqlparser::ast::Values) -> Result<Vec<SetExpr
 }
 
 fn all(pairs: Vec<(Expr, Expr)>, op: &BinaryOperator) -> Expr {
-    pairs
+    let equal = pairs
         .into_iter()
-        .map(|(left, right)| binary(left, op.clone(), right))
-        .reduce(|left, right| binary(left, BinaryOperator::And, right))
-        .unwrap_or_else(|| Expr::value(sqlparser::ast::Value::Boolean(true)))
+        .map(|(left, right)| binary(left, op.clone(), right));
+    crate::join_all(equal, &|left, right| {
+        binary(left, BinaryOperator::And, right)
+    })
+    .unwrap_or_else(|| Expr::value(sqlparser::ast::Value::Boolean(true)))
 }
 
 /// `(a1, ..., an) op (b1, ..., bn)` for an ordering `op`.
@@ -373,23 +377,27 @@ fn lexicographic(mut pairs: Vec<(Expr, Expr)>, op: &BinaryOperator) -> Expr {
         BinaryOperator::GtEq => BinaryOperator::Gt,
         other => other.clone(),
     };
-    // Built from the last pair outward: the last pair uses `op` itself, so
-    // `<=` admits equal rows; every earlier pair either decides strictly or
-    // is equal and defers.
+    // The last pair uses `op` itself, so `<=` admits equal rows; every
+    // earlier pair either decides strictly or is equal and defers.
     let Some((left, right)) = pairs.pop() else {
         return Expr::value(sqlparser::ast::Value::Boolean(false));
     };
-    let mut tail = binary(left, op.clone(), right);
-    while let Some((left, right)) = pairs.pop() {
-        let decides = binary(left.clone(), strict.clone(), right.clone());
-        let defers = binary(
-            binary(left, BinaryOperator::Eq, right),
-            BinaryOperator::And,
-            tail,
-        );
-        tail = binary(decides, BinaryOperator::Or, defers);
-    }
-    tail
+    let last = binary(left, op.clone(), right);
+    let columns = pairs
+        .into_iter()
+        .map(|(left, right)| {
+            (
+                binary(left.clone(), strict.clone(), right.clone()),
+                binary(left, BinaryOperator::Eq, right),
+            )
+        })
+        .collect();
+    crate::depth::decided_in_order(
+        columns,
+        last,
+        &|left, right| binary(left, BinaryOperator::And, right),
+        &|left, right| binary(left, BinaryOperator::Or, right),
+    )
 }
 
 /// `row [NOT] IN (row, ...)`, rewritten into row equalities; `None` when
