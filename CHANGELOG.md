@@ -166,6 +166,11 @@ its `gtid_mode` was changed.
   stream at a schema statement without end, and one that needs more than two
   minutes to describe its tables is given more time instead of being asked again
   for ever.
+- The question whether a source that was reset may replace the mirror stays open
+  until it is answered, for sources with GTIDs and for those read by file and
+  offset, and also when another server answers in between. It could be
+  forgotten, and once the source had deleted its old log files everything was
+  copied from it unasked.
 - Whether a source's log was started over is asked again when the source was too
   busy to say, as at too many connections. The question was dropped for good, and
   the mirror went on reading.
