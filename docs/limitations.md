@@ -36,6 +36,15 @@ stays readable as a list of things to fix.
   memory to be planned than its limit allows. It is then refused with error
   1105, where MySQL answers: with a join of the step before with itself in
   each step, at about 15 steps under the default 512 MB.
+- The text `EXECUTE` makes of a prepared statement and its variables is held
+  more than once while the statement runs, and only making it counts against
+  the memory limits. Several connections that execute with variables of tens
+  of megabytes at once can together use up the memory of the server: 16 with
+  80 MB each did under 4 GB.
+- `<`, `<=`, `>` and `>=` between two rows evaluate a column twice where it
+  does not decide by itself, so a value in it that is no number warns twice,
+  and an assignment in it (`(@n := @n + 1, 1) < (1, 2)`) is made twice, which
+  can change the answer.
 - Derived tables nested more than 23 deep are refused as a parse error; MySQL
   answers 63.
 - Correlated subqueries decorrelate when the inner side is a single filtered
