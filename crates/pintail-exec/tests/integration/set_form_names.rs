@@ -451,6 +451,40 @@ fn an_alias_beside_a_subquery_in_a_key_is_the_alias() {
     ]);
 }
 
+/// The unit of a call is a word, whatever is called by it.
+#[test]
+fn a_unit_in_having_and_order_by_is_no_alias_and_no_key() {
+    const DAYS: &str = "TIMESTAMPDIFF(DAY, '2024-01-01', '2024-01-03')";
+    answers(&[
+        (
+            &format!("SELECT day, COUNT(*) FROM u GROUP BY day HAVING MAX({DAYS}) < day"),
+            false,
+            "5,2",
+        ),
+        (
+            &format!("SELECT day, MAX(id) FROM u GROUP BY day ORDER BY MAX({DAYS}) + day"),
+            false,
+            "5,2",
+        ),
+        (
+            &format!("SELECT id AS day FROM u HAVING {DAYS} = day"),
+            false,
+            "2",
+        ),
+        (
+            "SELECT id AS month FROM u HAVING \
+             TIMESTAMPADD(MONTH, month, '2024-01-01') = '2024-03-01'",
+            false,
+            "2",
+        ),
+        (
+            "SELECT id AS date FROM u ORDER BY GET_FORMAT(DATE, 'EUR'), date DESC",
+            false,
+            "2 1",
+        ),
+    ]);
+}
+
 /// A column that joined tables have in common is of neither, wherever in
 /// the FROM clause they are joined.
 #[test]

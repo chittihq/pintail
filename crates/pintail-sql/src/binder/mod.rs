@@ -4645,6 +4645,8 @@ fn substitute_projection_aliases(
         kept: Vec<bool>,
         tables: &'a [BoundTable],
         subqueries: bool,
+        /// The arguments that are keywords, of the calls being visited.
+        keywords: Vec<Expr>,
         depth: usize,
         aggregates: usize,
     }
@@ -4667,6 +4669,10 @@ fn substitute_projection_aliases(
                     && bind_expr(node, self.tables, None)
                         .is_ok_and(|expr| self.keys.contains(&&expr));
             self.kept.push(kept);
+            if let Some(keyword) = settled_names::keyword(node) {
+                let nothing = Expr::value(sqlparser::ast::Value::Null);
+                self.keywords.push(std::mem::replace(keyword, nothing));
+            }
             std::ops::ControlFlow::Continue(())
         }
         // After the node's children, as `visit_expressions_mut` rewrites: a
@@ -4675,6 +4681,11 @@ fn substitute_projection_aliases(
         // without end.
         fn post_visit_expr(&mut self, node: &mut Expr) -> std::ops::ControlFlow<()> {
             self.aggregates -= usize::from(rollup::is_aggregate(node));
+            if let Some(place) = settled_names::keyword(node)
+                && let Some(keyword) = self.keywords.pop()
+            {
+                *place = keyword;
+            }
             if self.kept.pop() == Some(true) || self.depth > 0 && !self.subqueries {
                 return std::ops::ControlFlow::Continue(());
             }
@@ -4725,6 +4736,7 @@ fn substitute_projection_aliases(
             kept: Vec::new(),
             tables,
             subqueries,
+            keywords: Vec::new(),
             depth: 0,
             aggregates: 0,
         },

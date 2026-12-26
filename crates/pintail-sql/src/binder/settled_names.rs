@@ -210,7 +210,7 @@ fn has_bare_names<T: Visit>(node: &T) -> bool {
 /// The argument of a call that is a keyword, though it is read as a name:
 /// the unit of `TIMESTAMPDIFF` and `TIMESTAMPADD` and the type of
 /// `GET_FORMAT`.
-fn keyword(expr: &mut Expr) -> Option<&mut Expr> {
+pub(super) fn keyword(expr: &mut Expr) -> Option<&mut Expr> {
     let Expr::Function(function) = expr else {
         return None;
     };
