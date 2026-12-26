@@ -92,6 +92,18 @@ enum Shape<'a> {
     Rows,
 }
 
+pub(super) const OUTER_BESIDE: &str = "it reads the outer row beside its aggregate";
+
+/// Whether an ungrouped aggregate query's row has an outer column of its
+/// own. The row over nothing is then another for each outer row, and the
+/// executor has one for all.
+pub(super) fn reads_outer_beside(bound: &BoundQuery) -> bool {
+    bound
+        .projection
+        .iter()
+        .any(|item| item.expr.any_column(&|column| column.outer))
+}
+
 fn binds(expr: &Expr, scope: &[BoundTable]) -> bool {
     bind_expr(expr, scope, None).is_ok()
 }
@@ -272,6 +284,9 @@ impl Binder<'_> {
         let shape = if !bound.aggregates.is_empty() {
             if bound.limit.is_some() || query.order_by.is_some() || query.limit_clause.is_some() {
                 return Err("its aggregate is under ORDER BY or LIMIT");
+            }
+            if reads_outer_beside(bound) {
+                return Err(OUTER_BESIDE);
             }
             Shape::Aggregate
         } else if bound.limit.is_none() && query.order_by.is_none() && query.limit_clause.is_none()

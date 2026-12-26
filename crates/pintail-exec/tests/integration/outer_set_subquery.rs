@@ -696,6 +696,25 @@ fn a_quantified_comparison_keeps_its_operands() {
     }
 }
 
+/// The outer row's value beside an aggregate is there where the subquery has
+/// no row, each outer row its own, with and without `ONLY_FULL_GROUP_BY`.
+#[test]
+fn an_outer_value_beside_an_aggregate_needs_no_row_of_the_group() {
+    let fixture = fixture(220);
+    let sql = "SELECT p.id, (SELECT COUNT(*) + p.id FROM scans s WHERE s.parcel_id = p.id) AS v \
+               FROM parcels p ORDER BY p.id";
+    let expected = (1..=220_u64)
+        .map(|id| {
+            let scans = if id <= SCANNED { SCANS / SCANNED } else { 0 };
+            vec![id.to_string(), (scans + id).to_string()]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(run(&fixture, sql).0, expected);
+    let permissive = pintail_sql::ParseMode::from_sql_mode("");
+    let answered = pintail_sql::with_parse_mode(permissive, || run(&fixture, sql).0);
+    assert_eq!(answered, expected);
+}
+
 /// `COUNT(*)` over no rows is a row, so an EXISTS of it holds for every pair
 /// of an outer join.
 #[test]

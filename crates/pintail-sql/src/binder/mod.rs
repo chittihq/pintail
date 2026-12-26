@@ -9003,6 +9003,11 @@ fn rewrite_group_references(
         expr.kind = BoundExprKind::GroupKey(index);
         return Ok(());
     }
+    // A column of an outer query is one value for the whole of this one: it
+    // needs no grouping, and it is there when there is no row to read.
+    if matches!(&expr.kind, BoundExprKind::Column(column) if column.outer) {
+        return Ok(());
+    }
     // A column the grouping keys determine holds one value per group, which
     // is what ANY_VALUE reads. Permissive grouping also reads a representative
     // value through this aggregate. Adding it to the grouping keys instead would
