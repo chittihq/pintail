@@ -397,6 +397,36 @@ fn a_key_that_is_the_outer_rows_sorts_by_nothing() {
     ]);
 }
 
+/// A key of a set operation is no column of the outer row, whatever its first
+/// branch is: `MySQL` refuses it (1250).
+#[test]
+fn a_set_operation_is_not_sorted_by_the_outer_row() {
+    let mut answered = Vec::new();
+    for first in [
+        "SELECT u.id FROM u",
+        "SELECT u.id FROM u GROUP BY u.id",
+        "SELECT MAX(u.id) FROM u",
+    ] {
+        for operation in ["EXCEPT", "INTERSECT", "UNION", "UNION ALL"] {
+            for (rest, key) in [
+                ("", "l.k"),
+                ("WHERE v.id > 5", "l.k"),
+                ("", "l.k + 1"),
+                ("", "l.k * (SELECT MAX(w.id) FROM w)"),
+            ] {
+                let sql = format!(
+                    "SELECT l.id, ({first} {operation} SELECT v.id FROM v {rest} \
+                     ORDER BY {key} LIMIT 1) FROM l ORDER BY 1"
+                );
+                if let Ok(answer) = run(&sql) {
+                    answered.push(format!("{sql}\n  {answer}"));
+                }
+            }
+        }
+    }
+    assert!(answered.is_empty(), "{}", answered.join("\n"));
+}
+
 /// A subquery in the ORDER BY clause does not change what the names beside it
 /// mean: a column of the subquery's tables, then an alias, then a column of
 /// the outer row.

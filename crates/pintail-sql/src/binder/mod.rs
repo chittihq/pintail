@@ -12225,7 +12225,14 @@ fn bind_order_by(
         .iter()
         .filter(|order| !is_outer_column(&order.expr, bound, outer))
         .collect::<Vec<_>>();
-    let reach = expression_scope(&bound.tables, outer);
+    // A key of a set operation is over what it answers. The outer row is not
+    // in its reach, and neither is a hidden column of its first branch.
+    let set_operation = !bound.union_all.is_empty() || !bound.set_ops.is_empty();
+    let reach = if set_operation {
+        bound.tables.clone()
+    } else {
+        expression_scope(&bound.tables, outer)
+    };
     let keys = expressions
         .into_iter()
         .map(|order| {
@@ -12238,7 +12245,9 @@ fn bind_order_by(
                 key = inner;
             }
             // Inside a subquery the resolver reads the names.
-            let expression = {
+            let expression = if has_subquery && set_operation {
+                key.clone()
+            } else {
                 // An expression that is a grouping key, or a part that is, is
                 // that key whatever aliases go by the names in it: `SELECT
                 // YEAR(d) AS d .. GROUP BY YEAR(d) ORDER BY YEAR(d)`.
