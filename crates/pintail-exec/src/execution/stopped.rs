@@ -611,6 +611,38 @@ fn a_stopped_statement_gives_back_what_it_took_and_no_more() {
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }
 
+/// A join that goes to disk leaves the scans it still reads their room,
+/// whatever the limit: what it writes through is a megabyte if it is let.
+#[test]
+fn a_join_on_disk_leaves_its_scans_their_room() {
+    let _serial = super::budget_serial::Serial::acquire();
+    for sql in [
+        "SELECT a.id, b.note FROM readings a JOIN readings b ON a.pair = b.pair",
+        "SELECT a.id, b.note FROM readings a LEFT JOIN readings b ON a.pair = b.pair",
+    ] {
+        planned(sql, |plan, provider| {
+            let rows = |limit: usize| {
+                let memory = MemoryTracker::new(limit);
+                let mut root =
+                    build_operator(plan.clone(), provider, &memory, Collation::default())?.0;
+                let mut rows = 0;
+                while let Some(batch) = root.next_batch(&memory)? {
+                    rows += batch.visible_row_count();
+                }
+                root.release_reservations(&memory);
+                Ok::<_, ExecError>(rows)
+            };
+            let all = rows(64 << 20).expect("room for all");
+            for limit in (1_000..=3_000).step_by(20) {
+                match rows(limit << 10) {
+                    Ok(some) => assert_eq!(some, all, "{limit} KB: {sql}"),
+                    Err(error) => panic!("{limit} KB: {error}: {sql}"),
+                }
+            }
+        });
+    }
+}
+
 /// A projection put off until the limit has its rows is done with its input
 /// by then, and with all that input made.
 #[test]

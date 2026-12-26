@@ -2449,7 +2449,11 @@ impl GraceRun {
         if self.sealed {
             return Err(ExecError::InvalidPhysicalPlan("grace run already sealed"));
         }
-        if !self.charged && self.buffer.capacity() == 0 {
+        // Thirty-two buffers are a megabyte. They leave most of what there is
+        // to the scans the join still reads, which cannot do with less than a
+        // block of rows takes.
+        let roomy = memory.remaining() / 8 >= GRACE_BUFFER;
+        if roomy && !self.charged && self.buffer.capacity() == 0 {
             match memory.reserve(GRACE_BUFFER) {
                 Ok(()) => {
                     self.buffer.reserve_exact(GRACE_BUFFER);
