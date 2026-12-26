@@ -256,8 +256,9 @@ pub(crate) fn begun_from(
     let owes = |known: &Owed| server.is_some_and(|server| known.counts_at(server));
     let in_turn = !has_place && servers.iter().any(owes);
     for known in &mut servers {
-        // One that is begun again is made for the same as before.
-        if known.copying.is_none() || known.copying.as_deref() != server {
+        // One that was cut short is begun again for the same as before, from
+        // whichever server.
+        if known.copying.is_none() {
             known.in_turn = in_turn;
         }
     }

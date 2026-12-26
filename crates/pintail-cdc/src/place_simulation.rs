@@ -808,12 +808,11 @@ impl Simulation {
     }
 
     fn is_owed_here(&self) -> bool {
-        if let Some((from, _, unnamed)) = self.made
-            && from == self.led_to
+        if let Some((from, _, _)) = self.made
             && self.is_cut_short()
         {
-            // The rest comes from here as well.
-            return unnamed || self.seen.get(&from).is_some_and(|seen| seen.again);
+            // The rest comes from there as well.
+            return from != self.led_to || self.seen.get(&from).is_some_and(|seen| seen.again);
         }
         let mut seen = self.seen.iter();
         seen.any(|(of, seen)| seen.counts(*of, self.led_to))
@@ -1000,8 +999,13 @@ impl Simulation {
         self.tick()?;
         let id = self.led_to;
         let in_turn = match self.made {
-            Some((from, in_turn, _)) if from == id && self.is_cut_short() => in_turn,
-            _ => self.placed().is_none() && self.is_owed_here(),
+            Some((_, in_turn, _)) if self.is_cut_short() => in_turn,
+            // By what the copy goes by, which counts tables together.
+            _ => {
+                let owed = self.metadata.servers_owed_for(DATABASE).expect("read");
+                let mut owed = owed.iter();
+                self.placed().is_none() && owed.any(|owed| owed.counts_at(SERVERS[id]))
+            }
         };
         self.metadata
             .begin_resnapshot(DATABASE, Some(SERVERS[self.led_to]), NOW)
@@ -1044,6 +1048,11 @@ impl Simulation {
         // In the order the copy writes them.
         self.mark(SourceMark::UnnamedOn, owed.as_deref());
         self.made = Some((id, in_turn, unnamed));
+        if let Some(seen) = self.seen.get_mut(&id) {
+            seen.again = unnamed;
+        }
+        // The tables are empty by now, whatever comes of it.
+        self.repairs += 1;
         self.tick()?;
         let rights = self.server().rights;
         if rights {

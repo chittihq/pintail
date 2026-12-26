@@ -663,6 +663,19 @@ pub(crate) fn log_opened_by_name(
     if let Some(known) = known {
         let head = &stored.heads[known];
         if head.is(&opened) {
+            // A stream that begins some files back would take the rows in them
+            // before it comes to one that says otherwise.
+            if let Some(last) = last.filter(|last| first && last.file != opened.file) {
+                return Ok(Some(Doubted {
+                    why: format!(
+                        "its log begins in {} for this mirror, which has read it up to {}",
+                        opened.file, last.file
+                    ),
+                    last,
+                    // A purge takes the first files, and not that one alone.
+                    further: false,
+                }));
+            }
             if stored.proven {
                 return Ok(None);
             }
@@ -678,7 +691,9 @@ pub(crate) fn log_opened_by_name(
                 further: false,
             }));
         } else {
-            stored.heads[known] = opened;
+            // The others of this server are of the log that had the other one.
+            stored.heads.retain(|head| head.sent_by != opened.sent_by);
+            stored.heads.push(opened);
         }
     } else {
         let before_all = stored
@@ -879,6 +894,9 @@ mod tests {
         let after = opened("bin.000009", 250, "a", true);
         assert_eq!(after, "after bin.000008");
         assert_eq!(opened("bin.000008", 200, "a", true), "fine");
+        // Nor does one that begins before the last file it has read.
+        assert_eq!(opened("bin.000007", 100, "a", true), "not bin.000008");
+        assert_eq!(open("bin.000007", 100, "a"), "fine");
         assert_eq!(opened("bin.000001", 9, "d", true), "fine");
         // The same server's cannot be begun again, or go back.
         assert_eq!(open("bin.000008", 201, "a"), "not bin.000008");
@@ -887,6 +905,33 @@ mod tests {
         log_renumbered(&metadata, "db-1", head("bin.000001", 300, "a")).expect("written");
         assert_eq!(open("bin.000001", 300, "a"), "fine");
         assert_eq!(open("bin.000001", 301, "a"), "not bin.000001");
+    }
+
+    #[test]
+    fn files_of_a_log_that_was_replaced_say_nothing() {
+        use super::log_opened_by_name;
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        let opened = |file: &str, begun| {
+            let head = super::LogHead {
+                file: file.to_owned(),
+                begun,
+                server: 1,
+                sent_by: Some("a".to_owned()),
+            };
+            log_opened_by_name(&metadata, "db-1", head, true).expect("read and written")
+        };
+        assert_eq!(opened("bin.000001", 100), None);
+        let next = super::LogHead {
+            file: "bin.000002".to_owned(),
+            begun: 200,
+            server: 1,
+            sent_by: Some("a".to_owned()),
+        };
+        log_opened_by_name(&metadata, "db-1", next, false).expect("the next one");
+        // Not proven yet, so the later one is taken, and with it its log.
+        assert_eq!(opened("bin.000001", 300), None);
+        assert_eq!(opened("bin.000001", 300), None);
     }
 
     /// The server a copy was read from counts until its log is known: the

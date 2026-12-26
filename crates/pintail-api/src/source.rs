@@ -348,6 +348,8 @@ mod tests {
                     "pintail-api/controls.rs x2",
                     "pintail-api/snapshot.rs x1",
                     "pintail-cdc/lib.rs x1",
+                    // The model.
+                    "pintail-cdc/place_simulation.rs x1",
                 ],
             ),
             (
