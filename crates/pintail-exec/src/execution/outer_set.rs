@@ -224,7 +224,7 @@ fn answered(
             if set.lone_fills >= MAX_LONE_FILLS {
                 alone = true;
             } else {
-                match fill(set, &mut shared, form, context) {
+                match fill(set, &mut shared, query, form, context) {
                     Ok(Filled::Answered(answered)) if answered <= 1 => set.lone_fills += 1,
                     Ok(Filled::Answered(_)) => set.lone_fills = 0,
                     Ok(Filled::TooFew) => few = true,
@@ -446,14 +446,14 @@ fn tuple_at(batch: &RecordBatch, row: usize, positions: &[Option<usize>]) -> Opt
 }
 
 /// The distinct outer tuples of the current batch, and of the batches the
-/// operator holds beyond it, that have no answer yet.
-fn unanswered(
+/// operator holds beyond it, that have no answer yet, and a row each is of.
+fn unanswered<'a>(
     set: &SetAnswers,
     shared: &SharedAnswers,
-    context: &DependentRow<'_>,
-) -> Vec<Vec<Value>> {
+    context: &DependentRow<'a>,
+) -> (Vec<Vec<Value>>, Vec<(&'a RecordBatch, usize)>) {
     let mut seen: HashSet<Vec<Value>> = HashSet::new();
-    let mut tuples = Vec::new();
+    let (mut tuples, mut places) = (Vec::new(), Vec::new());
     for batch in std::iter::once(context.batch).chain(context.ahead) {
         for row in batch.selection().selected_rows() {
             if let Some(tuple) = tuple_at(batch, row, &set.positions)
@@ -462,10 +462,11 @@ fn unanswered(
                 && seen.insert(tuple.clone())
             {
                 tuples.push(tuple);
+                places.push((batch, row));
             }
         }
     }
-    tuples
+    (tuples, places)
 }
 
 /// What `tuples` and an answer for each, at least `empty`, hold.
@@ -485,27 +486,11 @@ fn tuple_bytes(tuples: &[Vec<Value>], empty: &Value) -> usize {
     })
 }
 
-/// Answers every unanswered tuple the operator holds in one execution of
-/// the form. The answers' bytes stay charged to the statement.
-fn fill(
-    set: &SetAnswers,
-    shared: &mut SharedAnswers,
-    form: &OuterSetQuery,
-    context: &DependentRow<'_>,
-) -> Result<Filled, ExecError> {
-    let tuples = unanswered(set, shared, context);
-    let answered = tuples.len();
-    if form.kind != OuterSetKind::Value && answered < MIN_ROW_FORM_TUPLES {
-        return Ok(Filled::TooFew);
-    }
-    let mut charges = Charges::new(context.memory);
-    charges.reserve(tuple_bytes(&tuples, &shared.empty))?;
-
-    let mut query = super::copy_within(context.memory.limit(), || form.query.clone())?;
-    let count = u64::try_from(tuples.len()).unwrap_or(u64::MAX);
+/// Tells the planner that each virtual relation of `query` has `rows` rows.
+fn size_relations(query: &mut BoundQuery, relations: &[OuterRelation], rows: usize) {
+    let count = u64::try_from(rows).unwrap_or(u64::MAX);
     let sized = |table: &mut BoundTable| {
-        if set
-            .relations
+        if relations
             .iter()
             .any(|(table_id, ..)| *table_id == table.table_id)
             && table.input.is_none()
@@ -521,6 +506,28 @@ fn fill(
         }
     }
     query.tables.iter_mut().for_each(sized);
+}
+
+/// Answers every unanswered tuple the operator holds in one execution of
+/// the form. The answers' bytes stay charged to the statement.
+fn fill(
+    set: &SetAnswers,
+    shared: &mut SharedAnswers,
+    query: &BoundQuery,
+    form: &OuterSetQuery,
+    context: &DependentRow<'_>,
+) -> Result<Filled, ExecError> {
+    let written = query;
+    let (tuples, places) = unanswered(set, shared, context);
+    let answered = tuples.len();
+    if form.kind != OuterSetKind::Value && answered < MIN_ROW_FORM_TUPLES {
+        return Ok(Filled::TooFew);
+    }
+    let mut charges = Charges::new(context.memory);
+    charges.reserve(tuple_bytes(&tuples, &shared.empty))?;
+
+    let mut query = super::copy_within(context.memory.limit(), || form.query.clone())?;
+    size_relations(&mut query, &set.relations, tuples.len());
     let held = restrict_to_outer_values(&mut query, &set.relations, &tuples, context.collation);
     charges.reserve(held)?;
     let overlay = OuterRowsProvider {
@@ -583,8 +590,21 @@ fn fill(
     }
     drop(execution);
     charges.reserve(grown)?;
-    for (tuple, value) in tuples.into_iter().zip(values) {
-        let value = value.unwrap_or_else(|| shared.empty.clone());
+    for ((tuple, value), (batch, row)) in tuples.into_iter().zip(values).zip(places) {
+        let value = match value {
+            Some(value) => value,
+            None if form.varies_over_nothing => {
+                let place = DependentRow {
+                    batch,
+                    row,
+                    ..*context
+                };
+                value_over_nothing(written, &place).ok_or(ExecError::InvalidBatch(
+                    "a subquery's value over no rows could not be taken",
+                ))?
+            }
+            None => shared.empty.clone(),
+        };
         shared.answers.insert(tuple, value);
     }
     charges.keep();

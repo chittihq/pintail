@@ -106,9 +106,9 @@ enum OverNothing {
     Varies,
 }
 
-/// The executor has one row over nothing for all outer rows, so a form is
-/// right only where an outer column beside the aggregate does not show in
-/// it: `SUM(t.x) * o.rate` is NULL then, `COUNT(*) + o.id` is not.
+/// One value is taken for all outer rows that nothing matches, unless an
+/// outer column beside the aggregate shows in it: `SUM(t.x) * o.rate` is
+/// NULL for each of them, `COUNT(*) + o.id` is not.
 fn over_nothing(expr: &BoundExpr, aggregates: &[BoundAggregate]) -> OverNothing {
     crate::planning::check();
     let strict = |operands: &mut dyn Iterator<Item = &BoundExpr>| {
@@ -362,13 +362,6 @@ impl Binder<'_> {
         let shape = if !bound.aggregates.is_empty() {
             if bound.limit.is_some() || query.order_by.is_some() || query.limit_clause.is_some() {
                 return Err("its aggregate is under ORDER BY or LIMIT");
-            }
-            if bound
-                .projection
-                .iter()
-                .any(|item| over_nothing(&item.expr, &bound.aggregates) == OverNothing::Varies)
-            {
-                return Err("it reads the outer row beside its aggregate");
             }
             Shape::Aggregate
         } else if bound.limit.is_none() && query.order_by.is_none() && query.limit_clause.is_none()
@@ -689,6 +682,13 @@ impl Binder<'_> {
             joins,
         };
         let rebound = "its form does not bind";
+        // An outer column beside an aggregate is one value for each ordinal,
+        // which is not plain to see in the form. The subquery as written is
+        // bound already, by the session's own rule.
+        let grouped_freely = crate::ParseMode {
+            permissive_grouping: true,
+            ..crate::session_parse_mode()
+        };
         let (set_bound, kind) = match (shape, projected) {
             (Shape::First, Some(projected)) => {
                 let order = query.order_by.as_ref().ok_or(rebound)?;
@@ -739,9 +739,10 @@ impl Binder<'_> {
                     },
                 ];
                 select.group_by = GroupByExpr::Expressions(vec![first_ordinal], Vec::new());
-                let set_bound = self
-                    .bind_query(&set_query, &scoped_ctes)
-                    .map_err(|_| rebound)?;
+                let set_bound = crate::with_parse_mode(grouped_freely, || {
+                    self.bind_query(&set_query, &scoped_ctes)
+                })
+                .map_err(|_| rebound)?;
                 if set_bound.aggregates.is_empty() || set_bound.group_by.len() != 1 {
                     return Err(rebound);
                 }
@@ -802,6 +803,11 @@ impl Binder<'_> {
             kind,
             text: text.to_string(),
             relations: described,
+            varies_over_nothing: !bound.aggregates.is_empty()
+                && bound
+                    .projection
+                    .iter()
+                    .any(|item| over_nothing(&item.expr, &bound.aggregates) == OverNothing::Varies),
         })
     }
 

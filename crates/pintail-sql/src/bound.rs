@@ -2508,6 +2508,9 @@ pub struct OuterSetQuery {
     pub text: String,
     /// The virtual relations, in the order their columns make up a tuple.
     pub relations: Vec<OuterSetRelation>,
+    /// Whether the subquery's value over no rows may be another for each
+    /// outer row, as that of `COUNT(*) * o.rate` is.
+    pub varies_over_nothing: bool,
 }
 
 /// What an [`OuterSetQuery`] answers for one outer tuple.
