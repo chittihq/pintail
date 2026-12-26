@@ -13464,6 +13464,49 @@ mod tests {
         Binder::new(&catalog, Some("analytics")).bind(&statement)
     }
 
+    /// A DATE may lie before 1901 or after 2155 and no YEAR is a date, so
+    /// neither cast is of a kind that never answers NULL. Measured on
+    /// `MySQL` 8.4, as is `FROM_DAYS`, which is declared as one that does not.
+    #[test]
+    fn a_cast_between_a_date_and_a_year_may_be_null() {
+        let day = TableEntry::new(
+            TableId::new(1),
+            "days",
+            TableSchema::new(
+                1,
+                vec![
+                    Column::new(1, "id", DataType::UInt64, false),
+                    Column::new(2, "d", DataType::Date32, false),
+                    Column::new(3, "at", DataType::DateTime64 { fsp: 0 }, false),
+                    Column::new(4, "y", DataType::Year, false),
+                ],
+            )
+            .expect("schema"),
+            TableStatistics::default(),
+        )
+        .expect("table");
+        let database = DatabaseEntry::new(DatabaseId::new(1), "app", [day]).expect("database");
+        let catalog = CatalogSnapshot::new([database]).expect("catalog");
+        for (item, nullable) in [
+            ("CAST(d AS YEAR)", true),
+            ("CAST(at AS YEAR)", true),
+            ("CAST(y AS DATE)", true),
+            ("CAST(y AS DATETIME)", true),
+            ("CAST(d AS DATETIME)", false),
+            ("CAST(at AS DATE)", false),
+            ("CAST(y AS YEAR)", false),
+            ("CAST(id AS BINARY(1025))", true),
+            ("CAST(id AS BINARY(1024))", false),
+            ("FROM_DAYS(id)", false),
+        ] {
+            let statement = parse_statement(&format!("SELECT {item} FROM days")).expect("parse");
+            let bound = Binder::new(&catalog, Some("app"))
+                .bind(&statement)
+                .expect("bind");
+            assert_eq!(bound.projection[0].expr.nullable, nullable, "{item}");
+        }
+    }
+
     /// A predicate compared with JSON is converted to the JSON boolean from
     /// one evaluation: read once for its NULL-ness and again for its value,
     /// a volatile predicate could be TRUE for one and NULL for the other.

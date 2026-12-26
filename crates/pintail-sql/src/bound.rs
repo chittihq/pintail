@@ -2044,8 +2044,15 @@ impl ScalarFunction {
             | Self::TimeDiff
             | Self::StrToDate
             | Self::FromUnixTime
-            | Self::ConvertTz => true,
-            // Text and numbers may be no date; a date is a time as well.
+            | Self::ConvertTz
+            // It is padded to a length that a packet may not have; a packet
+            // has 1024 bytes at least.
+            | Self::DeclaredCast {
+                target: DataType::Binary,
+                characters: Some(1025..),
+            } => true,
+            // Text and numbers may be no date, no year is a date, and not
+            // each date has a year of the type; a date is a time as well.
             Self::Cast(target) | Self::DeclaredCast { target, .. } => {
                 let calendar = |data_type| {
                     matches!(
@@ -2056,10 +2063,12 @@ impl ScalarFunction {
                             | DataType::Year
                     )
                 };
+                let year = |data_type| data_type == DataType::Year;
                 calendar(*target)
-                    && args
-                        .first()
-                        .is_some_and(|argument| !argument.data_type.is_some_and(calendar))
+                    && args.first().is_some_and(|argument| {
+                        !argument.data_type.is_some_and(calendar)
+                            || argument.data_type.is_some_and(year) != year(*target)
+                    })
             }
             _ => false,
         }
