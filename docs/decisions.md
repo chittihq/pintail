@@ -169,7 +169,7 @@ WAL without weakening recovery.
 
 The source client is the specification-approved `mysql_async` crate. Pintail
 enables its `minimal-rust`, Rustls, and ring features instead of the default
-feature set so the workspace keeps its declared Rust 1.85 MSRV and does not
+feature set so the workspace kept its declared MSRV (1.85 then) and does not
 pull a native TLS dependency. Snapshot tests exercise the resulting client
 against MySQL 5.7, MySQL 8.4, and MariaDB 11.
 
@@ -339,14 +339,15 @@ other flagged tables repaired.
 ### Operator resync preserves the database-wide handoff
 
 The table-action REST surface accepts a table name so operators can act from
-the table that exposed drift or schema quarantine. Its `resync` operation
-nevertheless starts a force resnapshot of every included table. Pintail owns
-one source checkpoint per database: independently capturing one table while
-retaining the older shared checkpoint could replay pre-snapshot binlog events
-over that table and replace fresh values with stale ones.
+the table that exposed drift or schema quarantine. Pintail owns one source
+checkpoint per database: independently capturing one table while retaining the
+older shared checkpoint could replay pre-snapshot binlog events over that table
+and replace fresh values with stale ones. `resync` therefore started a force
+resnapshot of every included table at first. It copies the one table now, and
+records the position of that copy as the table's own fence: the stream passes
+over the table's events up to there.
 
-The dashboard calls this behavior out in the action tooltip and acceptance
-toast. `reconcile` remains genuinely table-local because it assigns versions
+`reconcile` is table-local as well because it assigns versions
 above the table's visible rows, synchronizes storage before metadata, and does
 not advance the CDC source checkpoint.
 
@@ -389,7 +390,8 @@ queries choose winners from system-column headers before late materializing
 projected values, and compaction merges block-wise into bounded output
 segments.
 
-Default maintenance admits at most 50,000 input rows to one compaction pass.
+Default maintenance admitted at most 50,000 input rows to one compaction pass
+then, and admits 8,000,000 now.
 An oversized candidate is deliberately left as immutable segments and remains
 correct through merge-on-read. This is a throughput and segment-count tradeoff,
 not a semantic relaxation: forcing every eligible size tier to compact would
@@ -1281,13 +1283,21 @@ hashing the files, which is the old behaviour.
 
 ### Background compaction cannot outlive its writer generation
 
-A table keeps its writer lock until its background merge thread has joined.
-The previous detached thread could rename a temporary segment while the next
-writer swept orphans, making a reopen fail intermittently. Resnapshot joins
+A table keeps its writer lock until its background merge thread has ended.
+A detached thread without the lock could rename a temporary segment while the
+next writer swept orphans, making a reopen fail intermittently. Resnapshot ends
 and discards pending work before resetting the WAL or reclaiming input files;
 otherwise a ready result could republish pre-reset rows into the new manifest.
 Completed unpublished output files remain orphans for the next open to sweep.
-Closing or resetting a table may therefore wait for its one bounded merge pass.
+
+Closing a table waited for its merge at first, and with it every other table
+of the database, for minutes where a large one was folded. In the server, which
+keeps the lock of every table it wrote, a merge now goes on under that lock
+when its writer closes. The next writer takes both over: it spares the files
+the merge is writing, starts no other merge beside it, and publishes it once it
+has ended. Where the lock goes with the writer, closing still waits. Whoever
+removes, replaces or renames a table's directory asks its merge to stop and
+waits for that first.
 
 ### Aggregate rounds run as row-range morsels, in waves the ceiling can hold
 
@@ -1687,9 +1697,10 @@ whether a follower deserved a leader's interruption; the answer is that
 it does not, and refusing to share failure removes the question.
 
 A waiter never sleeps past its own deadline, so a client with a tight
-`max_execution_time` is not held to a looser one. It keeps its admission
-permit while waiting: releasing it would free a slot, but a request that
-then had to execute for itself could be refused after already waiting,
+`max_execution_time` is not held to a looser one, and it leaves at once when it
+is killed, its client is gone or the server needs its memory. It keeps its
+admission permit while waiting: releasing it would free a slot, but a request
+that then had to execute for itself could be refused after already waiting,
 which trades a latency win for a new way to fail.
 
 Eligibility is a syntax gate over the parsed statement rather than the
@@ -2212,10 +2223,11 @@ is how the generic binary uses AVX2 and AVX-512 where they exist.
 
 ### What planning takes is measured, not foreseen
 
-Binding and planning copy a table expression for every reader, an operand
-for every comparison made of it, and a query for every form it is rewritten
-to. The copies multiply where such things are inside each other, so a
-statement of a few hundred bytes could take gigabytes and end the server.
+A table expression is planned again for every reader, though its bound query is
+shared, and binding copies an operand for every comparison made of it and a
+query for every form it is rewritten to. The copies multiply where such things
+are inside each other, so a statement of a few hundred bytes could take
+gigabytes and end the server.
 Rules about a statement's shape were tried and dropped: each review found a
 shape they did not foresee, and they refused ordinary ones.
 
@@ -2255,9 +2267,10 @@ has held since.
     and in the shared budget. This is what it was before.
   - *Plans kept for later:* the plan cache, up to its own size.
 - **What no one counts:** the first 8 to 16 MB of each scope; what an operator
-  allocates beside its own size, its expressions and its columns; one batch of a
-  join's rows for each thread of the pool; one copy of a subquery that is
-  answered row by row; the text itself; memory the allocator
+  allocates beside its own size, its expressions and its columns; what a
+  round of a join reads ahead for the threads of the pool, up to a quarter of
+  what the statement has left, while its input works; one copy of a subquery
+  that is answered row by row; the text itself; memory the allocator
   has back and the system not yet; and stacks. The process can therefore hold
   more than the shared budget says. The watchdog looks at the process as a
   whole and ends the largest statement when it nears its limit.

@@ -14,9 +14,10 @@ stays readable as a list of things to fix.
 
 - A statement may be nested 4,000 levels deep, of which a chain of `+`, `XOR`
   or `EXCEPT` takes one for every term, a `CASE` may have 20,000 branches and
-  a query 20,000 set operations. Beyond that it is refused with error 1064.
-  Chains of `AND` and `OR`, `IN` lists and rows of `VALUES` have no such limit,
-  only that of memory.
+  a query 20,000 set operations. A statement may have 1,000,000 words and
+  operators in all; numbers, texts, commas and parentheses do not count.
+  Beyond that it is refused with error 1064. Chains of `AND` and `OR`, `IN`
+  lists and rows of `VALUES` have no other limit but that of memory.
 - The time to plan grows with the square of some long expressions: a `CASE` of
   20,000 branches took 12 to 49 seconds on the same machine, depending on what
   else it did.
@@ -35,7 +36,12 @@ stays readable as a list of things to fix.
   every comparison made of it, so a statement that nests them can need more
   memory to be planned than its limit allows. It is then refused with error
   1105, where MySQL answers: with a join of the step before with itself in
-  each step, at about 15 steps under the default 512 MB.
+  each step, at about 15 steps under the default 512 MB. A chain of 61 tables
+  joined by `RIGHT JOIN` is refused under that limit, too.
+- The memory limit of a statement holds for its text, its plan, its operators
+  and its rows, each by itself, so a statement can make the server hold several
+  times the limit. A server with 4 GB has no room left when 16 or more clients
+  send statements just under the limit at once.
 - The text `EXECUTE` makes of a prepared statement and its variables is held
   more than once while the statement runs, and only making it counts against
   the memory limits. Several connections that execute with variables of tens
@@ -65,6 +71,17 @@ stays readable as a list of things to fix.
   membership sides must be provably non-nullable, because with a possible
   NULL MySQL's three-valued `NOT IN` diverges from an anti join, and those
   shapes reject.
+- A column written without its table can be taken for the wrong one in a
+  correlated subquery over a join, without an error. It takes a column of the
+  second or a later table of the subquery that the outer query's table has as
+  well: `(SELECT COUNT(*) FROM a JOIN b ON b.a_id = a.id WHERE a.k = o.k AND
+  a.x = v)` can read `v` from `o` where MySQL reads it from `b`. `IN`,
+  `EXISTS` and `ORDER BY ... LIMIT 1` are affected alike. Write the table
+  before the column.
+- `ORDER BY o.k` in a scalar subquery with `LIMIT 1`, where `o` is the outer
+  table, reads the column `k` of the subquery's own table if that has one, and
+  can so take another row than MySQL. If it has none, the subquery is refused
+  with error 1054.
 - A subquery in `GROUP BY` that itself holds a part executed for each row, a
   correlated `LATERAL` table or a correlated subquery with `LIMIT`, is refused
   with error 1105 ("unresolved subquery reached expression compilation"),
@@ -293,11 +310,15 @@ stays readable as a list of things to fix.
   out. A result past
   9223372036854775807 (of a product of two INT UNSIGNED columns, or of a
   BIGINT and an unsigned column) is refused where `MySQL` answers it.
-- `a OR b` and an aggregate's `CASE WHEN a AND b THEN ... END` compute `b`
-  for rows `a` has decided, and a derived table's columns are computed for
-  rows the query around it filters out. Where `b` is BIGINT UNSIGNED
-  arithmetic below zero (`u <= 100 OR u - 100 > 5`), the statement is
-  refused with error 1690 and `MySQL` answers it.
+- An error in a row or a value that the result does not need can refuse a
+  statement that `MySQL` answers. `a OR b` and an aggregate's `CASE WHEN a AND
+  b THEN ... END` compute `b` for rows `a` has decided (`u <= 100 OR u - 100 >
+  5` over a BIGINT UNSIGNED column is refused with error 1690), and so are the
+  later members of an `IN` list and the later arguments of `FIELD` and `ELT`.
+  A derived table's columns are computed for rows that the query around it
+  filters out. A correlated subquery can be computed for rows that no outer
+  row matches, and a subquery that yields more than one row is refused with
+  error 1242 also where a `WHERE` before it keeps no row.
 - A MEDIUMINT column is declared INT in result-set metadata. Some other
   integer columns are declared wider than `MySQL` declares them, with the
   same values: `IF` and `CASE` over integer columns of different types,
@@ -713,9 +734,10 @@ stays readable as a list of things to fix.
   text of one collation, among its keys. A left side that is itself a join, a
   derived table or a polled table with a second unique key does not count as
   such, and nor does a join by `<=>`.
-- A `UNION` or `UNION ALL` of plain text columns copies each column once per
-  branch, about 10 ms per 100,000 rows, since 0.1.8-rc3. The copy is what
-  makes an ENUM read as text above a set operation, as in MySQL.
+- A set operation copies each text column that is not simply a stored one, as a
+  computed text or an ENUM or SET, once per branch, about 10 ms per 100,000
+  rows. The copy is what makes an ENUM read as text above a set operation, as
+  in MySQL.
 - Concurrent query execution is bounded (`--max-concurrent-queries`,
   default four times the core count with a floor of sixteen). Past the
   bound a query waits up to two seconds for a slot and is then refused
@@ -741,10 +763,10 @@ stays readable as a list of things to fix.
   memory cannot be read rather than guessing a ceiling. It
   reports exhaustion as `server memory limit exceeded` rather than
   `query`; spilling operators treat both alike and spill, so the budget
-  degrades a query to disk before failing it. Only reservations tracked by
-  `MemoryTracker` are charged: batch decode buffers and per-connection
-  session state are outside it, so the budget bounds operator memory rather
-  than the whole process resident set. The encoded, wire-ready copy of a
+  degrades a query to disk before failing it. Charged are the memory of
+  operators and, beyond the first 8 to 16 MB of each statement, its syntax and
+  plan. Batch decode buffers, stacks and per-connection session state are
+  outside it, so the budget does not bound the whole process resident set. The encoded, wire-ready copy of a
   result set - built after the tracker is released - is held to the
   per-query ceiling as a byte bound, not charged to the process budget;
   a result whose encoded form alone exceeds `--query-memory-limit-bytes`
@@ -794,6 +816,8 @@ stays readable as a list of things to fix.
   require quadratic comparisons when many distinct keys collide through
   every hash pass. One candidate pair, its normalized keys, and its
   residual predicate must still fit.
+- A join that spills can still fail with the memory error when one of its
+  partitions only just fits the memory that is left.
 - The correlated join `ON` fallback replays the right side once per left
   row; it has no cardinality-based side selection. Each candidate pair and
   its dependent inner execution must fit within the remaining query budget.
@@ -866,8 +890,10 @@ stays readable as a list of things to fix.
   and with `hash_set_operations=off` it answers as Pintail does.
 - `LEAST` over a DATE or DATETIME and a number or text no date can be read
   from answers NULL. MySQL raises a warning and answers the unreadable
-  argument as written (`LEAST('1', d)` is `1`). `GREATEST` is not affected:
-  the unreadable argument never wins.
+  argument as written (`LEAST('1', d)` is `1`). `GREATEST` of the zero date
+  and such a number answers the zero date, a number of three to five digits is
+  read as a date by both, and the column is declared DATE or DATETIME, where
+  MySQL declares text.
 - `ABS` of a DATETIME with fraction digits keeps them exactly
   (`20010101102030.999`). MySQL computes it through a DOUBLE and can answer
   the value rounded in its last fraction digits (`20010101102031.000`).
@@ -1024,7 +1050,8 @@ stays readable as a list of things to fix.
   once the mirror has caught up twice since its start, which it does not know of
   itself where the account lacks `REPLICATION CLIENT`. A table that differs in
   its collation alone is not named, and one that was renamed since the source
-  was asked not before the next start.
+  was asked not before the next start. After a cycle that copied everything and
+  then failed, the advice stays until the next start or copy.
 - `binlog_row_metadata` may be MINIMAL or absent (MySQL 5.7, MariaDB): column
   identity is then ordinal against the probed schema, enum/set labels and
   charsets come from probed declarations, and unsigned integers are
@@ -1565,13 +1592,9 @@ but may be wrong.
   not look: by a server that was restored with its binary logs and then wrote
   past the mirror's position, or by a replica of a server that was reset. A
   server that was reset and has given its lost numbers out again is not noticed
-  either where its log cannot tell: the last file the mirror read was purged or
-  cannot be opened, or the new log has not come to a file of that name yet.
-- While a database is polled, an answer that a server has the same data can
-  meet a poll that is just storing what it found. The status can then go on
-  showing the question for up to ten minutes, though it is answered. In rare
-  cases the answer itself is lost, and the server is asked about again: give
-  the answer once more. Polling by the servers known before goes on.
+  either where nothing tells it from the one it was: under polling, whose
+  servers are known by their transactions alone, and under change capture in
+  the cases named under "CDC engine".
 - A mirror that was last run by a release before 0.1.9, or restored from a
   backup made by one, has no record of its server. By file and offset, or while
   it is polled, the first server that answers is taken for the one.
