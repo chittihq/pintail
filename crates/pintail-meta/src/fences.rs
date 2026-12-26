@@ -867,16 +867,26 @@ impl MetaStore {
     ///
     /// Returns an error when the control plane cannot be read or written.
     pub fn settle_what_was_copied(&self, database_id: &str) -> Result<()> {
-        let owed = self.servers_owed_for(database_id)?;
-        if owed.iter().all(|known| known.copying.is_none()) {
-            return Ok(());
-        }
         let waits = self.tables(database_id)?.into_iter().any(|table| {
             table.orphaned_at.is_none() && table.state != "excluded" && !table.copy_complete
         });
         if waits {
             return Ok(());
         }
+        self.settle_after_a_copy(database_id)
+    }
+
+    /// The same when a copy of everything has come to its end, whether or not
+    /// it had to leave a table without its rows, as it does with a keyless one
+    /// where the global read lock is not to be had. Such a table is copied by
+    /// itself later, which has owed again what it cannot settle: see
+    /// [`Self::a_table_is_copied_from`]. To wait for it would cost a copy of
+    /// everything each time another server answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the control plane cannot be read or written.
+    pub fn settle_after_a_copy(&self, database_id: &str) -> Result<()> {
         self.change_owed(database_id, |servers| {
             for known in servers {
                 let Some(copied) = known.copying.take() else {

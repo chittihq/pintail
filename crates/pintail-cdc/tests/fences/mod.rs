@@ -4929,6 +4929,47 @@ async fn a_source_that_was_reset_leaves_no_trace_before_the_verdict() {
     assert_eq!(mirror.mirrored("line"), ["1"]);
 }
 
+/// A keyless table that cannot be copied, as the global read lock is not to be
+/// had, stays without its copy. The others are whole, and what is owed is
+/// settled by that: two servers that answer in turn are copied once each.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_without_its_copy_does_not_keep_a_debt_open() {
+    let mut mirror =
+        Mirror::of("CREATE TABLE line (id INT PRIMARY KEY); CREATE TABLE bag (v INT);").await;
+    mirror.source("INSERT INTO line VALUES (1); INSERT INTO bag VALUES (1);");
+    mirror.cycle().await;
+    mirror.revoke("RELOAD");
+    mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE;");
+    assert_eq!(mirror.looks().await, (false, true));
+    mirror.source("SET GLOBAL gtid_mode = ON;");
+    let other = second_server(&mirror, "(1)");
+    other
+        .query_batch(
+            "SET sql_log_bin = 0; CREATE TABLE bag (v INT); INSERT INTO bag VALUES (1); \
+             REVOKE RELOAD ON *.* FROM 'pintail'@'%';",
+        )
+        .expect("the other server");
+    let here = mirror.pool.clone();
+    let there = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+    let mut copies = Vec::new();
+    for turn in 0..4 {
+        for (name, pool) in [("other", &there), ("first", &here)] {
+            mirror.pool = pool.clone();
+            let (again, waits) = mirror.looks().await;
+            assert!(!waits, "{turn} {name}");
+            if again {
+                copies.push((turn, name));
+            }
+            // It is tried again by itself, and waits for the lock again.
+            let now = mirror.probe().await;
+            assert!(mirror.recopy(&now, "bag").await.is_err());
+        }
+    }
+    assert!(mirror.flagged("bag"), "it was copied all the same");
+    assert!(copies.len() <= 2, "copied in a circle: {copies:?}");
+}
+
 /// Another server with `rows` that has executed what the source has.
 fn second_server(mirror: &Mirror, rows: &str) -> MysqlContainer {
     let other = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));

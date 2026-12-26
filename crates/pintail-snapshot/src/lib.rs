@@ -597,13 +597,16 @@ async fn run_snapshot_inner(
     } else {
         &captured_position
     };
+    let everything = metadata.snapshot_checkpoint(database_id)?.is_none();
+    let keyed = |target: &SnapshotTarget| target.source.key.mode != KeyMode::AppendRowId;
+    let reads = globally_consistent || targets.iter().any(keyed);
     let marks = marks_of(
         &metadata,
         database_id,
         (&mut coordinator, pool),
         &captured_position,
         (report.server.flavor, before.as_deref()),
-        copied_from,
+        (copied_from, reads),
     )
     .await;
     let handed_on = marks
@@ -801,6 +804,10 @@ async fn run_snapshot_inner(
     }
 
     let metadata = MetaStore::open(metadata_path.as_path())?;
+    if everything {
+        // What could not be read is flagged by now, and copied by itself.
+        metadata.settle_after_a_copy(database_id)?;
+    }
     let mut table_outcomes = Vec::with_capacity(populated.len());
     for target in &populated {
         if failed
@@ -2308,7 +2315,7 @@ async fn marks_of(
     (connection, pool): (&mut mysql_async::Conn, &Pool),
     position: &SnapshotPosition,
     (flavor, before): (SourceFlavor, Option<&str>),
-    copied_from: Option<String>,
+    (copied_from, reads): (Option<String>, bool),
 ) -> Result<Vec<(SourceMark, Option<String>)>, SnapshotError> {
     let mut marks = Vec::new();
     marks.extend(copied_from.map(|server| (SourceMark::CopiedFrom, Some(server))));
@@ -2331,8 +2338,11 @@ async fn marks_of(
         return Ok(marks);
     };
     if metadata.snapshot_checkpoint(database_id)?.is_some() {
-        // One of the tables, beside others that were copied before.
-        metadata.a_table_is_copied_from(database_id, &server)?;
+        // One of the tables, beside others that were copied before. Where it
+        // has to wait for the lock nothing is read, and nothing is changed.
+        if reads {
+            metadata.a_table_is_copied_from(database_id, &server)?;
+        }
         return Ok(marks);
     }
     let unnamed = !mode.eq_ignore_ascii_case("ON");
