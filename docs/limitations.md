@@ -1001,6 +1001,14 @@ stays readable as a list of things to fix.
   back, and then transactions of that server were purged that the mirror had not
   read, or were read from another server. Confirming the source in the status,
   or a forced snapshot that names it, ends that.
+- Once the log of a source has raised that question, it stays open until a
+  forced snapshot answers it, or until the log takes it back: the mirror's place
+  and the last file that was read are there, and began when they did. A log that
+  has purged those files cannot take it back any more, also where the question
+  was a mistake. The question is of one server, for as long as the mirror stands
+  where it does. If another server answers in between and replication goes on
+  with that one, the first is judged anew when it answers again, by what its log
+  shows then.
 - When one table is copied by itself, and another server answers than the others
   were copied from, everything may be copied again at the next look: where one
   of the servers was ever seen under another `gtid_mode`, the table may lack what

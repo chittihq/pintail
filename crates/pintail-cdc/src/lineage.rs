@@ -65,9 +65,16 @@ pub struct SourceWait {
     /// The position it is of. At another one it says nothing.
     #[serde(default)]
     pub(crate) at: String,
-    /// The log told this to a stream that had opened it.
+    /// The log told this. No question to the server takes it back, only the
+    /// log can, by the files that were read: see [`guard::takes_it_back`].
+    ///
+    /// [`guard::takes_it_back`]: crate::guard::takes_it_back
     #[serde(default)]
     pub(crate) by_log: bool,
+    /// Nor can the log. The file says that it began when the one did that was
+    /// read, and is another one all the same.
+    #[serde(default)]
+    pub(crate) for_good: bool,
     /// Another server that is known answers at the address as well, and a
     /// polled database goes on with that one meanwhile.
     #[serde(default)]
@@ -166,6 +173,7 @@ impl SourceWait {
             doubt: Some(doubt),
             at: at.to_owned(),
             by_log: false,
+            for_good: false,
             aside: false,
             polled: false,
             looked: now,
@@ -228,6 +236,7 @@ impl SourceWait {
             doubt: None,
             at: String::new(),
             by_log: false,
+            for_good: false,
             aside: false,
             polled: false,
             looked: now,
@@ -249,6 +258,7 @@ impl SourceWait {
         wait.missing = missing;
         wait.acknowledging = acknowledging;
         wait.by_log = false;
+        wait.for_good = false;
         wait.aside = false;
         wait.looked = now;
         wait.lost_in = (!acknowledging).then(|| patience.saturating_sub(wait.waited));

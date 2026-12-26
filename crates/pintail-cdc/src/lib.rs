@@ -2194,18 +2194,14 @@ async fn run_cdc_inner(
                                 &doubted,
                             )))
                             .await?;
-                            if let guard::Judged::Another(why) = judged {
-                                other_log = Some(why);
+                            if let guard::Judged::Another(why, for_good) = judged {
+                                other_log = Some((why, for_good));
                                 break;
                             }
-                            if doubted.further && judged == guard::Judged::Goes {
-                                lineage::log_opened_by_name(&metadata, database_id, head, false)?;
-                            } else {
-                                lineage::log_renumbered(&metadata, database_id, head)?;
-                            }
+                            guard::is_known_by(&metadata, database_id, &doubted, &judged, head)?;
                         }
                     } else if let Some(why) = lineage::log_opened(&metadata, database_id, head)? {
-                        other_log = Some(why);
+                        other_log = Some((why, false));
                         break;
                     }
                     if tells || position.gtid_set.is_some() {

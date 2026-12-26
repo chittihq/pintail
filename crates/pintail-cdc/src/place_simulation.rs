@@ -48,6 +48,8 @@ const SERVERS: [&str; 3] = [
     "cccccccc-cccc-cccc-cccc-cccccccccccc",
 ];
 const TABLES: [&str; 2] = ["even", "odd"];
+/// The one of them that has no key, and is copied under the lock alone.
+const KEYLESS: usize = 1;
 /// The first offset after what every file begins with.
 const HEAD: u64 = 198;
 const MODES: [&str; 4] = ["OFF", "OFF_PERMISSIVE", "ON_PERMISSIVE", "ON"];
@@ -151,6 +153,8 @@ struct Server {
     next: u64,
     /// Whether the account may ask where the log ends.
     rights: bool,
+    /// Whether the account has all the connections it may have at the moment.
+    full: bool,
 }
 
 impl Server {
@@ -232,6 +236,14 @@ impl Server {
 #[allow(clippy::unused_async_trait_impl)] // the model answers at once
 impl Tells for Server {
     async fn opens(&mut self, file: &str, position: u64) -> Result<Opened, CdcError> {
+        if self.full {
+            let refused = mysql_async::ServerError {
+                code: 1226,
+                message: "has exceeded the 'max_user_connections' resource".to_owned(),
+                state: "42000".to_owned(),
+            };
+            return Err(mysql_async::Error::Server(refused).into());
+        }
         Ok(self.opened(file, position))
     }
 
@@ -337,6 +349,9 @@ struct Simulation {
     read_of: [Option<u32>; 3],
     /// The server that an operator was asked about.
     asked: Option<usize>,
+    /// The same, and which history that server had, for as long as nobody has
+    /// answered, the mirror stands where it did, and no other server came.
+    open: Option<(usize, u32)>,
     /// Rows that nothing can tell the mirror of.
     excused: BTreeSet<u32>,
     news: [u32; 3],
@@ -347,6 +362,10 @@ struct Simulation {
     made: Option<Made>,
     /// The rows that a copy of everything was to bring, until it is whole.
     to_come: BTreeSet<u32>,
+    /// The last copy came to its end without the rows of the table that has no
+    /// key, and whether that one cannot be read for now, and any copy can.
+    deferred: bool,
+    busy: Option<bool>,
     copies: usize,
     questions: usize,
     unseen: usize,
@@ -383,6 +402,7 @@ impl Simulation {
             outlived: BTreeSet::new(),
             next: 1,
             rights: true,
+            full: false,
         });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -415,6 +435,7 @@ impl Simulation {
             taken: 0,
             read_of: [Some(0); 3],
             asked: None,
+            open: None,
             excused: BTreeSet::new(),
             news: [0; 3],
             observations: 0,
@@ -422,6 +443,8 @@ impl Simulation {
             dealt_with: BTreeMap::new(),
             made: None,
             to_come: BTreeSet::new(),
+            deferred: false,
+            busy: None,
             copies: 0,
             questions: 0,
             unseen: 0,
@@ -709,6 +732,9 @@ impl Simulation {
                 }
             }
         }
+        // One table can be without its rows all the time, or none is: each that
+        // comes by itself is another reason to copy.
+        self.busy = Some(self.rng.chance(30));
         let before = self.copies;
         for next in 0..4 * turn {
             self.led_to = (first + next) % 3;
@@ -722,6 +748,7 @@ impl Simulation {
         if self.copies > before + 2 * turn {
             self.fail("copied again and again");
         }
+        self.busy = None;
     }
 
     /// The marks an earlier release does not know are not there after it.
@@ -882,6 +909,9 @@ impl Simulation {
     /// The server has another history, and nothing tells: it is taken for the
     /// one it was, and what it has under names that are here is not read.
     fn is_taken_for_what_it_was(&mut self) {
+        if self.open == Some((self.led_to, self.server().history)) {
+            self.fail("somebody was asked, and it is forgotten without an answer");
+        }
         let applied = self.applied();
         let server = &self.servers[self.led_to];
         let read = server
@@ -929,12 +959,18 @@ impl Simulation {
         }
         let mut server = self.servers[id].clone();
         let answer = guard::another_history(&mut server, &known, SERVERS[id]);
-        let another = self.runtime.block_on(answer).expect("an answer");
+        let another = self.runtime.block_on(answer);
+        let Ok(another) = another else {
+            // It is tried again another time.
+            return Err(Ended::Off);
+        };
         self.tick()?;
         if let Some(why) = another {
-            self.tell(|| why);
+            self.tell(|| why.0.clone());
+            guard::doubt_by_log(&self.metadata, DATABASE, Some(SERVERS[id]), why).expect("a doubt");
             return self.asks();
         }
+        guard::passed(&self.metadata, DATABASE, Some(SERVERS[id])).expect("it passed");
         if self.server().history != self.taken {
             if self.shows_its_history(true) {
                 self.fail("the server was reset, and its log shows it, and nobody is asked");
@@ -959,11 +995,42 @@ impl Simulation {
                 self.fail("somebody is asked about a server that is what it was");
             }
         }
+        let server_history = server.history;
         self.tick()?;
         self.tell(|| "asks an operator".to_owned());
         self.asked = Some(self.led_to);
+        self.open = (server_history != self.taken).then_some((self.led_to, server_history));
         self.questions += 1;
         Ok(false)
+    }
+
+    /// Whether the question about the server is open still, as every look finds
+    /// out before it does anything.
+    fn is_still_asked_about(&mut self) -> Result<bool, Ended> {
+        let id = self.led_to;
+        let known = Known::of(&self.metadata, DATABASE).expect("what is known");
+        if known.doubted_by_log(SERVERS[id]).is_none() {
+            if self.open.is_some_and(|(of, _)| of != id) {
+                // What is said of the one that answers takes its place.
+                self.metadata.set_source_wait(DATABASE, None).expect("said");
+                self.open = None;
+            }
+            self.asked = None;
+            return Ok(false);
+        }
+        let mut server = self.servers[id].clone();
+        let taken_back = guard::takes_it_back(&mut server, &known, SERVERS[id]);
+        let taken_back = self.runtime.block_on(taken_back);
+        self.tick()?;
+        self.tell(|| format!("was asked about, and that is taken back: {taken_back}"));
+        if taken_back {
+            self.asked = None;
+            if self.shows_its_history(false) {
+                self.fail("its log shows that it was reset, and takes the question back");
+            }
+            self.open = None;
+        }
+        Ok(!taken_back)
     }
 
     /// The position is lost: everything is copied, if the server is let pass.
@@ -1017,8 +1084,10 @@ impl Simulation {
         self.excused.clear();
         self.refused.extend(self.refusing.take());
         self.asked = None;
+        self.open = None;
+        self.deferred = false;
         self.tick()?;
-        let locked = self.rng.chance(70);
+        let locked = self.busy != Some(true) && self.rng.chance(70);
         let unnamed = self.server().mode != ON;
         let owed = self
             .metadata
@@ -1081,12 +1150,22 @@ impl Simulation {
             .expect("a position");
         self.stands_on = rights.then_some(id);
         self.read_of[id] = Some(self.taken);
+        // One without a key is copied only under the lock.
+        let deferred = !locked && self.busy.unwrap_or_else(|| self.rng.chance(40));
         for table in 0..TABLES.len() {
             self.tick()?;
-            self.has_copied(table, &visible);
+            if !deferred || table != KEYLESS {
+                self.has_copied(table, &visible);
+            }
         }
+        self.metadata
+            .settle_after_a_copy(DATABASE)
+            .expect("the copy has come to its end");
         self.settles_what_was_seen();
-        self.to_come.clear();
+        self.deferred = deferred;
+        if !deferred {
+            self.to_come.clear();
+        }
         self.copies += 1;
         // The rows of a table are another server's, unless they are as good.
         self.repairs += u32::from(!in_turn);
@@ -1106,6 +1185,11 @@ impl Simulation {
                 self.observations += u32::from(unnamed);
                 continue;
             }
+            // One that was left without its rows lacks nothing by itself: they
+            // come later, and this is told again then.
+            seen.copied.iter_mut().for_each(|from| {
+                from.insert(id);
+            });
             // The tables are another's now, and what it wrote again came from
             // nowhere yet.
             if !in_turn || seen.again {
@@ -1129,11 +1213,16 @@ impl Simulation {
         for seen in self.seen.values_mut() {
             seen.copied[table].insert(id);
         }
+        self.deferred &= table != KEYLESS;
         self.tell(|| format!("{} is whole, from {id}", TABLES[table]));
     }
 
     /// Copies one of the tables from whoever answers.
     fn repairs(&mut self, table: usize) -> Result<(), Ended> {
+        if self.busy == Some(true) && table == KEYLESS {
+            // It waits for the lock again, and nothing is read or changed.
+            return Ok(());
+        }
         if !self.admits()? {
             return Ok(());
         }
@@ -1211,28 +1300,28 @@ impl Simulation {
 
     /// The history of the server is judged by the file it opened. Says whether
     /// it is another one, and somebody has to be asked.
-    fn is_another(&mut self, head: &LogHead, first: bool) -> bool {
+    fn is_another(&mut self, head: &LogHead, first: bool) -> Result<bool, Ended> {
         let said = lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), first);
         let Some(doubted) = said.expect("the heads") else {
-            return false;
+            return Ok(false);
         };
         let applied = self.applied();
         let name = SERVERS[self.led_to];
         let mut server = self.servers[self.led_to].clone();
         let known = (&applied, None, None);
         let judged = guard::judged_by(&mut server, known, Some(&doubted), name);
-        let judged = self.runtime.block_on(judged).expect("an answer");
-        if let guard::Judged::Another(why) = judged {
+        let Ok(judged) = self.runtime.block_on(judged) else {
+            return Err(Ended::Off);
+        };
+        if let guard::Judged::Another(why, for_good) = judged {
             self.tell(|| format!("doubted, {doubted:?}, applied {applied}: {why}"));
-            return true;
+            guard::doubt_by_log(&self.metadata, DATABASE, Some(name), (why, for_good))
+                .expect("a doubt");
+            return Ok(true);
         }
-        if doubted.further && judged == guard::Judged::Goes {
-            lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), false)
-                .expect("further");
-        } else {
-            lineage::log_renumbered(&self.metadata, DATABASE, head.clone()).expect("anew");
-        }
-        false
+        guard::is_known_by(&self.metadata, DATABASE, &doubted, &judged, head.clone())
+            .expect("known");
+        Ok(false)
     }
 
     /// What became of `place`, by what the server answers there.
@@ -1266,10 +1355,22 @@ impl Simulation {
             let owed = owed.collect::<Vec<_>>();
             format!("looks at {id}, owed {owed:?}, by the facts {:?}", self.seen)
         });
+        self.servers[id].full = self.rng.chance(5);
+        if self.is_still_asked_about()? {
+            if self.rng.chance(70) {
+                return Ok(false);
+            }
+            // A forced snapshot that names it.
+            self.taken = self.server().history;
+            self.copies_everything("somebody said so")?;
+            return self.look();
+        }
         let unfinished = self.unfinished();
         let record = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
-        if self.asked != Some(id) && !unfinished.is_empty() {
-            match self.rng.below(5) {
+        if !unfinished.is_empty() {
+            // A table that was left out is copied by itself.
+            let ways = if self.deferred { 2 } else { 0 };
+            match ways + self.rng.below(5 - ways) {
                 _ if record.is_none() => {
                     self.taken = self.server().history;
                     self.copies_everything("the copy was cut short")?;
@@ -1307,16 +1408,6 @@ impl Simulation {
             return Ok(false);
         }
         self.tick()?;
-        if self.asked == Some(id) {
-            if self.rng.chance(50) {
-                return Ok(false);
-            }
-            // A forced snapshot that names it.
-            self.taken = self.server().history;
-            self.copies_everything("somebody said so")?;
-            return self.look();
-        }
-
         let stand = Stand::of(&self.metadata, DATABASE, SERVERS[id], &position.file)
             .expect("where it stands");
         if let Some(why) = stand.owed_elsewhere() {
@@ -1401,7 +1492,7 @@ impl Simulation {
     fn shown_by_the_first_file(&mut self, file: &File, first: bool) -> Result<(), Ended> {
         self.tick()?;
         let head = self.server().head_of(file);
-        if !self.is_another(&head, first) {
+        if !self.is_another(&head, first)? {
             self.fail("the log shows that the server was reset, and the stream goes on");
         }
         self.asks()?;
@@ -1435,9 +1526,11 @@ impl Simulation {
             position.goes_on_in(file.name());
             self.or_rest(position, &mut durable, &files)?;
             let head = self.server().head_of(file);
-            if self.is_another(&head, begins) {
+            if self.is_another(&head, begins)? {
                 return self.asks();
             }
+            guard::passed(&self.metadata, DATABASE, Some(SERVERS[id])).expect("it passed");
+            self.open = None;
             self.takes_its_own_history();
             let chosen = begins && !at_the_place;
             let before = durable.place.clone().filter(|_| chosen);

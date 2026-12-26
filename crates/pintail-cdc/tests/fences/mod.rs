@@ -4929,6 +4929,48 @@ async fn a_source_that_was_reset_leaves_no_trace_before_the_verdict() {
     assert_eq!(mirror.mirrored("line"), ["1"]);
 }
 
+/// A source is reset, and somebody is asked. Nobody answers, and meanwhile it
+/// writes on and purges its log past all that was read of the old one. It
+/// looks like an ordinary purge by then, and is asked about all the same.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_question_about_a_reset_source_stays_open() {
+    let mut forgotten = Vec::new();
+    for case in ["from the first file on", "with later files alone"] {
+        let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS;");
+        mirror.write(1..4);
+        mirror.cycle().await;
+        let (stands, last) = (file_number(&mirror), mirror.numbered());
+        let before = mirror.mirrored("line");
+        let to = if case.starts_with("with later") {
+            stands + 9
+        } else {
+            1
+        };
+        mirror.source(&format!("RESET BINARY LOGS AND GTIDS TO {to};"));
+        mirror.write(1000..1000 + last + 3);
+        assert_eq!(mirror.looks().await, (false, true), "{case}: the question");
+        for _ in 0..stands + 2 {
+            mirror.source("FLUSH BINARY LOGS;");
+        }
+        mirror.write(2000..2003);
+        let next = to + stands + 2;
+        mirror.source(&format!("PURGE BINARY LOGS TO 'mysql-bin.{next:06}';"));
+        for look in 0..3 {
+            let looked = mirror.looks().await;
+            if looked != (false, true) || mirror.mirrored("line") != before {
+                forgotten.push((case, look, looked));
+            }
+        }
+        // An operator says that it is the right one.
+        mirror.copy_everything_again().await;
+        assert_eq!(mirror.looks().await, (false, false), "{case}: answered");
+        mirror.assert_exact("line");
+    }
+    assert_eq!(forgotten, [], "nobody has answered");
+}
+
 /// What is kept of the log files with these numbers once a stream has opened
 /// them, as they say of themselves.
 fn heads_of(mirror: &Mirror, files: &[u32]) -> String {
