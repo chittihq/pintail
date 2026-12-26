@@ -297,6 +297,11 @@ impl Said {
         }
     }
 
+    /// The server, where it was asked for its `gtid_mode` and that is not `ON`.
+    pub(crate) fn without_names(&self) -> Option<&str> {
+        self.mode.as_ref().map(|_| self.name())
+    }
+
     fn name(&self) -> &str {
         self.server.called.as_deref().unwrap_or("unknown")
     }

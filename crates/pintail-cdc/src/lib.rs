@@ -5889,13 +5889,12 @@ async fn open_stream(
     guard::note(metadata, database_id, &known, &said, &answer)?;
     let source = guard::bound(connection.opts(), said.server.called.clone());
     *asked = Some(source.again());
+    // Whatever else it is waited for: what it writes in that mode has no name.
+    if let Some(server) = said.without_names() {
+        metadata.owe_for_server(database_id, server)?;
+    }
     match answer {
-        guard::Answer::Stands(wait) => {
-            if wait.mode.is_some() {
-                metadata.owe_for_server(database_id, &wait.server)?;
-            }
-            return Ok(None);
-        }
+        guard::Answer::Stands(_) => return Ok(None),
         guard::Answer::Passes { retained: true } => {}
         guard::Answer::Passes { retained: false } => {
             let reason = format!(

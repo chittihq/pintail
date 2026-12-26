@@ -1238,6 +1238,12 @@ impl Simulation {
         self.metadata
             .a_table_is_copied_from(DATABASE, SERVERS[self.led_to])
             .expect("what is owed");
+        let id = self.led_to;
+        if self.server().mode != ON {
+            self.metadata
+                .owe_for_server(DATABASE, SERVERS[id])
+                .expect("a debt");
+        }
         self.repairs += 1;
         for seen in self.seen.values_mut().filter(|_| !is_the_rest) {
             // Of the others nothing is said by those that this one lacks.
@@ -1255,6 +1261,9 @@ impl Simulation {
         let lost = lost.filter(|row| !self.seen.contains_key(&self.wrote[row]));
         self.excused.extend(lost);
         self.has_copied(table, &visible);
+        if self.server().mode != ON {
+            self.sees(id);
+        }
         if self.unfinished().is_empty() {
             self.to_come.clear();
             if is_the_rest {
@@ -1398,13 +1407,13 @@ impl Simulation {
             owned: Some(self.server().owned()),
             executed: self.server().committed(),
         };
-        if !applied.minus(&before.executed).is_empty() {
-            self.tell(|| "waits: the server lacks transactions".to_owned());
-            return Ok(false);
-        }
         if self.server().mode != ON {
             self.tell(|| "waits for gtid_mode".to_owned());
             self.owe()?;
+            return Ok(false);
+        }
+        if !applied.minus(&before.executed).is_empty() {
+            self.tell(|| "waits: the server lacks transactions".to_owned());
             return Ok(false);
         }
         self.tick()?;

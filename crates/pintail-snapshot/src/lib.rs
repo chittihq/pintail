@@ -2337,15 +2337,19 @@ async fn marks_of(
     let Some((server, mode)) = answered(said)? else {
         return Ok(marks);
     };
+    let unnamed = !mode.eq_ignore_ascii_case("ON");
     if metadata.snapshot_checkpoint(database_id)?.is_some() {
         // One of the tables, beside others that were copied before. Where it
         // has to wait for the lock nothing is read, and nothing is changed.
         if reads {
             metadata.a_table_is_copied_from(database_id, &server)?;
         }
+        // What it writes meanwhile is in that table, and not in the others.
+        if unnamed {
+            metadata.owe_for_server(database_id, &server)?;
+        }
         return Ok(marks);
     }
-    let unnamed = !mode.eq_ignore_ascii_case("ON");
     let owed = metadata.owed_while_copying(database_id, &server, unnamed)?;
     marks.push((SourceMark::UnnamedOn, owed));
     let ahead = match before {

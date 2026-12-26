@@ -5176,6 +5176,80 @@ async fn a_file_that_cannot_be_opened_is_no_other_history() {
     assert_eq!(said, []);
 }
 
+/// A server that lacks transactions is waited for, and says at each look that
+/// its mode is not `ON`. What it writes without a GTID then is owed for as well.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_server_that_is_behind_is_owed_for_its_mode_as_well() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("INSERT INTO line VALUES (1);");
+    mirror.cycle().await;
+    let other = second_server(&mirror, "(1)");
+    mirror.cycle().await;
+    // In both by one name, and in the other server later.
+    let last = "SET gtid_next = 'bbbbbbbb-0000-4000-8000-00000000000b:1'; \
+                INSERT INTO app.line VALUES (2); SET gtid_next = 'AUTOMATIC';";
+    mirror.source(last);
+    mirror.cycle().await;
+    assert_eq!(mirror.mirrored("line"), ["1", "2"]);
+    mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+    other
+        .query_batch(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+             INSERT INTO line VALUES (20);",
+        )
+        .expect("without a name");
+    assert_eq!(mirror.looks().await, (false, true), "it lacks one");
+    other
+        .query_batch(&format!(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON; \
+             FLUSH BINARY LOGS; {last}"
+        ))
+        .expect("the rest");
+    let looked = mirror.looks().await;
+    assert!(!looked.1);
+    assert_eq!(mirror.mirrored("line"), ["1", "2", "20"], "{looked:?}");
+}
+
+/// One table is copied from a server that is without `gtid_mode = ON`. What it
+/// writes then without a GTID is in that table, and is owed for in the others.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_table_copied_from_a_server_without_names_owes_for_the_others() {
+    let mut mirror = Mirror::of(
+        "CREATE TABLE line (id INT PRIMARY KEY); CREATE TABLE side (id INT PRIMARY KEY);",
+    )
+    .await;
+    mirror.source("SET sql_log_bin = 0; INSERT INTO line VALUES (1); INSERT INTO side VALUES (1);");
+    mirror.copy_everything_again().await;
+    let other = second_server(&mirror, "(1)");
+    other
+        .query_batch(
+            "SET sql_log_bin = 0; CREATE TABLE side (id INT PRIMARY KEY); \
+             INSERT INTO side VALUES (1);",
+        )
+        .expect("the other table");
+    mirror.cycle().await;
+    mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+    other
+        .query_batch(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+             INSERT INTO line VALUES (20); INSERT INTO side VALUES (20);",
+        )
+        .expect("without a name");
+    let now = mirror.probe().await;
+    mirror.recopy(&now, "side").await.expect("one table");
+    other
+        .query_batch(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON; FLUSH BINARY LOGS;",
+        )
+        .expect("the mode");
+    let looked = mirror.looks().await;
+    assert!(!looked.1);
+    assert_eq!(mirror.mirrored("line"), ["1", "20"], "{looked:?}");
+    assert_eq!(mirror.mirrored("side"), ["1", "20"]);
+}
+
 /// Another server with `rows` that has executed what the source has.
 fn second_server(mirror: &Mirror, rows: &str) -> MysqlContainer {
     let other = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
