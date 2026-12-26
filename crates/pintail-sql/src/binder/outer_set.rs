@@ -67,7 +67,7 @@
 use std::ops::ControlFlow;
 
 use pintail_catalog::{DatabaseId, TableId};
-use pintail_types::DataType;
+use pintail_types::{DataType, Value};
 use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName,
     OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
@@ -76,8 +76,8 @@ use sqlparser::ast::{
 
 use super::{Binder, BoundCte, and_all, bind_expr, split_and_conjuncts};
 use crate::bound::{
-    BoundColumn, BoundExpr, BoundExprKind, BoundLimit, BoundQuery, BoundTable, OuterSetKind,
-    OuterSetQuery, OuterSetRelation,
+    AggregateFunction, BinaryOp, BoundAggregate, BoundColumn, BoundExpr, BoundExprKind, BoundLimit,
+    BoundQuery, BoundTable, OuterSetKind, OuterSetQuery, OuterSetRelation, ScalarFunction,
 };
 
 /// Name of the ordinal column every virtual relation carries first.
@@ -93,16 +93,93 @@ enum Shape {
     Rows,
 }
 
-pub(super) const OUTER_BESIDE: &str = "it reads the outer row beside its aggregate";
+/// What an ungrouped aggregate query's select item is over no rows, as far
+/// as its form shows it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OverNothing {
+    Null,
+    /// One value for every outer row, and not NULL.
+    Known,
+    /// One answer for every outer row.
+    Same,
+    /// It may be another for each outer row.
+    Varies,
+}
 
-/// Whether an ungrouped aggregate query's row has an outer column of its
-/// own. The row over nothing is then another for each outer row, and the
-/// executor has one for all.
-pub(super) fn reads_outer_beside(bound: &BoundQuery) -> bool {
-    bound
-        .projection
-        .iter()
-        .any(|item| item.expr.any_column(&|column| column.outer))
+/// The executor has one row over nothing for all outer rows, so a form is
+/// right only where an outer column beside the aggregate does not show in
+/// it: `SUM(t.x) * o.rate` is NULL then, `COUNT(*) + o.id` is not.
+fn over_nothing(expr: &BoundExpr, aggregates: &[BoundAggregate]) -> OverNothing {
+    crate::planning::check();
+    let strict = |operands: &mut dyn Iterator<Item = &BoundExpr>| {
+        let mut all = OverNothing::Same;
+        for operand in operands {
+            match over_nothing(operand, aggregates) {
+                OverNothing::Null => return OverNothing::Null,
+                OverNothing::Varies => all = OverNothing::Varies,
+                OverNothing::Known | OverNothing::Same => {}
+            }
+        }
+        all
+    };
+    match &expr.kind {
+        BoundExprKind::Aggregate(index) => match aggregates.get(*index).map(|one| &one.function) {
+            Some(
+                AggregateFunction::Sum
+                | AggregateFunction::Average
+                | AggregateFunction::Minimum
+                | AggregateFunction::Maximum
+                | AggregateFunction::StdDev { .. }
+                | AggregateFunction::Variance { .. },
+            ) => OverNothing::Null,
+            Some(AggregateFunction::Count) => OverNothing::Known,
+            _ => OverNothing::Same,
+        },
+        BoundExprKind::Literal(Value::Null) => OverNothing::Null,
+        BoundExprKind::Literal(_) => OverNothing::Known,
+        BoundExprKind::Unary { expr, .. } => strict(&mut std::iter::once(&**expr)),
+        BoundExprKind::Binary {
+            op:
+                BinaryOp::Add
+                | BinaryOp::Subtract
+                | BinaryOp::Multiply
+                | BinaryOp::Divide
+                | BinaryOp::IntegerDivide
+                | BinaryOp::Modulo
+                | BinaryOp::Equal
+                | BinaryOp::NotEqual
+                | BinaryOp::Less
+                | BinaryOp::LessOrEqual
+                | BinaryOp::Greater
+                | BinaryOp::GreaterOrEqual,
+            left,
+            right,
+        } => strict(&mut [&**left, &**right].into_iter()),
+        BoundExprKind::Scalar {
+            function:
+                ScalarFunction::Cast(_)
+                | ScalarFunction::DeclaredCast { .. }
+                | ScalarFunction::Round { .. }
+                | ScalarFunction::Truncate { .. }
+                | ScalarFunction::Ceil { .. }
+                | ScalarFunction::Floor { .. }
+                | ScalarFunction::Abs { .. },
+            args,
+        } => strict(&mut args.iter()),
+        BoundExprKind::Scalar {
+            function: ScalarFunction::Coalesce,
+            args,
+        } => args.iter().map(|arg| over_nothing(arg, aggregates)).fold(
+            OverNothing::Null,
+            |before, next| match before {
+                OverNothing::Null => next,
+                OverNothing::Same if next == OverNothing::Varies => next,
+                _ => before,
+            },
+        ),
+        _ if expr.any_column(&|column| column.outer) => OverNothing::Varies,
+        _ => OverNothing::Same,
+    }
 }
 
 fn binds(expr: &Expr, scope: &[BoundTable]) -> bool {
@@ -286,8 +363,12 @@ impl Binder<'_> {
             if bound.limit.is_some() || query.order_by.is_some() || query.limit_clause.is_some() {
                 return Err("its aggregate is under ORDER BY or LIMIT");
             }
-            if reads_outer_beside(bound) {
-                return Err(OUTER_BESIDE);
+            if bound
+                .projection
+                .iter()
+                .any(|item| over_nothing(&item.expr, &bound.aggregates) == OverNothing::Varies)
+            {
+                return Err("it reads the outer row beside its aggregate");
             }
             Shape::Aggregate
         } else if bound.limit.is_none() && query.order_by.is_none() && query.limit_clause.is_none()

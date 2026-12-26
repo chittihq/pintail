@@ -715,6 +715,46 @@ fn an_outer_value_beside_an_aggregate_needs_no_row_of_the_group() {
     assert_eq!(answered, expected);
 }
 
+/// One that does not show over no rows leaves the subquery its form.
+#[test]
+fn an_outer_value_beside_an_aggregate_keeps_the_form_where_it_can() {
+    let fixture = fixture(220);
+    let permissive = pintail_sql::ParseMode::from_sql_mode("");
+    for (item, formed) in [
+        ("SUM(s.id) * p.id", true),
+        ("-ROUND(AVG(s.id) + p.id, 1)", true),
+        ("MAX(s.id) > p.id", true),
+        ("COALESCE(SUM(s.id) * p.id, 7)", true),
+        ("COALESCE(SUM(s.id), 7) * p.id", false),
+        ("COALESCE(MIN(s.id), p.id)", false),
+        ("COUNT(*) * p.id", false),
+        ("MAX(s.id) IS NULL AND p.id > 5", false),
+        ("CONCAT(COUNT(*), p.id)", false),
+    ] {
+        let of = |rows: &str| {
+            format!(
+                "SELECT p.id, (SELECT {item} FROM scans s WHERE s.parcel_id = p.id {rows}) AS v \
+                 FROM parcels p ORDER BY p.id"
+            )
+        };
+        let (answer, sets) = pintail_sql::with_parse_mode(permissive, || {
+            let (rows, _, sets) = run(&fixture, &of(""));
+            (rows, sets)
+        });
+        // A condition that draws has no form.
+        let (plain, none) = pintail_sql::with_parse_mode(permissive, || {
+            let (rows, _, sets) = run(&fixture, &of("AND RAND() >= 0"));
+            (rows, sets)
+        });
+        assert_eq!(answer, plain, "{item}");
+        assert_eq!((sets > 0, none), (formed, 0), "{item}");
+        assert!(
+            answer.iter().any(|row| row[0] == "220"),
+            "an outer row without a match is among them"
+        );
+    }
+}
+
 /// `COUNT(*)` over no rows is a row, so an EXISTS of it holds for every pair
 /// of an outer join.
 #[test]
