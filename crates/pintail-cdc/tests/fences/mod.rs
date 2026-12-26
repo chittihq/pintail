@@ -5603,6 +5603,38 @@ async fn a_file_that_cannot_be_opened_is_no_other_history() {
     assert_eq!(said, []);
 }
 
+/// The address leads once to a server that has nothing to do with the source,
+/// and has no GTIDs. What that one writes is missing nowhere: an ordinary
+/// failover later costs no copy for it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn an_unrelated_server_is_not_owed_for() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    let other = second_server(&mirror, "(1)");
+    mirror.source("SET sql_log_bin = 0; INSERT INTO line VALUES (1);");
+    mirror.copy_everything_again().await;
+    mirror.cycle().await;
+    let unrelated = source_by_offset("mysql:8.4");
+    unrelated
+        .query_batch(
+            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; \
+             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+               ON *.* TO 'pintail'@'%'; CREATE TABLE line (id INT PRIMARY KEY);",
+        )
+        .expect("the unrelated one");
+    let here = mirror.pool.clone();
+    mirror.pool = super::source_pool(Opts::from_url(&unrelated.dsn()).expect("DSN"));
+    assert_eq!(mirror.looks().await, (false, true), "the unrelated one");
+    mirror.pool = here;
+    assert_eq!(mirror.looks().await, (false, false), "the source again");
+    mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+    other
+        .query_batch("INSERT INTO line VALUES (2);")
+        .expect("a row");
+    assert_eq!(mirror.looks().await, (false, false), "a failover");
+    assert_eq!(mirror.mirrored("line"), ["1", "2"]);
+}
+
 /// A server that lacks transactions is waited for, and says at each look that
 /// its mode is not `ON`. What it writes without a GTID then is owed for as well.
 #[tokio::test(flavor = "multi_thread")]

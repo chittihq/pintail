@@ -5921,7 +5921,11 @@ async fn open_stream(
     let source = guard::bound(connection.opts(), said.server.called.clone());
     *asked = Some(source.again());
     // Whatever else it is waited for: what it writes in that mode has no name.
-    if let Some(server) = said.without_names() {
+    // That of a server that has nothing to do with this mirror is missing
+    // nowhere.
+    let unrelated = matches!(&answer, guard::Answer::Stands(wait)
+        if !wait.by_log && matches!(wait.doubt, Some(Doubt::AnotherServer(_))));
+    if let Some(server) = said.without_names().filter(|_| !unrelated) {
         metadata.owe_for_server(database_id, server)?;
     }
     match answer {
