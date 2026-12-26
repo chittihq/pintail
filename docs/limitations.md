@@ -1030,6 +1030,15 @@ stays readable as a list of things to fix.
   is read by GTIDs and for one that is read by file and offset, and whichever
   server answers in between. A file that is not dated, or that the mirror had
   not read before, takes nothing back by file and offset.
+  While the question is open, each look asks for the older files that were read
+  there from their first byte. Behind a proxy that goes on taking what nobody
+  reads, that can keep such a file from being purged for up to a minute.
+- The question also comes, with nothing lost, where a log was started over and
+  has come to a file of the same number as one that was read, begun by the
+  server's clock within the same second, while another of its files differs.
+- Where the source cannot open the last file of its log, nothing is read and
+  nothing is copied until it can, or until it begins another file. The error is
+  in the status of the database.
 - A copy of everything that a restart of Pintail cut short begins anew with the
   server of that name, without a look at its log. If the source was reset
   between the two, and has kept its name, it is copied without a question.
