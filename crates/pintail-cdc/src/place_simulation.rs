@@ -1,22 +1,26 @@
-//! Transactions without a GTID against a reference model of two servers.
+//! Transactions without a GTID against a reference model of three servers.
 //!
 //! A seeded generator plays the servers and their operator: writes with and
 //! without a name, the steps of `gtid_mode`, new log files, purges, logs that
 //! are started over at any number or under another name, a log that lost its
-//! end, a server that is reset and gives its numbers out again, a switch to the other server and back, and an address where the two
+//! end, a server that is reset and gives its numbers out again, a clock that is
+//! set back, a switch to another server, and an address where all of them
 //! answer in turn. The mirror looks at the one it is led to as a cycle does,
 //! over the real control plane, the real record of the place and the real
-//! decisions about it; the server's side of a dump is the model's. A look is
-//! ended by a crash or a lost connection between any two of its steps. Several
-//! files can begin within one second.
+//! decisions about it; the server's side of a dump, and what it answers, is the
+//! model's. It copies two tables one after the other, with the global read lock
+//! or without, and repairs one of them from whoever answers. A look is ended by
+//! a crash or a lost connection between any two of its steps. Several files can
+//! begin within one second.
 //!
 //! What has to hold, by what the servers have and not by what the mirror
 //! believes: one that says it is caught up has every row of the server it
-//! reads, but for those that nothing could tell it of; and every copy has a
-//! reason that is a fact, and that an earlier copy has not dealt with; and
-//! nothing is taken from a server with another history before an operator was
-//! asked. What cannot be told is said in two places, [`Simulation::untold`] and
-//! [`Simulation::shows_another_log`].
+//! reads, but for those that nothing could tell it of; every copy has a reason
+//! that an earlier one from the same server has not dealt with; nothing is
+//! taken from a server with another history, or stored of it, before an
+//! operator was asked; and nobody is asked about a server that is what it was.
+//! What cannot be told is said in two places, by facts and row by row:
+//! [`Simulation::untold`] and [`Simulation::shows_its_history`].
 //!
 //! `PINTAIL_PLACE_SIM_SEEDS`, `PINTAIL_PLACE_SIM_SEED_BASE` and
 //! `PINTAIL_PLACE_SIM_STEPS` widen a run; `PINTAIL_PLACE_SIM_SEED` replays one
@@ -24,38 +28,48 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pintail_meta::{FileBegun, LogPlace, MetaStore, SnapshotCheckpointRecord, SourceMark};
+use pintail_meta::{LogPlace, MetaStore, SnapshotCheckpointRecord, SourceMark};
 use pintail_probe::SourceFlavor;
 
 use crate::{
-    ApplyBatch, DurablePoint, StreamPosition, checkpoint_settings, follow_the_log,
+    ApplyBatch, CdcError, DurablePoint, StreamPosition, Until, checkpoint_settings, follow_the_log,
     gtid::MysqlGtidSet,
-    guard,
+    guard::{self, Known, Opened, Tells},
     lineage::{self, LogHead},
     pay_what_is_owed,
-    place::{Copy, Look, Stand, Step},
+    place::{self, Before, Open, Stand},
 };
 
 const DATABASE: &str = "db";
 const NOW: &str = "2026-12-25T00:00:00Z";
-const SERVERS: [&str; 2] = [
+const SERVERS: [&str; 3] = [
     "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
     "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    "cccccccc-cccc-cccc-cccc-cccccccccccc",
 ];
+const TABLES: [&str; 2] = ["even", "odd"];
 /// The first offset after what every file begins with.
 const HEAD: u64 = 198;
 const MODES: [&str; 4] = ["OFF", "OFF_PERMISSIVE", "ON_PERMISSIVE", "ON"];
 const ON: usize = 3;
 
-type Names = BTreeSet<(usize, u64)>;
+type Name = (usize, u64);
+type Names = BTreeSet<Name>;
+
+const fn sid(server: usize) -> [u8; 16] {
+    [[0xaa; 16], [0xbb; 16], [0xcc; 16]][server]
+}
 
 fn set(names: &Names) -> MysqlGtidSet {
     let mut set = MysqlGtidSet::default();
     for (server, number) in names {
-        let sid = [[0xaa; 16], [0xbb; 16]][*server];
-        set.add_event(sid, None, *number).expect("a name");
+        set.add_event(sid(*server), None, *number).expect("a name");
     }
     set
+}
+
+const fn table_of(row: u32) -> usize {
+    (row % 2) as usize
 }
 
 struct Rng(u64);
@@ -71,11 +85,15 @@ impl Rng {
     fn chance(&mut self, percent: u64) -> bool {
         self.below(100) < percent
     }
+
+    fn index(&mut self, bound: usize) -> usize {
+        usize::try_from(self.below(bound as u64)).expect("small")
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Event {
-    name: Option<(usize, u64)>,
+    name: Option<Name>,
     row: u32,
     end: u64,
 }
@@ -106,6 +124,7 @@ impl File {
     }
 }
 
+#[derive(Clone)]
 struct Server {
     id: usize,
     mode: usize,
@@ -115,17 +134,28 @@ struct Server {
     executed: Names,
     /// Those of them that are in no file any more, as the server says.
     purged: Names,
+    /// The transaction that is in the log, and whose commit has yet to end.
+    in_flight: Option<(Name, u32)>,
     /// Which history it is: a server can be reset, and number its transactions
     /// from the first one on again.
     history: u32,
     rows: BTreeSet<u32>,
-    /// The rows of transactions without a name that its log had.
+    /// The rows by the names of their transactions.
+    named: BTreeMap<Name, u32>,
+    /// The rows of transactions without a name that its log had, and those of
+    /// them that it lost from there in a crash and kept.
     nameless: BTreeSet<u32>,
+    forgotten: BTreeSet<u32>,
+    /// The rows from before it was reset, whose transactions have no name now.
+    outlived: BTreeSet<u32>,
     next: u64,
+    /// Whether the account may ask where the log ends.
+    rights: bool,
 }
 
 impl Server {
-    fn log(&mut self, name: Option<(usize, u64)>, row: u32, length: u64) {
+    fn log(&mut self, name: Option<Name>, row: u32, length: u64) {
+        self.in_flight = None;
         let file = self.files.last_mut().expect("a file");
         let end = file.end() + length;
         file.events.push(Event { name, row, end });
@@ -133,6 +163,7 @@ impl Server {
         if let Some(name) = name {
             self.logged.insert(name);
             self.executed.insert(name);
+            self.named.insert(name, row);
         } else {
             self.nameless.insert(row);
         }
@@ -145,6 +176,83 @@ impl Server {
     fn file(&self, name: &str) -> Option<&File> {
         self.files.iter().find(|file| file.name() == name)
     }
+
+    /// What it says it has executed, and what a transaction there reads.
+    fn committed(&self) -> MysqlGtidSet {
+        let mut names = self.executed.clone();
+        if let Some((name, _)) = self.in_flight {
+            names.remove(&name);
+        }
+        set(&names)
+    }
+
+    fn visible(&self) -> BTreeSet<u32> {
+        let mut rows = self.rows.clone();
+        if let Some((_, row)) = self.in_flight {
+            rows.remove(&row);
+        }
+        rows
+    }
+
+    fn owned(&self) -> MysqlGtidSet {
+        set(&self.in_flight.iter().map(|(name, _)| *name).collect())
+    }
+
+    /// How a file says that it began.
+    fn head_of(&self, file: &File) -> LogHead {
+        LogHead {
+            file: file.name(),
+            begun: file.begun,
+            server: self.number(),
+            sent_by: Some(SERVERS[self.id].to_owned()),
+        }
+    }
+
+    fn number(&self) -> u32 {
+        u32::try_from(self.id).expect("small")
+    }
+
+    /// What it answers to one who asks for its log there.
+    fn opened(&self, file: &str, position: u64) -> Opened {
+        let Some(there) = self.file(file) else {
+            return Opened {
+                head: None,
+                refused: Some("Could not find first log file name in the index".to_owned()),
+            };
+        };
+        let refused = (!there.can_be_read_from(position))
+            .then(|| "requested to start replication from position > file size".to_owned());
+        Opened {
+            head: refused.is_none().then(|| self.head_of(there)),
+            refused,
+        }
+    }
+}
+
+#[allow(clippy::unused_async_trait_impl)] // the model answers at once
+impl Tells for Server {
+    async fn opens(&mut self, file: &str, position: u64) -> Result<Opened, CdcError> {
+        Ok(self.opened(file, position))
+    }
+
+    async fn files(&mut self) -> Result<Vec<(String, u64)>, CdcError> {
+        let files = self.files.iter().filter(|_| self.rights);
+        Ok(files.map(|file| (file.name(), file.end())).collect())
+    }
+
+    async fn purged(&mut self) -> Result<MysqlGtidSet, CdcError> {
+        Ok(set(&self.purged))
+    }
+
+    async fn executed(&mut self) -> Result<MysqlGtidSet, CdcError> {
+        Ok(self.committed())
+    }
+
+    async fn received(&mut self) -> Result<MysqlGtidSet, CdcError> {
+        Ok(MysqlGtidSet::default())
+    }
+
+    async fn pause(&mut self) {}
 }
 
 /// What ended a look at the server before its end.
@@ -156,23 +264,36 @@ enum Ended {
 
 /// A server that was seen without `gtid_mode = ON`, or refused to send a
 /// transaction that has no name.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Seen {
-    /// Since the last copy.
-    Since,
-    /// Everything was copied from the other one after that.
-    BeforeACopy,
+#[derive(Clone, Debug, Default)]
+struct Seen {
+    /// The servers that each of the tables was copied from since.
+    copied: [BTreeSet<usize>; 2],
+    /// It was seen so again since it was itself one of them.
+    again: bool,
 }
 
-/// How a file of the server `id` says that it began.
-fn head_of(id: usize, file: &File) -> LogHead {
-    LogHead {
-        file: file.name(),
-        begun: file.begun,
-        server: u32::try_from(id).expect("small"),
-        sent_by: Some(SERVERS[id].to_owned()),
+/// A copy of everything: from which server, whether it was made for nothing but
+/// what was owed, and whether that server was without `gtid_mode = ON`.
+type Made = (usize, bool, bool);
+
+impl Seen {
+    /// Whether a table lacks, for all that is known, what `of` wrote so, where
+    /// the server `at` has it.
+    fn counts(&self, of: usize, at: usize) -> bool {
+        let tables = || self.copied.iter();
+        let from_it = tables().all(|from| from.contains(&of) || from.contains(&at) && at != of);
+        if at == of {
+            self.again || !from_it
+        } else if self.again {
+            !tables().all(|from| from.contains(&at))
+        } else {
+            !from_it
+        }
     }
 }
+
+/// What the servers did that a copy can follow from, and the repairs.
+type News = (u32, u32, u32);
 
 #[allow(clippy::struct_excessive_bools)] // independent facts of one run
 struct Simulation {
@@ -181,42 +302,52 @@ struct Simulation {
     step: usize,
     rng: Rng,
     clock: u32,
-    /// How often a second passes before the next file is begun.
+    /// How often a second passes before the next file is begun, and how often
+    /// the clock was set back by then.
     passes: u64,
+    back: u64,
     /// How many files there were.
     files: u32,
     row: u32,
-    servers: [Server; 2],
+    /// The servers that wrote the rows.
+    wrote: BTreeMap<u32, usize>,
+    servers: [Server; 3],
     /// The one the connection leads to.
     led_to: usize,
-    /// Whether the account may ask where the log ends.
-    rights: bool,
     directory: tempfile::TempDir,
     metadata: MetaStore,
-    /// The rows here, and whether a copy of everything was begun and not
-    /// ended: the stores keep both.
+    runtime: tokio::runtime::Runtime,
     rows: BTreeSet<u32>,
-    copying: bool,
     /// How many steps are left before the look ends that way.
     fuse: Option<(u64, bool)>,
     /// Which file each place that was recorded is in: a place says only what a
     /// server says of it.
-    places: BTreeMap<String, u32>,
+    places: BTreeMap<(String, String, u64, (u32, u32)), u32>,
     /// The server whose log a copy or a stream came to a place in last.
     stands_on: Option<usize>,
     seen: BTreeMap<usize, Seen>,
     /// The rows whose transactions were refused, each of which is copied once.
     refused: BTreeSet<(usize, u32)>,
+    refusing: Option<(usize, u32)>,
     /// How many histories there were, and which one the rows here are of.
     histories: u32,
     taken: u32,
+    /// Which one each server had when its log was read last. `None` where files
+    /// of two are known by now: it can come out later.
+    read_of: [Option<u32>; 3],
     /// The server that an operator was asked about.
     asked: Option<usize>,
     /// Rows that nothing can tell the mirror of.
     excused: BTreeSet<u32>,
+    news: [u32; 3],
+    observations: u32,
+    repairs: u32,
+    /// What there was when everything was copied from a server.
+    dealt_with: BTreeMap<usize, News>,
+    made: Option<Made>,
     copies: usize,
-    /// How often the file a stream began in told enough of the place.
-    spared: usize,
+    questions: usize,
+    unseen: usize,
 }
 
 impl Simulation {
@@ -227,52 +358,72 @@ impl Simulation {
         metadata
             .upsert_database(DATABASE, "app", b"unused", NOW)
             .expect("a database");
-        metadata
-            .upsert_snapshot_table(DATABASE, "t", None, None)
-            .expect("a table");
-        let passes = [100, 60, 15][usize::try_from(rng.below(3)).expect("small")];
-        let numbers = [1, if rng.chance(50) { 1 } else { 4 }];
-        let servers = [0, 1].map(|id| Server {
+        for table in TABLES {
+            metadata
+                .upsert_snapshot_table(DATABASE, table, None, None)
+                .expect("a table");
+        }
+        let passes = [100, 60, 15][rng.index(3)];
+        let back = [0, 0, 10, 30][rng.index(4)];
+        let servers = [0, 1, 2].map(|id| Server {
             id,
             mode: ON,
             files: Vec::new(),
             logged: Names::new(),
             executed: Names::new(),
             purged: Names::new(),
+            in_flight: None,
             history: 0,
             rows: BTreeSet::new(),
+            named: BTreeMap::new(),
             nameless: BTreeSet::new(),
+            forgotten: BTreeSet::new(),
+            outlived: BTreeSet::new(),
             next: 1,
+            rights: true,
         });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let numbers = [1, if rng.chance(50) { 1 } else { 4 }, 2];
         let mut simulation = Self {
             seed,
             told,
             step: 0,
             rng,
-            clock: 1,
+            clock: 100,
             passes,
+            back,
             files: 0,
             row: 0,
+            wrote: BTreeMap::new(),
             servers,
             led_to: 0,
-            rights: true,
             directory,
             metadata,
+            runtime,
             rows: BTreeSet::new(),
-            copying: true,
             fuse: None,
             places: BTreeMap::new(),
             stands_on: None,
             seen: BTreeMap::new(),
             refused: BTreeSet::new(),
+            refusing: None,
             histories: 0,
             taken: 0,
+            read_of: [Some(0); 3],
             asked: None,
             excused: BTreeSet::new(),
+            news: [0; 3],
+            observations: 0,
+            repairs: 0,
+            dealt_with: BTreeMap::new(),
+            made: None,
             copies: 0,
-            spared: 0,
+            questions: 0,
+            unseen: 0,
         };
-        for id in [1, 0] {
+        for id in [2, 1, 0] {
             simulation.begin_file(id, "bin", numbers[id]);
         }
         simulation
@@ -291,11 +442,22 @@ impl Simulation {
         );
     }
 
-    /// Any number of steps can fall into one second.
+    fn server(&self) -> &Server {
+        &self.servers[self.led_to]
+    }
+
+    /// Any number of steps can fall into one second, and the clock can be set
+    /// back.
     fn begin_file(&mut self, id: usize, base: &'static str, number: u32) {
         self.clock += u32::from(self.rng.chance(self.passes));
+        if self.rng.chance(self.back) {
+            let seconds = 1 + self.rng.below(5);
+            self.clock -= u32::try_from(seconds).expect("small").min(self.clock - 1);
+        }
         self.files += 1;
         let server = &mut self.servers[id];
+        // Every commit in the last one ends first.
+        server.in_flight = None;
         server.files.push(File {
             base,
             number,
@@ -304,8 +466,8 @@ impl Simulation {
             before: server.logged.clone(),
             events: Vec::new(),
         });
-        let name = server.last().name();
-        self.tell(|| format!("{name} on {id}"));
+        let (name, clock) = (server.last().name(), self.clock);
+        self.tell(|| format!("{name} on {id} at {clock}"));
     }
 
     fn length(&mut self) -> u64 {
@@ -326,11 +488,13 @@ impl Simulation {
         let name = named.then_some((server.id, server.next));
         server.next += u64::from(named);
         server.log(name, row, length);
+        self.news[self.led_to] += u32::from(!named);
+        self.wrote.insert(row, self.led_to);
         self.tell(|| format!("row {row} on {} as {name:?}", self.led_to));
     }
 
     fn next_file(&mut self) {
-        let last = self.servers[self.led_to].last();
+        let last = self.server().last();
         let (base, number) = (last.base, last.number + 1);
         self.begin_file(self.led_to, base, number);
     }
@@ -346,86 +510,129 @@ impl Simulation {
             return;
         }
         server.mode = to;
+        self.news[self.led_to] += 1;
         self.tell(|| format!("gtid_mode = {} on {}", MODES[to], self.led_to));
         self.next_file();
     }
 
     fn purge(&mut self) {
         self.next_file();
+        let last = self.server().files.len() - 1;
+        let kept = 1 + self.rng.index(last + 1).min(last);
+        let gone = if self.rng.chance(50) {
+            last
+        } else {
+            last + 1 - kept
+        };
         let server = &mut self.servers[self.led_to];
-        let last = server.files.len() - 1;
-        let gone = server.files.drain(..last).flat_map(|file| file.events);
-        server.purged.extend(gone.filter_map(|event| event.name));
-        self.tell(|| "all but the last file purged".to_owned());
+        let events = server.files.drain(..gone).flat_map(|file| file.events);
+        server.purged.extend(events.filter_map(|event| event.name));
+        self.news[self.led_to] += 1;
+        self.tell(|| format!("{gone} files purged"));
     }
 
-    /// The log is started over, at any number or under another name.
-    fn start_over(&mut self, id: usize) {
+    /// Where a log that is started over begins. The number this mirror stands
+    /// at matters most.
+    fn anew(&mut self, id: usize) -> (&'static str, u32) {
         let last = self.servers[id].last();
         let (base, number) = (last.base, last.number);
-        // The one this mirror stands in matters most.
         let place = self.metadata.log_place(DATABASE).expect("the place");
         let stands = place.and_then(|place| place.file.rsplit_once('.')?.1.parse().ok());
-        let (base, number) = match self.rng.below(5) {
+        match self.rng.below(6) {
             0 => (base, number),
             1 => (base, stands.unwrap_or(number)),
             2 => (base, 1),
             3 => (base, number + 5),
+            4 => (base, stands.unwrap_or(number) + 1),
             _ => (if base == "bin" { "log" } else { "bin" }, 1),
-        };
+        }
+    }
+
+    /// The log is started over, at any number or under another name, and the
+    /// server told of the history it had.
+    fn start_over(&mut self, id: usize) {
+        let (base, number) = self.anew(id);
         self.tell(|| format!("the log of {id} is started over"));
         let server = &mut self.servers[id];
+        server.in_flight = None;
         server.files.clear();
         server.logged.clear();
+        server.forgotten.clear();
         server.purged = server.executed.clone();
+        self.news[id] += 1;
         self.begin_file(id, base, number);
     }
 
-    /// The server is reset and its history not put back: it goes on writing,
-    /// and gives each number out again, up to those the mirror has and past.
+    /// The server is reset and its history not put back, or only what it had
+    /// from others: it goes on writing, and gives each number out again, up to
+    /// those the mirror has and past.
     fn reset(&mut self) {
         let id = self.led_to;
-        let server = &mut self.servers[id];
-        if server.mode != ON || server.executed.iter().any(|(whose, _)| *whose != id) {
+        if self.server().mode != ON {
             return;
         }
-        let base = server.last().base;
+        let (base, number) = self.anew(id);
+        let server = &mut self.servers[id];
         let last = std::mem::replace(&mut server.next, 1);
+        let mut others = std::mem::take(&mut server.executed);
+        others.retain(|(whose, _)| *whose != id);
+        if self.rng.chance(50) {
+            // One more than came here.
+            let next = others.last().map(|(whose, number)| (*whose, number + 1));
+            others.extend(next);
+        }
+        server.in_flight = None;
         server.files.clear();
         server.logged.clear();
-        server.executed.clear();
-        server.purged.clear();
+        server.forgotten.clear();
+        server.named.retain(|name, _| others.contains(name));
+        server.outlived.clone_from(&server.rows);
+        for row in server.named.values() {
+            server.outlived.remove(row);
+        }
+        server.purged = others.clone();
+        server.executed = others;
         self.histories += 1;
         server.history = self.histories;
+        self.news[id] += 1;
         self.tell(|| format!("{id} is reset"));
-        self.begin_file(id, base, 1);
-        for _ in 0..last + self.rng.below(3) {
+        self.begin_file(id, base, number);
+        for _ in 0..last + self.rng.below(4) {
             if self.rng.chance(40) {
                 self.next_file();
             }
             self.write(true);
         }
+        if self.rng.chance(50) {
+            self.purge();
+        }
     }
 
     /// The server crashes, and what it wrote last without a name is not in its
-    /// log any more, nor in its tables.
+    /// log any more. Where the log is not synchronized its tables keep it.
     fn lose_the_end(&mut self) {
+        let kept = self.rng.chance(50);
         let server = &mut self.servers[self.led_to];
         let events = &mut server.files.last_mut().expect("a file").events;
         while let Some(event) = events.pop_if(|event| event.name.is_none()) {
-            server.rows.remove(&event.row);
-            server.nameless.remove(&event.row);
+            if kept {
+                server.forgotten.insert(event.row);
+            } else {
+                server.rows.remove(&event.row);
+                server.nameless.remove(&event.row);
+            }
         }
+        self.news[self.led_to] += 1;
         self.tell(|| "the end of the log is lost".to_owned());
         self.next_file();
     }
 
-    /// The other server gets what this one has. By their names, or, where it
+    /// Another server gets what this one has. By their names, or, where it
     /// takes such too, all transactions.
-    fn replicate(&mut self) {
+    fn replicate(&mut self, to: usize) {
         let from = self.led_to;
-        let to = 1 - from;
         let same = self.servers[from].history == self.servers[to].history;
+        self.servers[from].in_flight = None;
         let files = self.servers[from].files.iter().filter(|_| same);
         let events = files.flat_map(|file| &file.events).cloned();
         for event in events.collect::<Vec<_>>() {
@@ -438,56 +645,89 @@ impl Simulation {
             }
             let length = self.length();
             self.servers[to].log(event.name, event.row, length);
+            self.news[to] += u32::from(event.name.is_none());
         }
-        let (names, rows) = (&self.servers[from].executed, &self.servers[from].rows);
-        if same && names.is_subset(&self.servers[to].executed) {
+        if same
+            && self.servers[from]
+                .executed
+                .is_subset(&self.servers[to].executed)
+        {
             return;
         }
         // What it needs was purged, or was reset: it is set up from a backup.
-        let (names, rows) = (names.clone(), rows.clone());
-        let nameless = self.servers[from].nameless.clone();
-        let history = self.servers[from].history;
+        let from = self.servers[from].clone();
         self.start_over(to);
         let to = &mut self.servers[to];
         if !same {
             to.executed.clear();
             to.rows.clear();
+            to.named.clear();
             to.nameless.clear();
-            to.history = history;
+            to.outlived.clear();
+            to.history = from.history;
+            to.next = 1;
         }
-        to.executed.extend(names);
-        to.rows.extend(rows);
-        to.nameless.extend(nameless);
+        to.executed.extend(from.executed);
+        to.rows.extend(from.rows);
+        to.named.extend(from.named);
+        to.nameless.extend(from.nameless);
+        to.outlived.extend(from.outlived);
         to.purged = to.executed.clone();
+        let own = to.executed.iter().filter(|(whose, _)| *whose == to.id);
+        to.next = own
+            .map(|(_, number)| number + 1)
+            .max()
+            .unwrap_or(1)
+            .max(to.next);
     }
 
     fn switch(&mut self) {
-        self.replicate();
-        self.led_to = 1 - self.led_to;
-        self.tell(|| format!("led to {}", self.led_to));
+        let to = (self.led_to + 1 + self.rng.index(2)) % 3;
+        self.replicate(to);
+        self.led_to = to;
+        self.tell(|| format!("led to {to}"));
     }
 
-    /// Both servers answer at the address, in turn, and nobody writes. Each
-    /// can have something the other one lacks, and more is not to be copied.
+    /// Several servers answer at the address, in turn, and nobody writes. Each
+    /// can have something the others lack, and more is not to be copied.
     fn answer_in_turn(&mut self) {
-        self.replicate();
+        let first = self.led_to;
+        let turn = if self.rng.chance(50) { 2 } else { 3 };
+        for next in 1..turn {
+            self.replicate((first + next) % 3);
+        }
+        for next in 1..turn {
+            // What the last ones brought is with the first ones too.
+            self.led_to = (first + next) % 3;
+            for other in 0..turn {
+                let other = (first + other) % 3;
+                if other != self.led_to {
+                    self.replicate(other);
+                }
+            }
+        }
         let before = self.copies;
-        for _ in 0..8 {
-            self.led_to = 1 - self.led_to;
+        for next in 0..4 * turn {
+            self.led_to = (first + next) % 3;
+            if next % 3 >= turn {
+                continue;
+            }
             self.tell(|| format!("{} answers", self.led_to));
             self.ends_well();
         }
-        if self.copies > before + 3 {
+        // One of each, and one more of a refusal or a copy without a place.
+        if self.copies > before + 2 * turn {
             self.fail("copied again and again");
         }
     }
 
     /// The marks an earlier release does not know are not there after it.
     fn as_an_earlier_release_leaves_it(&mut self) {
-        self.metadata
-            .set_source_mark(SourceMark::Place, DATABASE, None)
-            .expect("no place");
+        for mark in [SourceMark::Place, SourceMark::UnnamedOn] {
+            self.mark(mark, None);
+        }
         self.stands_on = None;
+        self.seen.clear();
         self.tell(|| "the place was not recorded".to_owned());
     }
 
@@ -497,49 +737,161 @@ impl Simulation {
         place.filter(|place| place.server == SERVERS[self.led_to])
     }
 
-    /// Whether the log still has the file of `place`, from there on.
+    fn is_at(&mut self, place: &LogPlace, is: u32) {
+        self.places.insert(
+            (
+                place.server.clone(),
+                place.file.clone(),
+                place.position,
+                place.begun,
+            ),
+            is,
+        );
+    }
+
+    /// Whether the log still has the file of `place`.
     fn has(&self, place: &LogPlace) -> bool {
-        let is = self.places.get(&place.encoded());
-        let file = self.servers[self.led_to].file(&place.file);
-        file.is_some_and(|file| Some(&file.is) == is && file.can_be_read_from(place.position))
+        let key = (
+            place.server.clone(),
+            place.file.clone(),
+            place.position,
+            place.begun,
+        );
+        let is = self.places.get(&key);
+        let file = self.server().file(&place.file);
+        file.is_some_and(|file| Some(&file.is) == is)
+    }
+
+    fn whole(&self, table: usize) -> bool {
+        let tables = self.metadata.tables(DATABASE).expect("the tables");
+        let mut tables = tables.iter();
+        tables.any(|row| row.name == TABLES[table] && row.copy_complete)
+    }
+
+    fn unfinished(&self) -> Vec<usize> {
+        (0..TABLES.len())
+            .filter(|table| !self.whole(*table))
+            .collect()
     }
 
     /// The rows without a name that are at the server that answers and not
-    /// here, where nothing can tell of them.
-    fn untold(&self, file: &str) -> Vec<u32> {
-        let server = &self.servers[self.led_to];
+    /// here, where nothing can tell of them, by a stream that reads `file` from
+    /// `from` on.
+    fn untold(&self, first: usize, from: u64) -> Vec<u32> {
+        let server = self.server();
         let nothing_tells = if let Some(place) = self.placed() {
             // Another file has the name, and was begun within the same second,
             // and can be read from the offset on.
             !self.has(&place)
                 && server.file(&place.file).is_some_and(|file| {
                     file.can_be_read_from(place.position)
-                        && match place.begun.expect("it is dated") {
-                            FileBegun::At(time, _) => time == file.begun,
-                            FileBegun::Until(time) => file.begun <= time,
-                        }
+                        && place.begun == (file.begun, server.number())
                 })
         } else {
             // It has no place in this log, by a switch, an earlier release or
-            // a copy that could not ask for one, and saw nobody without the
-            // mode. Where the file was read before, that is read again, but
-            // for the one place there is being in the other server's log.
-            let elsewhere = self.metadata.log_place(DATABASE).expect("the place");
-            let begun = lineage::beginning_in(&self.metadata, DATABASE, SERVERS[server.id], file)
-                .expect("the heads")
-                .map(|head| head.begun)
-                .filter(|_| elsewhere.is_none());
-            let there = server.file(file).map(|file| file.begun);
-            self.stands_on != Some(server.id)
-                && !self.has_to_copy_without_a_place()
-                && (begun.is_none() || begun != there)
+            // a copy that could not ask for one, and what was seen without the
+            // mode is settled here.
+            self.stands_on != Some(server.id) && !self.is_owed_here()
         };
+        let read = server.files.iter().enumerate().skip(first);
+        let read = read.flat_map(|(index, file)| {
+            let events = file.events.iter();
+            events.filter(move |event| index > first || event.end > from)
+        });
+        let read = read.map(|event| event.row).collect::<BTreeSet<_>>();
         let unseen = server.nameless.difference(&self.rows);
-        unseen.copied().filter(|_| nothing_tells).collect()
+        unseen
+            .copied()
+            .filter(|row| !read.contains(row))
+            .filter(|row| nothing_tells || server.forgotten.contains(row))
+            .collect()
     }
 
-    fn has_to_copy_without_a_place(&self) -> bool {
-        self.seen.contains_key(&self.led_to) || self.seen.values().any(|seen| *seen == Seen::Since)
+    fn is_owed_here(&self) -> bool {
+        if let Some((from, _, unnamed)) = self.made
+            && from == self.led_to
+            && self.is_cut_short()
+        {
+            // The rest comes from here as well.
+            return unnamed || self.seen.get(&from).is_some_and(|seen| seen.again);
+        }
+        let mut seen = self.seen.iter();
+        seen.any(|(of, seen)| seen.counts(*of, self.led_to))
+    }
+
+    fn applied(&self) -> MysqlGtidSet {
+        let record = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
+        let applied = record.expect("a position").gtid_set.expect("by name");
+        MysqlGtidSet::parse(&applied).expect("names")
+    }
+
+    /// Whether the log, and what is counted as purged, show that the server has
+    /// another history than it had. `past` is whether it matters that it has
+    /// purged more of its own than was read here.
+    ///
+    /// They do not where the mirror has no place in that log and has read no
+    /// file of it, where the file of the name can be the same by what it says,
+    /// or where only later files are there and all that was read counts as
+    /// purged. Nor is a log another history that has the old one purged.
+    fn shows_its_history(&self, past: bool) -> bool {
+        let server = self.server();
+        let applied = self.applied();
+        let place = self.placed();
+        let heads = lineage::heads_read(&self.metadata, DATABASE).expect("the heads");
+        let name = SERVERS[server.id];
+        let head = heads
+            .iter()
+            .rfind(|head| head.sent_by.as_deref() == Some(name));
+        let (file, position, begun) = match (&place, head) {
+            (Some(place), _) => (place.file.clone(), place.position, place.begun.0),
+            (None, Some(head)) => (head.file.clone(), 4, head.begun),
+            (None, None) => return false,
+        };
+        let (base, number) = file.rsplit_once('.').expect("a number");
+        let number = number.parse::<u32>().expect("a number");
+        let certain = match server.file(&file) {
+            Some(there) if there.begun != begun => true,
+            Some(there) => {
+                if there.can_be_read_from(position) || there.is != server.last().is {
+                    return false;
+                }
+                true
+            }
+            None => {
+                let mut files = server.files.iter();
+                server.rights && files.any(|file| file.base != base || file.number < number)
+            }
+        };
+        let purged = set(&server.purged);
+        let read = match &place {
+            _ if certain => applied.clone(),
+            Some(place) => applied.minus(&MysqlGtidSet::parse(&place.ahead).expect("names")),
+            None => return false,
+        };
+        let own = purged.numbered_by(name, true);
+        !read.minus(&purged).is_empty()
+            || past
+                && certain
+                && !own.minus(&applied).is_empty()
+                && !applied.numbered_by(name, true).is_empty()
+                && !(server.rights && server.files[0].number == 1)
+    }
+
+    /// The server has another history, and nothing tells: it is taken for the
+    /// one it was, and what it has under names that are here is not read.
+    fn is_taken_for_what_it_was(&mut self) {
+        let applied = self.applied();
+        let server = &self.servers[self.led_to];
+        let read = server
+            .named
+            .iter()
+            .filter(|((whose, number), _)| applied.contains(sid(*whose), None, *number));
+        self.excused.extend(read.map(|(_, row)| *row));
+        self.excused.extend(&server.outlived);
+        self.taken = server.history;
+        self.read_of[server.id] = None;
+        self.unseen += 1;
+        self.tell(|| "its other history is not seen".to_owned());
     }
 
     /// One more step of a look is done.
@@ -559,79 +911,249 @@ impl Simulation {
         }
     }
 
-    /// Copies everything, as `begin_resnapshot` and the copy after it do.
-    fn copy(&mut self, why: &str) -> Result<(), Ended> {
-        self.copy_for(None, why)
+    /// Whether the tables may be read from the server, as the guard says it.
+    fn admits(&mut self) -> Result<bool, Ended> {
+        self.tick()?;
+        let id = self.led_to;
+        let known = Known::of(&self.metadata, DATABASE).expect("what is known");
+        let applied = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
+        let Some(_) = applied else {
+            // Every table is empty by now.
+            return Ok(true);
+        };
+        if !self.applied().minus(&self.server().committed()).is_empty() {
+            self.tell(|| "waits: the server lacks transactions".to_owned());
+            return Ok(false);
+        }
+        let mut server = self.servers[id].clone();
+        let answer = guard::another_history(&mut server, &known, SERVERS[id]);
+        let another = self.runtime.block_on(answer).expect("an answer");
+        self.tick()?;
+        if let Some(why) = another {
+            self.tell(|| why);
+            return self.asks();
+        }
+        if self.server().history != self.taken {
+            if self.shows_its_history(true) {
+                self.fail("the server was reset, and its log shows it, and nobody is asked");
+            }
+            self.is_taken_for_what_it_was();
+        }
+        Ok(true)
     }
 
-    fn copy_for(&mut self, refused: Option<(usize, u32)>, why: &str) -> Result<(), Ended> {
+    /// The stream or the copy ends where somebody is asked.
+    fn asks(&mut self) -> Result<bool, Ended> {
+        let server = self.server();
+        if Some(server.history) == self.read_of[server.id] {
+            // A log that was started over, and told of its history, looks like
+            // that where it has purged more of its own since than was read here,
+            // or where what is in it by now was read here from another server.
+            let own = set(&server.purged).numbered_by(SERVERS[server.id], true);
+            let place = self.placed();
+            let anew = place.as_ref().is_none_or(|place| !self.has(place));
+            let elsewhere = place.is_none_or(|place| !place.ahead.is_empty());
+            if !anew || !elsewhere && own.minus(&self.applied()).is_empty() {
+                self.fail("somebody is asked about a server that is what it was");
+            }
+        }
+        self.tick()?;
+        self.tell(|| "asks an operator".to_owned());
+        self.asked = Some(self.led_to);
+        self.questions += 1;
+        Ok(false)
+    }
+
+    /// The position is lost: everything is copied, if the server is let pass.
+    fn recovers(&mut self, why: &str) -> Result<bool, Ended> {
+        self.tell(|| format!("cannot go on: {why}"));
+        if !self.admits()? {
+            return Ok(false);
+        }
+        let news = self.what_is_new();
+        match self.dealt_with.get(&self.led_to) {
+            Some(before) if *before == news => {
+                self.fail(&format!("a copy without a new reason: {why}"));
+            }
+            None if news == (0, 0, 0) => self.fail(&format!("a copy without a reason: {why}")),
+            _ => {}
+        }
+        self.copies_everything(why)?;
+        self.look()
+    }
+
+    /// Whether what is owed waits for the rest of a copy.
+    fn is_cut_short(&self) -> bool {
+        let owed = self.metadata.servers_owed_for(DATABASE).expect("read");
+        owed.iter().any(|owed| owed.copying.is_some())
+    }
+
+    fn what_is_new(&self) -> News {
+        (self.news[self.led_to], self.observations, self.repairs)
+    }
+
+    /// Copies everything, as `begin_resnapshot` and the copy after it do.
+    #[allow(clippy::too_many_lines)] // one copy, in the order of its steps
+    fn copies_everything(&mut self, why: &str) -> Result<(), Ended> {
         self.takes_its_own_history();
         self.tell(|| format!("copies: {why}"));
         self.tick()?;
+        let id = self.led_to;
+        let in_turn = match self.made {
+            Some((from, in_turn, _)) if from == id && self.is_cut_short() => in_turn,
+            _ => self.placed().is_none() && self.is_owed_here(),
+        };
         self.metadata
-            .begin_resnapshot(DATABASE, None, NOW)
+            .begin_resnapshot(DATABASE, Some(SERVERS[self.led_to]), NOW)
             .expect("begin");
-        self.refused.extend(refused);
         self.rows.clear();
-        self.copying = true;
-        self.go_on_copying()
-    }
-
-    fn go_on_copying(&mut self) -> Result<(), Ended> {
+        self.excused.clear();
+        self.refused.extend(self.refusing.take());
+        self.asked = None;
         self.tick()?;
-        let server = &self.servers[self.led_to];
-        let (id, unnamed) = (server.id, server.mode != ON);
+        let locked = self.rng.chance(70);
+        let unnamed = self.server().mode != ON;
+        let owed = self
+            .metadata
+            .owed_while_copying(DATABASE, SERVERS[id], unnamed)
+            .expect("what is owed");
+        if locked {
+            self.servers[id].in_flight = None;
+        }
+        let before = self.server().committed();
+        let (file, position) = (self.server().last().clone(), self.server().last().end());
+        if !locked && !unnamed {
+            // It writes on while it is asked.
+            for _ in 0..self.rng.below(3) {
+                if self.rng.chance(40) {
+                    self.next_file();
+                }
+                self.write(true);
+            }
+        }
+        let executed = self.server().committed();
+        let visible = self.server().visible();
         let place = LogPlace {
             server: SERVERS[id].to_owned(),
-            file: server.last().name(),
-            position: server.last().end(),
-            begun: Some(FileBegun::Until(self.clock)),
-            outlived: false,
+            file: file.name(),
+            position,
+            begun: (file.begun, self.server().number()),
+            whole: locked,
+            ahead: executed.minus(&before).to_string(),
         };
-        let (is, executed) = (server.last().is, set(&server.executed).to_string());
-        let kept = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
-        if kept.is_none() {
-            // In the order the copy writes them.
-            let owed = self
-                .metadata
-                .owed_after_a_copy(DATABASE, SERVERS[id], unnamed)
-                .expect("what is owed");
-            self.mark(SourceMark::UnnamedOn, owed.as_deref());
-            self.seen.remove(&id);
-            for seen in self.seen.values_mut() {
-                *seen = Seen::BeforeACopy;
-            }
-            if unnamed {
-                self.seen.insert(id, Seen::Since);
-            }
-            self.tick()?;
-            if self.rights {
-                self.mark(SourceMark::Place, Some(&place.encoded()));
-                self.places.insert(place.encoded(), is);
-                self.tick()?;
-            }
-            let at = self.rights.then_some(&place);
-            self.metadata
-                .insert_snapshot_checkpoint_if_absent(
-                    DATABASE,
-                    "gtid",
-                    Some(&executed),
-                    at.map(|place| place.file.as_str()),
-                    at.map(|place| place.position),
-                    NOW,
-                )
-                .expect("a position");
-            self.stands_on = self.rights.then_some(id);
-            self.taken = self.servers[id].history;
-            self.asked = None;
-            // The rows are read in transactions that were opened with it.
-            self.rows = self.servers[id].rows.clone();
+        // In the order the copy writes them.
+        self.mark(SourceMark::UnnamedOn, owed.as_deref());
+        self.made = Some((id, in_turn, unnamed));
+        self.tick()?;
+        let rights = self.server().rights;
+        if rights {
+            self.mark(SourceMark::Place, Some(&place.encoded()));
+            self.is_at(&place, file.is);
             self.tick()?;
         }
-        self.excused.clear();
-        self.copying = false;
+        let at = rights.then_some(&place);
+        self.metadata
+            .insert_snapshot_checkpoint_if_absent(
+                DATABASE,
+                "gtid",
+                Some(&executed.to_string()),
+                at.map(|place| place.file.as_str()),
+                at.map(|place| place.position),
+                NOW,
+            )
+            .expect("a position");
+        self.stands_on = rights.then_some(id);
+        self.read_of[id] = Some(self.taken);
+        if unnamed {
+            self.sees(id);
+        }
+        for table in 0..TABLES.len() {
+            self.tick()?;
+            self.has_copied(table, &visible);
+        }
+        self.settles_what_was_seen();
         self.copies += 1;
-        Ok(())
+        // The rows of a table are another server's, unless they are as good.
+        self.repairs += u32::from(!in_turn);
+        self.dealt_with.insert(id, self.what_is_new());
+        self.tick()
+    }
+
+    /// Every table of a copy of everything is whole.
+    fn settles_what_was_seen(&mut self) {
+        let Some((id, in_turn, unnamed)) = self.made else {
+            return;
+        };
+        for (of, seen) in &mut self.seen {
+            if *of == id {
+                seen.copied = [BTreeSet::from([id]), BTreeSet::from([id])];
+                seen.again = unnamed;
+                self.observations += u32::from(unnamed);
+                continue;
+            }
+            // The tables are another's now, and what it wrote again came from
+            // nowhere yet.
+            if !in_turn || seen.again {
+                seen.copied.iter_mut().for_each(|from| {
+                    from.remove(of);
+                });
+            }
+            seen.again = false;
+        }
+    }
+
+    /// One of the tables is whole, with the rows that were `visible`.
+    fn has_copied(&mut self, table: usize, visible: &BTreeSet<u32>) {
+        let id = self.led_to;
+        self.rows.retain(|row| table_of(*row) != table);
+        let rows = visible.iter().filter(|row| table_of(**row) == table);
+        self.rows.extend(rows);
+        self.metadata
+            .finish_table_resnapshot(DATABASE, TABLES[table], "streaming")
+            .expect("whole");
+        for seen in self.seen.values_mut() {
+            seen.copied[table].insert(id);
+        }
+        self.tell(|| format!("{} is whole, from {id}", TABLES[table]));
+    }
+
+    /// Copies one of the tables from whoever answers.
+    fn repairs(&mut self, table: usize) -> Result<(), Ended> {
+        if !self.admits()? {
+            return Ok(());
+        }
+        self.takes_its_own_history();
+        self.tell(|| format!("repairs {}", TABLES[table]));
+        // The rest of that copy says no more than it would have.
+        let is_the_rest =
+            self.is_cut_short() && self.made.is_some_and(|(from, ..)| from == self.led_to);
+        self.metadata
+            .begin_table_resnapshot(DATABASE, TABLES[table])
+            .expect("begin");
+        self.tick()?;
+        self.metadata
+            .a_table_is_copied_from(DATABASE, SERVERS[self.led_to])
+            .expect("what is owed");
+        self.repairs += 1;
+        for seen in self.seen.values_mut().filter(|_| !is_the_rest) {
+            // Of the others nothing is said by those that this one lacks.
+            seen.copied[table].clear();
+        }
+        self.tick()?;
+        let visible = self.server().visible();
+        self.excused
+            .retain(|row| table_of(*row) != table || !visible.contains(row));
+        // What another one wrote without a name, and was not seen to, can be
+        // here by a copy alone. Nothing tells that this server lacks it.
+        let lost = self.rows.difference(&visible);
+        let lost = lost.filter(|row| table_of(**row) == table);
+        let lost = lost.filter(|row| !self.seen.contains_key(&self.wrote[row]));
+        self.excused.extend(lost);
+        self.has_copied(table, &visible);
+        if is_the_rest && self.unfinished().is_empty() {
+            self.settles_what_was_seen();
+        }
+        self.tick()
     }
 
     fn mark(&self, mark: SourceMark, value: Option<&str>) {
@@ -643,125 +1165,125 @@ impl Simulation {
     /// Nothing is taken from a server that has another history than it had,
     /// before somebody was asked.
     fn takes_its_own_history(&self) {
-        let server = &self.servers[self.led_to];
-        if server.history != self.taken {
+        if self.server().history != self.taken {
             self.fail("rows are taken from a server that was reset, and nobody was asked");
         }
     }
 
-    /// Whether the log shows that it is another one than that of the place,
-    /// where a stream begins in `begins`. It does not where the mirror has no
-    /// place in it, where files of later numbers are all there is, as after a
-    /// purge, or where the file of the name can be the same by what it says.
-    /// Nor does it help where the server counts all of its numbers as purged.
-    fn shows_another_log(&self, begins: &File, applied: &MysqlGtidSet) -> bool {
-        let server = &self.servers[self.led_to];
-        let Some(place) = self.placed().filter(|_| self.stands_on == Some(server.id)) else {
-            return false;
-        };
-        let shows = if let Some(file) = server.file(&place.file) {
-            match place.begun.expect("it is dated") {
-                FileBegun::At(time, _) => time != file.begun,
-                FileBegun::Until(time) => file.begun > time,
-            }
-        } else {
-            let number = place.file.rsplit_once('.').expect("a number").1;
-            !place.file.starts_with(begins.base)
-                || begins.number < number.parse().expect("a number")
-        };
-        shows && !applied.minus(&set(&server.purged)).is_empty()
-    }
-
-    /// The history of the server is judged by the file it opened. Says whether
-    /// it is another one, and somebody has to be asked.
-    fn is_another(&self, head: &LogHead, first: bool, lost: Option<&str>) -> bool {
-        let id = self.led_to;
-        let said = lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), first);
-        let doubt = said.expect("the heads").doubt(lost);
-        let Some((_, before, further)) = doubt else {
-            return false;
-        };
-        let record = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
-        let applied = record.expect("a position").gtid_set.expect("by name");
-        let applied = MysqlGtidSet::parse(&applied).expect("names");
-        let server = &self.servers[id];
-        let same = |last: &LogHead| {
-            let file = server.file(&last.file);
-            file.map(|file| file.begun == last.begun)
-        };
-        // The questions of `history_is_gone`.
-        let is_same = before.as_ref().map(same);
-        if further && is_same != Some(Some(false)) {
-            return self.is_known(head, further, lost);
+    /// The server was found without `gtid_mode = ON`.
+    fn sees(&mut self, id: usize) {
+        let known = self.seen.contains_key(&id);
+        let seen = self.seen.entry(id).or_default();
+        let again = seen.copied.iter().any(|from| from.contains(&id));
+        if !known || again && !seen.again {
+            self.observations += 1;
         }
-        let (executed, purged) = (set(&server.executed), set(&server.purged));
-        if !guard::has_given_out_again(&applied, &executed, &purged)
-            || !further && is_same == Some(Some(true))
-        {
-            return self.is_known(head, further, lost);
-        }
-        true
-    }
-
-    /// Nothing is said against the log: it is known by this file from here on,
-    /// where it is read.
-    fn is_known(&self, head: &LogHead, further: bool, lost: Option<&str>) -> bool {
-        if lost.is_none() {
-            if further {
-                lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), false)
-                    .expect("further");
-            } else {
-                lineage::log_renumbered(&self.metadata, DATABASE, head.clone()).expect("anew");
-            }
-        }
-        false
-    }
-
-    /// The stream ends where somebody is asked.
-    fn asks(&mut self) -> Result<bool, Ended> {
-        self.tick()?;
-        self.tell(|| "asks an operator".to_owned());
-        self.asked = Some(self.led_to);
-        Ok(false)
-    }
-
-    /// Waits for the mode, or for the server.
-    fn waits(&mut self) -> Result<bool, Ended> {
-        self.tell(|| "waits for gtid_mode".to_owned());
-        self.owe()?;
-        Ok(false)
+        seen.again |= again;
     }
 
     fn owe(&mut self) -> Result<(), Ended> {
         let id = self.led_to;
         self.metadata
-            .owe_for_server(DATABASE, SERVERS[id], true)
+            .owe_for_server(DATABASE, SERVERS[id])
             .expect("a debt");
-        self.seen.entry(id).or_insert(Seen::Since);
+        self.sees(id);
         self.tick()
+    }
+
+    /// The history of the server is judged by the file it opened. Says whether
+    /// it is another one, and somebody has to be asked.
+    fn is_another(&mut self, head: &LogHead, first: bool) -> bool {
+        let said = lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), first);
+        let Some(doubted) = said.expect("the heads") else {
+            return false;
+        };
+        let applied = self.applied();
+        let name = SERVERS[self.led_to];
+        let mut server = self.servers[self.led_to].clone();
+        let known = (&applied, None, None);
+        let judged = guard::judged_by(&mut server, known, Some(&doubted), name);
+        if self.runtime.block_on(judged).expect("an answer").is_some() {
+            return true;
+        }
+        if doubted.further {
+            lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), false)
+                .expect("further");
+        } else {
+            lineage::log_renumbered(&self.metadata, DATABASE, head.clone()).expect("anew");
+        }
+        false
+    }
+
+    /// What became of `place`, by what the server answers there.
+    fn lost(&self, place: &LogPlace) -> Option<&'static str> {
+        let there = self.server().opened(&place.file, place.position);
+        if let Some(refused) = there.refused {
+            let error = crate::MysqlError::Server(mysql_async::ServerError {
+                code: 1236,
+                message: refused,
+                state: "HY000".to_owned(),
+            });
+            return place::refused(&error);
+        }
+        let head = there.head.expect("it was opened");
+        place::another_file(place, place::dated(&head))
     }
 
     /// One cycle. `Ok(true)` where it ends caught up.
     #[allow(clippy::too_many_lines)] // one look, in the order of its steps
     fn look(&mut self) -> Result<bool, Ended> {
+        self.refusing = None;
         let id = self.led_to;
-        if self.copying {
-            self.go_on_copying()?;
+        self.tell(|| {
+            let owed = self.metadata.servers_owed_for(DATABASE).expect("read");
+            let owed = owed.iter().map(|owed| {
+                let short = |name: &String| name[..1].to_owned();
+                let by = owed.settled_by.iter().map(short).collect::<String>();
+                let (of, from) = (short(&owed.server), owed.copying.as_ref().map(short));
+                format!("{of}:[{by}] {from:?} {} {}", owed.since, owed.in_turn)
+            });
+            let owed = owed.collect::<Vec<_>>();
+            format!("looks at {id}, owed {owed:?}, by the facts {:?}", self.seen)
+        });
+        let unfinished = self.unfinished();
+        let record = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
+        if self.asked != Some(id) && !unfinished.is_empty() {
+            match self.rng.below(5) {
+                _ if record.is_none() => {
+                    self.taken = self.server().history;
+                    self.copies_everything("the copy was cut short")?;
+                }
+                0 | 1 => {
+                    if !self.admits()? {
+                        return Ok(false);
+                    }
+                    self.copies_everything("the copy was cut short")?;
+                }
+                2 | 3 => {
+                    for table in unfinished {
+                        self.repairs(table)?;
+                    }
+                }
+                _ => {}
+            }
         }
-        let record = self
-            .metadata
-            .snapshot_checkpoint(DATABASE)
-            .expect("read")
-            .expect("a position");
+        let record = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
+        let record = record.expect("a position");
         let mut position =
             StreamPosition::from_checkpoint(record, SourceFlavor::Mysql).expect("a position");
         let applied = position.gtid_set.clone().expect("by name");
-        if !applied.minus(&set(&self.servers[id].executed)).is_empty() {
+        let before = Before {
+            owned: Some(self.server().owned()),
+            executed: self.server().committed(),
+        };
+        if !applied.minus(&before.executed).is_empty() {
             self.tell(|| "waits: the server lacks transactions".to_owned());
             return Ok(false);
         }
-        if self.servers[id].mode != ON {
-            return self.waits();
+        if self.server().mode != ON {
+            self.tell(|| "waits for gtid_mode".to_owned());
+            self.owe()?;
+            return Ok(false);
         }
         self.tick()?;
         if self.asked == Some(id) {
@@ -769,116 +1291,111 @@ impl Simulation {
                 return Ok(false);
             }
             // A forced snapshot that names it.
-            self.taken = self.servers[id].history;
-            self.copy("somebody said so")?;
+            self.taken = self.server().history;
+            self.copies_everything("somebody said so")?;
             return self.look();
         }
 
         let stand = Stand::of(&self.metadata, DATABASE, SERVERS[id], &position.file)
             .expect("where it stands");
+        if let Some(why) = stand.owed_elsewhere() {
+            return self.recovers(&why);
+        }
+        let ahead = stand.place().map_or_else(
+            || applied.clone(),
+            |place| MysqlGtidSet::parse(&place.ahead).expect("names"),
+        );
+        let owes = stand.owes();
+        let asks = owes || ahead.minus(&before.executed) != ahead;
         // The model's part of the dump: the newest file before which it had
         // nothing that is not here, if nothing that is needed is gone.
-        let files = self.servers[id].files.clone();
-        let mut gone = self.servers[id].executed.clone();
-        for event in files.iter().flat_map(|file| &file.events) {
-            event.name.map(|name| gone.remove(&name));
+        let files = self.server().files.clone();
+        let needed = !set(&self.server().purged).minus(&applied).is_empty();
+        let opens = stand.opens(&applied, &before);
+        if needed {
+            return self.recovers("transactions that are needed were purged");
         }
-        let first = files
+        let place = stand.place();
+        if let Some(why) = place.and_then(|place| self.lost(place)) {
+            let place = place.expect("it is lost");
+            let what = place::is_lost(place, why, None);
+            if self.has(place)
+                && files
+                    .iter()
+                    .any(|file| file.name() == place.file && file.can_be_read_from(place.position))
+            {
+                self.fail(&format!("the place is there: {what}"));
+            }
+            return self.recovers(&what);
+        }
+        self.tick()?;
+        let named = |name: &str| files.iter().position(|file| file.name() == name);
+        let chosen = files
             .iter()
             .rposition(|file| set(&file.before).minus(&applied).is_empty())
-            .filter(|_| set(&gone).minus(&applied).is_empty());
-        let another = self.servers[id].history != self.taken;
-        if another && !first.is_some_and(|first| self.shows_another_log(&files[first], &applied)) {
-            // It is taken for the server it was, and what it has under the old
-            // numbers is not read.
-            self.taken = self.servers[id].history;
-            self.excused.extend(self.servers[id].rows.iter().copied());
-        }
-        let Some(first) = first else {
-            self.copy("transactions that are needed were purged")?;
-            return self.look();
-        };
-        let last = files.last().map(File::name);
-        let mut owed_until = last.filter(|_| stand.owes());
-        let untold = self.untold(&position.file);
-        self.excused.extend(untold);
-        self.tick()?;
-        let begins = files[first].name();
-        let mut step = stand.begins(&begins);
-        if step == Step::Look {
-            step = self.look_at_the_place(&stand, &files[first]);
-        }
-        let (first, from) = match &step {
-            Step::Copy(Copy { why, started_over }) => {
-                self.tick()?;
-                let head = head_of(id, &files[first]);
-                let shown = started_over.then_some(why.as_str());
-                if self.is_another(&head, true, shown) {
-                    return self.asks();
-                }
-                let placed = self.placed();
-                if placed.as_ref().is_some_and(|place| self.has(place))
-                    || placed.is_none() && !self.has_to_copy_without_a_place()
-                {
-                    self.fail(&format!("a copy without a new reason: {why}"));
-                }
-                self.copy(why)?;
-                return self.look();
+            .expect("nothing that is needed is gone");
+        let begins = files[chosen].name();
+        let mut at_the_place = opens == Open::AtThePlace;
+        position.whole = opens != Open::AfterALook;
+        let (first, from) = if let Some(place) = place {
+            if at_the_place || place::is_before(&place.file, &begins) {
+                at_the_place = true;
+                position.whole = true;
+                (named(&place.file).expect("it is there"), place.position)
+            } else {
+                (chosen, 4)
             }
-            Step::AtThePlace => {
-                let place = stand.place().expect("a place");
-                let file = files.iter().position(|file| file.name() == place.file);
-                (file.expect("it was looked at"), place.position)
-            }
-            Step::AsBegun | Step::Look => (first, 4),
+        } else if let Some((read, begun)) = stand.read_before(&begins)
+            && let Some(there) = named(read)
+            && (files[there].begun, self.server().number()) == begun
+        {
+            position.whole = true;
+            (there, 4)
+        } else {
+            (chosen, 4)
         };
-        let at_the_place = step == Step::AtThePlace;
-        self.read(
-            &mut position,
-            &files,
-            first,
-            from,
-            at_the_place,
-            &mut owed_until,
-        )
+        let mut until = asks.then(|| Until {
+            file: files.last().expect("a file").name(),
+            owed: owes,
+            executed: before.executed,
+        });
+        position.ahead = ahead;
+        if self.server().history != self.taken {
+            if self.shows_its_history(false) {
+                self.shown_by_the_first_file(&files[first], first == chosen && !at_the_place)?;
+                return Ok(false);
+            }
+            self.is_taken_for_what_it_was();
+        }
+        self.excused.extend(self.untold(first, from));
+        self.read(&mut position, (first, from), at_the_place, &mut until)
     }
 
-    /// What follows from the place, where a stream begins in `first`.
-    fn look_at_the_place(&mut self, stand: &Stand, first: &File) -> Step {
-        let id = self.led_to;
-        let begins = first.name();
-        let number = u32::try_from(id).expect("small");
-        if let Some(told) = stand.told_by_its_file(&begins, Some((first.begun, number))) {
-            self.spared += 1;
-            self.tell(|| format!("{begins} tells: {told:?}"));
-            return told;
+    /// The file a stream opens has to tell that the server was reset.
+    fn shown_by_the_first_file(&mut self, file: &File, first: bool) -> Result<(), Ended> {
+        self.tick()?;
+        let head = self.server().head_of(file);
+        if !self.is_another(&head, first) {
+            self.fail("the log shows that the server was reset, and the stream goes on");
         }
-        let place = stand.place().expect("a place");
-        let there = self.servers[id].file(&place.file);
-        let look = there.map_or(Look::NoFile, |file| Look::File {
-            begun: Some((file.begun, number)),
-            readable: file.can_be_read_from(place.position),
-        });
-        let step = stand.seen(&look, &begins);
-        self.tell(|| format!("stands at {place:?}, sees {look:?}: {step:?}"));
-        step
+        self.asks()?;
+        Ok(())
     }
 
     /// Reads the log from `from` in the file `first`.
     fn read(
         &mut self,
         position: &mut StreamPosition,
-        files: &[File],
-        first: usize,
-        from: u64,
+        (first, from): (usize, u64),
         at_the_place: bool,
-        owed_until: &mut Option<String>,
+        until: &mut Option<Until>,
     ) -> Result<bool, Ended> {
         let id = self.led_to;
         // Read from there to the last file, its log has told everything.
         let placed = self.placed().is_some();
+        let files = self.server().files.clone();
+        let blocked = self.unfinished();
         position.sent_by = Some(SERVERS[id].to_owned());
-        position.asked_at = Some(self.clock);
         let mut durable = DurablePoint {
             file: position.file.clone(),
             pos: position.pos,
@@ -890,55 +1407,100 @@ impl Simulation {
         for (index, file) in files.iter().enumerate().skip(first) {
             let begins = index == first;
             position.goes_on_in(file.name());
-            self.or_rest(position, &mut durable, files)?;
-            let head = head_of(id, file);
-            if self.is_another(&head, begins, None) {
+            self.or_rest(position, &mut durable, &files)?;
+            let head = self.server().head_of(file);
+            if self.is_another(&head, begins) {
                 return self.asks();
             }
             self.takes_its_own_history();
-            let first = begins && !at_the_place;
-            let before = durable.place.clone().filter(|_| first);
-            position.opened(head, before.as_ref(), first);
-            let owed = owed_until.is_some();
-            pay_what_is_owed(&self.metadata, DATABASE, position, owed_until).expect("paid");
-            if owed && owed_until.is_none() && placed && index + 1 == files.len() {
-                self.seen.remove(&id);
+            let chosen = begins && !at_the_place;
+            let before = durable.place.clone().filter(|_| chosen);
+            position.opened(head, before.as_ref(), chosen);
+            let owed = until.as_ref().is_some_and(|until| until.owed);
+            pay_what_is_owed(&self.metadata, DATABASE, position, until).expect("paid");
+            if owed && until.is_none() && placed {
+                self.is_paid(id);
             }
-            self.or_rest(position, &mut durable, files)?;
-            if !(begins && at_the_place) {
-                position.pos = HEAD;
-            }
+            self.or_rest(position, &mut durable, &files)?;
             for event in &file.events {
-                if begins && at_the_place && event.end <= from {
+                if begins && event.end <= from {
                     continue;
                 }
                 let Some((server, number)) = event.name else {
-                    return self.refused(event.row, position, &mut durable, files);
+                    return self.refuses(event.row, position, &mut durable, &files);
                 };
-                let sid = [[0xaa; 16], [0xbb; 16]][server];
                 let applied = position.gtid_set.as_mut().expect("by name");
-                position.pos = event.end;
-                if applied.contains(sid, None, number) {
+                if applied.contains(sid(server), None, number) {
                     continue;
                 }
-                applied.add_event(sid, None, number).expect("a name");
-                self.rows.insert(event.row);
+                if self
+                    .server()
+                    .in_flight
+                    .is_some_and(|(name, _)| name == (server, number))
+                {
+                    // Sent before its commit has ended, which it has by the time
+                    // that it is looked at.
+                    self.servers[id].in_flight = None;
+                }
+                position.pos = event.end;
+                position.close_transaction(0, None).expect("closed");
+                let applied = position.gtid_set.as_mut().expect("by name");
+                applied
+                    .add_event(sid(server), None, number)
+                    .expect("a name");
+                if !blocked.contains(&table_of(event.row)) {
+                    self.rows.insert(event.row);
+                }
                 self.tick()?;
                 self.store(position, &mut durable);
                 self.stands_on = Some(id);
-                self.note_the_place(position, files);
-                self.or_rest(position, &mut durable, files)?;
+                self.note_the_place(position, &files);
+                self.or_rest(position, &mut durable, &files)?;
             }
         }
-        self.rest(position, &mut durable, files);
+        let applied = position.gtid_set.as_ref().expect("by name");
+        let has_a_gap = !self.server().committed().minus(applied).is_empty();
+        if has_a_gap {
+            // As a stream that was read to the end it asks for. The next look
+            // reads the file from its beginning.
+            self.tell(|| "the server has more than its log says after the place".to_owned());
+            position.whole = false;
+        }
+        self.rest(position, &mut durable, &files);
         self.stands_on = Some(id);
-        self.taken = self.servers[id].history;
+        if let Some(read) = &mut self.read_of[id] {
+            *read = self.taken;
+        }
         self.asked = None;
+        if has_a_gap {
+            if !at_the_place {
+                self.fail("read from the beginning, and something is missing");
+            }
+            return Ok(false);
+        }
+        let place = self.placed().expect("a place in the log that was read");
+        if !place.ahead.is_empty() {
+            self.fail(&format!("read to the end, and {place:?}"));
+        }
         Ok(true)
     }
 
+    /// The log of the server was read past the time: all that it wrote is here.
+    fn is_paid(&mut self, id: usize) {
+        let Some(seen) = self.seen.get_mut(&id) else {
+            return;
+        };
+        if seen.copied.iter().any(|from| from.contains(&id)) {
+            // By a copy, which another one can take away.
+            seen.copied = [BTreeSet::from([id]), BTreeSet::from([id])];
+            seen.again = false;
+        } else {
+            self.seen.remove(&id);
+        }
+    }
+
     /// The stream ends at a transaction without a name.
-    fn refused(
+    fn refuses(
         &mut self,
         row: u32,
         position: &StreamPosition,
@@ -955,11 +1517,11 @@ impl Simulation {
         }
         // One that is here already was written before a copy, in the file in
         // which that was made, and is read again on the way to the place.
-        if self.refused.contains(&(self.led_to, row)) {
+        if self.refused.contains(&(self.led_to, row)) && self.rows.contains(&row) {
             self.fail(&format!("copied again for row {row}"));
         }
-        self.copy_for(Some((self.led_to, row)), "a transaction without a name")?;
-        self.look()
+        self.refusing = Some((self.led_to, row));
+        self.recovers("a transaction without a name")
     }
 
     fn rest(&mut self, position: &StreamPosition, durable: &mut DurablePoint, files: &[File]) {
@@ -973,9 +1535,8 @@ impl Simulation {
         if !position.heads.iter().any(|head| head.file == place.file) {
             return;
         }
-        let file = files.iter().find(|file| file.name() == place.file);
-        if let Some(file) = file {
-            self.places.insert(place.encoded(), file.is);
+        if let Some(file) = files.iter().find(|file| file.name() == place.file) {
+            self.is_at(&place, file.is);
         }
     }
 
@@ -1022,24 +1583,52 @@ impl Simulation {
 
     fn cycle(&mut self) {
         if self.rng.chance(35) {
-            self.fuse = Some((self.rng.below(14), self.rng.chance(60)));
+            self.fuse = Some((self.rng.below(18), self.rng.chance(60)));
         }
         self.ends_well();
     }
 
+    /// What is kept of the server's log.
+    fn kept(&self) -> impl PartialEq + std::fmt::Debug + use<> {
+        let marks = [SourceMark::LogHeads, SourceMark::Place].map(|mark| {
+            let value = self.metadata.source_mark(mark, DATABASE);
+            value.expect("a mark")
+        });
+        let checkpoint = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
+        (marks, format!("{checkpoint:?}"))
+    }
+
     fn ends_well(&mut self) {
+        let (kept, place, repairs) = (self.kept(), self.placed(), self.repairs);
+        let copies = self.copies;
         let ended = self.look();
         self.fuse = None;
+        // Until it is known what the server is, nothing of it is kept.
+        if self.server().history != self.taken && repairs == self.repairs && copies == self.copies {
+            let now = self.kept();
+            if now != kept {
+                self.fail(&format!(
+                    "kept of a server that was reset: {kept:?}, {now:?}"
+                ));
+            }
+        }
         match ended {
             Ok(true) => {
-                let server = &self.servers[self.led_to];
-                let missing = server
-                    .rows
+                let missing = self.server().visible();
+                let missing = missing
                     .difference(&self.rows)
-                    .filter(|row| !self.excused.contains(row))
+                    .filter(|row| !self.excused.contains(row) && self.whole(table_of(**row)))
                     .collect::<Vec<_>>();
                 if !missing.is_empty() {
                     self.fail(&format!("caught up without the rows {missing:?}"));
+                }
+                if let (Some(before), Some(now)) = (place, self.placed())
+                    && copies == self.copies
+                    && before.whole
+                    && (&before.file, before.begun) == (&now.file, now.begun)
+                    && now.position < before.position
+                {
+                    self.fail(&format!("went back from {before:?} to {now:?}"));
                 }
                 self.tell(|| "caught up".to_owned());
             }
@@ -1051,35 +1640,55 @@ impl Simulation {
         }
     }
 
-    fn run(&mut self, steps: usize) -> (usize, usize) {
+    /// The last transaction is in the log, and its commit has yet to end.
+    fn holds_a_commit(&mut self) {
+        if self.server().mode != ON {
+            return;
+        }
+        self.write(true);
+        let server = &mut self.servers[self.led_to];
+        let event = server.last().events.last().expect("it was written");
+        server.in_flight = event.name.map(|name| (name, event.row));
+        self.tell(|| "its commit hangs".to_owned());
+    }
+
+    fn run(&mut self, steps: usize) -> [usize; 3] {
         self.cycle();
         for step in 1..=steps {
             self.step = step;
             match self.rng.below(100) {
-                0..22 => {
+                0..18 => {
                     let named = self.rng.chance(60);
                     self.write(named);
                 }
-                22..29 => self.next_file(),
-                29..43 => self.step_mode(false),
-                43..61 => self.step_mode(true),
-                61..64 => self.purge(),
-                64..67 => self.start_over(self.led_to),
-                67 => self.lose_the_end(),
-                68 => self.reset(),
-                69..74 => self.switch(),
-                74 => self.answer_in_turn(),
-                75 => self.rights = !self.rights,
-                76 if !self.copying => self.as_an_earlier_release_leaves_it(),
+                18..21 => self.holds_a_commit(),
+                21..27 => self.next_file(),
+                27..40 => self.step_mode(false),
+                40..57 => self.step_mode(true),
+                57..60 => self.purge(),
+                60..63 => self.start_over(self.led_to),
+                63 => self.lose_the_end(),
+                64 | 65 => self.reset(),
+                66..72 => self.switch(),
+                72 => self.answer_in_turn(),
+                73 => {
+                    let server = &mut self.servers[self.led_to];
+                    server.rights = !server.rights;
+                }
+                74 if self.unfinished().is_empty() => self.as_an_earlier_release_leaves_it(),
+                75 | 76 if self.unfinished().is_empty() && self.asked.is_none() => {
+                    let table = self.rng.index(TABLES.len());
+                    let _cut = self.repairs(table);
+                }
                 _ => self.cycle(),
             }
         }
-        while self.servers[self.led_to].mode != ON {
+        while self.server().mode != ON {
             self.step_mode(true);
         }
         self.cycle();
         self.cycle();
-        (self.copies, self.spared)
+        [self.copies, self.questions, self.unseen]
     }
 }
 
@@ -1097,8 +1706,10 @@ fn no_row_without_a_name_is_missed_and_nothing_is_copied_twice() {
         return;
     }
     let base = number("PINTAIL_PLACE_SIM_SEED_BASE", 1);
-    let (copies, spared) = (base..base + number("PINTAIL_PLACE_SIM_SEEDS", 60))
+    let [copies, questions, unseen] = (base..base + number("PINTAIL_PLACE_SIM_SEEDS", 60))
         .map(|seed| Simulation::new(seed, false).run(steps))
-        .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
-    println!("{spared} looks spared, {copies} copies");
+        .fold([0; 3], |sum, one| {
+            std::array::from_fn(|at| sum[at] + one[at])
+        });
+    println!("{questions} questions, {unseen} resets that nothing shows, {copies} copies");
 }

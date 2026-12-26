@@ -35,7 +35,7 @@ pub use control::{
     WorkspaceMemberRecord, WorkspaceRecord,
 };
 pub use fences::{
-    CopyMark, FileBegun, LogPlace, Owed, PolledSource, SPELLINGS_REASON, SnapshotFence, SourceMark,
+    CopyMark, LogPlace, Owed, PolledSource, SPELLINGS_REASON, SnapshotFence, SourceMark,
 };
 pub use maintenance::AgePrune;
 
@@ -3520,7 +3520,7 @@ impl MetaStore {
         now: &str,
     ) -> Result<()> {
         // The copy may come from another server than those.
-        let owed = self.source_mark(SourceMark::UnnamedOn, database_id)?;
+        let owed = fences::begun_from(self, database_id, server)?;
         let transaction = self
             .connection
             .unchecked_transaction()

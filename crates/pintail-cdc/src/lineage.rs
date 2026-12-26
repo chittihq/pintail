@@ -620,34 +620,20 @@ pub(crate) fn log_opened(
     Ok(None)
 }
 
-/// What a stream by the names of transactions says of the server by the file
-/// it opened.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Reopened {
-    /// Nothing against it.
-    Fine,
-    /// This server's log was started over since it was read: why, and the
-    /// last file that was read. That is all right where the server knows the
-    /// transactions in it to be purged, and not where it means to have them.
-    StartedOver { why: String, last: Option<LogHead> },
-    /// A stream opened a later file than any it has read. That is all right
-    /// where the last one it read is still what it was, or was purged; a log
-    /// that was started over can have come past it.
-    Further { why: String, last: LogHead },
-}
-
-impl Reopened {
-    /// Why the server has to be asked for its history before anything is taken
-    /// from it, the last file of it that was read, and whether its log goes on
-    /// after that. `lost` is why the place in its log is in another one, where
-    /// that is certain: a file that was opened once may not be known yet.
-    pub(crate) fn doubt(self, lost: Option<&str>) -> Option<(String, Option<LogHead>, bool)> {
-        match self {
-            Self::StartedOver { why, last } => Some((why, last, false)),
-            Self::Further { why, last } if lost.is_none() => Some((why, Some(last), true)),
-            Self::Fine | Self::Further { .. } => lost.map(|why| (why.to_owned(), None, false)),
-        }
-    }
+/// What the file that a stream by the names of transactions has opened says
+/// against the server: its history has to be looked at before anything is taken
+/// from it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Doubted {
+    pub(crate) why: String,
+    /// The last file that was read of this server's log, or the one of the same
+    /// name as it opened.
+    pub(crate) last: LogHead,
+    /// It is a later file than any that was read. That is all right where the
+    /// last one is still what it was, or was purged; a log that was started over
+    /// can have come past it. Otherwise the log was started over for certain,
+    /// which is all right where the server counts what was in it as purged.
+    pub(crate) further: bool,
 }
 
 /// The same as [`log_opened`] for a stream by the names of transactions,
@@ -660,9 +646,9 @@ pub(crate) fn log_opened_by_name(
     database_id: &str,
     opened: LogHead,
     first: bool,
-) -> Result<Reopened, CdcError> {
+) -> Result<Option<Doubted>, CdcError> {
     if !opened.tells() || opened.sent_by.is_none() {
-        return Ok(Reopened::Fine);
+        return Ok(None);
     }
     let mut stored = metadata
         .source_mark(SourceMark::LogHeads, database_id)?
@@ -678,7 +664,7 @@ pub(crate) fn log_opened_by_name(
         let head = &stored.heads[known];
         if head.is(&opened) {
             if stored.proven {
-                return Ok(Reopened::Fine);
+                return Ok(None);
             }
             stored.proven = true;
         } else if stored.proven {
@@ -686,7 +672,11 @@ pub(crate) fn log_opened_by_name(
                 "its {} was begun at {}, and the one this mirror has read at {}",
                 opened.file, opened.begun, head.begun
             );
-            return Ok(Reopened::StartedOver { why, last: None });
+            return Ok(Some(Doubted {
+                why,
+                last: head.clone(),
+                further: false,
+            }));
         } else {
             stored.heads[known] = opened;
         }
@@ -698,24 +688,27 @@ pub(crate) fn log_opened_by_name(
             .map(|head| crate::log_order(&head.file, 0))
             .min()
             .is_some_and(|first| crate::log_order(&opened.file, 0) < first);
-        if before_all {
-            let from = last.as_ref().map_or("", |last| last.file.as_str());
-            let why = format!("its log went back from {from} to {}", opened.file);
-            return Ok(Reopened::StartedOver { why, last });
-        }
-        if let Some(last) = last.filter(|_| first && stored.proven) {
-            let why = format!(
-                "its {} is not the one this mirror has read, and its log goes on in {}",
-                last.file, opened.file
-            );
-            return Ok(Reopened::Further { why, last });
+        if let Some(last) = last.filter(|_| before_all || first && stored.proven) {
+            let why = if before_all {
+                format!("its log went back from {} to {}", last.file, opened.file)
+            } else {
+                format!(
+                    "its {} is not the one this mirror has read, and its log goes on in {}",
+                    last.file, opened.file
+                )
+            };
+            return Ok(Some(Doubted {
+                why,
+                last,
+                further: !before_all,
+            }));
         }
         stored.heads.push(opened);
         let excess = stored.heads.len().saturating_sub(HEADS);
         stored.heads.drain(..excess);
     }
     write_heads(metadata, database_id, &stored)?;
-    Ok(Reopened::Fine)
+    Ok(None)
 }
 
 /// The log of the server that sent `opened` was started over, and nothing is
@@ -855,7 +848,7 @@ mod tests {
 
     #[test]
     fn by_name_a_file_speaks_for_the_server_that_sent_it() {
-        use super::{Reopened, log_opened_by_name, log_renumbered};
+        use super::{log_opened_by_name, log_renumbered};
         let directory = tempfile::tempdir().expect("directory");
         let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
         let head = |file: &str, begun, sent_by: &str| super::LogHead {
@@ -866,13 +859,13 @@ mod tests {
         };
         let opened = |file: &str, begun, sent_by: &str, first| {
             let said = log_opened_by_name(&metadata, "db-1", head(file, begun, sent_by), first);
-            match said.expect("read and written") {
-                Reopened::Fine => "fine".to_owned(),
-                Reopened::Further { last, .. } => format!("after {}", last.file),
-                Reopened::StartedOver { last, .. } => {
-                    last.map_or_else(|| "anew".to_owned(), |last| last.file)
-                }
-            }
+            said.expect("read and written").map_or_else(
+                || "fine".to_owned(),
+                |doubted| {
+                    let how = if doubted.further { "after" } else { "not" };
+                    format!("{how} {}", doubted.last.file)
+                },
+            )
         };
         let open = |file: &str, begun, sent_by: &str| opened(file, begun, sent_by, false);
         assert_eq!(open("bin.000007", 100, "a"), "fine");
@@ -888,12 +881,12 @@ mod tests {
         assert_eq!(opened("bin.000008", 200, "a", true), "fine");
         assert_eq!(opened("bin.000001", 9, "d", true), "fine");
         // The same server's cannot be begun again, or go back.
-        assert_eq!(open("bin.000008", 201, "a"), "anew");
-        assert_eq!(open("bin.000001", 300, "a"), "bin.000008");
+        assert_eq!(open("bin.000008", 201, "a"), "not bin.000008");
+        assert_eq!(open("bin.000001", 300, "a"), "not bin.000008");
         // Its history was kept: it is known by the new files from here on.
         log_renumbered(&metadata, "db-1", head("bin.000001", 300, "a")).expect("written");
         assert_eq!(open("bin.000001", 300, "a"), "fine");
-        assert_eq!(open("bin.000001", 301, "a"), "anew");
+        assert_eq!(open("bin.000001", 301, "a"), "not bin.000001");
     }
 
     /// The server a copy was read from counts until its log is known: the

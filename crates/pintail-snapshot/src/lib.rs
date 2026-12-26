@@ -28,12 +28,11 @@ use std::{
 };
 
 use chrono::Utc;
+use futures_util::StreamExt as _;
 use mysql_async::{
     IsolationLevel, Pool, Row, Transaction, TxOpts, Value as MysqlValue, prelude::Queryable,
 };
-use pintail_meta::{
-    CopyMark, FileBegun, LogPlace, MetaStore, SnapshotChunkStatus, SnapshotFence, SourceMark,
-};
+use pintail_meta::{CopyMark, LogPlace, MetaStore, SnapshotChunkStatus, SnapshotFence, SourceMark};
 use pintail_probe::{ProbeReport, SourceColumn, SourceFlavor, SourceTable};
 use pintail_store::{StoreError, TableStore};
 use pintail_types::{DataType, KeyMode, KeyPart, PrimaryKey, SchemaError, StoredRow, Value};
@@ -556,8 +555,20 @@ async fn run_snapshot_inner(
         ),
         Err(reason) => return Err(SnapshotError::GlobalLockUnavailable(reason)),
     };
-    let captured_position = match capture_position(&mut coordinator, report.server.flavor).await {
-        Ok(position) => position,
+    // Without the lock the log goes on between the questions for the position.
+    let captured = async {
+        let before = if globally_consistent || report.server.flavor != SourceFlavor::Mysql {
+            None
+        } else {
+            let executed = "SELECT @@GLOBAL.gtid_executed";
+            let before = answered(coordinator.query_first::<String, _>(executed).await)?;
+            Some(before.unwrap_or_default())
+        };
+        let position = capture_position(&mut coordinator, report.server.flavor).await?;
+        Ok::<_, SnapshotError>((position, before))
+    };
+    let (captured_position, before) = match captured.await {
+        Ok(captured) => captured,
         Err(error) => {
             if globally_consistent {
                 let _unlock = coordinator.query_drop("UNLOCK TABLES").await;
@@ -589,9 +600,9 @@ async fn run_snapshot_inner(
     let marks = marks_of(
         &metadata,
         database_id,
-        &mut coordinator,
+        (&mut coordinator, pool),
         &captured_position,
-        report.server.flavor,
+        (report.server.flavor, before.as_deref()),
         copied_from,
     )
     .await;
@@ -2287,19 +2298,26 @@ pub async fn server_name(connection: &mut mysql_async::Conn) -> Option<String> {
 /// transactions that have none. A source that does not name all of them at the
 /// moment is noted. `None` takes a mark away.
 ///
-/// The file is not opened, which would hold the lock for longer: that it was
-/// there at this time tells it from a later one of its name.
+/// The file is opened for when it says that it was begun, which it says for as
+/// long as it is there: under the lock, or it could be another one by then.
+/// Without the lock, transactions executed `before` the position was asked for
+/// are the only ones certain to be in that file or an earlier one.
 async fn marks_of(
     metadata: &MetaStore,
     database_id: &str,
-    connection: &mut mysql_async::Conn,
+    (connection, pool): (&mut mysql_async::Conn, &Pool),
     position: &SnapshotPosition,
-    flavor: SourceFlavor,
+    (flavor, before): (SourceFlavor, Option<&str>),
     copied_from: Option<String>,
 ) -> Result<Vec<(SourceMark, Option<String>)>, SnapshotError> {
     let mut marks = Vec::new();
     marks.extend(copied_from.map(|server| (SourceMark::CopiedFrom, Some(server))));
-    let SnapshotPosition::Gtid { file, position, .. } = position else {
+    let SnapshotPosition::Gtid {
+        set,
+        file,
+        position,
+    } = position
+    else {
         return Ok(marks);
     };
     if flavor != SourceFlavor::Mysql {
@@ -2307,29 +2325,106 @@ async fn marks_of(
     }
     // In one question: the lock is held.
     let said = connection
-        .query_first::<(String, String, u32), _>(
-            "SELECT @@server_uuid, @@GLOBAL.gtid_mode, UNIX_TIMESTAMP()",
-        )
+        .query_first::<(String, String), _>("SELECT @@server_uuid, @@GLOBAL.gtid_mode")
         .await;
-    let (server, mode, now) = match said {
-        Ok(Some(said)) => said,
-        Ok(None) | Err(mysql_async::Error::Server(_)) => return Ok(marks),
-        Err(error) => return Err(error.into()),
+    let Some((server, mode)) = answered(said)? else {
+        return Ok(marks);
     };
+    if metadata.snapshot_checkpoint(database_id)?.is_some() {
+        // One of the tables, beside others that were copied before.
+        metadata.a_table_is_copied_from(database_id, &server)?;
+        return Ok(marks);
+    }
     let unnamed = !mode.eq_ignore_ascii_case("ON");
-    let owed = metadata.owed_after_a_copy(database_id, &server, unnamed)?;
+    let owed = metadata.owed_while_copying(database_id, &server, unnamed)?;
     marks.push((SourceMark::UnnamedOn, owed));
-    if let (Some(file), Some(position)) = (file.clone(), *position) {
+    let ahead = match before {
+        None => String::new(),
+        Some(before) => connection
+            .exec_first("SELECT GTID_SUBTRACT(?, ?)", (set, before))
+            .await?
+            .unwrap_or_default(),
+    };
+    if let (Some(file), Some(position)) = (file.clone(), *position)
+        && let Some(begun) = file_begun(pool, &server, &file).await?
+    {
         let place = LogPlace {
             server,
             file,
             position,
-            begun: Some(FileBegun::Until(now)),
-            outlived: false,
+            begun,
+            whole: before.is_none(),
+            ahead,
         };
         marks.push((SourceMark::Place, Some(place.encoded())));
     }
     Ok(marks)
+}
+
+/// When `file` in the log of `server` was begun, and by the server of which
+/// number, as its first event says. `None` where it is not dated, or the
+/// account may not read the log.
+async fn file_begun(
+    pool: &Pool,
+    server: &str,
+    file: &str,
+) -> Result<Option<(u32, u32)>, SnapshotError> {
+    /// The lock is held for as long.
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+    /// How often another server may answer at the address.
+    const TRIES: usize = 8;
+    let read = async {
+        for _ in 0..TRIES {
+            let mut connection = pintail_probe::connect(pool).await?;
+            let answers = connection
+                .query_first::<String, _>("SELECT @@server_uuid")
+                .await?;
+            if answers.as_deref() != Some(server) {
+                continue;
+            }
+            let number = log_reader_number(connection.id());
+            let request = mysql_async::BinlogStreamRequest::new(number)
+                .with_filename(file.as_bytes())
+                .with_pos(4)
+                .with_non_blocking();
+            let mut stream = connection.get_binlog_stream(request).await?;
+            while let Some(event) = stream.next().await {
+                let event = event?;
+                let header = event.header();
+                // The event before it only names the file.
+                if header.event_type_raw() == FORMAT_DESCRIPTION_EVENT {
+                    let begun = (header.timestamp(), header.server_id());
+                    return Ok(Some(begun).filter(|(time, _)| *time != 0));
+                }
+            }
+            return Ok(None);
+        }
+        Err(mysql_async::Error::from(std::io::Error::other(
+            "another server answered than is copied from",
+        )))
+    };
+    match tokio::time::timeout(WITHIN, read).await {
+        Ok(begun) => Ok(answered(begun)?),
+        Err(_) => Err(SnapshotError::Mysql(
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the source did not open its log in time",
+            )
+            .into(),
+        )),
+    }
+}
+
+/// The type of the event that begins a log file.
+const FORMAT_DESCRIPTION_EVENT: u8 = 0x0f;
+
+/// A number for a short look at the log: a server ends the stream of a replica
+/// when another of the same number comes.
+fn log_reader_number(connection: u32) -> u32 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.subsec_nanos());
+    0x8000_0000 | (now ^ connection.rotate_left(16))
 }
 
 fn preserve_handoff_position(

@@ -112,22 +112,46 @@ impl SourceMark {
 }
 
 /// A server that did not give every transaction a GTID when it was seen.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Owed {
     /// The server, by its UUID.
     pub server: String,
-    /// Everything was copied from another one since. The rows here are that
-    /// one's then, and what this one wrote matters where it answers itself.
-    pub settled: bool,
+    /// The servers that every table was copied from since, which can be this
+    /// one. What it wrote matters at any other.
+    pub settled_by: Vec<String>,
+    /// The server that everything is being copied from at the moment. Nothing
+    /// is settled before every table is whole.
+    pub copying: Option<String>,
+    /// It was seen so again after it was copied from.
+    pub since: bool,
+    /// A table by itself was copied from it since.
+    pub in_part: bool,
+    /// The copy is made for nothing but what is owed. Two servers that each
+    /// wrote so and answer in turn would be copied in a circle, if either copy
+    /// had the other one owed for again.
+    pub in_turn: bool,
 }
 
-/// When a file of a log was begun, in Unix seconds of its server.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FileBegun {
-    /// The file was opened, and says so: then, by the server of that number.
-    At(u32, u32),
-    /// A copy names the file and does not open it. It was there at that time.
-    Until(u32),
+impl Owed {
+    /// Whether what the server wrote without a GTID may be missing here, and
+    /// not be shown, where `server` answers and its log was not read before.
+    #[must_use]
+    pub fn counts_at(&self, server: &str) -> bool {
+        let own = self.server == server;
+        if let Some(copied) = &self.copying {
+            return copied != server || own && self.since;
+        }
+        let by = |name: &str| self.settled_by.iter().any(|by| by == name);
+        let has_it_all = by(&self.server) && !self.since;
+        let is_like_it = !own && by(server);
+        !has_it_all && !is_like_it
+    }
+
+    /// Whether the log of the server itself has yet to be read past that.
+    #[must_use]
+    pub fn is_unread(&self) -> bool {
+        self.copying.is_none() && (self.since || !self.settled_by.contains(&self.server))
+    }
 }
 
 /// A place in the log of one server: all that says so, or nothing.
@@ -139,11 +163,15 @@ pub struct LogPlace {
     pub file: String,
     /// The offset in it.
     pub position: u64,
-    /// When the file was begun. `None` of a server that does not date it.
-    pub begun: Option<FileBegun>,
-    /// Whether the file was read in a later second of the server's clock than
-    /// the one it was begun in. No other of its name can say it began then.
-    pub outlived: bool,
+    /// When the file says that it was begun, in Unix seconds, and by the
+    /// server of which number. It says the same for as long as it is there.
+    pub begun: (u32, u32),
+    /// Whether every transaction before the place is here. A copy without the
+    /// global read lock can name a place that one of them is on its way to.
+    pub whole: bool,
+    /// The transactions that are here and may be in a later file of this log,
+    /// as they were read elsewhere. The others are in this one or before it.
+    pub ahead: String,
 }
 
 impl LogPlace {
@@ -156,52 +184,84 @@ impl LogPlace {
     /// The place as it is stored.
     #[must_use]
     pub fn encoded(&self) -> String {
-        let begun = match self.begun {
-            Some(FileBegun::At(time, by)) => {
-                format!("{time}{} {by}", if self.outlived { "+" } else { "" })
-            }
-            Some(FileBegun::Until(time)) => format!("<={time} 0"),
-            None => "0 0".to_owned(),
-        };
-        format!("{} {} {begun} {}", self.server, self.position, self.file)
+        let ahead = self.ahead.split_whitespace().collect::<String>();
+        format!(
+            "{} {} {} {} {} {ahead}- {}",
+            self.server,
+            self.position,
+            self.begun.0,
+            self.begun.1,
+            if self.whole { "whole" } else { "part" },
+            self.file,
+        )
     }
 
     fn decoded(stored: &str) -> Option<Self> {
-        let mut parts = stored.splitn(5, ' ');
-        let server = parts.next()?.to_owned();
-        let position = parts.next()?.parse().ok()?;
-        let time = parts.next()?;
-        let (time, outlived) = match time.strip_suffix('+') {
-            Some(time) => (time, true),
-            None => (time, false),
-        };
-        let by = parts.next()?.parse::<u32>().ok()?;
-        let begun = match time.strip_prefix("<=") {
-            Some(time) => Some(FileBegun::Until(time.parse().ok()?)),
-            None => Some(time.parse().ok()?)
-                .filter(|time| *time != 0)
-                .map(|time| FileBegun::At(time, by)),
-        };
+        let mut parts = stored.splitn(7, ' ');
         Some(Self {
-            server,
-            position,
-            begun,
-            outlived,
+            server: parts.next()?.to_owned(),
+            position: parts.next()?.parse().ok()?,
+            begun: (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?),
+            whole: parts.next()? == "whole",
+            ahead: parts.next()?.strip_suffix('-')?.to_owned(),
             file: parts.next().filter(|file| !file.is_empty())?.to_owned(),
         })
     }
 }
 
-/// What stands behind a server that is owed for where it answers itself alone.
-const SETTLED: char = '*';
-
-/// The servers as they are stored, with a space between them.
+/// The servers as they are stored, with a space between them: the name, the
+/// one that is copied from, whether it was seen again, and who settled it.
 fn written(servers: &[Owed]) -> Option<String> {
     let servers = servers.iter().map(|owed| {
-        let mark = if owed.settled { "*" } else { "" };
-        format!("{}{mark}", owed.server)
+        format!(
+            "{} {} {} {} {} {}",
+            owed.server,
+            owed.copying.as_deref().unwrap_or("-"),
+            if owed.since { "again" } else { "-" },
+            if owed.in_part { "part" } else { "-" },
+            if owed.in_turn { "turn" } else { "-" },
+            owed.settled_by.join(",")
+        )
     });
-    Some(servers.collect::<Vec<_>>().join(" ")).filter(|stored| !stored.is_empty())
+    Some(servers.collect::<Vec<_>>().join(";")).filter(|stored| !stored.is_empty())
+}
+
+fn read_owed(stored: &str) -> Option<Owed> {
+    let mut parts = stored.splitn(6, ' ');
+    let server = parts.next().filter(|server| !server.is_empty())?.to_owned();
+    let copying = parts.next()?;
+    let since = parts.next()? == "again";
+    let in_part = parts.next()? == "part";
+    let in_turn = parts.next()? == "turn";
+    let settled_by = parts.next()?.split(',').filter(|name| !name.is_empty());
+    Some(Owed {
+        server,
+        settled_by: settled_by.map(str::to_owned).collect(),
+        copying: (copying != "-").then(|| copying.to_owned()),
+        since,
+        in_part,
+        in_turn,
+    })
+}
+
+/// What is owed when a copy of everything from `server` is begun.
+pub(crate) fn begun_from(
+    metadata: &MetaStore,
+    database_id: &str,
+    server: Option<&str>,
+) -> Result<Option<String>> {
+    let mut servers = metadata.servers_owed_for(database_id)?;
+    let place = metadata.log_place(database_id)?;
+    let has_place = place.is_some_and(|place| Some(place.server.as_str()) == server);
+    let owes = |known: &Owed| server.is_some_and(|server| known.counts_at(server));
+    let in_turn = !has_place && servers.iter().any(owes);
+    for known in &mut servers {
+        // One that is begun again is made for the same as before.
+        if known.copying.is_none() || known.copying.as_deref() != server {
+            known.in_turn = in_turn;
+        }
+    }
+    Ok(written(&servers))
 }
 
 /// What the server a database is of calls itself. It outlives the position,
@@ -707,65 +767,170 @@ impl MetaStore {
     pub fn servers_owed_for(&self, database_id: &str) -> Result<Vec<Owed>> {
         let stored = self.source_mark(SourceMark::UnnamedOn, database_id)?;
         let stored = stored.unwrap_or_default();
-        let owed = |stored: &str| {
-            let server = stored.strip_suffix(SETTLED);
-            Owed {
-                server: server.unwrap_or(stored).to_owned(),
-                settled: server.is_some(),
-            }
-        };
-        Ok(stored.split_whitespace().map(owed).collect())
+        Ok(stored.split(';').filter_map(read_owed).collect())
     }
 
-    /// Puts `server` among them, or takes it away. One that is there stays as
-    /// it is: two servers that answer in turn, one of them for hours without
-    /// `gtid_mode = ON`, would cost a copy each time the other one does.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the settings cannot be read or written.
-    pub fn owe_for_server(&self, database_id: &str, server: &str, owed: bool) -> Result<()> {
-        let mut servers = self.servers_owed_for(database_id)?;
-        if servers.iter().any(|known| known.server == server) == owed {
+    fn change_owed(&self, database_id: &str, change: impl FnOnce(&mut Vec<Owed>)) -> Result<()> {
+        let before = self.servers_owed_for(database_id)?;
+        let mut servers = before.clone();
+        change(&mut servers);
+        if servers == before {
             return Ok(());
-        }
-        if owed {
-            servers.push(Owed {
-                server: server.to_owned(),
-                settled: false,
-            });
-        } else {
-            servers.retain(|known| known.server != server);
         }
         let stored = written(&servers);
         self.set_source_mark(SourceMark::UnnamedOn, database_id, stored.as_deref())
     }
 
-    /// What is owed once everything is copied from `server`: nothing for it,
-    /// but where `unnamed` it goes on without `gtid_mode = ON`, and for any
-    /// other one where that answers itself.
+    /// Puts `server` among them. Where another one was copied from since, that
+    /// stays so: servers that answer in turn, one of them for hours without
+    /// `gtid_mode = ON`, would cost a copy each time another one does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read or written.
+    pub fn owe_for_server(&self, database_id: &str, server: &str) -> Result<()> {
+        self.change_owed(database_id, |servers| {
+            if let Some(known) = servers.iter_mut().find(|known| known.server == server) {
+                known.since |= known.copying.is_some() || !known.is_unread();
+            } else {
+                servers.push(Owed {
+                    server: server.to_owned(),
+                    ..Owed::default()
+                });
+            }
+        })
+    }
+
+    /// The log of `server` was read past the time it was seen so.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read or written.
+    pub fn read_what_was_owed(&self, database_id: &str, server: &str) -> Result<()> {
+        self.change_owed(database_id, |servers| {
+            let Some(at) = servers.iter().position(|known| known.server == server) else {
+                return;
+            };
+            let known = &mut servers[at];
+            if known.copying.is_some() {
+                return;
+            }
+            // What was copied from it is here by that alone, and can go with
+            // the next copy of a table.
+            if known.in_part || known.settled_by.iter().any(|by| by == server) {
+                known.settled_by = vec![server.to_owned()];
+                known.since = false;
+                known.in_part = false;
+            } else {
+                servers.remove(at);
+            }
+        })
+    }
+
+    /// What is owed from the moment on that a copy of everything from `server`
+    /// records its place, `unnamed` being whether that one goes on without
+    /// `gtid_mode = ON`: all of it, until every table is whole.
     ///
     /// # Errors
     ///
     /// Returns an error when the settings cannot be read.
-    pub fn owed_after_a_copy(
+    pub fn owed_while_copying(
         &self,
         database_id: &str,
         server: &str,
         unnamed: bool,
     ) -> Result<Option<String>> {
         let mut servers = self.servers_owed_for(database_id)?;
-        servers.retain(|known| known.server != server);
-        for other in &mut servers {
-            other.settled = true;
-        }
-        if unnamed {
+        if unnamed && !servers.iter().any(|known| known.server == server) {
             servers.push(Owed {
                 server: server.to_owned(),
-                settled: false,
+                ..Owed::default()
             });
         }
+        for known in &mut servers {
+            if known.since {
+                // What it wrote again came from nowhere yet.
+                let own = known.server.clone();
+                known.settled_by.retain(|by| *by != own);
+            }
+            known.copying = Some(server.to_owned());
+            known.since = unnamed && known.server == server;
+        }
         Ok(written(&servers))
+    }
+
+    /// Settles what was owed when a copy of everything was begun, once every
+    /// table is whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the control plane cannot be read or written.
+    pub fn settle_what_was_copied(&self, database_id: &str) -> Result<()> {
+        let owed = self.servers_owed_for(database_id)?;
+        if owed.iter().all(|known| known.copying.is_none()) {
+            return Ok(());
+        }
+        let waits = self.tables(database_id)?.into_iter().any(|table| {
+            table.orphaned_at.is_none() && table.state != "excluded" && !table.copy_complete
+        });
+        if waits {
+            return Ok(());
+        }
+        self.change_owed(database_id, |servers| {
+            for known in servers {
+                let Some(copied) = known.copying.take() else {
+                    continue;
+                };
+                let in_turn = std::mem::take(&mut known.in_turn);
+                if copied == known.server {
+                    known.settled_by.clear();
+                } else {
+                    // The rows are the other one's now.
+                    known
+                        .settled_by
+                        .retain(|by| *by != copied && (in_turn || *by != known.server));
+                }
+                known.settled_by.push(copied);
+                known.in_part = false;
+            }
+        })
+    }
+
+    /// A table of the database is about to be copied from `server` by itself.
+    /// Where the others are from another one, not all of what was written there
+    /// without a GTID is here any more, and what is settled by that is owed
+    /// again. No place in its log says otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read or written.
+    pub fn a_table_is_copied_from(&self, database_id: &str, server: &str) -> Result<()> {
+        let owed = self.servers_owed_for(database_id)?;
+        let mixed = owed
+            .iter()
+            .any(|known| known.copying.as_deref().is_some_and(|from| from != server));
+        let place = self.log_place(database_id)?.map(|place| place.server);
+        let says_nothing = place.filter(|place| place != server).is_some_and(|place| {
+            mixed || owed.iter().any(|known| known.settled_by.contains(&place))
+        });
+        // Before the debt: without a place it counts whatever becomes of this.
+        if says_nothing {
+            self.set_source_mark(SourceMark::Place, database_id, None)?;
+        }
+        self.change_owed(database_id, |servers| {
+            for known in servers {
+                known.in_part |= known.server == server;
+                if mixed {
+                    known.copying = None;
+                    known.in_turn = false;
+                    known.settled_by.clear();
+                    known.since = false;
+                } else if known.copying.is_none() {
+                    known.settled_by.retain(|by| by == server);
+                    known.since &= known.settled_by.contains(&known.server);
+                }
+            }
+        })
     }
 
     /// Whether the database is polled at the moment. A position in a log that
@@ -895,5 +1060,245 @@ impl MetaStore {
     /// Returns an error when the settings cannot be written.
     pub fn clear_copy_mark(&self, mark: CopyMark, database_id: &str, table: &str) -> Result<()> {
         remove_mark(&self.connection, mark, database_id, table)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LogPlace, Owed, SourceMark, read_owed, written};
+    use crate::MetaStore;
+
+    const NOW: &str = "2026-12-26T00:00:00Z";
+
+    /// Two tables that were copied from nowhere yet, and the servers that are
+    /// owed for as `a:[b] from c again`.
+    struct Mirror {
+        _directory: tempfile::TempDir,
+        metadata: MetaStore,
+    }
+
+    impl Mirror {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().expect("directory");
+            let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+            metadata
+                .upsert_database("db", "app", b"unused", NOW)
+                .expect("a database");
+            for table in ["one", "two"] {
+                metadata
+                    .upsert_snapshot_table("db", table, None, None)
+                    .expect("a table");
+            }
+            Self {
+                _directory: directory,
+                metadata,
+            }
+        }
+
+        fn owed(&self) -> Vec<String> {
+            let owed = self.metadata.servers_owed_for("db").expect("read");
+            owed.into_iter()
+                .map(|owed| {
+                    let from = owed
+                        .copying
+                        .map_or(String::new(), |from| format!(" from {from}"));
+                    let again = if owed.since { " again" } else { "" };
+                    format!(
+                        "{}:[{}]{from}{again}",
+                        owed.server,
+                        owed.settled_by.join(",")
+                    )
+                })
+                .collect()
+        }
+
+        /// The marks of a copy of everything from `server`.
+        fn begins(&self, server: &str) {
+            let metadata = &self.metadata;
+            metadata
+                .begin_resnapshot("db", Some(server), NOW)
+                .expect("begin");
+            let owed = metadata
+                .owed_while_copying("db", server, false)
+                .expect("owed");
+            metadata
+                .set_source_mark(SourceMark::UnnamedOn, "db", owed.as_deref())
+                .expect("the debt");
+            let place = LogPlace {
+                server: server.to_owned(),
+                file: "bin.000001".to_owned(),
+                position: 4,
+                begun: (1, 1),
+                whole: true,
+                ahead: String::new(),
+            };
+            metadata
+                .set_source_mark(SourceMark::Place, "db", Some(&place.encoded()))
+                .expect("the place");
+            metadata
+                .insert_snapshot_checkpoint_if_absent(
+                    "db",
+                    "gtid",
+                    Some("a:1"),
+                    Some("bin.000001"),
+                    Some(4),
+                    NOW,
+                )
+                .expect("a position");
+        }
+
+        fn is_whole(&self, table: &str) {
+            self.metadata
+                .finish_table_resnapshot("db", table, "streaming")
+                .expect("whole");
+        }
+
+        fn settles(&self) {
+            self.metadata.settle_what_was_copied("db").expect("settle");
+        }
+
+        fn copies(&self, server: &str) {
+            self.begins(server);
+            self.is_whole("one");
+            self.is_whole("two");
+            self.settles();
+        }
+    }
+
+    #[test]
+    fn a_debt_is_settled_when_every_table_is_whole() {
+        let mirror = Mirror::new();
+        mirror.metadata.owe_for_server("db", "a").expect("owed");
+        mirror.begins("a");
+        mirror.is_whole("one");
+        mirror.settles();
+        assert_eq!(mirror.owed(), ["a:[] from a"]);
+        // The log from there on says nothing of what was written before.
+        mirror
+            .metadata
+            .read_what_was_owed("db", "a")
+            .expect("not paid");
+        assert_eq!(mirror.owed(), ["a:[] from a"]);
+        mirror.is_whole("two");
+        mirror.settles();
+        assert_eq!(mirror.owed(), ["a:[a]"]);
+    }
+
+    #[test]
+    fn the_rest_of_a_copy_from_another_server_settles_nothing() {
+        let mirror = Mirror::new();
+        mirror.metadata.owe_for_server("db", "a").expect("owed");
+        mirror.begins("a");
+        mirror.is_whole("one");
+        mirror
+            .metadata
+            .a_table_is_copied_from("db", "b")
+            .expect("noted");
+        mirror.is_whole("two");
+        mirror.settles();
+        assert_eq!(mirror.owed(), ["a:[]"]);
+        assert_eq!(mirror.metadata.log_place("db").expect("read"), None);
+        // And after a whole one that single table comes from elsewhere.
+        mirror.copies("a");
+        assert_eq!(mirror.owed(), ["a:[a]"]);
+        mirror
+            .metadata
+            .a_table_is_copied_from("db", "a")
+            .expect("noted");
+        assert_eq!(mirror.owed(), ["a:[a]"]);
+        assert!(mirror.metadata.log_place("db").expect("read").is_some());
+        mirror
+            .metadata
+            .a_table_is_copied_from("db", "b")
+            .expect("noted");
+        assert_eq!(mirror.owed(), ["a:[]"]);
+        assert_eq!(mirror.metadata.log_place("db").expect("read"), None);
+    }
+
+    /// Each of three servers was seen so. They cost one copy each, and a copy
+    /// for another reason has the ones before it owed again.
+    #[test]
+    fn servers_in_turn_are_copied_once_each() {
+        let mirror = Mirror::new();
+        for server in ["a", "b", "c"] {
+            mirror.metadata.owe_for_server("db", server).expect("owed");
+        }
+        let counts = |server: &str| {
+            let owed = mirror.metadata.servers_owed_for("db").expect("read");
+            owed.iter().any(|owed| owed.counts_at(server))
+        };
+        let mut copies = 0;
+        for _ in 0..4 {
+            for server in ["a", "b", "c"] {
+                if counts(server) {
+                    mirror.copies(server);
+                    copies += 1;
+                }
+            }
+        }
+        assert!(copies <= 5, "{copies}: {:?}", mirror.owed());
+        assert!(!["a", "b", "c"].into_iter().any(counts));
+        // The place is in the log of the last one: a copy from it by itself
+        // is for another reason than a debt.
+        let last = mirror.metadata.log_place("db").expect("read");
+        mirror.copies(&last.expect("a place").server);
+        assert!(
+            ["a", "b", "c"].into_iter().any(counts),
+            "{:?}",
+            mirror.owed()
+        );
+    }
+
+    #[test]
+    fn what_is_read_from_the_log_is_paid() {
+        let mirror = Mirror::new();
+        let metadata = &mirror.metadata;
+        metadata.owe_for_server("db", "a").expect("owed");
+        metadata.read_what_was_owed("db", "a").expect("paid");
+        assert!(mirror.owed().is_empty());
+        mirror.metadata.owe_for_server("db", "a").expect("owed");
+        mirror.copies("a");
+        // Seen so again, and its log read past that: its rows are still here by
+        // the copy.
+        metadata.owe_for_server("db", "a").expect("owed");
+        assert_eq!(mirror.owed(), ["a:[a] again"]);
+        metadata.read_what_was_owed("db", "a").expect("paid");
+        assert_eq!(mirror.owed(), ["a:[a]"]);
+    }
+
+    #[test]
+    fn what_is_owed_is_read_as_it_was_written() {
+        let owed = [
+            Owed {
+                server: "a".to_owned(),
+                ..Owed::default()
+            },
+            Owed {
+                server: "b".to_owned(),
+                settled_by: vec!["a".to_owned(), "b".to_owned()],
+                copying: Some("c".to_owned()),
+                since: true,
+                in_part: true,
+                in_turn: true,
+            },
+        ];
+        let stored = written(&owed).expect("servers");
+        let read = stored.split(';').filter_map(read_owed).collect::<Vec<_>>();
+        assert_eq!(read, owed);
+        assert_eq!(written(&[]), None);
+        let place = LogPlace {
+            server: "a".to_owned(),
+            file: "bin with a space.000001".to_owned(),
+            position: 900,
+            begun: (70, 1),
+            whole: false,
+            ahead: "a:1-9,b:3".to_owned(),
+        };
+        assert_eq!(LogPlace::decoded(&place.encoded()), Some(place.clone()));
+        let nothing = LogPlace {
+            ahead: String::new(),
+            ..place
+        };
+        assert_eq!(LogPlace::decoded(&nothing.encoded()), Some(nothing));
     }
 }
