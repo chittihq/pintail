@@ -2840,6 +2840,9 @@ pub struct MemoryTracker {
     /// the first and not the second - it has borrowed nothing itself - which
     /// is what stops two trackers from repaying one debt twice.
     shared_charged: std::sync::atomic::AtomicUsize,
+    /// Bytes held that the shared pool counts and `used` does not, for as
+    /// long as a step below or beside their holder needs the room.
+    aside: std::sync::atomic::AtomicUsize,
     spill: spill::QuerySpill,
     /// Present while the execution is profiled; operators built under this
     /// tracker wrap themselves and record here.
@@ -2922,6 +2925,7 @@ impl Clone for MemoryTracker {
             // Zero: the clone has taken nothing from the shared budget, so it
             // owes nothing and must not repay the original's debt.
             shared_charged: std::sync::atomic::AtomicUsize::new(0),
+            aside: std::sync::atomic::AtomicUsize::new(0),
             spill: self.spill.clone(),
             profile: self.profile.clone(),
             outer_sets: std::sync::Arc::clone(&self.outer_sets),
@@ -3003,6 +3007,7 @@ impl MemoryTracker {
             peak: std::sync::atomic::AtomicUsize::new(0),
             charges_shared: true,
             shared_charged: std::sync::atomic::AtomicUsize::new(0),
+            aside: std::sync::atomic::AtomicUsize::new(0),
             spill: spill::QuerySpill::new(),
             profile: None,
             outer_sets: outer_set::StatementSets::default(),
@@ -3023,6 +3028,7 @@ impl MemoryTracker {
             peak: std::sync::atomic::AtomicUsize::new(0),
             charges_shared: false,
             shared_charged: std::sync::atomic::AtomicUsize::new(0),
+            aside: std::sync::atomic::AtomicUsize::new(0),
             spill: self.spill.clone(),
             profile: self.profile.clone(),
             outer_sets: std::sync::Arc::clone(&self.outer_sets),
@@ -3047,6 +3053,7 @@ impl MemoryTracker {
             peak: std::sync::atomic::AtomicUsize::new(0),
             charges_shared: self.charges_shared,
             shared_charged: std::sync::atomic::AtomicUsize::new(0),
+            aside: std::sync::atomic::AtomicUsize::new(0),
             spill: self.spill.clone(),
             profile: self.profile.clone(),
             outer_sets: std::sync::Arc::clone(&self.outer_sets),
@@ -3238,6 +3245,69 @@ impl MemoryTracker {
         if self.charges_shared {
             self.repay_shared(bytes);
         }
+    }
+
+    /// Bytes held beside the statement's own limit.
+    fn aside(&self) -> usize {
+        self.aside.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes `bytes` that stay held off the statement's own limit. The
+    /// process-wide budget goes on counting them.
+    fn set_aside(&self, bytes: usize) {
+        self.release_local(bytes);
+        self.aside
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Puts `bytes` set aside back under the statement's own limit; they
+    /// stay aside, and the answer is `false`, where it has no room.
+    fn take_back(&self, bytes: usize) -> bool {
+        let taken = self.used.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |used| {
+                used.checked_add(bytes)
+                    .filter(|requested| *requested <= self.limit)
+            },
+        );
+        if let Ok(used) = taken {
+            self.peak
+                .fetch_max(used + bytes, std::sync::atomic::Ordering::Relaxed);
+            self.forget_aside(bytes);
+        }
+        taken.is_ok()
+    }
+
+    /// Counts `bytes` that are held already and that neither ceiling has
+    /// room for, as set aside.
+    fn count_aside(&self, bytes: usize) {
+        self.aside
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        if self.charges_shared {
+            shared_memory_budget().count_held(bytes);
+            if let Some(cancellation) = &self.cancellation {
+                cancellation.reserve(bytes);
+            }
+            self.shared_charged
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Releases bytes that were set aside.
+    fn release_aside(&self, bytes: usize) {
+        self.forget_aside(bytes);
+        if self.charges_shared {
+            self.repay_shared(bytes);
+        }
+    }
+
+    fn forget_aside(&self, bytes: usize) {
+        let _ = self.aside.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |aside| Some(aside.saturating_sub(bytes)),
+        );
     }
 
     /// Returns up to `bytes` of this tracker's shared debt.

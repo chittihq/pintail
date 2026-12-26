@@ -759,7 +759,8 @@ fn look<'a>(
             }
         }
         let mut reserved = 0;
-        let keys = probe_key_set(&batches, key, mode, &mut reserved, memory)?;
+        let held = batches.iter().map(|(batch, bytes)| (batch, *bytes));
+        let keys = probe_key_set(held, key, mode, &mut reserved, memory)?;
         Ok((charged() <= ceiling).then_some((batches, keys, reserved)))
     };
     match read() {

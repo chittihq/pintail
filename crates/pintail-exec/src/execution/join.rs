@@ -945,7 +945,7 @@ pub(super) struct HashJoinState {
     /// Min/max of non-null build keys, for probe-side scan restriction.
     pub(super) key_bounds: Option<(Value, Value)>,
     batch: Option<RecordBatch>,
-    batch_reserved: usize,
+    batch_reserved: Held,
     /// [`probe_row_bytes`] of `batch`, taken once as it loads.
     batch_row_bytes: usize,
     row: usize,
@@ -953,9 +953,9 @@ pub(super) struct HashJoinState {
     left_values: Option<Vec<Value>>,
     left_key: Option<JoinHashKey>,
     left_reserved: usize,
-    /// Probe batches read ahead of the build, each with the bytes it holds
-    /// against the ceiling; served before the probe input is pulled again.
-    prefetched: VecDeque<(RecordBatch, usize)>,
+    /// Probe batches read ahead of the build, each with what it is charged;
+    /// served before the probe input is pulled again.
+    prefetched: VecDeque<(RecordBatch, Held)>,
     /// Output batches probed ahead on the pool, in probe order, each with
     /// the bytes it holds against the ceiling; served before anything else.
     ready: VecDeque<(RecordBatch, usize)>,
@@ -981,6 +981,58 @@ pub(super) struct HashJoinState {
     build_reserved: usize,
 }
 
+/// What a probe batch is charged for as long as it is held. The statement's
+/// own limit may give the bytes up to a step that needs the room, for the
+/// batch would not be there if it were read one at a time; the server's
+/// budget never does.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Held {
+    bytes: usize,
+    aside: bool,
+}
+
+impl Held {
+    /// Bytes reserved like any other.
+    const fn reserved(bytes: usize) -> Self {
+        Self {
+            bytes,
+            aside: false,
+        }
+    }
+
+    /// Counts a batch that is there and that nothing had room for.
+    fn beside(batch: &RecordBatch, memory: &MemoryTracker) -> Self {
+        let bytes = batch.estimated_bytes();
+        memory.count_aside(bytes);
+        Self { bytes, aside: true }
+    }
+
+    /// Gives the room up: whether there was any.
+    fn set_aside(&mut self, memory: &MemoryTracker) -> bool {
+        if self.aside || self.bytes == 0 {
+            return false;
+        }
+        memory.set_aside(self.bytes);
+        self.aside = true;
+        true
+    }
+
+    /// Takes the room again, if there is any: whether the bytes are under
+    /// the statement's limit.
+    fn take_back(&mut self, memory: &MemoryTracker) -> bool {
+        self.aside = self.aside && !memory.take_back(self.bytes);
+        !self.aside
+    }
+
+    fn release(self, memory: &MemoryTracker) {
+        if self.aside {
+            memory.release_aside(self.bytes);
+        } else {
+            memory.release(self.bytes);
+        }
+    }
+}
+
 impl HashJoinState {
     /// The next probe batch: one read ahead first, whose charge is given
     /// back before the probe makes its own.
@@ -989,8 +1041,8 @@ impl HashJoinState {
         left: &mut PullOperator,
         memory: &MemoryTracker,
     ) -> Result<Option<RecordBatch>, ExecError> {
-        if let Some((batch, bytes)) = self.prefetched.pop_front() {
-            memory.release(bytes);
+        if let Some((batch, held)) = self.prefetched.pop_front() {
+            held.release(memory);
             return Ok(Some(batch));
         }
         if let Some(error) = self.input_failed.take() {
@@ -1004,16 +1056,13 @@ impl HashJoinState {
         Ok(next)
     }
 
-    /// Gives back what the batches read ahead are charged, so that the
-    /// serial probe has the room it would have without them: whether there
-    /// was anything. A round reads no more than a part of what is left.
-    fn uncharge_ahead(&mut self, memory: &MemoryTracker) -> bool {
-        let mut charged = 0_usize;
-        for (_, bytes) in &mut self.prefetched {
-            charged = charged.saturating_add(std::mem::take(bytes));
-        }
-        memory.release(charged);
-        charged > 0
+    /// Sets the batches read ahead aside, so that the serial probe has the
+    /// room it would have without them: whether there was anything. A round
+    /// reads no more than a part of what is left.
+    fn set_ahead_aside(&mut self, memory: &MemoryTracker) -> bool {
+        self.prefetched
+            .iter_mut()
+            .fold(false, |any, (_, held)| held.set_aside(memory) || any)
     }
 
     /// A finished resident build holding `held` bytes, about to be probed.
@@ -1023,7 +1072,7 @@ impl HashJoinState {
             grace: None,
             key_bounds: Some(key_bounds),
             batch: None,
-            batch_reserved: 0,
+            batch_reserved: Held::default(),
             batch_row_bytes: 0,
             row: 0,
             match_index: 0,
@@ -1216,8 +1265,8 @@ impl HashJoinState {
         if let Some(grace) = &mut self.grace {
             grace.release(memory);
         }
-        for (_, bytes) in self.prefetched.drain(..) {
-            memory.release(bytes);
+        for (_, held) in self.prefetched.drain(..) {
+            held.release(memory);
         }
         for (_, bytes) in self.ready.drain(..) {
             memory.release(bytes);
@@ -1229,8 +1278,7 @@ impl HashJoinState {
         self.batch = None;
         self.row = 0;
         self.match_index = 0;
-        memory.release(self.batch_reserved);
-        self.batch_reserved = 0;
+        std::mem::take(&mut self.batch_reserved).release(memory);
     }
 }
 
@@ -1887,7 +1935,7 @@ pub(super) fn build_hash_join_state(
         grace,
         key_bounds,
         batch: None,
-        batch_reserved: 0,
+        batch_reserved: Held::default(),
         batch_row_bytes: 0,
         row: 0,
         match_index: 0,
@@ -1909,12 +1957,19 @@ pub(super) fn build_hash_join_state(
 /// ended within the caps, the set of keys it carries.
 #[derive(Default)]
 pub(super) struct ProbePrefetch {
-    pub(super) batches: VecDeque<(RecordBatch, usize)>,
+    pub(super) batches: VecDeque<(RecordBatch, Held)>,
     pub(super) keys: Option<Arc<HashSet<JoinHashKey>>>,
     /// The complete key set of each additional key, in order, when the
     /// read-ahead collected them; empty otherwise.
     pub(super) extra_keys: Vec<Arc<HashSet<JoinHashKey>>>,
     pub(super) keys_reserved: usize,
+}
+
+impl ProbePrefetch {
+    /// The batches with the bytes of each.
+    fn held(&self) -> impl Iterator<Item = (&RecordBatch, usize)> {
+        self.batches.iter().map(|(batch, held)| (batch, held.bytes))
+    }
 }
 
 /// Probe rows read ahead of the build before the join gives up on
@@ -2037,12 +2092,12 @@ pub(super) fn prefetch_probe(
             keys_reserved = keys_reserved.saturating_add(cost);
             keys.insert(key);
         }
-        prefetch.batches.push_back((batch, bytes));
+        prefetch.batches.push_back((batch, Held::reserved(bytes)));
     };
     if complete {
         for (extra_left, _, extra_mode) in extra_keys {
             let extra = probe_key_set(
-                &prefetch.batches,
+                prefetch.held(),
                 extra_left,
                 *extra_mode,
                 &mut keys_reserved,
@@ -2097,7 +2152,7 @@ pub(super) fn peek_small_probe(
         memory.reserve(bytes)?;
         held = held.saturating_add(bytes);
         rows = rows.saturating_add(u64::try_from(batch.visible_row_count()).unwrap_or(u64::MAX));
-        prefetch.batches.push_back((batch, bytes));
+        prefetch.batches.push_back((batch, Held::reserved(bytes)));
     }
     if rows > 0
         && build_estimate
@@ -2107,7 +2162,7 @@ pub(super) fn peek_small_probe(
     }
     let mut keys_reserved = 0_usize;
     let keys = probe_key_set(
-        &prefetch.batches,
+        prefetch.held(),
         left_key,
         key_mode,
         &mut keys_reserved,
@@ -2115,7 +2170,7 @@ pub(super) fn peek_small_probe(
     )?;
     for (extra_left, _, extra_mode) in extra_keys {
         let extra = probe_key_set(
-            &prefetch.batches,
+            prefetch.held(),
             extra_left,
             *extra_mode,
             &mut keys_reserved,
@@ -2130,8 +2185,8 @@ pub(super) fn peek_small_probe(
 
 /// The distinct normalized values of `key` over the held probe batches,
 /// charging each new one to `reserved`.
-pub(super) fn probe_key_set(
-    batches: &VecDeque<(RecordBatch, usize)>,
+pub(super) fn probe_key_set<'batch>(
+    batches: impl Iterator<Item = (&'batch RecordBatch, usize)>,
     key: &CompiledExpr,
     key_mode: JoinKeyMode,
     reserved: &mut usize,
@@ -3406,12 +3461,12 @@ fn load_probe_batch(
     };
     let batch_bytes = batch.estimated_bytes();
     if let Err(short) = memory.reserve(batch_bytes) {
-        if !state.uncharge_ahead(memory) {
+        if !state.set_ahead_aside(memory) {
             return Err(short);
         }
         memory.reserve(batch_bytes)?;
     }
-    state.batch_reserved = batch_bytes;
+    state.batch_reserved = Held::reserved(batch_bytes);
     state.batch_row_bytes = batch_bytes / batch.row_count().max(1);
     state.probe_batches += 1;
     state.batch = Some(batch);
@@ -3482,7 +3537,7 @@ fn next_parallel_probe(
     }
     state.clear_batch(memory);
     loop {
-        let (round, round_bytes) = read_round(left, state, memory, width)?;
+        let round = read_round(left, state, memory, width)?;
         let build = &state.build;
         let room = RoundRoom {
             memory,
@@ -3490,21 +3545,30 @@ fn next_parallel_probe(
         };
         let probed = round
             .par_iter()
-            .map(|batch| {
+            .map(|(batch, _)| {
                 WorkerWarnings::capture(|| probe_whole_batch(probe, build, batch, residual, &room))
             })
             .collect::<Vec<_>>();
-        memory.release(round_bytes);
         let mut probed = round.into_iter().zip(probed);
-        for (batch, (outputs, warnings)) in probed.by_ref() {
+        for ((batch, mut held), (outputs, warnings)) in probed.by_ref() {
             warnings.replay();
-            let mut made = outputs?;
+            let mut made = match outputs {
+                Ok(made) => made,
+                Err(stopped) => {
+                    held.release(memory);
+                    for ((_, held), _) in probed {
+                        held.release(memory);
+                    }
+                    return Err(stopped);
+                }
+            };
             state.ready.extend(made.outputs.drain(..));
             if let Some((row, match_index)) = made.rest {
                 // The serial probe goes on from here, and what was made of
                 // the batches after this one is made again in its turn.
                 state.batch_row_bytes = probe_row_bytes(&batch);
-                state.batch_reserved = held_bytes(&batch, memory);
+                held.take_back(memory);
+                state.batch_reserved = held;
                 state.batch = Some(batch);
                 state.row = row;
                 state.match_index = match_index;
@@ -3514,11 +3578,12 @@ fn next_parallel_probe(
                 });
                 break;
             }
+            drop(batch);
+            held.release(memory);
         }
-        for (batch, (outputs, _)) in probed.rev() {
+        for (read, (outputs, _)) in probed.rev() {
             drop(outputs);
-            let held = held_bytes(&batch, memory);
-            state.prefetched.push_front((batch, held));
+            state.prefetched.push_front(read);
         }
         if let Some((output, bytes)) = state.ready.pop_front() {
             memory.release(bytes);
@@ -3536,33 +3601,35 @@ fn next_parallel_probe(
     }
 }
 
-/// Up to `width` probe batches to probe at once, and what they are charged.
-/// None are left where the input has ended.
+/// Up to `width` probe batches to probe at once, each with what it is
+/// charged. None are left where the input has ended.
 fn read_round(
     left: &mut PullOperator,
     state: &mut HashJoinState,
     memory: &MemoryTracker,
     width: usize,
-) -> Result<(Vec<RecordBatch>, usize), ExecError> {
-    let mut round = Vec::with_capacity(width);
+) -> Result<Vec<(RecordBatch, Held)>, ExecError> {
+    let mut round: Vec<(RecordBatch, Held)> = Vec::with_capacity(width);
     let mut round_bytes = 0_usize;
-    let most = memory.remaining() / 4;
+    // The input may be a join that reads rounds too, while this one is set
+    // aside. A quarter of what neither the statement nor the rounds above
+    // hold is less at each, so that all together fit into what was left.
+    let most = memory.remaining().saturating_sub(memory.aside()) / 4;
     while round.len() < width {
-        // The input has the room it would have if nothing were read
-        // ahead, so what the round holds, a quarter of what is left at
-        // most, is not charged while the input works.
-        memory.release(round_bytes);
-        let next = state.next_input(left, memory);
-        let charged = memory.reserve(round_bytes).is_ok();
-        if !charged {
-            round_bytes = 0;
+        // The input has the room it would have if nothing were read ahead.
+        for (_, held) in &mut round {
+            held.set_aside(memory);
         }
+        let next = state.next_input(left, memory);
+        let room = round.iter_mut().all(|(_, held)| held.take_back(memory));
         let batch = match next {
             Ok(Some(batch)) => batch,
             Ok(None) => break,
             Err(error) if round.is_empty() => return Err(error),
             Err(stopped @ (ExecError::QueryCancelled | ExecError::QueryTimedOut)) => {
-                memory.release(round_bytes);
+                for (_, held) in round {
+                    held.release(memory);
+                }
                 return Err(stopped);
             }
             Err(error) => {
@@ -3572,34 +3639,23 @@ fn read_round(
             }
         };
         let bytes = batch.estimated_bytes();
-        if !round.is_empty()
-            && (!charged
-                || round_bytes.saturating_add(bytes) > most
-                || memory.reserve(bytes).is_err())
+        if round.is_empty() {
+            memory.reserve(bytes)?;
+        } else if !room
+            || round_bytes.saturating_add(bytes) > most
+            || memory.reserve(bytes).is_err()
         {
             // The round is as large as the ceiling allows; this batch
             // opens the next one.
-            state.prefetched.push_front((batch, 0));
+            let held = Held::beside(&batch, memory);
+            state.prefetched.push_front((batch, held));
             break;
-        }
-        if round.is_empty() {
-            memory.reserve(bytes)?;
         }
         round_bytes = round_bytes.saturating_add(bytes);
         state.probe_batches += 1;
-        round.push(batch);
+        round.push((batch, Held::reserved(bytes)));
     }
-    Ok((round, round_bytes))
-}
-
-/// Charges `batch` where the ceiling has room for it: what was charged.
-fn held_bytes(batch: &RecordBatch, memory: &MemoryTracker) -> usize {
-    let bytes = batch.estimated_bytes();
-    if memory.reserve(bytes).is_ok() {
-        bytes
-    } else {
-        0
-    }
+    Ok(round)
 }
 
 /// Room the outputs of a round have together: half of what the statement
@@ -3737,7 +3793,7 @@ fn next_hash_join_columns(
             &mut state.match_index,
             memory,
         ) {
-            Err(ExecError::MemoryLimitExceeded { .. }) if state.uncharge_ahead(memory) => {
+            Err(ExecError::MemoryLimitExceeded { .. }) if state.set_ahead_aside(memory) => {
                 drop(warned.take_since());
                 (state.row, state.match_index) = before;
             }
@@ -3866,7 +3922,7 @@ fn next_hash_join_residual_columns(
             reads,
             memory,
         ) {
-            Err(ExecError::MemoryLimitExceeded { .. }) if state.uncharge_ahead(memory) => {
+            Err(ExecError::MemoryLimitExceeded { .. }) if state.set_ahead_aside(memory) => {
                 drop(warned.take_since());
                 state.row = before;
             }
@@ -4409,8 +4465,8 @@ fn prepare_hash_join_left(
             // read-ahead reservation is handed back before the probe takes
             // its own, so the bytes are charged once.
             let next = match state.prefetched.pop_front() {
-                Some((batch, bytes)) => {
-                    memory.release(bytes);
+                Some((batch, held)) => {
+                    held.release(memory);
                     Some(batch)
                 }
                 None => left.next_batch(memory)?,
@@ -4422,7 +4478,7 @@ fn prepare_hash_join_left(
             };
             let batch_bytes = batch.estimated_bytes();
             memory.reserve(batch_bytes)?;
-            state.batch_reserved = batch_bytes;
+            state.batch_reserved = Held::reserved(batch_bytes);
             state.batch_row_bytes = batch_bytes / batch.row_count().max(1);
             state.batch = Some(batch);
         }
@@ -5869,7 +5925,7 @@ impl LoopKeys {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::{HashJoinState, MemoryTracker, PartitionedBuild, RecordBatch};
+    use super::{HashJoinState, Held, MemoryTracker, PartitionedBuild, RecordBatch};
 
     /// Everything a probe holds comes back when the plan stops early.
     ///
@@ -5886,7 +5942,7 @@ mod tests {
             grace: None,
             key_bounds: None,
             batch: None,
-            batch_reserved: 0,
+            batch_reserved: Held::default(),
             batch_row_bytes: 0,
             row: 0,
             match_index: 0,
@@ -5910,15 +5966,16 @@ mod tests {
             memory.reserve(bytes).expect("reserve");
             match field {
                 0 => state.filter_reserved = bytes,
-                1 => state.batch_reserved = bytes,
+                1 => state.batch_reserved = Held::reserved(bytes),
                 3 => state.build_reserved = bytes,
                 _ => state.left_reserved = bytes,
             }
         }
         memory.reserve(512).expect("reserve");
-        state
-            .prefetched
-            .push_back((RecordBatch::new(0, Vec::new()).expect("batch"), 512));
+        state.prefetched.push_back((
+            RecordBatch::new(0, Vec::new()).expect("batch"),
+            Held::reserved(512),
+        ));
         assert!(memory.used() > baseline, "the state is holding something");
         state.release_all(&memory);
         assert_eq!(
@@ -5943,7 +6000,7 @@ mod tests {
             grace: Some(grace),
             key_bounds: None,
             batch: None,
-            batch_reserved: 0,
+            batch_reserved: Held::default(),
             batch_row_bytes: 0,
             row: 0,
             match_index: 0,

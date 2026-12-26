@@ -13,7 +13,10 @@ use pintail_catalog::{
     CatalogSnapshot, DatabaseEntry, DatabaseId, TableEntry, TableId, TableStatistics,
 };
 use pintail_exec::collation::Collation;
-use pintail_exec::{Execution, LogicalPlanner, Optimizer, PhysicalPlanner, SnapshotScanProvider};
+use pintail_exec::{
+    BatchStream, ExecError, Execution, LogicalPlanner, Optimizer, PhysicalPlanner, RecordBatch,
+    Scan, ScanProvider, SnapshotScanProvider, shared_memory_budget,
+};
 use pintail_sql::{Binder, parse_statement};
 use pintail_store::{StoreOptions, TableStore};
 use pintail_types::{Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchema, Value};
@@ -206,7 +209,19 @@ impl Fixture {
         &self,
         memory: usize,
         sql: &str,
+        take: impl FnMut(String),
+    ) -> Result<(), String> {
+        self.read_through(memory, sql, take, |tables| Box::new(tables))
+    }
+
+    /// [`Self::try_each_row`] with the tables read through what `through`
+    /// makes of them.
+    fn read_through(
+        &self,
+        memory: usize,
+        sql: &str,
         mut take: impl FnMut(String),
+        through: impl for<'t> FnOnce(SnapshotScanProvider<'t>) -> Box<dyn ScanProvider + 't>,
     ) -> Result<(), String> {
         let snapshots = self
             .tables
@@ -220,6 +235,7 @@ impl Fixture {
                 .map(|(snapshot, id)| (DatabaseId::new(1), TableId::new(id), snapshot)),
         )
         .expect("provider");
+        let provider = through(provider);
         let bound = Binder::new(&self.catalog, Some("app"))
             .bind(&parse_statement(sql).expect("parse"))
             .unwrap_or_else(|error| panic!("bind {sql}: {error}"));
@@ -228,8 +244,9 @@ impl Fixture {
             Collation::default(),
         )
         .expect("plan");
-        let mut execution = Execution::start(physical, &provider, memory, Collation::default())
-            .map_err(|error| error.to_string())?;
+        let mut execution =
+            Execution::start(physical, provider.as_ref(), memory, Collation::default())
+                .map_err(|error| error.to_string())?;
         while let Some(batch) = execution.next_batch().map_err(|error| error.to_string())? {
             for row in batch.selection().selected_rows() {
                 take(format!(
@@ -418,6 +435,119 @@ fn a_round_does_not_fail_on_rows_the_serial_probe_never_reaches() {
             assert!(fixture.try_run(1 << 31, sql) == serial, "{sql}");
         }
     }
+}
+
+/// Reads of the first table: before each, what the server counts as used,
+/// and the bytes the reads before it handed out.
+type Reads = std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>;
+
+struct Watched<'t> {
+    tables: SnapshotScanProvider<'t>,
+    reads: Reads,
+}
+
+impl ScanProvider for Watched<'_> {
+    fn open_scan(
+        &self,
+        scan: &Scan,
+        memory_limit: usize,
+    ) -> Result<Box<dyn BatchStream>, ExecError> {
+        let mut stream = self.tables.open_scan(scan, memory_limit)?;
+        Ok(if scan.table.table_name == "members" {
+            // Each batch four times, and nothing held but them, so that what
+            // is counted beside them is the join's.
+            let mut batches = Vec::new();
+            while let Some(batch) = stream.next_batch(memory_limit)? {
+                batches.extend(std::iter::repeat_n(batch, 4));
+            }
+            Box::new(WatchedStream {
+                batches: batches.into_iter(),
+                reads: Reads::clone(&self.reads),
+                handed: 0,
+            })
+        } else {
+            stream
+        })
+    }
+}
+
+struct WatchedStream {
+    batches: std::vec::IntoIter<RecordBatch>,
+    reads: Reads,
+    handed: usize,
+}
+
+impl BatchStream for WatchedStream {
+    fn next_batch(&mut self, _: usize) -> Result<Option<RecordBatch>, ExecError> {
+        self.reads
+            .lock()
+            .expect("reads")
+            .push((shared_memory_budget().used(), self.handed));
+        let batch = self.batches.next();
+        self.handed += batch.as_ref().map_or(0, RecordBatch::estimated_bytes);
+        Ok(batch)
+    }
+
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+
+    fn next_batch_memory_upper_bound(&self, _: usize) -> usize {
+        0
+    }
+}
+
+/// What a round holds is off the statement's limit while its input reads,
+/// and on the server's budget all the same: other statements would take the
+/// room a second time.
+#[test]
+fn what_a_round_holds_is_counted_while_its_input_reads() {
+    const WIDTH: usize = 4;
+    shared_memory_budget().set_limit(1 << 40);
+    let reads = Reads::default();
+    let rows = rayon::ThreadPoolBuilder::new()
+        .num_threads(WIDTH)
+        .build()
+        .expect("pool")
+        .install(|| {
+            let fixture = Fixture::new(600_000);
+            let mut rows = 0_u64;
+            fixture
+                .read_through(
+                    1 << 31,
+                    "SELECT m.id, m.since, s.id FROM members m LEFT JOIN steps s ON s.id = m.id",
+                    |_| rows += 1,
+                    |tables| {
+                        Box::new(Watched {
+                            tables,
+                            reads: Reads::clone(&reads),
+                        })
+                    },
+                )
+                .expect("answer");
+            rows
+        });
+    assert_eq!(rows, 4 * 600_000);
+    let reads = reads.lock().expect("reads");
+    println!("{reads:?}");
+    // From one read to the next inside a round, what was handed out in
+    // between is held: every round but the last has such reads.
+    let batches = reads.len() - 1;
+    let counted = reads
+        .windows(2)
+        .filter(|pair| {
+            let handed = pair[1].1 - pair[0].1;
+            handed > 0 && pair[1].0 >= pair[0].0 + handed
+        })
+        .count();
+    assert!(
+        batches >= 4 * WIDTH,
+        "{batches} batches make too few rounds"
+    );
+    assert!(
+        counted >= batches / 2,
+        "{counted} of {batches} reads found the batch before them counted"
+    );
 }
 
 /// What a round has read ahead takes no room from the operators that make

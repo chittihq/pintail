@@ -174,6 +174,18 @@ impl MemoryBudget {
             })
     }
 
+    /// Counts `bytes` that are held already, whether there is room for them
+    /// or not: what is reserved next finds the budget as full as it is.
+    pub(super) fn count_held(&self, bytes: usize) {
+        if self.limit() > 0 {
+            let _ = self
+                .used
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    Some(used.saturating_add(bytes))
+                });
+        }
+    }
+
     /// The most that planning may hold of the budget: a quarter is left to
     /// statements that run, which statements that plan would fill.
     fn most_planned(&self) -> usize {
