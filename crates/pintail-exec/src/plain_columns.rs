@@ -6,6 +6,13 @@
 //! from one that does not. Over the plan that is plain to see, and for any
 //! other text the reading is a copy of the column for nothing.
 
+//!
+//! A plan can be a thousand set operations inside each other, so what is
+//! plain is worked out once for each of them, from the inside out.
+
+use std::collections::HashMap;
+
+use pintail_catalog::{DatabaseId, TableId};
 use pintail_sql::{BoundColumn, BoundExpr, BoundExprKind, ScalarFunction};
 use pintail_types::{DataType, Value};
 
@@ -13,12 +20,27 @@ use crate::logical::LogicalPlan;
 
 /// Drops every such reading in the select lists of `plan`.
 pub(crate) fn drop_plain_readings(plan: &mut LogicalPlan) {
+    if has_reading(plan) {
+        drop_below(plan);
+    }
+}
+
+fn is_reading(expr: &BoundExpr) -> bool {
+    matches!(
+        expr.kind,
+        BoundExprKind::Scalar {
+            function: ScalarFunction::PlainText,
+            ..
+        }
+    )
+}
+
+fn has_reading(plan: &LogicalPlan) -> bool {
+    pintail_sql::planning::visit();
     match plan {
-        LogicalPlan::Empty | LogicalPlan::OneRow | LogicalPlan::Scan(_) => {}
+        LogicalPlan::Empty | LogicalPlan::OneRow | LogicalPlan::Scan(_) => false,
         LogicalPlan::CrossJoin { inputs } | LogicalPlan::UnionAll { inputs } => {
-            for input in inputs {
-                drop_plain_readings(input);
-            }
+            inputs.iter().any(has_reading)
         }
         LogicalPlan::SetOp { left, right, .. }
         | LogicalPlan::Join { left, right, .. }
@@ -26,23 +48,12 @@ pub(crate) fn drop_plain_readings(plan: &mut LogicalPlan) {
             anchor: left,
             member: right,
             ..
-        } => {
-            drop_plain_readings(left);
-            drop_plain_readings(right);
-        }
+        } => has_reading(left) || has_reading(right),
         LogicalPlan::Project { input, expressions } => {
-            drop_plain_readings(input);
-            for projection in expressions {
-                if let BoundExprKind::Scalar {
-                    function: ScalarFunction::PlainText,
-                    args,
-                } = &mut projection.expr.kind
-                    && is_plain(&args[0], input)
-                    && let Some(read) = args.pop()
-                {
-                    projection.expr = read;
-                }
-            }
+            expressions
+                .iter()
+                .any(|projection| is_reading(&projection.expr))
+                || has_reading(input)
         }
         LogicalPlan::Derived { input, .. }
         | LogicalPlan::Lateral { input, .. }
@@ -52,99 +63,175 @@ pub(crate) fn drop_plain_readings(plan: &mut LogicalPlan) {
         | LogicalPlan::Window { input, .. }
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => drop_plain_readings(input),
+        | LogicalPlan::Limit { input, .. } => has_reading(input),
     }
 }
 
-/// Whether `expr` over the rows of `input` is a stored text column of no
-/// ENUM or SET, however many derived tables hand it on.
-fn is_plain(expr: &BoundExpr, input: &LogicalPlan) -> bool {
-    match &expr.kind {
-        BoundExprKind::Column(column) => {
-            !column.outer
-                && expr.data_type == Some(DataType::Utf8)
-                && column.enum_labels.is_none()
-                && !column.declared_set
-                && source_is_plain(column, input) == Some(true)
+/// The names a table goes by, each with whether its column is plain.
+type Relations<'plan> = Vec<(&'plan str, bool)>;
+
+/// Which of the values an operator above can read are a stored text column
+/// of no ENUM or SET, however many derived tables hand it on. What is not
+/// known to be plain is not.
+#[derive(Default)]
+struct Plain<'plan> {
+    /// By their place in a select list.
+    outputs: Vec<bool>,
+    /// By their place among the keys of a GROUP BY.
+    keys: Vec<bool>,
+    /// By the relation of a FROM clause they are a column of.
+    columns: HashMap<(DatabaseId, TableId, u32), Relations<'plan>>,
+}
+
+impl<'plan> Plain<'plan> {
+    fn of_columns(columns: impl Iterator<Item = (&'plan BoundColumn, bool)>) -> Self {
+        let mut plain = Self::default();
+        for (column, is_plain) in columns {
+            pintail_sql::planning::visit();
+            plain
+                .columns
+                .entry((column.database_id, column.table_id, column.column_id))
+                .or_default()
+                .push((&column.relation_name, is_plain));
         }
-        BoundExprKind::GroupKey(index) => match below_filters(input) {
-            LogicalPlan::Aggregate {
-                input, group_by, ..
-            } => group_by.get(*index).is_some_and(|key| is_plain(key, input)),
-            _ => false,
-        },
-        // A lateral table's query has the outer row's values written in, an
-        // ENUM's with its place.
-        BoundExprKind::Literal(value) => !matches!(value, Value::Enum { .. }),
-        BoundExprKind::Scalar {
-            function: ScalarFunction::PlainText,
-            ..
-        } => true,
-        _ => false,
+        plain
+    }
+
+    /// The columns of a FROM clause's items together.
+    fn beside(mut self, other: Self) -> Self {
+        for (column, relations) in other.columns {
+            pintail_sql::planning::visit();
+            self.columns.entry(column).or_default().extend(relations);
+        }
+        Self {
+            columns: self.columns,
+            ..Self::default()
+        }
+    }
+
+    fn holds(&self, expr: &BoundExpr) -> bool {
+        match &expr.kind {
+            BoundExprKind::Column(column) => {
+                !column.outer
+                    && expr.data_type == Some(DataType::Utf8)
+                    && column.enum_labels.is_none()
+                    && !column.declared_set
+                    && self
+                        .columns
+                        .get(&(column.database_id, column.table_id, column.column_id))
+                        .and_then(|relations| {
+                            relations
+                                .iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case(&column.relation_name))
+                        })
+                        .is_some_and(|(_, plain)| *plain)
+            }
+            BoundExprKind::GroupKey(index) => self.keys.get(*index) == Some(&true),
+            // A lateral table's query has the outer row's values written in,
+            // an ENUM's with its place.
+            BoundExprKind::Literal(value) => !matches!(value, Value::Enum { .. }),
+            _ => is_reading(expr),
+        }
     }
 }
 
-fn below_filters(mut plan: &LogicalPlan) -> &LogicalPlan {
-    while let LogicalPlan::Filter { input, .. } = plan {
-        plan = input;
-    }
-    plan
-}
-
-fn same_relation(own: &BoundColumn, column: &BoundColumn) -> bool {
-    own.database_id == column.database_id
-        && own.table_id == column.table_id
-        && own
-            .relation_name
-            .eq_ignore_ascii_case(&column.relation_name)
-}
-
-/// Whether the source of `column` below `plan` is plain; `None` where it is
-/// not found there.
-fn source_is_plain(column: &BoundColumn, plan: &LogicalPlan) -> Option<bool> {
+/// Drops the readings in `plan` and says what of its rows is plain.
+fn drop_below(plan: &mut LogicalPlan) -> Plain<'_> {
+    pintail_sql::planning::visit();
     match plan {
+        LogicalPlan::Empty | LogicalPlan::OneRow => Plain::default(),
         LogicalPlan::Scan(scan) => {
             // A recursive member reads its working table, whose values are
             // its anchor's.
-            let own = scan
-                .table
-                .columns
-                .iter()
-                .find(|own| same_relation(own, column) && own.column_id == column.column_id)?;
             let stored = scan.table.input.is_none() && scan.table.database_id.get() != u64::MAX;
-            Some(stored && own.enum_labels.is_none() && !own.declared_set)
+            Plain::of_columns(scan.table.columns.iter().map(|column| {
+                let text = stored && column.enum_labels.is_none() && !column.declared_set;
+                (column, text)
+            }))
         }
         LogicalPlan::Derived { input, columns } => {
-            let index = columns
-                .iter()
-                .position(|own| same_relation(own, column) && own.column_id == column.column_id)?;
-            Some(output_is_plain(index, input))
+            let outputs = drop_below(input).outputs;
+            let handed_on = outputs.into_iter().chain(std::iter::repeat(false));
+            Plain::of_columns(columns.iter().zip(handed_on))
         }
-        LogicalPlan::Filter { input, .. } | LogicalPlan::Window { input, .. } => {
-            source_is_plain(column, input)
+        LogicalPlan::Project { input, expressions } => {
+            let below = drop_below(input);
+            let mut outputs = Vec::with_capacity(expressions.len());
+            for projection in expressions {
+                pintail_sql::planning::visit();
+                if let BoundExprKind::Scalar {
+                    function: ScalarFunction::PlainText,
+                    args,
+                } = &mut projection.expr.kind
+                    && below.holds(&args[0])
+                    && let Some(read) = args.pop()
+                {
+                    projection.expr = read;
+                }
+                outputs.push(below.holds(&projection.expr));
+            }
+            Plain {
+                outputs,
+                ..Plain::default()
+            }
         }
-        LogicalPlan::Join { left, right, .. } => {
-            source_is_plain(column, left).or_else(|| source_is_plain(column, right))
+        LogicalPlan::Aggregate {
+            input, group_by, ..
+        } => {
+            let below = drop_below(input);
+            Plain {
+                keys: group_by.iter().map(|key| below.holds(key)).collect(),
+                ..Plain::default()
+            }
         }
-        LogicalPlan::CrossJoin { inputs } => inputs
-            .iter()
-            .find_map(|input| source_is_plain(column, input)),
-        _ => Some(false),
-    }
-}
-
-/// Whether the column at `index` of the rows of `plan` is plain.
-fn output_is_plain(index: usize, plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Project { input, expressions } => expressions
-            .get(index)
-            .is_some_and(|projection| is_plain(&projection.expr, input)),
         LogicalPlan::UnionAll { inputs } => {
-            inputs.iter().all(|input| output_is_plain(index, input))
+            let outputs = inputs
+                .iter_mut()
+                .map(|input| drop_below(input).outputs)
+                .reduce(|mut all, branch| {
+                    all.truncate(branch.len());
+                    for (all, branch) in all.iter_mut().zip(branch) {
+                        *all &= branch;
+                    }
+                    all
+                });
+            Plain {
+                outputs: outputs.unwrap_or_default(),
+                ..Plain::default()
+            }
         }
+        LogicalPlan::Join { left, right, .. } => drop_below(left).beside(drop_below(right)),
+        LogicalPlan::CrossJoin { inputs } => inputs
+            .iter_mut()
+            .map(drop_below)
+            .fold(Plain::default(), Plain::beside),
+        LogicalPlan::Filter { input, .. } => Plain {
+            outputs: Vec::new(),
+            ..drop_below(input)
+        },
+        LogicalPlan::Window { input, .. } => Plain {
+            columns: drop_below(input).columns,
+            ..Plain::default()
+        },
         LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => output_is_plain(index, input),
-        _ => false,
+        | LogicalPlan::Limit { input, .. } => Plain {
+            outputs: drop_below(input).outputs,
+            ..Plain::default()
+        },
+        LogicalPlan::SetOp { left, right, .. }
+        | LogicalPlan::Recursive {
+            anchor: left,
+            member: right,
+            ..
+        } => {
+            drop_below(left);
+            drop_below(right);
+            Plain::default()
+        }
+        LogicalPlan::Lateral { input, .. } | LogicalPlan::JsonTable { input, .. } => {
+            drop_below(input);
+            Plain::default()
+        }
     }
 }

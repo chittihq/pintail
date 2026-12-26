@@ -1221,6 +1221,66 @@ fn a_long_expression_ends_when_its_time_does() {
     });
 }
 
+/// Hundreds of set operations inside each other over a wide row: what is
+/// worked out about each column is worked out once for each of them, and a
+/// time limit or a KILL ends it.
+#[test]
+fn nested_set_operations_over_a_wide_row_end_in_time() {
+    on_a_large_stack(|| {
+        let replica = replica();
+        let engine = replica.engine();
+        let wide = repeat(100, ", ", |column| format!("body AS b{column}"));
+        let chain = |levels: usize| {
+            let steps = repeat(levels, "", |level| {
+                format!(
+                    ", c{} AS (SELECT * FROM c{level} UNION ALL SELECT * FROM c0)",
+                    level + 1
+                )
+            });
+            format!("WITH c0 AS (SELECT {wide} FROM b){steps} SELECT COUNT(b7) FROM c{levels}")
+        };
+        let answered = |levels: usize| {
+            let started = Instant::now();
+            let output = engine
+                .execute(DATABASE, &unseen(&chain(levels)), 10)
+                .expect("answer");
+            assert_eq!(
+                output.rows[0][0],
+                pintail_types::Value::Int64(3 * (i64::try_from(levels).expect("levels") + 1))
+            );
+            started.elapsed()
+        };
+        let (few, many) = (answered(75), answered(300));
+        println!("75 levels {few:?}, 300 levels {many:?}");
+        let sql = chain(300);
+        for time in [50, 200, 500, 1_000, 2_000] {
+            let limit = Duration::from_millis(time);
+            for killed in [false, true] {
+                let cancellation = ExecutionCancellation::new();
+                let started = Instant::now();
+                let deadline = (!killed).then(|| started + limit);
+                if let Some(deadline) = deadline {
+                    cancellation.limit_to(deadline);
+                } else {
+                    let killer = cancellation.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(limit);
+                        killer.cancel();
+                    });
+                }
+                let ended = pintail_exec::with_execution_cancellation(cancellation, || {
+                    engine.execute_with_deadline(DATABASE, &unseen(&sql), 10, deadline)
+                });
+                let took = started.elapsed();
+                println!("{time} ms, killed {killed}: {took:?} {}", ended.is_ok());
+                assert!(took < limit + Duration::from_secs(1), "{time} ms: {took:?}");
+            }
+        }
+        // Four times the levels, and not sixteen times the time.
+        assert!(many < few * 10 + Duration::from_secs(1), "{few:?} {many:?}");
+    });
+}
+
 /// The server's watchdog sees a statement that is being planned, and can end
 /// it when memory runs short.
 #[test]
