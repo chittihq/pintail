@@ -1,0 +1,293 @@
+//! What a bare name means does not depend on how a subquery is answered. The
+//! set-at-a-time form puts the outer rows into the FROM clause and moves
+//! conditions between joins, so a name that a second table and the outer row
+//! both answer to could come to mean the other. The answers are `MySQL`
+//! 8.4's.
+
+use pintail_catalog::{
+    CatalogSnapshot, DatabaseEntry, DatabaseId, TableEntry, TableId, TableStatistics,
+};
+use pintail_exec::collation::Collation;
+use pintail_exec::{Execution, LogicalPlanner, Optimizer, PhysicalPlanner, SnapshotScanProvider};
+use pintail_sql::{Binder, parse_statement};
+use pintail_store::{StoreOptions, TableStore};
+use pintail_types::{Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchema, Value};
+
+/// A table of whole numbers whose first column is its key.
+type Table = (&'static str, &'static [&'static str], Vec<Vec<i64>>);
+
+fn eight(row: impl Fn(i64) -> Vec<i64>) -> Vec<Vec<i64>> {
+    (1..=8).map(row).collect()
+}
+
+fn tables() -> Vec<Table> {
+    vec![
+        (
+            "l",
+            &["id", "k", "b", "late", "alone"],
+            eight(|id| vec![id, id, 100, 7, 7]),
+        ),
+        ("t", &["id", "k", "x"], vec![vec![1, 1, 7], vec![2, 2, 7]]),
+        (
+            "u",
+            &["id", "t_id", "b", "y"],
+            vec![vec![1, 1, 7, 1], vec![2, 2, 8, 1]],
+        ),
+        (
+            "w",
+            &["id", "u_id", "late"],
+            vec![vec![1, 1, 8], vec![2, 2, 7]],
+        ),
+    ]
+}
+
+fn run(sql: &str) -> Result<String, String> {
+    let database = DatabaseId::new(1);
+    let directory = tempfile::tempdir().expect("directory");
+    let mut stores = Vec::new();
+    for (index, (name, columns, rows)) in tables().into_iter().enumerate() {
+        let schema = TableSchema::new(
+            1,
+            columns
+                .iter()
+                .enumerate()
+                .map(|(at, column)| {
+                    let id = u32::try_from(at + 1).expect("id");
+                    Column::new(id, *column, DataType::Int64, false)
+                })
+                .collect(),
+        )
+        .expect("schema");
+        let mut store = TableStore::open(
+            directory.path().join(name),
+            schema.clone(),
+            StoreOptions::default(),
+        )
+        .expect("store");
+        let count = rows.len() as u64;
+        store
+            .ingest(
+                rows.into_iter()
+                    .enumerate()
+                    .map(|(at, row)| {
+                        StoredRow::new(
+                            PrimaryKey::new(vec![KeyPart::Int64(row[0])]).expect("key"),
+                            row.into_iter().map(Value::Int64).collect(),
+                            at as u64 + 1,
+                            false,
+                        )
+                    })
+                    .collect(),
+            )
+            .expect("rows");
+        let table = TableId::new(index as u64 + 1);
+        let entry = TableEntry::new(table, name, schema, TableStatistics::with_row_count(count))
+            .expect("entry");
+        stores.push((table, entry, store.snapshot()));
+    }
+    let catalog = CatalogSnapshot::new([DatabaseEntry::new(
+        database,
+        "app",
+        stores.iter().map(|(_, entry, _)| entry.clone()),
+    )
+    .expect("database")])
+    .expect("catalog");
+    let provider = SnapshotScanProvider::new(
+        stores
+            .iter()
+            .map(|(table, _, rows)| (database, *table, rows)),
+    )
+    .expect("provider");
+    let bound = Binder::new(&catalog, Some("app"))
+        .bind(&parse_statement(sql).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    let plan = PhysicalPlanner::plan(
+        Optimizer::optimize(LogicalPlanner::plan(bound)),
+        Collation::default(),
+    )
+    .map_err(|error| error.to_string())?;
+    let mut execution = Execution::start(plan, &provider, 64 << 20, Collation::default())
+        .map_err(|error| error.to_string())?;
+    let mut rows = Vec::new();
+    while let Some(batch) = execution.next_batch().map_err(|error| error.to_string())? {
+        for row in batch.selection().selected_rows() {
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| match column.value(row).expect("value") {
+                        Value::Null => "NULL".to_owned(),
+                        Value::Int64(value) => value.to_string(),
+                        Value::UInt64(value) => value.to_string(),
+                        Value::Boolean(value) => u8::from(*value).to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+    }
+    Ok(rows.join(" "))
+}
+
+/// Asks each statement, says whether a form is to answer it, and which
+/// answers are others. That a form did not is not looked at: the count is
+/// the process's, and tests beside this one add to it.
+fn answers(cases: &[(&str, bool, &str)]) {
+    let wrong = cases
+        .iter()
+        .filter_map(|(sql, by_form, expected)| {
+            let before = pintail_exec::dependent_set_executions();
+            let answer = run(sql);
+            let formed = pintail_exec::dependent_set_executions() > before;
+            (answer.as_deref() != Ok(*expected) || *by_form && !formed)
+                .then(|| format!("{sql}\n  {answer:?}, by its form: {formed}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const ONE: &str = "1,1 2,0 3,0 4,0 5,0 6,0 7,0 8,0";
+const TWO: &str = "1,1 2,1 3,0 4,0 5,0 6,0 7,0 8,0";
+
+/// `b` is a column of the second inner table and of the outer row.
+const INNER: &str = "FROM t JOIN u ON u.t_id = t.id WHERE t.k = l.k AND t.x = b AND u.y < l.b";
+
+fn count(from: &str) -> String {
+    format!("SELECT l.id, (SELECT COUNT(*) {from}) FROM l ORDER BY 1")
+}
+
+#[test]
+fn a_bare_name_is_the_nearest_tables_column() {
+    let nulls = "2,NULL 3,NULL 4,NULL 5,NULL 6,NULL 7,NULL 8,NULL";
+    answers(&[
+        (&count(INNER), true, ONE),
+        (
+            &format!("SELECT l.id, EXISTS (SELECT 1 {INNER}) FROM l ORDER BY 1"),
+            true,
+            ONE,
+        ),
+        (
+            &format!("SELECT l.id FROM l WHERE 1 IN (SELECT u.y {INNER}) ORDER BY 1"),
+            true,
+            "1",
+        ),
+        (
+            &format!("SELECT l.id, (SELECT u.y {INNER} ORDER BY u.y LIMIT 1) FROM l ORDER BY 1"),
+            true,
+            &format!("1,1 {nulls}"),
+        ),
+        // In any case the names are written in.
+        (
+            &count(&INNER.replace("t.x = b", "X = B").replace("u.y", "Y")),
+            true,
+            ONE,
+        ),
+    ]);
+}
+
+#[test]
+fn a_bare_name_is_one_of_whatever_kind_of_table() {
+    let of = |tables: &str| {
+        count(&format!(
+            "FROM {tables} WHERE t.k = l.k AND x = b AND y < l.b"
+        ))
+    };
+    answers(&[
+        (&of("t JOIN u USING (id)"), true, ONE),
+        (
+            &format!(
+                "WITH c AS (SELECT t_id, b, y FROM u) {}",
+                of("t JOIN c ON t_id = t.id")
+            ),
+            true,
+            ONE,
+        ),
+        (
+            &of("t JOIN (SELECT t_id, b, y FROM u) d ON t_id = t.id"),
+            true,
+            ONE,
+        ),
+        (
+            &of("t JOIN (u JOIN w ON u_id = u.id) ON t_id = t.id"),
+            true,
+            ONE,
+        ),
+        (&of("t LEFT JOIN u ON t_id = t.id AND b = 7"), true, ONE),
+        // Columns are paired by their names, whichever there are.
+        (&of("t NATURAL JOIN u"), false, ONE),
+        // The merged column is no one table's.
+        (
+            &count("FROM t JOIN u USING (id) WHERE t.k = l.k AND id > 0 AND x = b AND y < l.b"),
+            true,
+            ONE,
+        ),
+        (
+            &count(
+                "FROM t JOIN u USING (id) WHERE t.k = l.k AND id > 0 AND x = b AND y < l.id + 9",
+            ),
+            false,
+            ONE,
+        ),
+    ]);
+}
+
+/// A condition of a join sees the tables up to there, and then the outer
+/// row: `late` is the outer row's in it, though a later table has one too.
+#[test]
+fn a_bare_name_in_a_join_is_not_of_a_later_table() {
+    answers(&[
+        (
+            &count(
+                "FROM t JOIN u ON u.t_id = t.id AND t.x = late JOIN w ON w.u_id = u.id \
+                 WHERE t.k = l.k AND l.late > 0",
+            ),
+            false,
+            TWO,
+        ),
+        (
+            &count(
+                "FROM t JOIN u ON t_id = t.id AND x = 7 JOIN w ON u_id = u.id AND w.late > y \
+                 WHERE t.k = l.k AND b < l.b",
+            ),
+            true,
+            TWO,
+        ),
+        // Only the outer row has it, read by the form or not.
+        (
+            &count("FROM t JOIN u ON t_id = t.id WHERE t.k = l.k AND x = alone AND y < l.b"),
+            false,
+            TWO,
+        ),
+        (
+            &count("FROM t JOIN u ON t_id = t.id WHERE t.k = l.k AND x = alone AND y < l.alone"),
+            true,
+            TWO,
+        ),
+        // Inside a subquery of its own.
+        (
+            &count(
+                "FROM t JOIN u ON t_id = t.id WHERE t.k = l.k AND y < l.b AND \
+                 x IN (SELECT w.late - 1 FROM w WHERE w.u_id = u.id AND w.late > b - 1)",
+            ),
+            false,
+            ONE,
+        ),
+    ]);
+}
+
+/// ORDER BY looks into the select list first.
+#[test]
+fn a_bare_key_is_the_select_item_called_so() {
+    let nulls = "3,NULL 4,NULL 5,NULL 6,NULL 7,NULL 8,NULL";
+    let first = |select: &str, key: &str| {
+        format!(
+            "SELECT l.id, (SELECT {select} FROM t JOIN u ON t_id = t.id WHERE t.k = l.k \
+             AND u.b < l.b ORDER BY {key} LIMIT 1) FROM l ORDER BY 1"
+        )
+    };
+    answers(&[
+        (&first("y AS b", "b"), true, &format!("1,1 2,1 {nulls}")),
+        (&first("y", "b DESC"), true, &format!("1,1 2,1 {nulls}")),
+    ]);
+}

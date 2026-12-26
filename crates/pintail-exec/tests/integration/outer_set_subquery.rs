@@ -609,7 +609,7 @@ fn the_first_row_of_an_ordering_reads_as_written() {
         (
             first("-s.ok AS ok", zones, "", "ok + 0, s.id"),
             first("-s.ok", zones, "", "s.ok, s.id"),
-            0,
+            1,
         ),
         // One no table of the subquery has is the alias, whatever the outer
         // row has.

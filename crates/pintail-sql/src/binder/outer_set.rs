@@ -49,10 +49,11 @@
 //!   equalities connect it - INNER joins and their conditions commute -
 //!   so the outer rows still restrict the first table read.
 //! - **Names keep their meaning or the form is refused.** The inner scope
-//!   shadows the outer one in the original; here both are in one FROM, so
-//!   an inner relation named like an outer one is a duplicate, and a bare
-//!   column name both sides carry is ambiguous. Either fails to bind, and a
-//!   form that fails to bind is not built: the subquery stays per-row.
+//!   shadows the outer one in the original; here both are in one FROM. So a
+//!   bare name is written with its table before anything is moved
+//!   (`settled_names`). An inner relation named like an outer one is a
+//!   duplicate and fails to bind, and a form that fails to bind is not
+//!   built: the subquery stays per-row.
 //! - **Conjuncts move only where a filter and a join condition are the
 //!   same thing**: a WHERE conjunct that reads nothing beyond the first
 //!   inner table and the outer relations becomes that table's join
@@ -83,11 +84,11 @@ use crate::bound::{
 const ORDINAL_COLUMN: &str = "<ordinal>";
 
 /// Which of the shapes that have a form a subquery is.
-enum Shape<'a> {
+enum Shape {
     /// An ungrouped aggregate: one row per outer row as written.
     Aggregate,
     /// `ORDER BY .. LIMIT 1`: the first row of an ordering.
-    First(&'a OrderBy),
+    First,
     /// Every row, in no order.
     Rows,
 }
@@ -309,7 +310,7 @@ impl Binder<'_> {
             {
                 return Err(refused);
             }
-            Shape::First(order)
+            Shape::First
         };
         // Rows read one by one stay distinct per outer row when the form is
         // distinct over the ordinal and the value. Which of two equal rows
@@ -372,10 +373,6 @@ impl Binder<'_> {
         }) {
             return Err("it joins by something other than INNER or LEFT");
         }
-        // With no WHERE the outer rows can still be joined on, by an
-        // equality an inner join's ON holds.
-        let selection = inner.selection.as_ref();
-
         // Every qualified name that resolves in the outer scope. A name the
         // subquery resolves itself is also collected when an outer relation
         // answers to it; the extra column is carried and never read.
@@ -422,6 +419,32 @@ impl Binder<'_> {
         {
             return Err("it joins by column names the outer rows have too");
         }
+        // From here on what is written means the same wherever it is put.
+        let text = query;
+        let mut settled = query.clone();
+        let keys = match settled.order_by.as_mut().map(|order| &mut order.kind) {
+            Some(OrderByKind::Expressions(keys)) => keys.as_mut_slice(),
+            _ => &mut [],
+        };
+        let one_select = "it is not one SELECT over one FROM item";
+        let SetExpr::Select(select) = settled.body.as_mut() else {
+            return Err(one_select);
+        };
+        self.settle_names(select, keys, ctes)?;
+        let query = &settled;
+        let SetExpr::Select(inner) = query.body.as_ref() else {
+            return Err(one_select);
+        };
+        let source = inner.from.first().ok_or(one_select)?;
+        let projected = projected.and_then(|_| match inner.projection.first() {
+            Some(SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) => {
+                Some(expr)
+            }
+            _ => None,
+        });
+        // With no WHERE the outer rows can still be joined on, by an
+        // equality an inner join's ON holds.
+        let selection = inner.selection.as_ref();
 
         let database_id = DatabaseId::new(u64::MAX);
         let mut scoped_ctes = ctes.to_vec();
@@ -551,7 +574,7 @@ impl Binder<'_> {
             .iter()
             .any(|conjunct| connects(conjunct, &outer_scope, &first_table));
         // A lookup over a single table is the hash index's.
-        if matches!(shape, Shape::First(_)) && source.joins.is_empty() {
+        if matches!(shape, Shape::First) && source.joins.is_empty() {
             return Err("it is a first-row lookup over one table, which the hash index answers");
         }
         let kept = if first_connects {
@@ -586,7 +609,8 @@ impl Binder<'_> {
         };
         let rebound = "its form does not bind";
         let (set_bound, kind) = match (shape, projected) {
-            (Shape::First(order), Some(projected)) => {
+            (Shape::First, Some(projected)) => {
+                let order = query.order_by.as_ref().ok_or(rebound)?;
                 // The first row of each outer row's ordering: rank the joined
                 // rows within their ordinal and keep rank one.
                 let mut ranked = query.clone();
@@ -681,7 +705,7 @@ impl Binder<'_> {
                 };
                 (set_bound, kind)
             }
-            (Shape::Aggregate | Shape::First(_), None) => {
+            (Shape::Aggregate | Shape::First, None) => {
                 return Err("its select list is not one expression");
             }
         };
@@ -695,7 +719,7 @@ impl Binder<'_> {
         Ok(OuterSetQuery {
             query: set_bound,
             kind,
-            text: query.to_string(),
+            text: text.to_string(),
             relations: described,
         })
     }

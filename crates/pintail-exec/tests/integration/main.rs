@@ -143,6 +143,7 @@ mod segment_subcube;
 mod selection_cost;
 mod semi_join_through_derived;
 mod session_timestamp_prune;
+mod set_form_names;
 mod set_ordinal;
 mod settled_delta_memo;
 mod settled_memo_filter;

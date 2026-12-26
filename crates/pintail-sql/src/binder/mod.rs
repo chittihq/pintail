@@ -14,6 +14,7 @@ mod pre_aggregate;
 mod rollup;
 mod row;
 mod session_database;
+mod settled_names;
 
 use function::{
     bind_between, bind_case, bind_cast, bind_convert, bind_in_list, bind_interval_arithmetic,
