@@ -866,7 +866,7 @@ pub(super) fn plan(
     collation: Collation,
 ) -> Result<Result<Counted, Option<BuiltSides>>, ExecError> {
     let plain = sides_are(input, plan_is_plain);
-    if !plain && given_up(memory).contains(input) {
+    if !plain && given_up(memory).iter().any(|(join, _)| join == input) {
         return Ok(Err(None));
     }
     let before = memory.held_by_operators();
@@ -902,7 +902,7 @@ pub(super) fn plan(
         return Ok(Err(None));
     };
     if !plain {
-        given_up(memory).retain(|join| join != input);
+        given_up(memory).retain(|(join, _)| join != input);
     }
     // The sides are read and gone here too; only the counts are still held.
     memory.release(
@@ -916,7 +916,9 @@ pub(super) fn plan(
 
 /// The statement's joins whose count was given up over a costly side, and
 /// those being tried over one.
-fn given_up(memory: &MemoryTracker) -> std::sync::MutexGuard<'_, Vec<PhysicalPlan>> {
+fn given_up(
+    memory: &MemoryTracker,
+) -> std::sync::MutexGuard<'_, Vec<(PhysicalPlan, crate::PlanHeld)>> {
     memory
         .given_up
         .lock()
@@ -1171,15 +1173,18 @@ fn attempt(
         return Ok(None);
     }
     if !sides_are(input, plan_is_plain) {
-        given_up(memory).push(input.clone());
+        let listed = super::copy_plan(input, memory)?;
+        given_up(memory).push(listed);
     }
+    let operator_of = |side: &PhysicalPlan| {
+        let (copied, _held) = super::copy_plan(side, memory)?;
+        build_operator(copied, provider, memory, collation)
+    };
     let before_left = memory.held_by_operators();
-    let (mut left, left_columns) =
-        sides.watch(|| build_operator((**left).clone(), provider, memory, collation))?;
+    let (mut left, left_columns) = sides.watch(|| operator_of(left))?;
     let left_built = memory.held_by_operators().saturating_sub(before_left);
     let before_right = memory.held_by_operators();
-    let (mut right, right_columns) =
-        sides.watch(|| build_operator((**right).clone(), provider, memory, collation))?;
+    let (mut right, right_columns) = sides.watch(|| operator_of(right))?;
     // What the right side is charged, by what building and reading it adds.
     let mut right_held = memory.held_by_operators().saturating_sub(before_right);
     if !reads_sides_apart(group_by, aggregates, &left_columns, &right_columns) {
@@ -1336,7 +1341,7 @@ fn attempt(
                 memory,
             )?;
             if looked.is_none() {
-                left = build_operator((**left_plan).clone(), provider, memory, collation)?.0;
+                left = operator_of(left_plan)?.0;
             }
             Ok::<_, ExecError>(looked)
         })?;

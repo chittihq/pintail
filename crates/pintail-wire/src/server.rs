@@ -1531,6 +1531,19 @@ impl<F> StatementRun<F> {
                         }
                         Err(error) => Err(error),
                     };
+                    // Reading the statement once more can end it as well, so
+                    // this comes before the reason of an end is looked for.
+                    let answer = answer.and_then(|answer| {
+                        if let crate::engine::Answer::Whole(output) = &answer
+                            && sql.contains(":=")
+                            && crate::engine::read_within(engine.memory_limit(), || {
+                                outer_order_by(sql)
+                            })?
+                        {
+                            settle_projected_assignments(output, &variable_writes);
+                        }
+                        Ok(answer)
+                    });
                     crate::trace::label_exec_counters();
                     let interrupted = matches!(answer, Err(QueryError::Interrupted)).then(|| {
                         Box::new(crate::interruption::take(&crate::interruption::Statement {
@@ -1569,9 +1582,6 @@ impl<F> StatementRun<F> {
                     let mut finish = || finish.take().expect("a statement is finished once");
                     let (finished, rows) = match answer {
                         Ok(crate::engine::Answer::Whole(output)) => {
-                            if sql.contains(":=") && outer_order_by(sql) {
-                                settle_projected_assignments(&output, &variable_writes);
-                            }
                             let result = refuse_truncated(output);
                             let rows = result
                                 .as_ref()
@@ -7849,6 +7859,36 @@ mod result_ceiling_tests {
         // The form that sets the value is not this function.
         assert!(
             super::compatibility_query("SELECT LAST_INSERT_ID(5)", "analytics", &session).is_none()
+        );
+    }
+
+    /// What a statement names many times is looked up once, and the walk
+    /// through a long one ends when the statement's time does.
+    #[test]
+    fn a_setting_named_many_times_is_looked_up_once_and_in_time() {
+        let session = super::Session::default();
+        let sql = format!("SELECT {}", vec!["@@version"; 200_000].join(", "));
+        let pinned = super::session_expression::variables(&sql, &session, 1 << 30);
+        assert!(pinned.contains_key("@@version"));
+
+        // As many different ones, of which none is known.
+        let names = (0..200_000)
+            .map(|id| format!("@@none_{id}"))
+            .collect::<Vec<_>>();
+        let sql = format!("SELECT {}", names.join(", "));
+        let parsing = std::time::Instant::now();
+        drop(pintail_sql::parse_statement(&sql));
+        let time = parsing.elapsed() * 2;
+        let cancellation = pintail_exec::ExecutionCancellation::new();
+        let started = std::time::Instant::now();
+        cancellation.limit_to(started + time);
+        pintail_exec::with_execution_cancellation(cancellation, || {
+            super::session_expression::variables(&sql, &session, 1 << 30)
+        });
+        let taken = started.elapsed();
+        assert!(
+            taken < time * 2 + std::time::Duration::from_millis(500),
+            "{taken:?} with a limit of {time:?}"
         );
     }
 

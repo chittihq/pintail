@@ -299,6 +299,16 @@ fn copy_within<T>(memory_limit: usize, work: impl FnOnce() -> T) -> Result<T, Ex
     crate::plan_within(memory_limit, work).map(|(copied, _held)| copied)
 }
 
+/// A copy of a part of the running plan, made and charged as planning is.
+/// The charge lasts as long as what comes with the copy: until it has been
+/// built into operators, which are counted themselves, or is let go of.
+fn copy_plan(
+    plan: &PhysicalPlan,
+    memory: &MemoryTracker,
+) -> Result<(PhysicalPlan, crate::PlanHeld), ExecError> {
+    crate::plan_within(memory.limit, || pintail_sql::planning::copy(plan))
+}
+
 /// Runs synchronous query setup/execution with a cancellation handle that is
 /// captured by every [`MemoryTracker`] opened in the scope.
 pub fn with_execution_cancellation<T>(
@@ -2841,8 +2851,9 @@ pub struct MemoryTracker {
     /// that asked for them goes.
     kept: std::sync::atomic::AtomicUsize,
     /// The joins whose count was given up after reading a side that is costly
-    /// to build (`counted_join`): each is tried once a statement.
-    given_up: std::sync::Arc<std::sync::Mutex<Vec<PhysicalPlan>>>,
+    /// to build (`counted_join`): each is tried once a statement. The copy
+    /// is charged for as long as it is listed.
+    given_up: std::sync::Arc<std::sync::Mutex<Vec<(PhysicalPlan, crate::PlanHeld)>>>,
     /// What the statement's dependent subqueries did, for its profile.
     subqueries: std::sync::Arc<SubqueryLog>,
     /// What the operators built under this tracker hold before they read.
@@ -8435,7 +8446,9 @@ fn build_node_recursive(
             delta: &delta,
         };
         let before = memory.operators.held();
-        let (mut member_op, _) = build_operator((*member).clone(), &overlay, memory, collation)?;
+        let (copied, held) = copy_plan(&member, memory)?;
+        let (mut member_op, _) = build_operator(copied, &overlay, memory, collation)?;
+        drop(held);
         delta = drain_recursive_rows(
             &mut member_op,
             distinct,
@@ -8633,14 +8646,14 @@ fn build_node_sort(
     let visible = column_types.len().saturating_sub(trim);
     column_types.truncate(visible);
     let order = order_limit_target(&input, &keys, top_k);
-    let fallback_plan = order.map(|_| (*input).clone());
+    let fallback_plan = order.map(|_| copy_plan(&input, memory)).transpose()?;
     let (mut input, mut columns) = build_operator(*input, provider, memory, collation)?;
     columns.truncate(visible);
     // A scan narrowed to the rows the side index places first keeps
     // an unrestricted twin, read only when the narrowed rows do not
     // prove the answer.
     let fallback = match (order, fallback_plan) {
-        (Some(target), Some(plan)) => {
+        (Some(target), Some((plan, _held))) => {
             narrow_order_limit(&mut input, target, plan, provider, memory, collation)?
         }
         _ => None,

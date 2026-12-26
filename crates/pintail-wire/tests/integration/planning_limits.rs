@@ -226,6 +226,13 @@ fn shapes() -> Vec<(&'static str, String)> {
          COLUMNS (id INT PATH '$.id')) j"
     );
     let double = doubling(plain, 40);
+    let joined = format!(
+        "w0 AS (SELECT id FROM a WHERE id = 1){}",
+        repeat(7, "", |id| format!(
+            ", w{} AS (SELECT x.id FROM w{id} x JOIN w{id} y ON x.id = y.id)",
+            id + 1
+        ))
+    );
     vec![
         ("doubling", format!("{double} SELECT COUNT(*) FROM c40")),
         (
@@ -271,6 +278,19 @@ fn shapes() -> Vec<(&'static str, String)> {
             format!(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM a GROUP BY {} WITH ROLLUP) d",
                 repeat(3_000, ",", |id| format!("id+{id}"))
+            ),
+        ),
+        // Both sides of a join that is counted, and the member of a recursive
+        // table expression in each round, are copies of plans this large.
+        (
+            "counted join",
+            format!("WITH {joined} SELECT COUNT(*) FROM w7 x JOIN w7 y ON x.id = y.id"),
+        ),
+        (
+            "recursive member",
+            format!(
+                "WITH RECURSIVE {joined}, r (n) AS (SELECT 1 UNION ALL SELECT r.n + 1 FROM r \
+                 JOIN w7 x ON x.id = 1 WHERE r.n < 40) SELECT COUNT(*) FROM r"
             ),
         ),
         ("not in", not_in),

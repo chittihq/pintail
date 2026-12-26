@@ -1670,7 +1670,7 @@ impl ReplicaEngine {
         }
         crate::trace::mark("metadata");
         if matches!(statement, Statement::Query(_)) && names_information_schema(&statement) {
-            let mut statement = statement.clone();
+            let mut statement = statement;
             pintail_sql::resolve_database_function(&mut statement, &replica.database.name);
             let (metadata_catalog, metadata_provider) =
                 crate::metadata_provider::MetadataProvider::new(catalog, facts)?;
