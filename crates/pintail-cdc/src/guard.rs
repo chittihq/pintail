@@ -1599,10 +1599,13 @@ pub(crate) fn is_known_by(
     judged: &Judged,
     head: LogHead,
 ) -> Result<(), CdcError> {
-    if doubted.further && *judged == Judged::Goes {
-        log_opened_by_name(metadata, database_id, head, false)?;
-    } else {
-        log_renumbered(metadata, database_id, head)?;
+    match judged {
+        Judged::Goes if doubted.further => {
+            log_opened_by_name(metadata, database_id, head, false)?;
+        }
+        // The log is the one that was read, and begins some files back.
+        Judged::Goes => {}
+        Judged::NewLog | Judged::Another(..) => log_renumbered(metadata, database_id, head)?,
     }
     Ok(())
 }

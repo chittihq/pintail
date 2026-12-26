@@ -561,6 +561,22 @@ pub(crate) fn heads_read(
         .unwrap_or_default())
 }
 
+fn heads_stored(metadata: &MetaStore, database_id: &str) -> Result<LogHeads, CdcError> {
+    let stored = metadata.source_mark(SourceMark::LogHeads, database_id)?;
+    let stored = stored.and_then(|stored| serde_json::from_str::<LogHeads>(&stored).ok());
+    Ok(stored.unwrap_or_default())
+}
+
+/// How `file` began when a stream by file and offset opened it, certain or not.
+pub(crate) fn beginning_read(
+    metadata: &MetaStore,
+    database_id: &str,
+    file: &str,
+) -> Result<Option<LogHead>, CdcError> {
+    let mut heads = heads_stored(metadata, database_id)?.heads.into_iter();
+    Ok(heads.find(|head| head.file == file && head.tells()))
+}
+
 /// How `file` of the log of `server` began when a stream opened it, certain or
 /// not.
 pub(crate) fn beginning_in(
@@ -728,26 +744,33 @@ pub(crate) fn log_opened_by_name(
                 further: !before_all,
             }));
         }
+        // Of each server the last ones, however often another one's log goes on.
+        let sent_by = opened.sent_by.clone();
         stored.heads.push(opened);
-        let excess = stored.heads.len().saturating_sub(HEADS);
-        stored.heads.drain(..excess);
+        let of_it = stored.heads.iter().filter(|head| head.sent_by == sent_by);
+        let mut excess = of_it.count().saturating_sub(HEADS);
+        stored.heads.retain(|head| {
+            let goes = excess > 0 && head.sent_by == sent_by;
+            excess -= usize::from(goes);
+            !goes
+        });
     }
     write_heads(metadata, database_id, &stored)?;
     Ok(None)
 }
 
 /// The log of the server that sent `opened` was started over, and nothing is
-/// lost by it: from here on it is known by the files it has now.
+/// lost by it: from here on it is known by the files it has now. What was read
+/// of other servers' logs says as much as before.
 pub(crate) fn log_renumbered(
     metadata: &MetaStore,
     database_id: &str,
     opened: LogHead,
 ) -> Result<(), CdcError> {
-    let heads = LogHeads {
-        proven: false,
-        heads: vec![opened],
-    };
-    write_heads(metadata, database_id, &heads)
+    let mut stored = heads_stored(metadata, database_id)?;
+    stored.heads.retain(|head| head.sent_by != opened.sent_by);
+    stored.heads.push(opened);
+    write_heads(metadata, database_id, &stored)
 }
 
 fn write_heads(metadata: &MetaStore, database_id: &str, heads: &LogHeads) -> Result<(), CdcError> {
@@ -915,6 +938,12 @@ mod tests {
         log_renumbered(&metadata, "db-1", head("bin.000001", 300, "a")).expect("written");
         assert_eq!(open("bin.000001", 300, "a"), "fine");
         assert_eq!(open("bin.000001", 301, "a"), "not bin.000001");
+        // The logs of the others are what they were, however far this one goes.
+        for number in 2..=9 {
+            assert_eq!(open(&format!("bin.00000{number}"), 400, "a"), "fine");
+        }
+        assert_eq!(open("bin.000003", 51, "c"), "not bin.000003");
+        assert_eq!(open("bin.000001", 400, "b"), "not bin.000007");
     }
 
     #[test]
