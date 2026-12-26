@@ -1022,13 +1022,23 @@ stays readable as a list of things to fix.
   read, or were read from another server. Confirming the source in the status,
   or a forced snapshot that names it, ends that.
 - Once the log of a source has raised that question, it stays open until a
-  forced snapshot answers it, or until the log takes it back: the mirror's place
-  and the last file that was read are there, and began when they did. A log that
-  has purged those files cannot take it back any more, also where the question
-  was a mistake. The question is of one server, for as long as the mirror stands
-  where it does. If another server answers in between and replication goes on
-  with that one, the first is judged anew when it answers again, by what its log
-  shows then.
+  forced snapshot that names the source answers it, or until the log takes it
+  back. The log does so when the places that were read in it are there and their
+  files began when they did, or when its history was put back into a log that
+  still has its first file. A log that has purged those files cannot take it back
+  any more, also where the question was a mistake. That holds for a source that
+  is read by GTIDs and for one that is read by file and offset, and whichever
+  server answers in between. A file that is not dated, or that the mirror had
+  not read before, takes nothing back by file and offset.
+- A copy of everything that a restart of Pintail cut short begins anew with the
+  server of that name, without a look at its log. If the source was reset
+  between the two, and has kept its name, it is copied without a question.
+- Going back to release 0.1.9 and then forward again costs one copy of everything
+  where a server was ever seen under another `gtid_mode`, as 0.1.9 does not say
+  what it copied, and from where. An open question about a source is asked again
+  only if its log still shows the reason. If 0.1.9 copied a single table meanwhile
+  and then read nothing, that copy is not noticed, and the table can lack what was
+  written elsewhere without a GTID.
 - When one table is copied by itself, and another server answers than the others
   were copied from, everything may be copied again at the next look: where one
   of the servers was ever seen under another `gtid_mode`, the table may lack what
