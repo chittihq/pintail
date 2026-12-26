@@ -209,11 +209,6 @@ impl SourceWait {
         now - self.looked < chrono::Duration::minutes(10)
     }
 
-    /// The server was asked again, and nothing about it is new.
-    pub(crate) fn seen(&mut self, now: DateTime<Utc>) {
-        self.looked = now;
-    }
-
     /// The wait after another look, at `now`, at a server that lacks
     /// `missing`.
     pub(crate) fn go_on(
@@ -375,8 +370,8 @@ impl std::fmt::Display for SourceWait {
                 formatter,
                 "To take over what it has now, start a forced snapshot that names {server} as \
                  the server, which replaces every table here. Only if another server answered at \
-                 its address for a while, and it is back unchanged, save the connection again, \
-                 and replication goes on."
+                 its address for a while, and it is back unchanged, replication goes on by \
+                 itself."
             ),
             Doubt::NoTables => write!(
                 formatter,

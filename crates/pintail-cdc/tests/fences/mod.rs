@@ -4908,10 +4908,15 @@ async fn a_source_that_was_reset_leaves_no_trace_before_the_verdict() {
     mirror.write(1000..1000 + last + 3);
     let stored = |mirror: &Mirror| {
         let metadata = mirror.metadata();
-        let marks = pintail_meta::SourceMark::ALL.map(|mark| {
+        // The verdict itself is kept.
+        let marks = pintail_meta::SourceMark::ALL
+            .into_iter()
+            .filter(|mark| *mark != pintail_meta::SourceMark::Doubted);
+        let marks = marks.map(|mark| {
             let value = metadata.source_mark(mark, DATABASE_ID).expect("a mark");
             (mark.name(), value)
         });
+        let marks = marks.collect::<Vec<_>>();
         (mirror.checkpoint(), marks)
     };
     let before = stored(&mirror);
@@ -4925,6 +4930,17 @@ async fn a_source_that_was_reset_leaves_no_trace_before_the_verdict() {
             assert_eq!(stored(&mirror), before, "{question} {times}");
             if !relay.has_cut() {
                 assert!(looked.expect("a wait").stream.waits_for_source);
+                // The next look comes to it anew.
+                let metadata = mirror.metadata();
+                let [doubted] = &metadata.doubted_servers(DATABASE_ID).expect("read")[..] else {
+                    panic!("it is not kept");
+                };
+                metadata
+                    .server_is_not_doubted(DATABASE_ID, &doubted.server)
+                    .expect("forgotten");
+                metadata
+                    .set_source_wait(DATABASE_ID, None)
+                    .expect("no wait");
                 break;
             }
             cuts += 1;
@@ -4969,7 +4985,7 @@ async fn a_question_about_a_reset_source_stays_open() {
             }
         }
         // An operator says that it is the right one.
-        mirror.copy_everything_again().await;
+        mirror.answered().await;
         assert_eq!(mirror.looks().await, (false, false), "{case}: answered");
         mirror.assert_exact("line");
     }
@@ -5116,6 +5132,157 @@ async fn a_table_without_its_copy_does_not_keep_a_debt_open() {
     }
     assert!(mirror.flagged("bag"), "it was copied all the same");
     assert!(copies.len() <= 2, "copied in a circle: {copies:?}");
+}
+
+/// The same while the address leads to another server once, which is not let
+/// pass or is, and then to the first one again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_question_outlives_the_answers_of_another_server() {
+    let mut forgotten = Vec::new();
+    for case in ["it is late", "it has another mode", "it goes on"] {
+        let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        let other = second_server(&mirror, "(1)");
+        mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS;");
+        if case == "it is late" {
+            mirror.write(1..4);
+        } else {
+            mirror.source("SET sql_log_bin = 0; INSERT INTO line VALUES (1);");
+        }
+        if case == "it has another mode" {
+            other
+                .query_batch("SET GLOBAL gtid_mode = ON_PERMISSIVE;")
+                .expect("the mode");
+        }
+        mirror.cycle().await;
+        let (stands, last) = (file_number(&mirror), mirror.numbered());
+        // What the other one numbered is put back, and its own is not.
+        let others = mirror.source(
+            "SELECT REPLACE(GTID_SUBTRACT(@@GLOBAL.gtid_executed, \
+               CONCAT(@@server_uuid, ':1-1000000')), '\n', '');",
+        );
+        mirror.source(&format!(
+            "RESET BINARY LOGS AND GTIDS TO 1; SET GLOBAL gtid_purged = '{}';",
+            others.trim()
+        ));
+        mirror.write(1000..1000 + last + 3);
+        assert_eq!(mirror.looks().await, (false, true), "{case}: the question");
+        for _ in 0..stands + 2 {
+            mirror.source("FLUSH BINARY LOGS;");
+        }
+        mirror.write(2000..2003);
+        let next = stands + 3;
+        mirror.source(&format!("PURGE BINARY LOGS TO 'mysql-bin.{next:06}';"));
+        let here = mirror.pool.clone();
+        mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+        let goes_on = case == "it goes on";
+        if goes_on {
+            other
+                .query_batch("INSERT INTO line VALUES (9);")
+                .expect("a row");
+        }
+        assert_eq!(mirror.looks().await, (false, !goes_on), "{case}: the other");
+        let before = mirror.mirrored("line");
+        mirror.pool = here;
+        for look in 0..2 {
+            let looked = mirror.looks().await;
+            if looked != (false, true) || mirror.mirrored("line") != before {
+                forgotten.push((case, look, looked));
+            }
+        }
+        mirror.answered().await;
+        assert_eq!(mirror.looks().await, (false, false), "{case}: answered");
+        mirror.assert_exact("line");
+    }
+    assert_eq!(forgotten, [], "nobody has answered");
+}
+
+impl Mirror {
+    /// An operator has everything copied from the server that answers, by its
+    /// name.
+    async fn answered(&self) {
+        let mut connection = self.pool.get_conn().await.expect("a connection");
+        let called = pintail_snapshot::server_name(&mut connection).await;
+        drop(connection);
+        self.metadata()
+            .begin_resnapshot(DATABASE_ID, called.as_deref(), NOW)
+            .expect("begin the copy");
+        self.copy_everything().await;
+    }
+}
+
+/// The same of a source that is read by file and offset.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host, mysql:8.4 and mariadb:11 images"]
+async fn a_question_by_file_and_offset_stays_open() {
+    let mut forgotten = Vec::new();
+    for image in ["mysql:8.4", "mariadb:11"] {
+        for began in ["from the first file on", "with the same file again"] {
+            let case = (image, began);
+            let maria = image.starts_with("mariadb");
+            let mut arguments = vec![
+                "--server-id=311",
+                "--log-bin=mysql-bin",
+                "--binlog-format=ROW",
+                "--binlog-row-image=FULL",
+            ];
+            if !maria {
+                arguments.push("--gtid-mode=OFF");
+            }
+            let client = if maria { "mariadb" } else { "mysql" };
+            let source = MysqlContainer::start_variant("by-offset", image, client, &arguments);
+            let source = source.unwrap_or_else(|error| panic!("{error}"));
+            let mirror = Mirror::on(source, "CREATE TABLE line (id INT PRIMARY KEY);").await;
+            if began.starts_with("from") {
+                mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS;");
+            } else {
+                mirror.source(if maria {
+                    "RESET MASTER;"
+                } else {
+                    "RESET BINARY LOGS AND GTIDS;"
+                });
+                mirror.copy_everything_again().await;
+            }
+            // Read often enough to be certain of the file.
+            for id in 1..4 {
+                mirror.write(id..id + 1);
+                mirror.cycle().await;
+            }
+            let stands = file_number(&mirror);
+            let before = mirror.mirrored("line");
+            // Its files are told apart by the second in which they began.
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            mirror.source(if maria {
+                "RESET MASTER;"
+            } else {
+                "RESET BINARY LOGS AND GTIDS;"
+            });
+            mirror.write(1000..1020);
+            assert_eq!(
+                mirror.looks().await,
+                (false, true),
+                "{case:?}: the question"
+            );
+            for _ in 0..stands + 2 {
+                mirror.source("FLUSH BINARY LOGS;");
+            }
+            mirror.write(2000..2003);
+            mirror.source(&format!(
+                "PURGE BINARY LOGS TO 'mysql-bin.{:06}';",
+                stands + 2
+            ));
+            for look in 0..2 {
+                let looked = mirror.looks().await;
+                if looked != (false, true) || mirror.mirrored("line") != before {
+                    forgotten.push((case, look, looked));
+                }
+            }
+            mirror.answered().await;
+            assert_eq!(mirror.looks().await, (false, false), "{case:?}: answered");
+            mirror.assert_exact("line");
+        }
+    }
+    assert_eq!(forgotten, [], "nobody has answered");
 }
 
 impl Mirror {

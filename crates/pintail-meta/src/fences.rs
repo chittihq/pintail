@@ -74,6 +74,9 @@ pub enum SourceMark {
     /// owed for until everything is copied from it, or until that log is read
     /// past the time.
     UnnamedOn,
+    /// The servers whose log told that they are not what they were:
+    /// [`DoubtedServer`]. It outlives a copy from another one.
+    Doubted,
 }
 
 impl SourceMark {
@@ -87,22 +90,24 @@ impl SourceMark {
             Self::WithoutEffect => "without_effect",
             Self::Place => "place",
             Self::UnnamedOn => "unnamed_on",
+            Self::Doubted => "doubted",
         }
     }
 
     /// All of them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::LogHeads,
         Self::CopiedFrom,
         Self::VersionFloor,
         Self::WithoutEffect,
         Self::Place,
         Self::UnnamedOn,
+        Self::Doubted,
     ];
 
     /// Those that release 0.1.9 does not know. It moves the position, copies
     /// tables and follows the marks it has, and leaves these as they were.
-    const SINCE_0_1_9: [Self; 2] = [Self::Place, Self::UnnamedOn];
+    const SINCE_0_1_9: [Self; 3] = [Self::Place, Self::UnnamedOn, Self::Doubted];
 
     /// The mark as a checkpoint writes it beside its position.
     #[must_use]
@@ -156,6 +161,40 @@ impl Owed {
     pub fn is_unread(&self) -> bool {
         self.copying.is_none() && (self.since || !self.settled_by.contains(&self.server))
     }
+}
+
+/// A server whose log told that its history is not the one that was read here.
+/// An operator is asked about it, whichever server answers meanwhile, until he
+/// has a copy made from it or until its own log takes that back.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DoubtedServer {
+    /// What the server calls itself.
+    pub server: String,
+    /// What its log told.
+    pub why: String,
+    /// It may be another server of that name.
+    pub another: bool,
+    /// Its file began when the one did that was read, and is another one all
+    /// the same: no look at it takes that back.
+    pub for_good: bool,
+    /// Since when, in RFC 3339.
+    pub since: String,
+    /// The places that were read in its log. They are there again if this was
+    /// a mistake, or if another server answered for a while.
+    pub read: Vec<PlaceRead>,
+}
+
+/// A place in a log that was read, and that says whether a log is that one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlaceRead {
+    /// The file.
+    pub file: String,
+    /// The offset.
+    pub position: u64,
+    /// When the file was begun, and by the server of which number.
+    pub begun: Option<(u32, u32)>,
+    /// It has to be there. The others can have been purged.
+    pub needed: bool,
 }
 
 /// A place in the log of one server: all that says so, or nothing.
@@ -267,6 +306,69 @@ pub(crate) fn begun_from(
         }
     }
     Ok(written(&servers))
+}
+
+/// Which servers are doubted once everything is copied from `server`, which an
+/// operator has let pass, or its log.
+pub(crate) fn doubted_but(
+    metadata: &MetaStore,
+    database_id: &str,
+    server: Option<&str>,
+) -> Result<Option<String>> {
+    let mut servers = metadata.doubted_servers(database_id)?;
+    servers.retain(|doubted| Some(doubted.server.as_str()) != server);
+    Ok(doubted_as_text(&servers))
+}
+
+/// The servers as they are stored: a line for each, with tabs between what is
+/// known of it and the places last.
+fn doubted_as_text(servers: &[DoubtedServer]) -> Option<String> {
+    let lines = servers.iter().map(|doubted| {
+        let kind = |is: bool, name: &'static str| if is { name } else { "-" };
+        let known = [
+            doubted.server.clone(),
+            kind(doubted.another, "another").to_owned(),
+            kind(doubted.for_good, "for_good").to_owned(),
+            doubted.since.clone(),
+            doubted.why.clone(),
+        ];
+        let read = doubted.read.iter().map(|read| {
+            let (begun, by) = read.begun.map_or_else(
+                || ("-".to_owned(), "-".to_owned()),
+                |(begun, by)| (begun.to_string(), by.to_string()),
+            );
+            let needed = kind(read.needed, "needed");
+            format!("{} {begun} {by} {needed} {}", read.position, read.file)
+        });
+        let plain = |part: String| part.replace(['\t', '\n'], " ");
+        let parts = known.into_iter().chain(read).map(plain);
+        parts.collect::<Vec<_>>().join("\t")
+    });
+    Some(lines.collect::<Vec<_>>().join("\n")).filter(|stored| !stored.is_empty())
+}
+
+fn read_doubted(line: &str) -> Option<DoubtedServer> {
+    let mut parts = line.split('\t');
+    Some(DoubtedServer {
+        server: parts.next().filter(|name| !name.is_empty())?.to_owned(),
+        another: parts.next()? == "another",
+        for_good: parts.next()? == "for_good",
+        since: parts.next()?.to_owned(),
+        why: parts.next()?.to_owned(),
+        read: parts.filter_map(read_place).collect(),
+    })
+}
+
+fn read_place(stored: &str) -> Option<PlaceRead> {
+    let mut parts = stored.splitn(5, ' ');
+    let position = parts.next()?.parse().ok()?;
+    let begun = (parts.next()?.parse().ok(), parts.next()?.parse().ok());
+    Some(PlaceRead {
+        position,
+        begun: begun.0.zip(begun.1),
+        needed: parts.next()? == "needed",
+        file: parts.next().filter(|file| !file.is_empty())?.to_owned(),
+    })
 }
 
 /// What the server a database is of calls itself. It outlives the position,
@@ -789,7 +891,7 @@ impl MetaStore {
         Ok(match mark {
             _ if later_marks_count(&self.connection, database_id)? => Some(value),
             SourceMark::UnnamedOn => owed_again(&value),
-            SourceMark::Place => None,
+            SourceMark::Place | SourceMark::Doubted => None,
             _ => Some(value),
         })
     }
@@ -811,6 +913,49 @@ impl MetaStore {
                     && position.binlog_pos == Some(place.position)
             })
         }))
+    }
+
+    /// The servers of [`SourceMark::Doubted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn doubted_servers(&self, database_id: &str) -> Result<Vec<DoubtedServer>> {
+        let stored = self.source_mark(SourceMark::Doubted, database_id)?;
+        let stored = stored.unwrap_or_default();
+        Ok(stored.split('\n').filter_map(read_doubted).collect())
+    }
+
+    /// Puts `doubted` among them. What is known of a server that is there
+    /// already stays: it is of the log as it was read, and this may be of what
+    /// is left of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read or written.
+    pub fn doubt_server(&self, database_id: &str, doubted: DoubtedServer) -> Result<()> {
+        let mut servers = self.doubted_servers(database_id)?;
+        if servers.iter().any(|known| known.server == doubted.server) {
+            return Ok(());
+        }
+        servers.push(doubted);
+        let stored = doubted_as_text(&servers).unwrap_or_default();
+        settle_source_marks(&self.connection, database_id)?;
+        self.set_setting(&SourceMark::Doubted.key(database_id), &stored)?;
+        follow_source_marks(&self.connection, database_id)
+    }
+
+    /// The log of `server` has taken the doubt back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read or written.
+    pub fn server_is_not_doubted(&self, database_id: &str, server: &str) -> Result<()> {
+        let key = SourceMark::Doubted.key(database_id);
+        match doubted_but(self, database_id, Some(server))? {
+            Some(left) => self.set_setting(&key, &left),
+            None => self.delete_setting(&key),
+        }
     }
 
     /// The servers of [`SourceMark::UnnamedOn`].
@@ -1134,7 +1279,7 @@ impl MetaStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        LogPlace, Owed, SourceMark, marks_at_key, position, read_owed,
+        DoubtedServer, LogPlace, Owed, PlaceRead, SourceMark, marks_at_key, position, read_owed,
         written,
     };
     use crate::MetaStore;
@@ -1372,6 +1517,60 @@ mod tests {
         assert_eq!(mirror.owed(), ["a:[a]"]);
     }
 
+    fn doubted(server: &str) -> DoubtedServer {
+        DoubtedServer {
+            server: server.to_owned(),
+            why: "its log\twent\nback".to_owned(),
+            another: true,
+            for_good: false,
+            since: NOW.to_owned(),
+            read: vec![
+                PlaceRead {
+                    file: "bin with a space.000005".to_owned(),
+                    position: 900,
+                    begun: Some((70, 1)),
+                    needed: true,
+                },
+                PlaceRead {
+                    file: "bin.000004".to_owned(),
+                    position: 4,
+                    begun: None,
+                    needed: false,
+                },
+            ],
+        }
+    }
+
+    /// A copy from another server says nothing of a doubt, and one from the
+    /// server itself is only made once somebody has let it pass.
+    #[test]
+    fn a_doubt_outlives_a_copy_from_another_server() {
+        let mirror = Mirror::new();
+        let metadata = &mirror.metadata;
+        mirror.copies("a");
+        metadata.doubt_server("db", doubted("a")).expect("a doubt");
+        let mut read = doubted("a");
+        read.why = "its log went back".to_owned();
+        assert_eq!(
+            metadata.doubted_servers("db").expect("read"),
+            [read.clone()]
+        );
+        mirror.copies("b");
+        assert_eq!(
+            metadata.doubted_servers("db").expect("read"),
+            [read.clone()]
+        );
+        // One that is known by more stays.
+        let mut later = doubted("a");
+        later.read.clear();
+        metadata.doubt_server("db", later).expect("known");
+        metadata.doubt_server("db", doubted("c")).expect("a doubt");
+        assert_eq!(metadata.doubted_servers("db").expect("read")[0], read);
+        metadata.server_is_not_doubted("db", "c").expect("over");
+        mirror.copies("a");
+        assert_eq!(metadata.doubted_servers("db").expect("read"), []);
+    }
+
     /// Release 0.1.9 has opened the data in between: it moved the position and
     /// followed the marks it knows, from whichever server.
     #[test]
@@ -1381,6 +1580,7 @@ mod tests {
             let metadata = &mirror.metadata;
             metadata.owe_for_server("db", "a").expect("owed");
             mirror.copies("a");
+            metadata.doubt_server("db", doubted("b")).expect("a doubt");
             assert_eq!(mirror.owed(), ["a:[a]"]);
             if moved {
                 metadata
@@ -1395,6 +1595,10 @@ mod tests {
             let expected = if moved { "a:[]" } else { "a:[a]" };
             assert_eq!(mirror.owed(), [expected]);
             assert_eq!(metadata.log_place("db").expect("read").is_some(), !moved);
+            assert_eq!(
+                metadata.doubted_servers("db").expect("read").is_empty(),
+                moved
+            );
             // Nor by what is written next.
             metadata
                 .set_source_mark(SourceMark::LogHeads, "db", Some("{}"))

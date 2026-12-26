@@ -350,9 +350,12 @@ struct Simulation {
     read_of: [Option<u32>; 3],
     /// The server that an operator was asked about.
     asked: Option<usize>,
-    /// The same, and which history that server had, for as long as nobody has
-    /// answered, the mirror stands where it did, and no other server came.
-    open: Option<(usize, u32)>,
+    /// The servers somebody was asked about that had another history, and which
+    /// one, for as long as nobody has answered.
+    open: BTreeMap<usize, u32>,
+    /// The last file that was read of each server's log, and when it was begun,
+    /// where that was certain.
+    last_read: [Option<(String, u32)>; 3],
     /// Rows that nothing can tell the mirror of.
     excused: BTreeSet<u32>,
     news: [u32; 3],
@@ -436,7 +439,8 @@ impl Simulation {
             taken: 0,
             read_of: [Some(0); 3],
             asked: None,
-            open: None,
+            open: BTreeMap::new(),
+            last_read: [const { None }; 3],
             excused: BTreeSet::new(),
             news: [0; 3],
             observations: 0,
@@ -867,14 +871,10 @@ impl Simulation {
         let server = self.server();
         let applied = self.applied();
         let place = self.placed();
-        let heads = lineage::heads_read(&self.metadata, DATABASE).expect("the heads");
         let name = SERVERS[server.id];
-        let head = heads
-            .iter()
-            .rfind(|head| head.sent_by.as_deref() == Some(name));
-        let (file, position, begun) = match (&place, head) {
+        let (file, position, begun) = match (&place, &self.last_read[server.id]) {
             (Some(place), _) => (place.file.clone(), place.position, place.begun.0),
-            (None, Some(head)) => (head.file.clone(), 4, head.begun),
+            (None, Some((file, begun))) => (file.clone(), 4, *begun),
             (None, None) => return false,
         };
         let (base, number) = file.rsplit_once('.').expect("a number");
@@ -910,7 +910,7 @@ impl Simulation {
     /// The server has another history, and nothing tells: it is taken for the
     /// one it was, and what it has under names that are here is not read.
     fn is_taken_for_what_it_was(&mut self) {
-        if self.open == Some((self.led_to, self.server().history)) {
+        if self.open.get(&self.led_to) == Some(&self.server().history) {
             self.fail("somebody was asked, and it is forgotten without an answer");
         }
         let applied = self.applied();
@@ -954,6 +954,9 @@ impl Simulation {
             // Every table is empty by now.
             return Ok(true);
         };
+        if self.is_still_asked_about()? {
+            return Ok(false);
+        }
         if !self.applied().minus(&self.server().committed()).is_empty() {
             self.tell(|| "waits: the server lacks transactions".to_owned());
             return Ok(false);
@@ -1000,7 +1003,9 @@ impl Simulation {
         self.tick()?;
         self.tell(|| "asks an operator".to_owned());
         self.asked = Some(self.led_to);
-        self.open = (server_history != self.taken).then_some((self.led_to, server_history));
+        if server_history != self.taken {
+            self.open.insert(self.led_to, server_history);
+        }
         self.questions += 1;
         Ok(false)
     }
@@ -1010,17 +1015,12 @@ impl Simulation {
     fn is_still_asked_about(&mut self) -> Result<bool, Ended> {
         let id = self.led_to;
         let known = Known::of(&self.metadata, DATABASE).expect("what is known");
-        if known.doubted_by_log(SERVERS[id]).is_none() {
-            if self.open.is_some_and(|(of, _)| of != id) {
-                // What is said of the one that answers takes its place.
-                self.metadata.set_source_wait(DATABASE, None).expect("said");
-                self.open = None;
-            }
+        let Some(doubted) = known.doubt_of(SERVERS[id]) else {
             self.asked = None;
             return Ok(false);
-        }
+        };
         let mut server = self.servers[id].clone();
-        let taken_back = guard::takes_it_back(&mut server, &known, SERVERS[id]);
+        let taken_back = guard::takes_it_back(&mut server, &known, doubted);
         let taken_back = self.runtime.block_on(taken_back);
         self.tick()?;
         self.tell(|| format!("was asked about, and that is taken back: {taken_back}"));
@@ -1029,7 +1029,10 @@ impl Simulation {
             if self.shows_its_history(false) {
                 self.fail("its log shows that it was reset, and takes the question back");
             }
-            self.open = None;
+            self.open.remove(&id);
+            self.metadata
+                .server_is_not_doubted(DATABASE, SERVERS[id])
+                .expect("taken back");
         }
         Ok(!taken_back)
     }
@@ -1085,7 +1088,8 @@ impl Simulation {
         self.excused.clear();
         self.refused.extend(self.refusing.take());
         self.asked = None;
-        self.open = None;
+        self.open.remove(&id);
+        self.last_read = [const { None }; 3];
         self.deferred = false;
         self.tick()?;
         let locked = self.busy != Some(true) && self.rng.chance(70);
@@ -1541,8 +1545,12 @@ impl Simulation {
                 return self.asks();
             }
             guard::passed(&self.metadata, DATABASE, Some(SERVERS[id])).expect("it passed");
-            self.open = None;
             self.takes_its_own_history();
+            let read = lineage::heads_read(&self.metadata, DATABASE).expect("the heads");
+            let mut read = read.iter().rev();
+            if let Some(head) = read.find(|head| head.sent_by.as_deref() == Some(SERVERS[id])) {
+                self.last_read[id] = Some((head.file.clone(), head.begun));
+            }
             let chosen = begins && !at_the_place;
             let before = durable.place.clone().filter(|_| chosen);
             position.opened(head, before.as_ref(), chosen);
