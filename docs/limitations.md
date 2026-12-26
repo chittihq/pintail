@@ -985,7 +985,8 @@ stays readable as a list of things to fix.
 - When one table is copied by itself, and another server answers than the others
   were copied from, everything may be copied again at the next look: where one
   of the servers was ever seen under another `gtid_mode`, the table may lack what
-  was written there without a GTID.
+  was written there without a GTID. What a server wrote so that was never seen
+  under another mode is missing from such a table without a word.
 - A database whose DSN has `pool_max=1` cannot be copied, and neither can a
   table of it: a copy needs two connections, and waits for the second without
   end.
