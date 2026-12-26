@@ -126,6 +126,9 @@ its `gtid_mode` was changed.
   outer row's: a scalar `COUNT`, `IN`, `EXISTS` and `ORDER BY ... LIMIT 1` then
   counted, found or returned other rows. A column merged by `USING` or `NATURAL`
   in a join in parentheses had the same fault.
+- `HAVING MAX(TIMESTAMPDIFF(DAY, a, b)) > 1`, and the same in `ORDER BY`, is
+  answered where a grouping column or an alias is called `day`. The unit was
+  taken for that column and the statement refused.
 - `ORDER BY o.k` in a subquery, with `o` a table of the outer query, sorts by
   nothing, as in MySQL. It sorted by a select item of that name, so that `LIMIT`
   took another row, or was refused with error 1054.
