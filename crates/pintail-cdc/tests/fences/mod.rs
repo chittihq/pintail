@@ -4579,6 +4579,341 @@ async fn a_copy_from_another_server_does_not_settle_what_the_first_one_wrote() {
     }
 }
 
+/// The number of the file the mirror stands in.
+fn file_number(mirror: &Mirror) -> u32 {
+    let file = mirror.checkpoint().binlog_file.expect("a file");
+    let (_, number) = file.rsplit_once('.').expect("a number");
+    number.parse().expect("a number")
+}
+
+impl Mirror {
+    /// How many transactions the source has numbered itself.
+    fn numbered(&self) -> u32 {
+        let last = self.source(
+            "SELECT SUBSTRING_INDEX(REGEXP_SUBSTR(REPLACE(@@GLOBAL.gtid_executed, '\\n', ''), \
+               CONCAT(@@server_uuid, ':[0-9]+-[0-9]+')), '-', -1);",
+        );
+        last.trim().parse().expect("a number")
+    }
+
+    /// One transaction for each number, to a table that is in the tables alone.
+    fn write(&self, ids: std::ops::Range<u32>) {
+        let rows = ids.map(|id| format!("INSERT INTO line VALUES ({id});"));
+        self.source(&rows.collect::<String>());
+    }
+
+    /// `(copied, waits)` after one more cycle.
+    async fn looks(&self) -> (bool, bool) {
+        let result = self.try_cycle_with(true).await.expect("a cycle");
+        (result.recopied, result.stream.waits_for_source)
+    }
+}
+
+/// A source is reset, and numbers other transactions as it did those that are
+/// here. Its log has only files of later numbers than the one the mirror stands
+/// in, or needed ones are purged from it, which an ordinary source can show as
+/// well. That what was read is not counted as purged, or that the log goes on
+/// before the place, says what it is: nothing is copied before somebody was
+/// asked.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_reset_source_is_asked_about_whatever_its_log_shows() {
+    let mut copied = Vec::new();
+    for case in [
+        "only later files",
+        "only later files, some purged",
+        "needed ones of two servers purged",
+        "needed ones purged, in a log from the first file on",
+        "an ordinary purge",
+    ] {
+        let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS;");
+        let other = "bbbbbbbb-0000-4000-8000-00000000000b";
+        if case.contains("two servers") {
+            for number in 1..=3 {
+                mirror.source(&format!(
+                    "SET gtid_next = '{other}:{number}'; INSERT INTO line VALUES (90{number}); \
+                     SET gtid_next = 'AUTOMATIC';"
+                ));
+            }
+        }
+        mirror.write(1..4);
+        mirror.cycle().await;
+        let (stands, last) = (file_number(&mirror), mirror.numbered());
+        let before = mirror.mirrored("line");
+        let half = 1000 + last / 2;
+        match case {
+            "only later files" => {
+                mirror.source(&format!("RESET BINARY LOGS AND GTIDS TO {};", stands + 9));
+                mirror.write(1000..1000 + last + 3);
+            }
+            "only later files, some purged" => {
+                mirror.source(&format!("RESET BINARY LOGS AND GTIDS TO {stands};"));
+                mirror.write(1000..half);
+                mirror.source("FLUSH BINARY LOGS;");
+                mirror.write(half..1000 + last + 3);
+                let next = stands + 1;
+                mirror.source(&format!("PURGE BINARY LOGS TO 'mysql-bin.{next:06}';"));
+            }
+            "needed ones of two servers purged" => {
+                mirror.source(&format!(
+                    "RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged = '{other}:1-4';"
+                ));
+                mirror.write(1000..1000 + last + 3);
+            }
+            "needed ones purged, in a log from the first file on" => {
+                mirror.source("RESET BINARY LOGS AND GTIDS;");
+                mirror.write(1000..1000 + last + 2);
+                mirror.source("FLUSH BINARY LOGS;");
+                mirror.write(2000..2003);
+                mirror.source("PURGE BINARY LOGS TO 'mysql-bin.000002';");
+            }
+            _ => {
+                mirror.write(1000..1003);
+                mirror.source("FLUSH BINARY LOGS;");
+                mirror.write(2000..2003);
+                let next = stands + 1;
+                mirror.source(&format!("PURGE BINARY LOGS TO 'mysql-bin.{next:06}';"));
+            }
+        }
+        let ordinary = case == "an ordinary purge";
+        for look in 0..2 {
+            let (recopied, waits) = mirror.looks().await;
+            if ordinary {
+                assert!(!waits && recopied == (look == 0), "{case}: {look}");
+            } else if recopied || !waits || mirror.mirrored("line") != before {
+                copied.push((case, look));
+            }
+        }
+        if ordinary {
+            mirror.assert_exact("line");
+        }
+    }
+    assert_eq!(copied, [], "copied from a source that was reset");
+}
+
+/// A copy of everything is cut short when it has copied one table, and the
+/// other is repaired from another server, which lacks what the first one wrote
+/// without a name. That is owed still. Repaired from the first one it is not.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn what_is_owed_outlives_a_copy_that_was_cut_short() {
+    let line = "CREATE TABLE kept (id INT PRIMARY KEY); CREATE TABLE line (id INT PRIMARY KEY);";
+    for (case, copies) in [
+        ("repaired from another one", true),
+        ("whole, and repaired from another one", true),
+        ("begun anew at another one", true),
+        ("repaired from the same", false),
+    ] {
+        let mut mirror = Mirror::of(line).await;
+        mirror.source("INSERT INTO line VALUES (1);");
+        mirror.cycle().await;
+        mirror.source(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+             INSERT INTO line VALUES (20);",
+        );
+        assert_eq!(mirror.looks().await, (false, true), "{case}");
+        mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON;");
+        let other = second_server(&mirror, "(1)");
+        other
+            .query_batch("SET sql_log_bin = 0; CREATE TABLE kept (id INT PRIMARY KEY);")
+            .expect("the other table");
+
+        let first = mirror.probe().await;
+        if case.starts_with("whole") {
+            mirror.copy_everything_again().await;
+            assert_eq!(mirror.looks().await, (false, false), "{case}");
+        } else {
+            mirror
+                .metadata()
+                .begin_resnapshot(DATABASE_ID, None, NOW)
+                .expect("begin the copy");
+            mirror.copy(&first, &["kept"]).await.expect("one table");
+        }
+        let elsewhere = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
+        let at_the_first = mirror.pool.clone();
+        if case.ends_with("another one") {
+            mirror.pool = elsewhere;
+        }
+        if case.starts_with("begun anew") {
+            mirror.copy_everything_again().await;
+        } else {
+            let report = mirror.probe().await;
+            mirror.recopy(&report, "line").await.expect("the repair");
+        }
+        mirror.pool = at_the_first;
+        for look in 0..2 {
+            let expected = (copies && look == 0, false);
+            let looked = mirror.looks().await;
+            assert_eq!(mirror.mirrored("line"), ["1", "20"], "{case}: {look}");
+            assert_eq!(looked, expected, "{case}: {look}");
+        }
+    }
+}
+
+/// A server is dated by its own clock, which can be set back. The file that is
+/// written to is dated later than the time then, and it is the same one still:
+/// nobody is asked about it, and it costs no copy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_clock_that_is_set_back_says_nothing_against_a_source() {
+    let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("SET timestamp = UNIX_TIMESTAMP() + 600; FLUSH BINARY LOGS;");
+    for id in 1..=3 {
+        mirror.copy_everything_again().await;
+        mirror.source(&format!("INSERT INTO line VALUES ({id});"));
+        for _ in 0..2 {
+            assert_eq!(mirror.looks().await, (false, false), "copy {id}");
+            mirror.assert_exact("line");
+        }
+    }
+}
+
+/// And a log that is started over then can be dated before a copy that was made
+/// of the one before it, or in the very second in which that one began.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_log_begun_by_a_clock_that_was_set_back_is_not_taken_for_the_one_before() {
+    let mut lost = Vec::new();
+    for case in ["earlier than a copy", "in the same second"] {
+        let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.source("SET timestamp = 1700000000; FLUSH BINARY LOGS;");
+        mirror.write(1..9);
+        if case == "earlier than a copy" {
+            mirror.copy_everything_again().await;
+        } else {
+            mirror.cycle().await;
+            mirror.cycle().await;
+        }
+        let stands = file_number(&mirror);
+        let then = if case == "in the same second" {
+            1_700_000_000
+        } else {
+            1_700_000_500
+        };
+        mirror.source(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+             INSERT INTO line VALUES (20); \
+             SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON;",
+        );
+        let executed = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\\n', '');");
+        mirror.source(&format!(
+            "SET timestamp = {then}; RESET BINARY LOGS AND GTIDS TO {stands}; \
+             SET GLOBAL gtid_purged = '{}';",
+            executed.trim()
+        ));
+        assert!(!mirror.looks().await.1, "{case}");
+        if !mirror.mirrored("line").contains(&"20".to_owned()) {
+            lost.push(case);
+        }
+    }
+    assert_eq!(lost, Vec::<&str>::new(), "the row is not here");
+}
+
+/// What one server wrote without a name is settled for the one that everything
+/// was copied from. A third one can have it, and its log does not tell of it.
+/// Three that answer in turn cost no more than a copy each.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_copy_from_one_server_settles_nothing_at_a_third_one() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("INSERT INTO line VALUES (1);");
+    mirror.cycle().await;
+    mirror.source(
+        "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+         INSERT INTO line VALUES (20);",
+    );
+    assert_eq!(mirror.looks().await, (false, true));
+    let second = second_server(&mirror, "(1)");
+    let third = second_server(&mirror, "(1),(20)");
+    // Each has what set the others up.
+    let lacks = |server: &MysqlContainer| {
+        let executed = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\\n', '');");
+        let lacks = format!(
+            "SELECT REPLACE(GTID_SUBTRACT('{}', @@GLOBAL.gtid_executed), '\\n', '');",
+            executed.trim()
+        );
+        let lacks = server.query_batch(&lacks).expect("what it lacks");
+        server
+            .query_batch(&format!("SET GLOBAL gtid_purged = '+{}';", lacks.trim()))
+            .expect("it has them");
+    };
+    lacks(&second);
+    let pool =
+        |server: &MysqlContainer| super::source_pool(Opts::from_url(&server.dsn()).expect("DSN"));
+    mirror.pool = pool(&second);
+    assert_eq!(mirror.looks().await, (true, false));
+    assert_eq!(mirror.mirrored("line"), ["1"]);
+    mirror.pool = pool(&third);
+    assert_eq!(mirror.looks().await, (true, false), "at the third one");
+    assert_eq!(mirror.mirrored("line"), ["1", "20"]);
+    for turn in 0..3 {
+        for server in [&second, &third] {
+            mirror.pool = pool(server);
+            assert_eq!(mirror.looks().await, (false, false), "turn {turn}");
+        }
+    }
+}
+
+/// The offset of a copy stays what it is while nothing is written: with that of
+/// the beginning of the file, a log that lost its end would pass for whole.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn an_idle_look_after_a_copy_keeps_its_offset() {
+    let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..9);
+    mirror.copy_everything_again().await;
+    let copied = mirror.checkpoint();
+    assert!(copied.binlog_pos.is_some_and(|position| position > 1000));
+    for look in 0..3 {
+        assert_eq!(mirror.looks().await, (false, false));
+        assert_eq!(mirror.checkpoint(), copied, "look {look}");
+    }
+}
+
+/// A source was reset, and the connection is lost at any question that is asked
+/// before the verdict. What is known of the log that was read stays, or the
+/// source itself would be the one that is doubted when it is back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_source_that_was_reset_leaves_no_trace_before_the_verdict() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("FLUSH BINARY LOGS; INSERT INTO line VALUES (1);");
+    mirror.cycle().await;
+    let last = mirror.numbered();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // The very name that was read once, and is not proven to say the same.
+    let stands = file_number(&mirror);
+    mirror.source(&format!("RESET BINARY LOGS AND GTIDS TO {stands};"));
+    mirror.write(1000..1000 + last + 3);
+    let stored = |mirror: &Mirror| {
+        let metadata = mirror.metadata();
+        let marks = pintail_meta::SourceMark::ALL.map(|mark| {
+            let value = metadata.source_mark(mark, DATABASE_ID).expect("a mark");
+            (mark.name(), value)
+        });
+        (mirror.checkpoint(), marks)
+    };
+    let before = stored(&mirror);
+    let (relay, pool) = mirror.relayed();
+    mirror.pool = pool;
+    let mut cuts = 0;
+    for question in ["gtid_purged", "gtid_executed", "server_uuid"] {
+        for times in 0.. {
+            relay.cut_at(question, times);
+            let looked = mirror.try_cycle_with(true).await;
+            assert_eq!(stored(&mirror), before, "{question} {times}");
+            if !relay.has_cut() {
+                assert!(looked.expect("a wait").stream.waits_for_source);
+                break;
+            }
+            cuts += 1;
+        }
+    }
+    assert!(cuts >= 3, "{cuts}");
+    assert_eq!(mirror.mirrored("line"), ["1"]);
+}
+
 /// Another server with `rows` that has executed what the source has.
 fn second_server(mirror: &Mirror, rows: &str) -> MysqlContainer {
     let other = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
