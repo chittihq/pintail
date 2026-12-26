@@ -460,6 +460,7 @@ impl<'catalog> Binder<'catalog> {
                 self.source,
                 query,
                 &mut bound,
+                &self.outer_tables,
                 &resolve_subquery,
                 &self.next_derived_id,
             )?;
@@ -12140,6 +12141,7 @@ fn bind_order_by(
     source: Option<&str>,
     query: &Query,
     bound: &mut BoundQuery,
+    outer: &[BoundTable],
     resolve_subquery: &ProjectionSubqueryResolver<'_>,
     next_id: &Cell<u64>,
 ) -> Result<(), BindError> {
@@ -12202,8 +12204,13 @@ fn bind_order_by(
         .cloned()
         .collect::<Vec<_>>();
     let visible = bound.projection.len();
-    let keys = expressions
+    let expressions = expressions
         .iter()
+        .filter(|order| !is_outer_column(&order.expr, bound, outer))
+        .collect::<Vec<_>>();
+    let reach = expression_scope(&bound.tables, outer);
+    let keys = expressions
+        .into_iter()
         .map(|order| {
             if order.with_fill.is_some() {
                 return Err(BindError::InvalidOrderBy(order.to_string()));
@@ -12272,7 +12279,7 @@ fn bind_order_by(
                 {
                     let mut expr = bind_aggregate_expr(
                         &expression,
-                        &bound.tables,
+                        &reach,
                         &mut bound.aggregates,
                         Some(&resolve),
                     )?;
@@ -12308,7 +12315,7 @@ fn bind_order_by(
                 // sound for the same reason - the projection is still a
                 // row-per-row mapping of one scope.
                 Err(BindError::InvalidOrderBy(_)) if allow_hidden => {
-                    let expr = bind_expr(&expression, &bound.tables, Some(&resolve))?;
+                    let expr = bind_expr(&expression, &reach, Some(&resolve))?;
                     bound.projection.push(BoundProjection {
                         name: format!("<order-{}>", bound.projection.len()),
                         expr,
@@ -12374,6 +12381,35 @@ fn bind_order_by(
     bound.order_by = keys;
     bound.hidden_sort_columns = bound.projection.len() - visible;
     Ok(())
+}
+
+/// Whether an ORDER BY key is a column of an outer query and nothing else.
+/// That is one value for all rows of this one, so it sorts by nothing. A
+/// qualified name is a column's whatever the select items are called; a bare
+/// one is a select item's first. A set operation sorts by its own columns
+/// alone.
+fn is_outer_column(key: &Expr, bound: &BoundQuery, outer: &[BoundTable]) -> bool {
+    let mut key = key;
+    while let Expr::Nested(inner) = key {
+        key = inner;
+    }
+    let name = match key {
+        Expr::Identifier(name) => std::slice::from_ref(name),
+        Expr::CompoundIdentifier(name) => name.as_slice(),
+        _ => return false,
+    };
+    !outer.is_empty()
+        && bound.union_all.is_empty()
+        && bound.set_ops.is_empty()
+        && !matches!(name, [name] if bound
+            .projection
+            .iter()
+            .any(|item| item.name.eq_ignore_ascii_case(&name.value)))
+        && matches!(
+            bind_column(name, &bound.tables),
+            Err(BindError::UnknownColumn(_))
+        )
+        && bind_column(name, outer).is_ok()
 }
 
 /// Whether every group of `bound` has one value of `column`: it is a

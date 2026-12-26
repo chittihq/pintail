@@ -309,6 +309,94 @@ fn a_keyword_argument_is_no_column() {
     )]);
 }
 
+/// A column of the outer row is one value for all rows of the subquery and
+/// sorts by nothing, also where a select item has its name; in an expression
+/// it is what it is.
+#[test]
+fn a_key_that_is_the_outer_rows_sorts_by_nothing() {
+    let of = |select: &str, from: &str, rest: &str| {
+        format!("SELECT l.id, (SELECT {select} FROM {from} {rest} LIMIT 1) FROM l ORDER BY 1")
+    };
+    let all = |value: &str| {
+        (1..=8)
+            .map(|id| format!("{id},{value}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let (first, last) = (all("-1"), all("-2"));
+    let joined = "t JOIN u ON t_id = t.id";
+    answers(&[
+        (
+            &of("-u.id AS k", "u", "WHERE y < l.b ORDER BY l.k, u.id"),
+            false,
+            &first,
+        ),
+        (
+            &of("-u.id AS k", "u", "WHERE y < l.b ORDER BY (l.k) DESC, u.id"),
+            false,
+            &first,
+        ),
+        (
+            &of("-u.id AS k", joined, "WHERE y < l.b ORDER BY l.k, u.id"),
+            false,
+            &first,
+        ),
+        (
+            &of("-u.id", "u", "WHERE y < l.b ORDER BY alone, u.id"),
+            false,
+            &first,
+        ),
+        (
+            &of("-u.id AS alone", "u", "WHERE y < l.b ORDER BY alone, u.id"),
+            false,
+            &last,
+        ),
+        (
+            &of("-u.id", "u", "WHERE y < l.b ORDER BY u.id * l.k DESC"),
+            false,
+            &last,
+        ),
+        (
+            &of("-u.id", "u", "WHERE y < l.b ORDER BY alone - u.id"),
+            false,
+            &last,
+        ),
+        (
+            &of(
+                "-u.id",
+                "u",
+                "WHERE y < l.b GROUP BY u.id ORDER BY l.k, u.id",
+            ),
+            false,
+            &first,
+        ),
+        (
+            &of(
+                "-u.id",
+                "u",
+                "WHERE y < l.b GROUP BY u.id ORDER BY MAX(u.b) * l.k DESC",
+            ),
+            false,
+            &last,
+        ),
+        (
+            &of(
+                "DISTINCT -u.id AS k",
+                "u",
+                "WHERE y < l.b ORDER BY l.b, k DESC",
+            ),
+            false,
+            &first,
+        ),
+        (
+            "SELECT l.id, (SELECT -u.id AS late FROM t JOIN u ON t_id = t.id WHERE t.k = l.k \
+             ORDER BY l.late, u.id LIMIT 1) FROM l ORDER BY 1",
+            true,
+            "1,-1 2,-2 3,NULL 4,NULL 5,NULL 6,NULL 7,NULL 8,NULL",
+        ),
+    ]);
+}
+
 /// A column that joined tables have in common is of neither, wherever in
 /// the FROM clause they are joined.
 #[test]
