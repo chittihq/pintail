@@ -97,6 +97,9 @@ pub(crate) struct Known {
     /// The servers whose log told that they are not what they were, whichever
     /// answered since.
     doubted: Vec<DoubtedServer>,
+    /// Whether what is here came from a stream last, though it may be polled by
+    /// now.
+    streamed: bool,
     /// Whether there is a table that would be replaced or retired. A database
     /// that was only probed has none, and nothing to ask about.
     has_tables: bool,
@@ -108,6 +111,9 @@ impl Known {
         let at = checkpoint
             .as_ref()
             .map_or_else(String::new, |checkpoint| format!("{checkpoint:?}"));
+        let streamed = checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.kind != "polling");
         let reached = checkpoint
             .as_ref()
             .and_then(|checkpoint| Some((checkpoint.binlog_file.clone()?, checkpoint.binlog_pos?)));
@@ -168,6 +174,7 @@ impl Known {
             without_effect: without_effect(metadata, database_id)?,
             wait: SourceWait::of(metadata, database_id)?,
             doubted: metadata.doubted_servers(database_id)?,
+            streamed,
             has_tables: metadata
                 .tables(database_id)?
                 .iter()
@@ -194,7 +201,7 @@ impl Known {
     /// The doubt that the log of the server called `name` raised, and that
     /// nobody and nothing has settled since.
     pub(crate) fn doubt_of(&self, name: &str) -> Option<&DoubtedServer> {
-        if matches!(self.place, Place::Nowhere) {
+        if !self.streamed {
             return None;
         }
         self.doubted.iter().find(|doubted| doubted.server == name)
@@ -209,7 +216,9 @@ impl Known {
             Doubt::Lost | Doubt::NoTables => return None,
         };
         let mut read = Vec::new();
-        if let Place::Log { file, position } = &self.place {
+        if self.applied().is_none()
+            && let Some((file, position)) = &self.reached
+        {
             read.push(PlaceRead {
                 file: file.clone(),
                 position: *position,
@@ -989,6 +998,10 @@ pub(crate) async fn ask(
         .as_deref()
         .is_some_and(|name| !name.contains('/'));
     let polled = matches!(known.place, Place::Nowhere) && known.polled && named;
+    if let Some(doubted) = known.doubt_of(said.name()) {
+        let mut asked = Asked::new(connection, &said.server);
+        said.taken_back = Box::pin(takes_it_back(&mut asked, known, doubted)).await;
+    }
     match &known.place {
         _ if polled || known.applied().is_some() => {
             let nothing = MysqlGtidSet::default();
@@ -1037,18 +1050,11 @@ pub(crate) async fn ask(
             }
             if !polled && let Some(name) = &said.server.name {
                 let mut asked = Asked::new(connection, &said.server);
-                if let Some(doubted) = known.doubt_of(said.name()) {
-                    said.taken_back = Box::pin(takes_it_back(&mut asked, known, doubted)).await;
-                }
                 let goes_on = known.doubt_of(said.name()).is_none() || said.taken_back;
                 if purpose == Purpose::Tables && goes_on && known.lacks(&said).is_empty() {
                     said.another = Box::pin(another_history(&mut asked, known, name)).await?;
                 }
             }
-        }
-        Place::Log { .. } if let Some(doubted) = known.doubt_of(said.name()) => {
-            let mut asked = Asked::new(connection, &said.server);
-            said.taken_back = Box::pin(takes_it_back(&mut asked, known, doubted)).await;
         }
         Place::Log { .. } | Place::Transactions(_) | Place::Nowhere => {}
     }
@@ -1081,6 +1087,10 @@ pub(crate) fn note(
     answer: &Answer,
 ) -> Result<(), CdcError> {
     metadata.in_one_step(|| {
+        // An earlier release kept a question in the one wait alone.
+        for doubted in &known.doubted {
+            metadata.doubt_server(database_id, doubted.clone())?;
+        }
         if !known.polled {
             return noted(metadata, database_id, known, said, answer);
         }
@@ -2036,6 +2046,10 @@ mod tests {
     const B: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 
     fn known(server: Option<&str>, place: Place) -> Known {
+        let reached = match &place {
+            Place::Log { file, position } => Some((file.clone(), *position)),
+            _ => None,
+        };
         Known {
             server: server.map(str::to_owned),
             copied_from: None,
@@ -2046,13 +2060,14 @@ mod tests {
             polled: false,
             begun: None,
             begun_once: None,
-            reached: None,
+            reached,
             heads: Vec::new(),
             recorded: None,
             at: "here".to_owned(),
             without_effect: None,
             wait: None,
             doubted: Vec::new(),
+            streamed: true,
             has_tables: true,
         }
     }
@@ -2919,6 +2934,54 @@ mod tests {
         assert!(passes(C, &format!("{C}:1")) && passes(C, &format!("{C}:1-7")));
         // It had one by then, and lost it.
         assert!(!passes(C, ""));
+    }
+
+    /// The question about a reset source, by the names of transactions, while an
+    /// operator has the database polled and before the first poll.
+    #[test]
+    fn a_question_is_kept_while_the_database_is_polled() {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        let now = "2026-12-24T00:00:00Z";
+        metadata
+            .upsert_database("db-1", "app", b"unused", now)
+            .expect("a database");
+        metadata
+            .upsert_snapshot_table("db-1", "t", None, None)
+            .expect("a table");
+        metadata
+            .upsert_snapshot_checkpoint(
+                "db-1",
+                "gtid",
+                Some(&format!("{A}:1-100")),
+                Some("bin.000007"),
+                Some(500),
+                now,
+            )
+            .expect("a position");
+        let why = || ("its log went back".to_owned(), false);
+        doubt_by_log(&metadata, "db-1", Some(A), why()).expect("a doubt");
+        metadata
+            .update_database_probe("db-1", "{}", "polling", now)
+            .expect("the mode");
+        let is_doubted = |server: &str| {
+            let known = Known::of(&metadata, "db-1").expect("known");
+            known.doubt_of(server).is_some()
+        };
+        assert!(is_doubted(A), "polled");
+        // Another one answers, late, and the connection is saved again.
+        let known = Known::of(&metadata, "db-1").expect("known");
+        let late = said(B, &format!("{A}:1-99"));
+        let answer = decide(&known, &late, Purpose::Tables, Utc::now());
+        note(&metadata, "db-1", &known, &late, &answer).expect("noted");
+        metadata.set_source_wait("db-1", None).expect("saved");
+        assert!(is_doubted(A), "after another server");
+        doubt_by_log(&metadata, "db-1", Some(B), why()).expect("a doubt");
+        assert!(is_doubted(A) && is_doubted(B), "beside another question");
+        metadata
+            .update_database_probe("db-1", "{}", "cdc", now)
+            .expect("the mode");
+        assert!(is_doubted(A) && is_doubted(B), "streamed again");
     }
 
     thread_local! {

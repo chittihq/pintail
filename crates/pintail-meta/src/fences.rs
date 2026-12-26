@@ -885,7 +885,9 @@ impl MetaStore {
         let Some(value) = self.setting(&mark.key(database_id))? else {
             return Ok(None);
         };
-        if self.is_polled(database_id)? || !marks_count(&self.connection, database_id)? {
+        // Polling reads no log. What a log told of a server holds all the same.
+        let says_nothing = mark != SourceMark::Doubted && self.is_polled(database_id)?;
+        if says_nothing || !marks_count(&self.connection, database_id)? {
             return Ok(None);
         }
         Ok(match mark {

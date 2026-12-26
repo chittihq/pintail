@@ -5140,11 +5140,17 @@ async fn a_table_without_its_copy_does_not_keep_a_debt_open() {
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_question_outlives_the_answers_of_another_server() {
     let mut forgotten = Vec::new();
-    for case in ["it is late", "it has another mode", "it goes on"] {
+    for case in [
+        "it is late",
+        "it is late, after an upgrade",
+        "it has another mode",
+        "it goes on",
+        "it goes on, after an upgrade",
+    ] {
         let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
         let other = second_server(&mirror, "(1)");
         mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS;");
-        if case == "it is late" {
+        if case.starts_with("it is late") {
             mirror.write(1..4);
         } else {
             mirror.source("SET sql_log_bin = 0; INSERT INTO line VALUES (1);");
@@ -5175,7 +5181,14 @@ async fn a_question_outlives_the_answers_of_another_server() {
         mirror.source(&format!("PURGE BINARY LOGS TO 'mysql-bin.{next:06}';"));
         let here = mirror.pool.clone();
         mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
-        let goes_on = case == "it goes on";
+        let goes_on = case.starts_with("it goes on");
+        if case.ends_with("after an upgrade") {
+            // Release 0.1.9 has asked, and kept that in the wait alone.
+            mirror
+                .metadata()
+                .set_source_mark(pintail_meta::SourceMark::Doubted, DATABASE_ID, None)
+                .expect("nothing beside the wait");
+        }
         if goes_on {
             other
                 .query_batch("INSERT INTO line VALUES (9);")
@@ -5267,6 +5280,10 @@ async fn a_question_by_file_and_offset_stays_open() {
                 if looked != (false, true) || mirror.mirrored("line") != before {
                     forgotten.push((case, look, looked));
                 }
+            }
+            // Nor does it end where the database is polled from now on.
+            if !mirror.stands_while_polled().await {
+                forgotten.push((case, 9, (true, false)));
             }
             mirror.answered().await;
             assert_eq!(mirror.looks().await, (false, false), "{case:?}: answered");
@@ -5601,6 +5618,25 @@ async fn a_file_that_cannot_be_opened_is_no_other_history() {
         mirror.assert_exact("line");
     }
     assert_eq!(said, []);
+}
+
+impl Mirror {
+    /// Whether the source is asked about where the tables are to be polled.
+    async fn stands_while_polled(&self) -> bool {
+        let mode = |mode: &str| {
+            let metadata = self.metadata();
+            let database = metadata.database(DATABASE_ID).expect("read");
+            let probe = database.expect("there").probe_json.expect("a probe");
+            metadata
+                .update_database_probe(DATABASE_ID, &probe, mode, NOW)
+                .expect("the mode");
+        };
+        mode("polling");
+        let path = &self.metadata_path;
+        let admitted = pintail_cdc::admit(&self.pool, path, DATABASE_ID, "app", None, 1).await;
+        mode("cdc");
+        matches!(admitted, Ok(pintail_cdc::Admission::Stands(_)))
+    }
 }
 
 /// The address leads once to a server that has nothing to do with the source,
