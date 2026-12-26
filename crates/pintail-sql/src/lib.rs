@@ -723,6 +723,61 @@ fn rebalance_integer_divide(expr: &mut sqlparser::ast::Expr) {
             Expr::IsNotNull(swallowed) if COMPARISON_PRECEDENCE <= parent => {
                 Expr::IsNotNull(rebuilt(left, op, swallowed))
             }
+            Expr::IsTrue(swallowed) if COMPARISON_PRECEDENCE <= parent => {
+                Expr::IsTrue(rebuilt(left, op, swallowed))
+            }
+            Expr::IsNotTrue(swallowed) if COMPARISON_PRECEDENCE <= parent => {
+                Expr::IsNotTrue(rebuilt(left, op, swallowed))
+            }
+            Expr::IsFalse(swallowed) if COMPARISON_PRECEDENCE <= parent => {
+                Expr::IsFalse(rebuilt(left, op, swallowed))
+            }
+            Expr::IsNotFalse(swallowed) if COMPARISON_PRECEDENCE <= parent => {
+                Expr::IsNotFalse(rebuilt(left, op, swallowed))
+            }
+            Expr::IsUnknown(swallowed) if COMPARISON_PRECEDENCE <= parent => {
+                Expr::IsUnknown(rebuilt(left, op, swallowed))
+            }
+            Expr::IsNotUnknown(swallowed) if COMPARISON_PRECEDENCE <= parent => {
+                Expr::IsNotUnknown(rebuilt(left, op, swallowed))
+            }
+            Expr::AnyOp {
+                left: swallowed,
+                compare_op,
+                right,
+                is_some,
+            } if COMPARISON_PRECEDENCE <= parent => Expr::AnyOp {
+                left: rebuilt(left, op, swallowed),
+                compare_op,
+                right,
+                is_some,
+            },
+            Expr::AllOp {
+                left: swallowed,
+                compare_op,
+                right,
+            } if COMPARISON_PRECEDENCE <= parent => Expr::AllOp {
+                left: rebuilt(left, op, swallowed),
+                compare_op,
+                right,
+            },
+            Expr::RLike {
+                negated,
+                expr: swallowed,
+                pattern,
+                regexp,
+            } if COMPARISON_PRECEDENCE <= parent => Expr::RLike {
+                negated,
+                expr: rebuilt(left, op, swallowed),
+                pattern,
+                regexp,
+            },
+            Expr::MemberOf(member) if COMPARISON_PRECEDENCE <= parent => {
+                Expr::MemberOf(sqlparser::ast::MemberOf {
+                    value: rebuilt(left, op, member.value),
+                    array: member.array,
+                })
+            }
             Expr::Between {
                 expr: swallowed,
                 negated,
@@ -814,6 +869,46 @@ mod tests {
     use sqlparser::ast::{LimitClause, Statement};
 
     use super::{ParseError, parse_statement, parse_statements};
+
+    /// What follows a `DIV` compares its result, however it is written.
+    #[test]
+    fn what_follows_div_is_not_part_of_its_divisor() {
+        for tail in [
+            "= 1",
+            "<> ALL (SELECT 1)",
+            "= ANY (SELECT 1)",
+            "> SOME (SELECT 1)",
+            "IS NULL",
+            "IS NOT NULL",
+            "IS TRUE",
+            "IS NOT TRUE",
+            "IS FALSE",
+            "IS NOT FALSE",
+            "IS UNKNOWN",
+            "IS NOT UNKNOWN",
+            "IN (1, 2)",
+            "NOT IN (SELECT 1)",
+            "BETWEEN 1 AND 2",
+            "LIKE '1'",
+            "RLIKE '1'",
+            "NOT REGEXP '1'",
+            "MEMBER OF ('[1]')",
+            "+ 1",
+            "* 2 = 4",
+            "<> ALL (SELECT 1) AND c",
+        ] {
+            let text = |sql: &str| match parse_statement(sql) {
+                Ok(statement) => format!("{statement:?}"),
+                Err(error) => panic!("{sql}: {error}"),
+            };
+            // Parentheses are a node of their own, which is taken out.
+            let bare = text(&format!("SELECT a DIV b {tail}"));
+            let written = text(&format!("SELECT (a DIV b) {tail}"));
+            let bare = bare.matches("MyIntegerDivide, right: Identifier").count();
+            assert!(written.contains("MyIntegerDivide, right: Identifier"));
+            assert_eq!(bare, 1, "{tail}");
+        }
+    }
 
     #[test]
     fn a_word_after_a_period_is_a_name() {
