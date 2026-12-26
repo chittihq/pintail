@@ -38,6 +38,8 @@ fn tables() -> Vec<Table> {
             &["id", "u_id", "late"],
             vec![vec![1, 1, 8], vec![2, 2, 7]],
         ),
+        // Its columns are those of `u`.
+        ("v", &["id", "b"], vec![vec![1, 7], vec![2, 8]]),
     ]
 }
 
@@ -305,4 +307,45 @@ fn a_keyword_argument_is_no_column() {
         true,
         TWO,
     )]);
+}
+
+/// A column that joined tables have in common is of neither, wherever in
+/// the FROM clause they are joined.
+#[test]
+fn a_merged_name_is_not_the_outer_rows() {
+    let nulls = "2,NULL 3,NULL 4,NULL 5,NULL 6,NULL 7,NULL 8,NULL";
+    for joined in [
+        "t JOIN (u JOIN v USING (b)) ON u.t_id = t.id",
+        "t JOIN (u NATURAL JOIN v) ON u.t_id = t.id",
+        "t JOIN (w JOIN (u JOIN v USING (b)) ON u_id = u.id) ON u.t_id = t.id",
+        "t JOIN ((u JOIN v USING (b)) JOIN w ON u_id = u.id) ON u.t_id = t.id",
+        "t JOIN u ON u.t_id = t.id JOIN v USING (b)",
+    ] {
+        let inner = format!("FROM {joined} WHERE t.k = l.k AND b = 7 AND u.y < l.b");
+        answers(&[
+            (&count(&inner), false, ONE),
+            (
+                &format!("SELECT l.id, EXISTS (SELECT 1 {inner}) FROM l ORDER BY 1"),
+                false,
+                ONE,
+            ),
+            (
+                &format!("SELECT l.id FROM l WHERE 1 IN (SELECT u.y {inner}) ORDER BY 1"),
+                false,
+                "1",
+            ),
+            (
+                &format!(
+                    "SELECT l.id, (SELECT u.y {inner} ORDER BY u.y LIMIT 1) FROM l ORDER BY 1"
+                ),
+                false,
+                &format!("1,1 {nulls}"),
+            ),
+            (
+                &format!("SELECT l.id, (SELECT MAX(b) {inner}) FROM l ORDER BY 1"),
+                false,
+                &format!("1,7 {nulls}"),
+            ),
+        ]);
+    }
 }

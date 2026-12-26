@@ -511,7 +511,7 @@ impl Binder<'_> {
         let SetExpr::Select(select) = settled.body.as_mut() else {
             return Err(one_select);
         };
-        self.settle_names(select, keys, ctes)?;
+        self.settle_names(select, keys, ctes, &relations)?;
         let query = &settled;
         let SetExpr::Select(inner) = query.body.as_ref() else {
             return Err(one_select);

@@ -37,6 +37,8 @@ struct Tables {
     all: Vec<Table>,
     /// Whether the columns of one are not known here.
     unknown: bool,
+    /// The outer rows, with the columns the form carries.
+    outer: Vec<Table>,
 }
 
 fn holds(table: &Table, name: &Ident) -> bool {
@@ -56,7 +58,9 @@ impl Tables {
     }
 
     /// `name` as a column of the tables `seen`; `None` leaves it as it is,
-    /// since none of them has it, or two do and a join merges it.
+    /// since none of them has it, or two do and a join merges it. The merged
+    /// column has no table to be written with, so where the outer row has a
+    /// column of that name as well there is no form.
     fn column(&self, name: &Ident, seen: &Range<usize>) -> Result<Option<Expr>, &'static str> {
         let mut having = self.all[seen.clone()]
             .iter()
@@ -71,7 +75,11 @@ impl Tables {
             };
         };
         if having.next().is_some() {
-            return Ok(None);
+            return if self.outer.iter().any(|outer| holds(outer, name)) {
+                Err(UNCERTAIN)
+            } else {
+                Ok(None)
+            };
         }
         let called = |other: &&Table| other.relation.eq_ignore_ascii_case(&table.relation);
         if self.all.iter().filter(called).count() > 1 {
@@ -240,17 +248,28 @@ fn called(item: &SelectItem) -> Option<(&Ident, &Expr)> {
 
 impl Binder<'_> {
     /// Writes the bare names of `query`, one SELECT without GROUP BY or
-    /// HAVING, with the tables they are of.
+    /// HAVING, with the tables they are of. Its form carries the columns
+    /// `outer` of the outer rows.
     pub(super) fn settle_names(
         &self,
         select: &mut Select,
         keys: &mut [OrderByExpr],
         ctes: &[BoundCte],
+        outer: &[(String, Vec<BoundColumn>)],
     ) -> Result<(), &'static str> {
         if !has_bare_names(select) && !keys.iter().any(has_bare_names) {
             return Ok(());
         }
-        let mut tables = Tables::default();
+        let mut tables = Tables {
+            outer: outer
+                .iter()
+                .map(|(relation, columns)| Table {
+                    relation: relation.clone(),
+                    columns: columns.clone(),
+                })
+                .collect(),
+            ..Tables::default()
+        };
         for source in &select.from {
             self.bind_leaves(source, ctes, &mut tables);
         }
