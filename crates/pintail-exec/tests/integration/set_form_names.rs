@@ -397,6 +397,60 @@ fn a_key_that_is_the_outer_rows_sorts_by_nothing() {
     ]);
 }
 
+/// A subquery in the ORDER BY clause does not change what the names beside it
+/// mean: a column of the subquery's tables, then an alias, then a column of
+/// the outer row.
+#[test]
+fn an_alias_beside_a_subquery_in_a_key_is_the_alias() {
+    const MOST: &str = "(SELECT MAX(w.id) FROM w)";
+    let of = |select: &str, rest: &str| {
+        format!(
+            "SELECT l.id, (SELECT {select} FROM u WHERE y < l.b {rest} LIMIT 1) FROM l ORDER BY 1"
+        )
+    };
+    let all = |value: &str| {
+        (1..=8)
+            .map(|id| format!("{id},{value}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let (first, last) = (all("-1"), all("-2"));
+    for (select, rest, expected) in [
+        ("-u.id AS k", format!("ORDER BY k * {MOST}"), &last),
+        ("-u.id AS k", format!("ORDER BY k * {MOST} DESC"), &first),
+        ("-u.id AS k", format!("ORDER BY k + 0, {MOST}"), &last),
+        ("-u.id AS k", format!("ORDER BY l.k * {MOST}, k"), &last),
+        // `b` is a column of `u` as well.
+        ("-u.id AS b", format!("ORDER BY b * {MOST}"), &first),
+        // No alias, so the outer row's: every key is the same.
+        ("-u.id", format!("ORDER BY k * {MOST}, u.id DESC"), &last),
+        (
+            "-MAX(u.id) AS k",
+            format!("GROUP BY u.b ORDER BY k * {MOST}"),
+            &last,
+        ),
+        (
+            "-u.id AS k",
+            format!("GROUP BY u.id ORDER BY k * {MOST} DESC"),
+            &first,
+        ),
+    ] {
+        answers(&[(&of(select, &rest), false, expected)]);
+    }
+    answers(&[
+        (
+            &format!("SELECT -id AS k FROM u ORDER BY k * {MOST}"),
+            false,
+            "-2 -1",
+        ),
+        (
+            &format!("SELECT -MAX(id) AS k FROM u GROUP BY b ORDER BY k * {MOST}"),
+            false,
+            "-2 -1",
+        ),
+    ]);
+}
+
 /// A column that joined tables have in common is of neither, wherever in
 /// the FROM clause they are joined.
 #[test]

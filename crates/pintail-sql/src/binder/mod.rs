@@ -1133,7 +1133,7 @@ impl<'catalog> Binder<'catalog> {
         // HAVING resolves grouping columns before SELECT aliases; an alias
         // still outranks an unrelated source column with the same name.
         let having_expr = select.having.as_ref().map(|expr| {
-            substitute_projection_aliases(expr, &select.projection, &group_by, &[], &tables)
+            substitute_projection_aliases(expr, &select.projection, &group_by, &[], &tables, true)
         });
         let having = having_expr
             .as_ref()
@@ -4553,7 +4553,7 @@ fn projection_subquery_aliases(
         debug_assert!(flow.is_continue());
         Some(SelectItem::ExprWithAlias { expr, alias: alias.clone() })
     }).collect::<Vec<_>>();
-    *having = substitute_projection_aliases(having, &aliases, &[], &[], tables);
+    *having = substitute_projection_aliases(having, &aliases, &[], &[], tables, true);
     query
 }
 
@@ -4627,13 +4627,15 @@ fn expanded_alias(expr: &Expr) -> bool {
 /// output, so a name there is a source column where one has it:
 /// `SELECT MAX(x) AS x .. HAVING MAX(x) > 1 ORDER BY MAX(x)`.
 ///
-/// An expression that is one of `keys` stays as written.
+/// An expression that is one of `keys` stays as written, and so does what is
+/// inside a subquery unless `subqueries` is set.
 fn substitute_projection_aliases(
     expr: &Expr,
     projection: &[SelectItem],
     group_by: &[BoundExpr],
     keys: &[&BoundExpr],
     tables: &[BoundTable],
+    subqueries: bool,
 ) -> Expr {
     struct Substitute<'a> {
         projection: &'a [SelectItem],
@@ -4642,6 +4644,7 @@ fn substitute_projection_aliases(
         /// For each node being visited, whether it is a key or inside one.
         kept: Vec<bool>,
         tables: &'a [BoundTable],
+        subqueries: bool,
         depth: usize,
         aggregates: usize,
     }
@@ -4672,7 +4675,7 @@ fn substitute_projection_aliases(
         // without end.
         fn post_visit_expr(&mut self, node: &mut Expr) -> std::ops::ControlFlow<()> {
             self.aggregates -= usize::from(rollup::is_aggregate(node));
-            if self.kept.pop() == Some(true) {
+            if self.kept.pop() == Some(true) || self.depth > 0 && !self.subqueries {
                 return std::ops::ControlFlow::Continue(());
             }
             let (projection, group_by) = (
@@ -4721,6 +4724,7 @@ fn substitute_projection_aliases(
             keys,
             kept: Vec::new(),
             tables,
+            subqueries,
             depth: 0,
             aggregates: 0,
         },
@@ -12220,9 +12224,8 @@ fn bind_order_by(
             while let Expr::Nested(inner) = key {
                 key = inner;
             }
-            let expression = if has_subquery {
-                key.clone()
-            } else {
+            // Inside a subquery the resolver reads the names.
+            let expression = {
                 // An expression that is a grouping key, or a part that is, is
                 // that key whatever aliases go by the names in it: `SELECT
                 // YEAR(d) AS d .. GROUP BY YEAR(d) ORDER BY YEAR(d)`.
@@ -12248,6 +12251,7 @@ fn bind_order_by(
                     &bound.group_by,
                     &keys,
                     &bound.tables,
+                    false,
                 )
             };
             let resolved = if grouped_column_behind_alias(key, visible, aliases, bound) {
