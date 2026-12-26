@@ -8,6 +8,7 @@ use crate::common;
 use common::{DATABASE, Replica};
 use pintail_protocol::ColumnFlags;
 use pintail_types::Value;
+use pintail_wire::ReplicaEngine;
 
 /// Two numbers and texts that are a date, no date, no time and nothing.
 const ROWS: &str = "(SELECT 1 AS id, 'one' AS body UNION ALL SELECT 2, '2024-02-30' \
@@ -184,6 +185,13 @@ const EXPRESSIONS: &[&str] = &[
 fn no_function_hides_the_null_it_answers() {
     let replica = Replica::seed();
     let engine = replica.engine();
+    for mode in ["", pintail_sql::DEFAULT_SQL_MODE] {
+        let parsed = pintail_sql::ParseMode::from_sql_mode(mode);
+        pintail_sql::with_parse_mode(parsed, || hides_no_null(&engine, mode));
+    }
+}
+
+fn hides_no_null(engine: &ReplicaEngine, mode: &str) {
     let (mut wrong, mut nulls, mut refused) = (Vec::new(), 0, Vec::new());
     for expression in EXPRESSIONS {
         let answer = |sql: &str| engine.execute(DATABASE, sql, 100);
@@ -233,7 +241,7 @@ fn no_function_hides_the_null_it_answers() {
         }
     }
     println!("{nulls} NULLs; refused: {refused:#?}");
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty(), "sql_mode {mode:?}: {wrong:#?}");
     assert!(nulls > 150, "{nulls}");
     assert!(refused.len() < 20, "{refused:#?}");
 }
@@ -280,6 +288,18 @@ fn a_functions_column_is_declared_as_mysql_does() {
         "ST_X(ST_GeomFromText('POINT(1 1)'))",
         "ST_NumPoints(ST_GeomFromText('POINT(1 1)'))",
         "CASE WHEN t.id > 1 THEN 1 END",
+        "LPAD(t.body, t.id, 'x')",
+        "LPAD(t.body, CAST(t.id AS SIGNED) - 2, 'x')",
+        "LPAD(t.body, -1, 'x')",
+        "LPAD(t.body, 4194305, 'x')",
+        "RPAD(t.body, t.id, 'x')",
+        "RPAD(t.body, 1 - 5, 'x')",
+        "REPEAT(t.body, t.id)",
+        "CAST(t.id AS BINARY(67108865))",
+        "CAST(t.id AS CHAR(16777217))",
+        "REPEAT(t.body, -1)",
+        "REPEAT('ab', 2097153)",
+        "CONCAT('a', REPEAT(t.body, t.id))",
     ];
     const NOT_NULL: &[&str] = &[
         "ABS(t.id)",
@@ -308,6 +328,11 @@ fn a_functions_column_is_declared_as_mysql_does() {
         "REPEAT(t.body, 2)",
         "LPAD(t.body, 5, 'x')",
         "RPAD(t.body, 5, 'x')",
+        "LPAD(t.body, 2 + 3, 'x')",
+        "LPAD(t.body, 4194304, 'x')",
+        "RPAD(t.id, 0, 'x')",
+        "REPEAT(t.body, 0)",
+        "REPEAT('ab', 2097152)",
         "TO_BASE64(t.body)",
         "HEX(t.body)",
         "MD5(t.body)",
@@ -328,6 +353,7 @@ fn a_functions_column_is_declared_as_mysql_does() {
         "t.body COLLATE utf8mb4_bin",
         "CAST(t.id AS CHAR)",
         "CAST(t.id AS BINARY(3))",
+        "CAST(t.id AS CHAR(16777216))",
         "UUID()",
     ];
     let replica = Replica::seed();

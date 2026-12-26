@@ -67,7 +67,8 @@ pub use bound::set_session_database_name;
 pub use sqlparser::ast::Statement;
 
 pub use binder::{
-    BindError, Binder, CALENDAR_COPY_CHECK, calendar_comparison_text, with_source_indexes,
+    BindError, Binder, CALENDAR_COPY_CHECK, calendar_comparison_text, constant_unsigned,
+    with_source_indexes,
 };
 pub use bound::{
     AggregateFunction, BinaryOp, BoundAggregate, BoundColumn, BoundExpr, BoundExprKind,

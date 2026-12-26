@@ -6385,13 +6385,12 @@ fn is_time_literal(text: &str) -> bool {
     seconds < top || (seconds == top && !over)
 }
 
-/// Whether `expr` is built from literals alone by operators and casts, so
-/// that `MySQL` knows its value when it types what is computed from it.
 /// The value of an unsigned constant built from whole-number literals,
 /// casts between integers and the bit and arithmetic operators, where it
 /// can be read without running anything; `None` for every other shape and
 /// for arithmetic that leaves the unsigned range.
-fn constant_unsigned(expr: &BoundExpr) -> Option<u64> {
+#[must_use]
+pub fn constant_unsigned(expr: &BoundExpr) -> Option<u64> {
     let whole = |data_type: Option<DataType>| {
         matches!(
             data_type.map(DataType::storage_type),
@@ -6444,6 +6443,8 @@ fn constant_unsigned(expr: &BoundExpr) -> Option<u64> {
     }
 }
 
+/// Whether `expr` is built from literals alone by operators and casts, so
+/// that `MySQL` knows its value when it types what is computed from it.
 fn is_constant_number(expr: &BoundExpr) -> bool {
     match &expr.kind {
         BoundExprKind::Literal(_) => true,

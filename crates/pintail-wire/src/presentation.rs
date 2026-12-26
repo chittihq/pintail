@@ -1279,7 +1279,7 @@ fn expression(
             } else if !matches!(
                 function,
                 ScalarFunction::Coalesce | ScalarFunction::NullIf | ScalarFunction::If
-            ) && (!inputs.is_empty() || declared_nullable(function, args))
+            ) && (!inputs.is_empty() || declared_nullable(function, args, &inputs))
             {
                 column.colflags.set(
                     ColumnFlags::NOT_NULL_FLAG,
@@ -1293,7 +1293,7 @@ fn expression(
                             } if expression(&args[0], query, catalog, facts)
                                 .colflags
                                 .contains(ColumnFlags::NOT_NULL_FLAG))
-                    }) && !declared_nullable(function, args),
+                    }) && !declared_nullable(function, args, &inputs),
                 );
             }
         }
@@ -1346,7 +1346,7 @@ fn expression(
 /// declared NOT NULL, and `SIN` cannot and is not. Under a strict `sql_mode`
 /// every function whose answer is text is declared nullable as well.
 #[allow(clippy::too_many_lines)] // a flat list reads best unsplit
-fn declared_nullable(function: &ScalarFunction, args: &[BoundExpr]) -> bool {
+fn declared_nullable(function: &ScalarFunction, args: &[BoundExpr], inputs: &[Column]) -> bool {
     use ScalarFunction as F;
     let from_json = args
         .first()
@@ -1441,7 +1441,7 @@ fn declared_nullable(function: &ScalarFunction, args: &[BoundExpr]) -> bool {
             | DataType::Year
             | DataType::Json => true,
             DataType::Utf8 | DataType::Binary => {
-                from_json || pintail_sql::session_parse_mode().strict
+                from_json || pintail_sql::session_parse_mode().strict || over_a_packet(function)
             }
             _ => false,
         },
@@ -1449,9 +1449,6 @@ fn declared_nullable(function: &ScalarFunction, args: &[BoundExpr]) -> bool {
         | F::ConcatWs
         | F::Replace
         | F::Insert
-        | F::Repeat
-        | F::Lpad
-        | F::Rpad
         | F::ToBase64
         | F::Hex
         | F::Md5
@@ -1475,8 +1472,43 @@ fn declared_nullable(function: &ScalarFunction, args: &[BoundExpr]) -> bool {
         | F::Collate { .. }
         | F::JsonPretty
         | F::Uuid => pintail_sql::session_parse_mode().strict,
+        F::Repeat | F::Lpad | F::Rpad => {
+            pintail_sql::session_parse_mode().strict || !bounded_length(function, args, inputs)
+        }
         _ => false,
     }
+}
+
+/// Whether the length a cast declares could be over 64 MiB, and is NULL then.
+fn over_a_packet(function: &ScalarFunction) -> bool {
+    matches!(
+        function,
+        ScalarFunction::DeclaredCast { target, characters: Some(length) }
+            if u64::from(*length) * if *target == DataType::Binary { 1 } else { 4 } > 64 << 20
+    )
+}
+
+/// Whether the length `REPEAT`, `LPAD` or `RPAD` is given is known, is not
+/// negative and makes no text that could be over 16 MiB: `MySQL` declares
+/// the column nullable otherwise.
+fn bounded_length(function: &ScalarFunction, args: &[BoundExpr], inputs: &[Column]) -> bool {
+    const WIDEST: u64 = 16 * 1024 * 1024;
+    let ([text, length, ..], [written, ..]) = (args, inputs) else {
+        return false;
+    };
+    let each = match text.data_type {
+        _ if *function != ScalarFunction::Repeat => {
+            if text.data_type == Some(DataType::Binary) {
+                1
+            } else {
+                4
+            }
+        }
+        Some(DataType::Utf8 | DataType::Binary) => u64::from(written.column_length),
+        _ => u64::from(written.column_length) * 4,
+    };
+    pintail_sql::constant_unsigned(length)
+        .is_some_and(|length| length.saturating_mul(each) <= WIDEST)
 }
 
 fn mysql80(facts: &SourceFacts) -> bool {
