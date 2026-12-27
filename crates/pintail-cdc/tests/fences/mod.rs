@@ -5023,10 +5023,11 @@ fn heads_of(mirror: &Mirror, files: &[u32]) -> String {
 }
 
 impl Mirror {
-    /// The account may hold so many connections at once.
+    /// The account may hold so many connections at once. The log says nothing of
+    /// that.
     fn limit(&mut self, connections: u32) {
         self.source(&format!(
-            "ALTER USER 'pintail'@'%' WITH MAX_USER_CONNECTIONS {connections};"
+            "SET sql_log_bin = 0; ALTER USER 'pintail'@'%' WITH MAX_USER_CONNECTIONS {connections};"
         ));
         self.pool = super::source_pool(Opts::from_url(&self.mysql.dsn()).expect("DSN"));
     }
@@ -5093,46 +5094,47 @@ async fn a_look_that_is_refused_says_nothing_against_a_source() {
     mirror.assert_exact("line");
 }
 
-/// An account that may have one connection at a time comes to what was written
-/// after the source has begun another log file, whether or not it is told where
-/// the log ends. The source counts the stream of the look before until it has
-/// sent something to it, so some looks are refused.
+/// An account that may have one connection at a time comes to what is written:
+/// after a rotation, whether or not it is told where the log ends, right after a
+/// copy that had no place to record, and where another server's was recorded. The
+/// source counts the stream of the look before until it has sent something to it,
+/// so some looks are refused.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn an_account_with_one_connection_goes_on_after_a_rotation() {
+async fn an_account_with_one_connection_goes_on() {
     const LOOKS: u32 = 8;
     let mut stuck = Vec::new();
-    for (followed, told) in [(true, true), (true, false), (false, true)] {
+    for case in [
+        "told",
+        "not told",
+        "copied without a place",
+        "after a switch",
+    ] {
         let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
         mirror.write(1..4);
-        mirror.copy_everything_again().await;
-        if !told {
+        if case == "copied without a place" {
             mirror.revoke("REPLICATION CLIENT");
+        }
+        mirror.copy_everything_again().await;
+        if case == "not told" {
+            mirror.revoke("REPLICATION CLIENT");
+        }
+        if case == "after a switch" {
+            mirror.revoke("REPLICATION CLIENT");
+            mirror.stands_nowhere();
         }
         mirror.limit(1);
         for rotation in 0..3 {
-            mirror.source("FLUSH BINARY LOGS;");
+            if case != "copied without a place" || rotation > 0 {
+                mirror.source("FLUSH BINARY LOGS;");
+            }
             let mut refused = None;
             for look in 0..LOOKS {
                 let id = 10 + rotation * LOOKS + look;
                 mirror.write(id..id + 1);
-                let (report, targets) = mirror.open();
-                let ended = Box::pin(run_cdc(
-                    &mirror.pool,
-                    &mirror.metadata_path,
-                    DATABASE_ID,
-                    &report,
-                    targets,
-                    CdcOptions {
-                        blocking: false,
-                        follow: followed.then_some(std::time::Duration::from_secs(1)),
-                        ..CdcOptions::default()
-                    },
-                ))
-                .await;
-                match ended {
-                    Ok(result) => {
-                        assert!(!result.recopied, "{followed} {told} {rotation}");
+                match mirror.follows().await {
+                    Ok(looked) => {
+                        assert_eq!(looked, (false, false), "{case} {rotation}");
                         refused = None;
                         break;
                     }
@@ -5141,7 +5143,7 @@ async fn an_account_with_one_connection_goes_on_after_a_rotation() {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
             if refused.is_some() {
-                stuck.push((followed, told, rotation, refused));
+                stuck.push((case, rotation, refused));
                 break;
             }
             mirror.assert_exact("line");
@@ -5771,31 +5773,42 @@ async fn a_log_that_ends_before_the_offset_is_another_one() {
     assert_eq!(copied, [(true, (true, false)), (false, (true, false))]);
 }
 
+/// Runs statements at the source.
+type AtTheSource = Box<dyn Fn(&str) + Send>;
+
 impl Mirror {
-    /// A proxy that parts the statements: the first dump goes to a server of
-    /// another number, and everything else to the source.
-    fn parted(&self) -> Pool {
+    /// The source behind a relay that does something `before` the first stream by
+    /// GTIDs is asked for, and `after` that has begun: as somebody connects next.
+    fn between(
+        &self,
+        before: impl FnOnce(&AtTheSource) + Send + 'static,
+        after: impl FnOnce(&AtTheSource) + Send + 'static,
+    ) -> Pool {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let host = self.mysql.host.trim_matches(['[', ']']).to_owned();
         let (port, name) = (self.mysql.port, self.mysql.name.clone());
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("an address");
         let here = listener.local_addr().expect("a port").port();
-        let numbered = move |number: u32| {
-            let done = std::process::Command::new("docker")
-                .args(["exec", &name, "mysql", "-uroot", "-ppintail-root", "-e"])
-                .arg(format!("SET GLOBAL server_id = {number}"))
-                .status()
-                .expect("docker");
-            assert!(done.success());
+        let at_the_source = move || -> AtTheSource {
+            let name = name.clone();
+            Box::new(move |sql: &str| {
+                let done = std::process::Command::new("docker")
+                    .args(["exec", &name, "mysql", "-uroot", "-ppintail-root", "app"])
+                    .args(["-e", sql])
+                    .status();
+                assert!(done.expect("docker").success(), "{sql}");
+            })
         };
-        let back = numbered.clone();
-        let parted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let other = std::sync::Arc::new(std::sync::Mutex::new(Some(numbered)));
+        let has_begun = std::sync::Arc::new(AtomicBool::new(false));
+        let before = std::sync::Arc::new(std::sync::Mutex::new(Some(before)));
+        let mut after = Some(after);
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
-                // Whoever connects next has the first event of that dump.
-                if parted.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    back(311);
+                if has_begun.load(Ordering::SeqCst)
+                    && let Some(after) = after.take()
+                {
+                    after(&at_the_source());
                 }
                 let server = std::net::TcpStream::connect((host.as_str(), port)).expect("source");
                 let (mut back, mut to) = (
@@ -5806,19 +5819,18 @@ impl Mirror {
                     let _ended = std::io::copy(&mut back, &mut to);
                     let _closed = to.shutdown(std::net::Shutdown::Both);
                 });
-                let (mut from, mut to, other) = (client, server, other.clone());
-                let is_parted = parted.clone();
+                let (mut from, mut to) = (client, server);
+                let (before, has_begun) = (before.clone(), has_begun.clone());
+                let at_the_source = at_the_source();
                 std::thread::spawn(move || {
                     use std::io::{Read as _, Write as _};
                     const DUMP_BY_NAMES: u8 = 0x1e;
                     let mut buffer = vec![0_u8; 64 * 1024];
                     while let Ok(read @ 1..) = from.read(&mut buffer) {
                         let is_dump = buffer[..read].get(4) == Some(&DUMP_BY_NAMES);
-                        let numbered = is_dump.then(|| other.lock().expect("once").take());
-                        let numbered = numbered.flatten();
-                        if let Some(numbered) = &numbered {
-                            numbered(999);
-                            is_parted.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if is_dump && let Some(before) = before.lock().expect("once").take() {
+                            before(&at_the_source);
+                            has_begun.store(true, Ordering::SeqCst);
                         }
                         if to.write_all(&buffer[..read]).is_err() {
                             break;
@@ -5830,6 +5842,26 @@ impl Mirror {
         });
         let dsn = format!("mysql://pintail:pintail@127.0.0.1:{here}/app");
         super::source_pool(Opts::from_url(&dsn).expect("DSN"))
+    }
+
+    /// `(copied, waits)` after a cycle as the supervisor runs it.
+    async fn follows(&self) -> Result<(bool, bool), CdcError> {
+        let (report, targets) = self.open();
+        let options = CdcOptions {
+            blocking: false,
+            follow: Some(std::time::Duration::from_secs(1)),
+            ..CdcOptions::default()
+        };
+        let ended = Box::pin(run_cdc(
+            &self.pool,
+            &self.metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            options,
+        ));
+        let ended = ended.await?;
+        Ok((ended.recopied, ended.stream.waits_for_source))
     }
 }
 
@@ -5845,7 +5877,10 @@ async fn the_file_another_server_begins_in_is_not_used() {
     mirror.source("FLUSH BINARY LOGS;");
     mirror.write(4..6);
     let here = mirror.pool.clone();
-    mirror.pool = mirror.parted();
+    mirror.pool = mirror.between(
+        |run| run("SET GLOBAL server_id = 999"),
+        |run| run("SET GLOBAL server_id = 311"),
+    );
     let looked = mirror
         .try_cycle_with(true)
         .await
@@ -5859,6 +5894,154 @@ async fn the_file_another_server_begins_in_is_not_used() {
     mirror.source("SET GLOBAL server_id = 311;");
     assert_eq!(mirror.looks().await, (false, false));
     mirror.assert_exact("line");
+}
+
+/// The stream by GTIDs begins in a later file than the mirror stands in. Before the
+/// log is looked through from there, it is started over, and has the old file
+/// again, as old by what that says. A row changes in it before the offset and
+/// after it: what is applied is applied in the order of the source.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_log_that_is_started_over_between_two_streams_is_read_in_its_order() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY, v INT);").await;
+    mirror.source("SET GLOBAL server_id = 311; INSERT INTO line VALUES (1, 0), (2, 0);");
+    mirror.starts_its_log_over();
+    mirror.copy_everything_again().await;
+    let two = |one: u32, other: u32| {
+        format!("UPDATE line SET v = {one} WHERE id = 1; UPDATE line SET v = {other} WHERE id = 2;")
+    };
+    mirror.source(&two(5, 5));
+    mirror.cycle().await;
+    mirror.source("FLUSH BINARY LOGS;");
+    let applied = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\n', '');");
+    // The second in which the other file is going to begin.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let begins = now.expect("a clock").as_secs() + 8;
+    let place = mirror.metadata().log_place(DATABASE_ID).expect("read");
+    let mut place = place.expect("a place");
+    place.begun.0 = u32::try_from(begins).expect("this century");
+    mirror
+        .metadata()
+        .set_source_mark(
+            pintail_meta::SourceMark::Place,
+            DATABASE_ID,
+            Some(&place.encoded()),
+        )
+        .expect("a mark");
+    let here = mirror.pool.clone();
+    mirror.pool = mirror.between(
+        |_| {},
+        move |run| {
+            run(&format!(
+                "SELECT SLEEP({begins} + 0.05 - UNIX_TIMESTAMP(NOW(3))); \
+                 RESET BINARY LOGS AND GTIDS TO 7; SET GLOBAL gtid_purged = '{}'; {} \
+                 UPDATE line SET v = 2 WHERE id = 1;",
+                applied.trim(),
+                two(1, 7)
+            ));
+        },
+    );
+    let mut looked = Vec::new();
+    for look in 0..4 {
+        looked.push(mirror.follows().await.map_err(|error| error.to_string()));
+        if look == 0 {
+            mirror.pool = here.clone();
+        }
+    }
+    println!("{looked:?}");
+    assert_eq!(looked.last(), Some(&Ok((false, false))), "{looked:?}");
+    mirror.assert_exact("line");
+}
+
+/// An upgrade from a release that kept no place, but the file it had read. The log
+/// goes on in another file after the server has said where it ends, and before the
+/// stream begins. A transaction without a GTID in between is found.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_rotation_as_the_stream_is_opened_does_not_pass_over_a_file() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    mirror.stands_nowhere();
+    mirror.pool = mirror.between(
+        |run| {
+            run("SET GLOBAL gtid_mode = ON_PERMISSIVE; \
+                 SET GLOBAL gtid_mode = OFF_PERMISSIVE; INSERT INTO line VALUES (4); \
+                 SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON; \
+                 INSERT INTO line VALUES (5);");
+        },
+        |_| {},
+    );
+    let looked = mirror.follows().await.expect("a look");
+    assert_eq!(looked, (true, false));
+    mirror.assert_exact("line");
+}
+
+/// Whether something without a GTID was passed over cannot be looked for while no
+/// second connection is to be had. The mirror goes on, stays at its place, and
+/// finds it as soon as there is one: once, also where the file is purged by then.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn what_cannot_be_looked_for_is_found_later() {
+    for purged in [false, true] {
+        let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.write(1..4);
+        mirror.copy_everything_again().await;
+        mirror.limit(1);
+        mirror.source(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+             INSERT INTO line VALUES (4); \
+             SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON;",
+        );
+        let place = mirror.metadata().log_place(DATABASE_ID).expect("read");
+        let place = place.expect("a place");
+        let mut went_on = 0;
+        for id in 10..26 {
+            mirror.source("FLUSH BINARY LOGS;");
+            mirror.write(id..id + 1);
+            // The source counts the stream before for a while.
+            if let Ok(looked) = mirror.follows().await {
+                assert_eq!(looked, (false, false), "{purged}");
+                went_on += 1;
+            }
+            let now = mirror.metadata().log_place(DATABASE_ID).expect("read");
+            let now = now.expect("a place");
+            assert_eq!(
+                (now.file, now.position),
+                (place.file.clone(), place.position)
+            );
+        }
+        assert!(went_on > 1, "{purged}: {went_on}");
+        assert_eq!(
+            mirror
+                .source("SELECT COUNT(*) FROM line WHERE id = 4;")
+                .trim(),
+            "1"
+        );
+        assert!(!mirror.mirrored("line").contains(&"4".to_owned()));
+        if purged {
+            let last = mirror.source("SHOW BINARY LOG STATUS;");
+            let last = last.split('\t').next().expect("a file");
+            mirror.source(&format!("PURGE BINARY LOGS TO '{last}';"));
+        }
+        mirror.limit(0);
+        assert_eq!(
+            mirror.follows().await.expect("a look"),
+            (true, false),
+            "{purged}"
+        );
+        mirror.assert_exact("line");
+        for id in 30..33 {
+            mirror.source("FLUSH BINARY LOGS;");
+            mirror.write(id..id + 1);
+            assert_eq!(
+                mirror.follows().await.expect("a look"),
+                (false, false),
+                "{purged}"
+            );
+        }
+        mirror.assert_exact("line");
+    }
 }
 
 /// The log was started over within the second, and a balancer leads the question

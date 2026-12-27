@@ -1041,6 +1041,12 @@ stays readable as a list of things to fix.
   has can be missing while that one answers. Take a forced snapshot then.
   Releases 0.1.6 to 0.1.9 can miss it on the same server as well, and an upgrade
   does not bring it back.
+- Where the source goes on in a later log file, the files in between are looked
+  through for such a transaction on a second connection. An account that cannot
+  have one goes on without that, as earlier releases do, and the log of Pintail
+  warns of it: a transaction without a GTID can be missing until a cycle has a
+  second connection. That cycle finds it, or, where the file was purged by then,
+  copies everything, once for as long as the source keeps its logs.
 - A source that was reset, and gives the numbers of its transactions out again,
   is copied or read on without a question where nothing tells it from the source
   it was. That is so where it counts every transaction that was read here as

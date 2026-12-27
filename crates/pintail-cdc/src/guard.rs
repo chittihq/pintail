@@ -834,21 +834,6 @@ pub(crate) async fn opens_in_time(
     Ok(opened)
 }
 
-/// A connection, once there is room for it: a server counts one for a moment
-/// after it was closed.
-pub(crate) async fn connects(pool: &Pool) -> Result<Conn, MysqlError> {
-    const TRIES: usize = 10;
-    for _ in 1..TRIES {
-        match pintail_probe::connect(pool).await {
-            Err(MysqlError::Server(said)) if matches!(said.code, 1203 | 1226) => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            answer => return answer,
-        }
-    }
-    pintail_probe::connect(pool).await
-}
-
 /// [`open_log`], of the `server` that `source` leads to.
 pub(crate) async fn open_log_of(
     source: &Source,
@@ -868,7 +853,7 @@ pub(crate) async fn open_log_of(
         refused: None,
     };
     let read = async {
-        let connection = connects(&source.pool).await?;
+        let connection = pintail_probe::connect(&source.pool).await?;
         let mut stream = connection.get_binlog_stream(request).await?;
         // Up to the first event at the place: where that is in the middle of
         // one, the server finds out only when it reads it.
@@ -1755,6 +1740,30 @@ async fn shown_by_its_log(
 /// Whether an account was refused for the connections it has already.
 fn is_a_limit(error: &CdcError) -> bool {
     matches!(error, CdcError::Mysql(MysqlError::Server(said)) if matches!(said.code, 1203 | 1226))
+}
+
+/// What is `asked` on a connection beside the one that sends the stream, or
+/// `None` where there is no room for another. A server counts one for a moment
+/// after it was closed.
+pub(crate) async fn where_there_is_room<T>(
+    asked: impl AsyncFn() -> Result<T, CdcError>,
+) -> Result<Option<T>, CdcError> {
+    const TRIES: usize = 5;
+    const TOO_MANY: u16 = 1040;
+    for left in (0..TRIES).rev() {
+        match asked().await {
+            Err(error)
+                if is_a_limit(&error)
+                    || matches!(&error, CdcError::Mysql(MysqlError::Server(said)) if said.code == TOO_MANY) =>
+            {
+                if left > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+            answer => return answer.map(Some),
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the log of a server takes back what it was `doubted` for: the

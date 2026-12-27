@@ -221,6 +221,17 @@ impl LogPlace {
         SourceMark::Place.entry(database_id, self.encoded())
     }
 
+    /// The same beside a position further on, `at` of `file`: a stream has gone
+    /// on, and it is not known yet that nothing was passed over.
+    #[must_use]
+    pub fn entry_beside(&self, database_id: &str, (file, at): (&str, u64)) -> (String, String) {
+        if (file, at) == (&self.file, self.position) {
+            return self.entry(database_id);
+        }
+        let value = format!("{}\n{at} {file}", self.encoded());
+        SourceMark::Place.entry(database_id, value)
+    }
+
     /// The place as it is stored.
     #[must_use]
     pub fn encoded(&self) -> String {
@@ -914,12 +925,21 @@ impl MetaStore {
     /// Returns an error when the settings cannot be read.
     pub fn log_place(&self, database_id: &str) -> Result<Option<LogPlace>> {
         let stored = self.source_mark(SourceMark::Place, database_id)?;
-        let place = stored.as_deref().and_then(LogPlace::decoded);
+        let stored = stored.unwrap_or_default();
+        let (stored, beside) = match stored.split_once('\n') {
+            Some((stored, beside)) => (stored, beside.split_once(' ')),
+            None => (stored.as_str(), None),
+        };
+        let place = LogPlace::decoded(stored);
         let position = self.snapshot_checkpoint(database_id)?;
         Ok(place.filter(|place| {
+            let own = place.position.to_string();
+            let (at, file) = beside.unwrap_or((&own, &place.file));
             position.is_some_and(|position| {
-                position.binlog_file.as_deref() == Some(place.file.as_str())
-                    && position.binlog_pos == Some(place.position)
+                position.binlog_file.as_deref() == Some(file)
+                    && position
+                        .binlog_pos
+                        .is_some_and(|position| position.to_string() == at)
             })
         }))
     }

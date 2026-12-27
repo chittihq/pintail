@@ -5,10 +5,15 @@
 //! file before which it had no other. A transaction without a name counts for
 //! nothing in that: a file that holds only such is stepped over without a
 //! word, and that is what a source writes while its `gtid_mode` is on its way
-//! to `ON` or from there. So the log is opened at the place this mirror stands
-//! at, with the names beside it. The server then sends what is missing from
-//! there on, and refuses at a transaction without a name, which costs a copy
-//! of everything.
+//! to `ON` or from there. So the log is looked through from the place this
+//! mirror stands at, up to the file the server begins with, beside the stream
+//! that is read. The server refuses at a transaction without a name, which costs
+//! a copy of everything. Nothing is applied but what the stream sends that goes
+//! by the names, so a wrong answer cannot bring anything in another order.
+//!
+//! That is a proof, and takes a second connection and time. Where either is
+//! missing the mirror goes on by the names, and the place stays where it is
+//! proven, for the next look.
 //!
 //! Two things are kept for that. The place is one record, of a server, a file,
 //! how that began and the offset, and is written with the position or not at
@@ -31,11 +36,22 @@
 //! there is no place, until everything was copied from the server that answers,
 //! or from the one that wrote it: see [`Owed::counts_at`].
 
-use mysql_async::binlog::events::{Event, EventData};
+use std::time::{Duration, SystemTime};
+
+use futures_util::StreamExt as _;
+use mysql_async::{
+    binlog::{
+        EventFlags,
+        events::{Event, EventData},
+    },
+    prelude::Queryable as _,
+};
 use pintail_meta::{LogPlace, MetaStore, Owed};
 
 use crate::{
-    CdcError, MysqlError, SourceServer, guard,
+    CdcError, MysqlError, SourceServer, StreamPosition, generated_server_id,
+    gtid::MysqlGtidSet,
+    guard,
     lineage::{self, LogHead},
     log_base_name, log_order, sanitize_binlog_filename,
 };
@@ -85,12 +101,6 @@ impl Stand {
         self.place.as_ref()
     }
 
-    /// The file the mirror stands in, or has read last.
-    pub(crate) fn file(&self) -> Option<&str> {
-        let place = self.place.as_ref().map(|place| place.file.as_str());
-        place.or_else(|| self.read_before.as_ref().map(|(file, _)| file.as_str()))
-    }
-
     /// Whether this server was seen without `gtid_mode = ON`, and its log not
     /// read past that.
     pub(crate) fn owes(&self) -> bool {
@@ -118,12 +128,19 @@ impl Stand {
         })
     }
 
-    /// The file that was read before, where the server begins in a later one.
-    /// It is worth a look: files with transactions without a name can be
-    /// between the two.
-    pub(crate) fn read_before(&self, begins: &str) -> Option<(&str, (u32, u32))> {
-        let (file, begun) = self.read_before.as_ref()?;
-        is_before(file, begins).then_some((file.as_str(), *begun))
+    /// From where on it is looked for what a server has passed over that `begins`
+    /// in a later file: files with transactions without a name can be between the
+    /// two. What was `applied` can be after the beginning of a file.
+    pub(crate) fn passed_over(&self, begins: &str, applied: &MysqlGtidSet) -> Option<LogPlace> {
+        let read = self.read_before.as_ref().map(|(file, begun)| LogPlace {
+            server: self.server.clone(),
+            file: file.clone(),
+            position: 4,
+            begun: *begun,
+            ahead: applied.to_string(),
+        });
+        let from = self.place.clone().or(read)?;
+        is_before(&from.file, begins).then_some(from)
     }
 }
 
@@ -227,16 +244,111 @@ pub(crate) async fn look(
     Ok(another.or(Some("cannot be read from there on")))
 }
 
-/// Whether the server still has `file`, begun then.
-pub(crate) async fn still_has(
+/// What was found between a place and the file in which a server begins.
+pub(crate) enum Scan {
+    Nothing,
+    /// The server does not send it, as it does with a transaction that has no
+    /// name.
+    Refused(MysqlError),
+    /// The file is not the one of the place.
+    Another,
+    /// Nothing up to here. The rest is for another time.
+    UpTo(LogPlace),
+}
+
+/// So long a scan takes at most: a server gives up the stream that waits
+/// meanwhile.
+const SCANS_WITHIN: Duration = Duration::from_secs(15);
+
+/// Looks through the log from `from` up to the file in which the server `begins`
+/// to send what is missing here. Nothing of it is applied, so nothing can come in
+/// another order than by the names, whatever log this is.
+pub(crate) async fn scan(
     source: &guard::Source,
     server: &SourceServer,
-    (file, begun): (&str, (u32, u32)),
-) -> Result<bool, CdcError> {
-    let opened = guard::open_log_of(source, server, file, 4).await?;
-    Ok(!opened.lacks_the_file()
-        && !opened.is_refused_there()
-        && opened.head.as_ref().and_then(dated) == Some(begun))
+    from: &LogPlace,
+    (position, begins): (&StreamPosition, &str),
+) -> Result<Scan, CdcError> {
+    let deadline = tokio::time::Instant::now() + SCANS_WITHIN;
+    // A number of its own: a server ends the stream of a replica when another of
+    // the same number comes.
+    let number = generated_server_id(&format!("scan {} {:?}", from.file, SystemTime::now()));
+    let request = position.request(number, false)?;
+    let request = request
+        .with_filename(from.file.as_bytes())
+        .with_pos(from.position);
+    let mut connection = pintail_probe::connect(source.again().pool()).await?;
+    // It says where it is while it passes over what is here.
+    connection
+        .query_drop(
+            "SET @source_heartbeat_period = 1000000000, @master_heartbeat_period = 1000000000",
+        )
+        .await?;
+    let mut stream = crate::dump(connection, request).await?;
+    let mut proven = from.clone();
+    let mut file = from.file.clone();
+    let mut opened = false;
+    loop {
+        let event = match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(event))) => event,
+            Ok(Some(Err(MysqlError::Server(said)))) if said.code == 1236 => {
+                return Ok(if is_of_a_nameless(&said.message) {
+                    Scan::Refused(MysqlError::Server(said))
+                } else if opened {
+                    Scan::UpTo(proven)
+                } else {
+                    Scan::Another
+                });
+            }
+            Ok(Some(Err(error))) => return Err(CdcError::Mysql(error)),
+            // The log ends before that file: it is not the one that was asked.
+            Ok(None) | Err(_) => return Ok(Scan::UpTo(proven)),
+        };
+        let header = event.header();
+        match header.event_type_raw() {
+            crate::ROTATE_EVENT => {
+                let sends = header.server_id();
+                let made_up = header.flags().contains(EventFlags::LOG_EVENT_ARTIFICIAL_F);
+                if made_up && let Some(answers) = server.id.filter(|answers| *answers != sends) {
+                    return Err(CdcError::SplitSource { answers, sends });
+                }
+                let Some(next) = begins_in(&event)? else {
+                    continue;
+                };
+                if !is_before(&next, begins) {
+                    // The first one that names it has to be the place's own.
+                    return Ok(if opened {
+                        Scan::Nothing
+                    } else {
+                        Scan::UpTo(proven)
+                    });
+                }
+                file = next;
+            }
+            crate::FORMAT_DESCRIPTION_EVENT => {
+                let Some(begun) = dated_by(&event) else {
+                    return Ok(Scan::UpTo(proven));
+                };
+                if file == proven.file {
+                    if begun != proven.begun {
+                        return Ok(Scan::Another);
+                    }
+                } else {
+                    proven.file.clone_from(&file);
+                    proven.position = 4;
+                    proven.begun = begun;
+                }
+                opened = true;
+            }
+            _ => {
+                // Also of one that says where the server is.
+                let position = u64::from(header.log_pos());
+                if opened && file == proven.file && position > proven.position {
+                    proven.position = position;
+                }
+            }
+        }
+    }
 }
 
 /// The last file of the log that has `file`, for an account that may not ask
@@ -280,7 +392,7 @@ mod tests {
     use pintail_meta::{LogPlace, Owed};
 
     use super::{Stand, another_file, is_of_a_nameless, next_file, refused};
-    use crate::MysqlError;
+    use crate::{MysqlError, gtid::MysqlGtidSet};
 
     fn place() -> LogPlace {
         LogPlace {
@@ -374,10 +486,12 @@ mod tests {
 
     #[test]
     fn a_file_that_was_read_before_is_looked_at_where_the_log_goes_on_later() {
+        let applied =
+            MysqlGtidSet::parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-3").expect("names");
         let stand = stand(None, &[]);
-        assert!(stand.read_before("bin.000006").is_some());
+        assert!(stand.passed_over("bin.000006", &applied).is_some());
         for begins in ["bin.000005", "bin.000004", "log.000006"] {
-            assert_eq!(stand.read_before(begins), None, "{begins}");
+            assert_eq!(stand.passed_over(begins, &applied), None, "{begins}");
         }
     }
 
