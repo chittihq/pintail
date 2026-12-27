@@ -1082,8 +1082,10 @@ stays readable as a list of things to fix.
   there from their first byte. Behind a proxy that goes on taking what nobody
   reads, that can keep such a file from being purged for up to a minute.
 - The question also comes, with nothing lost, where a log was started over and
-  has come to a file of the same number as one that was read, begun by the
-  server's clock within the same second, while another of its files differs.
+  has come to a file of the same number as one that was read: begun by the
+  server's clock within the same second, while another of its files differs, or
+  begun later, after the mirror has followed the new log from a file whose number
+  it had not met.
 - Where the source cannot open the last file of its log, nothing is read and
   nothing is copied until it can. The error is in the status of the database. A
   new log file ends that at the cost of one copy, but not on MariaDB, which does

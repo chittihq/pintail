@@ -1063,6 +1063,18 @@ impl Simulation {
         Ok(true)
     }
 
+    /// The log has a file by the name of one that was read, begun at another time.
+    /// The mirror followed the new log some files before it came to that.
+    fn has_another_of_a_name(&self) -> bool {
+        let id = self.led_to;
+        self.server().files.iter().any(|file| {
+            let mut read = self.files_read.iter();
+            read.any(|(of, name, begun, _)| {
+                *of == id && *name == file.name() && *begun != file.begun
+            })
+        })
+    }
+
     /// The log was started over and has come to a file that was called and dated
     /// like one that was read, and is another. It passes for that one, and the
     /// files before it contradict what was read.
@@ -1095,7 +1107,8 @@ impl Simulation {
             let elsewhere = place
                 .is_none_or(|place| !place.ahead.is_empty() && (!stays_behind || by_what_was_read));
             let is_what_it_was = !anew || !elsewhere && own.minus(&self.applied()).is_empty();
-            if is_what_it_was && !self.has_the_double_of_a_file() {
+            let met_before = by_what_was_read && self.has_another_of_a_name();
+            if is_what_it_was && !self.has_the_double_of_a_file() && !met_before {
                 self.fail("somebody is asked about a server that is what it was");
             }
         }
