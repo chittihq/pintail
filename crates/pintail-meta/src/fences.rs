@@ -212,6 +212,9 @@ pub struct LogPlace {
     /// The transactions that are here and may be in a later file of this log,
     /// as they were read elsewhere. The others are in this one or before it.
     pub ahead: String,
+    /// Where the mirror has gone on and the place stayed behind: the file it has
+    /// come to and the offset, and when that says that it was begun.
+    pub went_on: Option<(String, u64, (u32, u32))>,
 }
 
 impl LogPlace {
@@ -222,13 +225,16 @@ impl LogPlace {
     }
 
     /// The same beside a position further on, `at` of `file`: a stream has gone
-    /// on, and it is not known yet that nothing was passed over.
+    /// on, and it is not known yet that nothing was passed over. The position tells
+    /// a place that an earlier release has left behind.
     #[must_use]
     pub fn entry_beside(&self, database_id: &str, (file, at): (&str, u64)) -> (String, String) {
         if (file, at) == (&self.file, self.position) {
             return self.entry(database_id);
         }
-        let value = format!("{}\n{at} {file}", self.encoded());
+        let went_on = self.went_on.as_ref().filter(|(to, ..)| to == file);
+        let (begun, by) = went_on.map_or((0, 0), |(.., begun)| *begun);
+        let value = format!("{}\n{at} {begun} {by} {file}", self.encoded());
         SourceMark::Place.entry(database_id, value)
     }
 
@@ -250,8 +256,17 @@ impl LogPlace {
             begun: (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?),
             ahead: parts.next()?.strip_suffix('-')?.to_owned(),
             file: parts.next().filter(|file| !file.is_empty())?.to_owned(),
+            went_on: None,
         })
     }
+}
+
+/// What [`LogPlace::entry_beside`] writes of the position.
+fn read_beside(stored: &str) -> Option<(u64, (u32, u32), String)> {
+    let mut parts = stored.splitn(4, ' ');
+    let position = parts.next()?.parse().ok()?;
+    let begun = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    Some((position, begun, parts.next()?.to_owned()))
 }
 
 /// The servers as they are stored, with a space between them: the name, the
@@ -927,21 +942,24 @@ impl MetaStore {
         let stored = self.source_mark(SourceMark::Place, database_id)?;
         let stored = stored.unwrap_or_default();
         let (stored, beside) = match stored.split_once('\n') {
-            Some((stored, beside)) => (stored, beside.split_once(' ')),
+            Some((stored, beside)) => (stored, Some(beside)),
             None => (stored.as_str(), None),
         };
-        let place = LogPlace::decoded(stored);
+        let Some(mut place) = LogPlace::decoded(stored) else {
+            return Ok(None);
+        };
+        let mut at = (place.file.clone(), place.position);
+        if let Some(beside) = beside {
+            let Some((position, begun, file)) = read_beside(beside) else {
+                return Ok(None);
+            };
+            at = (file.clone(), position);
+            place.went_on = (begun.0 != 0).then_some((file, position, begun));
+        }
         let position = self.snapshot_checkpoint(database_id)?;
-        Ok(place.filter(|place| {
-            let own = place.position.to_string();
-            let (at, file) = beside.unwrap_or((&own, &place.file));
-            position.is_some_and(|position| {
-                position.binlog_file.as_deref() == Some(file)
-                    && position
-                        .binlog_pos
-                        .is_some_and(|position| position.to_string() == at)
-            })
-        }))
+        let is_its_own = position
+            .is_some_and(|position| position.binlog_file.zip(position.binlog_pos) == Some(at));
+        Ok(is_its_own.then_some(place))
     }
 
     /// The servers of [`SourceMark::Doubted`].
@@ -1391,6 +1409,7 @@ mod tests {
                 position: 4,
                 begun: (1, 1),
                 ahead: String::new(),
+                went_on: None,
             };
             metadata
                 .set_source_mark(SourceMark::Place, "db", Some(&place.encoded()))
@@ -1678,6 +1697,7 @@ mod tests {
             position: 900,
             begun: (70, 1),
             ahead: "a:1-9,b:3".to_owned(),
+            went_on: None,
         };
         assert_eq!(LogPlace::decoded(&place.encoded()), Some(place.clone()));
         let nothing = LogPlace {

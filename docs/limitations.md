@@ -1020,16 +1020,18 @@ stays readable as a list of things to fix.
 - A transaction that was written without a GTID costs one copy of everything
   once `gtid_mode` is `ON` again. So does every case in which the source's log
   cannot show that there was none, whether there was or not: after
-  `RESET BINARY LOGS`, at whatever number the new log begins, after a change of
-  the log's base name, where the file the mirror stood in was purged while it
-  was not running or was making a long copy, or lost its end in a crash; and
+  `RESET BINARY LOGS`, at whatever number the new log begins, where the file the
+  mirror stood in was purged while it was not running or was making a long copy,
+  or lost its end in a crash; and
   after a switch to another server while one was seen under another mode, or
   back to that one. Where one log file holds transactions of both kinds, as a
-  replica writes it under a permissive mode, it can cost one copy more. One look at a server that has nothing to do with the source
-  is enough for that, as by a wrong address, as a new replica looks the same.
+  replica writes it under a permissive mode, it can cost one copy more. One look
+  at a server that has nothing to do with the source is enough for that, as by a
+  wrong address, as a new replica looks the same.
   The log of Pintail gives the reason each time.
 - Such a transaction is missed without a word where the mirror neither saw the
-  mode nor has a place in the log it is in: written on another server before a
+  mode nor has a place in the log it is in: written before a change of the log's
+  base name, where the old files stay in its index; on another server before a
   switch to it; between a copy by an account that lacks `REPLICATION CLIENT` and
   the first change after it; or before the first start of a release that keeps
   the place, if the file is gone by then. So it is where the log was started
@@ -1046,7 +1048,11 @@ stays readable as a list of things to fix.
   have one goes on without that, as earlier releases do, and the log of Pintail
   warns of it: a transaction without a GTID can be missing until a cycle has a
   second connection. That cycle finds it, or, where the file was purged by then,
-  copies everything, once for as long as the source keeps its logs.
+  copies everything, once for as long as the source keeps its logs. Where a log
+  file was read in two cycles, and the source has gone on in another one, it is
+  asked for the last file before anything is read from it. That takes a second
+  connection as well, so such an account reads nothing more until it can have
+  one, as in earlier releases.
 - A source that was reset, and gives the numbers of its transactions out again,
   is copied or read on without a question where nothing tells it from the source
   it was. That is so where it counts every transaction that was read here as

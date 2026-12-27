@@ -5784,6 +5784,20 @@ impl Mirror {
         before: impl FnOnce(&AtTheSource) + Send + 'static,
         after: impl FnOnce(&AtTheSource) + Send + 'static,
     ) -> Pool {
+        let mut after = Some(after);
+        self.between_each(before, move |_, run| {
+            if let Some(after) = after.take() {
+                after(run);
+            }
+        })
+    }
+
+    /// The same, with something for `each` connection after that, by its number.
+    fn between_each(
+        &self,
+        before: impl FnOnce(&AtTheSource) + Send + 'static,
+        mut each: impl FnMut(usize, &AtTheSource) + Send + 'static,
+    ) -> Pool {
         use std::sync::atomic::{AtomicBool, Ordering};
         let host = self.mysql.host.trim_matches(['[', ']']).to_owned();
         let (port, name) = (self.mysql.port, self.mysql.name.clone());
@@ -5801,14 +5815,14 @@ impl Mirror {
         };
         let has_begun = std::sync::Arc::new(AtomicBool::new(false));
         let before = std::sync::Arc::new(std::sync::Mutex::new(Some(before)));
-        let mut after = Some(after);
         std::thread::spawn(move || {
+            let mut numbers = 0..;
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
                 if has_begun.load(Ordering::SeqCst)
-                    && let Some(after) = after.take()
+                    && let Some(number) = numbers.next()
                 {
-                    after(&at_the_source());
+                    each(number, &at_the_source());
                 }
                 let server = std::net::TcpStream::connect((host.as_str(), port)).expect("source");
                 let (mut back, mut to) = (
@@ -6039,6 +6053,139 @@ async fn a_log_that_is_started_over_between_two_streams_is_read_in_its_order() {
     println!("{looked:?}");
     assert_eq!(looked.last(), Some(&Ok((false, false))), "{looked:?}");
     mirror.assert_exact("line");
+}
+
+/// A source starts its log over and puts its history back, while the mirror has no
+/// second connection to look at its place. It goes on by the GTIDs. What it has read
+/// of the new log by the time that it looks is not taken for given out again: that
+/// is one copy, and no question to an operator.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_place_that_stayed_behind_raises_no_question() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS;");
+    mirror.write(1..4);
+    mirror.copy_everything_again().await;
+    mirror.write(4..6);
+    mirror.cycle().await;
+    let applied = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\n', '');");
+    mirror.source(&format!(
+        "RESET BINARY LOGS AND GTIDS; SET GLOBAL gtid_purged = '{}';",
+        applied.trim()
+    ));
+    mirror.write(6..8);
+    let limit = |connections: u32| {
+        format!(
+            "SET sql_log_bin = 0; \
+             ALTER USER 'pintail'@'%' WITH MAX_USER_CONNECTIONS {connections};"
+        )
+    };
+    // From here on the source counts them.
+    mirror.source(&limit(50));
+    let here = mirror.pool.clone();
+    mirror.pool = mirror.between_each(
+        move |run| run(&limit(1)),
+        // One is to be had again after the look has given up.
+        move |number, run| {
+            if number == 5 {
+                run(&limit(50));
+            }
+        },
+    );
+    assert_eq!(mirror.follows().await.expect("a look"), (false, false));
+    mirror.assert_exact("line");
+    mirror.pool = here;
+    mirror.write(20..22);
+    assert_eq!(mirror.follows().await.expect("a look"), (true, false));
+    mirror.assert_exact("line");
+    mirror.write(30..32);
+    assert_eq!(mirror.follows().await.expect("a look"), (false, false));
+    mirror.assert_exact("line");
+}
+
+/// While the log is looked through, nobody reads the stream by GTIDs. A source with
+/// little patience, and much to send, waits for as long as that takes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_source_waits_while_its_log_is_looked_through() {
+    let schema = "CREATE TABLE line (id INT PRIMARY KEY, v LONGTEXT);";
+    let mut mirror = Mirror::of(schema).await;
+    mirror.source("INSERT INTO line VALUES (1, 'a');");
+    mirror.cycle().await;
+    mirror.source("SET GLOBAL net_write_timeout = 5; FLUSH BINARY LOGS;");
+    mirror.source("INSERT INTO line VALUES (2, REPEAT('x', 20000000));");
+    mirror.pool = mirror.between(
+        |_| {},
+        |_| std::thread::sleep(std::time::Duration::from_secs(9)),
+    );
+    let (report, targets) = mirror.open();
+    let ended = Box::pin(run_cdc(
+        &mirror.pool,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        CdcOptions {
+            blocking: false,
+            follow: Some(std::time::Duration::from_secs(1)),
+            max_reconnect_attempts: 0,
+            ..CdcOptions::default()
+        },
+    ))
+    .await;
+    let ended = ended.map(|ended| ended.recopied);
+    assert!(matches!(ended, Ok(false)), "{ended:?}");
+    assert_eq!(mirror.mirrored("line").len(), 2);
+}
+
+/// The stream by GTIDs ends while the log is looked through. How far that has come
+/// is kept all the same, so that it is not begun again each time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn what_was_looked_through_is_kept_where_the_stream_ends() {
+    let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY, v LONGTEXT);").await;
+    mirror.source("INSERT INTO line VALUES (1, 'a');");
+    mirror.cycle().await;
+    let place = || {
+        mirror
+            .metadata()
+            .log_place(DATABASE_ID)
+            .expect("read")
+            .expect("a place")
+    };
+    let (before, checkpoint) = (place(), mirror.checkpoint());
+    mirror.source("FLUSH BINARY LOGS; FLUSH BINARY LOGS;");
+    // More than is on its way before the stream is ended.
+    mirror.source("INSERT INTO line VALUES (2, REPEAT('x', 20000000));");
+    let through = mirror.between(
+        |_| {},
+        |run| {
+            run("SELECT GROUP_CONCAT('KILL ', id SEPARATOR ';') INTO @all \
+                 FROM performance_schema.processlist WHERE command LIKE 'Binlog Dump%'; \
+                 PREPARE one FROM @all; EXECUTE one;");
+        },
+    );
+    let (report, targets) = mirror.open();
+    let ended = Box::pin(run_cdc(
+        &through,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        CdcOptions {
+            blocking: false,
+            follow: Some(std::time::Duration::from_secs(1)),
+            max_reconnect_attempts: 0,
+            ..CdcOptions::default()
+        },
+    ))
+    .await;
+    assert!(ended.is_err(), "{:?}", ended.map(|ended| ended.recopied));
+    let after = place();
+    assert!(after.file > before.file, "{before:?} {after:?}");
+    assert_eq!(mirror.checkpoint(), checkpoint);
+    assert_eq!(mirror.follows().await.expect("a look"), (false, false));
+    assert_eq!(mirror.mirrored("line").len(), 2);
 }
 
 /// The stream by GTIDs comes from another server than the one that was asked, which

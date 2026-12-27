@@ -1066,8 +1066,8 @@ async fn run_cdc_inner(
                 position.sent_by.clone_from(&server.name);
                 position.ahead = begun.ahead;
                 position.stays_at(begun.kept)?;
-                if let Some((place, _)) = &position.kept {
-                    say_that_it_is_not_known(database_id, place);
+                if let Some(kept) = &position.kept {
+                    say_that_it_is_not_known(database_id, &kept.0);
                 }
                 position.heads.clear();
                 stream_server = server.name;
@@ -1376,6 +1376,7 @@ async fn run_cdc_inner(
                                 && !matches!(event_type, ROTATE_EVENT | FORMAT_DESCRIPTION_EVENT)
                             {
                                 logged_position = logged;
+                                position.has_come_to(logged);
                             }
                             true
                         };
@@ -1635,6 +1636,7 @@ async fn run_cdc_inner(
             // the file, not the stream's progress.
             if logged > 0 && !matches!(event_type, ROTATE_EVENT | FORMAT_DESCRIPTION_EVENT) {
                 logged_position = logged;
+                position.has_come_to(logged);
                 position.event_time = event.header().timestamp();
             }
             let event_position = if logged > 0 { logged } else { logged_position };
@@ -5782,6 +5784,9 @@ struct Begun {
     /// Where the mirror goes on to stand, as it is not known yet that nothing
     /// was passed over from there on.
     kept: Option<LogPlace>,
+    /// How far the log was looked through beside this stream. It is recorded
+    /// before the stream is read, which can fail again each time.
+    moved: Option<LogPlace>,
     /// What follows once a file is reached.
     until: Option<Until>,
     /// See [`LogPlace::ahead`].
@@ -5943,6 +5948,7 @@ async fn open_stream(
             stream: dump(connection, position.request(server_id, blocking)?).await?,
             first: ReadAlready::new(),
             kept: None,
+            moved: None,
             until: None,
             ahead: MysqlGtidSet::default(),
         };
@@ -5956,6 +5962,14 @@ async fn open_stream(
         end,
     ))
     .await?;
+    if let Some(place) = begun
+        .moved
+        .as_ref()
+        .filter(|place| stand.place() != Some(*place))
+    {
+        let (_, mark) = place.entry_beside(database_id, (&position.file, position.pos));
+        metadata.set_source_mark(SourceMark::Place, database_id, Some(&mark))?;
+    }
     Ok(Some((begun, said.server, end, source)))
 }
 
@@ -6003,9 +6017,10 @@ async fn open_by_name(
     // is missing here, and all of that file. The place is a proof only. At the
     // place the server would pass over what is missing before it.
     let mut begun = Begun {
-        stream: dump(connection, position.request(server_id, blocking)?).await?,
+        stream: dump_that_waits(connection, position.request(server_id, blocking)?).await?,
         first: ReadAlready::new(),
         kept: None,
+        moved: None,
         until: None,
         ahead,
     };
@@ -6046,7 +6061,8 @@ async fn open_by_name(
                 && let Some(why) = refused
             {
                 let connection = pintail_probe::connect(source.again().pool()).await?;
-                begun.stream = dump(connection, position.request(server_id, blocking)?).await?;
+                begun.stream =
+                    dump_that_waits(connection, position.request(server_id, blocking)?).await?;
                 begun.first.clear();
                 let Some(now) = begun.begins_in(said.server.id).await? else {
                     return Ok((begun, ends.filter(|_| end)));
@@ -6064,13 +6080,16 @@ async fn open_by_name(
     if let Some(from) = stand.passed_over(&begins, &applied) {
         let scan = || place::scan(source, &said.server, &from, (position, &begins));
         match guard::where_there_is_room(scan).await? {
-            Some(place::Scan::Nothing) => {}
+            Some(place::Scan::Nothing(place)) => begun.moved = Some(place),
             // As if this stream had come to it.
             Some(place::Scan::Refused(error)) => {
                 begun.first.clear();
                 begun.first.push_back(Some(Err(error)));
             }
-            Some(place::Scan::UpTo(place)) => begun.kept = Some(place),
+            Some(place::Scan::UpTo(place)) => {
+                begun.moved = Some(place.clone());
+                begun.kept = Some(place);
+            }
             // The next look finds what became of a place. A file of an earlier
             // release that is gone proves nothing.
             Some(place::Scan::Another) => begun.kept = stand.place().cloned(),
@@ -6197,6 +6216,18 @@ async fn dump(
         .get_binlog_stream(request)
         .await
         .map_err(CdcError::Mysql)
+}
+
+/// The same, of a server that waits for at least a minute for what it sends to be
+/// read: nobody does while the log is looked through beside it.
+async fn dump_that_waits(
+    mut connection: mysql_async::Conn,
+    request: BinlogStreamRequest<'_>,
+) -> Result<BinlogStream, CdcError> {
+    let waits = "SET SESSION net_write_timeout = \
+                 CAST(GREATEST(@@SESSION.net_write_timeout, 60) AS UNSIGNED)";
+    connection.query_drop(waits).await?;
+    dump(connection, request).await
 }
 
 async fn reconnect_from_checkpoint(
@@ -8602,7 +8633,11 @@ struct StreamPosition {
     /// The place that is recorded instead of the one the stream has come to, for
     /// as long as it is not known that nothing without a name lies between the
     /// two, and what was read before that place.
-    kept: Option<(LogPlace, MysqlGtidSet)>,
+    kept: Option<Box<(LogPlace, MysqlGtidSet)>>,
+    /// The highest offset of an event in the file that is read. `None` once that
+    /// file has come past what an event says of its offset, in 32 bits: a place in
+    /// it cannot be told any more.
+    highest: Option<u64>,
     /// How the files began that the stream has opened, the last ones.
     heads: Vec<lineage::LogHead>,
 }
@@ -8654,6 +8689,7 @@ impl StreamPosition {
                 sent_by: None,
                 ahead: MysqlGtidSet::default(),
                 kept: None,
+                highest: Some(0),
                 heads: Vec::new(),
             }),
             "gtid" | "filepos" => Ok(Self {
@@ -8680,6 +8716,7 @@ impl StreamPosition {
                 sent_by: None,
                 ahead: MysqlGtidSet::default(),
                 kept: None,
+                highest: Some(0),
                 heads: Vec::new(),
             }),
             "polling" => Err(CdcError::InvalidCheckpoint(
@@ -8815,6 +8852,7 @@ impl StreamPosition {
     /// was in another file than that, `before`.
     fn opened(&mut self, head: lineage::LogHead, before: Option<&LogPlace>, first: bool) -> bool {
         const KEPT: usize = 32;
+        self.highest = Some(0);
         self.heads.retain(|read| read.file != head.file);
         self.heads.push(head);
         let excess = self.heads.len().saturating_sub(KEPT);
@@ -8824,6 +8862,9 @@ impl StreamPosition {
             && !self.is_in_the_file_of(before);
         if another {
             self.pos = 4;
+        } else if first && let Some(before) = before {
+            // The log can have been looked through further than was read.
+            self.pos = self.pos.max(before.position);
         }
         another
     }
@@ -8834,7 +8875,7 @@ impl StreamPosition {
             Some(place) => {
                 let ahead = MysqlGtidSet::parse(&place.ahead)?;
                 let applied = self.gtid_set.clone().unwrap_or_default();
-                Some((place, applied.minus(&ahead)))
+                Some(Box::new((place, applied.minus(&ahead))))
             }
             None => None,
         };
@@ -8844,27 +8885,47 @@ impl StreamPosition {
     /// The place a checkpoint at `pos` of `file` records: that one, or the one
     /// that is kept. What was read since that was opened is not before it.
     fn place_to_record(&self, file: &str, pos: u64) -> Option<LogPlace> {
-        let Some((place, before)) = self.kept.as_ref().filter(|_| !self.heads.is_empty()) else {
+        let Some((place, before)) = self.kept.as_deref().filter(|_| !self.heads.is_empty()) else {
             return self.place_at(file, pos);
         };
         let applied = self.gtid_set.clone().unwrap_or_default();
         Some(LogPlace {
             ahead: applied.minus(before).to_string(),
+            went_on: self
+                .date_of(file)
+                .map(|begun| (file.to_owned(), pos, begun)),
             ..place.clone()
         })
+    }
+
+    /// An event says that it ends at `offset`.
+    fn has_come_to(&mut self, offset: u64) {
+        const HALF: u64 = 1 << 31;
+        self.highest = self
+            .highest
+            .filter(|highest| offset + HALF > *highest)
+            .map(|highest| highest.max(offset));
     }
 
     /// `pos` in `file` as a place in the log of the server that sends the
     /// stream. `None` where the stream has not opened that file.
     fn place_at(&self, file: &str, pos: u64) -> Option<LogPlace> {
-        let head = self.heads.iter().find(|head| head.file == file)?;
+        self.highest?;
+        let begun = self.date_of(file)?;
         Some(LogPlace {
             server: self.sent_by.clone()?,
             file: file.to_owned(),
             position: pos,
-            begun: place::dated(head)?,
+            begun,
             ahead: self.ahead.to_string(),
+            went_on: None,
         })
+    }
+
+    /// When the stream has seen that `file` was begun.
+    fn date_of(&self, file: &str) -> Option<(u32, u32)> {
+        let mut heads = self.heads.iter();
+        heads.find(|head| head.file == file).and_then(place::dated)
     }
 
     /// Whether `place` is in the file the stream reads.
@@ -9796,6 +9857,41 @@ mod tests {
         }
         assert_eq!(last >> 24, first + 39_999);
         assert_eq!(position.carry, 0);
+    }
+
+    /// An event says where it ends in 32 bits.
+    #[test]
+    fn a_file_past_four_gigabytes_records_no_place() {
+        let mut position = StreamPosition::from_checkpoint(
+            SnapshotCheckpointRecord {
+                kind: "gtid".to_owned(),
+                gtid_set: Some("3E11FA47-71CA-11E1-9E33-C80AA9429562:1-4".to_owned()),
+                binlog_file: Some("bin.000002".to_owned()),
+                binlog_pos: Some(900),
+            },
+            SourceFlavor::Mysql,
+        )
+        .expect("position");
+        position.sent_by = Some("a".to_owned());
+        let head = |file: &str| crate::lineage::LogHead {
+            file: file.to_owned(),
+            begun: 70,
+            server: 1,
+            sent_by: Some("a".to_owned()),
+        };
+        position.opened(head("bin.000002"), None, true);
+        // It is read from its beginning, and says less than the place does.
+        for offset in [200, 500, 1 << 20, 3 << 30, (1 << 32) - 100] {
+            position.has_come_to(offset);
+            assert!(position.place_to_record("bin.000002", offset).is_some());
+        }
+        for wrapped in [300, 1 << 20, 3 << 30] {
+            position.has_come_to(wrapped);
+            assert!(position.place_to_record("bin.000002", wrapped).is_none());
+        }
+        position.opened(head("bin.000003"), None, false);
+        position.has_come_to(300);
+        assert!(position.place_to_record("bin.000003", 300).is_some());
     }
 
     #[test]

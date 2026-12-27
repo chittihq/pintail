@@ -138,6 +138,7 @@ impl Stand {
             position: 4,
             begun: *begun,
             ahead: applied.to_string(),
+            went_on: None,
         });
         let from = self.place.clone().or(read)?;
         is_before(&from.file, begins).then_some(from)
@@ -246,7 +247,8 @@ pub(crate) async fn look(
 
 /// What was found between a place and the file in which a server begins.
 pub(crate) enum Scan {
-    Nothing,
+    /// Nothing, as far as the end of the log before that file.
+    Nothing(LogPlace),
     /// The server does not send it, as it does with a transaction that has no
     /// name.
     Refused(MysqlError),
@@ -318,7 +320,7 @@ pub(crate) async fn scan(
                 if !is_before(&next, begins) {
                     // The first one that names it has to be the place's own.
                     return Ok(if opened {
-                        Scan::Nothing
+                        Scan::Nothing(proven)
                     } else {
                         Scan::UpTo(proven)
                     });
@@ -401,6 +403,7 @@ mod tests {
             position: 900,
             begun: (70, 1),
             ahead: String::new(),
+            went_on: None,
         }
     }
 
