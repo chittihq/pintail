@@ -1541,7 +1541,15 @@ pub(crate) async fn another_history(
     // Of a server that was read before the last one, or by an earlier release,
     // the files are known, and not the offset.
     let read = read.or_else(|| known.heads.iter().rfind(of_it).cloned())?;
-    let opened = server.opens(&read.file, 4).await.ok()?.head?;
+    // At the offset, where a server says how the file began as well, and has little
+    // left to send: from its first byte on it would send all of it, and keep the file
+    // from being purged for as long. It can refuse the offset before it has said that.
+    let position = placed.map_or(4, |at| at.position);
+    let mut opened = server.opens(&read.file, position).await.ok()?;
+    if opened.head.is_none() && opened.is_refused_there() {
+        opened = server.opens(&read.file, 4).await.ok()?;
+    }
+    let opened = opened.head?;
     if !opened.tells() || (opened.begun, opened.server) == (read.begun, read.server) {
         return None;
     }
@@ -2508,6 +2516,71 @@ mod tests {
             };
             let back = runtime.block_on(takes_it_back(&mut replica, &doubted));
             assert!(!back, "{executed} {received}");
+        }
+    }
+
+    /// From its first byte on a server sends all of a file, and keeps it from being
+    /// purged for as long. Before a copy it is opened where the mirror stood.
+    #[test]
+    fn the_file_of_the_place_is_opened_at_the_offset() {
+        struct Log {
+            asked: Vec<u64>,
+            end: u64,
+        }
+        #[allow(clippy::unused_async_trait_impl)] // it answers at once
+        impl Tells for Log {
+            async fn opens(&mut self, file: &str, position: u64) -> Result<Opened, CdcError> {
+                self.asked.push(position);
+                let is_there = position <= self.end;
+                Ok(Opened {
+                    head: is_there.then(|| LogHead {
+                        file: file.to_owned(),
+                        begun: 60,
+                        server: 7,
+                        sent_by: None,
+                    }),
+                    refused: (!is_there).then(|| "position > file size".to_owned()),
+                })
+            }
+            async fn files(&mut self) -> Result<Vec<(String, u64)>, CdcError> {
+                Ok(Vec::new())
+            }
+            async fn purged(&mut self) -> Result<MysqlGtidSet, CdcError> {
+                Ok(MysqlGtidSet::default())
+            }
+            async fn executed(&mut self) -> Result<MysqlGtidSet, CdcError> {
+                MysqlGtidSet::parse(&format!("{B}:1-100"))
+            }
+            async fn received(&mut self) -> Result<MysqlGtidSet, CdcError> {
+                self.purged().await
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let mut mirror = known(Some(B), after(&format!("{B}:1-100")));
+        // The same file, another one that is long enough, and one that is not.
+        for (begun, end, asked, asks) in [
+            (60, 5000, vec![900], false),
+            (50, 5000, vec![900], true),
+            (50, 400, vec![900, 4], true),
+        ] {
+            mirror.recorded = Some(LogPlace {
+                server: B.to_owned(),
+                file: "bin.000005".to_owned(),
+                position: 900,
+                begun: (begun, 7),
+            });
+            let mut log = Log {
+                asked: Vec::new(),
+                end,
+            };
+            let another = runtime.block_on(another_history(&mut log, &mirror, B));
+            assert_eq!(
+                (another.is_some(), log.asked),
+                (asks, asked),
+                "{begun} {end}"
+            );
         }
     }
 
