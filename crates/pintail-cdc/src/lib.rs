@@ -1135,14 +1135,20 @@ async fn run_cdc_inner(
         macro_rules! end_catch_up {
             () => {
                 close_stream(stream, database_id, options.stream_stall).await?;
-                close_source(source, options.stream_stall).await;
                 // An operator who asked for the slot is not made to wait for
                 // an answer from the source.
                 if follow_until.is_some()
                     && !options.stop.as_ref().is_some_and(CycleStop::requested)
                 {
-                    observed.end =
-                        source_log_end(pool, database_id, options.stream_stall, &position).await;
+                    let within = options.stream_stall;
+                    observed.end = end_of_what_is_read(
+                        &source,
+                        end_at_open.as_ref(),
+                        database_id,
+                        within,
+                        &position,
+                    )
+                    .await;
                     let read_to = logged_position.max(position.pos);
                     note_a_gap(
                         (&mut metadata, database_id),
@@ -1152,6 +1158,7 @@ async fn run_cdc_inner(
                         &mut durable,
                     )?;
                 }
+                close_source(source, options.stream_stall).await;
                 pintail_log::log_debug!(
                     "cdc cycle done db={database_id} events={events_read} commits={commits} \
                      mutations={mutations} pos={}:{} {phases}",
@@ -1468,9 +1475,14 @@ async fn run_cdc_inner(
                             .cycle_failure_recorded(database_id)
                             .unwrap_or(false)
                         {
-                            lift_failure_at =
-                                source_log_end(pool, database_id, options.stream_stall, &position)
-                                    .await;
+                            lift_failure_at = end_of_what_is_read(
+                                &source,
+                                end_at_open.as_ref(),
+                                database_id,
+                                options.stream_stall,
+                                &position,
+                            )
+                            .await;
                         }
                     }
                     if lift_failure_at.as_ref().is_some_and(|end| {
@@ -1541,9 +1553,14 @@ async fn run_cdc_inner(
                         };
                         if ended.is_none()
                             && !options.stop.as_ref().is_some_and(CycleStop::requested)
-                            && let Some(end) =
-                                source_log_end(pool, database_id, options.stream_stall, &position)
-                                    .await
+                            && let Some(end) = end_of_what_is_read(
+                                &source,
+                                end_at_open.as_ref(),
+                                database_id,
+                                options.stream_stall,
+                                &position,
+                            )
+                            .await
                         {
                             observed.end = Some(end.clone());
                             // What is missing before the place does not come.
@@ -5758,6 +5775,25 @@ async fn source_log_end(
     }
 }
 
+/// [`source_log_end`], of the server that sends the stream and of no other the
+/// address leads to: what is missing before the place is told by its own log
+/// alone. Where it cannot be asked, what it said when the stream was opened
+/// still tells that something is missing, and nothing tells that all is here.
+async fn end_of_what_is_read(
+    source: &Source,
+    at_open: Option<&SourceLogEnd>,
+    database_id: &str,
+    within: Duration,
+    position: &StreamPosition,
+) -> Option<SourceLogEnd> {
+    let end = source_log_end(source.pool(), database_id, within, position).await;
+    end.or_else(|| {
+        let before = at_open?.clone();
+        let behind = before.standing(position, position.pos);
+        matches!(behind, Watermark::Behind { .. }).then_some(before)
+    })
+}
+
 async fn read_source_log_end(pool: &Pool) -> Option<SourceLogEnd> {
     let mut connection = pintail_probe::connect(pool).await.ok()?;
     log_end_on(&mut connection).await
@@ -7623,10 +7659,10 @@ impl SourceLogEnd {
         }
     }
 
-    /// Whether the log was read to this end from the place on, and lacks what
-    /// the server had executed by then: that is before the place, which is one
-    /// in another file than it was. The end of another server's log says nothing
-    /// of that, though its file can have the same name.
+    /// Whether the log was read to this end from the place on, or past it, and
+    /// lacks what the server had executed by then: that is before the place,
+    /// which is one in another file than it was. The end of another server's log
+    /// says nothing of that, though its file can have the same name.
     fn shows_a_gap(&self, position: &StreamPosition, read_to: u64) -> bool {
         let behind = self.standing(position, read_to);
         matches!(
@@ -7636,9 +7672,10 @@ impl SourceLogEnd {
             }
         ) && self.server.is_some()
             && self.server == position.sent_by
-            && position.file == self.file
-            && read_to >= self.pos
-            && position.is_in_the_file_of(position.place_at(&self.file, read_to).as_ref())
+            && place::has_come_to(&position.file, &self.file)
+            && (position.file != self.file || read_to >= self.pos)
+            && position.place_at(&self.file, 0).is_some()
+            && position.place_at(&position.file, 0).is_some()
     }
 }
 
@@ -9329,6 +9366,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // the ends a source can name, by one mirror
     fn the_watermark_is_the_sources_end_not_the_cycles_length() {
         use super::{SourceLogEnd, StreamObservation, Watermark};
         const SERVER: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -9354,6 +9392,34 @@ mod tests {
         };
         let gtid = position("gtid", "mysql-bin.000009", "1-50");
         let files = position("filepos", "mysql-bin.999999", "1-50");
+        // Something is missing at the end that was named. The log was read to
+        // there or past it, by a stream that has opened its file.
+        for (at, read_to, opened, from, gap) in [
+            ("mysql-bin.000009", 900, vec![9], SERVER, true),
+            ("mysql-bin.000009", 800, vec![9], SERVER, false),
+            ("mysql-bin.000010", 200, vec![9, 10], SERVER, true),
+            ("mysql-bin.000010", 200, vec![10], SERVER, false),
+            ("mysql-bin.000010", 200, vec![9, 10], "another", false),
+        ] {
+            let mut read = position("gtid", at, "1-50");
+            read.sent_by = Some(from.to_owned());
+            read.heads = opened
+                .iter()
+                .map(|number| super::lineage::LogHead {
+                    file: format!("mysql-bin.{number:06}"),
+                    begun: 100 + number,
+                    server: 1,
+                    sent_by: Some(from.to_owned()),
+                })
+                .collect();
+            let named = end("mysql-bin.000009", 900, "1-51");
+            assert_eq!(
+                named.shows_a_gap(&read, read_to),
+                gap,
+                "{at}:{read_to} {opened:?} {from}"
+            );
+            assert!(!end("mysql-bin.000009", 900, "1-50").shows_a_gap(&read, read_to));
+        }
         let against = |position: &super::StreamPosition, end: SourceLogEnd| {
             StreamObservation {
                 end: Some(end.seen_from(position)),

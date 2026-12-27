@@ -5639,21 +5639,22 @@ impl Mirror {
     }
 }
 
-/// Leads each connection to one of several servers, by turns that nobody can
-/// tell, as a balancer does.
-fn balanced(sources: &[&MysqlContainer]) -> Pool {
+/// Leads each connection to one of several servers, as a balancer does: one
+/// after the other `in_turn`, or as nobody can tell.
+fn balanced(sources: &[&MysqlContainer], in_turn: bool) -> Pool {
     let ports = sources.iter().map(|source| source.port).collect::<Vec<_>>();
     let host = sources[0].host.trim_matches(['[', ']']).to_owned();
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("an address");
     let port = listener.local_addr().expect("a port").port();
     std::thread::spawn(move || {
         let mut turn = 7_u64;
-        for client in listener.incoming() {
+        for (index, client) in listener.incoming().enumerate() {
             let Ok(client) = client else { return };
             turn = turn
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            let next = usize::try_from(turn >> 40).expect("small") % ports.len();
+            let any = usize::try_from(turn >> 40).expect("small");
+            let next = if in_turn { index } else { any } % ports.len();
             let Ok(server) = std::net::TcpStream::connect((host.as_str(), ports[next])) else {
                 return;
             };
@@ -5727,7 +5728,7 @@ async fn the_end_of_another_log_is_no_gap() {
     );
     mirror.copy_everything_again().await;
     let (here, there) = (mirror.mysql.dsn(), other.dsn());
-    let pool = balanced(&[&mirror.mysql, &other]);
+    let pool = balanced(&[&mirror.mysql, &other], false);
     let busy = std::sync::atomic::AtomicBool::new(true);
     let write = |dsn: String, late: u64| {
         let busy = &busy;
@@ -5791,6 +5792,74 @@ async fn the_end_of_another_log_is_no_gap() {
         !whole.contains('x'),
         "read from the beginning again: {whole}"
     );
+}
+
+/// The log was started over within the second, and a balancer leads the question
+/// for its end to another server, that has everything as well. What is missing
+/// before the place is seen all the same.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_gap_is_seen_behind_a_balancer() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    let other = second_server(&mirror, "(1)");
+    let executed = |of: &MysqlContainer| {
+        of.query_batch("SELECT REPLACE(@@GLOBAL.gtid_executed, '\\n', '');")
+            .expect("executed")
+            .trim()
+            .to_owned()
+    };
+    let start_over = |mirror: &Mirror| {
+        let applied = executed(&mirror.mysql);
+        mirror.source(&format!(
+            "RESET BINARY LOGS AND GTIDS TO 7; SET GLOBAL gtid_purged = '{applied}';"
+        ));
+    };
+    start_over(&mirror);
+    mirror.copy_everything_again().await;
+    mirror.write(1..3);
+    mirror.cycle().await;
+    start_over(&mirror);
+    mirror.write(10..60);
+    mirror.takes_the_file_for_its_own();
+    let all = executed(&mirror.mysql);
+    let missing = other
+        .query_batch(&format!(
+            "SELECT REPLACE(GTID_SUBTRACT('{all}', @@GLOBAL.gtid_executed), '\\n', '');"
+        ))
+        .expect("what it lacks");
+    other
+        .query_batch(&format!("SET GLOBAL gtid_purged = '+{}';", missing.trim()))
+        .expect("it has them");
+    let here = mirror.pool.clone();
+    mirror.pool = balanced(&[&mirror.mysql, &other], true);
+    let (report, targets) = mirror.open();
+    let result = Box::pin(run_cdc(
+        &mirror.pool,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        CdcOptions {
+            blocking: false,
+            follow: Some(std::time::Duration::from_secs(1)),
+            stream_stall: std::time::Duration::from_secs(4),
+            ..CdcOptions::default()
+        },
+    ))
+    .await
+    .expect("a followed cycle");
+    assert!(!result.recopied);
+    // It holds the tables.
+    drop(result);
+    let place = mirror.metadata().log_place(DATABASE_ID).expect("read");
+    assert!(
+        place.is_some_and(|place| !place.whole),
+        "nothing is noticed"
+    );
+    mirror.pool = here;
+    assert_eq!(mirror.looks().await, (false, false));
+    mirror.assert_exact("line");
+    assert_eq!(mirror.mirrored("line").len(), 52);
 }
 
 /// A new replica is looked at before it has applied anything, and looks like a
