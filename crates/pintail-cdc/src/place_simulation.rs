@@ -1581,13 +1581,7 @@ impl Simulation {
             // Or a clone sends the stream, and the looks are at the source.
             let is_split = !self.is_steady && self.rng.chance(4);
             sent.begun += u32::from(is_split);
-            let read = LogHead {
-                begun: place.begun.0,
-                server: place.begun.1,
-                ..sent.clone()
-            };
-            let doubted = (place.file == begins && !read.is(&sent))
-                .then(|| lineage::Doubted::by_itself(read, &sent));
+            let doubted = place::is_denied(place, &sent);
             let needed = place.file != begins || doubted.is_some() || !self.is_past(place);
             let mut why = self.lost(place).filter(|_| needed && room);
             unproven = needed && !room || doubted.is_some();

@@ -50,7 +50,7 @@ use crate::{
     CdcError, MysqlError, SourceServer, StreamPosition, generated_server_id,
     gtid::MysqlGtidSet,
     guard,
-    lineage::{self, LogHead},
+    lineage::{self, Doubted, LogHead},
     log_base_name, log_order, sanitize_binlog_filename,
 };
 
@@ -166,8 +166,24 @@ pub(crate) fn refused(error: &MysqlError) -> Option<&'static str> {
     Some(if guard::lacks_the_file(&server.message) {
         "is gone"
     } else {
-        "cannot be read from there on"
+        UNREADABLE_THERE
     })
+}
+
+/// The file is there, and the offset is not.
+pub(crate) const UNREADABLE_THERE: &str = "cannot be read from there on";
+
+/// What a stream says against `place` that has opened a file of that name in the
+/// same log, by how it began.
+pub(crate) fn is_denied(place: &LogPlace, opened: &LogHead) -> Option<Doubted> {
+    let read = LogHead {
+        file: place.file.clone(),
+        begun: place.begun.0,
+        server: place.begun.1,
+        sent_by: Some(place.server.clone()),
+    };
+    let same = read.file == opened.file && read.sent_by == opened.sent_by;
+    (same && opened.tells() && !read.is(opened)).then(|| Doubted::by_itself(read, opened))
 }
 
 /// The reason for a copy, `why` being what became of the place.
@@ -240,7 +256,7 @@ pub(crate) async fn look(
     let opened = guard::open_log_of(source, server, &place.file, 4).await?;
     let head = opened.head.as_ref();
     let another = head.and_then(|head| another_file(place, dated(head)));
-    Ok(another.or(Some("cannot be read from there on")))
+    Ok(another.or(Some(UNREADABLE_THERE)))
 }
 
 /// What was found between a place and the file in which a server begins.

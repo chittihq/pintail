@@ -5862,6 +5862,12 @@ impl Mirror {
     /// to `other`: what is said on a connection is said to both, by an account
     /// that has no password on either.
     fn crossed(&self, other: &MysqlContainer) -> Pool {
+        const DUMP_BY_NAMES: u8 = 0x1e;
+        self.crossed_at(other, (DUMP_BY_NAMES, true))
+    }
+
+    /// The same for a stream that is opened by `command`: the first one, or each.
+    fn crossed_at(&self, other: &MysqlContainer, (command, once): (u8, bool)) -> Pool {
         use std::{
             io::{Read as _, Write as _},
             net::{Shutdown, TcpListener, TcpStream},
@@ -5920,8 +5926,8 @@ impl Mirror {
                     let mut buffer = vec![0_u8; 64 * 1024];
                     while let Ok(read @ 1..) = client.read(&mut buffer) {
                         let said = &buffer[..read];
-                        if said.get(4) == Some(&DUMP_BY_NAMES)
-                            && first.swap(false, Ordering::SeqCst)
+                        if said.get(4) == Some(&command)
+                            && (first.swap(false, Ordering::SeqCst) || !once)
                         {
                             // What it has answered so far is thrown away.
                             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -6747,39 +6753,80 @@ async fn no_other_connection_vouches_for_the_stream_of_a_clone() {
     mirror.assert_exact("line");
 }
 
-/// The source takes most of the time that a stream may take to open, and what is
-/// asked beside it takes the rest. The stream is read all the same.
+/// The source takes most of the time that a stream may take to open, or nearly all
+/// of it, and what is asked beside it takes the rest. The stream is read all the
+/// same.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn a_look_takes_no_time_from_the_opening() {
+    for (stall, begins_after) in [(5_000, 3_000), (10_000, 9_500)] {
+        let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.write(1..4);
+        mirror.cycle().await;
+        mirror.source("FLUSH BINARY LOGS;");
+        mirror.write(4..6);
+        mirror.pool = mirror.between(
+            move |_| std::thread::sleep(std::time::Duration::from_millis(begins_after)),
+            |_| std::thread::sleep(std::time::Duration::from_secs(12)),
+        );
+        let (report, targets) = mirror.open();
+        let ended = Box::pin(run_cdc(
+            &mirror.pool,
+            &mirror.metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            CdcOptions {
+                blocking: false,
+                max_reconnect_attempts: 0,
+                stream_stall: std::time::Duration::from_millis(stall),
+                ..CdcOptions::default()
+            },
+        ))
+        .await;
+        let ended = ended.map(|ended| ended.recopied);
+        println!("slow: {begins_after} {ended:?}");
+        assert!(matches!(ended, Ok(false)), "{begins_after}: {ended:?}");
+        mirror.assert_exact("line");
+    }
+}
+
+/// A proxy leads the looks at the log to another server of the same number, and all
+/// else to the source. That server does not have the file that the mirror stands
+/// in, and the stream does.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_look_at_another_server_takes_no_file_from_the_stream() {
+    const DUMP_BY_OFFSET: u8 = 0x12;
     let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    let other = second_server(&mirror, "(1)");
     mirror.write(1..4);
-    mirror.cycle().await;
-    mirror.source("FLUSH BINARY LOGS;");
+    mirror.copy_everything_again().await;
     mirror.write(4..6);
-    mirror.pool = mirror.between(
-        |_| std::thread::sleep(std::time::Duration::from_secs(3)),
-        |_| std::thread::sleep(std::time::Duration::from_secs(12)),
-    );
-    let (report, targets) = mirror.open();
-    let ended = Box::pin(run_cdc(
-        &mirror.pool,
-        &mirror.metadata_path,
-        DATABASE_ID,
-        &report,
-        targets,
-        CdcOptions {
-            blocking: false,
-            max_reconnect_attempts: 0,
-            stream_stall: std::time::Duration::from_secs(5),
-            ..CdcOptions::default()
-        },
-    ))
-    .await;
-    let ended = ended.map(|ended| ended.recopied);
-    println!("slow: {ended:?}");
-    assert!(matches!(ended, Ok(false)), "{ended:?}");
-    mirror.assert_exact("line");
+    mirror.cycle().await;
+    let number = mirror.source("SELECT @@GLOBAL.server_id;");
+    other
+        .query_batch(&format!(
+            "SET GLOBAL server_id = {}; RESET BINARY LOGS AND GTIDS TO 90;",
+            number.trim()
+        ))
+        .expect("its log is another one");
+    mirror.pool = mirror.crossed_at(&other, (DUMP_BY_OFFSET, false));
+    // It is not told where the log ends, and looks for the place.
+    for server in [&mirror.mysql, &other] {
+        server
+            .query_batch(
+                "SET sql_log_bin = 0; REVOKE REPLICATION CLIENT, SUPER ON *.* FROM 'plain'@'%';",
+            )
+            .expect("fewer rights");
+    }
+    for id in 10..12 {
+        mirror.write(id..id + 1);
+        let looked = mirror.follows().await.map_err(|error| error.to_string());
+        println!("elsewhere: {looked:?}");
+        assert_eq!(looked, Ok((false, false)));
+        mirror.assert_exact("line");
+    }
 }
 
 /// One look is missed on a source on which nothing is written, and the file that
