@@ -48,6 +48,7 @@ const ARTIFACT_COMMIT: Record<string, string> = {
   'v0.1.5-rc6': '5181b82b',
   '65cde3eb': 'ed70cf8e',
   dc5a0c2d: 'c0822da2',
+  '13d86eb3': '2fbbc102',
 }
 /// A banked artifact whose engine track the page has always left out.
 const NO_ENGINE_TRACK = new Set(['v0.1.5-rc6'])
