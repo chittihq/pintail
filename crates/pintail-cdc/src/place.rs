@@ -120,10 +120,12 @@ impl Stand {
     ///
     /// At the place the server passes over what is before it. That is right
     /// where all of that is here: it was when the place was recorded, or is now
-    /// that the server has executed nothing else, and nothing is on its way.
-    pub(crate) fn opens(&self, applied: &MysqlGtidSet, before: &Before) -> Open {
+    /// that the server has executed nothing else, and nothing is on its way. Where
+    /// it was not after all, the end of the log tells: where that is `untold`,
+    /// the place is not relied on.
+    pub(crate) fn opens(&self, applied: &MysqlGtidSet, before: &Before, untold: bool) -> Open {
         match &self.place {
-            Some(place) if place.whole => Open::AtThePlace,
+            Some(place) if place.whole && !untold => Open::AtThePlace,
             Some(_) => {
                 let nothing_comes = before.owned.as_ref().is_some_and(MysqlGtidSet::is_empty)
                     && before.executed.minus(applied).is_empty();
@@ -391,13 +393,17 @@ mod tests {
         let applied = set("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-9");
         let more = set("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10");
         let none = Some(MysqlGtidSet::default());
-        let opens = |whole, owned: &Option<MysqlGtidSet>, executed: &MysqlGtidSet| {
+        let opened = |whole, untold, owned: &Option<MysqlGtidSet>, executed: &MysqlGtidSet| {
             let before = Before {
                 owned: owned.clone(),
                 executed: executed.clone(),
             };
-            stand(Some(place(whole)), &[]).opens(&applied, &before)
+            stand(Some(place(whole)), &[]).opens(&applied, &before, untold)
         };
+        // Without the end of the log nothing tells that something is missing.
+        assert_eq!(opened(true, true, &none, &more), Open::AfterALook);
+        assert_eq!(opened(true, true, &none, &applied), Open::AtThePlace);
+        let opens = |whole, owned: &_, executed: &_| opened(whole, false, owned, executed);
         assert_eq!(opens(true, &None, &more), Open::AtThePlace);
         assert_eq!(opens(false, &none, &applied), Open::AtThePlace);
         assert_eq!(opens(false, &none, &more), Open::AfterALook);
@@ -406,7 +412,7 @@ mod tests {
             Open::AfterALook
         );
         assert_eq!(opens(false, &None, &applied), Open::AfterALook);
-        let nowhere = stand(None, &[]).opens(&applied, &Before::default());
+        let nowhere = stand(None, &[]).opens(&applied, &Before::default(), false);
         assert_eq!(nowhere, Open::ByName);
     }
 

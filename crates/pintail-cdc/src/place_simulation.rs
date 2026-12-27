@@ -1466,7 +1466,7 @@ impl Simulation {
         // nothing that is not here, if nothing that is needed is gone.
         let files = self.server().files.clone();
         let needed = !set(&self.server().purged).minus(&applied).is_empty();
-        let opens = stand.opens(&applied, &before);
+        let opens = stand.opens(&applied, &before, !self.server().rights);
         if needed {
             return self.recovers("transactions that are needed were purged");
         }
@@ -1639,8 +1639,10 @@ impl Simulation {
         };
         let read_to = position.pos.max(end.pos);
         let place = (&mut self.metadata, DATABASE);
-        let has_a_gap = note_a_gap(place, Some(&end), position, read_to, &mut durable)
-            .expect("the end of a look");
+        // An account without the right is not told.
+        let told = self.servers[id].rights.then_some(&end);
+        let has_a_gap =
+            note_a_gap(place, told, position, read_to, &mut durable).expect("the end of a look");
         if has_a_gap {
             self.tell(|| "the server has more than its log says after the place".to_owned());
             self.note_the_place(position, &files);

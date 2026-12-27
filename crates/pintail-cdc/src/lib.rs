@@ -6052,7 +6052,7 @@ async fn open_by_name(
     } else {
         None
     };
-    let opens = stand.opens(&applied, &before);
+    let opens = stand.opens(&applied, &before, !blocking && end.is_none());
     let request = match (&opens, stand.place()) {
         (place::Open::AtThePlace, Some(place)) => {
             // The server says so only where it is not told the file.

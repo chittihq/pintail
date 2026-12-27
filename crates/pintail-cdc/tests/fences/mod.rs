@@ -5868,6 +5868,37 @@ async fn a_gap_is_seen_behind_a_balancer() {
     assert_eq!(mirror.mirrored("line").len(), 52);
 }
 
+/// The same where the account may not ask where the log ends, and nothing would
+/// tell that something is missing before the place. A row that is still in the
+/// log arrives, as it did before a place was kept.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_gap_is_read_where_the_end_of_the_log_is_not_told() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.starts_its_log_over();
+    mirror.copy_everything_again().await;
+    mirror.write(1..3);
+    mirror.cycle().await;
+    mirror.starts_its_log_over();
+    mirror.write(10..60);
+    mirror.takes_the_file_for_its_own();
+    mirror.revoke("REPLICATION CLIENT");
+    assert_eq!(mirror.looks().await, (false, false));
+    mirror.assert_exact("line");
+    assert_eq!(mirror.mirrored("line").len(), 52);
+}
+
+impl Mirror {
+    /// The source's log is started over, and told of the history before it.
+    fn starts_its_log_over(&self) {
+        let applied = self.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\\n', '');");
+        self.source(&format!(
+            "RESET BINARY LOGS AND GTIDS TO 7; SET GLOBAL gtid_purged = '{}';",
+            applied.trim()
+        ));
+    }
+}
+
 /// A new replica is looked at before it has applied anything, and looks like a
 /// server that has nothing to do with the source. It is not in `gtid_mode = ON`
 /// yet, and what it writes so is in no log any more when it takes over.
