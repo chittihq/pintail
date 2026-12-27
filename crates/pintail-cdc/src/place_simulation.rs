@@ -369,6 +369,8 @@ struct Simulation {
     /// The files that were read of each server's log, by their names, when they
     /// began, and which they are.
     files_read: BTreeSet<(usize, String, u32, u32)>,
+    /// The last row that was written before each table was copied last.
+    copied_until: [u32; 2],
     /// The server that a table came from by itself while that one was without
     /// `gtid_mode = ON`: what it alone wrote is in there.
     alone: [Option<usize>; 2],
@@ -457,6 +459,7 @@ impl Simulation {
             dealt_with: BTreeMap::new(),
             made: None,
             files_read: BTreeSet::new(),
+            copied_until: [0; 2],
             alone: [None; 2],
             to_come: BTreeSet::new(),
             deferred: false,
@@ -853,6 +856,7 @@ impl Simulation {
             let copied = known.map(|seen| &seen.copied[table_of(row)]);
             self.placed().is_none()
                 && !self.is_cut_short()
+                && row <= self.copied_until[table_of(row)]
                 && copied.is_some_and(|from| from.contains(&server.id) && from.len() > 1)
         };
         let unseen = server.nameless.difference(&self.rows);
@@ -1261,6 +1265,7 @@ impl Simulation {
         for seen in self.seen.values_mut() {
             seen.copied[table].insert(id);
         }
+        self.copied_until[table] = self.wrote.keys().next_back().copied().unwrap_or(0);
         self.deferred &= table != KEYLESS;
         self.tell(|| format!("{} is whole, from {id}", TABLES[table]));
     }
@@ -1438,6 +1443,10 @@ impl Simulation {
                 2 | 3 => {
                     for table in unfinished {
                         self.repairs(table)?;
+                    }
+                    // The guard is asked again as the stream is opened.
+                    if self.is_still_asked_about()? {
+                        return Ok(false);
                     }
                 }
                 _ => {}
