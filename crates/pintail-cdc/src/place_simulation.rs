@@ -348,6 +348,8 @@ struct Simulation {
     /// Which one each server had when its log was read last. `None` where files
     /// of two are known by now: it can come out later.
     read_of: [Option<u32>; 3],
+    /// Somebody has just said that the server is the right one.
+    is_answered: bool,
     /// The server that an operator was asked about.
     asked: Option<usize>,
     /// The servers somebody was asked about that had another history, and which
@@ -445,6 +447,7 @@ impl Simulation {
             taken: 0,
             read_of: [Some(0); 3],
             asked: None,
+            is_answered: false,
             open: BTreeMap::new(),
             last_read: [const { None }; 3],
             excused: BTreeSet::new(),
@@ -1100,7 +1103,9 @@ impl Simulation {
     /// Copies everything, as `begin_resnapshot` and the copy after it do.
     #[allow(clippy::too_many_lines)] // one copy, in the order of its steps
     fn copies_everything(&mut self, why: &str) -> Result<(), Ended> {
-        self.takes_its_own_history();
+        if !std::mem::take(&mut self.is_answered) {
+            self.takes_its_own_history();
+        }
         self.tell(|| format!("copies: {why}"));
         self.tick()?;
         let id = self.led_to;
@@ -1116,6 +1121,8 @@ impl Simulation {
         self.metadata
             .begin_resnapshot(DATABASE, Some(SERVERS[self.led_to]), NOW)
             .expect("begin");
+        // The rows are the old ones until here, whatever somebody said.
+        self.taken = self.server().history;
         self.rows.clear();
         self.excused.clear();
         self.refused.extend(self.refusing.take());
@@ -1406,7 +1413,7 @@ impl Simulation {
                 return Ok(false);
             }
             // A forced snapshot that names it.
-            self.taken = self.server().history;
+            self.is_answered = true;
             self.copies_everything("somebody said so")?;
             return self.look();
         }
