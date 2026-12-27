@@ -2366,6 +2366,7 @@ async fn marks_of(
             position,
             begun,
             ahead,
+            missed: false,
         };
         marks.push((SourceMark::Place, Some(place.encoded())));
     }

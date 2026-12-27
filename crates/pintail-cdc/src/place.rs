@@ -136,6 +136,7 @@ impl Stand {
             position: 4,
             begun: *begun,
             ahead: applied.to_string(),
+            missed: false,
         });
         let from = self.place.clone().or(read)?;
         is_before(&from.file, begins).then_some(from)
@@ -361,6 +362,7 @@ mod tests {
             position: 900,
             begun: (70, 1),
             ahead: String::new(),
+            missed: false,
         }
     }
 

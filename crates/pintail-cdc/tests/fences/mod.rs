@@ -6778,3 +6778,31 @@ async fn a_look_takes_no_time_from_the_opening() {
     assert!(matches!(ended, Ok(false)), "{ended:?}");
     mirror.assert_exact("line");
 }
+
+/// One look is missed on a source on which nothing is written, and the file that
+/// the mirror stands in is purged before the next one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_purge_after_a_missed_look_costs_no_copy() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    let here = mirror.pool.clone();
+    mirror.source("FLUSH BINARY LOGS;");
+    mirror.pool = mirror.between(
+        |_| {},
+        |run| run("SET sql_log_bin = 0; ALTER USER 'pintail'@'%' ACCOUNT LOCK;"),
+    );
+    assert_eq!(mirror.follows().await.expect("a look"), (false, false));
+    mirror.source("SET sql_log_bin = 0; ALTER USER 'pintail'@'%' ACCOUNT UNLOCK;");
+    mirror.pool = here;
+    let last = mirror.source("SHOW BINARY LOG STATUS;");
+    let last = last.split('\t').next().expect("a file");
+    mirror.source(&format!("PURGE BINARY LOGS TO '{last}';"));
+    let looked = mirror.follows().await.expect("a look");
+    println!("purged: {looked:?}");
+    assert_eq!(looked, (false, false));
+    mirror.write(4..6);
+    assert_eq!(mirror.follows().await.expect("a look"), (false, false));
+    mirror.assert_exact("line");
+}

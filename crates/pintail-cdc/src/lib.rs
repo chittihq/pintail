@@ -1077,11 +1077,12 @@ async fn run_cdc_inner(
                     None if begun.looked => Look::Made,
                     None => Look::Unneeded,
                 };
-                // One that fails again and again would leave the place in a file
-                // that is purged one day.
-                let lasts = note_the_look(database_id, look, begun.unproven.as_ref());
-                let stays = begun.unproven.is_some() && begun.stays && !lasts;
+                note_the_look(database_id, look, begun.unproven.as_ref());
+                let stays = begun.unproven.is_some() && begun.stays;
                 position.unproven = position.gtid_set.clone().filter(|_| stays);
+                if begun.unproven.is_some() && !begun.stays {
+                    durable.place = None;
+                }
                 position.heads.clear();
                 stream_server = server.name;
                 stream_server_id = server.id;
@@ -2241,6 +2242,9 @@ async fn run_cdc_inner(
                         logged_position = position.pos;
                     }
                     pay_what_is_owed(&metadata, database_id, &mut position, &mut until)?;
+                    if first && position.unproven.is_some() {
+                        note_what_was_missed(&metadata, database_id, durable.place.as_mut())?;
+                    }
                     // Only now is it known whose log this is.
                     if !std::mem::replace(&mut log_known, true) {
                         settle_fences!();
@@ -5813,7 +5817,8 @@ struct Begun {
     /// From where on it is not known what the server passed over.
     unproven: Option<LogPlace>,
     /// The place stays for as long as nothing is applied: see
-    /// [`StreamPosition::unproven`].
+    /// [`StreamPosition::unproven`]. Otherwise the log does not have it any more, and
+    /// the next one is where this stream comes to, from its first file on.
     stays: bool,
     /// That was looked for, on a connection beside this one.
     looked: bool,
@@ -6048,6 +6053,10 @@ async fn prove(
             if is_the_last(source, server, (place, why), end).await? {
                 return Ok(Proof::Waits(cannot_open_the_last(&place.file)));
             }
+            // It stands there for want of a look alone.
+            if place.missed {
+                return Ok(Proof::Gone);
+            }
             return Err(CdcError::NeedsResync {
                 reason: place::is_lost(place, why, Some(begins)),
             });
@@ -6079,8 +6088,6 @@ async fn prove(
 struct Looks {
     /// When it was said last that the mirror goes on without.
     said: Option<Instant>,
-    /// The stream before this one went on without as well.
-    lasts: bool,
 }
 
 /// How a stream was opened.
@@ -6096,7 +6103,6 @@ impl Looks {
     /// once an hour while that lasts, and as it ends.
     fn is_worth_a_word(&mut self, look: Look, now: Instant) -> bool {
         const HOUR: Duration = Duration::from_secs(3600);
-        self.lasts = look == Look::Failed;
         match look {
             Look::Unneeded => false,
             Look::Made => self.said.take().is_some(),
@@ -6113,16 +6119,15 @@ impl Looks {
 }
 
 /// Notes how a stream was opened, and says where the mirror goes on without the look
-/// beyond `place`, or can make it again. Whether the one before failed as well.
-fn note_the_look(database_id: &str, look: Look, place: Option<&LogPlace>) -> bool {
+/// beyond `place`, or can make it again.
+fn note_the_look(database_id: &str, look: Look, place: Option<&LogPlace>) {
     static LOOKS: Mutex<BTreeMap<String, Looks>> = Mutex::new(BTreeMap::new());
     let Ok(mut looks) = LOOKS.lock() else {
-        return false;
+        return;
     };
     let looks = looks.entry(database_id.to_owned()).or_default();
-    let lasts = looks.lasts;
     if !looks.is_worth_a_word(look, Instant::now()) {
-        return lasts;
+        return;
     }
     match place {
         Some(place) => pintail_log::log_warn!(
@@ -6137,7 +6142,20 @@ fn note_the_look(database_id: &str, look: Look, place: Option<&LogPlace>) -> boo
              again"
         ),
     }
-    lasts
+}
+
+/// Keeps with the `place` that a look from there on was missed, for as long as the
+/// mirror stands there. A restart does not know it otherwise.
+fn note_what_was_missed(
+    metadata: &MetaStore,
+    database_id: &str,
+    place: Option<&mut LogPlace>,
+) -> Result<(), CdcError> {
+    if let Some(place) = place.filter(|place| !place.missed) {
+        place.missed = true;
+        metadata.set_source_mark(SourceMark::Place, database_id, Some(&place.encoded()))?;
+    }
+    Ok(())
 }
 
 /// The same by the names of the transactions, from where the mirror has a
@@ -8211,7 +8229,8 @@ fn follow_the_log(
     let says_no_more = durable
         .place
         .as_ref()
-        .is_some_and(|place| position.is_in_the_file_of(Some(place)) && place.ahead == moved.ahead);
+        .filter(|place| !place.missed && place.ahead == moved.ahead)
+        .is_some_and(|place| position.is_in_the_file_of(Some(place)));
     if says_no_more {
         return Ok(());
     }
@@ -8753,9 +8772,8 @@ struct StreamPosition {
     /// it cannot be told any more.
     highest: Option<u64>,
     /// What was applied as this stream was opened, where it is not known what the
-    /// server passed over, and it was for the stream before. For as long as that is
-    /// all, nothing has changed, and the place stays: it can be another server's log
-    /// that was opened.
+    /// server passed over. For as long as that is all, nothing has changed, and the
+    /// place stays: it can be another server's log that was opened.
     unproven: Option<MysqlGtidSet>,
     /// How the files began that the stream has opened, the last ones.
     heads: Vec<lineage::LogHead>,
@@ -9005,6 +9023,7 @@ impl StreamPosition {
             position: pos,
             begun: place::dated(head)?,
             ahead: self.ahead.to_string(),
+            missed: false,
         })
     }
 

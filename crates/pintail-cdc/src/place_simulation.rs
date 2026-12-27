@@ -378,8 +378,10 @@ struct Simulation {
     excused: BTreeSet<u32>,
     /// The last look goes on without knowing what it has passed over.
     is_unproven: bool,
-    /// So did the one before, since this process began.
-    lasts: bool,
+    /// The log does not have the place any more, which is not told by a proof.
+    is_gone: bool,
+    /// The stream is a clone's, and the looks are at the source.
+    is_split: bool,
     /// The place that the mirror had by then.
     stood: Option<LogPlace>,
     /// What that was, and nobody finds it any more once the place has moved.
@@ -484,7 +486,8 @@ impl Simulation {
             last_read: [const { None }; 3],
             excused: BTreeSet::new(),
             is_unproven: false,
-            lasts: false,
+            is_gone: false,
+            is_split: false,
             stood: None,
             skipped: Vec::new(),
             has_changed: false,
@@ -1092,7 +1095,7 @@ impl Simulation {
     /// The stream or the copy ends where somebody is asked.
     fn asks(&mut self, by_what_was_read: bool) -> Result<bool, Ended> {
         let server = self.server();
-        if Some(server.history) == self.read_of[server.id] {
+        if Some(server.history) == self.read_of[server.id] && !self.is_split {
             // A log that was started over, and told of its history, looks like
             // that where it has purged more of its own since than was read here,
             // or where what is in it by now was read here from another server.
@@ -1234,6 +1237,7 @@ impl Simulation {
             position,
             begun: (file.begun, self.server().number()),
             ahead: executed.minus(&before).to_string(),
+            missed: false,
         };
         // In the order the copy writes them.
         self.mark(SourceMark::UnnamedOn, owed.as_deref());
@@ -1573,15 +1577,28 @@ impl Simulation {
         if let Some(place) = place {
             // Its own file says when it was begun as it is read from there. The
             // place is looked at where that is not the one, or ends before it.
-            let why = if place.file == begins && self.is_past(place) {
-                let head = self.server().head_of(&files[chosen]);
-                place::another_file(place, place::dated(&head))
-            } else if room {
-                self.lost(place)
-            } else {
-                unproven = true;
-                None
+            let mut sent = self.server().head_of(&files[chosen]);
+            // Or a clone sends the stream, and the looks are at the source.
+            let is_split = !self.is_steady && self.rng.chance(4);
+            sent.begun += u32::from(is_split);
+            let read = LogHead {
+                begun: place.begun.0,
+                server: place.begun.1,
+                ..sent.clone()
             };
+            let doubted = (place.file == begins && !read.is(&sent))
+                .then(|| lineage::Doubted::by_itself(read, &sent));
+            let needed = place.file != begins || doubted.is_some() || !self.is_past(place);
+            let mut why = self.lost(place).filter(|_| needed && room);
+            unproven = needed && !room || doubted.is_some();
+            if place.missed && why.take().is_some() {
+                (unproven, stays) = (true, false);
+            }
+            if let Some(doubted) = doubted.filter(|_| why.is_none())
+                && let Some(ended) = self.speaks_for_itself(&doubted, is_split)?
+            {
+                return Ok(ended);
+            }
             if let Some(why) = why {
                 let what = place::is_lost(place, why, None);
                 if self.has(place)
@@ -1661,9 +1678,9 @@ impl Simulation {
         until.take_if(|_| unproven);
         position.ahead = ahead;
         self.is_unproven = unproven;
-        self.stood = self.placed();
-        let stays = unproven && stays && !std::mem::replace(&mut self.lasts, unproven);
+        let stays = unproven && stays;
         position.unproven = position.gtid_set.clone().filter(|_| stays);
+        self.is_gone = unproven && !stays;
         if unproven {
             let read = files[chosen..].iter().flat_map(|file| &file.events);
             let read = read.map(|event| event.row).collect::<BTreeSet<_>>();
@@ -1711,10 +1728,47 @@ impl Simulation {
             }
             self.is_taken_for_what_it_was();
         }
+        if position.unproven.is_some() {
+            let mut place = stood.cloned();
+            crate::note_what_was_missed(&self.metadata, DATABASE, place.as_mut()).expect("kept");
+        }
+        self.stood = self.placed();
         if !self.is_unproven && refused.is_none() {
             self.excused.extend(self.untold(stood, region));
         }
         self.read(position, chosen, refused, until)
+    }
+
+    /// The stream begins in the file of the place, and that is another one there. The
+    /// look at the source took nothing of that back, or was not to be had.
+    fn speaks_for_itself(
+        &mut self,
+        doubted: &lineage::Doubted,
+        is_split: bool,
+    ) -> Result<Option<bool>, Ended> {
+        let applied = self.applied();
+        let name = SERVERS[self.led_to];
+        let mut server = self.server().clone();
+        let judged = guard::judged_by(&mut server, (&applied, None, None), Some(doubted), name);
+        let judged = self.runtime.block_on(judged);
+        if let Ok(guard::Judged::Another(why, for_good)) = judged {
+            self.tell(|| format!("the stream says against the place: {why}"));
+            guard::doubt_by_log(&self.metadata, DATABASE, Some(name), (why, for_good))
+                .expect("a doubt");
+            self.is_split = is_split;
+            let asked = self.asks(true);
+            self.is_split = false;
+            return asked.map(Some);
+        }
+        if !is_split {
+            return Ok(None);
+        }
+        // As before there was a place: what is purged tells nothing.
+        let purged = set(&self.server().purged);
+        if judged.is_ok() && !applied.minus(&purged).is_empty() {
+            self.fail("the rows of a clone are applied");
+        }
+        Err(Ended::Off)
     }
 
     /// The log changes after the stream was opened that goes by the names.
@@ -1807,7 +1861,11 @@ impl Simulation {
             floor: 0,
             carry: 0,
             stored_at_resume: 0,
-            place: self.metadata.log_place(DATABASE).expect("the place"),
+            place: self
+                .metadata
+                .log_place(DATABASE)
+                .expect("the place")
+                .filter(|_| !self.is_gone),
         };
         if let Some(row) = refused {
             return self.refuses((row, false), position, &mut durable, &files);
@@ -1967,6 +2025,10 @@ impl Simulation {
 
     /// A stream records the place in a file it has opened.
     fn note_the_place(&mut self, position: &StreamPosition, files: &[File]) {
+        if position.unproven.is_some() && position.unproven == position.gtid_set {
+            // It stays, and is in the file that it was in.
+            return;
+        }
         let Some(place) = self.placed() else { return };
         let mut heads = position.heads.iter();
         if !heads.any(|head| (&head.file, place::dated(head)) == (&place.file, Some(place.begun))) {
@@ -2048,7 +2110,13 @@ impl Simulation {
         let news = self.what_is_new();
         let ended = self.look();
         self.fuse = None;
-        if copies == self.copies && self.placed() != place {
+        let missed = |place: Option<LogPlace>| {
+            place.map(|place| LogPlace {
+                missed: false,
+                ..place
+            })
+        };
+        if copies == self.copies && missed(self.placed()) != missed(place.clone()) {
             // As an earlier release, that keeps no place. Whatever was before the
             // new one is no reason for a copy any more.
             self.excused.extend(std::mem::take(&mut self.skipped));
@@ -2106,7 +2174,6 @@ impl Simulation {
             }
             Ok(false) | Err(Ended::Off) => {}
             Err(Ended::Crash) => {
-                self.lasts = false;
                 let path = self.directory.path().join("meta.db");
                 self.metadata = MetaStore::open(&path).expect("metadata");
             }

@@ -2640,6 +2640,7 @@ mod tests {
             position: 900,
             begun: (50, 7),
             ahead: String::new(),
+            missed: false,
         });
         let mut replica = Reset {
             executed: format!("{A}:1-150"),

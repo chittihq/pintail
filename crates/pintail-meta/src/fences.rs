@@ -212,6 +212,10 @@ pub struct LogPlace {
     /// The transactions that are here and may be in a later file of this log,
     /// as they were read elsewhere. The others are in this one or before it.
     pub ahead: String,
+    /// A look at the log from here on was missed since this was recorded, and
+    /// nothing was applied. That the log does not have it any more is no reason for
+    /// a copy then.
+    pub missed: bool,
 }
 
 impl LogPlace {
@@ -226,18 +230,29 @@ impl LogPlace {
     pub fn encoded(&self) -> String {
         let ahead = self.ahead.split_whitespace().collect::<String>();
         format!(
-            "{} {} {} {} {ahead}- {}",
-            self.server, self.position, self.begun.0, self.begun.1, self.file,
+            "{} {} {} {} {ahead}{} {}",
+            self.server,
+            self.position,
+            self.begun.0,
+            self.begun.1,
+            if self.missed { '!' } else { '-' },
+            self.file,
         )
     }
 
     fn decoded(stored: &str) -> Option<Self> {
         let mut parts = stored.splitn(6, ' ');
+        let server = parts.next()?.to_owned();
+        let position = parts.next()?.parse().ok()?;
+        let begun = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+        let ahead = parts.next()?;
+        let missed = ahead.ends_with('!');
         Some(Self {
-            server: parts.next()?.to_owned(),
-            position: parts.next()?.parse().ok()?,
-            begun: (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?),
-            ahead: parts.next()?.strip_suffix('-')?.to_owned(),
+            server,
+            position,
+            begun,
+            ahead: ahead.strip_suffix(['-', '!'])?.to_owned(),
+            missed,
             file: parts.next().filter(|file| !file.is_empty())?.to_owned(),
         })
     }
@@ -1371,6 +1386,7 @@ mod tests {
                 position: 4,
                 begun: (1, 1),
                 ahead: String::new(),
+                missed: false,
             };
             metadata
                 .set_source_mark(SourceMark::Place, "db", Some(&place.encoded()))
@@ -1658,10 +1674,12 @@ mod tests {
             position: 900,
             begun: (70, 1),
             ahead: "a:1-9,b:3".to_owned(),
+            missed: false,
         };
         assert_eq!(LogPlace::decoded(&place.encoded()), Some(place.clone()));
         let nothing = LogPlace {
             ahead: String::new(),
+            missed: true,
             ..place
         };
         assert_eq!(LogPlace::decoded(&nothing.encoded()), Some(nothing));
