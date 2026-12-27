@@ -1011,7 +1011,7 @@ pub(crate) async fn ask(
     let polled = matches!(known.place, Place::Nowhere) && known.polled && named;
     if let Some(doubted) = known.doubt_of(said.name()) {
         let mut asked = Asked::new(connection, &said.server);
-        said.taken_back = Box::pin(takes_it_back(&mut asked, known, doubted)).await;
+        said.taken_back = Box::pin(takes_it_back(&mut asked, doubted)).await;
     }
     match &known.place {
         _ if polled || known.applied().is_some() => {
@@ -1755,18 +1755,11 @@ fn is_a_limit(error: &CdcError) -> bool {
 /// so where another server answered at the address for a while, by the same
 /// name, or where the doubt was a mistake.
 ///
-/// Or its history was put back since: no file was purged, and it was told of
-/// all that was read here.
-///
 /// A file that is gone takes nothing back, whatever counts as purged by now: a
-/// server that was reset purges as others do. Nor does a look that fails.
-pub(crate) async fn takes_it_back(
-    server: &mut impl Tells,
-    known: &Known,
-    doubted: &DoubtedServer,
-) -> bool {
-    let again = !doubted.for_good && is_as_it_was(server, &doubted.read).await;
-    again || matches!(has_it_put_back(server, known).await, Ok(true))
+/// server that was reset purges as others do, and one can be rebuilt from a
+/// backup of another that was. Nor does a look that fails.
+pub(crate) async fn takes_it_back(server: &mut impl Tells, doubted: &DoubtedServer) -> bool {
+    !doubted.for_good && is_as_it_was(server, &doubted.read).await
 }
 
 /// Whether the log has the places that were `read`.
@@ -1785,18 +1778,6 @@ async fn is_as_it_was(server: &mut impl Tells, read: &[PlaceRead]) -> bool {
         }
     }
     read.iter().any(|place| place.needed)
-}
-
-/// Whether the server says that it had all that was applied here before its
-/// log was begun. That is certain only while the first file is there.
-async fn has_it_put_back(server: &mut impl Tells, known: &Known) -> Result<bool, CdcError> {
-    let Some(applied) = known.applied() else {
-        return Ok(false);
-    };
-    // What it got from another server says nothing: that one can give its numbers
-    // out again as well.
-    let purged = server.purged().await?;
-    Ok(applied.minus(&purged).is_empty() && has_its_first_file(&server.files().await?))
 }
 
 /// Keeps the file `head` that a stream has opened and was `doubted` for, once
@@ -2656,13 +2637,13 @@ mod tests {
                 executed: executed.clone(),
                 received: received.to_owned(),
             };
-            let back = runtime.block_on(takes_it_back(&mut replica, &mirror, &doubted));
+            let back = runtime.block_on(takes_it_back(&mut replica, &doubted));
             assert!(!back, "{executed} {received}");
         }
     }
 
-    /// What takes a doubt back is that the places are there as they were, or
-    /// that the history was put back into a log that has all of its files.
+    /// What takes a doubt back is that the places are there as they were, and not
+    /// what the server counts as purged.
     #[test]
     #[allow(clippy::too_many_lines)] // a log, and what it is asked
     fn a_doubt_is_taken_back_by_the_log_alone() {
@@ -2708,14 +2689,6 @@ mod tests {
             .build()
             .expect("a runtime");
         let all = format!("{A}:1-100");
-        let by_name = known(Some(A), after(&all));
-        let by_offset = known(
-            Some("one:3306/7"),
-            Place::Log {
-                file: "bin.000007".to_owned(),
-                position: 500,
-            },
-        );
         let read = |file: &str, position, begun, needed| PlaceRead {
             file: file.to_owned(),
             position,
@@ -2734,11 +2707,10 @@ mod tests {
             purged: purged.to_owned(),
         };
         let undated = vec![read("bin.000007", 500, None, true)];
-        // What is known, what was read, whether for good, and the log.
-        for (case, known, read, for_good, mut log, expected) in [
+        // What was read, whether for good, and the log.
+        for (case, read, for_good, mut log, expected) in [
             (
                 "as it was",
-                &by_name,
                 &places,
                 false,
                 of(&[(6, 60, 900), (7, 70, 900)], ""),
@@ -2746,7 +2718,6 @@ mod tests {
             ),
             (
                 "the first purged",
-                &by_name,
                 &places,
                 false,
                 of(&[(7, 70, 900)], ""),
@@ -2754,7 +2725,6 @@ mod tests {
             ),
             (
                 "the last purged",
-                &by_name,
                 &places,
                 false,
                 of(&[(8, 80, 900)], &all),
@@ -2762,39 +2732,16 @@ mod tests {
             ),
             (
                 "begun again",
-                &by_name,
                 &places,
                 false,
                 of(&[(7, 71, 900)], ""),
                 false,
             ),
-            (
-                "shorter",
-                &by_name,
-                &places,
-                false,
-                of(&[(7, 70, 400)], ""),
-                false,
-            ),
-            (
-                "for good",
-                &by_name,
-                &places,
-                true,
-                of(&[(7, 70, 900)], ""),
-                false,
-            ),
-            (
-                "put back",
-                &by_name,
-                &places,
-                true,
-                of(&[(1, 90, 900)], &all),
-                true,
-            ),
+            ("shorter", &places, false, of(&[(7, 70, 400)], ""), false),
+            ("for good", &places, true, of(&[(7, 70, 900)], ""), false),
+            ("put back", &places, false, of(&[(1, 90, 900)], &all), false),
             (
                 "not put back",
-                &by_name,
                 &places,
                 false,
                 of(&[(1, 90, 900)], ""),
@@ -2802,23 +2749,14 @@ mod tests {
             ),
             (
                 "put back or not",
-                &by_name,
                 &places,
                 false,
                 of(&[(2, 90, 900)], &all),
                 false,
             ),
-            (
-                "by offset",
-                &by_offset,
-                &places,
-                false,
-                of(&[(7, 70, 900)], ""),
-                true,
-            ),
+            ("by offset", &places, false, of(&[(7, 70, 900)], ""), true),
             (
                 "by offset, purged",
-                &by_offset,
                 &places,
                 false,
                 of(&[(9, 90, 900)], ""),
@@ -2826,7 +2764,6 @@ mod tests {
             ),
             (
                 "by offset, undated",
-                &by_offset,
                 &undated,
                 false,
                 of(&[(7, 70, 900)], ""),
@@ -2841,7 +2778,7 @@ mod tests {
                 since: String::new(),
                 read: read.clone(),
             };
-            let taken_back = runtime.block_on(takes_it_back(&mut log, known, &doubted));
+            let taken_back = runtime.block_on(takes_it_back(&mut log, &doubted));
             assert_eq!(taken_back, expected, "{case}");
         }
     }

@@ -1056,10 +1056,10 @@ stays readable as a list of things to fix.
   ends that.
 - Once the log of a source has raised that question, it stays open until a
   forced snapshot that names the source answers it, or until the log takes it
-  back. The log does so when the places that were read in it are there and their
-  files began when they did, or when its history was put back into a log that
-  still has its first file: as purged, for what the server got from another one
-  can have been numbered again there. A log that has purged those files cannot take it back
+  back. The log does so only when the places that were read in it are there and
+  their files began when they did. A server that was started over and told of its
+  history again does not say so, as one that was rebuilt from another history can
+  say the same. A log that has purged those files cannot take it back
   any more, also where the question was a mistake. That holds for a source that
   is read by GTIDs and for one that is read by file and offset, and whichever
   server answers in between. A file that is not dated, or that the mirror had

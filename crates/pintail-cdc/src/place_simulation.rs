@@ -1055,7 +1055,7 @@ impl Simulation {
             return Ok(false);
         };
         let mut server = self.servers[id].clone();
-        let taken_back = guard::takes_it_back(&mut server, &known, doubted);
+        let taken_back = guard::takes_it_back(&mut server, doubted);
         let taken_back = self.runtime.block_on(taken_back);
         self.tick()?;
         self.tell(|| format!("was asked about, and that is taken back: {taken_back}"));
