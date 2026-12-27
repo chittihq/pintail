@@ -1621,10 +1621,7 @@ pub(crate) async fn judged_by(
         // A server that was restored and made a replica writes what it gets from
         // there to a new log, and that is the history it had.
         let received = server.received().await?;
-        // It gives out its own numbers alone. What others numbered it can have
-        // from any of them, also from one that it does not follow any more.
-        let numbered = read.numbered_by(name, true);
-        let again = has_given_out_again(&numbered, &executed, &purged.and(&received));
+        let again = has_given_out_again(&read, &executed, &purged.and(&received));
         let Some(why) = &certain else {
             // A purge takes the files away a moment before it counts what was in
             // them.
@@ -1747,11 +1744,7 @@ pub(crate) async fn takes_it_back(
     doubted: &DoubtedServer,
 ) -> bool {
     let again = !doubted.for_good && is_as_it_was(server, &doubted.read).await;
-    again
-        || matches!(
-            has_it_put_back(server, known, &doubted.server).await,
-            Ok(true)
-        )
+    again || matches!(has_it_put_back(server, known).await, Ok(true))
 }
 
 /// Whether the log has the places that were `read`.
@@ -1772,17 +1765,12 @@ async fn is_as_it_was(server: &mut impl Tells, read: &[PlaceRead]) -> bool {
     read.iter().any(|place| place.needed)
 }
 
-/// Whether the server says that it had all of its own that was applied here
-/// before its log was begun. That is certain only while the first file is there.
-async fn has_it_put_back(
-    server: &mut impl Tells,
-    known: &Known,
-    name: &str,
-) -> Result<bool, CdcError> {
+/// Whether the server says that it had all that was applied here before its
+/// log was begun. That is certain only while the first file is there.
+async fn has_it_put_back(server: &mut impl Tells, known: &Known) -> Result<bool, CdcError> {
     let Some(applied) = known.applied() else {
         return Ok(false);
     };
-    let applied = applied.numbered_by(name, true);
     let purged = server.purged().await?.and(&server.received().await?);
     Ok(applied.minus(&purged).is_empty() && has_its_first_file(&server.files().await?))
 }
@@ -2565,6 +2553,80 @@ mod tests {
                 let doubted = mirror.doubted_as(&wait).expect("a doubt");
                 assert_eq!(doubted.read[0].position, 500);
             }
+        }
+    }
+
+    /// A replica has numbered nothing itself. It is reset, and gets from its
+    /// source, which was reset as well, other transactions of the same numbers.
+    #[test]
+    fn a_reset_replica_is_asked_about_and_takes_nothing_back() {
+        struct Reset {
+            executed: String,
+        }
+        #[allow(clippy::unused_async_trait_impl)] // it answers at once
+        impl Tells for Reset {
+            async fn opens(&mut self, file: &str, _: u64) -> Result<Opened, CdcError> {
+                let there = file == "bin.000001";
+                let gone = "Could not find first log file name in the index";
+                Ok(Opened {
+                    head: there.then(|| LogHead {
+                        file: file.to_owned(),
+                        begun: 90,
+                        server: 7,
+                        sent_by: None,
+                    }),
+                    refused: (!there).then(|| gone.to_owned()),
+                })
+            }
+            async fn files(&mut self) -> Result<Vec<(String, u64)>, CdcError> {
+                Ok(vec![("bin.000001".to_owned(), 900)])
+            }
+            async fn purged(&mut self) -> Result<MysqlGtidSet, CdcError> {
+                Ok(MysqlGtidSet::default())
+            }
+            async fn executed(&mut self) -> Result<MysqlGtidSet, CdcError> {
+                MysqlGtidSet::parse(&self.executed)
+            }
+            async fn received(&mut self) -> Result<MysqlGtidSet, CdcError> {
+                Ok(MysqlGtidSet::default())
+            }
+            async fn pause(&mut self) {}
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let mut mirror = known(Some(B), after(&format!("{A}:1-100")));
+        mirror.recorded = Some(LogPlace {
+            server: B.to_owned(),
+            file: "bin.000005".to_owned(),
+            position: 900,
+            begun: (50, 7),
+            whole: true,
+            ahead: String::new(),
+        });
+        let mut replica = Reset {
+            executed: format!("{A}:1-150"),
+        };
+        let another = runtime.block_on(another_history(&mut replica, &mirror, B));
+        let (why, for_good) = another.expect("asked").expect("another history");
+        let doubted = DoubtedServer {
+            server: B.to_owned(),
+            why,
+            another: false,
+            for_good,
+            since: Utc::now().to_rfc3339(),
+            read: vec![PlaceRead {
+                file: "bin.000005".to_owned(),
+                position: 900,
+                begun: Some((50, 7)),
+                needed: true,
+            }],
+        };
+        // Nor when it was reset a moment ago, and has got nothing yet.
+        for executed in [format!("{A}:1-150"), String::new()] {
+            let mut replica = Reset { executed };
+            let back = runtime.block_on(takes_it_back(&mut replica, &mirror, &doubted));
+            assert!(!back, "{}", replica.executed);
         }
     }
 
