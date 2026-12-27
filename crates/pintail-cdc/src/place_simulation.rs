@@ -489,6 +489,8 @@ struct Simulation {
     repaired: u32,
     /// What the server had written without a name when it was seen, or while it was.
     promised: BTreeSet<u32>,
+    /// What it had when the mirror had caught up last, and stood behind that.
+    passed: BTreeSet<u32>,
     is_seen: bool,
     /// Nothing but writes, modes, files and purges, of one server.
     is_plain: bool,
@@ -574,6 +576,7 @@ impl Simulation {
             whole: [0; 3],
             repaired: 0,
             promised: BTreeSet::new(),
+            passed: BTreeSet::new(),
             is_seen: false,
             is_plain: true,
             deferred: false,
@@ -1187,7 +1190,8 @@ impl Simulation {
         self.seen[id] = self.now;
         let server = &self.servers[id];
         self.is_seen = server.mode != ON;
-        self.promised.extend(&server.nameless);
+        self.promised
+            .extend(server.nameless.difference(&self.passed));
     }
 
     fn owe(&mut self) -> Result<(), Ended> {
@@ -1585,7 +1589,7 @@ impl Simulation {
     /// One look of both. Whether this mirror has caught up.
     fn ends_well(&mut self) -> bool {
         let server = self.server().clone();
-        let kept = self.kept();
+        let (kept, repaired) = (self.kept(), self.repaired);
         self.has_changed = false;
         self.copied.clear();
         self.asked = None;
@@ -1599,7 +1603,8 @@ impl Simulation {
         let ended = self.look();
         self.ends(matches!(ended, Err(Ended::Crash)));
         let by_the_first_file = self.asked == Some(false) && self.opened == 0;
-        if by_the_first_file && self.copied.is_empty() && self.kept() != kept {
+        let is_all = self.copied.is_empty() && self.repaired == repaired;
+        if by_the_first_file && is_all && self.kept() != kept {
             self.fail("something is kept of a server that is asked about");
         }
         let is_whole = self.unfinished().is_empty();
@@ -1673,8 +1678,8 @@ impl Simulation {
     fn compares(&mut self, server: &Server, caught_up: bool) {
         let stood = self.before.clone();
         let old = self.before.looks(server, self.is_split, None);
-        if self.asked.is_some() {
-            // Nothing goes on until somebody has answered.
+        if self.asked == Some(true) {
+            // It has not copied, and the other one waits for that.
             self.before = stood;
         }
         self.tell(|| {
@@ -1720,6 +1725,7 @@ impl Simulation {
             self.fail("what the server was seen to write without a GTID is missing");
         }
         self.promised.clear();
+        self.passed.clone_from(&self.servers[self.led_to].nameless);
     }
 
     /// The last transaction is in the log, and its commit has yet to end.
