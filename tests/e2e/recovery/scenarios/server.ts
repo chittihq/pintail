@@ -251,6 +251,39 @@ const atRest = (ctx: Context, how: 'followed' | 'stopped' | 'earlier') => alone(
   ctx.check('server:a-source-at-rest-is-exact', !wrong.length, wrong.join(' || '))
   await subject.prove()
 })
+/**
+ * A running mirror opens the log anew in every cycle. A source that begins a
+ * new file between two of them, and drops the one the mirror stands in, has
+ * taken nothing from it: all of that file was read. Only a transaction in it
+ * that was not read costs a copy, and then it has to.
+ */
+const purgedBetweenCycles = (ctx: Context, how: 'at-rest' | 'written-after' | 'unread') => alone(ctx, async (subject, source) => {
+  const rounds = [2, 3, 4], wrong: string[] = []
+  const copied = await copies(subject)
+  for (const n of rounds) {
+    let open = () => {}
+    subject.proxy.streamGate = new Promise<void>(resolve => { open = resolve })
+    const held = subject.proxy.heldStreams
+    try {
+      await until('a stream was asked for', async () => subject.proxy.heldStreams > held, 60_000)
+      if (how === 'unread') await subject.sql(round(n))
+      await statement(source, 'FLUSH BINARY LOGS')
+      await purgeAll(source)
+      if (how === 'written-after') await subject.sql(round(n))
+    } finally {
+      subject.proxy.streamGate = undefined
+      open()
+    }
+    wrong.push(...await exact(subject, `purged-${n}`, 90_000))
+    // A row that arrives by the stream after it: whatever the purge led to is over.
+    await subject.sql(`INSERT INTO a_side VALUES(${7500 + n},${n},'later')`)
+    wrong.push(...await exact(subject, `later-${n}`, 90_000))
+  }
+  const taken = await copied()
+  ctx.check('server:a-purge-between-cycles-costs-what-it-must', taken.length === (how === 'unread' ? rounds.length : 0), `${taken.length} copies in ${rounds.length} rounds: ${taken.join(', ')}`)
+  ctx.check('server:a-purge-between-cycles-is-exact', !wrong.length, wrong.join(' || '))
+  await subject.prove()
+})
 /** Everything as usual under both releases and between them, and not one copy. */
 const ordinaryUpgrade = (ctx: Context) => alone(ctx, async (subject, source) => {
   const copied = await copies(subject)
@@ -2078,6 +2111,9 @@ export const serverScenarios: Scenario[] = [
   { slug: 'renumbered-binlogs-quiet-table', area: 'operator', long: true, promise: 'crates/pintail-cdc/src/fence.rs: a fence goes once the checkpoint has passed it', run: quietAcrossAFailover },
   { slug: 'server-nameless-after-a-switch', area: 'operator', long: true, promise, run: namelessAfterASwitch },
   { slug: 'server-at-rest-followed', area: 'operator', promise, run: ctx => atRest(ctx, 'followed') },
+  { slug: 'server-purged-between-cycles', area: 'operator', promise, run: ctx => purgedBetweenCycles(ctx, 'at-rest') },
+  { slug: 'server-purged-between-cycles-written', area: 'operator', promise, run: ctx => purgedBetweenCycles(ctx, 'written-after') },
+  { slug: 'server-purged-between-cycles-unread', area: 'operator', promise, run: ctx => purgedBetweenCycles(ctx, 'unread') },
   { slug: 'server-at-rest-stopped', area: 'operator', long: true, promise, run: ctx => atRest(ctx, 'stopped') },
   { slug: 'server-replica-lost-writes', area: 'operator', long: true, promise, run: lost },
   { slug: 'server-tables-back-after-another', area: 'operator', promise, run: ctx => backAgain(ctx, 'server') },
