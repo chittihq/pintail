@@ -3953,7 +3953,9 @@ function relayPintail(stream: ReadableStream<Uint8Array>, sink: NodeJS.WriteStre
 
 /// Asks for calls by either side and requires that a segment was read by the
 /// rows both columns' indexes name. The corpus only compares answers, which
-/// reading the whole table gives as well.
+/// reading the whole table gives as well. Lines of the query before can still
+/// come in, and segments of different tables have the same file names, so only
+/// what follows the scan of the table of calls counts.
 async function verifyCallsReadByIndex(phase: string) {
   if (!['snapshot', 'crud', 'ddl', 'restart'].includes(phase)) return
   for (const name of ['two contacts', 'lists on both sides']) {
@@ -3962,7 +3964,10 @@ async function verifyCallsReadByIndex(phase: string) {
     await pintailQuery(query.sql, undefined, query.values)
     const byBoth = () => {
       const columns = new Map<string, Set<string>>()
+      let table = ''
       for (const line of indexLines.slice(start)) {
+        table = line.match(/side index scan table=(\S+) /)?.[1] ?? table
+        if (table !== 'phone_calls') continue
         const used = line.match(/side index used file=(\S+) column=(\d+) /)
         if (used) columns.set(used[1]!, (columns.get(used[1]!) ?? new Set()).add(used[2]!))
       }
