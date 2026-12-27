@@ -859,7 +859,8 @@ stays readable as a list of things to fix.
   every write at the source waits until the source ends the session, after its
   `wait_timeout`, which is eight hours by default. `KILL` of that session at the
   source ends the wait at once.
-- A table without a key whose engine has no snapshots, such as `MyISAM`, holds a
+- A table without a key whose engine has no transactions (`MyISAM`, `Aria`,
+  `MEMORY`, `ARCHIVE`, `CSV`) holds a
   row twice if the row was inserted between the release of that lock and the
   moment the copy read the table. Nothing shows it. A resync of the table while
   nobody writes to it corrects it.
