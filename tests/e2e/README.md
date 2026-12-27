@@ -98,7 +98,7 @@ container, schemas and local data directories are removed at teardown.
 ## Upgrade gate
 
 `bun run upgrade.ts` opens data directories written by released images
-(`0.1.7` and `0.1.8-rc4` by default) with an image built from the working
+(`0.1.7`, `0.1.8-rc4`, `0.1.8` and `0.1.9` by default) with an image built from the working
 tree, through the shipped `docker-compose.yml`. Each origin is stopped
 cleanly and killed; the source changes while it is down. It checks logins,
 keys, settings and old configuration, that replication resumes without a

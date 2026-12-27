@@ -135,8 +135,6 @@ its `gtid_mode` was changed.
   nothing, as in MySQL. It sorted by a select item of that name, so that `LIMIT`
   took another row, or was refused with error 1054. An alias beside a subquery
   in a key, `ORDER BY k * (SELECT ...)`, is read as the alias. It was refused.
-- `ORDER BY` a column of a `LATERAL` set operation that selects an outer `ENUM`
-  sorts by its text, as in MySQL. It sorted by the place in the declaration.
 - Long and deep statements no longer end the server: a few hundred conditions
   chained by `OR`, rows of `VALUES` or branches of `UNION ALL` without
   `RUST_MIN_STACK`, very many conditions in a correlated `IN` or `EXISTS`, and
@@ -203,8 +201,9 @@ its `gtid_mode` was changed.
 ### Performance
 
 - The memory of a statement no longer doubles with every step of a chain of
-  common table expressions or of derived tables inside each other. 18 steps
-  ended a server with 4 GB.
+  common table expressions or of derived tables that each read the one before
+  once. 18 steps ended a server with 4 GB. Where each step joins the one before
+  with itself it still doubles, and the statement is refused at its limit.
 - A correlated subquery that puts a column of the outer query beside an
   aggregate (`(SELECT COUNT(*) * o.rate FROM t WHERE t.k = o.id)`) is answered
   for all outer rows at once.

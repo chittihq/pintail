@@ -35,9 +35,8 @@ stays readable as a list of things to fix.
 - A table expression is planned again for every reader, and an operand for
   every comparison made of it, so a statement that nests them can need more
   memory to be planned than its limit allows. It is then refused with error
-  1105, where MySQL answers: with a join of the step before with itself in
-  each step, at about 15 steps under the default 512 MB. A chain of 61 tables
-  joined by `RIGHT JOIN` is refused under that limit, too.
+  1105: with a join of the step before with itself in each step, from about 16
+  steps under the default 512 MB.
 - The memory limit of a statement holds for its text, its plan, its operators
   and its rows, each by itself, so a statement can make the server hold several
   times the limit. A server with 4 GB has no room left when 16 or more clients

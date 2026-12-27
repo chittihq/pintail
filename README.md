@@ -48,7 +48,7 @@ including the queries where ClickHouse still wins.
 
 ## MySQL compatibility
 
-![oracle](https://img.shields.io/badge/oracle-4%2C419%20of%204%2C419%20byte--exact-2ea44f) ![upstream suite](https://img.shields.io/badge/upstream%20suite-633%20files%20replayed-2ea44f) ![replication e2e](https://img.shields.io/badge/replication%20e2e-7%2C830%20checks-2ea44f) ![MySQL](https://img.shields.io/badge/MySQL-8.4%20and%208.0-0969da) ![crash recovery](https://img.shields.io/badge/crash%20recovery-38%20scenarios-2ea44f) ![generated SQL](https://img.shields.io/badge/generated%20SQL-100k%2B-6e7781)
+![oracle](https://img.shields.io/badge/oracle-4%2C509%20of%204%2C509%20byte--exact-2ea44f) ![upstream suite](https://img.shields.io/badge/upstream%20suite-633%20files%20replayed-2ea44f) ![replication e2e](https://img.shields.io/badge/replication%20e2e-7%2C830%20checks-2ea44f) ![MySQL](https://img.shields.io/badge/MySQL-8.4%20and%208.0-0969da) ![crash recovery](https://img.shields.io/badge/crash%20recovery-38%20scenarios-2ea44f) ![generated SQL](https://img.shields.io/badge/generated%20SQL-100k%2B-6e7781)
 
 Pintail answers queries meant for MySQL, so an answer that differs from
 MySQL's is a bug. Every change to `dev` passes these gates against real
