@@ -5686,6 +5686,96 @@ fn balanced(sources: &[&MysqlContainer]) -> Pool {
     super::source_pool(Opts::from_url(&dsn).expect("DSN"))
 }
 
+impl Mirror {
+    /// A proxy that parts the statements: the first dump goes to a server of
+    /// another number, and everything else to the source.
+    fn parted(&self) -> Pool {
+        let host = self.mysql.host.trim_matches(['[', ']']).to_owned();
+        let (port, name) = (self.mysql.port, self.mysql.name.clone());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("an address");
+        let here = listener.local_addr().expect("a port").port();
+        let numbered = move |number: u32| {
+            let done = std::process::Command::new("docker")
+                .args(["exec", &name, "mysql", "-uroot", "-ppintail-root", "-e"])
+                .arg(format!("SET GLOBAL server_id = {number}"))
+                .status()
+                .expect("docker");
+            assert!(done.success());
+        };
+        let back = numbered.clone();
+        let parted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = std::sync::Arc::new(std::sync::Mutex::new(Some(numbered)));
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { return };
+                // Whoever connects next has the first event of that dump.
+                if parted.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    back(311);
+                }
+                let server = std::net::TcpStream::connect((host.as_str(), port)).expect("source");
+                let (mut back, mut to) = (
+                    server.try_clone().expect("a way"),
+                    client.try_clone().expect("a way"),
+                );
+                std::thread::spawn(move || {
+                    let _ended = std::io::copy(&mut back, &mut to);
+                    let _closed = to.shutdown(std::net::Shutdown::Both);
+                });
+                let (mut from, mut to, other) = (client, server, other.clone());
+                let is_parted = parted.clone();
+                std::thread::spawn(move || {
+                    use std::io::{Read as _, Write as _};
+                    const DUMP_BY_NAMES: u8 = 0x1e;
+                    let mut buffer = vec![0_u8; 64 * 1024];
+                    while let Ok(read @ 1..) = from.read(&mut buffer) {
+                        let is_dump = buffer[..read].get(4) == Some(&DUMP_BY_NAMES);
+                        let numbered = is_dump.then(|| other.lock().expect("once").take());
+                        let numbered = numbered.flatten();
+                        if let Some(numbered) = &numbered {
+                            numbered(999);
+                            is_parted.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if to.write_all(&buffer[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    let _closed = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        let dsn = format!("mysql://pintail:pintail@127.0.0.1:{here}/app");
+        super::source_pool(Opts::from_url(&dsn).expect("DSN"))
+    }
+}
+
+/// Another server sends the log than the one that was asked, and begins in a
+/// later file. That says nothing of the files of the one that was.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn the_file_another_server_begins_in_is_not_used() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("SET GLOBAL server_id = 311;");
+    mirror.write(1..4);
+    mirror.cycle().await;
+    mirror.source("FLUSH BINARY LOGS;");
+    mirror.write(4..6);
+    let here = mirror.pool.clone();
+    mirror.pool = mirror.parted();
+    let looked = mirror
+        .try_cycle_with(true)
+        .await
+        .map(|result| result.recopied);
+    assert!(
+        matches!(looked, Err(CdcError::SplitSource { sends: 999, .. })),
+        "{looked:?}"
+    );
+    assert_eq!(mirror.mirrored("line").len(), 3);
+    mirror.pool = here;
+    mirror.source("SET GLOBAL server_id = 311;");
+    assert_eq!(mirror.looks().await, (false, false));
+    mirror.assert_exact("line");
+}
+
 /// The log was started over within the second, and a balancer leads the question
 /// for its end to another server, that has everything as well. What was written
 /// before the place arrives with the first look all the same.

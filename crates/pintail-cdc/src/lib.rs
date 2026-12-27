@@ -5797,9 +5797,17 @@ struct Until {
 
 impl Begun {
     /// The file the stream begins in, by its first event. `None` where it
-    /// fails before it says so.
-    async fn begins_in(&mut self) -> Result<Option<String>, CdcError> {
+    /// fails before it says so, and an error where another server sends it than
+    /// `answers`: its files say nothing of the log of that one.
+    async fn begins_in(&mut self, answers: Option<u32>) -> Result<Option<String>, CdcError> {
         let first = self.stream.next().await;
+        if let Some(Ok(event)) = &first
+            && event.header().event_type_raw() == ROTATE_EVENT
+            && let sends = event.header().server_id()
+            && let Some(answers) = answers.filter(|answers| *answers != sends)
+        {
+            return Err(CdcError::SplitSource { answers, sends });
+        }
         let begins = match &first {
             Some(Ok(event)) => place::begins_in(event)?,
             _ => None,
@@ -5986,7 +5994,7 @@ async fn open_by_name(
     let lost = |place: &LogPlace, why, goes_on_in: Option<&str>| CdcError::NeedsResync {
         reason: place::is_lost(place, why, goes_on_in),
     };
-    let mut begins = begun.begins_in().await?;
+    let mut begins = begun.begins_in(said.server.id).await?;
     if let (Some(place), Some(first)) = (stand.place(), begins.clone()) {
         // Its own file is read from its beginning, and says when that was.
         let refused = if place.file == first {
@@ -6006,7 +6014,7 @@ async fn open_by_name(
                 let connection = pintail_probe::connect(source.again().pool()).await?;
                 begun.stream = dump(connection, position.request(server_id, blocking)?).await?;
                 begun.first.clear();
-                begins = begun.begins_in().await?;
+                begins = begun.begins_in(said.server.id).await?;
                 if begins.as_ref() == Some(&place.file)
                     && begun.lost(place, said.server.id).await?.is_some()
                 {
