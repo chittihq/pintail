@@ -295,6 +295,9 @@ struct Seen {
     cut_short: [BTreeSet<usize>; 2],
     /// It was seen so again since it was itself one of them.
     again: bool,
+    /// A table by itself came from it since. It stays known then once its log was
+    /// read: the next copy of that table can take away what it brought.
+    in_part: bool,
 }
 
 /// A copy of everything: from which server, whether it was made for nothing but
@@ -1293,6 +1296,7 @@ impl Simulation {
             return;
         };
         for (of, seen) in &mut self.seen {
+            seen.in_part = false;
             if *of == id {
                 seen.copied = [BTreeSet::from([id]), BTreeSet::from([id])];
                 seen.cut_short = Default::default();
@@ -1381,6 +1385,9 @@ impl Simulation {
         self.has_copied(table, &visible);
         if self.server().mode != ON {
             self.sees(id);
+        }
+        if let Some(seen) = self.seen.get_mut(&id) {
+            seen.in_part = true;
         }
         if self.unfinished().is_empty() {
             self.to_come.clear();
@@ -1917,7 +1924,7 @@ impl Simulation {
         let Some(seen) = self.seen.get_mut(&id) else {
             return;
         };
-        if seen.copied.iter().any(|from| from.contains(&id)) {
+        if std::mem::take(&mut seen.in_part) || seen.copied.iter().any(|from| from.contains(&id)) {
             // By a copy, which another one can take away.
             seen.copied = [BTreeSet::from([id]), BTreeSet::from([id])];
             seen.again = false;
