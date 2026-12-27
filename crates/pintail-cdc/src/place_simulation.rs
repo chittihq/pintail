@@ -996,7 +996,12 @@ impl Simulation {
         self.excused.extend(read.map(|(_, row)| *row));
         self.excused.extend(&server.outlived);
         self.taken = server.history;
-        self.read_of[server.id] = None;
+        // One that was made from it has the same.
+        for of in &self.servers {
+            if of.history == server.history {
+                self.read_of[of.id] = None;
+            }
+        }
         self.unseen += 1;
         self.tell(|| "its other history is not seen".to_owned());
     }
