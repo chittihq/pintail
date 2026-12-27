@@ -5844,6 +5844,94 @@ impl Mirror {
         super::source_pool(Opts::from_url(&dsn).expect("DSN"))
     }
 
+    /// A proxy that leads statements to the source, and the first stream by GTIDs
+    /// to `other`: what is said on a connection is said to both, by an account
+    /// that has no password on either.
+    fn crossed(&self, other: &MysqlContainer) -> Pool {
+        use std::{
+            io::{Read as _, Write as _},
+            net::{Shutdown, TcpListener, TcpStream},
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+        const DUMP_BY_NAMES: u8 = 0x1e;
+        /// Hands on what `from` says for as long as it is the one that `answers`.
+        fn answer(mut from: TcpStream, mut to: TcpStream, crossed: Arc<AtomicBool>, answers: bool) {
+            std::thread::spawn(move || {
+                let mut buffer = vec![0_u8; 64 * 1024];
+                while let Ok(read @ 1..) = from.read(&mut buffer) {
+                    if crossed.load(Ordering::SeqCst) == answers
+                        && to.write_all(&buffer[..read]).is_err()
+                    {
+                        break;
+                    }
+                }
+                if crossed.load(Ordering::SeqCst) == answers {
+                    let _closed = to.shutdown(Shutdown::Both);
+                }
+            });
+        }
+        for server in [&self.mysql, other] {
+            server
+                .query_batch(
+                    "SET sql_log_bin = 0; CREATE USER 'plain'@'%'; \
+                     GRANT ALL PRIVILEGES ON *.* TO 'plain'@'%';",
+                )
+                .expect("an account");
+        }
+        let at = |server: &MysqlContainer| {
+            let host = server.host.trim_matches(['[', ']']).to_owned();
+            (host, server.port)
+        };
+        let (source, other) = (at(&self.mysql), at(other));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("an address");
+        let here = listener.local_addr().expect("a port").port();
+        let first = Arc::new(AtomicBool::new(true));
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(mut client) = client else { return };
+                let connect = |to: &(String, u16)| TcpStream::connect((to.0.as_str(), to.1));
+                let mut source = connect(&source).expect("the source");
+                let mut other = connect(&other).expect("the other one");
+                let crossed = Arc::new(AtomicBool::new(false));
+                for (server, answers) in [(&source, false), (&other, true)] {
+                    let server = server.try_clone().expect("a way");
+                    let client = client.try_clone().expect("a way");
+                    answer(server, client, crossed.clone(), answers);
+                }
+                let first = first.clone();
+                std::thread::spawn(move || {
+                    let mut buffer = vec![0_u8; 64 * 1024];
+                    while let Ok(read @ 1..) = client.read(&mut buffer) {
+                        let said = &buffer[..read];
+                        if said.get(4) == Some(&DUMP_BY_NAMES)
+                            && first.swap(false, Ordering::SeqCst)
+                        {
+                            // What it has answered so far is thrown away.
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            crossed.store(true, Ordering::SeqCst);
+                            let _closed = source.shutdown(Shutdown::Both);
+                        }
+                        let is_crossed = crossed.load(Ordering::SeqCst);
+                        let to_the_source = is_crossed || source.write_all(said).is_ok();
+                        let is_dump = matches!(said.get(4), Some(&DUMP_BY_NAMES | &0x12));
+                        // Any other stream is the source's alone.
+                        let to_the_other = !is_crossed && is_dump || other.write_all(said).is_ok();
+                        if !(to_the_source && to_the_other) {
+                            break;
+                        }
+                    }
+                    let _closed = source.shutdown(Shutdown::Both);
+                    let _closed = other.shutdown(Shutdown::Both);
+                });
+            }
+        });
+        let dsn = format!("mysql://plain@127.0.0.1:{here}/app");
+        super::source_pool(Opts::from_url(&dsn).expect("DSN"))
+    }
+
     /// `(copied, waits)` after a cycle as the supervisor runs it.
     async fn follows(&self) -> Result<(bool, bool), CdcError> {
         let (report, targets) = self.open();
@@ -5950,6 +6038,50 @@ async fn a_log_that_is_started_over_between_two_streams_is_read_in_its_order() {
     }
     println!("{looked:?}");
     assert_eq!(looked.last(), Some(&Ok((false, false))), "{looked:?}");
+    mirror.assert_exact("line");
+}
+
+/// The stream by GTIDs comes from another server than the one that was asked, which
+/// has the same number, lacks what is missing here, and begins in a later file. The
+/// log of the source was started over within the second. What is applied is applied
+/// in the order of the source all the same.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn two_servers_of_one_number_bring_nothing_in_another_order() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY, v INT);").await;
+    let other = second_server(&mirror, "(1)");
+    mirror.source("INSERT INTO line VALUES (1, 0), (2, 0);");
+    mirror.starts_its_log_over();
+    mirror.copy_everything_again().await;
+    let two = |one: u32, other: u32| {
+        mirror.source(&format!("UPDATE line SET v = {one} WHERE id = 1;"));
+        mirror.source(&format!("UPDATE line SET v = {other} WHERE id = 2;"));
+    };
+    two(5, 5);
+    mirror.cycle().await;
+    let applied = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\n', '');");
+    let number = mirror.source("SELECT @@GLOBAL.server_id;");
+    other
+        .query_batch(&format!(
+            "SET GLOBAL server_id = {}; RESET BINARY LOGS AND GTIDS TO 8; \
+             SET GLOBAL gtid_purged = '{}';",
+            number.trim(),
+            applied.trim()
+        ))
+        .expect("it has what the mirror has");
+    mirror.starts_its_log_over();
+    two(1, 7);
+    mirror.source("UPDATE line SET v = 2 WHERE id = 1;");
+    mirror.takes_the_file_for_its_own();
+    let here = mirror.pool.clone();
+    mirror.pool = mirror.crossed(&other);
+    let crossed = mirror.follows().await.map_err(|error| error.to_string());
+    println!("crossed: {crossed:?}, {:?}", mirror.mirrored("line"));
+    // Nothing of the source has come, as the other server has nothing of it.
+    assert_eq!(crossed, Ok((false, false)));
+    assert_eq!(mirror.mirrored("line"), ["1\t5", "2\t5"]);
+    mirror.pool = here;
+    assert_eq!(mirror.follows().await.expect("a look"), (false, false));
     mirror.assert_exact("line");
 }
 
