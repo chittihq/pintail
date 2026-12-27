@@ -364,7 +364,7 @@ pub(crate) struct Said {
     /// Why its log says that it has another history than was read here, where
     /// somebody wants to act on the tables by what it says, and whether that is
     /// for good.
-    another: Option<(String, bool)>,
+    another: Option<String>,
     /// Its log takes back what it was doubted for: see [`takes_it_back`].
     taken_back: bool,
     /// What it says of a log of another server's that it applies.
@@ -599,8 +599,8 @@ fn judge(known: &Known, said: &Said, purpose: Purpose, now: DateTime<Utc>) -> An
     if purpose == Purpose::Tables && said.tables == Some(0) && known.has_tables {
         return stands(Doubt::NoTables);
     }
-    if let Some((why, for_good)) = &said.another {
-        return from_the_log(Doubt::StartedOver(why.clone()), *for_good);
+    if let Some(why) = &said.another {
+        return from_the_log(Doubt::StartedOver(why.clone()), false);
     }
     if let Some(mode) = &said.mode {
         let (known_wait, server) = (known.wait.as_ref(), said.name());
@@ -1055,7 +1055,7 @@ pub(crate) async fn ask(
                 let mut asked = Asked::new(connection, &said.server);
                 let goes_on = known.doubt_of(said.name()).is_none() || said.taken_back;
                 if purpose == Purpose::Tables && goes_on && known.lacks(&said).is_empty() {
-                    said.another = Box::pin(another_history(&mut asked, known, name)).await?;
+                    said.another = Box::pin(another_history(&mut asked, known, name)).await;
                 }
             }
         }
@@ -1348,7 +1348,7 @@ pub(crate) fn doubt_by_log(
     metadata: &MetaStore,
     database_id: &str,
     server: Option<&str>,
-    (why, for_good): (String, bool),
+    why: String,
 ) -> Result<(), CdcError> {
     metadata.in_one_step(|| {
         let known = Known::of(metadata, database_id)?;
@@ -1362,7 +1362,6 @@ pub(crate) fn doubt_by_log(
             Utc::now(),
         );
         wait.by_log = true;
-        wait.for_good = for_good;
         stand_before(metadata, database_id, &known, &wait)
     })
 }
@@ -1388,22 +1387,6 @@ pub(crate) fn has_given_out_again(
     !here.minus(elsewhere).is_empty()
 }
 
-/// What the log of a server says of where this mirror stands in it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Shows {
-    /// Nothing against it, as far as it can be read.
-    Nothing,
-    /// It is another log than was read, for this reason.
-    Another(String),
-    /// The same, though its file began when the one did that was read.
-    Shorter(String),
-    /// The file is not there, and later ones are, as after a purge.
-    Gone,
-    /// It was not looked at: the account may not, or the server itself cannot
-    /// open it.
-    Unseen,
-}
-
 /// What a server can be asked of its log.
 pub(crate) trait Tells {
     async fn opens(&mut self, file: &str, position: u64) -> Result<Opened, CdcError>;
@@ -1413,7 +1396,6 @@ pub(crate) trait Tells {
     async fn executed(&mut self) -> Result<MysqlGtidSet, CdcError>;
     /// What it got from another server's log.
     async fn received(&mut self) -> Result<MysqlGtidSet, CdcError>;
-    async fn pause(&mut self);
 }
 
 struct Asked<'a> {
@@ -1452,10 +1434,6 @@ impl Tells for Asked<'_> {
             .await?
             .received
             .unwrap_or_default())
-    }
-
-    async fn pause(&mut self) {
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -1502,7 +1480,7 @@ impl Tells for AskedBeside<'_> {
     async fn opens(&mut self, file: &str, position: u64) -> Result<Opened, CdcError> {
         let mut tries = 0;
         loop {
-            match open_log_of(&self.source, self.server, file, position).await {
+            match opens_in_time(&self.source, self.server, (file, position)).await {
                 Err(error) if Self::has_no_room(&mut tries, &error).await => {}
                 opened => return opened,
             }
@@ -1536,212 +1514,85 @@ impl Tells for AskedBeside<'_> {
         connection.disconnect().await?;
         received
     }
-
-    async fn pause(&mut self) {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
 }
 
-/// Why the server called `name` has another history than was read here, as
-/// far as its log and what it counts as purged can say. `None` where they do
-/// not: a log can be purged, cut short in a crash, or started over and told of
-/// the history it had.
+/// Why the server called `name` has another history than was read here: its log has
+/// the last file that was read by that name, and it was begun at another time, and
+/// what was read here it numbers again. `None` in every other case, also where it
+/// cannot be asked: a file that is gone or cannot be read says nothing.
 ///
-/// Asked before the tables are emptied or read on what this server says. The
-/// names of the transactions alone do not tell a server that gives its numbers
-/// out again from the one that it was.
-///
-/// # Errors
-///
-/// Returns an error when the server cannot be asked.
+/// Asked right before tables are emptied and copied from this server. The names of
+/// the transactions alone do not tell a server that gives its numbers out again from
+/// the one that it was.
 pub(crate) async fn another_history(
     server: &mut impl Tells,
     known: &Known,
     name: &str,
-) -> Result<Option<(String, bool)>, CdcError> {
-    let Some(applied) = known.applied() else {
-        return Ok(None);
-    };
-    let recorded = known.recorded.as_ref().filter(|at| at.server == name);
+) -> Option<String> {
+    let applied = known.applied()?;
+    let of_it = |head: &&LogHead| head.tells() && head.sent_by.as_deref() == Some(name);
+    let placed = known.recorded.as_ref().filter(|at| at.server == name);
+    let read = placed.map(|at| LogHead {
+        file: at.file.clone(),
+        begun: at.begun.0,
+        server: at.begun.1,
+        sent_by: Some(at.server.clone()),
+    });
     // Of a server that was read before the last one, or by an earlier release,
     // the files are known, and not the offset.
-    let head = known
-        .heads
-        .iter()
-        .rfind(|head| head.tells() && head.sent_by.as_deref() == Some(name));
-    let judged = judged_by(server, (applied, recorded, head), None, name).await?;
-    Ok(match judged {
-        Judged::Another(why, for_good) => Some((why, for_good)),
-        Judged::NewLog | Judged::Goes => None,
-    })
+    let read = read.or_else(|| known.heads.iter().rfind(of_it).cloned())?;
+    let opened = server.opens(&read.file, 4).await.ok()?.head?;
+    if !opened.tells() || (opened.begun, opened.server) == (read.begun, read.server) {
+        return None;
+    }
+    let doubted = Doubted::by_itself(read, &opened);
+    let another = numbers_again(server, applied, &doubted).await.ok()?;
+    another.then_some(doubted.why)
 }
 
-/// What the log of a server says of its history.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Judged {
-    /// It is another one, for this reason: an operator decides. With `true` the
-    /// log cannot take it back.
-    Another(String, bool),
-    /// The log was started over, and nothing that was read is numbered again.
-    /// None of the files that were read of it says anything any more.
-    NewLog,
-    /// Nothing is said against it.
-    Goes,
-}
-
-/// [`another_history`], by the place that is `recorded` in this log, the last
-/// file of it that was read, or what is `doubted` of the file it opened.
-pub(crate) async fn judged_by(
+/// Whether the server that sends a stream has another history than was read here,
+/// where that is `doubted` for the file it opened. It has not where all that was
+/// `applied` counts as purged, as a log is started over without losing its history.
+pub(crate) async fn numbers_again(
     server: &mut impl Tells,
-    (applied, recorded, head): (&MysqlGtidSet, Option<&LogPlace>, Option<&LogHead>),
-    doubted: Option<&Doubted>,
-    name: &str,
-) -> Result<Judged, CdcError> {
-    let head = doubted.map_or(head, |doubted| Some(&doubted.last));
-    let (file, position, begun) = match (recorded, head) {
-        (Some(at), _) => (at.file.as_str(), at.position, at.begun),
-        (None, Some(head)) => (head.file.as_str(), 4, (head.begun, head.server)),
-        (None, None) => return Ok(Judged::Goes),
-    };
-    let by_itself = doubted.filter(|doubted| doubted.by_itself);
-    let asked = async {
-        match by_itself {
-            Some(doubted) => Ok(Shows::Another(doubted.why.clone())),
-            None => shown_by_its_log(server, (file, position, begun)).await,
-        }
-    };
-    let shows = match asked.await {
-        // An account that may not read the log is not told of it. One that has
-        // all the connections it may have is asked again another time, and so is
-        // the server where a stream that has the right doubts it.
-        Err(error) if is_an_answer(&error) && !is_a_limit(&error) && doubted.is_none() => {
-            Shows::Unseen
-        }
-        shows => shows?,
-    };
-    // The file it opened says so already, where the last one is not there.
-    let shows = match (shows, doubted) {
-        (Shows::Gone, Some(doubted)) if !doubted.further => Shows::Another(doubted.why.clone()),
-        (shows, _) => shows,
-    };
-    let for_good = matches!(shows, Shows::Shorter(_));
-    let certain = match shows {
-        Shows::Nothing | Shows::Unseen => return Ok(Judged::Goes),
-        Shows::Another(why) | Shows::Shorter(why) => Some(why),
-        Shows::Gone => None,
-    };
-    let read = match recorded {
-        _ if certain.is_some() => applied.clone(),
-        Some(at) => applied.minus(&MysqlGtidSet::parse(&at.ahead)?),
-        None => return Ok(Judged::Goes),
-    };
-    let mut looks = 0;
-    loop {
-        let purged = server.purged().await?;
-        let executed = server.executed().await?;
-        // A server that was restored and made a replica writes what it gets from
-        // there to a new log, and that is the history it had.
-        let received = server.received().await?;
-        let again = has_given_out_again(&read, &executed, &purged.and(&received));
-        let Some(why) = &certain else {
-            // A purge takes the files away a moment before it counts what was in
-            // them.
-            looks += 1;
-            if again && looks < 3 {
-                server.pause().await;
-                continue;
-            }
-            return Ok(if again {
-                Judged::Another(
-                    format!(
-                        "its {file}, where this mirror stands, is gone, and it does not count all \
-                     that was read there as purged"
-                    ),
-                    false,
-                )
-            } else {
-                Judged::Goes
-            });
+    applied: &MysqlGtidSet,
+    doubted: &Doubted,
+) -> Result<bool, CdcError> {
+    let last = &doubted.last;
+    // This look is one more than the stream needs, so nothing but what it finds
+    // stops it: a file that was purged, removed, or is not shown is no reason.
+    if doubted.further {
+        let head = match server.opens(&last.file, 4).await {
+            Ok(opened) => opened.head,
+            Err(CdcError::Mysql(MysqlError::Server(_)) | CdcError::SplitSource { .. }) => None,
+            Err(error) => return Err(error),
         };
-        // What it numbered itself and purged since cannot be told from what had
-        // those numbers before, once it has purged more than was read here.
-        // Where the first file is there it was told what it counts so.
-        let own = purged.numbered_by(name, true);
-        let past = !own.minus(applied).is_empty()
-            && !applied.numbered_by(name, true).is_empty()
-            && !has_its_first_file(&server.files().await?);
-        return Ok(if again || past {
-            Judged::Another(why.clone(), for_good)
-        } else {
-            Judged::NewLog
-        });
-    }
-}
-
-/// What the log of `server` shows at `position` of `file`, that was `begun`
-/// then.
-async fn shown_by_its_log(
-    server: &mut impl Tells,
-    (file, position, begun): (&str, u64, (u32, u32)),
-) -> Result<Shows, CdcError> {
-    let another = |opened: &Opened| {
-        let head = opened.head.as_ref().filter(|head| head.tells())?;
-        (begun != (head.begun, head.server)).then(|| {
-            Shows::Another(format!(
-                "its {file} was begun at {}, and the one this mirror has read at {}",
-                head.begun, begun.0
-            ))
-        })
-    };
-    let mut opened = server.opens(file, position).await?;
-    for _ in 1..READABLE_WITHIN {
-        if !opened.is_unreadable() {
-            break;
+        if head.is_none_or(|head| !head.tells() || head.is(last)) {
+            return Ok(false);
         }
-        server.pause().await;
-        opened = server.opens(file, position).await?;
     }
-    if opened.is_unreadable() {
-        return Ok(Shows::Unseen);
+    let purged = server.purged().await?;
+    let executed = server.executed().await?;
+    // A server that was restored and made a replica writes what it gets from
+    // there to a new log, and that is the history it had.
+    let received = server.received().await?;
+    if !has_given_out_again(applied, &executed, &purged.and(&received)) {
+        return Ok(false);
     }
-    if opened.lacks_the_file() {
-        let logs = server.files().await?;
-        // An account that may not ask for the files is not told.
-        let elsewhere = !logs.is_empty() && retention(&logs, file, position) == Retention::Another;
-        return Ok(if elsewhere {
-            Shows::Another(format!(
-                "its log does not have {file}, where this mirror stands, and does not go on after \
-                 it either"
-            ))
-        } else {
-            Shows::Gone
-        });
+    if doubted.further || doubted.by_itself {
+        return Ok(true);
     }
-    if let Some(another) = another(&opened) {
-        return Ok(another);
+    // A stream resumes some files back where the files are small. The file is
+    // there then, and began when it did: a log that was started over comes to
+    // the same name again.
+    let files = server.files().await?;
+    let mut files = files.iter();
+    if !files.any(|(file, _)| file.eq_ignore_ascii_case(&last.file)) {
+        return Ok(true);
     }
-    if !opened.is_refused_there() {
-        return Ok(Shows::Nothing);
-    }
-    // The refusal can come before the file has said how it began.
-    let opened = server.opens(file, 4).await?;
-    if let Some(another) = another(&opened) {
-        return Ok(another);
-    }
-    // A server that lost the end of its log in a crash has begun another file
-    // since. One that is written to and shorter than it was is another one,
-    // begun within the same second.
-    let Some(next) = crate::place::next_file(file) else {
-        return Ok(Shows::Nothing);
-    };
-    let is_last = server.opens(&next, 4).await?.lacks_the_file();
-    Ok(if is_last {
-        Shows::Shorter(format!(
-            "its {file} is shorter than it was, and still written to"
-        ))
-    } else {
-        Shows::Nothing
-    })
+    let opened = server.opens(&last.file, 4).await?;
+    // One that cannot be opened says nothing, and the stream comes to it.
+    Ok(!opened.is_unreadable() && !opened.head.is_some_and(|head| head.is(last)))
 }
 
 /// Whether an account was refused for the connections it has already.
@@ -1804,29 +1655,19 @@ async fn is_as_it_was(server: &mut impl Tells, read: &[PlaceRead]) -> bool {
 }
 
 /// Keeps the file `head` that a stream has opened and was `doubted` for, once
-/// that was `judged` to be all right.
+/// nothing came of that.
 pub(crate) fn is_known_by(
     metadata: &MetaStore,
     database_id: &str,
     doubted: &Doubted,
-    judged: &Judged,
     head: LogHead,
 ) -> Result<(), CdcError> {
-    match judged {
-        Judged::Goes if doubted.further => {
-            log_opened_by_name(metadata, database_id, head, false)?;
-        }
-        // The log is the one that was read, and begins some files back.
-        Judged::Goes => {}
-        Judged::NewLog | Judged::Another(..) => log_renumbered(metadata, database_id, head)?,
+    if doubted.further {
+        log_opened_by_name(metadata, database_id, head, false)?;
+        Ok(())
+    } else {
+        log_renumbered(metadata, database_id, head)
     }
-    Ok(())
-}
-
-/// Whether no file of a log with these was purged since it was started.
-fn has_its_first_file(files: &[(String, u64)]) -> bool {
-    let first = files.first().and_then(|(name, _)| name.rsplit_once('.'));
-    first.is_some_and(|(_, number)| number.parse() == Ok(1_u64))
 }
 
 /// The transactions that are in no log file of the server any more.
@@ -1837,29 +1678,7 @@ pub(crate) async fn purged_by(connection: &mut Conn) -> Result<MysqlGtidSet, Cdc
     MysqlGtidSet::parse(&purged.unwrap_or_default())
 }
 
-/// What the log of `server`, and what it counts as purged, say of a file that the
-/// mirror stands in and that is gone. [`Judged::Goes`] where it was purged, for all
-/// that shows: a source does that at any time.
-pub(crate) async fn judged_where_it_is_gone(
-    source: &Source,
-    server: &SourceServer,
-    applied: &MysqlGtidSet,
-    place: &LogPlace,
-) -> Result<Judged, CdcError> {
-    // Connections of its own: a limit can cut this off in the middle of one.
-    let source = source.again();
-    let pool = source.pool().clone();
-    let mut asked = AskedBeside {
-        pool: &pool,
-        source,
-        server,
-    };
-    let known = (applied, Some(place), None);
-    judged_by(&mut asked, known, None, &place.server).await
-}
-
-/// The same of the server that sends a stream, where `doubted` is what is said
-/// against the file it opened. For a stream that has no place in this log.
+/// [`numbers_again`], of the server that sends a stream.
 ///
 /// # Errors
 ///
@@ -1869,7 +1688,7 @@ pub(crate) async fn is_another_history(
     server: (Option<&str>, Option<&str>),
     applied: &MysqlGtidSet,
     doubted: &Doubted,
-) -> Result<Judged, CdcError> {
+) -> Result<bool, CdcError> {
     let mut connection = pintail_probe::connect(pool).await?;
     let answers = server_identity(&mut connection).await;
     if (answers.called.as_deref(), answers.name.as_deref()) != server {
@@ -1884,8 +1703,7 @@ pub(crate) async fn is_another_history(
         source,
         server: &answers,
     };
-    let name = server.1.unwrap_or_default();
-    judged_by(&mut asked, (applied, None, None), Some(doubted), name).await
+    numbers_again(&mut asked, applied, doubted).await
 }
 
 /// A source that has passed the guard: every connection of its pool is one to
@@ -2140,7 +1958,7 @@ mod tests {
             server: 1,
             sent_by: Some(A.to_owned()),
         };
-        for (judged, kept) in [(Judged::Goes, vec![1, 3]), (Judged::NewLog, vec![3])] {
+        for (further, kept) in [(true, vec![1, 3]), (false, vec![3])] {
             let directory = tempfile::tempdir().expect("directory");
             let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
             // Read twice, it is certain that the server says the same.
@@ -2149,14 +1967,15 @@ mod tests {
                 assert_eq!(said, None);
             }
             let doubted = log_opened_by_name(&metadata, "db-1", head(3), true).expect("read");
-            let doubted = doubted.expect("a doubt");
+            let mut doubted = doubted.expect("a doubt");
             assert!(doubted.further);
-            is_known_by(&metadata, "db-1", &doubted, &judged, head(3)).expect("known");
+            doubted.further = further;
+            is_known_by(&metadata, "db-1", &doubted, head(3)).expect("known");
             let said = log_opened_by_name(&metadata, "db-1", head(3), true).expect("read");
             assert_eq!(said, None);
             let read = heads_read(&metadata, "db-1").expect("the heads");
             let kept = kept.into_iter().map(head).collect::<Vec<_>>();
-            assert_eq!(read, kept, "{judged:?}");
+            assert_eq!(read, kept, "{further}");
         }
     }
 
@@ -2625,7 +2444,7 @@ mod tests {
         #[allow(clippy::unused_async_trait_impl)] // it answers at once
         impl Tells for Reset {
             async fn opens(&mut self, file: &str, _: u64) -> Result<Opened, CdcError> {
-                let there = file == "bin.000001";
+                let there = file == "bin.000005";
                 let gone = "Could not find first log file name in the index";
                 Ok(Opened {
                     head: there.then(|| LogHead {
@@ -2638,7 +2457,7 @@ mod tests {
                 })
             }
             async fn files(&mut self) -> Result<Vec<(String, u64)>, CdcError> {
-                Ok(vec![("bin.000001".to_owned(), 900)])
+                Ok(vec![("bin.000005".to_owned(), 900)])
             }
             async fn purged(&mut self) -> Result<MysqlGtidSet, CdcError> {
                 Ok(MysqlGtidSet::default())
@@ -2649,7 +2468,6 @@ mod tests {
             async fn received(&mut self) -> Result<MysqlGtidSet, CdcError> {
                 MysqlGtidSet::parse(&self.received)
             }
-            async fn pause(&mut self) {}
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -2660,19 +2478,18 @@ mod tests {
             file: "bin.000005".to_owned(),
             position: 900,
             begun: (50, 7),
-            ahead: String::new(),
         });
         let mut replica = Reset {
             executed: format!("{A}:1-150"),
             received: String::new(),
         };
         let another = runtime.block_on(another_history(&mut replica, &mirror, B));
-        let (why, for_good) = another.expect("asked").expect("another history");
+        let why = another.expect("another history");
         let doubted = DoubtedServer {
             server: B.to_owned(),
             why,
             another: false,
-            for_good,
+            for_good: false,
             since: Utc::now().to_rfc3339(),
             read: vec![PlaceRead {
                 file: "bin.000005".to_owned(),
@@ -2735,7 +2552,6 @@ mod tests {
             async fn received(&mut self) -> Result<MysqlGtidSet, CdcError> {
                 Ok(MysqlGtidSet::default())
             }
-            async fn pause(&mut self) {}
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -3053,7 +2869,7 @@ mod tests {
                 now,
             )
             .expect("a position");
-        let why = || ("its log went back".to_owned(), false);
+        let why = || "its log went back".to_owned();
         doubt_by_log(&metadata, "db-1", Some(A), why()).expect("a doubt");
         metadata
             .update_database_probe("db-1", "{}", "polling", now)
@@ -3099,7 +2915,7 @@ mod tests {
 
     /// Leaves an open question as release 0.1.9 does, in the wait alone.
     fn as_0_1_9_asks(metadata: &MetaStore, server: &str) {
-        let why = ("its log went back".to_owned(), false);
+        let why = "its log went back".to_owned();
         doubt_by_log(metadata, "db-1", Some(server), why).expect("a doubt");
         metadata
             .set_source_mark(SourceMark::Doubted, "db-1", None)
@@ -3193,7 +3009,7 @@ mod tests {
         const HOST: &str = "one:3306/7";
         let (_directory, metadata) = streamed(("filepos", None, "bin.000007", 500));
         metadata.set_source_server("db-1", HOST).expect("its name");
-        let why = ("its log went back".to_owned(), false);
+        let why = "its log went back".to_owned();
         doubt_by_log(&metadata, "db-1", Some(HOST), why).expect("a doubt");
         metadata
             .update_database_probe("db-1", "{}", "polling", "2026-12-24T00:00:00Z")

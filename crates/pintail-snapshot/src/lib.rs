@@ -555,20 +555,8 @@ async fn run_snapshot_inner(
         ),
         Err(reason) => return Err(SnapshotError::GlobalLockUnavailable(reason)),
     };
-    // Without the lock the log goes on between the questions for the position.
-    let captured = async {
-        let before = if globally_consistent || report.server.flavor != SourceFlavor::Mysql {
-            None
-        } else {
-            let executed = "SELECT @@GLOBAL.gtid_executed";
-            let before = answered(coordinator.query_first::<String, _>(executed).await)?;
-            Some(before.unwrap_or_default())
-        };
-        let position = capture_position(&mut coordinator, report.server.flavor).await?;
-        Ok::<_, SnapshotError>((position, before))
-    };
-    let (captured_position, before) = match captured.await {
-        Ok(captured) => captured,
+    let captured_position = match capture_position(&mut coordinator, report.server.flavor).await {
+        Ok(position) => position,
         Err(error) => {
             if globally_consistent {
                 let _unlock = coordinator.query_drop("UNLOCK TABLES").await;
@@ -605,7 +593,7 @@ async fn run_snapshot_inner(
         database_id,
         &mut coordinator,
         &captured_position,
-        (report.server.flavor, before.as_deref()),
+        report.server.flavor,
         (copied_from, reads),
     )
     .await;
@@ -2307,24 +2295,17 @@ pub async fn server_name(connection: &mut mysql_async::Conn) -> Option<String> {
 ///
 /// The file is opened for when it says that it was begun, which it says for as
 /// long as it is there: under the lock, or it could be another one by then.
-/// Without the lock, transactions executed `before` the position was asked for
-/// are the only ones certain to be in that file or an earlier one.
 async fn marks_of(
     metadata: &MetaStore,
     database_id: &str,
     connection: &mut mysql_async::Conn,
     position: &SnapshotPosition,
-    (flavor, before): (SourceFlavor, Option<&str>),
+    flavor: SourceFlavor,
     (copied_from, reads): (Option<String>, bool),
 ) -> Result<Vec<(SourceMark, Option<String>)>, SnapshotError> {
     let mut marks = Vec::new();
     marks.extend(copied_from.map(|server| (SourceMark::CopiedFrom, Some(server))));
-    let SnapshotPosition::Gtid {
-        set,
-        file,
-        position,
-    } = position
-    else {
+    let SnapshotPosition::Gtid { file, position, .. } = position else {
         return Ok(marks);
     };
     if flavor != SourceFlavor::Mysql {
@@ -2350,13 +2331,6 @@ async fn marks_of(
     }
     let owed = metadata.owed_while_copying(database_id, &server, unnamed)?;
     marks.push((SourceMark::UnnamedOn, owed));
-    let ahead = match before {
-        None => String::new(),
-        Some(before) => connection
-            .exec_first("SELECT GTID_SUBTRACT(?, ?)", (set, before))
-            .await?
-            .unwrap_or_default(),
-    };
     if let (Some(file), Some(position)) = (file.clone(), *position)
         && let Some(begun) = file_begun(connection.opts(), &server, (&file, position)).await
     {
@@ -2365,7 +2339,6 @@ async fn marks_of(
             file,
             position,
             begun,
-            ahead,
         };
         marks.push((SourceMark::Place, Some(place.encoded())));
     }

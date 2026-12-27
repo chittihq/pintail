@@ -714,20 +714,6 @@ pub(crate) fn log_opened_by_name(
     if let Some(known) = known {
         let head = &stored.heads[known];
         if head.is(&opened) {
-            // A stream that begins some files back would take the rows in them
-            // before it comes to one that says otherwise.
-            if let Some(last) = last.filter(|last| first && last.file != opened.file) {
-                return Ok(Some(Doubted {
-                    why: format!(
-                        "its log begins in {} for this mirror, which has read it up to {}",
-                        opened.file, last.file
-                    ),
-                    last,
-                    // A purge takes the first files, and not that one alone.
-                    further: false,
-                    by_itself: false,
-                }));
-            }
             if stored.proven {
                 return Ok(None);
             }
@@ -735,9 +721,7 @@ pub(crate) fn log_opened_by_name(
         } else if stored.proven {
             return Ok(Some(Doubted::by_itself(head.clone(), &opened)));
         } else {
-            // The others of this server are of the log that had the other one.
-            stored.heads.retain(|head| head.sent_by != opened.sent_by);
-            stored.heads.push(opened);
+            stored.heads[known] = opened;
         }
     } else {
         let before_all = stored
@@ -763,33 +747,26 @@ pub(crate) fn log_opened_by_name(
                 by_itself: false,
             }));
         }
-        // Of each server the last ones, however often another one's log goes on.
-        let sent_by = opened.sent_by.clone();
         stored.heads.push(opened);
-        let of_it = stored.heads.iter().filter(|head| head.sent_by == sent_by);
-        let mut excess = of_it.count().saturating_sub(HEADS);
-        stored.heads.retain(|head| {
-            let goes = excess > 0 && head.sent_by == sent_by;
-            excess -= usize::from(goes);
-            !goes
-        });
+        let excess = stored.heads.len().saturating_sub(HEADS);
+        stored.heads.drain(..excess);
     }
     write_heads(metadata, database_id, &stored)?;
     Ok(None)
 }
 
 /// The log of the server that sent `opened` was started over, and nothing is
-/// lost by it: from here on it is known by the files it has now. What was read
-/// of other servers' logs says as much as before.
+/// lost by it: from here on it is known by the files it has now.
 pub(crate) fn log_renumbered(
     metadata: &MetaStore,
     database_id: &str,
     opened: LogHead,
 ) -> Result<(), CdcError> {
-    let mut stored = heads_stored(metadata, database_id)?;
-    stored.heads.retain(|head| head.sent_by != opened.sent_by);
-    stored.heads.push(opened);
-    write_heads(metadata, database_id, &stored)
+    let heads = LogHeads {
+        proven: false,
+        heads: vec![opened],
+    };
+    write_heads(metadata, database_id, &heads)
 }
 
 fn write_heads(metadata: &MetaStore, database_id: &str, heads: &LogHeads) -> Result<(), CdcError> {
@@ -946,9 +923,8 @@ mod tests {
         let after = opened("bin.000009", 250, "a", true);
         assert_eq!(after, "after bin.000008");
         assert_eq!(opened("bin.000008", 200, "a", true), "fine");
-        // Nor does one that begins before the last file it has read.
-        assert_eq!(opened("bin.000007", 100, "a", true), "not bin.000008");
-        assert_eq!(open("bin.000007", 100, "a"), "fine");
+        // One that begins before the last file it has read is as it was.
+        assert_eq!(opened("bin.000007", 100, "a", true), "fine");
         assert_eq!(opened("bin.000001", 9, "d", true), "fine");
         // The same server's cannot be begun again, or go back.
         assert_eq!(open("bin.000008", 201, "a"), "not bin.000008");
@@ -957,12 +933,6 @@ mod tests {
         log_renumbered(&metadata, "db-1", head("bin.000001", 300, "a")).expect("written");
         assert_eq!(open("bin.000001", 300, "a"), "fine");
         assert_eq!(open("bin.000001", 301, "a"), "not bin.000001");
-        // The logs of the others are what they were, however far this one goes.
-        for number in 2..=9 {
-            assert_eq!(open(&format!("bin.00000{number}"), 400, "a"), "fine");
-        }
-        assert_eq!(open("bin.000003", 51, "c"), "not bin.000003");
-        assert_eq!(open("bin.000001", 400, "b"), "not bin.000007");
     }
 
     #[test]

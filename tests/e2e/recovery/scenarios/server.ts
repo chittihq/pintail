@@ -248,7 +248,7 @@ const atRest = (ctx: Context, how: 'followed' | 'stopped' | 'earlier') => alone(
   wrong.push(...await exact(subject, 'written-after'))
   const taken = [...early, ...await copied()]
   ctx.check('server:a-source-at-rest-costs-nothing', !taken.length, taken.join(', '))
-  if (how === 'stopped') ctx.check('server:the-log-says-what-was-not-looked-at', ctx.logLines(/goes on by GTIDs after \S+, which the source purged before it was looked through/).length === 1)
+  if (how === 'stopped') ctx.check('server:the-log-says-what-was-not-looked-at', ctx.logLines(/goes on by GTIDs, and did not look for transactions without one after \S+:\d+ in the log/).length === 1)
   ctx.check('server:a-source-at-rest-is-exact', !wrong.length, wrong.join(' || '))
   await subject.prove()
 })
@@ -1947,7 +1947,7 @@ const hangsAndPurged = (ctx: Context) => pair(ctx, async (subject, primary, repl
   await subject.prove()
 })
 
-/** The log goes on in another file while the mirror is stopped, and the last one it read cannot be looked at: somebody removed it from the disk, where the server still lists it, or the account may not ask any more. The stream needs no list. What a removed file held after the place cannot be told, so everything is copied once. */
+/** The log goes on in another file while the mirror is stopped, and the last one it read cannot be looked at: somebody removed it from the disk, where the server still lists it, or the account may not ask any more. All that has a GTID in it was read, and the stream needs no list: nothing is copied. */
 const unseenFile = (how: 'removed' | 'unlisted') => (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await promote(replica)
   // Opened twice, a file is known by its beginning.
@@ -1974,9 +1974,8 @@ const unseenFile = (how: 'removed' | 'unlisted') => (ctx: Context) => pair(ctx, 
   const again = await copied()
   const wait = (await subject.status()).replication.waiting_for_source
   const told = ctx.reports.filter(report => report.level === 'error').map(report => report.message)
-  const why = (line: string) => how === 'removed' && /cdc\.resnapshot .*where this mirror stands at \d+, cannot be read from there on/.test(line)
-  ctx.check('server:a-file-that-is-not-shown-stops-nothing', !wrong.length && !wait && told.every(why), [...wrong, ...told, wait?.message ?? ''].join(' || '))
-  ctx.check('server:a-file-that-is-removed-costs-one-copy', again.length === (how === 'removed' ? 1 : 0) && again.every(why), again.join(' || '))
+  ctx.check('server:a-file-that-is-not-shown-stops-nothing', !wrong.length && !wait && !told.length, [...wrong, ...told, wait?.message ?? ''].join(' || '))
+  ctx.check('server:a-file-that-is-not-shown-costs-no-copy', !again.length, again.join(' || '))
   await subject.prove()
 })
 
