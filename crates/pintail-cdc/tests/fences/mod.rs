@@ -5743,6 +5743,34 @@ fn balanced(sources: &[&MysqlContainer]) -> Pool {
     super::source_pool(Opts::from_url(&dsn).expect("DSN"))
 }
 
+/// The source's log is started over within the second, under the name of the file
+/// the mirror stands in, and ends before the offset. What the old one had after
+/// the offset is gone with it, so everything is copied, whether or not the
+/// account is told where the log ends.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_log_that_ends_before_the_offset_is_another_one() {
+    let mut copied = Vec::new();
+    for told in [true, false] {
+        let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.starts_its_log_over();
+        mirror.copy_everything_again().await;
+        for id in 1..20 {
+            mirror.write(id..id + 1);
+        }
+        mirror.cycle().await;
+        mirror.starts_its_log_over();
+        mirror.write(20..21);
+        mirror.takes_the_file_for_its_own();
+        if !told {
+            mirror.revoke("REPLICATION CLIENT");
+        }
+        copied.push((told, mirror.looks().await));
+        mirror.assert_exact("line");
+    }
+    assert_eq!(copied, [(true, (true, false)), (false, (true, false))]);
+}
+
 impl Mirror {
     /// A proxy that parts the statements: the first dump goes to a server of
     /// another number, and everything else to the source.

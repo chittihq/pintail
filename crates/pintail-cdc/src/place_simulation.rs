@@ -824,6 +824,13 @@ impl Simulation {
             .collect()
     }
 
+    /// Whether the server says that its log ends in the file of `place`, and not
+    /// before it.
+    fn is_past(&self, place: &LogPlace) -> bool {
+        let (server, last) = (self.server(), self.server().last());
+        server.rights && last.name() == place.file && last.end() >= place.position
+    }
+
     /// The rows without a name that are at the server that answers and not
     /// here, where nothing can tell of them, by a stream that reads `file` from
     /// `from` on.
@@ -831,10 +838,13 @@ impl Simulation {
         let server = self.server();
         let nothing_tells = if let Some(place) = self.placed() {
             // Another file has the name, and was begun within the same second,
-            // and can be read from the offset on.
+            // and can be read from the offset on, or is the last one, is read
+            // from its beginning, and is longer than that.
+            let not_looked_at =
+                from == 4 && server.files[first].name() == place.file && self.is_past(&place);
             !self.has(&place)
                 && server.file(&place.file).is_some_and(|file| {
-                    file.can_be_read_from(place.position)
+                    (file.can_be_read_from(place.position) || not_looked_at)
                         && place.begun == (file.begun, server.number())
                 })
         } else {
@@ -1496,10 +1506,7 @@ impl Simulation {
         if let Some(place) = place {
             // Its own file says when it was begun as it is read from there. The
             // place is looked at where that is not the one, or ends before it.
-            let is_shorter = self.server().rights
-                && self.server().last().name() == place.file
-                && self.server().last().end() < place.position;
-            let why = if place.file == begins && !is_shorter {
+            let why = if place.file == begins && self.is_past(place) {
                 let head = self.server().head_of(&files[chosen]);
                 place::another_file(place, place::dated(&head))
             } else {

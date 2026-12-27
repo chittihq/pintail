@@ -1034,8 +1034,8 @@ stays readable as a list of things to fix.
   the first change after it; or before the first start of a release that keeps
   the place, if the file is gone by then. So it is where the log was started
   over within the second, by the server's clock, in which the file before it
-  began, under the same name, can be read from the same offset on, and has gone
-  on in a later file by the next look. And
+  began, under the same name: if the new file can be read from the same offset
+  on, or is still the last one by the next look, and longer than that. And
   servers that answer in turn at one address, each with rows that only it wrote
   without a GTID, are copied once each and no more: a row that only one of them
   has can be missing while that one answers. Take a forced snapshot then.
@@ -1641,6 +1641,10 @@ but may be wrong.
 - A forced snapshot that names a server fails where a balancer leads its
   connection to another one. With strict turns that can happen every time; the
   connection has to lead to that server directly for the copy.
+- At the end of a cycle the address is asked where the log ends, and not the
+  server whose log is read. Where a balancer leads that question to a replica
+  that is behind, the database can read as caught up before the last rows of the
+  source have arrived. The next cycle brings them.
 - Behind a proxy that leads queries to one server and binary logs to another
   the mirror reads no log and reports the two servers as an error.
 - A former primary that comes back as a replica is waited for while its

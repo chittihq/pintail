@@ -6081,7 +6081,12 @@ async fn open_by_name(
             refused = begun.lost(place, answers).await?;
         }
         let is_shorter = |ends: &SourceLogEnd| ends.file == place.file && ends.pos < place.position;
-        looks = place.file != begins || refused.is_some() || ends.as_ref().is_some_and(is_shorter);
+        // Another one can be as old, and end before the place. A stream that is
+        // closed anyway makes room for that look.
+        looks = apart
+            || place.file != begins
+            || refused.is_some()
+            || ends.as_ref().is_some_and(is_shorter);
     }
     let mut open = Some(begun);
     if apart || looks {
