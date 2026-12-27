@@ -5793,36 +5793,53 @@ async fn the_end_of_another_log_is_no_gap() {
     );
 }
 
-/// The address leads once to a server that has nothing to do with the source,
-/// and has no GTIDs. What that one writes is missing nowhere: an ordinary
-/// failover later costs no copy for it.
+/// A new replica is looked at before it has applied anything, and looks like a
+/// server that has nothing to do with the source. It is not in `gtid_mode = ON`
+/// yet, and what it writes so is in no log any more when it takes over.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn an_unrelated_server_is_not_owed_for() {
+async fn a_replica_that_has_applied_nothing_yet_is_owed_for() {
     let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
-    let other = second_server(&mirror, "(1)");
-    mirror.source("SET sql_log_bin = 0; INSERT INTO line VALUES (1);");
+    mirror.write(1..2);
+    mirror.cycle().await;
+    let new = MysqlContainer::start().unwrap_or_else(|error| panic!("{error}"));
+    let there = |sql: &str| new.query_batch(sql).expect("the new one");
+    there(
+        "SET sql_log_bin = 0; CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; \
+         GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
+           ON *.* TO 'pintail'@'%'; CREATE TABLE line (id INT PRIMARY KEY); \
+         INSERT INTO line VALUES (1); \
+         SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE;",
+    );
+    let here = mirror.pool.clone();
+    mirror.pool = super::source_pool(Opts::from_url(&new.dsn()).expect("DSN"));
+    assert_eq!(mirror.looks().await, (false, true), "nothing applied yet");
+    mirror.pool = here;
+    there("INSERT INTO line VALUES (20);");
+    // What set it up is in both.
+    let own = there("SELECT REPLACE(@@GLOBAL.gtid_executed, '\\n', '');");
+    if !own.trim().is_empty() {
+        mirror.source(&format!("SET GLOBAL gtid_purged = '+{}';", own.trim()));
+    }
     mirror.copy_everything_again().await;
     mirror.cycle().await;
-    let unrelated = source_by_offset("mysql:8.4");
-    unrelated
-        .query_batch(
-            "CREATE USER 'pintail'@'%' IDENTIFIED BY 'pintail'; \
-             GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT \
-               ON *.* TO 'pintail'@'%'; CREATE TABLE line (id INT PRIMARY KEY);",
-        )
-        .expect("the unrelated one");
-    let here = mirror.pool.clone();
-    mirror.pool = super::source_pool(Opts::from_url(&unrelated.dsn()).expect("DSN"));
-    assert_eq!(mirror.looks().await, (false, true), "the unrelated one");
-    mirror.pool = here;
-    assert_eq!(mirror.looks().await, (false, false), "the source again");
-    mirror.pool = super::source_pool(Opts::from_url(&other.dsn()).expect("DSN"));
-    other
-        .query_batch("INSERT INTO line VALUES (2);")
-        .expect("a row");
-    assert_eq!(mirror.looks().await, (false, false), "a failover");
-    assert_eq!(mirror.mirrored("line"), ["1", "2"]);
+    // It catches up, and forgets the log it had.
+    let applied = mirror.source(&format!(
+        "SELECT REPLACE(GTID_SUBTRACT(@@GLOBAL.gtid_executed, '{}'), '\\n', '');",
+        own.trim()
+    ));
+    there(&format!(
+        "SET GLOBAL gtid_purged = '+{}'; \
+         SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON;",
+        applied.trim()
+    ));
+    let last = there("SHOW BINARY LOG STATUS;");
+    let last = last.split('\t').next().expect("a file");
+    there(&format!("PURGE BINARY LOGS TO '{last}';"));
+    mirror.pool = super::source_pool(Opts::from_url(&new.dsn()).expect("DSN"));
+    let looked = mirror.looks().await;
+    assert_eq!(mirror.mirrored("line"), ["1", "20"], "{looked:?}");
+    assert_eq!(mirror.looks().await, (false, false), "and no more");
 }
 
 /// A server that lacks transactions is waited for, and says at each look that
