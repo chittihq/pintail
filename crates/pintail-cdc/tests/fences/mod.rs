@@ -5535,6 +5535,7 @@ async fn a_file_that_cannot_be_opened_is_no_other_history() {
     let read = [
         "by GTIDs",
         "by GTIDs without a place",
+        "by GTIDs without a file",
         "mysql:8.4",
         "mariadb:11",
     ];
@@ -5552,7 +5553,7 @@ async fn a_file_that_cannot_be_opened_is_no_other_history() {
     }) {
         let by_name = how.starts_with("by GTIDs");
         let schema = "CREATE TABLE line (id INT PRIMARY KEY);";
-        let mirror = if by_name {
+        let mut mirror = if by_name {
             Mirror::of(schema).await
         } else {
             Mirror::on(source_by_offset(how), schema).await
@@ -5561,8 +5562,13 @@ async fn a_file_that_cannot_be_opened_is_no_other_history() {
             mirror.write(id..id + 1);
             mirror.cycle().await;
         }
-        mirror.write(4..6);
         let file = mirror.checkpoint().binlog_file.expect("a file");
+        if how.ends_with("without a file") {
+            mirror.revoke("REPLICATION CLIENT");
+            mirror.copy_everything_again().await;
+            assert_eq!(mirror.checkpoint().binlog_file, None);
+        }
+        mirror.write(4..6);
         if case == "one before" {
             mirror.source("FLUSH BINARY LOGS;");
         }

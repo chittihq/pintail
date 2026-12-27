@@ -2429,8 +2429,12 @@ impl AutoResnapshotContext<'_> {
             return Ok(None);
         };
         if matches!(&error, CdcError::NeedsResync { reason } if guard::is_unreadable(reason))
-            && !std::mem::replace(read_again, true)
-            && can_be_opened(&source, position).await?
+            && Box::pin(can_be_opened(
+                &source,
+                position,
+                std::mem::replace(read_again, true),
+            ))
+            .await?
         {
             let checkpoint = metadata.snapshot_checkpoint(self.database_id)?;
             return checkpoint
@@ -6096,6 +6100,8 @@ async fn open_by_name(
             if let (Some(place), Some(begins)) = (place, &begins)
                 && let Some(why) = place::look(source, &said.server, place).await?
             {
+                let end = end.as_ref().map(|end| end.file.clone());
+                waits_for_the_last(source, &said.server, (place, why), end).await?;
                 return Err(lost(place, why, Some(begins)));
             }
             // It was looked at on another connection, a moment ago.
@@ -6128,40 +6134,67 @@ async fn open_by_name(
 }
 
 /// The source could not open a file of its log for a stream at `position`. Says
-/// whether it can by now, and the stream only has to be opened again. An error
-/// where it is the last file: a copy would stand in the same one, and be of no
-/// more use. Where the account may not ask which is the last, the one after it
-/// is looked for.
-async fn can_be_opened(source: &Source, position: &StreamPosition) -> Result<bool, CdcError> {
+/// whether the stream only has to be opened again, which it was not `yet`.
+/// Otherwise another file than the last is lost, and everything is copied.
+///
+/// An error where it is the last file: a copy would stand in the same one, and
+/// be of no more use. So it is where the account may not ask which file is the
+/// last, and it is not known which one was refused.
+async fn can_be_opened(
+    source: &Source,
+    position: &StreamPosition,
+    yet: bool,
+) -> Result<bool, CdcError> {
     let mut connection = pintail_probe::connect(source.pool()).await?;
     let server = server_identity(&mut connection).await;
     let end = log_end_on(&mut connection).await;
     drop(connection);
     let by_name = matches!(position.kind, PositionKind::MysqlGtid);
-    let at = match &end {
-        // By their names the server begins in its last file.
-        Some(end) if by_name => (end.file.clone(), end.pos),
-        _ if position.file.is_empty() => return Ok(false),
-        _ => (position.file.clone(), position.pos),
+    let at = (position.file.as_str(), position.pos);
+    let Some(end) = end else {
+        // The server names a file before it refuses it.
+        if !at.0.is_empty() {
+            let opened = guard::opens_in_time(source, &server, at).await?;
+            if opened.is_unreadable() {
+                return if place::last_file(source, &server, at.0).await?.as_deref() == Some(at.0) {
+                    Err(cannot_open_the_last(at.0))
+                } else {
+                    Ok(false)
+                };
+            }
+        }
+        // It is not known which one it was.
+        return if yet {
+            Err(cannot_open_the_last("a file"))
+        } else {
+            Ok(true)
+        };
     };
-    if !guard::opens_in_time(source, &server, (&at.0, at.1))
-        .await?
-        .is_unreadable()
-    {
-        return Ok(true);
-    }
-    let last = match end {
-        Some(end) => Some(end.file),
-        None => place::last_file(source, &server, &at.0).await?,
+    // By their names the server begins in any file, up to its last one.
+    let last = (end.file.as_str(), end.pos);
+    let files = if by_name || at.0 == last.0 {
+        vec![last]
+    } else {
+        vec![last, at]
     };
-    if last.as_ref() == Some(&at.0) {
-        return Err(cannot_open_the_last(&at.0));
+    for file in files {
+        let opened = guard::opens_in_time(source, &server, file).await?;
+        if opened.is_unreadable() {
+            return if file.0 == last.0 {
+                Err(cannot_open_the_last(last.0))
+            } else {
+                Ok(false)
+            };
+        }
     }
-    Ok(false)
+    Ok(!yet)
 }
 
 fn cannot_open_the_last(file: &str) -> CdcError {
-    let why = format!("{file}, the last file of the log, {}", place::UNREADABLE);
+    let why = format!(
+        "{file}, which can be the last one of the log, {}",
+        place::UNREADABLE
+    );
     CdcError::Mysql(std::io::Error::other(why).into())
 }
 
@@ -6189,19 +6222,32 @@ async fn look_at_the_place(
     let Some(why) = look else {
         return Ok(());
     };
-    // A copy would stand in the same file, and be of no more use.
-    if why == place::UNREADABLE {
-        let last = match &end {
-            Some(end) => Some(end.clone()),
-            None => place::last_file(source, server, &place.file).await?,
-        };
-        if last.as_ref() == Some(&place.file) {
-            return Err(cannot_open_the_last(&place.file));
-        }
-    }
+    waits_for_the_last(source, server, (place, why), end.clone()).await?;
     Err(CdcError::NeedsResync {
         reason: place::is_lost(place, why, end.as_deref()),
     })
+}
+
+/// An error where the file of `place` cannot be opened and is the last one of a
+/// log that is known to `end` in it, or has none after it. A copy would stand in
+/// the same file, and be of no more use.
+async fn waits_for_the_last(
+    source: &Source,
+    server: &SourceServer,
+    (place, why): (&LogPlace, &str),
+    end: Option<String>,
+) -> Result<(), CdcError> {
+    if why != place::UNREADABLE {
+        return Ok(());
+    }
+    let last = match end {
+        Some(end) => Some(end),
+        None => place::last_file(source, server, &place.file).await?,
+    };
+    if last.as_ref() == Some(&place.file) {
+        return Err(cannot_open_the_last(&place.file));
+    }
+    Ok(())
 }
 
 /// A server steps over files that have no transaction with a name. Where it has
