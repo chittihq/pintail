@@ -15,6 +15,8 @@ use pintail_types::{Column, DataType, KeyPart, PrimaryKey, StoredRow, TableSchem
 /// Past every row count from which a side is folded before it joins.
 const VISITS: i64 = 60_000;
 const TAGS: i64 = 100;
+/// Tags in fifty groups, where a count is looked at for each group.
+const MANY_TAGS: i64 = 1_000;
 /// Each `g` is held by twenty tags.
 const SHARED: i64 = 20;
 
@@ -24,12 +26,12 @@ struct Fixture {
     catalog: CatalogSnapshot,
 }
 
-fn fixture() -> Fixture {
+fn fixture(tags: i64) -> Fixture {
     let directory = tempfile::tempdir().expect("directory");
     let mut stores = Vec::new();
     let mut tables = Vec::new();
     for (table, name, second, rows, of) in [
-        (1, "tags", "g", TAGS, TAGS / SHARED),
+        (1, "tags", "g", tags, tags / SHARED),
         (2, "visits", "k", VISITS, VISITS / 2),
     ] {
         let schema = TableSchema::new(
@@ -124,14 +126,16 @@ impl Fixture {
 
 #[test]
 fn a_fold_below_a_join_leaves_draws_to_the_joined_rows() {
-    let fixture = fixture();
+    let fixture = fixture(MANY_TAGS);
     // A tag meets two visits: one draw for the pair keeps both or neither.
     let counts = fixture.counts(
         "SELECT t.id, COUNT(v.id) FROM visits v JOIN tags t ON v.k = t.id \
          WHERE RAND() < 0.5 GROUP BY t.id",
     );
     assert!(counts.contains(&1), "{counts:?}");
-    // A visit meets twenty tags: one draw for it keeps all or none.
+    // A visit meets twenty tags: one draw for it keeps all or none, and every
+    // count is a multiple of twenty. With one for each of its forty pairs a
+    // count is that one time in eight, and all fifty are one time in 10^45.
     for sql in [
         "SELECT t.g, COUNT(v.id) FROM visits v JOIN tags t ON v.k = t.g \
          WHERE v.id * 0 + RAND() < 0.5 GROUP BY t.g",
@@ -152,7 +156,7 @@ fn a_fold_below_a_join_leaves_draws_to_the_joined_rows() {
 
 #[test]
 fn a_draw_is_no_key_of_a_range_join() {
-    let fixture = fixture();
+    let fixture = fixture(TAGS);
     // About half of the 10,000 pairs pass one draw, a third of them two.
     for condition in [
         "a.id * 1e0 < b.id * 0e0 + RAND() * 100",
@@ -167,7 +171,7 @@ fn a_draw_is_no_key_of_a_range_join() {
 
 #[test]
 fn a_draw_tested_against_a_subquery_is_drawn_for_the_joined_row() {
-    let fixture = fixture();
+    let fixture = fixture(TAGS);
     let counts = fixture.counts(
         "SELECT a.id, COUNT(*) FROM tags a JOIN tags b ON a.g = b.g \
          WHERE a.g * 0 + FLOOR(RAND() * 2) IN \
