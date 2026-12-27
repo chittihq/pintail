@@ -279,7 +279,7 @@ pub(crate) async fn scan(
     let request = request
         .with_filename(from.file.as_bytes())
         .with_pos(from.position);
-    let mut connection = pintail_probe::connect(source.again().pool()).await?;
+    let mut connection = source.connection_for_a_log().await?;
     // It says where it is while it passes over what is here.
     connection
         .query_drop(

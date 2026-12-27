@@ -853,7 +853,7 @@ pub(crate) async fn open_log_of(
         refused: None,
     };
     let read = async {
-        let connection = pintail_probe::connect(&source.pool).await?;
+        let connection = source.connection_for_a_log().await?;
         let mut stream = connection.get_binlog_stream(request).await?;
         // Up to the first event at the place: where that is in the middle of
         // one, the server finds out only when it reads it.
@@ -1899,6 +1899,13 @@ impl Source {
         bound(&self.opts, self.server.clone())
     }
 
+    /// A connection of no pool, to read a log on. Where a time limit cuts that
+    /// off, an answer can still be on its way: a pool takes the connection for a
+    /// clean one, and whoever is next reads that as its own.
+    pub(crate) async fn connection_for_a_log(&self) -> Result<Conn, mysql_async::Error> {
+        pintail_probe::reaching(|| Conn::new(bound_to(&self.opts, self.server.as_deref()))).await
+    }
+
     /// A connection to the same server whose session is as it comes, without
     /// what every other one is set up with.
     ///
@@ -2041,20 +2048,22 @@ async fn reach(source: &Source, connections: usize) -> Result<(), CdcError> {
 /// server called `server` answers it. An address can lead to more than one:
 /// [`pintail_probe::connect`] asks it again then.
 pub(crate) fn bound(opts: &Opts, server: Option<String>) -> Source {
-    let pool = match &server {
-        None => Pool::new(opts.clone()),
-        Some(name) => {
-            let mut setup = opts.setup().to_vec();
-            // Run last to first.
-            setup.insert(0, only_on(name));
-            Pool::new(OptsBuilder::from_opts(opts.clone()).setup(setup))
-        }
-    };
     Source {
         opts: opts.clone(),
-        pool,
+        pool: Pool::new(bound_to(opts, server.as_deref())),
         server,
     }
+}
+
+/// The options of a connection to `server` alone.
+fn bound_to(opts: &Opts, server: Option<&str>) -> Opts {
+    let Some(name) = server else {
+        return opts.clone();
+    };
+    let mut setup = opts.setup().to_vec();
+    // Run last to first.
+    setup.insert(0, only_on(name));
+    OptsBuilder::from_opts(opts.clone()).setup(setup).into()
 }
 
 /// A statement that fails on any server but the one called `name`: a

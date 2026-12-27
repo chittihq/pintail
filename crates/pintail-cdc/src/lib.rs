@@ -6060,7 +6060,7 @@ async fn open_by_name(
             if begun.kept.is_none()
                 && let Some(why) = refused
             {
-                let connection = pintail_probe::connect(source.again().pool()).await?;
+                let connection = source.connection_for_a_log().await?;
                 begun.stream =
                     dump_that_waits(connection, position.request(server_id, blocking)?).await?;
                 begun.first.clear();

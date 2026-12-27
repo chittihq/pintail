@@ -6055,6 +6055,97 @@ async fn a_log_that_is_started_over_between_two_streams_is_read_in_its_order() {
     mirror.assert_exact("line");
 }
 
+/// The source is slow to answer as a copy asks when its log file was begun. The
+/// limit cuts that off, and the answer comes later: nobody who takes a connection
+/// of the pool then reads it as the one to his own question.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_late_answer_of_the_log_is_read_by_nobody() {
+    let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    let host = mirror.mysql.host.trim_matches(['[', ']']).to_owned();
+    let port = mirror.mysql.port;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("an address");
+    let here = listener.local_addr().expect("a port").port();
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let holds = held.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        const REGISTER: u8 = 0x15;
+        for client in listener.incoming() {
+            let Ok(mut client) = client else { return };
+            let mut server = std::net::TcpStream::connect((host.as_str(), port)).expect("source");
+            let mut from = server.try_clone().expect("a way");
+            let mut to = client.try_clone().expect("a way");
+            let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let is_late = late.clone();
+            std::thread::spawn(move || {
+                let mut buffer = vec![0_u8; 64 * 1024];
+                while let Ok(read @ 1..) = from.read(&mut buffer) {
+                    if is_late.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_secs(12));
+                    }
+                    if to.write_all(&buffer[..read]).is_err() {
+                        break;
+                    }
+                }
+                let _closed = to.shutdown(std::net::Shutdown::Both);
+            });
+            let held = held.clone();
+            std::thread::spawn(move || {
+                let mut buffer = vec![0_u8; 64 * 1024];
+                while let Ok(read @ 1..) = client.read(&mut buffer) {
+                    if buffer[..read].get(4) == Some(&REGISTER) {
+                        held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        late.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if server.write_all(&buffer[..read]).is_err() {
+                        break;
+                    }
+                }
+                let _closed = server.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    // As the options come, a connection that is given back is reset.
+    for reset in ["", "?reset_connection=false"] {
+        let dsn = format!("mysql://pintail:pintail@127.0.0.1:{here}/app{reset}");
+        let pool = Pool::new(Opts::from_url(&dsn).expect("DSN"));
+        mirror
+            .metadata()
+            .begin_resnapshot(DATABASE_ID, None, NOW)
+            .expect("begin the copy");
+        let report = mirror.probe().await;
+        mirror.store_probe(&report);
+        let before = holds.load(std::sync::atomic::Ordering::SeqCst);
+        let options = SnapshotOptions::default();
+        let copied = mirror.copy_through(&pool, &report, &["line"], options, |_| {});
+        assert!(copied.await.is_err(), "it was not cut off");
+        assert!(holds.load(std::sync::atomic::Ordering::SeqCst) > before);
+        // The answer comes two seconds after that.
+        let started = std::time::Instant::now();
+        let mut number = 0_u32;
+        while started.elapsed() < std::time::Duration::from_secs(4) {
+            // All that the pool has at the moment.
+            let mut taken = Vec::new();
+            for _ in 0..3 {
+                number += 1;
+                let mut connection = pool.get_conn().await.expect("a connection");
+                let asked = format!("SELECT {number}");
+                let said =
+                    mysql_async::prelude::Queryable::query_first::<u32, _>(&mut connection, asked);
+                let said = said.await;
+                assert!(
+                    matches!(said, Ok(Some(said)) if said == number),
+                    "{reset}: {said:?} to {number} after {:?}",
+                    started.elapsed()
+                );
+                taken.push(connection);
+            }
+        }
+    }
+}
+
 /// A source starts its log over and puts its history back, while the mirror has no
 /// second connection to look at its place. It goes on by the GTIDs. What it has read
 /// of the new log by the time that it looks is not taken for given out again: that

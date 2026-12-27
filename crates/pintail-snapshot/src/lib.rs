@@ -603,7 +603,7 @@ async fn run_snapshot_inner(
     let marks = marks_of(
         &metadata,
         database_id,
-        (&mut coordinator, pool),
+        &mut coordinator,
         &captured_position,
         (report.server.flavor, before.as_deref()),
         (copied_from, reads),
@@ -2312,7 +2312,7 @@ pub async fn server_name(connection: &mut mysql_async::Conn) -> Option<String> {
 async fn marks_of(
     metadata: &MetaStore,
     database_id: &str,
-    (connection, pool): (&mut mysql_async::Conn, &Pool),
+    connection: &mut mysql_async::Conn,
     position: &SnapshotPosition,
     (flavor, before): (SourceFlavor, Option<&str>),
     (copied_from, reads): (Option<String>, bool),
@@ -2358,7 +2358,7 @@ async fn marks_of(
             .unwrap_or_default(),
     };
     if let (Some(file), Some(position)) = (file.clone(), *position)
-        && let Some(begun) = file_begun(pool, &server, (&file, position)).await?
+        && let Some(begun) = file_begun(connection.opts(), &server, (&file, position)).await?
     {
         let place = LogPlace {
             server,
@@ -2383,7 +2383,7 @@ async fn marks_of(
 /// that for a minute after the connection was closed. It keeps the file from
 /// being purged for as long.
 async fn file_begun(
-    pool: &Pool,
+    opts: &mysql_async::Opts,
     server: &str,
     (file, position): (&str, u64),
 ) -> Result<Option<(u32, u32)>, SnapshotError> {
@@ -2393,7 +2393,10 @@ async fn file_begun(
     const TRIES: usize = 8;
     let read = async {
         for _ in 0..TRIES {
-            let mut connection = pintail_probe::connect(pool).await?;
+            // Of no pool: where the limit cuts this off, an answer can still be on
+            // its way, and whoever is next would read that as its own.
+            let mut connection =
+                pintail_probe::reaching(|| mysql_async::Conn::new(opts.clone())).await?;
             let answers = connection
                 .query_first::<String, _>("SELECT @@server_uuid")
                 .await?;
