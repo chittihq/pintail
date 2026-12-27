@@ -882,12 +882,28 @@ impl MetaStore {
     ///
     /// Returns an error when the settings cannot be read.
     pub fn source_mark(&self, mark: SourceMark, database_id: &str) -> Result<Option<String>> {
+        // Polling reads no log. What a log told of a server holds all the same.
+        if mark != SourceMark::Doubted && self.is_polled(database_id)? {
+            return Ok(None);
+        }
+        self.source_mark_of_the_stream(mark, database_id)
+    }
+
+    /// The same as the stream has left it, though the database may be polled by
+    /// now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings cannot be read.
+    pub fn source_mark_of_the_stream(
+        &self,
+        mark: SourceMark,
+        database_id: &str,
+    ) -> Result<Option<String>> {
         let Some(value) = self.setting(&mark.key(database_id))? else {
             return Ok(None);
         };
-        // Polling reads no log. What a log told of a server holds all the same.
-        let says_nothing = mark != SourceMark::Doubted && self.is_polled(database_id)?;
-        if says_nothing || !marks_count(&self.connection, database_id)? {
+        if !marks_count(&self.connection, database_id)? {
             return Ok(None);
         }
         Ok(match mark {

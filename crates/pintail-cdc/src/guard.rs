@@ -31,9 +31,9 @@ use crate::{
     gtid::MysqlGtidSet,
     lineage::{
         Doubt, Doubted, LOST_AFTER, LOST_BY_A_REPLICA_AFTER, LogHead, SourceWait, Upstream,
-        another_beginning, beginning_of, beginning_read, executed_by, heads_read, keep, lacking,
-        log_opened_by_name, log_renumbered, owned_by, upstream, waits_for_acknowledgement,
-        without_effect,
+        another_beginning, beginning_of, beginning_read, executed_by, heads_of_the_stream,
+        heads_read, keep, lacking, log_opened_by_name, log_renumbered, owned_by, upstream,
+        waits_for_acknowledgement, without_effect,
     },
     server_identity,
 };
@@ -184,8 +184,19 @@ impl Known {
         let wait = known.wait.as_ref().filter(|wait| wait.at == known.at);
         if let Some(wait) =
             wait.filter(|wait| wait.by_log && known.doubt_of(&wait.server).is_none())
-            && let Some(doubted) = known.doubted_as(wait)
+            && let Some(mut doubted) = known.doubted_as(wait)
         {
+            if is_polled {
+                // The files that can take it back are those the stream read.
+                let (heads, certain) = heads_of_the_stream(metadata, database_id)?;
+                let mut before = known.clone();
+                before.begun_once = known.reached.as_ref().and_then(|(file, _)| {
+                    let mut heads = heads.iter().filter(|head| head.tells());
+                    heads.find(|head| head.file == *file).cloned()
+                });
+                before.heads = if certain { heads } else { Vec::new() };
+                doubted = before.doubted_as(wait).unwrap_or(doubted);
+            }
             known.doubted.push(doubted);
         }
         Ok(known)
@@ -1087,9 +1098,12 @@ pub(crate) fn note(
     answer: &Answer,
 ) -> Result<(), CdcError> {
     metadata.in_one_step(|| {
-        // An earlier release kept a question in the one wait alone.
-        for doubted in &known.doubted {
-            metadata.doubt_server(database_id, doubted.clone())?;
+        // An earlier release kept a question in the one wait alone. By now an
+        // operator can have answered it.
+        if !known.doubted.is_empty() {
+            for doubted in Known::of(metadata, database_id)?.doubted {
+                metadata.doubt_server(database_id, doubted)?;
+            }
         }
         if !known.polled {
             return noted(metadata, database_id, known, said, answer);
@@ -1102,6 +1116,12 @@ pub(crate) fn note(
         // An answer that goes by what was known of this one then, and is not
         // known any more or only now, says nothing. The next poll asks again.
         let judged = match answer {
+            // He has said of what its log told that it is no matter.
+            Answer::Stands(_)
+                if known.doubt_of(said.name()).is_some() && now.doubt_of(said.name()).is_none() =>
+            {
+                true
+            }
             Answer::Stands(_) => now.knows(said.name()) && !known.knows(said.name()),
             Answer::Passes { .. } => known.knows(said.name()) && !now.knows(said.name()),
         };
@@ -1293,6 +1313,8 @@ pub fn same_data(metadata: &MetaStore, database_id: &str, server: &str) -> Resul
             polled.seen = (!has.is_empty()).then(|| seen.and(&has).to_string());
         }
         metadata.set_polled_source(database_id, &polled)?;
+        // That answers what its log told as well.
+        metadata.server_is_not_doubted(database_id, server)?;
         metadata.set_source_wait(database_id, None)?;
         Ok::<_, CdcError>(true)
     })?;
@@ -3119,6 +3141,80 @@ mod tests {
         let known = Known::of(&metadata, "db-1").expect("known");
         let answer = decide(&known, &now, Purpose::Tables, Utc::now());
         assert!(matches!(answer, Answer::Passes { .. }));
+    }
+
+    /// A question that an earlier release left is taken over while the database
+    /// is polled, with the file that can take it back.
+    #[test]
+    fn a_question_taken_over_while_polled_keeps_its_file() {
+        const HOST: &str = "one:3306/7";
+        let now = "2026-12-24T00:00:00Z";
+        for (server, checkpoint) in [
+            (HOST, ("filepos", None, "bin.000007", 500)),
+            (A, ("gtid", Some(format!("{A}:1-100")), "bin.000007", 500)),
+        ] {
+            let (kind, set, file, position) = checkpoint;
+            let (_directory, metadata) = streamed((kind, set.as_deref(), file, position));
+            let head = LogHead {
+                file: file.to_owned(),
+                begun: 70,
+                server: 7,
+                sent_by: Some(server.to_owned()),
+            };
+            for _ in 0..2 {
+                if server == A {
+                    crate::lineage::log_opened_by_name(&metadata, "db-1", head.clone(), false)
+                        .expect("read");
+                } else {
+                    crate::lineage::log_opened(&metadata, "db-1", head.clone()).expect("read");
+                }
+            }
+            as_0_1_9_asks(&metadata, server);
+            metadata
+                .update_database_probe("db-1", "{}", "polling", now)
+                .expect("the mode");
+            let known = Known::of(&metadata, "db-1").expect("known");
+            let other = said("two:3306/8", "");
+            let answer = decide(&known, &other, Purpose::Tables, Utc::now());
+            note(&metadata, "db-1", &known, &other, &answer).expect("noted");
+            metadata
+                .update_database_probe("db-1", "{}", "cdc", now)
+                .expect("the mode");
+            let known = Known::of(&metadata, "db-1").expect("known");
+            let doubted = known.doubt_of(server).expect("still asked");
+            let read = doubted.read.first().expect("a file");
+            assert_eq!((read.file.as_str(), read.begun), (file, Some((70, 7))));
+            assert!(read.needed);
+        }
+    }
+
+    /// An operator says of a polled source, whose log raised the question, that
+    /// it has the same data. A look that began before does not ask again.
+    #[test]
+    fn the_same_data_answers_what_the_log_told() {
+        const HOST: &str = "one:3306/7";
+        let (_directory, metadata) = streamed(("filepos", None, "bin.000007", 500));
+        metadata.set_source_server("db-1", HOST).expect("its name");
+        let why = ("its log went back".to_owned(), false);
+        doubt_by_log(&metadata, "db-1", Some(HOST), why).expect("a doubt");
+        metadata
+            .update_database_probe("db-1", "{}", "polling", "2026-12-24T00:00:00Z")
+            .expect("the mode");
+        let now = said(HOST, "");
+        let look = || {
+            let known = Known::of(&metadata, "db-1").expect("known");
+            let answer = decide(&known, &now, Purpose::Tables, Utc::now());
+            (known, answer)
+        };
+        let (known, answer) = look();
+        assert!(matches!(answer, Answer::Stands(_)));
+        note(&metadata, "db-1", &known, &now, &answer).expect("noted");
+        let (known, before) = look();
+        assert!(same_data(&metadata, "db-1", HOST).expect("answered"));
+        assert!(matches!(look().1, Answer::Passes { .. }), "answered");
+        note(&metadata, "db-1", &known, &now, &before).expect("noted");
+        let doubted = metadata.doubted_servers("db-1").expect("read");
+        assert_eq!(doubted, []);
     }
 
     thread_local! {

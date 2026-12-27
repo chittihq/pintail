@@ -556,6 +556,18 @@ pub(crate) fn heads_read(
         .unwrap_or_default())
 }
 
+/// The same as a stream has left it in a database that may be polled by now, and
+/// whether it is certain.
+pub(crate) fn heads_of_the_stream(
+    metadata: &MetaStore,
+    database_id: &str,
+) -> Result<(Vec<LogHead>, bool), CdcError> {
+    let stored = metadata.source_mark_of_the_stream(SourceMark::LogHeads, database_id)?;
+    let stored = stored.and_then(|stored| serde_json::from_str::<LogHeads>(&stored).ok());
+    let stored = stored.unwrap_or_default();
+    Ok((stored.heads, stored.proven))
+}
+
 fn heads_stored(metadata: &MetaStore, database_id: &str) -> Result<LogHeads, CdcError> {
     let stored = metadata.source_mark(SourceMark::LogHeads, database_id)?;
     let stored = stored.and_then(|stored| serde_json::from_str::<LogHeads>(&stored).ok());
