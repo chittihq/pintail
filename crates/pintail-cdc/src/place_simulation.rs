@@ -364,6 +364,9 @@ struct Simulation {
     /// What there was when everything was copied from a server.
     dealt_with: BTreeMap<usize, News>,
     made: Option<Made>,
+    /// The files that were read of each server's log, by their names, when they
+    /// began, and which they are.
+    files_read: BTreeSet<(usize, String, u32, u32)>,
     /// The server that a table came from by itself while that one was without
     /// `gtid_mode = ON`: what it alone wrote is in there.
     alone: [Option<usize>; 2],
@@ -450,6 +453,7 @@ impl Simulation {
             repairs: 0,
             dealt_with: BTreeMap::new(),
             made: None,
+            files_read: BTreeSet::new(),
             alone: [None; 2],
             to_come: BTreeSet::new(),
             deferred: false,
@@ -839,11 +843,19 @@ impl Simulation {
             events.filter(move |event| index > first || event.end > from)
         });
         let read = read.map(|event| event.row).collect::<BTreeSet<_>>();
+        // Its table was copied from this server since, and then from another one
+        // that owed as well: each is copied once and no more.
+        let in_turn = |row: u32| {
+            self.placed().is_none()
+                && self.seen.get(&server.id).is_some_and(|seen| {
+                    !seen.again && seen.copied[table_of(row)].contains(&server.id)
+                })
+        };
         let unseen = server.nameless.difference(&self.rows);
         unseen
             .copied()
             .filter(|row| !read.contains(row))
-            .filter(|row| nothing_tells || server.forgotten.contains(row))
+            .filter(|row| nothing_tells || server.forgotten.contains(row) || in_turn(*row))
             .collect()
     }
 
@@ -989,6 +1001,19 @@ impl Simulation {
         Ok(true)
     }
 
+    /// The log was started over and has come to a file that was called and dated
+    /// like one that was read, and is another. It passes for that one, and the
+    /// files before it contradict what was read.
+    fn has_the_double_of_a_file(&self) -> bool {
+        let id = self.led_to;
+        self.server().files.iter().any(|file| {
+            let mut read = self.files_read.iter();
+            read.any(|(of, name, begun, is)| {
+                *of == id && *name == file.name() && *begun == file.begun && *is != file.is
+            })
+        })
+    }
+
     /// The stream or the copy ends where somebody is asked.
     fn asks(&mut self) -> Result<bool, Ended> {
         let server = self.server();
@@ -1000,7 +1025,8 @@ impl Simulation {
             let place = self.placed();
             let anew = place.as_ref().is_none_or(|place| !self.has(place));
             let elsewhere = place.is_none_or(|place| !place.ahead.is_empty());
-            if !anew || !elsewhere && own.minus(&self.applied()).is_empty() {
+            let is_what_it_was = !anew || !elsewhere && own.minus(&self.applied()).is_empty();
+            if is_what_it_was && !self.has_the_double_of_a_file() {
                 self.fail("somebody is asked about a server that is what it was");
             }
         }
@@ -1549,6 +1575,8 @@ impl Simulation {
             }
             guard::passed(&self.metadata, DATABASE, Some(SERVERS[id])).expect("it passed");
             self.takes_its_own_history();
+            self.files_read
+                .insert((id, file.name(), file.begun, file.is));
             let read = lineage::heads_read(&self.metadata, DATABASE).expect("the heads");
             let mut read = read.iter().rev();
             if let Some(head) = read.find(|head| head.sent_by.as_deref() == Some(SERVERS[id])) {
