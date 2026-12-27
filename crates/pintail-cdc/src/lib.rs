@@ -6145,6 +6145,15 @@ async fn can_be_opened(
     position: &StreamPosition,
     yet: bool,
 ) -> Result<bool, CdcError> {
+    let asked = Box::pin(opens_by_now(source, position, yet));
+    said_in_time("whether it can open its log", asked).await
+}
+
+async fn opens_by_now(
+    source: &Source,
+    position: &StreamPosition,
+    yet: bool,
+) -> Result<bool, CdcError> {
     let mut connection = pintail_probe::connect(source.pool()).await?;
     let server = server_identity(&mut connection).await;
     let end = log_end_on(&mut connection).await;
@@ -9409,6 +9418,37 @@ mod tests {
         let stored = metadata.database("db").expect("read").expect("database");
         let stored = stored.probe_json.expect("probe");
         assert!(!stored.contains("Away") && stored.contains("stays"));
+    }
+
+    /// The source, or a proxy before it, takes the connection and says nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_source_that_is_silent_does_not_hold_the_look_at_its_log() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await;
+        let listener = listener.expect("an address");
+        let port = listener.local_addr().expect("a port").port();
+        let taken = tokio::spawn(async move {
+            let mut taken = Vec::new();
+            while let Ok((client, _)) = listener.accept().await {
+                taken.push(client);
+            }
+        });
+        let dsn = format!("mysql://pintail:pintail@127.0.0.1:{port}/app");
+        let opts = mysql_async::Opts::from_url(&dsn).expect("DSN");
+        let source = super::guard::bound(&opts, None);
+        let position = super::StreamPosition::from_checkpoint(
+            super::SnapshotCheckpointRecord {
+                kind: "filepos".to_owned(),
+                gtid_set: None,
+                binlog_file: Some("mysql-bin.000009".to_owned()),
+                binlog_pos: Some(500),
+            },
+            super::SourceFlavor::Mysql,
+        )
+        .expect("position");
+        let look = super::can_be_opened(&source, &position, false);
+        let look = tokio::time::timeout(std::time::Duration::from_secs(600), look).await;
+        assert!(look.expect("it ends").is_err());
+        taken.abort();
     }
 
     #[test]
