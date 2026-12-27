@@ -855,6 +855,14 @@ stays readable as a list of things to fix.
   guarantee. The same degraded start applies when a source table stays in use
   (a `LOCK TABLES` holder or a long query) for the two seconds a copy waits
   before taking the lock.
+- If the connection that holds that lock is lost without the source noticing,
+  every write at the source waits until the source ends the session, after its
+  `wait_timeout`, which is eight hours by default. `KILL` of that session at the
+  source ends the wait at once.
+- A table without a key whose engine has no snapshots, such as `MyISAM`, holds a
+  row twice if the row was inserted between the release of that lock and the
+  moment the copy read the table. Nothing shows it. A resync of the table while
+  nobody writes to it corrects it.
 - When a copy of the whole database ends in an error, the tables it had
   finished stay as of that copy and the others are copied later. The tables
   are of different moments until the stream has caught up, or, under polling,
