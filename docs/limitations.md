@@ -1058,7 +1058,8 @@ stays readable as a list of things to fix.
   forced snapshot that names the source answers it, or until the log takes it
   back. The log does so when the places that were read in it are there and their
   files began when they did, or when its history was put back into a log that
-  still has its first file. A log that has purged those files cannot take it back
+  still has its first file: as purged, for what the server got from another one
+  can have been numbered again there. A log that has purged those files cannot take it back
   any more, also where the question was a mistake. That holds for a source that
   is read by GTIDs and for one that is read by file and offset, and whichever
   server answers in between. A file that is not dated, or that the mirror had

@@ -1756,7 +1756,7 @@ fn is_a_limit(error: &CdcError) -> bool {
 /// name, or where the doubt was a mistake.
 ///
 /// Or its history was put back since: no file was purged, and it was told of
-/// all that was read here, or got it from another server.
+/// all that was read here.
 ///
 /// A file that is gone takes nothing back, whatever counts as purged by now: a
 /// server that was reset purges as others do. Nor does a look that fails.
@@ -1793,7 +1793,9 @@ async fn has_it_put_back(server: &mut impl Tells, known: &Known) -> Result<bool,
     let Some(applied) = known.applied() else {
         return Ok(false);
     };
-    let purged = server.purged().await?.and(&server.received().await?);
+    // What it got from another server says nothing: that one can give its numbers
+    // out again as well.
+    let purged = server.purged().await?;
     Ok(applied.minus(&purged).is_empty() && has_its_first_file(&server.files().await?))
 }
 
@@ -2584,6 +2586,7 @@ mod tests {
     fn a_reset_replica_is_asked_about_and_takes_nothing_back() {
         struct Reset {
             executed: String,
+            received: String,
         }
         #[allow(clippy::unused_async_trait_impl)] // it answers at once
         impl Tells for Reset {
@@ -2610,7 +2613,7 @@ mod tests {
                 MysqlGtidSet::parse(&self.executed)
             }
             async fn received(&mut self) -> Result<MysqlGtidSet, CdcError> {
-                Ok(MysqlGtidSet::default())
+                MysqlGtidSet::parse(&self.received)
             }
             async fn pause(&mut self) {}
         }
@@ -2628,6 +2631,7 @@ mod tests {
         });
         let mut replica = Reset {
             executed: format!("{A}:1-150"),
+            received: String::new(),
         };
         let another = runtime.block_on(another_history(&mut replica, &mirror, B));
         let (why, for_good) = another.expect("asked").expect("another history");
@@ -2644,11 +2648,16 @@ mod tests {
                 needed: true,
             }],
         };
-        // Nor when it was reset a moment ago, and has got nothing yet.
-        for executed in [format!("{A}:1-150"), String::new()] {
-            let mut replica = Reset { executed };
+        // Nor when it was reset a moment ago, and has got nothing yet, or says
+        // that it got all of it from its source, which gives them out again.
+        let again = format!("{A}:1-150");
+        for (executed, received) in [(&again, ""), (&String::new(), ""), (&again, &*again)] {
+            let mut replica = Reset {
+                executed: executed.clone(),
+                received: received.to_owned(),
+            };
             let back = runtime.block_on(takes_it_back(&mut replica, &mirror, &doubted));
-            assert!(!back, "{}", replica.executed);
+            assert!(!back, "{executed} {received}");
         }
     }
 
