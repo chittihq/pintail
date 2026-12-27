@@ -298,15 +298,15 @@ struct Seen {
 type Made = (usize, bool, bool);
 
 impl Seen {
-    /// Whether a table lacks, for all that is known, what `of` wrote so, where
-    /// the server `at` has it.
-    fn counts(&self, of: usize, at: usize) -> bool {
-        let tables = || self.copied.iter();
-        let from_it = tables().all(|from| from.contains(&of) || from.contains(&at) && at != of);
+    /// Whether `table` lacks, for all that is known, what `of` wrote so, where the
+    /// server `at` has it.
+    fn counts(&self, table: usize, of: usize, at: usize) -> bool {
+        let from = &self.copied[table];
+        let from_it = from.contains(&of) || from.contains(&at) && at != of;
         if at == of {
             self.again || !from_it
         } else if self.again {
-            !tables().all(|from| from.contains(&at))
+            !from.contains(&at)
         } else {
             !from_it
         }
@@ -865,23 +865,25 @@ impl Simulation {
     /// `from` on, where the mirror `stood` before that.
     fn untold(&self, stood: Option<&LogPlace>, (first, from): (usize, u64)) -> Vec<u32> {
         let server = self.server();
-        let nothing_tells = if let Some(place) = stood {
-            // Another file has the name, and was begun within the same second,
-            // and can be read from the offset on, or is the last one, is read
-            // from its beginning, and is longer than that.
-            let not_looked_at =
-                from == 4 && server.files[first].name() == place.file && self.is_past(place);
-            !self.has(place)
-                && server.file(&place.file).is_some_and(|file| {
-                    (file.can_be_read_from(place.position) || not_looked_at)
-                        && place.begun == (file.begun, server.number())
-                })
-        } else {
-            // It has no place in this log, by a switch, an earlier release or
-            // a copy that could not ask for one, and what was seen without the
-            // mode is settled here.
-            self.stands_on != Some(server.id) && !self.is_owed_here()
-        };
+        let nothing_tells = [0, 1].map(|table| {
+            if let Some(place) = stood {
+                // Another file has the name, and was begun within the same second,
+                // and can be read from the offset on, or is the last one, is read
+                // from its beginning, and is longer than that.
+                let not_looked_at =
+                    from == 4 && server.files[first].name() == place.file && self.is_past(place);
+                !self.has(place)
+                    && server.file(&place.file).is_some_and(|file| {
+                        (file.can_be_read_from(place.position) || not_looked_at)
+                            && place.begun == (file.begun, server.number())
+                    })
+            } else {
+                // It has no place in this log, by a switch, an earlier release or
+                // a copy that could not ask for one, and what was seen without the
+                // mode is settled here.
+                self.stands_on != Some(server.id) && !self.is_owed_here(table)
+            }
+        });
         let read = server.files.iter().enumerate().skip(first);
         let read = read.flat_map(|(index, file)| {
             let events = file.events.iter();
@@ -902,19 +904,17 @@ impl Simulation {
         unseen
             .copied()
             .filter(|row| !read.contains(row))
-            .filter(|row| nothing_tells || server.forgotten.contains(row) || in_turn(*row))
+            .filter(|row| {
+                nothing_tells[table_of(*row)] || server.forgotten.contains(row) || in_turn(*row)
+            })
             .collect()
     }
 
-    fn is_owed_here(&self) -> bool {
-        if let Some((from, _, _)) = self.made
-            && self.is_cut_short()
-        {
-            // The rest comes from there as well.
-            return from != self.led_to || self.seen.get(&from).is_some_and(|seen| seen.again);
-        }
+    /// Whether what some server wrote without a name is owed here for `table`,
+    /// which is whole: one whose copy was cut short is copied anyway.
+    fn is_owed_here(&self, table: usize) -> bool {
         let mut seen = self.seen.iter();
-        seen.any(|(of, seen)| seen.counts(*of, self.led_to))
+        seen.any(|(of, seen)| seen.counts(table, *of, self.led_to))
     }
 
     fn applied(&self) -> MysqlGtidSet {
