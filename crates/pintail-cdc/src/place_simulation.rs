@@ -1836,6 +1836,9 @@ impl Simulation {
             position.opened(head, before.as_ref(), begins);
             let owed = until.as_ref().is_some_and(|until| until.owed);
             pay_what_is_owed(&self.metadata, DATABASE, position, until).expect("paid");
+            if owed && until.is_none() && self.is_outstanding {
+                self.fail("a debt is settled, and it is not known what was passed over");
+            }
             if owed && until.is_none() && placed {
                 self.is_paid(id);
             }
