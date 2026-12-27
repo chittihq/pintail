@@ -32,13 +32,12 @@ use pintail_meta::{LogPlace, MetaStore, SnapshotCheckpointRecord, SourceMark};
 use pintail_probe::SourceFlavor;
 
 use crate::{
-    ApplyBatch, CdcError, DurablePoint, SourceLogEnd, StreamPosition, Until, checkpoint_settings,
-    follow_the_log,
+    ApplyBatch, CdcError, DurablePoint, StreamPosition, Until, checkpoint_settings, follow_the_log,
     gtid::MysqlGtidSet,
     guard::{self, Known, Opened, Tells},
     lineage::{self, LogHead},
-    note_a_gap, pay_what_is_owed,
-    place::{self, Before, Open, Stand},
+    pay_what_is_owed,
+    place::{self, Stand},
 };
 
 const DATABASE: &str = "db";
@@ -122,6 +121,11 @@ impl File {
         self.events.last().map_or(HEAD, |event| event.end)
     }
 
+    fn misses_a_name(&self, applied: &MysqlGtidSet) -> bool {
+        let mut names = self.events.iter().filter_map(|event| event.name);
+        names.any(|(server, number)| !applied.contains(sid(server), None, number))
+    }
+
     fn can_be_read_from(&self, position: u64) -> bool {
         [4, HEAD].contains(&position) || self.events.iter().any(|event| event.end == position)
     }
@@ -197,10 +201,6 @@ impl Server {
             rows.remove(&row);
         }
         rows
-    }
-
-    fn owned(&self) -> MysqlGtidSet {
-        set(&self.in_flight.iter().map(|(name, _)| *name).collect())
     }
 
     /// How a file says that it began.
@@ -903,7 +903,10 @@ impl Simulation {
         let certain = match server.file(&file) {
             Some(there) if there.begun != begun => true,
             Some(there) => {
-                if there.can_be_read_from(position) || there.is != server.last().is {
+                // A stream reads the file from its beginning, and looks at the
+                // place where the server says that it ends before that.
+                let reaches = !past && (!server.rights || there.end() >= position);
+                if there.can_be_read_from(position) || there.is != server.last().is || reaches {
                     return false;
                 }
                 true
@@ -1161,7 +1164,6 @@ impl Simulation {
             file: file.name(),
             position,
             begun: (file.begun, self.server().number()),
-            whole: locked,
             ahead: executed.minus(&before).to_string(),
         };
         // In the order the copy writes them.
@@ -1446,16 +1448,13 @@ impl Simulation {
         let mut position =
             StreamPosition::from_checkpoint(record, SourceFlavor::Mysql).expect("a position");
         let applied = position.gtid_set.clone().expect("by name");
-        let before = Before {
-            owned: Some(self.server().owned()),
-            executed: self.server().committed(),
-        };
+        let executed = self.server().committed();
         if self.server().mode != ON {
             self.tell(|| "waits for gtid_mode".to_owned());
             self.owe()?;
             return Ok(false);
         }
-        if !applied.minus(&before.executed).is_empty() {
+        if !applied.minus(&executed).is_empty() {
             self.tell(|| "waits: the server lacks transactions".to_owned());
             return Ok(false);
         }
@@ -1470,63 +1469,73 @@ impl Simulation {
             |place| MysqlGtidSet::parse(&place.ahead).expect("names"),
         );
         let owes = stand.owes();
-        let asks = owes || ahead.minus(&before.executed) != ahead;
+        let asks = owes || ahead.minus(&executed) != ahead;
         // The model's part of the dump: the newest file before which it had
         // nothing that is not here, if nothing that is needed is gone.
         let files = self.server().files.clone();
         let needed = !set(&self.server().purged).minus(&applied).is_empty();
-        let opens = stand.opens(&applied, &before, !self.server().rights);
         if needed {
             return self.recovers("transactions that are needed were purged");
         }
-        let place = stand.place();
-        if let Some(why) = place.and_then(|place| self.lost(place)) {
-            let place = place.expect("it is lost");
-            let what = place::is_lost(place, why, None);
-            if self.has(place)
-                && files
-                    .iter()
-                    .any(|file| file.name() == place.file && file.can_be_read_from(place.position))
-            {
-                self.fail(&format!("the place is there: {what}"));
-            }
-            return self.recovers(&what);
-        }
-        if place.is_some_and(|place| !self.has(place)) {
-            // Another file, of the same second, passes for the one of the
-            // place. What is read of that log can come out later.
-            self.read_of[id] = None;
-        }
-        self.tick()?;
         let named = |name: &str| files.iter().position(|file| file.name() == name);
         let chosen = files
             .iter()
             .rposition(|file| set(&file.before).minus(&applied).is_empty())
             .expect("nothing that is needed is gone");
         let begins = files[chosen].name();
-        let mut at_the_place = opens == Open::AtThePlace;
-        position.whole = opens != Open::AfterALook;
-        let (first, from) = if let Some(place) = place {
-            if at_the_place || place::is_before(&place.file, &begins) {
-                at_the_place = true;
-                position.whole = true;
-                (named(&place.file).expect("it is there"), place.position)
+        let place = stand.place();
+        if let Some(place) = place {
+            // Its own file says when it was begun as it is read from there. The
+            // place is looked at where that is not the one, or ends before it.
+            let is_shorter = self.server().rights
+                && self.server().last().name() == place.file
+                && self.server().last().end() < place.position;
+            let why = if place.file == begins && !is_shorter {
+                let head = self.server().head_of(&files[chosen]);
+                place::another_file(place, place::dated(&head))
             } else {
-                (chosen, 4)
+                self.lost(place)
+            };
+            if let Some(why) = why {
+                let what = place::is_lost(place, why, None);
+                if self.has(place)
+                    && files.iter().any(|file| {
+                        file.name() == place.file && file.can_be_read_from(place.position)
+                    })
+                {
+                    self.fail(&format!("the place is there: {what}"));
+                }
+                return self.recovers(&what);
             }
-        } else if let Some((read, begun)) = stand.read_before(&begins)
-            && let Some(there) = named(read)
-            && (files[there].begun, self.server().number()) == begun
-        {
-            position.whole = true;
-            (there, 4)
-        } else {
-            (chosen, 4)
+            if !self.has(place) {
+                // Another file, of the same second, passes for the one of the
+                // place. What is read of that log can come out later.
+                self.read_of[id] = None;
+            }
+        }
+        self.tick()?;
+        let mut at_the_place = false;
+        let (first, from) = match place {
+            Some(place) if place::is_before(&place.file, &begins) => {
+                at_the_place = true;
+                (named(&place.file).expect("it is there"), place.position)
+            }
+            Some(_) => (chosen, 4),
+            None => match stand.read_before(&begins) {
+                Some((read, begun))
+                    if let Some(there) = named(read)
+                        && (files[there].begun, self.server().number()) == begun =>
+                {
+                    (there, 4)
+                }
+                _ => (chosen, 4),
+            },
         };
+        self.passes_over_no_name(&files, (first, from));
         let mut until = asks.then(|| Until {
             file: files.last().expect("a file").name(),
             owed: owes,
-            executed: before.executed,
+            executed,
         });
         position.ahead = ahead;
         if self.server().history != self.taken {
@@ -1538,6 +1547,25 @@ impl Simulation {
         }
         self.excused.extend(self.untold(first, from));
         self.read(&mut position, (first, from), at_the_place, &mut until)
+    }
+
+    /// No transaction that has a name and is missing here lies before where a
+    /// stream begins: `from` in the file `first`. It would be passed over, and
+    /// arrive after later ones, or never.
+    fn passes_over_no_name(&self, files: &[File], (first, from): (usize, u64)) {
+        let applied = self.applied();
+        let before = files.iter().enumerate().take(first + 1);
+        let before = before.flat_map(|(index, file)| {
+            let events = file.events.iter();
+            events.filter(move |event| index < first || event.end <= from)
+        });
+        for event in before {
+            if let Some((server, number)) = event.name
+                && !applied.contains(sid(server), None, number)
+            {
+                self.fail(&format!("row {} is passed over", event.row));
+            }
+        }
     }
 
     /// The file a stream opens has to tell that the server was reset.
@@ -1563,6 +1591,7 @@ impl Simulation {
         let id = self.led_to;
         // Read from there to the last file, its log has told everything.
         let placed = self.placed().is_some();
+        let at_first = self.applied();
         let files = self.server().files.clone();
         let blocked = self.unfinished();
         position.sent_by = Some(SERVERS[id].to_owned());
@@ -1605,7 +1634,11 @@ impl Simulation {
                     continue;
                 }
                 let Some((server, number)) = event.name else {
-                    return self.refuses(event.row, position, &mut durable, &files);
+                    // One that has a name is missing in the file it began in, and
+                    // what a copy brought before is in the way to it.
+                    let on_the_way = begins && file.misses_a_name(&at_first);
+                    let row = (event.row, on_the_way);
+                    return self.refuses(row, position, &mut durable, &files);
                 };
                 let applied = position.gtid_set.as_mut().expect("by name");
                 if applied.contains(sid(server), None, number) {
@@ -1637,28 +1670,10 @@ impl Simulation {
             }
         }
         self.rest(position, &mut durable, &files);
-        // As a stream that was read to the end it asks for.
-        let end = SourceLogEnd {
-            file: self.server().last().name(),
-            pos: self.server().last().end(),
-            gtid_set: Some(self.server().committed()),
-            server: Some(SERVERS[id].to_owned()),
-            clock_offset_ms: None,
-            diverged: false,
-        };
-        let read_to = position.pos.max(end.pos);
-        let place = (&mut self.metadata, DATABASE);
-        // An account without the right is not told.
-        let told = self.servers[id].rights.then_some(&end);
-        let has_a_gap =
-            note_a_gap(place, told, position, read_to, &mut durable).expect("the end of a look");
-        if has_a_gap {
-            self.tell(|| "the server has more than its log says after the place".to_owned());
-            self.note_the_place(position, &files);
-        } else if !end.gtid_set.as_ref().is_some_and(|held| {
-            let applied = position.gtid_set.as_ref().expect("by name");
-            held.minus(applied).is_empty()
-        }) {
+        // By their names a server sends all that is missing here, in one look and
+        // in the order of its log.
+        let applied = position.gtid_set.as_ref().expect("by name");
+        if !self.server().committed().minus(applied).is_empty() {
             self.fail("read to the end, and something is missing without a word");
         }
         self.stands_on = Some(id);
@@ -1666,12 +1681,6 @@ impl Simulation {
             *read = self.taken;
         }
         self.asked = None;
-        if has_a_gap {
-            if !at_the_place {
-                self.fail("read from the beginning, and something is missing");
-            }
-            return Ok(false);
-        }
         let place = self.placed().expect("a place in the log that was read");
         if !place.ahead.is_empty() {
             self.fail(&format!("read to the end, and {place:?}"));
@@ -1700,7 +1709,7 @@ impl Simulation {
     /// The stream ends at a transaction without a name.
     fn refuses(
         &mut self,
-        row: u32,
+        (row, on_the_way): (u32, bool),
         position: &StreamPosition,
         durable: &mut DurablePoint,
         files: &[File],
@@ -1715,7 +1724,8 @@ impl Simulation {
         }
         // One that is here already was written before a copy, in the file in
         // which that was made, and is read again on the way to the place.
-        if self.refused.contains(&(self.led_to, row)) && self.rows.contains(&row) {
+        let again = self.refused.contains(&(self.led_to, row)) && self.rows.contains(&row);
+        if again && !on_the_way {
             self.fail(&format!("copied again for row {row}"));
         }
         self.refusing = Some((self.led_to, row));
@@ -1734,7 +1744,10 @@ impl Simulation {
             return;
         }
         self.stands_on = Some(self.led_to);
-        if let Some(file) = files.iter().find(|file| file.name() == place.file) {
+        // A file that ends before the place is not the one that it is of.
+        if let Some(file) = files.iter().find(|file| file.name() == place.file)
+            && file.can_be_read_from(place.position)
+        {
             self.is_at(&place, file.is);
         }
     }
@@ -1834,7 +1847,7 @@ impl Simulation {
                 }
                 if let (Some(before), Some(now)) = (place, self.placed())
                     && copies == self.copies
-                    && before.whole
+                    && self.has(&before)
                     && (&before.file, before.begun) == (&now.file, now.begun)
                     && now.position < before.position
                 {

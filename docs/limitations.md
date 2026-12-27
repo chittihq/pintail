@@ -1024,7 +1024,8 @@ stays readable as a list of things to fix.
   the log's base name, where the file the mirror stood in was purged while it
   was not running or was making a long copy, or lost its end in a crash; and
   after a switch to another server while one was seen under another mode, or
-  back to that one. One look at a server that has nothing to do with the source
+  back to that one. Where one log file holds transactions of both kinds, as a
+  replica writes it under a permissive mode, it can cost one copy more. One look at a server that has nothing to do with the source
   is enough for that, as by a wrong address, as a new replica looks the same.
   The log of Pintail gives the reason each time.
 - Such a transaction is missed without a word where the mirror neither saw the
@@ -1033,7 +1034,8 @@ stays readable as a list of things to fix.
   the first change after it; or before the first start of a release that keeps
   the place, if the file is gone by then. So it is where the log was started
   over within the second, by the server's clock, in which the file before it
-  began, under the same name, and can be read from the same offset on. And
+  began, under the same name, can be read from the same offset on, and has gone
+  on in a later file by the next look. And
   servers that answer in turn at one address, each with rows that only it wrote
   without a GTID, are copied once each and no more: a row that only one of them
   has can be missing while that one answers. Take a forced snapshot then.

@@ -349,7 +349,7 @@ impl Known {
 pub(crate) struct Said {
     pub(crate) server: SourceServer,
     /// The transactions it has executed, where they have names.
-    executed: Option<MysqlGtidSet>,
+    pub(crate) executed: Option<MysqlGtidSet>,
     /// Those it numbered itself and lacked at any look, when it was asked now.
     lacked: MysqlGtidSet,
     /// Those it has numbered and not finished committing, where it says so.
@@ -379,14 +379,6 @@ pub(crate) struct Said {
 }
 
 impl Said {
-    /// What it said of its transactions, which a stream goes by.
-    pub(crate) fn before(&self) -> crate::place::Before {
-        crate::place::Before {
-            owned: self.owned.clone(),
-            executed: self.executed.clone().unwrap_or_default(),
-        }
-    }
-
     /// The server, where it was asked for its `gtid_mode` and that is not `ON`.
     pub(crate) fn without_names(&self) -> Option<&str> {
         self.mode.as_ref().map(|_| self.name())
@@ -2607,7 +2599,6 @@ mod tests {
             file: "bin.000005".to_owned(),
             position: 900,
             begun: (50, 7),
-            whole: true,
             ahead: String::new(),
         });
         let mut replica = Reset {

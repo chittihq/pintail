@@ -5448,59 +5448,67 @@ impl Mirror {
     }
 }
 
-/// A log is started over, with its history put back, within the second in which
-/// the file before it began, and under the same name. It opens at the old
-/// offset, and what stands before that would be missing without a word.
+/// The source's log is started over within the second, under the name of the file
+/// the mirror stands in, and can be read from the old offset on. What was written
+/// before that arrives with the first look, and before what came later: by the
+/// cycles of the supervisor, which follow the log, and by one that ends with it,
+/// and whether or not the account is told where the log ends.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn a_log_started_over_within_the_second_is_read_from_its_beginning() {
-    for followed in [false, true] {
-        let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
-        // Both begin with the history before them, so their offsets are alike.
-        let start_over = || {
-            let applied = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\n', '');");
-            mirror.source(&format!(
-                "RESET BINARY LOGS AND GTIDS TO 7; SET GLOBAL gtid_purged = '{}';",
-                applied.trim()
-            ));
-        };
-        start_over();
+async fn a_log_started_over_within_the_second_is_read_in_its_order() {
+    let mut wrong = Vec::new();
+    for (followed, told) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY, v INT);").await;
+        mirror.source("INSERT INTO line VALUES (1, 0), (2, 0);");
+        // Both begin with the history before them and two like statements, so
+        // their offsets are alike.
+        mirror.starts_its_log_over();
         mirror.copy_everything_again().await;
-        mirror.write(1..3);
+        let two = |one: u32, other: u32| {
+            mirror.source(&format!("UPDATE line SET v = {one} WHERE id = 1;"));
+            mirror.source(&format!("UPDATE line SET v = {other} WHERE id = 2;"));
+        };
+        two(5, 5);
         mirror.cycle().await;
-        start_over();
-        mirror.write(10..60);
-        mirror.takes_the_file_for_its_own();
-        if followed {
-            let (report, targets) = mirror.open();
-            let result = Box::pin(run_cdc(
-                &mirror.pool,
-                &mirror.metadata_path,
-                DATABASE_ID,
-                &report,
-                targets,
-                CdcOptions {
-                    blocking: false,
-                    follow: Some(std::time::Duration::from_secs(1)),
-                    ..CdcOptions::default()
-                },
-            ))
-            .await
-            .expect("a followed cycle");
-            assert!(!result.recopied);
-            assert!(
-                matches!(
-                    result.stream.watermark,
-                    pintail_cdc::Watermark::Behind { .. }
-                ),
-                "{:?}",
-                result.stream.watermark
-            );
+        mirror.starts_its_log_over();
+        // The one changes again later, the other does not.
+        two(1, 7);
+        for id in 10..60 {
+            mirror.source(&format!("INSERT INTO line VALUES ({id}, 0);"));
         }
-        assert_eq!(mirror.looks().await, (false, false), "followed: {followed}");
-        mirror.assert_exact("line");
-        assert_eq!(mirror.mirrored("line").len(), 52);
+        mirror.source("UPDATE line SET v = 2 WHERE id = 1;");
+        mirror.takes_the_file_for_its_own();
+        if !told {
+            mirror.revoke("REPLICATION CLIENT");
+        }
+        let (report, targets) = mirror.open();
+        let follow = followed.then_some(std::time::Duration::from_secs(1));
+        let result = Box::pin(run_cdc(
+            &mirror.pool,
+            &mirror.metadata_path,
+            DATABASE_ID,
+            &report,
+            targets,
+            CdcOptions {
+                blocking: false,
+                follow,
+                ..CdcOptions::default()
+            },
+        ))
+        .await
+        .expect("one look");
+        let recopied = result.recopied;
+        drop(result);
+        let source = mirror.source("SELECT * FROM line;");
+        let mut source = source.lines().map(str::to_owned).collect::<Vec<_>>();
+        source.sort();
+        let here = mirror.mirrored("line");
+        if recopied || here != source {
+            let changed = here.into_iter().filter(|row| !row.ends_with("\t0"));
+            wrong.push((followed, told, recopied, changed.collect::<Vec<_>>()));
+        }
     }
+    assert_eq!(wrong, []);
 }
 
 /// A source without transactions that have names, whose log is read by file and
@@ -5645,22 +5653,16 @@ impl Mirror {
     }
 }
 
-/// Leads each connection to one of several servers, as a balancer does: one
-/// after the other `in_turn`, or as nobody can tell.
-fn balanced(sources: &[&MysqlContainer], in_turn: bool) -> Pool {
+/// Leads each connection to the next one of several servers, as a balancer does.
+fn balanced(sources: &[&MysqlContainer]) -> Pool {
     let ports = sources.iter().map(|source| source.port).collect::<Vec<_>>();
     let host = sources[0].host.trim_matches(['[', ']']).to_owned();
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("an address");
     let port = listener.local_addr().expect("a port").port();
     std::thread::spawn(move || {
-        let mut turn = 7_u64;
         for (index, client) in listener.incoming().enumerate() {
             let Ok(client) = client else { return };
-            turn = turn
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let any = usize::try_from(turn >> 40).expect("small");
-            let next = if in_turn { index } else { any } % ports.len();
+            let next = index % ports.len();
             let Ok(server) = std::net::TcpStream::connect((host.as_str(), ports[next])) else {
                 return;
             };
@@ -5684,128 +5686,12 @@ fn balanced(sources: &[&MysqlContainer], in_turn: bool) -> Pool {
     super::source_pool(Opts::from_url(&dsn).expect("DSN"))
 }
 
-/// Two servers answer at one address, and write their logs under one name. What
-/// the one says of the end of its log is no gap in that of the other, whose
-/// offsets are higher.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the configured Docker host and mysql:8.4 image"]
-#[allow(clippy::too_many_lines)] // two servers, and what they write meanwhile
-async fn the_end_of_another_log_is_no_gap() {
-    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
-    let other = second_server(&mirror, "(1)");
-    mirror.source("SET sql_log_bin = 0; INSERT INTO line VALUES (1);");
-    let shared = "cccccccc-0000-4000-8000-00000000000c";
-    let on_both = |number: u32, here: &str, there: &str| {
-        let named = |statement: &str| {
-            format!(
-                "SET gtid_next = '{shared}:{number}'; {statement}; SET gtid_next = 'AUTOMATIC';"
-            )
-        };
-        // The replica is a moment ahead of what the other one shows.
-        other.query_batch(&named(there)).expect("there");
-        mirror.source(&named(here));
-    };
-    on_both(1, "CREATE DATABASE pad", "CREATE DATABASE pad");
-    let table = "CREATE TABLE pad.pad (v LONGTEXT)";
-    on_both(2, table, table);
-    for number in 3..9 {
-        on_both(
-            number,
-            "INSERT INTO pad.pad VALUES (REPEAT('x', 1000000))",
-            "INSERT INTO pad.pad VALUES ('x')",
-        );
-    }
-    let end = |source: &MysqlContainer| {
-        let said = source
-            .query_batch("SHOW BINARY LOG STATUS;")
-            .expect("the end");
-        said.split('\t').next().expect("a file").to_owned()
-    };
-    while end(&other) < end(&mirror.mysql) {
-        other.query_batch("FLUSH BINARY LOGS;").expect("a rotation");
-    }
-    while end(&mirror.mysql) < end(&other) {
-        mirror.source("FLUSH BINARY LOGS;");
-    }
-    on_both(
-        9,
-        "INSERT INTO pad.pad VALUES (REPEAT('x', 1000000))",
-        "INSERT INTO pad.pad VALUES ('x')",
-    );
-    mirror.copy_everything_again().await;
-    let (here, there) = (mirror.mysql.dsn(), other.dsn());
-    let pool = balanced(&[&mirror.mysql, &other], false);
-    let busy = std::sync::atomic::AtomicBool::new(true);
-    let write = |dsn: String, late: u64| {
-        let busy = &busy;
-        async move {
-            use mysql_async::prelude::Queryable as _;
-            let root = dsn.replace("pintail:pintail@", "root:pintail-root@");
-            let pool = Pool::new(Opts::from_url(&root).expect("DSN"));
-            let mut connection = pool.get_conn().await.expect("a connection");
-            tokio::time::sleep(std::time::Duration::from_millis(late)).await;
-            for number in 10_u32.. {
-                if !busy.load(std::sync::atomic::Ordering::SeqCst) {
-                    return number;
-                }
-                connection
-                    .query_drop(format!("SET gtid_next = '{shared}:{number}'"))
-                    .await
-                    .expect("a name");
-                connection
-                    .query_drop(format!("INSERT INTO app.line VALUES ({number})"))
-                    .await
-                    .expect("a row");
-                tokio::time::sleep(std::time::Duration::from_millis(8)).await;
-            }
-            0
-        }
-    };
-    mirror.pool = pool;
-    let looks = async {
-        let mut whole = String::new();
-        let mut recopied = 0;
-        for _ in 0..60 {
-            let (report, targets) = mirror.open();
-            let result = Box::pin(run_cdc(
-                &mirror.pool,
-                &mirror.metadata_path,
-                DATABASE_ID,
-                &report,
-                targets,
-                CdcOptions {
-                    blocking: false,
-                    follow: Some(std::time::Duration::from_millis(120)),
-                    ..CdcOptions::default()
-                },
-            ))
-            .await
-            .expect("a followed cycle");
-            recopied += usize::from(result.recopied);
-            let place = mirror.metadata().log_place(DATABASE_ID).expect("read");
-            whole.push(match place {
-                Some(place) if place.whole => '.',
-                Some(_) => 'x',
-                None => '-',
-            });
-        }
-        busy.store(false, std::sync::atomic::Ordering::SeqCst);
-        (whole, recopied)
-    };
-    let ((whole, recopied), _, _) = tokio::join!(looks, write(there, 0), write(here, 40));
-    assert_eq!(recopied, 0, "{whole}");
-    assert!(
-        !whole.contains('x'),
-        "read from the beginning again: {whole}"
-    );
-}
-
 /// The log was started over within the second, and a balancer leads the question
-/// for its end to another server, that has everything as well. What is missing
-/// before the place is seen all the same.
+/// for its end to another server, that has everything as well. What was written
+/// before the place arrives with the first look all the same.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn a_gap_is_seen_behind_a_balancer() {
+async fn what_is_before_the_offset_arrives_behind_a_balancer() {
     let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
     let other = second_server(&mirror, "(1)");
     let executed = |of: &MysqlContainer| {
@@ -5837,7 +5723,7 @@ async fn a_gap_is_seen_behind_a_balancer() {
         .query_batch(&format!("SET GLOBAL gtid_purged = '+{}';", missing.trim()))
         .expect("it has them");
     let here = mirror.pool.clone();
-    mirror.pool = balanced(&[&mirror.mysql, &other], true);
+    mirror.pool = balanced(&[&mirror.mysql, &other]);
     let (report, targets) = mirror.open();
     let result = Box::pin(run_cdc(
         &mirror.pool,
@@ -5857,32 +5743,8 @@ async fn a_gap_is_seen_behind_a_balancer() {
     assert!(!result.recopied);
     // It holds the tables.
     drop(result);
-    let place = mirror.metadata().log_place(DATABASE_ID).expect("read");
-    assert!(
-        place.is_some_and(|place| !place.whole),
-        "nothing is noticed"
-    );
-    mirror.pool = here;
-    assert_eq!(mirror.looks().await, (false, false));
-    mirror.assert_exact("line");
     assert_eq!(mirror.mirrored("line").len(), 52);
-}
-
-/// The same where the account may not ask where the log ends, and nothing would
-/// tell that something is missing before the place. A row that is still in the
-/// log arrives, as it did before a place was kept.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn a_gap_is_read_where_the_end_of_the_log_is_not_told() {
-    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
-    mirror.starts_its_log_over();
-    mirror.copy_everything_again().await;
-    mirror.write(1..3);
-    mirror.cycle().await;
-    mirror.starts_its_log_over();
-    mirror.write(10..60);
-    mirror.takes_the_file_for_its_own();
-    mirror.revoke("REPLICATION CLIENT");
+    mirror.pool = here;
     assert_eq!(mirror.looks().await, (false, false));
     mirror.assert_exact("line");
     assert_eq!(mirror.mirrored("line").len(), 52);

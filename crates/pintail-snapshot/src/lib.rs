@@ -2365,7 +2365,6 @@ async fn marks_of(
             file,
             position,
             begun,
-            whole: before.is_none(),
             ahead,
         };
         marks.push((SourceMark::Place, Some(place.encoded())));

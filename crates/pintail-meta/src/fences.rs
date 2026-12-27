@@ -209,9 +209,6 @@ pub struct LogPlace {
     /// When the file says that it was begun, in Unix seconds, and by the
     /// server of which number. It says the same for as long as it is there.
     pub begun: (u32, u32),
-    /// Whether every transaction before the place is here. A copy without the
-    /// global read lock can name a place that one of them is on its way to.
-    pub whole: bool,
     /// The transactions that are here and may be in a later file of this log,
     /// as they were read elsewhere. The others are in this one or before it.
     pub ahead: String,
@@ -229,23 +226,17 @@ impl LogPlace {
     pub fn encoded(&self) -> String {
         let ahead = self.ahead.split_whitespace().collect::<String>();
         format!(
-            "{} {} {} {} {} {ahead}- {}",
-            self.server,
-            self.position,
-            self.begun.0,
-            self.begun.1,
-            if self.whole { "whole" } else { "part" },
-            self.file,
+            "{} {} {} {} {ahead}- {}",
+            self.server, self.position, self.begun.0, self.begun.1, self.file,
         )
     }
 
     fn decoded(stored: &str) -> Option<Self> {
-        let mut parts = stored.splitn(7, ' ');
+        let mut parts = stored.splitn(6, ' ');
         Some(Self {
             server: parts.next()?.to_owned(),
             position: parts.next()?.parse().ok()?,
             begun: (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?),
-            whole: parts.next()? == "whole",
             ahead: parts.next()?.strip_suffix('-')?.to_owned(),
             file: parts.next().filter(|file| !file.is_empty())?.to_owned(),
         })
@@ -1379,7 +1370,6 @@ mod tests {
                 file: "bin.000001".to_owned(),
                 position: 4,
                 begun: (1, 1),
-                whole: true,
                 ahead: String::new(),
             };
             metadata
@@ -1667,7 +1657,6 @@ mod tests {
             file: "bin with a space.000001".to_owned(),
             position: 900,
             begun: (70, 1),
-            whole: false,
             ahead: "a:1-9,b:3".to_owned(),
         };
         assert_eq!(LogPlace::decoded(&place.encoded()), Some(place.clone()));

@@ -35,9 +35,7 @@ use mysql_async::binlog::events::{Event, EventData};
 use pintail_meta::{LogPlace, MetaStore, Owed};
 
 use crate::{
-    CdcError, MysqlError, SourceServer,
-    gtid::MysqlGtidSet,
-    guard,
+    CdcError, MysqlError, SourceServer, guard,
     lineage::{self, LogHead},
     log_base_name, log_order, sanitize_binlog_filename,
 };
@@ -53,27 +51,6 @@ pub(crate) struct Stand {
     /// The servers that were seen without `gtid_mode = ON`.
     owed: Vec<Owed>,
     server: String,
-}
-
-/// What the server has said before it is asked for its log.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Before {
-    /// The transactions its sessions hold, asked for first, and those it has
-    /// executed.
-    pub(crate) owned: Option<MysqlGtidSet>,
-    pub(crate) executed: MysqlGtidSet,
-}
-
-/// Where the log is opened.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Open {
-    /// At the place, with the names beside it.
-    AtThePlace,
-    /// Where the server begins by the names alone, once the place was looked
-    /// at. Something before it may be missing here.
-    AfterALook,
-    /// Where the server begins by the names alone.
-    ByName,
 }
 
 impl Stand {
@@ -113,30 +90,6 @@ impl Stand {
     pub(crate) fn owes(&self) -> bool {
         let mut owed = self.owed.iter();
         owed.any(|owed| owed.server == self.server && owed.is_unread())
-    }
-
-    /// Where the log is opened of a server that said this `before`, to which
-    /// `applied` is told.
-    ///
-    /// At the place the server passes over what is before it. That is right
-    /// where all of that is here: it was when the place was recorded, or is now
-    /// that the server has executed nothing else, and nothing is on its way. Where
-    /// it was not after all, the end of the log tells: where that is `untold`,
-    /// the place is not relied on.
-    pub(crate) fn opens(&self, applied: &MysqlGtidSet, before: &Before, untold: bool) -> Open {
-        match &self.place {
-            Some(place) if place.whole && !untold => Open::AtThePlace,
-            Some(_) => {
-                let nothing_comes = before.owned.as_ref().is_some_and(MysqlGtidSet::is_empty)
-                    && before.executed.minus(applied).is_empty();
-                if nothing_comes {
-                    Open::AtThePlace
-                } else {
-                    Open::AfterALook
-                }
-            }
-            None => Open::ByName,
-        }
     }
 
     /// Why everything has to be copied where there is no place in the log of
@@ -320,16 +273,15 @@ mod tests {
     use mysql_async::ServerError;
     use pintail_meta::{LogPlace, Owed};
 
-    use super::{Before, Open, Stand, another_file, is_of_a_nameless, next_file, refused};
-    use crate::{MysqlError, gtid::MysqlGtidSet};
+    use super::{Stand, another_file, is_of_a_nameless, next_file, refused};
+    use crate::MysqlError;
 
-    fn place(whole: bool) -> LogPlace {
+    fn place() -> LogPlace {
         LogPlace {
             server: "a".to_owned(),
             file: "bin.000005".to_owned(),
             position: 900,
             begun: (70, 1),
-            whole,
             ahead: String::new(),
         }
     }
@@ -343,13 +295,9 @@ mod tests {
         }
     }
 
-    fn set(names: &str) -> MysqlGtidSet {
-        MysqlGtidSet::parse(names).expect("a set")
-    }
-
     #[test]
     fn no_clock_says_that_a_file_is_the_same() {
-        let place = place(true);
+        let place = place();
         assert_eq!(another_file(&place, Some((70, 1))), None);
         assert!(another_file(&place, None).is_some(), "no proof");
         for other in [(69, 1), (71, 1), (70, 2)] {
@@ -386,36 +334,6 @@ mod tests {
         assert_eq!(said(1040, "Too many connections"), None);
     }
 
-    /// Without the lock a copy can name a place that a transaction before it has
-    /// yet to reach. At the place the server would pass over that one.
-    #[test]
-    fn a_place_with_something_missing_before_it_is_not_opened() {
-        let applied = set("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-9");
-        let more = set("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10");
-        let none = Some(MysqlGtidSet::default());
-        let opened = |whole, untold, owned: &Option<MysqlGtidSet>, executed: &MysqlGtidSet| {
-            let before = Before {
-                owned: owned.clone(),
-                executed: executed.clone(),
-            };
-            stand(Some(place(whole)), &[]).opens(&applied, &before, untold)
-        };
-        // Without the end of the log nothing tells that something is missing.
-        assert_eq!(opened(true, true, &none, &more), Open::AfterALook);
-        assert_eq!(opened(true, true, &none, &applied), Open::AtThePlace);
-        let opens = |whole, owned: &_, executed: &_| opened(whole, false, owned, executed);
-        assert_eq!(opens(true, &None, &more), Open::AtThePlace);
-        assert_eq!(opens(false, &none, &applied), Open::AtThePlace);
-        assert_eq!(opens(false, &none, &more), Open::AfterALook);
-        assert_eq!(
-            opens(false, &Some(more.clone()), &applied),
-            Open::AfterALook
-        );
-        assert_eq!(opens(false, &None, &applied), Open::AfterALook);
-        let nowhere = stand(None, &[]).opens(&applied, &Before::default(), false);
-        assert_eq!(nowhere, Open::ByName);
-    }
-
     #[test]
     fn a_server_is_owed_for_where_nothing_was_copied_since() {
         for (server, settled_by, copying, since, copies) in [
@@ -444,7 +362,7 @@ mod tests {
             };
             let nowhere = stand(None, std::slice::from_ref(&owed));
             assert_eq!(nowhere.owed_elsewhere().is_some(), copies, "{owed:?}");
-            assert_eq!(stand(Some(place(true)), &[owed]).owed_elsewhere(), None);
+            assert_eq!(stand(Some(place()), &[owed]).owed_elsewhere(), None);
         }
     }
 
