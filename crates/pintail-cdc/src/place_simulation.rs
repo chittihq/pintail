@@ -846,10 +846,11 @@ impl Simulation {
         // Its table was copied from this server since, and then from another one
         // that owed as well: each is copied once and no more.
         let in_turn = |row: u32| {
+            let known = self.seen.get(&server.id).filter(|seen| !seen.again);
+            let copied = known.map(|seen| &seen.copied[table_of(row)]);
             self.placed().is_none()
-                && self.seen.get(&server.id).is_some_and(|seen| {
-                    !seen.again && seen.copied[table_of(row)].contains(&server.id)
-                })
+                && !self.is_cut_short()
+                && copied.is_some_and(|from| from.contains(&server.id) && from.len() > 1)
         };
         let unseen = server.nameless.difference(&self.rows);
         unseen
@@ -1121,6 +1122,7 @@ impl Simulation {
         self.asked = None;
         self.open.remove(&id);
         self.last_read = [const { None }; 3];
+        self.files_read.clear();
         self.alone = [None; 2];
         self.deferred = false;
         self.tick()?;
