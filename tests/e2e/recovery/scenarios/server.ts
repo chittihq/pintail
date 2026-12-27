@@ -216,10 +216,11 @@ async function alone(ctx: Context, body: (subject: Subject, source: Source) => P
     })
   } finally { await source.close() }
 }
-const purgeAll = async (source: Source) => {
+const lastFile = async (source: Source) => {
   const [logs] = await source.root.query({ sql: 'SHOW BINARY LOGS', rowsAsArray: true })
-  await statement(source, `PURGE BINARY LOGS TO '${(logs as unknown[][]).at(-1)![0]}'`)
+  return String((logs as unknown[][]).at(-1)![0])
 }
+const purgeAll = async (source: Source) => statement(source, `PURGE BINARY LOGS TO '${await lastFile(source)}'`)
 const nextFiles = (source: Source) => statement(source, 'FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS')
 /**
  * A source at rest begins new files and drops the old ones. The place of the
@@ -229,11 +230,14 @@ const nextFiles = (source: Source) => statement(source, 'FLUSH BINARY LOGS; FLUS
  */
 const atRest = (ctx: Context, how: 'followed' | 'stopped' | 'earlier') => alone(ctx, async (subject, source) => {
   const file = () => subject.meta(db => db.query('SELECT binlog_file FROM checkpoints WHERE db_id=?').get(subject.id)) as { binlog_file: string }
-  const before = file().binlog_file
   const copied = await copies(subject)
   if (how === 'stopped') await ctx.stop()
   await nextFiles(source)
-  if (how === 'followed') await until('the place follows', async () => file().binlog_file > before, 30_000)
+  if (how === 'followed') {
+    // To the last of them: a place in one between is in a file that goes.
+    const last = await lastFile(source)
+    await until(`the place follows to ${last}`, async () => file().binlog_file === last, 30_000)
+  }
   if (how === 'earlier') await Bun.sleep(5_000)
   await purgeAll(source)
   const early = how === 'stopped' ? [] : await copied()
