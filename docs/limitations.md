@@ -1073,9 +1073,12 @@ stays readable as a list of things to fix.
   of the servers was ever seen under another `gtid_mode`, the table may lack what
   was written there without a GTID. What a server wrote so that was never seen
   under another mode is missing from such a table without a word.
-- A database whose DSN has `pool_max=1` cannot be copied, and neither can a
-  table of it: a copy needs two connections, and waits for the second without
-  end.
+- A DSN whose `pool_max` is not larger than the number of copy workers (four,
+  or `PINTAIL_SNAPSHOT_WORKERS`, or the tables copied if those are fewer) must
+  not be used: the copy waits for a connection without end, and it can hold the
+  global read lock meanwhile, so that every write at the source waits until the
+  copy is cancelled or the source ends the session after its `wait_timeout`,
+  eight hours by default. Leave `pool_max` out, or set it to 10 or more.
 - A table whose conversion was not recorded, as by the releases from 0.1.7 up
   to the candidates of 0.1.8 or where the statement was kept out of the binary
   log, stores new text garbled until it is resynced. Under change capture such
