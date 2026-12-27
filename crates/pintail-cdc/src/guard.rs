@@ -3058,6 +3058,69 @@ mod tests {
         assert!(is_doubted(A) && is_doubted(B), "streamed again");
     }
 
+    /// A database with one table, whose stream stands at `checkpoint`: a kind, a
+    /// set, a file and an offset.
+    fn streamed(checkpoint: (&str, Option<&str>, &str, u64)) -> (tempfile::TempDir, MetaStore) {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        let now = "2026-12-24T00:00:00Z";
+        metadata
+            .upsert_database("db-1", "app", b"unused", now)
+            .expect("a database");
+        metadata
+            .upsert_snapshot_table("db-1", "t", None, None)
+            .expect("a table");
+        let (kind, set, file, position) = checkpoint;
+        metadata
+            .upsert_snapshot_checkpoint("db-1", kind, set, Some(file), Some(position), now)
+            .expect("a position");
+        (directory, metadata)
+    }
+
+    /// Leaves an open question as release 0.1.9 does, in the wait alone.
+    fn as_0_1_9_asks(metadata: &MetaStore, server: &str) {
+        let why = ("its log went back".to_owned(), false);
+        doubt_by_log(metadata, "db-1", Some(server), why).expect("a doubt");
+        metadata
+            .set_source_mark(SourceMark::Doubted, "db-1", None)
+            .expect("nowhere else");
+    }
+
+    #[test]
+    fn a_question_of_an_earlier_release_outlives_a_saved_connection() {
+        let applied = format!("{A}:1-100");
+        let (_directory, metadata) = streamed(("gtid", Some(&applied), "bin.000007", 500));
+        as_0_1_9_asks(&metadata, A);
+        metadata
+            .update_database(
+                "db-1",
+                &pintail_meta::DatabaseUpdate {
+                    name: "app",
+                    encrypted_dsn: Some(b"another password"),
+                    mode: "cdc",
+                    include_tables: None,
+                    exclude_tables: None,
+                    poll_interval_seconds: 5,
+                    reconcile_interval_seconds: 300,
+                    keyless_policy: "auto_resync",
+                    now: "2026-12-24T00:01:00Z",
+                },
+            )
+            .expect("saved");
+        // It has purged by now what showed it, as an ordinary source does.
+        let mut now = said(A, &format!("{A}:1-150"));
+        for look in 0..2 {
+            let known = Known::of(&metadata, "db-1").expect("known");
+            let answer = decide(&known, &now, Purpose::Tables, Utc::now());
+            assert!(matches!(answer, Answer::Stands(_)), "look {look}");
+            note(&metadata, "db-1", &known, &now, &answer).expect("noted");
+        }
+        now.taken_back = true;
+        let known = Known::of(&metadata, "db-1").expect("known");
+        let answer = decide(&known, &now, Purpose::Tables, Utc::now());
+        assert!(matches!(answer, Answer::Passes { .. }));
+    }
+
     thread_local! {
         static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };

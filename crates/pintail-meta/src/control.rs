@@ -1123,8 +1123,13 @@ impl MetaStore {
         }
         if update.encrypted_dsn.is_some() {
             // How long the server before lacked transactions says nothing of
-            // the one the new address leads to.
-            self.set_source_wait(id, None)?;
+            // the one the new address leads to. What its log told holds, and an
+            // earlier release has kept that nowhere else: the next look puts
+            // it where it stays.
+            let wait = self.source_wait(id)?;
+            if !wait.is_some_and(|wait| wait.contains("\"by_log\":true")) {
+                self.set_source_wait(id, None)?;
+            }
             // Nor does it lead where any host was to be the right one.
             self.delete_setting(&crate::fences::source_any_host_key(id))?;
         }
