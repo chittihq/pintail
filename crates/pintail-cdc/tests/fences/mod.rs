@@ -6083,7 +6083,7 @@ async fn a_late_answer_of_the_log_is_read_by_nobody() {
                 let mut buffer = vec![0_u8; 64 * 1024];
                 while let Ok(read @ 1..) = from.read(&mut buffer) {
                     if is_late.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                        std::thread::sleep(std::time::Duration::from_secs(12));
+                        std::thread::sleep(std::time::Duration::from_secs(4));
                     }
                     if to.write_all(&buffer[..read]).is_err() {
                         break;
@@ -6120,7 +6120,10 @@ async fn a_late_answer_of_the_log_is_read_by_nobody() {
         let before = holds.load(std::sync::atomic::Ordering::SeqCst);
         let options = SnapshotOptions::default();
         let copied = mirror.copy_through(&pool, &report, &["line"], options, |_| {});
-        assert!(copied.await.is_err(), "it was not cut off");
+        // It goes on without what was asked.
+        assert!(copied.await.is_ok(), "nothing but a place is lost");
+        let place = mirror.metadata().log_place(DATABASE_ID).expect("read");
+        assert_eq!(place, None, "it was not cut off");
         assert!(holds.load(std::sync::atomic::Ordering::SeqCst) > before);
         // The answer comes two seconds after that.
         let started = std::time::Instant::now();
@@ -6804,5 +6807,41 @@ async fn a_purge_after_a_missed_look_costs_no_copy() {
     assert_eq!(looked, (false, false));
     mirror.write(4..6);
     assert_eq!(mirror.follows().await.expect("a look"), (false, false));
+    mirror.assert_exact("line");
+}
+
+/// The source has no connection left but those that the pool has open already. A
+/// copy needs no other.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_copy_needs_no_connection_beside_its_pool() {
+    let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    let report = mirror.probe().await;
+    mirror.store_probe(&report);
+    mirror
+        .metadata()
+        .begin_resnapshot(DATABASE_ID, None, NOW)
+        .expect("begin the copy");
+    let mut open = Vec::new();
+    for _ in 0..6 {
+        open.push(mirror.pool.get_conn().await.expect("a connection"));
+    }
+    drop(open);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let connected = "SELECT COUNT(*) FROM performance_schema.threads \
+                     WHERE PROCESSLIST_USER = 'pintail';";
+    let connected = mirror.source(connected);
+    mirror.source(&format!(
+        "SET GLOBAL max_connections = {};",
+        connected.trim()
+    ));
+    let options = SnapshotOptions::default();
+    let copied = mirror.copy_on(&report, &["line"], options, |_| {}).await;
+    // Without the tables, which would stay open with it.
+    let copied = copied.map(|_| "copied");
+    println!("full: {copied:?}");
+    mirror.source("SET GLOBAL max_connections = 151;");
+    assert!(copied.is_ok(), "{:?}", copied.err());
     mirror.assert_exact("line");
 }

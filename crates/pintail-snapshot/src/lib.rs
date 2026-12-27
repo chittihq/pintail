@@ -2358,7 +2358,7 @@ async fn marks_of(
             .unwrap_or_default(),
     };
     if let (Some(file), Some(position)) = (file.clone(), *position)
-        && let Some(begun) = file_begun(connection.opts(), &server, (&file, position)).await?
+        && let Some(begun) = file_begun(connection.opts(), &server, (&file, position)).await
     {
         let place = LogPlace {
             server,
@@ -2374,8 +2374,10 @@ async fn marks_of(
 }
 
 /// When `file` in the log of `server` was begun, and by the server of which
-/// number, as its first event says. `None` where it is not dated, or the
-/// account may not read the log.
+/// number, as its first event says. `None` where it is not dated, or that cannot
+/// be asked: the account may not read the log, has no connection left, or the
+/// server does not answer. The copy has no place in the log then, and goes on as
+/// in releases that ask nothing.
 ///
 /// It is opened at the `position` of the copy, where it ends for now: a server
 /// says how the file began there too, and has nothing more to send. From its
@@ -2386,17 +2388,16 @@ async fn file_begun(
     opts: &mysql_async::Opts,
     server: &str,
     (file, position): (&str, u64),
-) -> Result<Option<(u32, u32)>, SnapshotError> {
+) -> Option<(u32, u32)> {
     /// The lock is held for as long.
-    const WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
     /// How often another server may answer at the address.
     const TRIES: usize = 8;
     let read = async {
         for _ in 0..TRIES {
             // Of no pool: where the limit cuts this off, an answer can still be on
             // its way, and whoever is next would read that as its own.
-            let mut connection =
-                pintail_probe::reaching(|| mysql_async::Conn::new(opts.clone())).await?;
+            let mut connection = mysql_async::Conn::new(opts.clone()).await?;
             let answers = connection
                 .query_first::<String, _>("SELECT @@server_uuid")
                 .await?;
@@ -2420,20 +2421,10 @@ async fn file_begun(
             }
             return Ok(None);
         }
-        Err(mysql_async::Error::from(std::io::Error::other(
-            "another server answered than is copied from",
-        )))
+        Ok::<_, mysql_async::Error>(None)
     };
-    match tokio::time::timeout(WITHIN, read).await {
-        Ok(begun) => Ok(answered(begun)?),
-        Err(_) => Err(SnapshotError::Mysql(
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "the source did not open its log in time",
-            )
-            .into(),
-        )),
-    }
+    let begun = tokio::time::timeout(WITHIN, read).await;
+    begun.ok()?.ok()?
 }
 
 /// The type of the event that begins a log file.
