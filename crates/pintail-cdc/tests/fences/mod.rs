@@ -6743,3 +6743,38 @@ async fn no_other_connection_vouches_for_the_stream_of_a_clone() {
     assert_eq!(mirror.follows().await.expect("a look"), (false, false));
     mirror.assert_exact("line");
 }
+
+/// The source takes most of the time that a stream may take to open, and what is
+/// asked beside it takes the rest. The stream is read all the same.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_look_takes_no_time_from_the_opening() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    mirror.source("FLUSH BINARY LOGS;");
+    mirror.write(4..6);
+    mirror.pool = mirror.between(
+        |_| std::thread::sleep(std::time::Duration::from_secs(3)),
+        |_| std::thread::sleep(std::time::Duration::from_secs(12)),
+    );
+    let (report, targets) = mirror.open();
+    let ended = Box::pin(run_cdc(
+        &mirror.pool,
+        &mirror.metadata_path,
+        DATABASE_ID,
+        &report,
+        targets,
+        CdcOptions {
+            blocking: false,
+            max_reconnect_attempts: 0,
+            stream_stall: std::time::Duration::from_secs(5),
+            ..CdcOptions::default()
+        },
+    ))
+    .await;
+    let ended = ended.map(|ended| ended.recopied);
+    println!("slow: {ended:?}");
+    assert!(matches!(ended, Ok(false)), "{ended:?}");
+    mirror.assert_exact("line");
+}

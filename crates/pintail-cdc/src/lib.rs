@@ -1031,8 +1031,9 @@ async fn run_cdc_inner(
         // A source that accepts the connection and then answers nothing would
         // hold the open for good; past the stall bound it is a connection
         // failure like any other.
-        let opened = tokio::time::timeout(
-            options.stream_stall,
+        let opens = tokio::time::Instant::now();
+        let opened = tokio::time::timeout_at(
+            opens + options.stream_stall,
             Box::pin(open_stream(
                 (pool, &mut asked),
                 &metadata,
@@ -1042,7 +1043,7 @@ async fn run_cdc_inner(
                 options.blocking || follow_until.is_some(),
                 (
                     !(snapshot_fences.is_empty() && read_to.is_empty()),
-                    options.stream_stall,
+                    opens + PROVES_WITHIN.min(options.stream_stall / 2),
                 ),
             )),
         )
@@ -5936,7 +5937,7 @@ async fn open_stream(
     position: &StreamPosition,
     server_id: u32,
     blocking: bool,
-    (end, stall): (bool, Duration),
+    (end, looks_until): (bool, tokio::time::Instant),
 ) -> Result<Option<OpenedStream>, CdcError> {
     let mut connection = pintail_probe::connect(pool).await?;
     // The server this stream reads, asked on its own connection before the
@@ -5999,14 +6000,15 @@ async fn open_stream(
         &said,
         &stand,
         (position, server_id, blocking),
-        (end, stall),
+        (end, looks_until),
     ))
     .await?;
     Ok(Some((begun, said.server, end, source)))
 }
 
-/// So long it is asked at most whether something was passed over: a server gives
-/// up a stream that waits.
+/// So long after the opening began it is asked at most whether something was passed
+/// over: a server gives up a stream that waits. It is no more than half of the time
+/// that the opening may take, so that what is asked never ends that.
 const PROVES_WITHIN: Duration = Duration::from_secs(15);
 
 /// Whether a server that begins in a later file passed over something.
@@ -6146,7 +6148,7 @@ async fn open_by_name(
     said: &guard::Said,
     stand: &place::Stand,
     (position, server_id, blocking): (&StreamPosition, u32, bool),
-    (end, stall): (bool, Duration),
+    (end, looks_until): (bool, tokio::time::Instant),
 ) -> Result<(Begun, Option<SourceLogEnd>), CdcError> {
     if let Some(reason) = stand.owed_elsewhere() {
         return Err(CdcError::NeedsResync { reason });
@@ -6189,12 +6191,19 @@ async fn open_by_name(
         let known = (position, &applied, ends.as_ref());
         prove(source, &said.server, stand, known, (&begins, refused), asks).await
     });
-    // That is all the time that the waiting stream has, and the rest is needed.
-    let looked = tokio::time::timeout(PROVES_WITHIN.min(stall / 2), Box::pin(looked)).await;
-    begun.stays = !matches!(looked, Ok(Ok(Some(Proof::Gone))));
+    let looked = async {
+        // Not even begun where the opening has taken all of the time.
+        if tokio::time::Instant::now() >= looks_until {
+            return Ok(None);
+        }
+        let looked = tokio::time::timeout_at(looks_until, Box::pin(looked)).await;
+        looked.unwrap_or(Ok(None))
+    };
+    let looked = looked.await;
+    begun.stays = !matches!(looked, Ok(Some(Proof::Gone)));
     match looked {
         // What the stream says of its own file stands against it.
-        Ok(Ok(Some(Proof::Whole { last, looked }))) if begun.doubted.is_none() => {
+        Ok(Some(Proof::Whole { last, looked })) if begun.doubted.is_none() => {
             begun.looked = looked;
             // The mode is ON by now, so it was before that file ends.
             begun.until = last.filter(|_| asks).map(|file| Until {
@@ -6204,21 +6213,18 @@ async fn open_by_name(
             });
         }
         // As if this stream had come to it.
-        Ok(Ok(Some(Proof::Refused(error)))) => {
+        Ok(Some(Proof::Refused(error))) => {
             begun.first.clear();
             begun.first.push_back(Some(Err(error)));
         }
         // It goes on by the names alone, and so does all that follows: also where
         // the other connection fails, which releases without a place do not open.
-        Ok(
-            Ok(None | Some(Proof::Whole { .. } | Proof::Gone | Proof::Missing))
-            | Err(CdcError::Mysql(_) | CdcError::SplitSource { .. }),
-        )
-        | Err(_) => {
+        Ok(None | Some(Proof::Whole { .. } | Proof::Gone | Proof::Missing))
+        | Err(CdcError::Mysql(_) | CdcError::SplitSource { .. }) => {
             let from = stand.passed_over(&begins, &applied);
             begun.unproven = stand.place().cloned().or(from);
         }
-        Ok(Ok(Some(Proof::Waits(error))) | Err(error)) => return Err(error),
+        Ok(Some(Proof::Waits(error))) | Err(error) => return Err(error),
     }
     Ok((begun, ends.filter(|_| end)))
 }
