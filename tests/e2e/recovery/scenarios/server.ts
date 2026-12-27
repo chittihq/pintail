@@ -223,10 +223,11 @@ const lastFile = async (source: Source) => {
 const purgeAll = async (source: Source) => statement(source, `PURGE BINARY LOGS TO '${await lastFile(source)}'`)
 const nextFiles = (source: Source) => statement(source, 'FLUSH BINARY LOGS; FLUSH BINARY LOGS; FLUSH BINARY LOGS')
 /**
- * A source at rest begins new files and drops the old ones. The place of the
- * mirror follows, and nothing is copied. Where it could not, as it did not run,
- * the files in between may have held a transaction without a name. A place an
- * earlier release left did not follow, and says nothing.
+ * A source at rest begins new files and drops the old ones, and nothing is
+ * copied. The place of the mirror follows. Where it could not, as it did not run,
+ * the files in between may have held a transaction without a name: the log says
+ * that they were not looked through. A place an earlier release left did not
+ * follow, and says nothing.
  */
 const atRest = (ctx: Context, how: 'followed' | 'stopped' | 'earlier') => alone(ctx, async (subject, source) => {
   const file = () => subject.meta(db => db.query('SELECT binlog_file FROM checkpoints WHERE db_id=?').get(subject.id)) as { binlog_file: string }
@@ -246,8 +247,8 @@ const atRest = (ctx: Context, how: 'followed' | 'stopped' | 'earlier') => alone(
   await subject.sql(round(2))
   wrong.push(...await exact(subject, 'written-after'))
   const taken = [...early, ...await copied()]
-  ctx.check('server:a-source-at-rest-costs-what-it-must', taken.length === (how === 'stopped' ? 1 : 0), taken.join(', '))
-  if (how === 'stopped') ctx.check('server:the-log-says-why', taken.some(line => /where this mirror stands at \d+, is gone/.test(line)), taken.join(', '))
+  ctx.check('server:a-source-at-rest-costs-nothing', !taken.length, taken.join(', '))
+  if (how === 'stopped') ctx.check('server:the-log-says-what-was-not-looked-at', ctx.logLines(/goes on by GTIDs after \S+, which the source purged before it was looked through/).length === 1)
   ctx.check('server:a-source-at-rest-is-exact', !wrong.length, wrong.join(' || '))
   await subject.prove()
 })
@@ -1914,7 +1915,7 @@ const hangs = (ctx: Context, unread = false) => pair(ctx, async (subject, primar
 
 /**
  * The commit ends and the file it is in is purged before the mirror looks again: the log cannot say any more that it is the same transaction.
- * Nobody is asked about the server. What else that file held cannot be told, so everything is copied once, for that reason alone.
+ * Nobody is asked about the server, and nothing is copied: a purge says nothing against a source.
  */
 const hangsAndPurged = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await promote(replica)
@@ -1941,9 +1942,8 @@ const hangsAndPurged = (ctx: Context) => pair(ctx, async (subject, primary, repl
   wrong.push(...await exact(subject, 'goes-on'))
   const again = await copied()
   const asked = ctx.reports.filter(report => report.level === 'error').map(report => report.message)
-  const gone = (line: string) => /cdc\.resnapshot .*where this mirror stands at \d+, is gone/.test(line)
-  ctx.check('server:a-purge-is-no-reset', !wrong.length && asked.every(gone), [...wrong, ...asked].join(' || '))
-  ctx.check('server:a-purged-place-costs-one-copy', again.length === 1 && again.every(gone), again.join(' || '))
+  ctx.check('server:a-purge-is-no-reset', !wrong.length && !asked.length, [...wrong, ...asked].join(' || '))
+  ctx.check('server:a-purged-place-costs-no-copy', !again.length, again.join(' || '))
   await subject.prove()
 })
 
