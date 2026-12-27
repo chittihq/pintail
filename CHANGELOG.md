@@ -77,7 +77,9 @@ its `gtid_mode` was changed.
   a default over a nullable column. A client that relied on `NOT NULL` read a
   wrong value for the NULL. Text functions such as `CONCAT` and `REPLACE` are
   nullable under a strict `sql_mode` alone, and functions that always have a
-  value (`LENGTH(x)`, `ABS(x)`) follow their argument.
+  value (`LENGTH(x)`, `ABS(x)`) follow their argument. `LPAD`, `RPAD` and
+  `REPEAT` to a length that is not a constant, or is very large, are nullable in
+  every mode.
 
 ### Fixed
 
@@ -131,7 +133,8 @@ its `gtid_mode` was changed.
   taken for that column and the statement refused.
 - `ORDER BY o.k` in a subquery, with `o` a table of the outer query, sorts by
   nothing, as in MySQL. It sorted by a select item of that name, so that `LIMIT`
-  took another row, or was refused with error 1054.
+  took another row, or was refused with error 1054. An alias beside a subquery
+  in a key, `ORDER BY k * (SELECT ...)`, is read as the alias. It was refused.
 - `ORDER BY` a column of a `LATERAL` set operation that selects an outer `ENUM`
   sorts by its text, as in MySQL. It sorted by the place in the declaration.
 - Long and deep statements no longer end the server: a few hundred conditions
@@ -173,7 +176,8 @@ its `gtid_mode` was changed.
   until it is answered, for sources with GTIDs and for those read by file and
   offset, and also when another server answers in between. It could be
   forgotten, and once the source had deleted its old log files everything was
-  copied from it unasked.
+  copied from it unasked. A question that 0.1.9 has asked is taken over, and one
+  is kept when the database is switched to polling.
 - Whether a source's log was started over is asked again when the source was too
   busy to say, as at too many connections. The question was dropped for good, and
   the mirror went on reading.

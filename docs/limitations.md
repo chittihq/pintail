@@ -98,7 +98,10 @@ stays readable as a list of things to fix.
   queries, each reading its tables from scratch - a top-N-per-group query
   over a hundred thousand groups runs a hundred thousand inner queries.
   The joined rows are held in memory under the query ceiling, and a query
-  using `RAND()` or `UUID()` runs once per outer row. Predicates on the
+  using `RAND()` or `UUID()` runs once per outer row. A correlated subquery
+  that has a `LATERAL` table or a `JSON_TABLE` in its own FROM runs once per
+  distinct outer row as well, unless every column in it is written with its
+  table: 3,000 outer rows took 0.5 to 1.1 seconds. Predicates on the
   tables to its left are applied first; the join order is the written one.
   Three positions reject with an error naming LATERAL: a `LATERAL` table
   inside a parenthesized join, one followed in its join chain by a
@@ -622,7 +625,9 @@ stays readable as a list of things to fix.
 - `GROUP BY ... WITH ROLLUP` is refused beside `SELECT DISTINCT` and
   beside a window function. `GROUPING()` is accepted in the select list and
   in `HAVING` and refused in `ORDER BY`; name the select item
-  (`GROUPING(a) AS g ... ORDER BY g`) instead. A key of a rollup over a
+  (`GROUPING(a) AS g ... ORDER BY g`) instead. With a key named like a unit,
+  `GROUP BY day WITH ROLLUP`, `TIMESTAMPDIFF(DAY, MIN(a), MAX(a))` is refused.
+  A key of a rollup over a
   join keeps its column's type (YEAR, TINYINT) where `MySQL`'s plan may copy
   the rows first and declare it INT.
 - `UUID()` returns a random (version 4) identifier where MySQL returns a
@@ -637,6 +642,13 @@ stays readable as a list of things to fix.
   evaluated in the subquery, where MySQL evaluates it in the outer query:
   `(SELECT SUM(o.x) FROM t WHERE ...)` can answer something else than MySQL,
   or answer where MySQL reports error 1242.
+- A select alias used inside a subquery of an `ORDER BY` key,
+  `ORDER BY (SELECT MAX(w.id) * k FROM w)`, is read as the outer query's column
+  `k` if that has one, and the rows can come in another order than in MySQL.
+- `ORDER BY` of a set operation takes some keys that MySQL refuses with error
+  1250: `ORDER BY l.k`, with `l` another table, sorts by the output column `k`,
+  and a column that an `EXCEPT`, an `INTERSECT` or a grouped first query does
+  not return is accepted, or fails with an internal error.
 - `COUNT(DISTINCT x)` over an expression that reads no column and differs
   from row to row (`UUID()`, `UUID_SHORT()`, `RAND()`) counts every row.
   MySQL's answer depends on its plan: 1 in an ungrouped query, every row
@@ -1408,7 +1420,11 @@ stays readable as a list of things to fix.
   long as the longest name it allows. `GET_FORMAT` is declared `NOT NULL`,
   too, and so are `USER()`, `CHARSET()` and `COLLATION()` under a strict
   `sql_mode`, where MySQL says nullable. `MAKE_SET` and `EXPORT_SET` are
-  declared nullable, where MySQL says `NOT NULL`.
+  declared nullable, where MySQL says `NOT NULL`. Without a strict `sql_mode`,
+  text functions such as `CONCAT` and `REPEAT` over a `TEXT`, `BLOB` or
+  `VARBINARY` column, or over another text function, are declared `NOT NULL`
+  also where MySQL, by the longest text there can be, says nullable. If the
+  answer is longer than `max_allowed_packet` it is a NULL in such a column.
 - `FROM_DAYS(n)` is NULL for `n` from 3,652,425 to 3,652,499, as in MySQL, but
   `FROM_DAYS(n) NOT IN (SELECT ...)` can leave out such a row that MySQL keeps.
 - `caching_sha2_password` serves both the fast-auth exchange and the
