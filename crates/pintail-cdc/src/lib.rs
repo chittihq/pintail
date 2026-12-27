@@ -5796,6 +5796,16 @@ struct Until {
 }
 
 impl Begun {
+    fn of(stream: BinlogStream, ahead: &MysqlGtidSet) -> Self {
+        Self {
+            stream,
+            first: ReadAlready::new(),
+            at_the_place: false,
+            until: None,
+            ahead: ahead.clone(),
+        }
+    }
+
     /// The file the stream begins in, by its first event. `None` where it
     /// fails before it says so, and an error where another server sends it than
     /// `answers`: its files say nothing of the log of that one.
@@ -5956,6 +5966,67 @@ async fn open_stream(
     Ok(Some((begun, said.server, end, source)))
 }
 
+/// Opens the log for good, once the stream that said where the server `begins`
+/// is closed. `refused` is what that one had against the place.
+async fn open_after_the_look(
+    source: &Source,
+    said: &guard::Said,
+    stand: &place::Stand,
+    (position, server_id, blocking): (&StreamPosition, u32, bool),
+    (begins, refused, ahead): (&str, Option<&'static str>, &MysqlGtidSet),
+) -> Result<Begun, CdcError> {
+    let answers = said.server.id;
+    let request = position.request(server_id, blocking)?;
+    // A server steps over files that have no transaction with a name. Where it
+    // begins in a later one than the mirror stands in, or has read last, the
+    // log is read from there. Nothing with a name is missing before that.
+    let passed_over = match stand.place() {
+        Some(place) if place::is_before(&place.file, begins) => {
+            Some(at_the_place(position, place, server_id, blocking)?)
+        }
+        Some(_) => None,
+        None => match stand.read_before(begins) {
+            Some(read) if place::still_has(source, &said.server, read).await? => {
+                let request = position.request(server_id, blocking)?;
+                Some(request.with_filename(read.0.as_bytes()).with_pos(4))
+            }
+            _ => None,
+        },
+    };
+    let by_name = passed_over.is_none();
+    // Behind an address with several servers, to the same one.
+    let connection = guard::connects(source.again().pool()).await?;
+    let mut begun = Begun::of(
+        dump(connection, passed_over.unwrap_or(request)).await?,
+        ahead,
+    );
+    begun.at_the_place = !by_name && stand.place().is_some();
+    // It can be another one by now: a file was not to be opened a moment ago, or
+    // the log has gone on.
+    let now = if by_name {
+        begun.begins_in(answers).await?
+    } else {
+        None
+    };
+    if let Some(now) = &now
+        && now != begins
+        && stand.file().is_some_and(|file| place::is_before(file, now))
+    {
+        // What is passed over is read by the next look.
+        let why = "the source went on in another file of its log just now";
+        return Err(CdcError::Mysql(std::io::Error::other(why).into()));
+    }
+    if let Some(place) = stand.place()
+        && (begun.at_the_place || now.as_ref() == Some(&place.file))
+        && let Some(why) = begun.lost(place, answers).await?
+    {
+        return Err(CdcError::NeedsResync {
+            reason: place::is_lost(place, refused.unwrap_or(why), Some(begins)),
+        });
+    }
+    Ok(begun)
+}
+
 /// The same by the names of the transactions, from where the mirror has a
 /// `stand` in the log of that server. [`CdcError::NeedsResync`] where it cannot
 /// go on from there.
@@ -5981,65 +6052,70 @@ async fn open_by_name(
     let asks = owes || ahead.minus(&executed) != ahead;
     let ends = log_end_on(&mut connection).await;
     let ends = ends.map(|ends| ends.seen_from(position));
-    // By the names alone: from the last file on before which nothing that has one
-    // is missing here, and all of that file. The place is a proof only. At the
-    // place the server would pass over what is missing before it.
-    let mut begun = Begun {
-        stream: dump(connection, position.request(server_id, blocking)?).await?,
-        first: ReadAlready::new(),
-        at_the_place: false,
-        until: None,
-        ahead,
-    };
+    let answers = said.server.id;
     let lost = |place: &LogPlace, why, goes_on_in: Option<&str>| CdcError::NeedsResync {
         reason: place::is_lost(place, why, goes_on_in),
     };
-    let mut begins = begun.begins_in(said.server.id).await?;
-    if let (Some(place), Some(first)) = (stand.place(), begins.clone()) {
+    // Where the log has gone on in another file, or it is not told, this stream
+    // is there to say in which one the server begins, and is closed before
+    // anything else is asked: an account can have a limit of one connection. One
+    // that waits for the log to go on would keep it.
+    let apart = stand.file().is_some_and(|file| {
+        let is_the_last = |ends: &SourceLogEnd| ends.file == file;
+        !ends.as_ref().is_some_and(is_the_last)
+    });
+    // By the names alone: from the last file on before which nothing that has one
+    // is missing here, and all of that file. The place is a proof only. At the
+    // place the server would pass over what is missing before it.
+    let request = position.request(server_id, blocking && !apart)?;
+    let mut begun = Begun::of(dump(connection, request).await?, &ahead);
+    let Some(begins) = begun.begins_in(answers).await? else {
+        // Nothing follows from a stream that fails before it begins.
+        return Ok((begun, ends.filter(|_| end)));
+    };
+    let mut refused = None;
+    let mut looks = false;
+    if let Some(place) = stand.place() {
         // Its own file is read from its beginning, and says when that was.
-        let refused = if place.file == first {
-            begun.lost(place, said.server.id).await?
-        } else {
-            None
-        };
+        if place.file == begins {
+            refused = begun.lost(place, answers).await?;
+        }
         let is_shorter = |ends: &SourceLogEnd| ends.file == place.file && ends.pos < place.position;
-        if place.file != first || refused.is_some() || ends.as_ref().is_some_and(is_shorter) {
-            if let Some(why) = place::look(source, &said.server, place).await? {
-                let end = ends.as_ref().map(|ends| ends.file.clone());
-                waits_for_the_last(source, &said.server, (place, why), end).await?;
-                return Err(lost(place, why, Some(&first)));
-            }
-            // It was refused for a moment.
-            if let Some(why) = refused {
-                let connection = pintail_probe::connect(source.again().pool()).await?;
-                begun.stream = dump(connection, position.request(server_id, blocking)?).await?;
-                begun.first.clear();
-                begins = begun.begins_in(said.server.id).await?;
-                if begins.as_ref() == Some(&place.file)
-                    && begun.lost(place, said.server.id).await?.is_some()
-                {
-                    return Err(lost(place, why, None));
-                }
-            }
-        }
+        looks = place.file != begins || refused.is_some() || ends.as_ref().is_some_and(is_shorter);
     }
-    // Nothing follows from a stream that fails before it begins.
-    if let Some(begins) = begins {
-        if asks {
-            let file = match &ends {
-                Some(ends) => Some(ends.file.clone()),
-                None => place::last_file(source, &said.server, &begins).await?,
-            };
-            // The mode is ON by now, so it was before that file ends.
-            begun.until = file.map(|file| Until {
-                file,
-                owed: owes,
-                executed,
-            });
-        }
+    let mut open = Some(begun);
+    if apart || looks {
+        let Begun { stream, .. } = open.take().expect("it was opened");
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.close()).await;
+    }
+    if let Some(place) = stand.place().filter(|_| looks)
+        && let Some(why) = place::look(source, &said.server, place).await?
+    {
+        let end = ends.as_ref().map(|ends| ends.file.clone());
+        waits_for_the_last(source, &said.server, (place, why), end).await?;
+        return Err(lost(place, why, Some(&begins)));
+    }
+    let until = if asks {
+        let file = match &ends {
+            Some(ends) => Some(ends.file.clone()),
+            None => place::last_file(source, &said.server, &begins).await?,
+        };
+        // The mode is ON by now, so it was before that file ends.
+        file.map(|file| Until {
+            file,
+            owed: owes,
+            executed,
+        })
+    } else {
+        None
+    };
+    let mut begun = if let Some(begun) = open {
+        begun
+    } else {
         let places = (position, server_id, blocking);
-        read_what_is_passed_over(source, &said.server, stand, places, &mut begun, &begins).await?;
-    }
+        open_after_the_look(source, said, stand, places, (&begins, refused, &ahead)).await?
+    };
+    begun.until = until;
     Ok((begun, ends.filter(|_| end)))
 }
 
@@ -6135,47 +6211,6 @@ async fn waits_for_the_last(
     };
     if last.as_ref() == Some(&place.file) {
         return Err(cannot_open_the_last(&place.file));
-    }
-    Ok(())
-}
-
-/// A server steps over files that have no transaction with a name. Where it has
-/// `begun` in a later file than the one the mirror stands in, or has read last,
-/// the log is read from there.
-async fn read_what_is_passed_over(
-    source: &Source,
-    server: &SourceServer,
-    stand: &place::Stand,
-    (position, server_id, blocking): (&StreamPosition, u32, bool),
-    begun: &mut Begun,
-    begins: &str,
-) -> Result<(), CdcError> {
-    let passed_over = match stand.place() {
-        Some(place) if place::is_before(&place.file, begins) => {
-            begun.at_the_place = true;
-            Some(at_the_place(position, place, server_id, blocking)?)
-        }
-        Some(_) => None,
-        None => match stand.read_before(begins) {
-            Some(read) if place::still_has(source, server, read).await? => {
-                let request = position.request(server_id, blocking)?;
-                Some(request.with_filename(read.0.as_bytes()).with_pos(4))
-            }
-            _ => None,
-        },
-    };
-    if let Some(request) = passed_over {
-        // Behind an address with several servers, to the same one.
-        let connection = pintail_probe::connect(source.again().pool()).await?;
-        begun.stream = dump(connection, request).await?;
-        begun.first.clear();
-        if let Some(place) = stand.place()
-            && let Some(why) = begun.lost(place, server.id).await?
-        {
-            return Err(CdcError::NeedsResync {
-                reason: place::is_lost(place, why, Some(begins)),
-            });
-        }
     }
     Ok(())
 }

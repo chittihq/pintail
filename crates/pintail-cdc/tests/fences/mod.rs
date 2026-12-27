@@ -5093,6 +5093,63 @@ async fn a_look_that_is_refused_says_nothing_against_a_source() {
     mirror.assert_exact("line");
 }
 
+/// An account that may have one connection at a time comes to what was written
+/// after the source has begun another log file, whether or not it is told where
+/// the log ends. The source counts the stream of the look before until it has
+/// sent something to it, so some looks are refused.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn an_account_with_one_connection_goes_on_after_a_rotation() {
+    const LOOKS: u32 = 8;
+    let mut stuck = Vec::new();
+    for (followed, told) in [(true, true), (true, false), (false, true)] {
+        let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.write(1..4);
+        mirror.copy_everything_again().await;
+        if !told {
+            mirror.revoke("REPLICATION CLIENT");
+        }
+        mirror.limit(1);
+        for rotation in 0..3 {
+            mirror.source("FLUSH BINARY LOGS;");
+            let mut refused = None;
+            for look in 0..LOOKS {
+                let id = 10 + rotation * LOOKS + look;
+                mirror.write(id..id + 1);
+                let (report, targets) = mirror.open();
+                let ended = Box::pin(run_cdc(
+                    &mirror.pool,
+                    &mirror.metadata_path,
+                    DATABASE_ID,
+                    &report,
+                    targets,
+                    CdcOptions {
+                        blocking: false,
+                        follow: followed.then_some(std::time::Duration::from_secs(1)),
+                        ..CdcOptions::default()
+                    },
+                ))
+                .await;
+                match ended {
+                    Ok(result) => {
+                        assert!(!result.recopied, "{followed} {told} {rotation}");
+                        refused = None;
+                        break;
+                    }
+                    Err(error) => refused = Some(error.to_string()),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            if refused.is_some() {
+                stuck.push((followed, told, rotation, refused));
+                break;
+            }
+            mirror.assert_exact("line");
+        }
+    }
+    assert_eq!(stuck, []);
+}
+
 /// A keyless table that cannot be copied, as the global read lock is not to be
 /// had, stays without its copy. The others are whole, and what is owed is
 /// settled by that: two servers that answer in turn are copied once each.

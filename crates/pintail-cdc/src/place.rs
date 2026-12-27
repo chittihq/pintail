@@ -85,6 +85,12 @@ impl Stand {
         self.place.as_ref()
     }
 
+    /// The file the mirror stands in, or has read last.
+    pub(crate) fn file(&self) -> Option<&str> {
+        let place = self.place.as_ref().map(|place| place.file.as_str());
+        place.or_else(|| self.read_before.as_ref().map(|(file, _)| file.as_str()))
+    }
+
     /// Whether this server was seen without `gtid_mode = ON`, and its log not
     /// read past that.
     pub(crate) fn owes(&self) -> bool {

@@ -834,6 +834,21 @@ pub(crate) async fn opens_in_time(
     Ok(opened)
 }
 
+/// A connection, once there is room for it: a server counts one for a moment
+/// after it was closed.
+pub(crate) async fn connects(pool: &Pool) -> Result<Conn, MysqlError> {
+    const TRIES: usize = 10;
+    for _ in 1..TRIES {
+        match pintail_probe::connect(pool).await {
+            Err(MysqlError::Server(said)) if matches!(said.code, 1203 | 1226) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            answer => return answer,
+        }
+    }
+    pintail_probe::connect(pool).await
+}
+
 /// [`open_log`], of the `server` that `source` leads to.
 pub(crate) async fn open_log_of(
     source: &Source,
@@ -853,7 +868,7 @@ pub(crate) async fn open_log_of(
         refused: None,
     };
     let read = async {
-        let connection = pintail_probe::connect(&source.pool).await?;
+        let connection = connects(&source.pool).await?;
         let mut stream = connection.get_binlog_stream(request).await?;
         // Up to the first event at the place: where that is in the middle of
         // one, the server finds out only when it reads it.
