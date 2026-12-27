@@ -1141,18 +1141,12 @@ async fn run_cdc_inner(
                     && !options.stop.as_ref().is_some_and(CycleStop::requested)
                 {
                     let within = options.stream_stall;
-                    observed.end = end_of_what_is_read(
-                        &source,
-                        end_at_open.as_ref(),
-                        database_id,
-                        within,
-                        &position,
-                    )
-                    .await;
+                    observed.end =
+                        end_of_what_is_read(&source, database_id, within, &position).await;
                     let read_to = logged_position.max(position.pos);
                     note_a_gap(
                         (&mut metadata, database_id),
-                        observed.end.as_ref(),
+                        observed.end.as_ref().or(end_at_open.as_ref()),
                         &mut position,
                         read_to,
                         &mut durable,
@@ -1477,7 +1471,6 @@ async fn run_cdc_inner(
                         {
                             lift_failure_at = end_of_what_is_read(
                                 &source,
-                                end_at_open.as_ref(),
                                 database_id,
                                 options.stream_stall,
                                 &position,
@@ -1555,7 +1548,6 @@ async fn run_cdc_inner(
                             && !options.stop.as_ref().is_some_and(CycleStop::requested)
                             && let Some(end) = end_of_what_is_read(
                                 &source,
-                                end_at_open.as_ref(),
                                 database_id,
                                 options.stream_stall,
                                 &position,
@@ -1616,7 +1608,7 @@ async fn run_cdc_inner(
                     come_to_rest!();
                     note_a_gap(
                         (&mut metadata, database_id),
-                        observed.end.as_ref(),
+                        observed.end.as_ref().or(end_at_open.as_ref()),
                         &mut position,
                         read_to,
                         &mut durable,
@@ -5781,21 +5773,15 @@ async fn source_log_end(
 
 /// [`source_log_end`], of the server that sends the stream and of no other the
 /// address leads to: what is missing before the place is told by its own log
-/// alone. Where it cannot be asked, what it said when the stream was opened
-/// still tells that something is missing, and nothing tells that all is here.
+/// alone. `None` where it cannot be asked. What it said at the beginning is no
+/// answer then, as it can have gone on since.
 async fn end_of_what_is_read(
     source: &Source,
-    at_open: Option<&SourceLogEnd>,
     database_id: &str,
     within: Duration,
     position: &StreamPosition,
 ) -> Option<SourceLogEnd> {
-    let end = source_log_end(source.pool(), database_id, within, position).await;
-    end.or_else(|| {
-        let before = at_open?.clone();
-        let behind = before.standing(position, position.pos);
-        matches!(behind, Watermark::Behind { .. }).then_some(before)
-    })
+    source_log_end(source.pool(), database_id, within, position).await
 }
 
 async fn read_source_log_end(pool: &Pool) -> Option<SourceLogEnd> {
@@ -9418,6 +9404,30 @@ mod tests {
         let stored = metadata.database("db").expect("read").expect("database");
         let stored = stored.probe_json.expect("probe");
         assert!(!stored.contains("Away") && stored.contains("stays"));
+    }
+
+    #[tokio::test]
+    async fn a_source_that_cannot_be_asked_names_no_end() {
+        let opts = mysql_async::Opts::from_url("mysql://pintail:pintail@127.0.0.1:1/app");
+        let source = super::guard::bound(&opts.expect("DSN"), None);
+        let position = super::StreamPosition::from_checkpoint(
+            super::SnapshotCheckpointRecord {
+                kind: "gtid".to_owned(),
+                gtid_set: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-9".to_owned()),
+                binlog_file: Some("mysql-bin.000009".to_owned()),
+                binlog_pos: Some(500),
+            },
+            super::SourceFlavor::Mysql,
+        )
+        .expect("position");
+        let within = std::time::Duration::from_secs(5);
+        let end = super::end_of_what_is_read(&source, "db", within, &position).await;
+        let seen = super::StreamObservation {
+            end,
+            ..super::StreamObservation::default()
+        };
+        let watermark = seen.outcome(&position, 900).watermark;
+        assert_eq!(watermark, super::Watermark::Unknown);
     }
 
     /// The source, or a proxy before it, takes the connection and says nothing.
