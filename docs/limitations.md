@@ -1038,9 +1038,9 @@ stays readable as a list of things to fix.
   over within the second, by the server's clock, in which the file before it
   began, under the same name: if the new file can be read from the same offset
   on, or is still the last one by the next look, and longer than that. And
-  servers that answer in turn at one address, each with rows that only it wrote
-  without a GTID, are copied once each and no more: a row that only one of them
-  has can be missing while that one answers. Take a forced snapshot then.
+  servers that answer in turn at one address, with rows that not all of them have
+  and that were written without a GTID, are copied once each and no more: a row that only some of them
+  have can be missing while one of those answers. Take a forced snapshot then.
   Releases 0.1.6 to 0.1.9 can miss it on the same server as well, and an upgrade
   does not bring it back.
 - Where the source goes on in a later log file, the files in between are looked

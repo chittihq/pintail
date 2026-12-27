@@ -289,6 +289,10 @@ enum Ended {
 struct Seen {
     /// The servers that each of the tables was copied from since.
     copied: [BTreeSet<usize>; 2],
+    /// Those that a table came from when a copy of it alone, from the same one,
+    /// was begun and cut short. If everything is copied from another server then,
+    /// they still count for all tables: see `docs/limitations.md`.
+    cut_short: [BTreeSet<usize>; 2],
     /// It was seen so again since it was itself one of them.
     again: bool,
 }
@@ -302,7 +306,8 @@ impl Seen {
     /// server `at` has it.
     fn counts(&self, table: usize, of: usize, at: usize) -> bool {
         let from = &self.copied[table];
-        let from_it = from.contains(&of) || from.contains(&at) && at != of;
+        let is_like_it = from.contains(&at) || self.cut_short[table].contains(&at);
+        let from_it = from.contains(&of) || is_like_it && at != of;
         if at == of {
             self.again || !from_it
         } else if self.again {
@@ -1305,6 +1310,7 @@ impl Simulation {
         for (of, seen) in &mut self.seen {
             if *of == id {
                 seen.copied = [BTreeSet::from([id]), BTreeSet::from([id])];
+                seen.cut_short = Default::default();
                 seen.again = unnamed;
                 self.observations += u32::from(unnamed);
                 continue;
@@ -1336,6 +1342,8 @@ impl Simulation {
             .expect("whole");
         for seen in self.seen.values_mut() {
             seen.copied[table].insert(id);
+            // Whole from that one after all.
+            seen.cut_short[table].remove(&id);
         }
         self.copied_until[table] = self.wrote.keys().next_back().copied().unwrap_or(0);
         self.deferred &= table != KEYLESS;
@@ -1369,6 +1377,9 @@ impl Simulation {
         self.repairs += 1;
         for seen in self.seen.values_mut().filter(|_| !is_the_rest) {
             // Of the others nothing is said by those that this one lacks.
+            if seen.copied[table].contains(&id) {
+                seen.cut_short[table].insert(id);
+            }
             seen.copied[table].clear();
         }
         self.tick()?;
