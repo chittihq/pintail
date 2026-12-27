@@ -1024,7 +1024,9 @@ stays readable as a list of things to fix.
   the log's base name, where the file the mirror stood in was purged while it
   was not running or was making a long copy, or lost its end in a crash; and
   after a switch to another server while one was seen under another mode, or
-  back to that one. The log of Pintail gives the reason each time.
+  back to that one. One look at a server that has nothing to do with the source
+  is enough for that, as by a wrong address, as a new replica looks the same.
+  The log of Pintail gives the reason each time.
 - Such a transaction is missed without a word where the mirror neither saw the
   mode nor has a place in the log it is in: written on another server before a
   switch to it; between a copy by an account that lacks `REPLICATION CLIENT` and
@@ -1047,8 +1049,11 @@ stays readable as a list of things to fix.
   and has read none of the files it has now. On the other hand the question
   comes where nothing was lost, if the log was started over and its history put
   back, and then transactions of that server were purged that the mirror had not
-  read, or were read from another server. Confirming the source in the status,
-  or a forced snapshot that names it, ends that.
+  read, or were read from another server. It comes as well at a switch back to a
+  server that was rebuilt under its name from a backup, got what it lacked from
+  another server and was promoted: it does not say any more where it has that
+  from. Confirming the source in the status, or a forced snapshot that names it,
+  ends that.
 - Once the log of a source has raised that question, it stays open until a
   forced snapshot that names the source answers it, or until the log takes it
   back. The log does so when the places that were read in it are there and their
@@ -1065,8 +1070,10 @@ stays readable as a list of things to fix.
   has come to a file of the same number as one that was read, begun by the
   server's clock within the same second, while another of its files differs.
 - Where the source cannot open the last file of its log, nothing is read and
-  nothing is copied until it can, or until it begins another file. The error is
-  in the status of the database.
+  nothing is copied until it can. The error is in the status of the database. A
+  new log file ends that at the cost of one copy, but not on MariaDB, which does
+  not list its files while it cannot open one of them: there the file has to be
+  readable again, or be purged.
 - A copy of everything that a restart of Pintail cut short begins anew with the
   server of that name, without a look at its log. If the source was reset
   between the two, and has kept its name, it is copied without a question.
