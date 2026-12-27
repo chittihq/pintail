@@ -11,9 +11,10 @@
 //! a copy of everything. Nothing is applied but what the stream sends that goes
 //! by the names, so a wrong answer cannot bring anything in another order.
 //!
-//! That is a proof, and takes a second connection and time. Where either is
-//! missing the mirror goes on by the names, and the place stays where it is
-//! proven, for the next look.
+//! That is a proof, and takes a second connection and time. It is made as the log
+//! is opened, or not at all: where either is missing the mirror goes on by the
+//! names, as releases without a place do, and warns. The next place is where it
+//! comes to rest.
 //!
 //! Two things are kept for that. The place is one record, of a server, a file,
 //! how that began and the offset, and is written with the position or not at
@@ -36,15 +37,12 @@
 //! there is no place, until everything was copied from the server that answers,
 //! or from the one that wrote it: see [`Owed::counts_at`].
 
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use futures_util::StreamExt as _;
-use mysql_async::{
-    binlog::{
-        EventFlags,
-        events::{Event, EventData},
-    },
-    prelude::Queryable as _,
+use mysql_async::binlog::{
+    EventFlags,
+    events::{Event, EventData},
 };
 use pintail_meta::{LogPlace, MetaStore, Owed};
 
@@ -138,7 +136,6 @@ impl Stand {
             position: 4,
             begun: *begun,
             ahead: applied.to_string(),
-            went_on: None,
         });
         let from = self.place.clone().or(read)?;
         is_before(&from.file, begins).then_some(from)
@@ -247,20 +244,15 @@ pub(crate) async fn look(
 
 /// What was found between a place and the file in which a server begins.
 pub(crate) enum Scan {
-    /// Nothing, as far as the end of the log before that file.
-    Nothing(LogPlace),
+    Nothing,
     /// The server does not send it, as it does with a transaction that has no
     /// name.
     Refused(MysqlError),
-    /// The file is not the one of the place.
-    Another,
-    /// Nothing up to here. The rest is for another time.
-    UpTo(LogPlace),
+    /// It has no such file, or another one of that name.
+    Gone,
+    /// It ends before the file that the stream begins in, which is of another log.
+    Ends,
 }
-
-/// So long a scan takes at most: a server gives up the stream that waits
-/// meanwhile.
-const SCANS_WITHIN: Duration = Duration::from_secs(15);
 
 /// Looks through the log from `from` up to the file in which the server `begins`
 /// to send what is missing here. Nothing of it is applied, so nothing can come in
@@ -271,7 +263,6 @@ pub(crate) async fn scan(
     from: &LogPlace,
     (position, begins): (&StreamPosition, &str),
 ) -> Result<Scan, CdcError> {
-    let deadline = tokio::time::Instant::now() + SCANS_WITHIN;
     // A number of its own: a server ends the stream of a replica when another of
     // the same number comes.
     let number = generated_server_id(&format!("scan {} {:?}", from.file, SystemTime::now()));
@@ -279,32 +270,20 @@ pub(crate) async fn scan(
     let request = request
         .with_filename(from.file.as_bytes())
         .with_pos(from.position);
-    let mut connection = source.connection_for_a_log().await?;
-    // It says where it is while it passes over what is here.
-    connection
-        .query_drop(
-            "SET @source_heartbeat_period = 1000000000, @master_heartbeat_period = 1000000000",
-        )
-        .await?;
+    let connection = source.connection_for_a_log().await?;
     let mut stream = crate::dump(connection, request).await?;
-    let mut proven = from.clone();
-    let mut file = from.file.clone();
     let mut opened = false;
-    loop {
-        let event = match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(Ok(event))) => event,
-            Ok(Some(Err(MysqlError::Server(said)))) if said.code == 1236 => {
+    while let Some(event) = stream.next().await {
+        let event = match event {
+            Ok(event) => event,
+            Err(MysqlError::Server(said)) if said.code == 1236 => {
                 return Ok(if is_of_a_nameless(&said.message) {
                     Scan::Refused(MysqlError::Server(said))
-                } else if opened {
-                    Scan::UpTo(proven)
                 } else {
-                    Scan::Another
+                    Scan::Gone
                 });
             }
-            Ok(Some(Err(error))) => return Err(CdcError::Mysql(error)),
-            // The log ends before that file: it is not the one that was asked.
-            Ok(None) | Err(_) => return Ok(Scan::UpTo(proven)),
+            Err(error) => return Err(CdcError::Mysql(error)),
         };
         let header = event.header();
         match header.event_type_raw() {
@@ -314,43 +293,22 @@ pub(crate) async fn scan(
                 if made_up && let Some(answers) = server.id.filter(|answers| *answers != sends) {
                     return Err(CdcError::SplitSource { answers, sends });
                 }
-                let Some(next) = begins_in(&event)? else {
-                    continue;
-                };
-                if !is_before(&next, begins) {
-                    // The first one that names it has to be the place's own.
-                    return Ok(if opened {
-                        Scan::Nothing(proven)
-                    } else {
-                        Scan::UpTo(proven)
-                    });
+                if begins_in(&event)?.is_some_and(|next| !is_before(&next, begins)) {
+                    return Ok(if opened { Scan::Nothing } else { Scan::Ends });
                 }
-                file = next;
             }
-            crate::FORMAT_DESCRIPTION_EVENT => {
-                let Some(begun) = dated_by(&event) else {
-                    return Ok(Scan::UpTo(proven));
-                };
-                if file == proven.file {
-                    if begun != proven.begun {
-                        return Ok(Scan::Another);
-                    }
-                } else {
-                    proven.file.clone_from(&file);
-                    proven.position = 4;
-                    proven.begun = begun;
+            // The first one is of the place's own file.
+            crate::FORMAT_DESCRIPTION_EVENT if !opened => {
+                if dated_by(&event) != Some(from.begun) {
+                    return Ok(Scan::Gone);
                 }
                 opened = true;
             }
-            _ => {
-                // Also of one that says where the server is.
-                let position = u64::from(header.log_pos());
-                if opened && file == proven.file && position > proven.position {
-                    proven.position = position;
-                }
-            }
+            _ => {}
         }
     }
+    // It ends before that file.
+    Ok(Scan::Ends)
 }
 
 /// The last file of the log that has `file`, for an account that may not ask
@@ -403,7 +361,6 @@ mod tests {
             position: 900,
             begun: (70, 1),
             ahead: String::new(),
-            went_on: None,
         }
     }
 

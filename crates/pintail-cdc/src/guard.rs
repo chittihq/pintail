@@ -1623,18 +1623,8 @@ pub(crate) async fn judged_by(
         Shows::Another(why) | Shows::Shorter(why) => Some(why),
         Shows::Gone => None,
     };
-    // A place can have stayed behind while the mirror went on. What was read since
-    // is of the log as it is now, where that still has the file it has come to.
-    let went_on = match recorded.and_then(|at| at.went_on.as_ref()) {
-        Some((to, at, begun)) if certain.is_some() => {
-            let opened = server.opens(to, *at).await?;
-            opened.refused.is_none()
-                && opened.head.as_ref().and_then(crate::place::dated) == Some(*begun)
-        }
-        _ => false,
-    };
     let read = match recorded {
-        _ if certain.is_some() && !went_on => applied.clone(),
+        _ if certain.is_some() => applied.clone(),
         Some(at) => applied.minus(&MysqlGtidSet::parse(&at.ahead)?),
         None => return Ok(Judged::Goes),
     };
@@ -2643,7 +2633,6 @@ mod tests {
             position: 900,
             begun: (50, 7),
             ahead: String::new(),
-            went_on: None,
         });
         let mut replica = Reset {
             executed: format!("{A}:1-150"),

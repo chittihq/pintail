@@ -1044,15 +1044,15 @@ stays readable as a list of things to fix.
   Releases 0.1.6 to 0.1.9 can miss it on the same server as well, and an upgrade
   does not bring it back.
 - Where the source goes on in a later log file, the files in between are looked
-  through for such a transaction on a second connection. An account that cannot
-  have one goes on without that, as earlier releases do, and the log of Pintail
-  warns of it: a transaction without a GTID can be missing until a cycle has a
-  second connection. That cycle finds it, or, where the file was purged by then,
-  copies everything, once for as long as the source keeps its logs. Where a log
-  file was read in two cycles, and the source has gone on in another one, it is
-  asked for the last file before anything is read from it. That takes a second
-  connection as well, so such an account reads nothing more until it can have
-  one, as in earlier releases.
+  through for such a transaction on a second connection, for up to 15 seconds or
+  half of the stall limit of the stream, whichever is less. Where that connection
+  is not to be had, fails, or does not get through in that time, the mirror goes
+  on without the look, as earlier releases do. A transaction that was written
+  without a GTID in just those files is missing then, and no later look finds it.
+  The log of Pintail warns of that: take a forced snapshot if `gtid_mode` was not
+  `ON` lately. An account or a proxy that never allows a second connection never
+  gets that look: the warning comes as that begins, once an hour while it lasts,
+  and again after a restart.
 - A source that was reset, and gives the numbers of its transactions out again,
   is copied or read on without a question where nothing tells it from the source
   it was. That is so where it counts every transaction that was read here as
@@ -1087,8 +1087,9 @@ stays readable as a list of things to fix.
   begun later, after the mirror has followed the new log from a file whose number
   it had not met.
 - Where the source cannot open the last file of its log, nothing is read and
-  nothing is copied until it can. The error is in the status of the database. A
-  new log file ends that at the cost of one copy, but not on MariaDB, which does
+  nothing is copied until it can. The tables keep the rows they have, and the
+  error is in the status of the database: release 0.1.9 could copy everything at
+  every look instead. A new log file ends that at the cost of one copy, but not on MariaDB, which does
   not list its files while it cannot open one of them: there the file has to be
   readable again, or be purged.
 - A copy of everything that a restart of Pintail cut short begins anew with the

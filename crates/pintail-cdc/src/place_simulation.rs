@@ -102,10 +102,10 @@ struct Event {
 
 /// See [`place::Scan`].
 enum Found {
-    Nothing(LogPlace),
+    Nothing,
     Refused(u32),
+    Gone,
     Another,
-    UpTo(LogPlace),
 }
 
 #[derive(Clone, Debug)]
@@ -373,12 +373,16 @@ struct Simulation {
     last_read: [Option<(String, u32)>; 3],
     /// Rows that nothing can tell the mirror of.
     excused: BTreeSet<u32>,
-    /// It is not known yet what the last look has passed over.
-    is_outstanding: bool,
+    /// The last look goes on without knowing what it has passed over.
+    is_unproven: bool,
+    /// So did the one before, since this process began.
+    lasts: bool,
+    /// The place that the mirror had by then.
+    stood: Option<LogPlace>,
+    /// What that was, and nobody finds it any more once the place has moved.
+    skipped: Vec<u32>,
     /// The log changed while the last look was opening it.
     has_changed: bool,
-    /// The last look has moved the place by what it looked through.
-    has_moved: bool,
     /// The server as it is by then, for as long as the stream sends what it had.
     later: Option<Server>,
     /// There is always a second connection, and time enough.
@@ -476,9 +480,11 @@ impl Simulation {
             open: BTreeMap::new(),
             last_read: [const { None }; 3],
             excused: BTreeSet::new(),
-            is_outstanding: false,
+            is_unproven: false,
+            lasts: false,
+            stood: None,
+            skipped: Vec::new(),
             has_changed: false,
-            has_moved: false,
             later: None,
             is_steady: false,
             news: [0; 3],
@@ -827,12 +833,6 @@ impl Simulation {
         );
     }
 
-    fn is_noted(&self, place: &LogPlace) -> bool {
-        let (server, file) = (place.server.clone(), place.file.clone());
-        let key = (server, file, place.position, place.begun);
-        self.places.contains_key(&key)
-    }
-
     /// Whether the log still has the file of `place`.
     fn has(&self, place: &LogPlace) -> bool {
         let key = (
@@ -965,15 +965,8 @@ impl Simulation {
             }
         };
         let purged = set(&server.purged);
-        // The place stayed behind, and the file is there that was come to since.
-        let went_on = place.as_ref().and_then(|place| place.went_on.as_ref());
-        let went_on = went_on.is_some_and(|(to, at, begun)| {
-            let there = server.file(to);
-            there
-                .is_some_and(|to| (to.begun, server.number()) == *begun && to.can_be_read_from(*at))
-        });
         let read = match &place {
-            _ if certain && !went_on => applied.clone(),
+            _ if certain => applied.clone(),
             Some(place) => applied.minus(&MysqlGtidSet::parse(&place.ahead).expect("names")),
             None => return false,
         };
@@ -1103,14 +1096,7 @@ impl Simulation {
             let own = set(&server.purged).numbered_by(SERVERS[server.id], true);
             let place = self.placed();
             let anew = place.as_ref().is_none_or(|place| !self.has(place));
-            // Or here since, where the place has stayed behind. The files that were
-            // read last do not tell that, as where no place is kept at all.
-            let stored = self.metadata.source_mark(SourceMark::Place, DATABASE);
-            let stays_behind = stored
-                .expect("a mark")
-                .is_some_and(|mark| mark.contains('\n'));
-            let elsewhere = place
-                .is_none_or(|place| !place.ahead.is_empty() && (!stays_behind || by_what_was_read));
+            let elsewhere = place.is_none_or(|place| !place.ahead.is_empty());
             let is_what_it_was = !anew || !elsewhere && own.minus(&self.applied()).is_empty();
             let met_before = by_what_was_read && self.has_another_of_a_name();
             if is_what_it_was && !self.has_the_double_of_a_file() && !met_before {
@@ -1245,7 +1231,6 @@ impl Simulation {
             position,
             begun: (file.begun, self.server().number()),
             ahead: executed.minus(&before).to_string(),
-            went_on: None,
         };
         // In the order the copy writes them.
         self.mark(SourceMark::UnnamedOn, owed.as_deref());
@@ -1577,7 +1562,7 @@ impl Simulation {
         let place = stand.place();
         // Whether there is a second connection to be had.
         let room = self.is_steady || self.rng.chance(80);
-        let mut kept = None;
+        let (mut unproven, mut stays) = (false, true);
         if let Some(place) = place {
             // Its own file says when it was begun as it is read from there. The
             // place is looked at where that is not the one, or ends before it.
@@ -1587,7 +1572,7 @@ impl Simulation {
             } else if room {
                 self.lost(place)
             } else {
-                kept = Some(place.clone());
+                unproven = true;
                 None
             };
             if let Some(why) = why {
@@ -1601,7 +1586,7 @@ impl Simulation {
                 }
                 return self.recovers(&what);
             }
-            if !self.has(place) && kept.is_none() {
+            if !self.has(place) && !unproven {
                 // Another file, of the same second, passes for the one of the
                 // place. What is read of that log can come out later.
                 self.read_of[id] = None;
@@ -1612,8 +1597,8 @@ impl Simulation {
         let mut region = (chosen, 4);
         let mut refused = None;
         let from = stand.passed_over(&begins, &applied);
-        let from_beside = from.is_some() && kept.is_none() && room;
-        if let Some(from) = from.filter(|_| kept.is_none()) {
+        let from_beside = from.is_some() && !unproven && room;
+        if let Some(from) = from.filter(|_| !unproven) {
             // One of an earlier release is known by what its file says, which
             // another one of the same second says as well.
             let mut read = files.iter();
@@ -1629,42 +1614,26 @@ impl Simulation {
                 if changes {
                     self.changes_meanwhile();
                 }
-                let log = self.server().files.clone();
-                let found = self.scans(&from, &begins, changes);
-                let read = |place: &LogPlace| log.iter().find(|file| file.name() == place.file);
                 // Another log can have the name, and be as old.
-                let is_the_same = read(&from).map(|file| file.is)
-                    == as_it_was.file(&from.file).map(|file| file.is);
-                let genuine = genuine && is_the_same;
-                if let Found::Nothing(moved) | Found::UpTo(moved) = &found {
-                    // It is kept, whatever becomes of the stream.
-                    let is = read(moved).filter(|_| genuine).map(|file| file.is);
-                    self.is_at(moved, is.unwrap_or(u32::MAX));
-                    let (_, mark) = moved.entry_beside(DATABASE, (&position.file, position.pos));
-                    self.mark(SourceMark::Place, Some(&mark));
-                    self.has_moved = true;
-                }
-                match found {
-                    Found::Nothing(_) => {
-                        // Another log of the same second has passed for it.
+                let is = |server: &Server| server.file(&from.file).map(|file| file.is);
+                let genuine = genuine && is(self.server()) == is(&as_it_was);
+                match self.scans(&from, &begins, changes) {
+                    Found::Nothing => {
                         if !genuine {
                             let unseen = as_it_was.nameless.difference(&self.rows).copied();
                             self.excused.extend(unseen.collect::<Vec<_>>());
                         }
                     }
                     Found::Refused(row) => refused = Some(row),
-                    Found::Another => kept = place.cloned(),
-                    Found::UpTo(place) => kept = Some(place),
+                    Found::Another => unproven = true,
+                    Found::Gone => (unproven, stays) = (true, false),
                 }
                 // The stream sends the log it has opened. A refusal ends that.
                 if changes && refused.is_none() {
                     self.later = Some(std::mem::replace(&mut self.servers[id], as_it_was));
                 }
             } else {
-                let is = files.iter().find(|file| file.name() == from.file);
-                let is = is.filter(|_| genuine).map(|file| file.is);
-                self.is_at(&from, is.unwrap_or(u32::MAX));
-                kept = Some(from.clone());
+                unproven = true;
             }
             if let Some(first) = files.iter().position(|file| {
                 file.name() == from.file && (file.begun, self.server().number()) == from.begun
@@ -1682,10 +1651,19 @@ impl Simulation {
             owed: owes,
             executed,
         });
-        until.take_if(|_| kept.is_some());
+        until.take_if(|_| unproven);
         position.ahead = ahead;
-        self.is_outstanding = kept.is_some();
-        position.stays_at(kept).expect("names");
+        self.is_unproven = unproven;
+        self.stood = self.placed();
+        let stays = unproven && stays && !std::mem::replace(&mut self.lasts, unproven);
+        position.unproven = position.gtid_set.clone().filter(|_| stays);
+        if unproven {
+            let read = files[chosen..].iter().flat_map(|file| &file.events);
+            let read = read.map(|event| event.row).collect::<BTreeSet<_>>();
+            let skipped = self.server().nameless.difference(&self.rows);
+            let skipped = skipped.filter(|row| !read.contains(row)).copied();
+            self.skipped = skipped.collect();
+        }
         let ended =
             self.goes_on_by_name(&mut position, chosen, (place, region), refused, &mut until);
         self.is_later();
@@ -1714,7 +1692,7 @@ impl Simulation {
     ) -> Result<bool, Ended> {
         if refused.is_none() && self.server().history != self.taken {
             let file = self.server().files[chosen].clone();
-            if self.is_outstanding {
+            if self.is_unproven {
                 // Nothing but the file it opens has said anything.
                 let head = self.server().head_of(&file);
                 if self.is_another(&head, true)? {
@@ -1726,8 +1704,7 @@ impl Simulation {
             }
             self.is_taken_for_what_it_was();
         }
-        // What is before the first place at all is told by nothing, now or later.
-        if (!self.is_outstanding || stood.is_none()) && refused.is_none() {
+        if !self.is_unproven && refused.is_none() {
             self.excused.extend(self.untold(stood, region));
         }
         self.read(position, chosen, refused, until)
@@ -1747,12 +1724,10 @@ impl Simulation {
     /// What is found from `from` on up to the file that the stream `begins` in,
     /// in the log as it is by now.
     fn scans(&mut self, from: &LogPlace, begins: &str, changed: bool) -> Found {
-        let stops = !self.is_steady && self.rng.chance(25);
-        let mut left = if stops {
-            1 + self.rng.below(3)
-        } else {
-            u64::MAX
-        };
+        // The time is over.
+        if !self.is_steady && self.rng.chance(10) {
+            return Found::Another;
+        }
         let server = self.server();
         let there = server.files.iter().position(|file| {
             file.name() == from.file
@@ -1760,36 +1735,22 @@ impl Simulation {
                 && file.can_be_read_from(from.position)
         });
         let Some(first) = there else {
-            return Found::Another;
+            return Found::Gone;
         };
-        let mut proven = from.clone();
         for (index, file) in server.files.iter().enumerate().skip(first) {
             if !place::is_before(&file.name(), begins) {
-                return Found::Nothing(proven);
+                return Found::Nothing;
             }
-            if index > first {
-                proven.file = file.name();
-                proven.position = 4;
-                proven.begun = (file.begun, server.number());
-            }
-            for event in &file.events {
-                if index == first && event.end <= from.position {
-                    continue;
-                }
-                if left == 0 {
-                    return Found::UpTo(proven);
-                }
-                if event.name.is_none() {
-                    return Found::Refused(event.row);
-                }
-                left -= 1;
-                proven.position = event.end;
+            let mut events = file.events.iter();
+            let from = if index == first { from.position } else { 0 };
+            if let Some(event) = events.find(|event| event.end > from && event.name.is_none()) {
+                return Found::Refused(event.row);
             }
         }
         if !changed {
             self.fail("the log ends before the file that the stream begins in");
         }
-        Found::UpTo(proven)
+        Found::Another
     }
 
     /// No transaction that has a name and is missing here lies before the file
@@ -1865,7 +1826,7 @@ impl Simulation {
             position.opened(head, before.as_ref(), begins);
             let owed = until.as_ref().is_some_and(|until| until.owed);
             pay_what_is_owed(&self.metadata, DATABASE, position, until).expect("paid");
-            if owed && until.is_none() && self.is_outstanding {
+            if owed && until.is_none() && self.is_unproven {
                 self.fail("a debt is settled, and it is not known what was passed over");
             }
             if owed && until.is_none() && placed {
@@ -1916,15 +1877,32 @@ impl Simulation {
         if !self.server().committed().minus(applied).is_empty() {
             self.fail("read to the end, and something is missing without a word");
         }
-        self.stands_on = Some(id);
         if let Some(read) = &mut self.read_of[id] {
             *read = self.taken;
         }
         self.asked = None;
+        if position.unproven.is_some() && position.unproven == position.gtid_set {
+            // Nothing was applied, so nothing is another than it was.
+            let place = self.placed();
+            if place != self.stood {
+                let stood = &self.stood;
+                self.fail(&format!("nothing was read, and {stood:?} is now {place:?}"));
+            }
+            return Ok(true);
+        }
+        self.stands_on = Some(id);
         let Some(place) = self.placed() else {
             self.fail("read to the end, and it has no place in that log");
         };
-        if !place.ahead.is_empty() && !self.is_outstanding {
+        if self.is_unproven {
+            // The state that an earlier release leaves, and the place is new.
+            let last = files.last().expect("a file");
+            if (&place.file, place.begun.0) != (&last.name(), last.begun) {
+                self.fail(&format!(
+                    "gone on without a proof, and it stands at {place:?}"
+                ));
+            }
+        } else if !place.ahead.is_empty() {
             self.fail(&format!("read to the end, and {place:?}"));
         }
         Ok(true)
@@ -1992,13 +1970,7 @@ impl Simulation {
         if let Some(file) = files.iter().find(|file| file.name() == place.file)
             && file.can_be_read_from(place.position)
         {
-            // While that is not proven, the place is one that was known before.
-            if self.is_outstanding && !self.is_noted(&place) {
-                self.fail(&format!("{place:?} is recorded without the proof"));
-            }
-            if !self.is_outstanding {
-                self.is_at(&place, file.is);
-            }
+            self.is_at(&place, file.is);
         }
     }
 
@@ -2040,7 +2012,7 @@ impl Simulation {
             .expect("a checkpoint");
         durable.file.clone_from(&position.file);
         durable.pos = position.pos;
-        durable.place = position.place_to_record(&position.file, position.pos);
+        durable.place = position.place_at(&position.file, position.pos);
     }
 
     fn cycle(&mut self) {
@@ -2061,24 +2033,31 @@ impl Simulation {
     }
 
     fn ends_well(&mut self) {
-        let (mut kept, place, repairs) = (self.kept(), self.placed(), self.repairs);
-        self.has_moved = false;
+        let (kept, place, repairs) = (self.kept(), self.placed(), self.repairs);
         let copies = self.copies;
-        self.is_outstanding = false;
+        self.is_unproven = false;
         self.has_changed = false;
+        self.skipped.clear();
+        let news = self.what_is_new();
         let ended = self.look();
         self.fuse = None;
+        if copies == self.copies && self.placed() != place {
+            // As an earlier release, that keeps no place. Whatever was before the
+            // new one is no reason for a copy any more.
+            self.excused.extend(std::mem::take(&mut self.skipped));
+            // What changed during the look is one, and so is a debt, which stays.
+            let owed = self.metadata.servers_owed_for(DATABASE).expect("read");
+            if self.is_unproven && owed.is_empty() {
+                self.dealt_with.insert(self.led_to, news);
+            }
+        }
         // Until it is known what the server is, nothing of it is kept.
         if self.server().history != self.taken
             && repairs == self.repairs
             && copies == self.copies
             && !self.has_changed
         {
-            let mut now = self.kept();
-            if self.has_moved {
-                // The log could be read from there, so that did not tell.
-                (kept.0[1], now.0[1]) = (None, None);
-            }
+            let now = self.kept();
             if now != kept {
                 self.fail(&format!(
                     "kept of a server that was reset: {kept:?}, {now:?}"
@@ -2090,9 +2069,9 @@ impl Simulation {
                 let missing = self.server().visible();
                 let missing = missing
                     .difference(&self.rows)
+                    // The place has not moved, and the next look finds it.
+                    .filter(|row| !self.skipped.contains(row))
                     .filter(|row| !self.excused.contains(row) && self.whole(table_of(**row)))
-                    // Not known yet. A later look has to find it.
-                    .filter(|row| !self.is_outstanding || !self.server().nameless.contains(row))
                     .collect::<Vec<_>>();
                 if !missing.is_empty() {
                     self.fail(&format!("caught up without the rows {missing:?}"));
@@ -2120,6 +2099,7 @@ impl Simulation {
             }
             Ok(false) | Err(Ended::Off) => {}
             Err(Ended::Crash) => {
+                self.lasts = false;
                 let path = self.directory.path().join("meta.db");
                 self.metadata = MetaStore::open(&path).expect("metadata");
             }
@@ -2172,12 +2152,14 @@ impl Simulation {
         while self.server().mode != ON {
             self.step_mode(true);
         }
-        // With a second connection, and time, all of it is proven.
         self.is_steady = true;
         self.cycle();
         self.cycle();
+        // The first look that comes to its end can be one without a proof, and
+        // leaves a place. With a second connection, and time, the next has it.
         self.ends_well();
-        if self.is_outstanding {
+        self.ends_well();
+        if self.is_unproven {
             self.fail("it is never known what was passed over");
         }
         [self.copies, self.questions, self.unseen]

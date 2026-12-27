@@ -1038,7 +1038,10 @@ async fn run_cdc_inner(
                 &position,
                 server_id,
                 options.blocking || follow_until.is_some(),
-                !(snapshot_fences.is_empty() && read_to.is_empty()),
+                (
+                    !(snapshot_fences.is_empty() && read_to.is_empty()),
+                    options.stream_stall,
+                ),
             )),
         )
         .await
@@ -1065,10 +1068,16 @@ async fn run_cdc_inner(
                 end_at_open = end;
                 position.sent_by.clone_from(&server.name);
                 position.ahead = begun.ahead;
-                position.stays_at(begun.kept)?;
-                if let Some(kept) = &position.kept {
-                    say_that_it_is_not_known(database_id, &kept.0);
-                }
+                let look = match &begun.unproven {
+                    Some(_) => Look::Failed,
+                    None if begun.looked => Look::Made,
+                    None => Look::Unneeded,
+                };
+                // One that fails again and again would leave the place in a file
+                // that is purged one day.
+                let lasts = note_the_look(database_id, look, begun.unproven.as_ref());
+                let stays = begun.unproven.is_some() && begun.stays && !lasts;
+                position.unproven = position.gtid_set.clone().filter(|_| stays);
                 position.heads.clear();
                 stream_server = server.name;
                 stream_server_id = server.id;
@@ -5781,12 +5790,13 @@ type OpenedStream = (Begun, SourceServer, Option<SourceLogEnd>, Source);
 struct Begun {
     stream: BinlogStream,
     first: ReadAlready,
-    /// Where the mirror goes on to stand, as it is not known yet that nothing
-    /// was passed over from there on.
-    kept: Option<LogPlace>,
-    /// How far the log was looked through beside this stream. It is recorded
-    /// before the stream is read, which can fail again each time.
-    moved: Option<LogPlace>,
+    /// From where on it is not known what the server passed over.
+    unproven: Option<LogPlace>,
+    /// The place stays for as long as nothing is applied: see
+    /// [`StreamPosition::unproven`].
+    stays: bool,
+    /// That was looked for, on a connection beside this one.
+    looked: bool,
     /// What follows once a file is reached.
     until: Option<Until>,
     /// See [`LogPlace::ahead`].
@@ -5898,7 +5908,7 @@ async fn open_stream(
     position: &StreamPosition,
     server_id: u32,
     blocking: bool,
-    end: bool,
+    (end, stall): (bool, Duration),
 ) -> Result<Option<OpenedStream>, CdcError> {
     let mut connection = pintail_probe::connect(pool).await?;
     // The server this stream reads, asked on its own connection before the
@@ -5947,8 +5957,9 @@ async fn open_stream(
         let begun = Begun {
             stream: dump(connection, position.request(server_id, blocking)?).await?,
             first: ReadAlready::new(),
-            kept: None,
-            moved: None,
+            unproven: None,
+            stays: false,
+            looked: false,
             until: None,
             ahead: MysqlGtidSet::default(),
         };
@@ -5959,33 +5970,143 @@ async fn open_stream(
         &said,
         &stand,
         (position, server_id, blocking),
-        end,
+        (end, stall),
     ))
     .await?;
-    if let Some(place) = begun
-        .moved
-        .as_ref()
-        .filter(|place| stand.place() != Some(*place))
-    {
-        let (_, mark) = place.entry_beside(database_id, (&position.file, position.pos));
-        metadata.set_source_mark(SourceMark::Place, database_id, Some(&mark))?;
-    }
     Ok(Some((begun, said.server, end, source)))
 }
 
-/// Says once for each file that the mirror goes on without the proof.
-fn say_that_it_is_not_known(database_id: &str, place: &LogPlace) {
-    static SAID: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
-    let said = (database_id.to_owned(), place.file.clone());
-    if SAID.lock().is_ok_and(|mut before| before.insert(said)) {
-        pintail_log::log_warn!(
-            "cdc db={database_id} goes on by GTIDs. It is not known yet whether a transaction \
-             without one lies after {}:{} in the log of the source: that takes a second \
-             connection, or more time. It is looked for again as the log is opened",
+/// So long it is asked at most whether something was passed over: a server gives
+/// up a stream that waits.
+const PROVES_WITHIN: Duration = Duration::from_secs(15);
+
+/// Whether a server that begins in a later file passed over something.
+enum Proof {
+    /// Nothing, and the log ended in its `last` file, where that is known.
+    /// `looked` where that took a connection.
+    Whole { last: Option<String>, looked: bool },
+    /// The server does not send it, as a transaction that has no name.
+    Refused(MysqlError),
+    /// The log is not to be read as it is, and not to be copied for either.
+    Waits(CdcError),
+    /// The log does not have that any more, and no later look finds it.
+    Gone,
+    /// It cannot be told by this look.
+    Missing,
+}
+
+/// Looks beside the stream that goes by the names, which `begins` in a file or was
+/// `refused` there, for what that does not show. [`CdcError::NeedsResync`] where
+/// the log is not the one that the mirror has a place in.
+async fn prove(
+    source: &Source,
+    server: &SourceServer,
+    stand: &place::Stand,
+    (position, applied, ends): (&StreamPosition, &MysqlGtidSet, Option<&SourceLogEnd>),
+    (begins, refused): (&str, bool),
+    asks: bool,
+) -> Result<Proof, CdcError> {
+    let mut looked = false;
+    if let Some(place) = stand.place() {
+        // Where the end is not told, a file that ends before the place shows only
+        // there.
+        let is_shorter = |ends: &SourceLogEnd| ends.file == place.file && ends.pos < place.position;
+        looked = place.file != begins || refused || ends.is_none_or(is_shorter);
+        if looked && let Some(why) = place::look(source, server, place).await? {
+            let end = ends.map(|ends| ends.file.clone());
+            if is_the_last(source, server, (place, why), end).await? {
+                return Ok(Proof::Waits(cannot_open_the_last(&place.file)));
+            }
+            return Err(CdcError::NeedsResync {
+                reason: place::is_lost(place, why, Some(begins)),
+            });
+        }
+    }
+    if let Some(from) = stand.passed_over(begins, applied) {
+        looked = true;
+        match place::scan(source, server, &from, (position, begins)).await? {
+            place::Scan::Nothing => {}
+            place::Scan::Refused(error) => return Ok(Proof::Refused(error)),
+            place::Scan::Gone => return Ok(Proof::Gone),
+            place::Scan::Ends => return Ok(Proof::Missing),
+        }
+    }
+    let last = match ends {
+        Some(ends) => Some(ends.file.clone()),
+        None if asks => {
+            looked = true;
+            place::last_file(source, server, begins).await?
+        }
+        None => None,
+    };
+    Ok(Proof::Whole { last, looked })
+}
+
+/// What became of the looks beside the streams of a database, since the last one
+/// that was made.
+#[derive(Default)]
+struct Looks {
+    /// When it was said last that the mirror goes on without.
+    said: Option<Instant>,
+    /// The stream before this one went on without as well.
+    lasts: bool,
+}
+
+/// How a stream was opened.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Look {
+    Unneeded,
+    Made,
+    Failed,
+}
+
+impl Looks {
+    /// Whether something is to be said: as the mirror begins to go on without,
+    /// once an hour while that lasts, and as it ends.
+    fn is_worth_a_word(&mut self, look: Look, now: Instant) -> bool {
+        const HOUR: Duration = Duration::from_secs(3600);
+        self.lasts = look == Look::Failed;
+        match look {
+            Look::Unneeded => false,
+            Look::Made => self.said.take().is_some(),
+            Look::Failed => {
+                let last = self.said;
+                let is_due = last.is_none_or(|last| now.duration_since(last) >= HOUR);
+                if is_due {
+                    self.said = Some(now);
+                }
+                is_due
+            }
+        }
+    }
+}
+
+/// Notes how a stream was opened, and says where the mirror goes on without the look
+/// beyond `place`, or can make it again. Whether the one before failed as well.
+fn note_the_look(database_id: &str, look: Look, place: Option<&LogPlace>) -> bool {
+    static LOOKS: Mutex<BTreeMap<String, Looks>> = Mutex::new(BTreeMap::new());
+    let Ok(mut looks) = LOOKS.lock() else {
+        return false;
+    };
+    let looks = looks.entry(database_id.to_owned()).or_default();
+    let lasts = looks.lasts;
+    if !looks.is_worth_a_word(look, Instant::now()) {
+        return lasts;
+    }
+    match place {
+        Some(place) => pintail_log::log_warn!(
+            "cdc db={database_id} goes on by GTIDs, and could not look for transactions without \
+             one after {}:{} in the log of the source: that takes a second connection, and time. \
+             If gtid_mode was not ON lately, take a forced snapshot",
             place.file,
             place.position
-        );
+        ),
+        None => pintail_log::log_info!(
+            "cdc db={database_id} looks for transactions without a GTID in the log of the source \
+             again"
+        ),
     }
+    lasts
 }
 
 /// The same by the names of the transactions, from where the mirror has a
@@ -5996,7 +6117,7 @@ async fn open_by_name(
     said: &guard::Said,
     stand: &place::Stand,
     (position, server_id, blocking): (&StreamPosition, u32, bool),
-    end: bool,
+    (end, stall): (bool, Duration),
 ) -> Result<(Begun, Option<SourceLogEnd>), CdcError> {
     if let Some(reason) = stand.owed_elsewhere() {
         return Err(CdcError::NeedsResync { reason });
@@ -6019,95 +6140,54 @@ async fn open_by_name(
     let mut begun = Begun {
         stream: dump_that_waits(connection, position.request(server_id, blocking)?).await?,
         first: ReadAlready::new(),
-        kept: None,
-        moved: None,
+        unproven: None,
+        stays: false,
+        looked: false,
         until: None,
         ahead,
     };
-    let lost = |place: &LogPlace, why, goes_on_in: Option<&str>| CdcError::NeedsResync {
-        reason: place::is_lost(place, why, goes_on_in),
-    };
-    let Some(mut begins) = begun.begins_in(said.server.id).await? else {
+    let Some(begins) = begun.begins_in(said.server.id).await? else {
         // Nothing follows from a stream that fails before it begins.
         return Ok((begun, ends.filter(|_| end)));
     };
-    if let Some(place) = stand.place() {
-        // Its own file is read from its beginning, and says when that was.
-        let mut refused = None;
-        if place.file == begins {
-            refused = begun.lost(place, said.server.id).await?;
-        }
-        // Where the end is not told, a file that ends before the place shows only
-        // there.
-        let is_shorter = |ends: &SourceLogEnd| ends.file == place.file && ends.pos < place.position;
-        if place.file != begins || refused.is_some() || ends.as_ref().is_none_or(is_shorter) {
-            let final_file = ends.as_ref().map(|ends| ends.file.clone());
-            let look = || async {
-                let lost = place::look(source, &said.server, place).await?;
-                if let Some(why) = lost {
-                    waits_for_the_last(source, &said.server, (place, why), final_file.clone())
-                        .await?;
-                }
-                Ok(lost)
-            };
-            match guard::where_there_is_room(look).await? {
-                Some(Some(why)) => return Err(lost(place, why, Some(&begins))),
-                Some(None) => {}
-                // It is not known yet. This stream goes on by the names.
-                None => begun.kept = Some(place.clone()),
-            }
-            // It was refused for a moment.
-            if begun.kept.is_none()
-                && let Some(why) = refused
-            {
-                let connection = source.connection_for_a_log().await?;
-                begun.stream =
-                    dump_that_waits(connection, position.request(server_id, blocking)?).await?;
-                begun.first.clear();
-                let Some(now) = begun.begins_in(said.server.id).await? else {
-                    return Ok((begun, ends.filter(|_| end)));
-                };
-                begins = now;
-                if begins == place.file && begun.lost(place, said.server.id).await?.is_some() {
-                    return Err(lost(place, why, None));
-                }
-            }
-        }
+    // The place's own file is read from its beginning, and says when that was.
+    let mut refused = false;
+    if let Some(place) = stand.place().filter(|place| place.file == begins) {
+        refused = begun.lost(place, said.server.id).await?.is_some();
     }
-    if begun.kept.is_some() {
-        return Ok((begun, ends.filter(|_| end)));
-    }
-    if let Some(from) = stand.passed_over(&begins, &applied) {
-        let scan = || place::scan(source, &said.server, &from, (position, &begins));
-        match guard::where_there_is_room(scan).await? {
-            Some(place::Scan::Nothing(place)) => begun.moved = Some(place),
-            // As if this stream had come to it.
-            Some(place::Scan::Refused(error)) => {
-                begun.first.clear();
-                begun.first.push_back(Some(Err(error)));
-            }
-            Some(place::Scan::UpTo(place)) => {
-                begun.moved = Some(place.clone());
-                begun.kept = Some(place);
-            }
-            // The next look finds what became of a place. A file of an earlier
-            // release that is gone proves nothing.
-            Some(place::Scan::Another) => begun.kept = stand.place().cloned(),
-            None => begun.kept = Some(from),
+    let looked = guard::where_there_is_room(async || {
+        let known = (position, &applied, ends.as_ref());
+        prove(source, &said.server, stand, known, (&begins, refused), asks).await
+    });
+    // That is all the time that the waiting stream has, and the rest is needed.
+    let looked = tokio::time::timeout(PROVES_WITHIN.min(stall / 2), Box::pin(looked)).await;
+    begun.stays = !matches!(looked, Ok(Ok(Some(Proof::Gone))));
+    match looked {
+        Ok(Ok(Some(Proof::Whole { last, looked }))) => {
+            begun.looked = looked;
+            // The mode is ON by now, so it was before that file ends.
+            begun.until = last.filter(|_| asks).map(|file| Until {
+                file,
+                owed: owes,
+                executed,
+            });
         }
-    }
-    if asks && begun.kept.is_none() {
-        let asks_for_it = || place::last_file(source, &said.server, &begins);
-        let file = match &ends {
-            Some(ends) => Some(ends.file.clone()),
-            None => guard::where_there_is_room(asks_for_it).await?.flatten(),
-        };
-        // The mode is ON by now, so it was before that file ends.
-        begun.until = file.map(|file| Until {
-            file,
-            owed: owes,
-            executed,
-        });
+        // As if this stream had come to it.
+        Ok(Ok(Some(Proof::Refused(error)))) => {
+            begun.first.clear();
+            begun.first.push_back(Some(Err(error)));
+        }
+        // It goes on by the names alone, and so does all that follows: also where
+        // the other connection fails, which releases without a place do not open.
+        Ok(
+            Ok(None | Some(Proof::Gone | Proof::Missing))
+            | Err(CdcError::Mysql(_) | CdcError::SplitSource { .. }),
+        )
+        | Err(_) => {
+            let from = stand.passed_over(&begins, &applied);
+            begun.unproven = stand.place().cloned().or(from);
+        }
+        Ok(Ok(Some(Proof::Waits(error))) | Err(error)) => return Err(error),
     }
     Ok((begun, ends.filter(|_| end)))
 }
@@ -6186,26 +6266,23 @@ fn cannot_open_the_last(file: &str) -> CdcError {
     CdcError::Mysql(std::io::Error::other(why).into())
 }
 
-/// An error where the file of `place` cannot be opened and is the last one of a
-/// log that is known to `end` in it, or has none after it. A copy would stand in
-/// the same file, and be of no more use.
-async fn waits_for_the_last(
+/// Whether the file of `place` cannot be opened and is the last one of a log that
+/// is known to `end` in it, or has none after it. A copy would stand in the same
+/// file, and be of no more use.
+async fn is_the_last(
     source: &Source,
     server: &SourceServer,
     (place, why): (&LogPlace, &str),
     end: Option<String>,
-) -> Result<(), CdcError> {
+) -> Result<bool, CdcError> {
     if why != place::UNREADABLE {
-        return Ok(());
+        return Ok(false);
     }
     let last = match end {
         Some(end) => Some(end),
         None => place::last_file(source, server, &place.file).await?,
     };
-    if last.as_ref() == Some(&place.file) {
-        return Err(cannot_open_the_last(&place.file));
-    }
-    Ok(())
+    Ok(last.as_ref() == Some(&place.file))
 }
 
 async fn dump(
@@ -8023,7 +8100,7 @@ fn flush_batch(
     durable.pos = batch.pos;
     durable.carry = position.carry;
     durable.floor = floor;
-    durable.place = position.place_to_record(&batch.file, batch.pos);
+    durable.place = position.place_at(&batch.file, batch.pos);
     let flushed = FlushedBatch {
         transactions: batch.transactions,
         mutations: batch.mutations,
@@ -8062,11 +8139,14 @@ fn place_mark(
     position: &StreamPosition,
 ) -> Option<(String, String)> {
     position.gtid_set.as_ref()?;
-    let at = checkpoint.binlog_file.as_deref().zip(checkpoint.binlog_pos);
-    let place = at.and_then(|(file, pos)| position.place_to_record(file, pos));
-    Some(at.zip(place).map_or_else(
+    let place = checkpoint
+        .binlog_file
+        .as_deref()
+        .zip(checkpoint.binlog_pos)
+        .and_then(|(file, pos)| position.place_at(file, pos));
+    Some(place.map_or_else(
         || SourceMark::Place.entry(database_id, String::new()),
-        |(at, place)| place.entry_beside(database_id, at),
+        |place| place.entry(database_id),
     ))
 }
 
@@ -8084,16 +8164,17 @@ fn follow_the_log(
     if !matches!(position.kind, PositionKind::MysqlGtid) || !at_rest || replaying {
         return Ok(());
     }
+    if position.unproven.is_some() && position.unproven == position.gtid_set {
+        return Ok(());
+    }
     // Of a file that was only named nothing is known yet.
-    let Some(moved) = position.place_to_record(&position.file, position.pos) else {
+    let Some(moved) = position.place_at(&position.file, position.pos) else {
         return Ok(());
     };
-    let says_no_more = durable.place.as_ref().is_some_and(|place| {
-        let same = position.kept.is_none() || place.position == moved.position;
-        (&place.server, &place.file, place.begun) == (&moved.server, &moved.file, moved.begun)
-            && place.ahead == moved.ahead
-            && same
-    });
+    let says_no_more = durable
+        .place
+        .as_ref()
+        .is_some_and(|place| position.is_in_the_file_of(Some(place)) && place.ahead == moved.ahead);
     if says_no_more {
         return Ok(());
     }
@@ -8630,14 +8711,15 @@ struct StreamPosition {
     sent_by: Option<String>,
     /// See [`LogPlace::ahead`].
     ahead: MysqlGtidSet,
-    /// The place that is recorded instead of the one the stream has come to, for
-    /// as long as it is not known that nothing without a name lies between the
-    /// two, and what was read before that place.
-    kept: Option<Box<(LogPlace, MysqlGtidSet)>>,
     /// The highest offset of an event in the file that is read. `None` once that
     /// file has come past what an event says of its offset, in 32 bits: a place in
     /// it cannot be told any more.
     highest: Option<u64>,
+    /// What was applied as this stream was opened, where it is not known what the
+    /// server passed over, and it was for the stream before. For as long as that is
+    /// all, nothing has changed, and the place stays: it can be another server's log
+    /// that was opened.
+    unproven: Option<MysqlGtidSet>,
     /// How the files began that the stream has opened, the last ones.
     heads: Vec<lineage::LogHead>,
 }
@@ -8688,8 +8770,8 @@ impl StreamPosition {
                 without_effect: None,
                 sent_by: None,
                 ahead: MysqlGtidSet::default(),
-                kept: None,
                 highest: Some(0),
+                unproven: None,
                 heads: Vec::new(),
             }),
             "gtid" | "filepos" => Ok(Self {
@@ -8715,8 +8797,8 @@ impl StreamPosition {
                 without_effect: None,
                 sent_by: None,
                 ahead: MysqlGtidSet::default(),
-                kept: None,
                 highest: Some(0),
+                unproven: None,
                 heads: Vec::new(),
             }),
             "polling" => Err(CdcError::InvalidCheckpoint(
@@ -8862,40 +8944,8 @@ impl StreamPosition {
             && !self.is_in_the_file_of(before);
         if another {
             self.pos = 4;
-        } else if first && let Some(before) = before {
-            // The log can have been looked through further than was read.
-            self.pos = self.pos.max(before.position);
         }
         another
-    }
-
-    /// Keeps `place` for this stream, or none.
-    fn stays_at(&mut self, place: Option<LogPlace>) -> Result<(), CdcError> {
-        self.kept = match place {
-            Some(place) => {
-                let ahead = MysqlGtidSet::parse(&place.ahead)?;
-                let applied = self.gtid_set.clone().unwrap_or_default();
-                Some(Box::new((place, applied.minus(&ahead))))
-            }
-            None => None,
-        };
-        Ok(())
-    }
-
-    /// The place a checkpoint at `pos` of `file` records: that one, or the one
-    /// that is kept. What was read since that was opened is not before it.
-    fn place_to_record(&self, file: &str, pos: u64) -> Option<LogPlace> {
-        let Some((place, before)) = self.kept.as_deref().filter(|_| !self.heads.is_empty()) else {
-            return self.place_at(file, pos);
-        };
-        let applied = self.gtid_set.clone().unwrap_or_default();
-        Some(LogPlace {
-            ahead: applied.minus(before).to_string(),
-            went_on: self
-                .date_of(file)
-                .map(|begun| (file.to_owned(), pos, begun)),
-            ..place.clone()
-        })
     }
 
     /// An event says that it ends at `offset`.
@@ -8911,21 +8961,14 @@ impl StreamPosition {
     /// stream. `None` where the stream has not opened that file.
     fn place_at(&self, file: &str, pos: u64) -> Option<LogPlace> {
         self.highest?;
-        let begun = self.date_of(file)?;
+        let head = self.heads.iter().find(|head| head.file == file)?;
         Some(LogPlace {
             server: self.sent_by.clone()?,
             file: file.to_owned(),
             position: pos,
-            begun,
+            begun: place::dated(head)?,
             ahead: self.ahead.to_string(),
-            went_on: None,
         })
-    }
-
-    /// When the stream has seen that `file` was begun.
-    fn date_of(&self, file: &str) -> Option<(u32, u32)> {
-        let mut heads = self.heads.iter();
-        heads.find(|head| head.file == file).and_then(place::dated)
     }
 
     /// Whether `place` is in the file the stream reads.
@@ -9861,6 +9904,27 @@ mod tests {
 
     /// An event says where it ends in 32 bits.
     #[test]
+    fn a_source_without_the_look_is_named_once_an_hour() {
+        use super::Look::{Failed, Made, Unneeded};
+        let mut looks = super::Looks::default();
+        let begins = std::time::Instant::now();
+        let mut says = |look: super::Look, minutes: u64| {
+            let now = begins + std::time::Duration::from_secs(60 * minutes);
+            looks.is_worth_a_word(look, now)
+        };
+        assert!(!says(Made, 0));
+        assert!(says(Failed, 0));
+        assert!((1..60).all(|minute| !says(Failed, minute)));
+        // That none was needed says nothing of whether one can be made.
+        assert!(!says(Unneeded, 59));
+        assert!(says(Failed, 60));
+        assert!(!says(Failed, 119));
+        assert!(says(Made, 119));
+        assert!(!says(Made, 120));
+        assert!(says(Failed, 121));
+    }
+
+    #[test]
     fn a_file_past_four_gigabytes_records_no_place() {
         let mut position = StreamPosition::from_checkpoint(
             SnapshotCheckpointRecord {
@@ -9883,15 +9947,15 @@ mod tests {
         // It is read from its beginning, and says less than the place does.
         for offset in [200, 500, 1 << 20, 3 << 30, (1 << 32) - 100] {
             position.has_come_to(offset);
-            assert!(position.place_to_record("bin.000002", offset).is_some());
+            assert!(position.place_at("bin.000002", offset).is_some());
         }
         for wrapped in [300, 1 << 20, 3 << 30] {
             position.has_come_to(wrapped);
-            assert!(position.place_to_record("bin.000002", wrapped).is_none());
+            assert!(position.place_at("bin.000002", wrapped).is_none());
         }
         position.opened(head("bin.000003"), None, false);
         position.has_come_to(300);
-        assert!(position.place_to_record("bin.000003", 300).is_some());
+        assert!(position.place_at("bin.000003", 300).is_some());
     }
 
     #[test]
