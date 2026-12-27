@@ -1083,7 +1083,7 @@ async fn run_cdc_inner(
                 if begun.unproven.is_some() && !begun.stays {
                     durable.place = None;
                 }
-                position.heads.clear();
+                position.files.clear();
                 stream_server = server.name;
                 stream_server_id = server.id;
                 stream_called = server.called;
@@ -8767,16 +8767,23 @@ struct StreamPosition {
     sent_by: Option<String>,
     /// See [`LogPlace::ahead`].
     ahead: MysqlGtidSet,
-    /// The highest offset of an event in the file that is read. `None` once that
-    /// file has come past what an event says of its offset, in 32 bits: a place in
-    /// it cannot be told any more.
-    highest: Option<u64>,
     /// What was applied as this stream was opened, where it is not known what the
     /// server passed over. For as long as that is all, nothing has changed, and the
     /// place stays: it can be another server's log that was opened.
     unproven: Option<MysqlGtidSet>,
-    /// How the files began that the stream has opened, the last ones.
-    heads: Vec<lineage::LogHead>,
+    /// The files that the stream has opened, the last ones.
+    files: Vec<OpenedFile>,
+}
+
+/// A file of the log that a stream has opened.
+#[derive(Clone)]
+struct OpenedFile {
+    /// How it began.
+    head: lineage::LogHead,
+    /// The highest offset of an event in it. `None` once the file has come past what
+    /// an event says of its offset, in 32 bits: no place in it can be told any more,
+    /// also not once the next file is opened.
+    highest: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -8825,9 +8832,8 @@ impl StreamPosition {
                 without_effect: None,
                 sent_by: None,
                 ahead: MysqlGtidSet::default(),
-                highest: Some(0),
                 unproven: None,
-                heads: Vec::new(),
+                files: Vec::new(),
             }),
             "gtid" | "filepos" => Ok(Self {
                 kind: PositionKind::FilePosition,
@@ -8852,9 +8858,8 @@ impl StreamPosition {
                 without_effect: None,
                 sent_by: None,
                 ahead: MysqlGtidSet::default(),
-                highest: Some(0),
                 unproven: None,
-                heads: Vec::new(),
+                files: Vec::new(),
             }),
             "polling" => Err(CdcError::InvalidCheckpoint(
                 "polling checkpoint cannot start CDC".to_owned(),
@@ -8989,11 +8994,13 @@ impl StreamPosition {
     /// was in another file than that, `before`.
     fn opened(&mut self, head: lineage::LogHead, before: Option<&LogPlace>, first: bool) -> bool {
         const KEPT: usize = 32;
-        self.highest = Some(0);
-        self.heads.retain(|read| read.file != head.file);
-        self.heads.push(head);
-        let excess = self.heads.len().saturating_sub(KEPT);
-        self.heads.drain(..excess);
+        self.files.retain(|read| read.head.file != head.file);
+        self.files.push(OpenedFile {
+            head,
+            highest: Some(0),
+        });
+        let excess = self.files.len().saturating_sub(KEPT);
+        self.files.drain(..excess);
         let another = first
             && matches!(self.kind, PositionKind::MysqlGtid)
             && !self.is_in_the_file_of(before);
@@ -9006,7 +9013,11 @@ impl StreamPosition {
     /// An event says that it ends at `offset`.
     fn has_come_to(&mut self, offset: u64) {
         const HALF: u64 = 1 << 31;
-        self.highest = self
+        // What it says comes after the file that it is in was opened.
+        let Some(file) = self.files.last_mut() else {
+            return;
+        };
+        file.highest = file
             .highest
             .filter(|highest| offset + HALF > *highest)
             .map(|highest| highest.max(offset));
@@ -9015,8 +9026,9 @@ impl StreamPosition {
     /// `pos` in `file` as a place in the log of the server that sends the
     /// stream. `None` where the stream has not opened that file.
     fn place_at(&self, file: &str, pos: u64) -> Option<LogPlace> {
-        self.highest?;
-        let head = self.heads.iter().find(|head| head.file == file)?;
+        let opened = self.files.iter().find(|opened| opened.head.file == file)?;
+        opened.highest?;
+        let head = &opened.head;
         Some(LogPlace {
             server: self.sent_by.clone()?,
             file: file.to_owned(),
@@ -10012,6 +10024,8 @@ mod tests {
         position.opened(head("bin.000003"), None, false);
         position.has_come_to(300);
         assert!(position.place_at("bin.000003", 300).is_some());
+        // A batch of the file before is stored after the next one was opened.
+        assert!(position.place_at("bin.000002", 300).is_none());
     }
 
     #[test]

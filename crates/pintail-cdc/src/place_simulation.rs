@@ -2030,7 +2030,7 @@ impl Simulation {
             return;
         }
         let Some(place) = self.placed() else { return };
-        let mut heads = position.heads.iter();
+        let mut heads = position.files.iter().map(|opened| &opened.head);
         if !heads.any(|head| (&head.file, place::dated(head)) == (&place.file, Some(place.begun))) {
             return;
         }
