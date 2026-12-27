@@ -4209,8 +4209,9 @@ async fn transactions_without_a_name_in_files_of_their_own_are_not_stepped_over(
 
 /// The logs of a source are numbered anew, which leaves it all of its history
 /// that this mirror needs. What came after the place without a name is gone
-/// with the old log all the same, whatever number the new one has, so one copy
-/// is made, and the reason given. Then the mirror goes on.
+/// with the old log all the same, so one copy is made, and the reason given. Then
+/// the mirror goes on. A new log that begins at a higher number looks like one that
+/// was purged up to there, and costs none, as in earlier releases.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn logs_that_are_numbered_anew_cost_one_copy() {
@@ -4219,18 +4220,21 @@ async fn logs_that_are_numbered_anew_cost_one_copy() {
     mirror.cycle().await;
     for (id, number, why) in [
         (2, 1, "is gone"),
-        (3, 700, "is gone"),
+        (3, 700, "nothing"),
         (4, 701, "the log was started over"),
         (5, 3, "is gone"),
     ] {
         // Files are dated to the second.
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         mirror.renumber_logs(number);
-        let reason = mirror.refusal().await;
-        assert!(reason.contains(why), "numbered from {number}: {reason}");
-        assert!(reason.contains("where this mirror stands"), "{reason}");
+        let costs = why != "nothing";
+        if costs {
+            let reason = mirror.refusal().await;
+            assert!(reason.contains(why), "numbered from {number}: {reason}");
+            assert!(reason.contains("where this mirror stands"), "{reason}");
+        }
         for (write, copied) in [
-            (String::new(), true),
+            (String::new(), costs),
             (
                 format!("FLUSH BINARY LOGS; INSERT INTO line VALUES ({id});"),
                 false,
@@ -4380,8 +4384,10 @@ async fn a_log_that_is_started_over_takes_no_row_with_it() {
         let (recopied, waits) = (result.recopied, result.stream.waits_for_source);
         drop(result);
         let here = mirror.mirrored("line");
-        assert!(recopied && !waits, "{case}");
-        if !here.contains(&"20".to_owned()) {
+        // That looks like a purge, and is taken for one, as in earlier releases.
+        let is_like_a_purge = case == "higher";
+        assert_eq!((recopied, waits), (!is_like_a_purge, false), "{case}");
+        if here.contains(&"20".to_owned()) == is_like_a_purge {
             lost.push(case);
         }
     }
@@ -4531,7 +4537,13 @@ async fn a_look_cut_before_the_verdict_leaves_everything_as_it_was() {
     let (relay, pool) = mirror.relayed();
     let direct = std::mem::replace(&mut mirror.pool, pool);
     relay.cut_at("gtid_purged", 0);
-    assert!(mirror.try_cycle_with(true).await.is_err());
+    // It counts as no look, and nothing is there to apply.
+    let looked = mirror.try_cycle_with(true).await.expect("no look");
+    assert_eq!(
+        (looked.recopied, looked.stream.waits_for_source),
+        (false, false)
+    );
+    drop(looked);
     assert!(relay.has_cut());
     assert_eq!(stored(&mirror), before);
     assert_eq!(mirror.mirrored("line"), ["1"]);
@@ -6891,4 +6903,114 @@ async fn a_copy_needs_no_connection_beside_its_pool() {
     mirror.source("SET GLOBAL max_connections = 151;");
     assert!(copied.is_ok(), "{:?}", copied.err());
     mirror.assert_exact("line");
+}
+
+/// A managed server begins a new log file every few minutes, and purges the last one
+/// as soon as nobody reads it, which is so between two cycles. That is an ordinary
+/// source, whether or not anything is written meanwhile: it costs no copy.
+async fn goes_with_a_log_that_is_purged_at_once(image: &str) {
+    const ROUNDS: u32 = 200;
+    let arguments = [
+        "--server-id=57",
+        "--log-bin=mysql-bin",
+        "--binlog-format=ROW",
+        "--gtid-mode=ON",
+        "--enforce-gtid-consistency=ON",
+        "--default-time-zone=+00:00",
+    ];
+    for writes in [false, true] {
+        let source = MysqlContainer::start_variant("managed", image, "mysql", &arguments)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mirror = Mirror::on(source, "CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.write(1..4);
+        mirror.cycle().await;
+        let (mut copied, mut asked) = (0, 0);
+        for round in 0..ROUNDS {
+            mirror.source("FLUSH BINARY LOGS; PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 DAY;");
+            // After the purge: what is not read yet is not purged.
+            if writes {
+                mirror.write(10 + round..11 + round);
+            }
+            let result = mirror.try_cycle_with(true).await.expect("a cycle");
+            copied += u32::from(result.recopied);
+            asked += u32::from(result.stream.waits_for_source);
+        }
+        println!("managed: {image} writes {writes}: {copied} copied, {asked} asked");
+        assert_eq!((copied, asked), (0, 0), "{image} {writes}");
+        mirror.assert_exact("line");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:5.7 image"]
+async fn a_log_that_is_purged_at_once_costs_no_copy_on_5_7() {
+    goes_with_a_log_that_is_purged_at_once("mysql:5.7").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.0 image"]
+async fn a_log_that_is_purged_at_once_costs_no_copy_on_8_0() {
+    goes_with_a_log_that_is_purged_at_once("mysql:8.0").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_log_that_is_purged_at_once_costs_no_copy_on_8_4() {
+    goes_with_a_log_that_is_purged_at_once("mysql:8.4").await;
+}
+
+/// The source was seen while not every transaction had a GTID, which is owed for,
+/// and purges each file before the next cycle. That costs one copy, and no more.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_debt_is_settled_once_where_the_log_is_purged_at_once() {
+    let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    mirror.source("SET GLOBAL gtid_mode = ON_PERMISSIVE;");
+    let waits = mirror.try_cycle_with(true).await.expect("a cycle");
+    assert!(waits.stream.waits_for_source && !waits.recopied);
+    drop(waits);
+    mirror.source("SET GLOBAL gtid_mode = ON;");
+    let (mut copied, mut asked) = (Vec::new(), 0);
+    for round in 0..50 {
+        mirror.source("FLUSH BINARY LOGS; PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 DAY;");
+        if round % 2 == 1 {
+            mirror.write(10 + round..11 + round);
+        }
+        let result = mirror.try_cycle_with(true).await.expect("a cycle");
+        if result.recopied {
+            copied.push(round);
+        }
+        asked += u32::from(result.stream.waits_for_source);
+    }
+    println!("owed: copied in {copied:?}, {asked} asked");
+    assert_eq!((copied, asked), (vec![0], 0));
+    mirror.assert_exact("line");
+}
+
+/// By file and offset the place is the position itself. A file that is purged with
+/// the position in it is lost there, as in earlier releases, and one that was read to
+/// its end and is followed by another is not.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mariadb:11 image"]
+async fn a_log_that_is_purged_at_once_on_mariadb() {
+    let source = source_by_offset("mariadb:11");
+    let mirror = Mirror::on(source, "CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    let mut said = Vec::new();
+    for round in 0..20 {
+        mirror.source("FLUSH BINARY LOGS;");
+        if round % 2 == 1 {
+            mirror.cycle().await;
+        }
+        mirror.source("PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 DAY;");
+        mirror.write(10 + round..11 + round);
+        let result = mirror.try_cycle_with(true).await.expect("a cycle");
+        said.push((result.recopied, result.stream.waits_for_source));
+        drop(result);
+        mirror.assert_exact("line");
+    }
+    println!("mariadb: {said:?}");
 }

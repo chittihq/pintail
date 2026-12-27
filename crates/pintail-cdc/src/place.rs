@@ -136,7 +136,6 @@ impl Stand {
             position: 4,
             begun: *begun,
             ahead: applied.to_string(),
-            missed: false,
         });
         let from = self.place.clone().or(read)?;
         is_before(&from.file, begins).then_some(from)
@@ -164,11 +163,14 @@ pub(crate) fn refused(error: &MysqlError) -> Option<&'static str> {
         return None;
     }
     Some(if guard::lacks_the_file(&server.message) {
-        "is gone"
+        GONE
     } else {
         UNREADABLE_THERE
     })
 }
+
+/// The server purged the file, as it may at any time: that is no reason for a copy.
+pub(crate) const GONE: &str = "is gone";
 
 /// The file is there, and the offset is not.
 pub(crate) const UNREADABLE_THERE: &str = "cannot be read from there on";
@@ -245,7 +247,7 @@ pub(crate) async fn look(
         return Ok(Some(UNREADABLE));
     }
     if opened.lacks_the_file() {
-        return Ok(Some("is gone"));
+        return Ok(Some(GONE));
     }
     let head = opened.head.as_ref();
     let another = head.and_then(|head| another_file(place, dated(head)));
@@ -378,7 +380,6 @@ mod tests {
             position: 900,
             begun: (70, 1),
             ahead: String::new(),
-            missed: false,
         }
     }
 
@@ -411,7 +412,7 @@ mod tests {
             }))
         };
         let gone = "Could not find first log file name in binary log index file";
-        assert_eq!(said(1236, gone), Some("is gone"));
+        assert_eq!(said(1236, gone), Some(super::GONE));
         for lost in [
             "Client requested source to start replication from position > file size",
             "bogus data in log event",

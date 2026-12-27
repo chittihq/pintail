@@ -1076,7 +1076,8 @@ async fn run_cdc_inner(
                 position.sent_by.clone_from(&server.name);
                 position.ahead = begun.ahead;
                 let look = match &begun.unproven {
-                    Some(_) => Look::Failed,
+                    Some(_) if begun.stays => Look::Failed,
+                    Some(_) => Look::Late,
                     None if begun.looked => Look::Made,
                     None => Look::Unneeded,
                 };
@@ -2246,9 +2247,6 @@ async fn run_cdc_inner(
                         logged_position = position.pos;
                     }
                     pay_what_is_owed(&metadata, database_id, &mut position, &mut until)?;
-                    if first && position.unproven.is_some() {
-                        note_what_was_missed(&metadata, database_id, durable.place.as_mut())?;
-                    }
                     // Only now is it known whose log this is.
                     if !std::mem::replace(&mut log_known, true) {
                         settle_fences!();
@@ -5830,6 +5828,8 @@ struct Begun {
     until: Option<Until>,
     /// See [`LogPlace::ahead`].
     ahead: MysqlGtidSet,
+    /// The look found another history, for this reason.
+    other: Option<(String, bool)>,
     /// It begins in the file of the place, and says of that when it was begun: as the
     /// place has it, or at another time.
     confirms: Option<bool>,
@@ -5849,8 +5849,12 @@ impl Begun {
     /// Closes the stream, which nobody reads because of `error`. One that is dropped
     /// goes back to the pool, and what is on its way in it with it.
     async fn given_up(self, error: CdcError, within: Duration) -> CdcError {
-        let _ended = tokio::time::timeout(within, self.stream.close()).await;
+        self.closes(within).await;
         error
+    }
+
+    async fn closes(self, within: Duration) {
+        let _ended = tokio::time::timeout(within, self.stream.close()).await;
     }
 
     /// The file the stream begins in, by its first event. `None` where it
@@ -5998,11 +6002,12 @@ async fn open_stream(
             looked: false,
             until: None,
             ahead: MysqlGtidSet::default(),
+            other: None,
             confirms: None,
         };
         return Ok(Some((begun, said.server, end, source)));
     };
-    let (begun, end) = Box::pin(open_by_name(
+    let (mut begun, end) = Box::pin(open_by_name(
         (connection, &source),
         &said,
         &stand,
@@ -6010,6 +6015,11 @@ async fn open_stream(
         (end, opens),
     ))
     .await?;
+    if let Some(why) = begun.other.take() {
+        guard::doubt_by_log(metadata, database_id, said.server.called.as_deref(), why)?;
+        begun.closes(opens.closes_within).await;
+        return Ok(None);
+    }
     Ok(Some((begun, said.server, end, source)))
 }
 
@@ -6037,8 +6047,12 @@ enum Proof {
     Refused(MysqlError),
     /// The log is not to be read as it is, and not to be copied for either.
     Waits(CdcError),
-    /// The log does not have that any more, and no later look finds it.
+    /// The log does not have that any more, and no later look finds it. A server
+    /// that was seen without `gtid_mode = ON` since is copied for it instead.
     Gone,
+    /// The server was reset, for this reason, or is another one: see
+    /// [`guard::Judged::Another`].
+    Another(String, bool),
     /// It cannot be told by this look.
     Missing,
 }
@@ -6069,9 +6083,16 @@ async fn prove(
             if confirms == Some(true) && why != place::UNREADABLE_THERE {
                 return Ok(Proof::Missing);
             }
-            // It stands there for want of a look alone.
-            if place.missed {
-                return Ok(Proof::Gone);
+            // An ordinary source does that between any two streams.
+            if why == place::GONE {
+                match guard::judged_where_it_is_gone(source, server, applied, place).await? {
+                    guard::Judged::Another(why, for_good) => {
+                        return Ok(Proof::Another(why, for_good));
+                    }
+                    guard::Judged::Goes if !stand.owes() => return Ok(Proof::Gone),
+                    // The log does not go on after it, so it is another one.
+                    guard::Judged::Goes | guard::Judged::NewLog => {}
+                }
             }
             return Err(CdcError::NeedsResync {
                 reason: place::is_lost(place, why, Some(begins)),
@@ -6083,6 +6104,11 @@ async fn prove(
         match place::scan(source, server, &from, (position, begins)).await? {
             place::Scan::Nothing => {}
             place::Scan::Refused(error) => return Ok(Proof::Refused(error)),
+            place::Scan::Gone if stand.owes() => {
+                return Err(CdcError::NeedsResync {
+                    reason: place::is_lost(&from, place::GONE, Some(begins)),
+                });
+            }
             place::Scan::Gone => return Ok(Proof::Gone),
             place::Scan::Ends => return Ok(Proof::Missing),
         }
@@ -6104,6 +6130,8 @@ async fn prove(
 struct Looks {
     /// When it was said last that the mirror goes on without.
     said: Option<Instant>,
+    /// And that a file was purged before the look.
+    said_of_a_purge: Option<Instant>,
 }
 
 /// How a stream was opened.
@@ -6111,25 +6139,31 @@ struct Looks {
 enum Look {
     Unneeded,
     Made,
+    /// The file is gone, which a server that purges at once does all the time.
+    Late,
     Failed,
 }
 
 impl Looks {
     /// Whether something is to be said: as the mirror begins to go on without,
-    /// once an hour while that lasts, and as it ends.
+    /// once an hour while that lasts, and as it ends. Of a purge once a day: that is
+    /// how some servers are run, and one that was seen without `gtid_mode = ON` since
+    /// is copied from instead.
     fn is_worth_a_word(&mut self, look: Look, now: Instant) -> bool {
-        const HOUR: Duration = Duration::from_secs(3600);
+        const HOUR: Duration = Duration::from_hours(1);
+        const DAY: Duration = Duration::from_hours(24);
+        let is_due = |said: &mut Option<Instant>, after: Duration| {
+            let is_due = said.is_none_or(|last| now.duration_since(last) >= after);
+            if is_due {
+                *said = Some(now);
+            }
+            is_due
+        };
         match look {
             Look::Unneeded => false,
             Look::Made => self.said.take().is_some(),
-            Look::Failed => {
-                let last = self.said;
-                let is_due = last.is_none_or(|last| now.duration_since(last) >= HOUR);
-                if is_due {
-                    self.said = Some(now);
-                }
-                is_due
-            }
+            Look::Late => is_due(&mut self.said_of_a_purge, DAY),
+            Look::Failed => is_due(&mut self.said, HOUR),
         }
     }
 }
@@ -6146,6 +6180,12 @@ fn note_the_look(database_id: &str, look: Look, place: Option<&LogPlace>) {
         return;
     }
     match place {
+        Some(place) if look == Look::Late => pintail_log::log_warn!(
+            "cdc db={database_id} goes on by GTIDs after {}, which the source purged before it was \
+             looked through for transactions without one. If gtid_mode was not ON lately, take a \
+             forced snapshot",
+            place.file
+        ),
         Some(place) => pintail_log::log_warn!(
             "cdc db={database_id} goes on by GTIDs, and could not look for transactions without \
              one after {}:{} in the log of the source: that takes a second connection, and time. \
@@ -6158,20 +6198,6 @@ fn note_the_look(database_id: &str, look: Look, place: Option<&LogPlace>) {
              again"
         ),
     }
-}
-
-/// Keeps with the `place` that a look from there on was missed, for as long as the
-/// mirror stands there. A restart does not know it otherwise.
-fn note_what_was_missed(
-    metadata: &MetaStore,
-    database_id: &str,
-    place: Option<&mut LogPlace>,
-) -> Result<(), CdcError> {
-    if let Some(place) = place.filter(|place| !place.missed) {
-        place.missed = true;
-        metadata.set_source_mark(SourceMark::Place, database_id, Some(&place.encoded()))?;
-    }
-    Ok(())
 }
 
 /// The same by the names of the transactions, from where the mirror has a
@@ -6210,6 +6236,7 @@ async fn open_by_name(
         looked: false,
         until: None,
         ahead,
+        other: None,
         confirms: None,
     };
     let mut refused = false;
@@ -6259,6 +6286,7 @@ async fn open_by_name(
                 executed,
             });
         }
+        Ok(Some(Proof::Another(why, for_good))) => begun.other = Some((why, for_good)),
         // As if this stream had come to it.
         Ok(Some(Proof::Refused(error))) => {
             begun.first.clear();
@@ -8261,8 +8289,7 @@ fn follow_the_log(
     let says_no_more = durable
         .place
         .as_ref()
-        .filter(|place| !place.missed && place.ahead == moved.ahead)
-        .is_some_and(|place| position.is_in_the_file_of(Some(place)));
+        .is_some_and(|place| position.is_in_the_file_of(Some(place)) && place.ahead == moved.ahead);
     if says_no_more {
         return Ok(());
     }
@@ -9067,7 +9094,6 @@ impl StreamPosition {
             position: pos,
             begun: place::dated(head)?,
             ahead: self.ahead.to_string(),
-            missed: false,
         })
     }
 
@@ -10005,7 +10031,7 @@ mod tests {
     /// An event says where it ends in 32 bits.
     #[test]
     fn a_source_without_the_look_is_named_once_an_hour() {
-        use super::Look::{Failed, Made, Unneeded};
+        use super::Look::{Failed, Late, Made, Unneeded};
         let mut looks = super::Looks::default();
         let begins = std::time::Instant::now();
         let mut says = |look: super::Look, minutes: u64| {
@@ -10022,6 +10048,10 @@ mod tests {
         assert!(says(Made, 119));
         assert!(!says(Made, 120));
         assert!(says(Failed, 121));
+        // A purge says nothing of whether a look can be made.
+        assert!(says(Late, 121));
+        assert!((122..121 + 24 * 60).all(|minute| !says(Late, minute)));
+        assert!(says(Late, 121 + 24 * 60));
     }
 
     #[test]

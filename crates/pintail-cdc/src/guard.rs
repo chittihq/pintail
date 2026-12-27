@@ -1837,6 +1837,27 @@ pub(crate) async fn purged_by(connection: &mut Conn) -> Result<MysqlGtidSet, Cdc
     MysqlGtidSet::parse(&purged.unwrap_or_default())
 }
 
+/// What the log of `server`, and what it counts as purged, say of a file that the
+/// mirror stands in and that is gone. [`Judged::Goes`] where it was purged, for all
+/// that shows: a source does that at any time.
+pub(crate) async fn judged_where_it_is_gone(
+    source: &Source,
+    server: &SourceServer,
+    applied: &MysqlGtidSet,
+    place: &LogPlace,
+) -> Result<Judged, CdcError> {
+    // Connections of its own: a limit can cut this off in the middle of one.
+    let source = source.again();
+    let pool = source.pool().clone();
+    let mut asked = AskedBeside {
+        pool: &pool,
+        source,
+        server,
+    };
+    let known = (applied, Some(place), None);
+    judged_by(&mut asked, known, None, &place.server).await
+}
+
 /// The same of the server that sends a stream, where `doubted` is what is said
 /// against the file it opened. For a stream that has no place in this log.
 ///
@@ -2640,7 +2661,6 @@ mod tests {
             position: 900,
             begun: (50, 7),
             ahead: String::new(),
-            missed: false,
         });
         let mut replica = Reset {
             executed: format!("{A}:1-150"),

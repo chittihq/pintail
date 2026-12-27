@@ -378,6 +378,8 @@ struct Simulation {
     excused: BTreeSet<u32>,
     /// The last look goes on without knowing what it has passed over.
     is_unproven: bool,
+    /// The servers purge their files at once.
+    is_managed: bool,
     /// The log does not have the place any more, which is not told by a proof.
     is_gone: bool,
     /// The stream is a clone's, and the looks are at the source.
@@ -486,6 +488,7 @@ impl Simulation {
             last_read: [const { None }; 3],
             excused: BTreeSet::new(),
             is_unproven: false,
+            is_managed: false,
             is_gone: false,
             is_split: false,
             stood: None,
@@ -609,11 +612,28 @@ impl Simulation {
         } else {
             last + 1 - kept
         };
+        self.purges(gone);
+    }
+
+    /// The first files are `gone`. That is no reason for a copy: an ordinary server
+    /// does it all the time. It is one if something in them is needed here.
+    fn purges(&mut self, gone: usize) {
+        let applied = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
+        let applied = applied.map(|_| self.applied()).unwrap_or_default();
         let server = &mut self.servers[self.led_to];
         let events = server.files.drain(..gone).flat_map(|file| file.events);
-        server.purged.extend(events.filter_map(|event| event.name));
-        self.news[self.led_to] += 1;
+        let names = events.filter_map(|event| event.name).collect::<Names>();
+        let is_needed = !set(&names).minus(&applied).is_empty();
+        server.purged.extend(names);
+        self.news[self.led_to] += u32::from(is_needed);
         self.tell(|| format!("{gone} files purged"));
+    }
+
+    /// As managed servers are run: a new file every few minutes, and the ones before
+    /// it are purged as soon as nobody reads them.
+    fn purges_at_once(&mut self) {
+        self.next_file();
+        self.purges(self.server().files.len() - 1);
     }
 
     /// Where a log that is started over begins. The number this mirror stands
@@ -801,7 +821,7 @@ impl Simulation {
                 continue;
             }
             self.tell(|| format!("{} answers", self.led_to));
-            self.ends_well();
+            let _ends = self.ends_well();
         }
         // One of each, and one more of a refusal or a copy without a place.
         if self.copies > before + 2 * turn {
@@ -1237,7 +1257,6 @@ impl Simulation {
             position,
             begun: (file.begun, self.server().number()),
             ahead: executed.minus(&before).to_string(),
-            missed: false,
         };
         // In the order the copy writes them.
         self.mark(SourceMark::UnnamedOn, owed.as_deref());
@@ -1585,8 +1604,27 @@ impl Simulation {
             let needed = place.file != begins || doubted.is_some() || !self.is_past(place);
             let mut why = self.lost(place).filter(|_| needed && room);
             unproven = needed && !room || doubted.is_some();
-            if place.missed && why.take().is_some() {
-                (unproven, stays) = (true, false);
+            if why == Some(place::GONE) {
+                let name = SERVERS[id];
+                let mut server = self.server().clone();
+                let known = (&applied, Some(place), None);
+                let judged = guard::judged_by(&mut server, known, None, name);
+                match self.runtime.block_on(judged) {
+                    Ok(guard::Judged::Another(why, for_good)) => {
+                        self.tell(|| why.clone());
+                        guard::doubt_by_log(&self.metadata, DATABASE, Some(name), (why, for_good))
+                            .expect("a doubt");
+                        return self.asks(false);
+                    }
+                    Ok(guard::Judged::Goes) if !owes => {
+                        if self.server().history != self.taken && self.shows_its_history(true) {
+                            self.fail("a reset is taken for a purge, and nobody is asked");
+                        }
+                        (why, unproven, stays) = (None, true, false);
+                    }
+                    Ok(guard::Judged::Goes | guard::Judged::NewLog) => {}
+                    Err(_) => (why, unproven) = (None, true),
+                }
             }
             if let Some(doubted) = doubted.filter(|_| why.is_none())
                 && let Some(ended) = self.speaks_for_itself(&doubted, is_split)?
@@ -1644,6 +1682,9 @@ impl Simulation {
                     }
                     Found::Refused(row) => refused = Some(row),
                     Found::Another => unproven = true,
+                    Found::Gone if owes => {
+                        return self.recovers("purged, and nobody knows what was in it");
+                    }
                     Found::Gone => (unproven, stays) = (true, false),
                 }
                 // The stream sends the log it has opened. A refusal ends that.
@@ -1681,6 +1722,15 @@ impl Simulation {
             let skipped = self.server().nameless.difference(&self.rows);
             let skipped = skipped.filter(|row| !read.contains(row)).copied();
             self.skipped = skipped.collect();
+            // And what has a name that was read here before a crash took it from the
+            // server's log, which then gave it out again. The guard of a stream keeps
+            // what a server lacked once, and is not part of this.
+            let applied = self.applied();
+            let again = self.server().named.iter().filter(|(name, row)| {
+                applied.contains(sid(name.0), None, name.1) && !self.rows.contains(row)
+            });
+            let again = again.map(|(_, row)| *row).collect::<Vec<_>>();
+            self.skipped.extend(again);
         }
         let ended =
             self.goes_on_by_name(&mut position, chosen, (place, region), refused, &mut until);
@@ -1693,7 +1743,6 @@ impl Simulation {
     fn is_later(&mut self) {
         if let Some(later) = self.later.take() {
             self.servers[self.led_to] = later;
-            self.news[self.led_to] += 1;
             self.has_changed = true;
         }
     }
@@ -1721,10 +1770,6 @@ impl Simulation {
                 return Ok(false);
             }
             self.is_taken_for_what_it_was();
-        }
-        if position.unproven.is_some() {
-            let mut place = stood.cloned();
-            crate::note_what_was_missed(&self.metadata, DATABASE, place.as_mut()).expect("kept");
         }
         self.stood = self.placed();
         if !self.is_unproven && refused.is_none() {
@@ -1768,7 +1813,8 @@ impl Simulation {
     /// The log changes after the stream was opened that goes by the names.
     fn changes_meanwhile(&mut self) {
         self.tell(|| "between the two:".to_owned());
-        match self.rng.below(4) {
+        match self.rng.below(5) {
+            4 => self.purges_at_once(),
             0 => self.reset(),
             1 => self.start_over(self.led_to),
             2 => self.next_file(),
@@ -2079,10 +2125,13 @@ impl Simulation {
     }
 
     fn cycle(&mut self) {
+        if self.is_managed && self.rng.chance(60) {
+            self.purges_at_once();
+        }
         if self.rng.chance(35) {
             self.fuse = Some((self.rng.below(18), self.rng.chance(60)));
         }
-        self.ends_well();
+        let _ends = self.ends_well();
     }
 
     /// What is kept of the server's log.
@@ -2095,7 +2144,8 @@ impl Simulation {
         (marks, format!("{checkpoint:?}"))
     }
 
-    fn ends_well(&mut self) {
+    /// Whether the mirror has caught up.
+    fn ends_well(&mut self) -> bool {
         let (kept, place, repairs) = (self.kept(), self.placed(), self.repairs);
         let copies = self.copies;
         self.is_unproven = false;
@@ -2104,13 +2154,7 @@ impl Simulation {
         let news = self.what_is_new();
         let ended = self.look();
         self.fuse = None;
-        let missed = |place: Option<LogPlace>| {
-            place.map(|place| LogPlace {
-                missed: false,
-                ..place
-            })
-        };
-        if copies == self.copies && missed(self.placed()) != missed(place.clone()) {
+        if copies == self.copies && self.placed() != place {
             // As an earlier release, that keeps no place. Whatever was before the
             // new one is no reason for a copy any more.
             self.excused.extend(std::mem::take(&mut self.skipped));
@@ -2165,11 +2209,13 @@ impl Simulation {
                     self.fail(&format!("went back from {before:?} to {now:?}"));
                 }
                 self.tell(|| "caught up".to_owned());
+                true
             }
-            Ok(false) | Err(Ended::Off) => {}
+            Ok(false) | Err(Ended::Off) => false,
             Err(Ended::Crash) => {
                 let path = self.directory.path().join("meta.db");
                 self.metadata = MetaStore::open(&path).expect("metadata");
+                false
             }
         }
     }
@@ -2187,6 +2233,7 @@ impl Simulation {
     }
 
     fn run(&mut self, steps: usize) -> [usize; 3] {
+        self.is_managed = self.rng.chance(40);
         self.cycle();
         for step in 1..=steps {
             self.step = step;
@@ -2225,9 +2272,15 @@ impl Simulation {
         self.cycle();
         // The first look that comes to its end can be one without a proof, and
         // leaves a place. With a second connection, and time, the next has it.
-        self.ends_well();
-        self.ends_well();
-        if self.is_unproven {
+        // An account can be at its limit for a moment, or somebody be asked.
+        let mut looks = Vec::new();
+        for _ in 0..12 {
+            if self.ends_well() {
+                looks.push(self.is_unproven);
+            }
+        }
+        // The first one can be without a proof, and leaves a place.
+        if looks.len() > 5 && looks.iter().skip(1).all(|unproven| *unproven) {
             self.fail("it is never known what was passed over");
         }
         [self.copies, self.questions, self.unseen]

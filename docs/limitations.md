@@ -1021,8 +1021,8 @@ stays readable as a list of things to fix.
   once `gtid_mode` is `ON` again. So does every case in which the source's log
   cannot show that there was none, whether there was or not: after
   `RESET BINARY LOGS`, at whatever number the new log begins, where the file the
-  mirror stood in was purged while it was not running or was making a long copy,
-  or lost its end in a crash; and
+  mirror stood in lost its end in a crash, or was purged after the source had been
+  seen under another mode; and
   after a switch to another server while one was seen under another mode, or
   back to that one. Where one log file holds transactions of both kinds, as a
   replica writes it under a permissive mode, it can cost one copy more. One look
@@ -1054,6 +1054,12 @@ stays readable as a list of things to fix.
   `ON` lately. An account or a proxy that never allows a second connection never
   gets that look: the warning comes as that begins, once an hour while it lasts,
   and again after a restart.
+- A source may purge a log file as soon as nobody reads it, as managed servers do
+  every few minutes. That costs no copy. A transaction that was written without a
+  GTID at the end of such a file, and that nobody saw the mode of, is missing then,
+  as in earlier releases, and so is one that a server gave a known number to after
+  it had lost that in a crash. The log of Pintail names such a file once a day at
+  most.
 - A source that was reset, and gives the numbers of its transactions out again,
   is copied or read on without a question where nothing tells it from the source
   it was. That is so where it counts every transaction that was read here as
