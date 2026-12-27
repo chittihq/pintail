@@ -6695,3 +6695,51 @@ fn second_server(mirror: &Mirror, rows: &str) -> MysqlContainer {
     }
     other
 }
+
+/// A proxy asks the source, and has the stream from a clone of it that has its
+/// number: the clone's log has a file of the same name, begun at another time, and
+/// another row under the next GTID. The source's own log says that all is well.
+/// The stream is not applied for that: it speaks for itself.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn no_other_connection_vouches_for_the_stream_of_a_clone() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY, v INT);").await;
+    let clone = second_server(&mirror, "(1), (2)");
+    mirror.source("INSERT INTO line VALUES (1, 0), (2, 0);");
+    mirror.copy_everything_again().await;
+    // The file is proven to say the same each time.
+    for v in 1..4 {
+        mirror.source(&format!("UPDATE line SET v = {v} WHERE id = 2;"));
+        mirror.cycle().await;
+    }
+    let before = mirror.mirrored("line");
+    let applied = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\n', '');");
+    let name = mirror.source("SELECT @@server_uuid;");
+    let number = mirror.source("SELECT @@GLOBAL.server_id;");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    clone
+        .query_batch(&format!(
+            "SET sql_log_bin = 0; ALTER TABLE line ADD v INT; UPDATE line SET v = 0; \
+             SET sql_log_bin = 1; SET GLOBAL server_id = {}; \
+             RESET BINARY LOGS AND GTIDS TO {}; SET GLOBAL gtid_purged = '{}'; \
+             SET gtid_next = '{}:{}'; UPDATE line SET v = 77 WHERE id = 1; \
+             SET gtid_next = AUTOMATIC;",
+            number.trim(),
+            file_number(&mirror),
+            applied.trim(),
+            name.trim(),
+            mirror.numbered() + 1,
+        ))
+        .expect("the clone goes on by itself");
+    mirror.source("UPDATE line SET v = 11 WHERE id = 1;");
+    let here = mirror.pool.clone();
+    mirror.pool = mirror.crossed(&clone);
+    let looked = mirror.follows().await.map_err(|error| error.to_string());
+    println!("clone: {looked:?} {:?}", mirror.mirrored("line"));
+    assert_eq!(mirror.mirrored("line"), before);
+    assert_eq!(looked, Ok((false, true)));
+    // The log of the source is the one that was read, and says so.
+    mirror.pool = here;
+    assert_eq!(mirror.follows().await.expect("a look"), (false, false));
+    mirror.assert_exact("line");
+}

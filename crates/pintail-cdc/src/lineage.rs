@@ -667,6 +667,24 @@ pub(crate) struct Doubted {
     /// can have come past it. Otherwise the log was started over for certain,
     /// which is all right where the server counts what was in it as purged.
     pub(crate) further: bool,
+    /// The stream sends a file of that name that was begun at another time. No
+    /// other connection can say otherwise: it may be led to another server.
+    pub(crate) by_itself: bool,
+}
+
+impl Doubted {
+    /// The stream `opened` a file that is another one than was `read`.
+    pub(crate) fn by_itself(read: LogHead, opened: &LogHead) -> Self {
+        Self {
+            why: format!(
+                "its {} was begun at {}, and the one this mirror has read at {}",
+                opened.file, opened.begun, read.begun
+            ),
+            last: read,
+            further: false,
+            by_itself: true,
+        }
+    }
 }
 
 /// The same as [`log_opened`] for a stream by the names of transactions,
@@ -707,6 +725,7 @@ pub(crate) fn log_opened_by_name(
                     last,
                     // A purge takes the first files, and not that one alone.
                     further: false,
+                    by_itself: false,
                 }));
             }
             if stored.proven {
@@ -714,15 +733,7 @@ pub(crate) fn log_opened_by_name(
             }
             stored.proven = true;
         } else if stored.proven {
-            let why = format!(
-                "its {} was begun at {}, and the one this mirror has read at {}",
-                opened.file, opened.begun, head.begun
-            );
-            return Ok(Some(Doubted {
-                why,
-                last: head.clone(),
-                further: false,
-            }));
+            return Ok(Some(Doubted::by_itself(head.clone(), &opened)));
         } else {
             // The others of this server are of the log that had the other one.
             stored.heads.retain(|head| head.sent_by != opened.sent_by);
@@ -749,6 +760,7 @@ pub(crate) fn log_opened_by_name(
                 why,
                 last,
                 further: !before_all,
+                by_itself: false,
             }));
         }
         // Of each server the last ones, however often another one's log goes on.

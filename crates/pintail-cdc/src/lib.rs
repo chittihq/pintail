@@ -782,6 +782,8 @@ async fn run_cdc_inner(
     let mut stream_server: Option<String>;
     let mut stream_server_id: Option<u32>;
     let mut stream_called: Option<String>;
+    // What a stream says against the place in the file it begins in.
+    let mut doubted_file;
     let mut server_names;
     let mut reconnecting_since: Option<std::time::Instant> = None;
     // A catch-up that ends with the log reads a file once more for a gap.
@@ -1064,6 +1066,7 @@ async fn run_cdc_inner(
                 let stream = begun.stream;
                 first_event = begun.first;
                 until = begun.until;
+                doubted_file = begun.doubted;
                 source = from;
                 end_at_open = end;
                 position.sent_by.clone_from(&server.name);
@@ -2183,7 +2186,23 @@ async fn run_cdc_inner(
                     };
                     let tells = head.tells();
                     let read = head.clone();
+                    let doubted_here =
+                        doubted_file.take_if(|doubted| doubted.last.file == head.file);
                     if let Some(applied) = &position.gtid_set {
+                        // Before anything is kept of it. An account that is at the
+                        // limit of its connections goes on as without a place.
+                        if let Some(doubted) = &doubted_here {
+                            let server = (stream_called.as_deref(), stream_server.as_deref());
+                            let asked = guard::where_there_is_room(async || {
+                                guard::is_another_history(source.pool(), server, applied, doubted)
+                                    .await
+                            });
+                            let judged = Box::pin(in_time(asked)).await?;
+                            if let Some(guard::Judged::Another(why, for_good)) = judged {
+                                other_log = Some((why, for_good));
+                                break;
+                            }
+                        }
                         // It keeps the file where nothing is to be asked.
                         let said = lineage::log_opened_by_name(
                             &metadata,
@@ -5801,6 +5820,8 @@ struct Begun {
     until: Option<Until>,
     /// See [`LogPlace::ahead`].
     ahead: MysqlGtidSet,
+    /// It begins in the file of the place, and that is another one.
+    doubted: Option<Box<lineage::Doubted>>,
 }
 
 /// The last file of a log when the server was asked about it: see
@@ -5834,15 +5855,11 @@ impl Begun {
         Ok(begins)
     }
 
-    /// Why the server's log is not the one of `place` any more, or cannot be
-    /// read from there on, by the first events of a stream that was opened
-    /// there. `None` as well where another server sends them than `answers`,
-    /// which ends the stream, or where it fails for another reason.
-    async fn lost(
-        &mut self,
-        place: &LogPlace,
-        answers: Option<u32>,
-    ) -> Result<Option<&'static str>, CdcError> {
+    /// Whether the first events of a stream that begins in the file of `place` say
+    /// anything against that: it is another file, which is kept as a doubt, or is
+    /// not dated, or is refused. Not where another server sends them than
+    /// `answers`, which ends the stream, or where it fails for another reason.
+    async fn is_against(&mut self, place: &LogPlace, answers: Option<u32>) -> bool {
         // Up to the one that begins the file, after the one that names it.
         let mut opened = false;
         while !opened {
@@ -5851,7 +5868,18 @@ impl Begun {
             let lost = match &next {
                 Some(Ok(event)) if event.header().event_type_raw() == FORMAT_DESCRIPTION_EVENT => {
                     opened = true;
-                    place::another_file(place, place::dated_by(event))
+                    let begun = place::dated_by(event);
+                    if let Some(begun) = begun.filter(|begun| *begun != place.begun) {
+                        let head = |(begun, server)| lineage::LogHead {
+                            file: place.file.clone(),
+                            begun,
+                            server,
+                            sent_by: Some(place.server.clone()),
+                        };
+                        let doubted = lineage::Doubted::by_itself(head(place.begun), &head(begun));
+                        self.doubted = Some(Box::new(doubted));
+                    }
+                    place::another_file(place, begun)
                 }
                 Some(Ok(event)) => {
                     let sends = event.header().server_id();
@@ -5864,10 +5892,10 @@ impl Begun {
             let failed = !matches!(next, Some(Ok(_)));
             self.first.push_back(next);
             if lost.is_some() || failed || split {
-                return Ok(lost);
+                return lost.is_some();
             }
         }
-        Ok(None)
+        false
     }
 }
 
@@ -5962,6 +5990,7 @@ async fn open_stream(
             looked: false,
             until: None,
             ahead: MysqlGtidSet::default(),
+            doubted: None,
         };
         return Ok(Some((begun, said.server, end, source)));
     };
@@ -6145,6 +6174,7 @@ async fn open_by_name(
         looked: false,
         until: None,
         ahead,
+        doubted: None,
     };
     let Some(begins) = begun.begins_in(said.server.id).await? else {
         // Nothing follows from a stream that fails before it begins.
@@ -6153,7 +6183,7 @@ async fn open_by_name(
     // The place's own file is read from its beginning, and says when that was.
     let mut refused = false;
     if let Some(place) = stand.place().filter(|place| place.file == begins) {
-        refused = begun.lost(place, said.server.id).await?.is_some();
+        refused = begun.is_against(place, said.server.id).await;
     }
     let looked = guard::where_there_is_room(async || {
         let known = (position, &applied, ends.as_ref());
@@ -6163,7 +6193,8 @@ async fn open_by_name(
     let looked = tokio::time::timeout(PROVES_WITHIN.min(stall / 2), Box::pin(looked)).await;
     begun.stays = !matches!(looked, Ok(Ok(Some(Proof::Gone))));
     match looked {
-        Ok(Ok(Some(Proof::Whole { last, looked }))) => {
+        // What the stream says of its own file stands against it.
+        Ok(Ok(Some(Proof::Whole { last, looked }))) if begun.doubted.is_none() => {
             begun.looked = looked;
             // The mode is ON by now, so it was before that file ends.
             begun.until = last.filter(|_| asks).map(|file| Until {
@@ -6180,7 +6211,7 @@ async fn open_by_name(
         // It goes on by the names alone, and so does all that follows: also where
         // the other connection fails, which releases without a place do not open.
         Ok(
-            Ok(None | Some(Proof::Gone | Proof::Missing))
+            Ok(None | Some(Proof::Whole { .. } | Proof::Gone | Proof::Missing))
             | Err(CdcError::Mysql(_) | CdcError::SplitSource { .. }),
         )
         | Err(_) => {

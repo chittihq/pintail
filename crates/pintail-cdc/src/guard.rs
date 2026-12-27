@@ -1603,7 +1603,14 @@ pub(crate) async fn judged_by(
         (None, Some(head)) => (head.file.as_str(), 4, (head.begun, head.server)),
         (None, None) => return Ok(Judged::Goes),
     };
-    let shows = match shown_by_its_log(server, (file, position, begun)).await {
+    let by_itself = doubted.filter(|doubted| doubted.by_itself);
+    let asked = async {
+        match by_itself {
+            Some(doubted) => Ok(Shows::Another(doubted.why.clone())),
+            None => shown_by_its_log(server, (file, position, begun)).await,
+        }
+    };
+    let shows = match asked.await {
         // An account that may not read the log is not told of it. One that has
         // all the connections it may have is asked again another time, and so is
         // the server where a stream that has the right doubts it.
