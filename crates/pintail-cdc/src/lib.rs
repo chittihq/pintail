@@ -1043,7 +1043,11 @@ async fn run_cdc_inner(
                 options.blocking || follow_until.is_some(),
                 (
                     !(snapshot_fences.is_empty() && read_to.is_empty()),
-                    opens + PROVES_WITHIN.min(options.stream_stall / 2),
+                    Opens {
+                        looks_until: opens + PROVES_WITHIN.min(options.stream_stall / 2),
+                        answers_until: opens + options.stream_stall * 9 / 10,
+                        closes_within: options.stream_stall / 20,
+                    },
                 ),
             )),
         )
@@ -5841,6 +5845,13 @@ struct Until {
 }
 
 impl Begun {
+    /// Closes the stream, which nobody reads because of `error`. One that is dropped
+    /// goes back to the pool, and what is on its way in it with it.
+    async fn given_up(self, error: CdcError, within: Duration) -> CdcError {
+        let _ended = tokio::time::timeout(within, self.stream.close()).await;
+        error
+    }
+
     /// The file the stream begins in, by its first event. `None` where it
     /// fails before it says so, and an error where another server sends it than
     /// `answers`: its files say nothing of the log of that one.
@@ -5942,7 +5953,7 @@ async fn open_stream(
     position: &StreamPosition,
     server_id: u32,
     blocking: bool,
-    (end, looks_until): (bool, tokio::time::Instant),
+    (end, opens): (bool, Opens),
 ) -> Result<Option<OpenedStream>, CdcError> {
     let mut connection = pintail_probe::connect(pool).await?;
     // The server this stream reads, asked on its own connection before the
@@ -6005,10 +6016,21 @@ async fn open_stream(
         &said,
         &stand,
         (position, server_id, blocking),
-        (end, looks_until),
+        (end, opens),
     ))
     .await?;
     Ok(Some((begun, said.server, end, source)))
+}
+
+/// The times of an opening, within the one that it has as a whole: where that ends
+/// it, a stream that was opened is given back to the pool as it is.
+#[derive(Clone, Copy)]
+struct Opens {
+    /// See [`PROVES_WITHIN`].
+    looks_until: tokio::time::Instant,
+    /// By then the server has to have said in which file it begins.
+    answers_until: tokio::time::Instant,
+    closes_within: Duration,
 }
 
 /// So long after the opening began it is asked at most whether something was passed
@@ -6166,7 +6188,7 @@ async fn open_by_name(
     said: &guard::Said,
     stand: &place::Stand,
     (position, server_id, blocking): (&StreamPosition, u32, bool),
-    (end, looks_until): (bool, tokio::time::Instant),
+    (end, opens): (bool, Opens),
 ) -> Result<(Begun, Option<SourceLogEnd>), CdcError> {
     if let Some(reason) = stand.owed_elsewhere() {
         return Err(CdcError::NeedsResync { reason });
@@ -6196,25 +6218,38 @@ async fn open_by_name(
         ahead,
         doubted: None,
     };
-    let Some(begins) = begun.begins_in(said.server.id).await? else {
-        // Nothing follows from a stream that fails before it begins.
-        return Ok((begun, ends.filter(|_| end)));
-    };
-    // The place's own file is read from its beginning, and says when that was.
     let mut refused = false;
-    if let Some(place) = stand.place().filter(|place| place.file == begins) {
-        refused = begun.is_against(place, said.server.id).await;
-    }
+    let begins = async {
+        let begins = begun.begins_in(said.server.id).await?;
+        // The place's own file is read from its beginning, and says when that was.
+        let place = stand.place();
+        if let Some(place) = place.filter(|place| begins.as_ref() == Some(&place.file)) {
+            refused = begun.is_against(place, said.server.id).await;
+        }
+        Ok(begins)
+    };
+    let begins = tokio::time::timeout_at(opens.answers_until, begins).await;
+    let begins = begins.unwrap_or_else(|_| {
+        let why = "the source did not begin to send its log in time";
+        let error = std::io::Error::new(std::io::ErrorKind::TimedOut, why);
+        Err(CdcError::Mysql(error.into()))
+    });
+    let begins = match begins {
+        Ok(Some(begins)) => begins,
+        // Nothing follows from a stream that fails before it begins.
+        Ok(None) => return Ok((begun, ends.filter(|_| end))),
+        Err(error) => return Err(begun.given_up(error, opens.closes_within).await),
+    };
     let looked = guard::where_there_is_room(async || {
         let known = (position, &applied, ends.as_ref());
         prove(source, &said.server, stand, known, (&begins, refused), asks).await
     });
     let looked = async {
         // Not even begun where the opening has taken all of the time.
-        if tokio::time::Instant::now() >= looks_until {
+        if tokio::time::Instant::now() >= opens.looks_until {
             return Ok(None);
         }
-        let looked = tokio::time::timeout_at(looks_until, Box::pin(looked)).await;
+        let looked = tokio::time::timeout_at(opens.looks_until, Box::pin(looked)).await;
         looked.unwrap_or(Ok(None))
     };
     let looked = looked.await;
@@ -6242,7 +6277,9 @@ async fn open_by_name(
             let from = stand.passed_over(&begins, &applied);
             begun.unproven = stand.place().cloned().or(from);
         }
-        Ok(Some(Proof::Waits(error))) | Err(error) => return Err(error),
+        Ok(Some(Proof::Waits(error))) | Err(error) => {
+            return Err(begun.given_up(error, opens.closes_within).await);
+        }
     }
     Ok((begun, ends.filter(|_| end)))
 }

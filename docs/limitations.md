@@ -1032,8 +1032,9 @@ stays readable as a list of things to fix.
 - Such a transaction is missed without a word where the mirror neither saw the
   mode nor has a place in the log it is in: written before a change of the log's
   base name, where the old files stay in its index; on another server before a
-  switch to it; between a copy by an account that lacks `REPLICATION CLIENT` and
-  the first change after it; or before the first start of a release that keeps
+  switch to it; between a copy by an account that lacks `REPLICATION CLIENT`, or
+  one that could not ask the log when its file was begun, and the first change
+  after it; or before the first start of a release that keeps
   the place, if the file is gone by then. So it is where the log was started
   over within the second, by the server's clock, in which the file before it
   began, under the same name: if the new file can be read from the same offset
