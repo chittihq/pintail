@@ -3064,6 +3064,27 @@ impl MemoryTracker {
         }
     }
 
+    /// Takes over what `worker`, made from this tracker, still holds. That
+    /// fits: the worker's limit was the room this tracker had left.
+    pub(super) fn adopt(&self, worker: Self) {
+        let used = worker.used();
+        let held = self
+            .used
+            .fetch_add(used, std::sync::atomic::Ordering::Relaxed);
+        self.peak.fetch_max(
+            held.saturating_add(used),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.shared_charged.fetch_add(
+            worker
+                .shared_charged
+                .swap(0, std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // Its debt is this tracker's now, so it repays nothing.
+        drop(worker);
+    }
+
     /// Notes that `bytes` of what is reserved are the statement's own.
     fn note_kept(&self, bytes: usize) {
         self.kept
@@ -8944,25 +8965,33 @@ struct MaterializedRows {
 impl MaterializedRows {
     /// Every row this holds, the column-held ones materialized. Only for a
     /// result nothing has read from yet.
-    fn into_rows(self) -> Vec<Vec<Value>> {
-        match self.ready {
+    ///
+    /// # Errors
+    ///
+    /// Groups that went to disk did not fit `memory`, and are refused as any
+    /// other rows that do not: `rows` alone would be a short answer.
+    fn into_rows(self, memory: &MemoryTracker) -> Result<Vec<Vec<Value>>, ExecError> {
+        if self.spilled.is_some() {
+            return Err(ExecError::MemoryLimitExceeded {
+                used: memory.used(),
+                requested: memory.remaining().saturating_add(1),
+                limit: memory.limit(),
+                scope: MemoryScope::Query,
+            });
+        }
+        Ok(match self.ready {
             Some(ready) => ready.into_rows(),
             None => self.rows,
-        }
+        })
     }
 
-    /// The same result with its rows in `rows`, for a consumer that reads
-    /// them there.
-    fn with_rows(self) -> Self {
-        if self.ready.is_none() {
-            return self;
+    /// The same result with the column-held rows in `rows`, for a consumer
+    /// that reads them there. Groups on disk stay in `spilled`.
+    fn with_rows(mut self) -> Self {
+        if let Some(ready) = self.ready.take() {
+            self.rows = ready.into_rows();
         }
-        Self {
-            rows: self.into_rows(),
-            position: 0,
-            spilled: None,
-            ready: None,
-        }
+        self
     }
 }
 

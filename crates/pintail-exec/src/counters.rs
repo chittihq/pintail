@@ -35,6 +35,9 @@ pub struct ExecCounters {
     pub grouped_spans_folded: u64,
     /// Segment spans a grouped aggregate took from the fold cache.
     pub grouped_spans_reused: u64,
+    /// Answers put together from finished parts that were given up for the
+    /// general path, because a part or the whole did not fit.
+    pub partial_folds_given_up: u64,
     /// Text sort keys prepared as collation weight keys, once per row.
     pub sort_keys_prepared: u64,
     /// Sort keys over a calendar column the store kept as text, ordered by
@@ -181,6 +184,7 @@ thread_local! {
             settled_top_k_hits: 0,
             grouped_spans_folded: 0,
             grouped_spans_reused: 0,
+            partial_folds_given_up: 0,
             sort_keys_prepared: 0,
             sort_keys_spelled: 0,
             sort_keys_unprepared: 0,

@@ -3524,7 +3524,7 @@ fn fold_span(
                     collation,
                     key_collations,
                 )
-                .map(MaterializedRows::into_rows)
+                .and_then(|groups| groups.into_rows(memory))
             })
             .collect::<Result<Vec<_>, ExecError>>()?;
         for rows in partials {
@@ -3606,6 +3606,9 @@ fn try_grouped_segment_fold(
         return Ok(None);
     }
 
+    // What the parts reserve goes with this tracker when the fold is given
+    // up, and is handed to the statement when it is not.
+    let scratch = memory.bounded_worker();
     // A segment's rows are aggregated a batch at a time and the finished
     // groups merged, because one batch of a whole segment is past the
     // executor's row target. The merge is exact here for the same reason
@@ -3646,11 +3649,11 @@ fn try_grouped_segment_fold(
                 &mut one_shot,
                 group_by,
                 aggregates,
-                memory,
+                &scratch,
                 collation,
                 key_collations,
             )?
-            .into_rows();
+            .into_rows(&scratch)?;
             folded = Some(match folded {
                 None => rows,
                 Some(base) => merge_finished_aggregate_rows(
@@ -3667,6 +3670,9 @@ fn try_grouped_segment_fold(
     };
 
     let mut merged: Option<Vec<Vec<Value>>> = None;
+    // Folds to keep once the attempt has succeeded: those of one that is
+    // given up are of no use to the next, which is given up too.
+    let mut keep = Vec::new();
     let mut reused = 0_usize;
     for span in &fold.spans {
         // Everything that decides the answer goes in the key. The span's
@@ -3717,7 +3723,7 @@ fn try_grouped_segment_fold(
                 span,
                 group_by,
                 aggregates,
-                memory,
+                &scratch,
                 collation,
                 key_collations,
             )?
@@ -3730,9 +3736,7 @@ fn try_grouped_segment_fold(
             // A span the memtable holds a key inside is correct now and
             // wrong after the next write, so it is used and not kept.
             if !span.dirty {
-                let mut cache = GROUPED_SEGMENT_FOLDS.lock().expect("grouped fold cache");
-                make_room_for_one(&mut cache, GROUPED_FOLD_MAX_ENTRIES);
-                cache.insert(key, folded.clone());
+                keep.push((key, folded.clone()));
             }
             folded
         };
@@ -3774,12 +3778,117 @@ fn try_grouped_segment_fold(
             fold.outside.len()
         ));
     }
-    let payload: usize = rows
-        .iter()
-        .map(|row| estimated_row_payload_bytes(row))
-        .sum();
-    memory.reserve(payload)?;
+    charge_finished(&rows, scratch, memory)?;
+    if !keep.is_empty() {
+        let mut cache = GROUPED_SEGMENT_FOLDS.lock().expect("grouped fold cache");
+        for (key, folded) in keep {
+            make_room_for_one(&mut cache, GROUPED_FOLD_MAX_ENTRIES);
+            cache.insert(key, folded);
+        }
+    }
     Ok(Some(rows))
+}
+
+/// Hands what an attempt's parts reserved in `scratch` over to `memory`, as
+/// the charge of `rows`, its answer.
+fn charge_finished(
+    rows: &[Vec<Value>],
+    scratch: MemoryTracker,
+    memory: &MemoryTracker,
+) -> Result<(), ExecError> {
+    let payload = super::two_pass::SettledRows::payload_of(rows);
+    let held = scratch.used();
+    scratch.reserve(payload.saturating_sub(held))?;
+    memory.adopt(scratch);
+    memory.release(held.saturating_sub(payload));
+    Ok(())
+}
+
+/// What `attempt` puts together from finished parts, or `None` where it is
+/// given up for the general path, which reads every row again.
+///
+/// A part's groups are held whole, so a part that spilled, or finished rows
+/// that do not fit the statement's limit, end the attempt; the general path
+/// spills and answers. The same goes for a finished integer SUM, which has
+/// to fit its type in each part and each merge of two: the table's total can
+/// fit where one of those does not. A refusal by the server's budget is the
+/// statement's error, as it is on the general path.
+fn unless_given_up<T>(
+    attempt: impl FnOnce() -> Result<Option<T>, ExecError>,
+) -> Result<Option<T>, ExecError> {
+    let raised = super::StatementWarnings::held();
+    let answer = match attempt() {
+        Err(
+            error @ (ExecError::NumericOverflow
+            | ExecError::MemoryLimitExceeded {
+                scope: super::MemoryScope::Query,
+                ..
+            }),
+        ) => {
+            crate::counters::count(|counters| {
+                counters.partial_folds_given_up = counters.partial_folds_given_up.saturating_add(1);
+            });
+            if std::env::var_os("PINTAIL_AGG_DEBUG").is_some() {
+                crate::trace_line(format_args!("[agg] partial fold given up: {error}"));
+            }
+            None
+        }
+        outcome => outcome?,
+    };
+    if answer.is_none() {
+        // The general path warns again over the rows it reads again.
+        raised.restore();
+    }
+    Ok(answer)
+}
+
+/// `base`, the finished groups of the settled rows, with the inserted rows
+/// of `delta` folded in. The result is charged to `memory`.
+fn extend_settled_answer(
+    base: Vec<Vec<Value>>,
+    delta: &crate::execution::InsertOnlyDelta,
+    group_by: &[CompiledExpr],
+    aggregates: &[CompiledAggregate],
+    memory: &MemoryTracker,
+    collation: Collation,
+    key_collations: &[Collation],
+) -> Result<Vec<Vec<Value>>, ExecError> {
+    let columns = (0..delta.types.len())
+        .map(|column| {
+            ColumnVector::new(
+                delta.types[column],
+                delta.rows.iter().map(|row| row[column].clone()).collect(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ExecError::InvalidBatch("delta rows do not match the scan types"))?;
+    let batch = RecordBatch::new(delta.rows.len(), columns)
+        .map_err(|_| ExecError::InvalidBatch("delta rows do not form a batch"))?;
+    let mut one_shot = PullOperator::Scan {
+        stream: Box::new(OneShotStream { batch: Some(batch) }),
+        expected_types: delta.types.clone(),
+        charged: 0,
+    };
+    let scratch = memory.bounded_worker();
+    let inserted = build_hash_aggregate_scan(
+        &mut one_shot,
+        group_by,
+        aggregates,
+        &scratch,
+        collation,
+        key_collations,
+    )?
+    .into_rows(&scratch)?;
+    let merged = merge_finished_aggregate_rows(
+        base,
+        inserted,
+        group_by.len(),
+        aggregates,
+        collation,
+        key_collations,
+    )?;
+    charge_finished(&merged, scratch, memory)?;
+    Ok(merged)
 }
 
 /// Merges two finished aggregations over disjoint rows into one.
@@ -4105,45 +4214,20 @@ pub(super) fn build_hash_aggregate(
             .get(&key)
             .filter(|entry| settled_answer_fits(memory, entry.payload()));
         let base = base.map(|entry| entry.rows().to_vec());
-        if let Some(base) = base {
-            let row_count = delta.rows.len();
-            let columns = (0..delta.types.len())
-                .map(|column| {
-                    ColumnVector::new(
-                        delta.types[column],
-                        delta.rows.iter().map(|row| row[column].clone()).collect(),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| ExecError::InvalidBatch("delta rows do not match the scan types"))?;
-            let batch = RecordBatch::new(row_count, columns)
-                .map_err(|_| ExecError::InvalidBatch("delta rows do not form a batch"))?;
-            let mut one_shot = PullOperator::Scan {
-                stream: Box::new(OneShotStream { batch: Some(batch) }),
-                expected_types: delta.types.clone(),
-                charged: 0,
-            };
-            let delta_rows = build_hash_aggregate_scan(
-                &mut one_shot,
-                group_by,
-                aggregates,
-                memory,
-                collation,
-                key_collations,
-            )?;
-            let merged = merge_finished_aggregate_rows(
-                base,
-                delta_rows.into_rows(),
-                group_by.len(),
-                aggregates,
-                collation,
-                key_collations,
-            )?;
-            let payload: usize = merged
-                .iter()
-                .map(|row| estimated_row_payload_bytes(row))
-                .sum();
-            memory.reserve(payload)?;
+        if let Some(base) = base
+            && let Some(merged) = unless_given_up(|| {
+                extend_settled_answer(
+                    base,
+                    &delta,
+                    group_by,
+                    aggregates,
+                    memory,
+                    collation,
+                    key_collations,
+                )
+                .map(Some)
+            })?
+        {
             crate::counters::count(|counters| {
                 counters.settled_delta_merges = counters.settled_delta_merges.saturating_add(1);
             });
@@ -4179,22 +4263,16 @@ pub(super) fn build_hash_aggregate(
     // A grouped aggregate the segments can be folded one at a time. Tried
     // after the settled memo, which answers an unchanged table outright,
     // and before the general path, which reads every row.
-    //
-    // A segment's finished integer SUM has to fit its type on its own, and
-    // so does each merge of two; the table's total can fit where one of
-    // those does not. Such a fold is abandoned like any other it cannot
-    // finish, and the general path keeps the exact total.
-    let segment_fold = match try_grouped_segment_fold(
-        input,
-        group_by,
-        aggregates,
-        memory,
-        collation,
-        key_collations,
-    ) {
-        Err(ExecError::NumericOverflow) => None,
-        folded => folded?,
-    };
+    let segment_fold = unless_given_up(|| {
+        try_grouped_segment_fold(
+            input,
+            group_by,
+            aggregates,
+            memory,
+            collation,
+            key_collations,
+        )
+    })?;
     if let Some(rows) = segment_fold {
         if let Some(key) = &memo_key {
             store_settled(key.clone(), &rows, memory);
