@@ -458,6 +458,11 @@ struct Simulation {
     metadata: MetaStore,
     runtime: tokio::runtime::Runtime,
     rows: BTreeSet<u32>,
+    /// Of transactions that were read and are not stored yet, as those of a quarter of a
+    /// second are stored at once. A crash loses them, and not the files that were opened.
+    /// One seed in ten does so: the others are as they were when they were red.
+    batch: Vec<u32>,
+    reads_in_batches: bool,
     /// How many steps are left before the look ends that way.
     fuse: Option<(u64, bool)>,
     /// The rows whose transactions were refused, each of which is copied once.
@@ -563,6 +568,8 @@ impl Simulation {
             metadata,
             runtime,
             rows: BTreeSet::new(),
+            batch: Vec::new(),
+            reads_in_batches: seed % 10 == 7,
             fuse: None,
             refused: BTreeSet::new(),
             histories: 0,
@@ -1413,6 +1420,7 @@ impl Simulation {
     ) -> Result<bool, Ended> {
         let id = self.led_to;
         let at_first = self.applied();
+        let in_batches = self.reads_in_batches && self.rng.chance(70);
         let files = self.server().files.clone();
         let blocked = self.unfinished();
         let mut way = Some(way);
@@ -1432,6 +1440,7 @@ impl Simulation {
             let mut head = self.server().head_of(file);
             head.begun += u32::from(self.is_split && begins);
             if let Some(why) = self.is_another(&head, begins)? {
+                self.stores_the_batch(position, &mut durable);
                 return self.asks(why, false).map(|()| false);
             }
             self.opened = index - first + 1;
@@ -1476,11 +1485,14 @@ impl Simulation {
                 applied
                     .add_event(sid(server), None, number)
                     .expect("a name");
-                if !blocked.contains(&table_of(event.row)) {
-                    self.rows.insert(event.row);
+                let row = Some(event.row).filter(|row| !blocked.contains(&table_of(*row)));
+                if in_batches {
+                    self.batch.extend(row);
+                } else {
+                    self.rows.extend(row);
+                    self.tick()?;
+                    self.store(position, &mut durable);
                 }
-                self.tick()?;
-                self.store(position, &mut durable);
                 self.or_rest(position, &mut durable)?;
             }
         }
@@ -1522,7 +1534,16 @@ impl Simulation {
         self.recovers(Why::Nameless(row))
     }
 
+    fn stores_the_batch(&mut self, position: &StreamPosition, durable: &mut DurablePoint) {
+        let applied = position.gtid_set.as_ref().expect("by name");
+        self.rows.extend(std::mem::take(&mut self.batch));
+        if !applied.minus(&self.applied()).is_empty() {
+            self.store(position, durable);
+        }
+    }
+
     fn rest(&mut self, position: &StreamPosition, durable: &mut DurablePoint) {
+        self.stores_the_batch(position, durable);
         follow_the_log(&mut self.metadata, DATABASE, position, durable).expect("at rest");
     }
 
@@ -1571,7 +1592,9 @@ impl Simulation {
             self.purges_at_once();
         }
         if self.rng.chance(35) {
-            self.fuse = Some((self.rng.below(18), self.rng.chance(60)));
+            // A stream that is stored less often comes further before it is lost.
+            let most = if self.reads_in_batches { 60 } else { 18 };
+            self.fuse = Some((self.rng.below(most), self.rng.chance(60)));
         }
         let _ends = self.ends_well();
     }
@@ -1589,6 +1612,7 @@ impl Simulation {
     /// The process is there again, after a crash.
     fn ends(&mut self, in_a_crash: bool) {
         self.fuse = None;
+        self.batch.clear();
         if in_a_crash {
             let path = self.directory.path().join("meta.db");
             self.metadata = MetaStore::open(&path).expect("metadata");
@@ -1757,6 +1781,12 @@ impl Simulation {
 
     fn run(&mut self, steps: usize) -> [usize; 4] {
         self.is_managed = self.rng.chance(40);
+        if self.reads_in_batches {
+            let rights = self.rng.chance(50);
+            self.servers
+                .iter_mut()
+                .for_each(|server| server.rights = rights);
+        }
         self.cycle();
         for step in 1..=steps {
             self.step = step;
@@ -1808,8 +1838,9 @@ fn number(name: &str, default: u64) -> u64 {
 }
 
 /// Each was red once, the first nine by what the simulation itself demanded, and the
-/// last one where a debt was planted to be paid at the first file of a stream.
-const WERE_RED: [u64; 13] = [
+/// last two where a debt was planted to be paid at the first file of a stream, and where
+/// a list of files that is not shown was taken for an answer.
+const WERE_RED: [u64; 14] = [
     40_522_032,
     40_713_616,
     70_509_770,
@@ -1823,6 +1854,7 @@ const WERE_RED: [u64; 13] = [
     33_003_072,
     50_505_774,
     2_103_099,
+    4_200_347,
 ];
 
 #[test]
