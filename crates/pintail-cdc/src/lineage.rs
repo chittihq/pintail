@@ -75,8 +75,8 @@ pub struct SourceWait {
     /// read, and is another one all the same.
     #[serde(default)]
     pub(crate) for_good: bool,
-    /// Another server that is known answers at the address as well, and a
-    /// polled database goes on with that one meanwhile.
+    /// Another server that is known answers at the address as well, and the
+    /// database goes on with that one meanwhile.
     #[serde(default)]
     pub aside: bool,
     /// The database is polled, so an operator can say of a server in doubt that
@@ -132,6 +132,39 @@ impl SourceWait {
         Ok(metadata
             .source_wait(database_id)?
             .and_then(|stored| serde_json::from_str(&stored).ok()))
+    }
+
+    /// What is to be said of `database_id`: what it waits for, or else the server whose
+    /// log is in question while another one answers and replication goes on with that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the control plane cannot be read.
+    pub fn shown(metadata: &MetaStore, database_id: &str) -> anyhow::Result<Option<Self>> {
+        if let Some(wait) = Self::of(metadata, database_id)? {
+            return Ok(Some(wait));
+        }
+        let checkpoint = metadata.snapshot_checkpoint(database_id)?;
+        if checkpoint.is_none_or(|checkpoint| checkpoint.kind == "polling") {
+            return Ok(None);
+        }
+        let mut doubted = metadata.doubted_servers(database_id)?.into_iter();
+        let Some(doubted) = doubted.next() else {
+            return Ok(None);
+        };
+        let doubt = if doubted.another {
+            Doubt::AnotherServer(doubted.why)
+        } else {
+            Doubt::StartedOver(doubted.why)
+        };
+        let since = DateTime::parse_from_rfc3339(&doubted.since);
+        let since = since.map_or_else(|_| Utc::now(), |since| since.to_utc());
+        let read_from = metadata.source_server(database_id)?;
+        let mut wait = Self::in_doubt(None, &doubted.server, read_from, doubt, "", since);
+        wait.by_log = true;
+        wait.for_good = doubted.for_good;
+        wait.aside = true;
+        Ok(Some(wait))
     }
 
     /// What an operator calls the server by to say that it is the right one.
@@ -359,7 +392,14 @@ impl std::fmt::Display for SourceWait {
             "Nothing is read from it since {since}, and nothing here is replaced: queries are \
              answered from the rows this mirror has. "
         )?;
-        if self.aside {
+        if self.aside && self.by_log {
+            write!(
+                formatter,
+                "Another server answers at this address as well, and replication goes on with that \
+                 one. Rows that were written on {server} can be missing here until this is \
+                 answered. "
+            )?;
+        } else if self.aside {
             formatter.write_str(
                 "Another server that is known answers at this address as well, and polling goes on \
                  with that one. ",

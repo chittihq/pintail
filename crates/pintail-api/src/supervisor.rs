@@ -768,7 +768,7 @@ fn after_cycle(state: &ApiState, database_id: &str, source_away: bool) {
     let wait = state
         .metadata()
         .and_then(|metadata| {
-            pintail_cdc::SourceWait::of(&metadata, database_id)
+            pintail_cdc::SourceWait::shown(&metadata, database_id)
                 .map_err(crate::error::ApiError::internal)
         })
         .ok()

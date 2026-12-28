@@ -5257,6 +5257,13 @@ async fn a_question_outlives_the_answers_of_another_server() {
                 .expect("a row");
         }
         assert_eq!(mirror.looks().await, (false, !goes_on), "{case}: the other");
+        if goes_on {
+            let first = mirror.source("SELECT @@server_uuid;");
+            let shown = pintail_cdc::SourceWait::shown(&mirror.metadata(), DATABASE_ID);
+            let shown = shown.expect("read").map(|wait| (wait.server, wait.aside));
+            let named = Some((first.trim().to_owned(), true));
+            assert_eq!(shown, named, "{case}: the question is shown");
+        }
         let before = mirror.mirrored("line");
         mirror.pool = here;
         for look in 0..2 {
@@ -5267,6 +5274,8 @@ async fn a_question_outlives_the_answers_of_another_server() {
         }
         mirror.answered().await;
         assert_eq!(mirror.looks().await, (false, false), "{case}: answered");
+        let shown = pintail_cdc::SourceWait::shown(&mirror.metadata(), DATABASE_ID);
+        assert!(shown.expect("read").is_none(), "{case}: nothing is asked");
         mirror.assert_exact("line");
     }
     assert_eq!(forgotten, [], "nobody has answered");

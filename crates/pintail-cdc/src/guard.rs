@@ -16,7 +16,12 @@
 //! The question is put in three steps: what is known here, what the server
 //! says, and what follows. The last is a function of the first two alone.
 
-use std::{path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt as _;
@@ -1442,7 +1447,21 @@ pub(crate) fn passed(
     {
         metadata.set_source_server(database_id, server)?;
     }
+    if let Some(wait) = SourceWait::shown(metadata, database_id)? {
+        warn_of_a_question(database_id, &wait);
+    }
     Ok(())
+}
+
+/// Says that a server is in question while another one goes on: once a day at most.
+fn warn_of_a_question(database_id: &str, wait: &SourceWait) {
+    static SAID: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+    let Ok(mut said) = SAID.lock() else {
+        return;
+    };
+    if crate::is_due(&mut said, database_id, Instant::now()) {
+        pintail_log::log_warn!("cdc db={database_id} {wait}");
+    }
 }
 
 /// Stores a doubt that the log told a stream which had opened it.
@@ -3074,6 +3093,51 @@ mod tests {
             .update_database_probe("db-1", "{}", "cdc", now)
             .expect("the mode");
         assert!(is_doubted(A) && is_doubted(B), "streamed again");
+    }
+
+    /// Another server passes while the log of the first one is in question. That stops
+    /// nothing, and is said all the same until it is answered or taken back.
+    #[test]
+    fn a_question_is_shown_while_another_server_goes_on() {
+        let set = format!("{A}:1-100");
+        let (directory, mut metadata) = streamed(("gtid", Some(&set), "bin.000007", 500));
+        let shown = |metadata: &MetaStore| SourceWait::shown(metadata, "db-1").expect("read");
+        assert!(shown(&metadata).is_none());
+        metadata.set_source_server("db-1", A).expect("the source");
+        let why = "its log went back".to_owned();
+        doubt_by_log(&metadata, "db-1", Some(A), why).expect("a doubt");
+        let stands = shown(&metadata).expect("it stands still");
+        assert!(!stands.aside && stands.doubt.is_some());
+        passed(&metadata, "db-1", Some(B)).expect("another one");
+        for look in ["at once", "after a restart"] {
+            assert!(SourceWait::of(&metadata, "db-1").expect("read").is_none());
+            let wait = shown(&metadata).expect(look);
+            assert!(wait.aside && wait.confirmed_by() == Some(A), "{look}");
+            assert_eq!(wait.since.timestamp(), stands.since.timestamp(), "{look}");
+            let said = wait.to_string();
+            for part in [
+                A,
+                "its log went back",
+                "can be missing here",
+                "forced snapshot",
+            ] {
+                assert!(said.contains(part), "{look}: {part} is not in: {said}");
+            }
+            metadata = MetaStore::open(&directory.path().join("meta.db")).expect("open");
+        }
+        // Its log takes that back.
+        metadata
+            .server_is_not_doubted("db-1", A)
+            .expect("taken back");
+        assert!(shown(&metadata).is_none());
+        // Or it is gone for good, and an operator resets the database.
+        let why = "its log went back".to_owned();
+        doubt_by_log(&metadata, "db-1", Some(A), why).expect("a doubt");
+        passed(&metadata, "db-1", Some(B)).expect("another one");
+        assert!(shown(&metadata).is_some());
+        let reset = metadata.reset_database_replication("db-1", "2026-12-24T00:00:00Z");
+        reset.expect("a factory reset");
+        assert!(shown(&metadata).is_none());
     }
 
     /// A database with one table, whose stream stands at `checkpoint`: a kind, a

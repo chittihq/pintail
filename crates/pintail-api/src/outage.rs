@@ -260,8 +260,8 @@ pub(crate) struct WaitingForSource {
     /// Absent where a reset alone takes the database over.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm: Option<String>,
-    /// Another server that is known answers there as well, and a polled
-    /// database goes on with that one.
+    /// Another server answers there as well, and the database goes on with
+    /// that one.
     pub aside: bool,
     /// What to call the server by to say that it has the same data, which is
     /// asked of a polled database alone and copies nothing.
@@ -315,7 +315,7 @@ impl ReplicationStatus {
         status.any_host = metadata.polled_source(&database.id)?.any_host;
         if database.mode != "paused" {
             status.waiting_for_source =
-                pintail_cdc::SourceWait::of(metadata, &database.id)?.map(Into::into);
+                pintail_cdc::SourceWait::shown(metadata, &database.id)?.map(Into::into);
             // Also right after a restart, before the first cycle has asked.
             let waits = status.waiting_for_source.as_ref();
             status.caught_up &= waits.is_none_or(|wait| wait.aside);
@@ -1177,6 +1177,28 @@ mod tests {
         assert!(!caught_up(&metadata), "no cycle since the pause");
         prove();
         assert!(caught_up(&metadata));
+
+        // The log of one server is in question, and another one goes on.
+        metadata
+            .upsert_snapshot_checkpoint(ID, "gtid", Some(""), Some("bin.000001"), Some(4), now)
+            .expect("a position");
+        let doubted = pintail_meta::DoubtedServer {
+            server: "first".to_owned(),
+            why: "its log went back".to_owned(),
+            another: false,
+            for_good: false,
+            since: now.to_owned(),
+            read: Vec::new(),
+        };
+        metadata.doubt_server(ID, doubted).expect("a doubt");
+        let database = metadata.database(ID).unwrap().unwrap();
+        let status = ReplicationStatus::of(&metadata, &database)
+            .unwrap()
+            .unwrap();
+        let shown = status.waiting_for_source.expect("it is named");
+        assert!(shown.aside && shown.needs_confirmation && status.caught_up);
+        assert_eq!(shown.confirm.as_deref(), Some("first"));
+        assert!(shown.since.starts_with("2026-07-30T00:00:00"));
 
         metadata
             .mark_table_needs_resync(ID, "orders", "its storage failed")
