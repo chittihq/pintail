@@ -607,6 +607,8 @@ struct Simulation {
     /// What the copies for a mode that was seen are held to.
     bill: Bill,
     resets: Resets,
+    /// The row that is stored, and whose position is not yet.
+    unrecorded: Option<u32>,
     /// Which server wrote each row.
     written_by: Vec<usize>,
     /// The copies of everything by cause, those that go on with one that was cut short
@@ -671,6 +673,7 @@ struct Simulation {
 }
 
 impl Simulation {
+    #[allow(clippy::too_many_lines)] // one field after the other
     fn new(seed: u64, told: bool) -> Self {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let directory = tempfile::tempdir().expect("workspace");
@@ -733,6 +736,7 @@ impl Simulation {
             alone_copies: 0,
             bill: Bill::default(),
             resets: Resets::default(),
+            unrecorded: None,
             written_by: vec![0],
             by_cause: [0; 4],
             goes_on_with_one: false,
@@ -1702,6 +1706,7 @@ impl Simulation {
                     self.batch.extend(row);
                 } else {
                     self.rows.extend(row);
+                    self.unrecorded = row;
                     self.tick()?;
                     self.store(position, &mut durable);
                 }
@@ -1794,6 +1799,7 @@ impl Simulation {
                 &settings,
             )
             .expect("a checkpoint");
+        self.unrecorded = None;
         durable.file.clone_from(&position.file);
         durable.pos = position.pos;
         durable.place = position.place_at(&position.file, position.pos);
@@ -1836,6 +1842,7 @@ impl Simulation {
         let server = self.server().clone();
         let (kept, repaired) = (self.kept(), self.repaired);
         self.has_changed = false;
+        self.unrecorded = None;
         self.copied.clear();
         self.asked = None;
         self.found = None;
@@ -1898,7 +1905,11 @@ impl Simulation {
         } else {
             let applied = self.applied();
             let cut = Some((self.opened, &applied));
-            let _ends = self.before.looks(&server, self.is_split, cut);
+            if self.before.looks(&server, self.is_split, cut) == End::CaughtUp {
+                // It stores the rows, and the position after that: a crash or an error between
+                // the two leaves the row there as well.
+                self.before.rows.extend(self.unrecorded);
+            }
         }
         if matches!(ended, Ok(true)) {
             self.taken = self.server().history;
