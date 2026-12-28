@@ -1800,8 +1800,9 @@ fn number(name: &str, default: u64) -> u64 {
     given.and_then(|raw| raw.parse().ok()).unwrap_or(default)
 }
 
-/// Each was red once, the first nine by what the simulation itself demanded.
-const WERE_RED: [u64; 12] = [
+/// Each was red once, the first nine by what the simulation itself demanded, and the
+/// last one where a debt was planted to be paid at the first file of a stream.
+const WERE_RED: [u64; 13] = [
     40_522_032,
     40_713_616,
     70_509_770,
@@ -1814,6 +1815,7 @@ const WERE_RED: [u64; 12] = [
     30_605_730,
     33_003_072,
     50_505_774,
+    2_103_099,
 ];
 
 #[test]
