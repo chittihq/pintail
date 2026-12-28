@@ -982,7 +982,9 @@ impl Simulation {
     }
 
     /// Another server gets what this one has. By their names, or, where it
-    /// takes such too, all transactions.
+    /// takes such too, all transactions. One with `ON` stops at the first
+    /// without a name, and gets nothing after it until its mode is another.
+    /// Measured on two MySQL 8.4: error 1782 there, and the named row after it did not come.
     fn replicate(&mut self, to: usize) {
         let from = self.led_to;
         let same = self.servers[from].history == self.servers[to].history;
@@ -993,9 +995,13 @@ impl Simulation {
             let server = &self.servers[to];
             let has = event
                 .name
-                .map_or(server.mode == ON, |name| server.executed.contains(&name));
+                .is_some_and(|name| server.executed.contains(&name));
             if has || server.rows.contains(&event.row) {
                 continue;
+            }
+            if event.name.is_none() && server.mode == ON {
+                self.tell(|| format!("{to} stops at row {}, which has no name", event.row));
+                return;
             }
             let length = self.length();
             self.servers[to].log(event.name, event.row, length);
