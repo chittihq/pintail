@@ -481,8 +481,11 @@ const namelessAfterASwitch = (ctx: Context) => pair(ctx, async (subject, primary
 })
 /**
  * Two servers answer at one address, now the one and now the other, and the mode of one is on its way
- * for as long as an operator likes. The mirror waits where that one answers,
- * and goes on where the other one does, without copying each time.
+ * for as long as an operator likes. The mirror waits where that one answers, and copies nothing. Where
+ * the other one does, it goes on after one copy: the first can have written something without a GTID since
+ * it was asked last. While the same one answers, nothing more is copied. Where each connection goes to
+ * another one, no more is copied than the server changed. Release 0.1.9 copied 185 times here in
+ * one run, and this one 32 to 42 times in four.
  */
 const modeInTurn = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await level(primary, replica)
@@ -490,25 +493,53 @@ const modeInTurn = (ctx: Context) => pair(ctx, async (subject, primary, replica)
   const setUp = (await value(replica, `SELECT GTID_SUBTRACT(@@GLOBAL.gtid_executed,'${(await value(primary, 'SELECT @@GLOBAL.gtid_executed')).replaceAll('\n', '')}')`)).replaceAll('\n', '')
   await statement(primary, `SET GLOBAL gtid_purged='+${setUp}'`)
   const wrong = await exact(subject, 'landed')
-  const copied = await copies(subject)
-  await throughModes(primary, 'ON_PERMISSIVE')
-  // By turns, and then any of them for each connection.
-  for (let n = 0; n < 16; n++) {
-    subject.proxy.among = n < 8 ? [n % 2 ? replica : primary] : [primary, replica]
-    subject.proxy.cut(); subject.proxy.restore()
-    await subject.sql(`INSERT INTO a_side VALUES(${30_000 + n},${n},'in-turn')`)
-    await Bun.sleep(5_000)
+  const full = () => subject.ctx.logLines(/cdc\.resnapshot db=/).length
+  const tooMany: string[] = []
+  const costs = async (what: string, most: () => number, body: () => Promise<void>) => {
+    const before = full()
+    await body()
+    if (full() - before > most()) tooMany.push(`${what}: ${full() - before} copies, and ${most()} at most`)
   }
-  const early = await copied()
+  await throughModes(primary, 'ON_PERMISSIVE')
+  let row = 30_000
+  // By turns: first the one that is not ON, then the other, each of them twice.
+  for (let n = 0; n < 8; n++) {
+    const isDown = n % 2 === 0
+    for (const again of [false, true]) await costs(`turn ${n}${again ? ', once more' : ''}`, () => isDown || again ? 0 : 1, async () => {
+      subject.proxy.among = [isDown ? primary : replica]
+      subject.proxy.cut(); subject.proxy.restore()
+      await subject.sql(`INSERT INTO a_side VALUES(${row++},${n},'in-turn')`)
+      if (!isDown) { await level(primary, replica); wrong.push(...await exact(subject, `turn-${n}-${again}`, 90_000)) }
+      await Bun.sleep(5_000)
+    })
+  }
+  // Any of them for each connection.
+  const changed = subject.proxy.changes
+  await costs('any for each connection', () => subject.proxy.changes - changed, async () => {
+    subject.proxy.among = [primary, replica]
+    for (let n = 0; n < 8; n++) {
+      subject.proxy.cut(); subject.proxy.restore()
+      await subject.sql(`INSERT INTO a_side VALUES(${row++},${n},'in-turn')`)
+      await Bun.sleep(5_000)
+    }
+  })
+  // The one that is ON answers last, and what is owed for the other one is copied there.
+  subject.proxy.among = [replica]
+  subject.proxy.cut(); subject.proxy.restore()
+  await level(primary, replica)
+  wrong.push(...await exact(subject, 'the-other-one-last', 90_000))
+  await Bun.sleep(5_000)
+  const early = full()
+  subject.proxy.among = [primary, replica]
   await throughModes(primary, 'ON')
   await subject.sql("INSERT INTO a_side VALUES(30100,1,'both-on')")
   await level(primary, replica)
   wrong.push(...await exact(subject, 'both-on', 90_000))
   await Bun.sleep(20_000)
-  const late = await copied()
-  ctx.check('server:a-mode-on-its-way-beside-another-costs-one-copy', early.length <= 1, early.join(', '))
-  ctx.check('server:and-one-when-it-is-back', late.length <= early.length + 1, late.join(', '))
   ctx.check('server:servers-in-turn-lose-nothing', !wrong.length, wrong.join(' || '))
+  ctx.check('server:a-mode-on-its-way-beside-another-costs-one-copy-for-each-change', !tooMany.length, tooMany.join(', '))
+  ctx.check('server:and-one-when-it-is-back', full() <= early + 1, `${full() - early} copies`)
+  console.log(`in turn: ${full()} full copies, ${subject.proxy.changes} changes of the server`)
   await subject.prove()
 })
 
