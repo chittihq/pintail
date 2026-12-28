@@ -3064,25 +3064,22 @@ impl MemoryTracker {
         }
     }
 
-    /// Takes over what `worker`, made from this tracker, still holds. That
-    /// fits: the worker's limit was the room this tracker had left.
-    pub(super) fn adopt(&self, worker: Self) {
-        let used = worker.used();
-        let held = self
-            .used
-            .fetch_add(used, std::sync::atomic::Ordering::Relaxed);
-        self.peak.fetch_max(
-            held.saturating_add(used),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+    /// Takes over what `attempt`, a clone of this tracker, holds beyond what
+    /// it began with. This tracker has reserved nothing in the meantime, and
+    /// the clone has its limit, so that it fits.
+    pub(super) fn adopt(&self, attempt: Self) {
+        let used = attempt.used();
+        self.used.store(used, std::sync::atomic::Ordering::Relaxed);
+        self.peak
+            .fetch_max(used, std::sync::atomic::Ordering::Relaxed);
         self.shared_charged.fetch_add(
-            worker
+            attempt
                 .shared_charged
                 .swap(0, std::sync::atomic::Ordering::Relaxed),
             std::sync::atomic::Ordering::Relaxed,
         );
         // Its debt is this tracker's now, so it repays nothing.
-        drop(worker);
+        drop(attempt);
     }
 
     /// Notes that `bytes` of what is reserved are the statement's own.

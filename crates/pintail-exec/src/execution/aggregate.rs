@@ -3560,6 +3560,8 @@ pub(super) fn grouped_fold_disabled() -> bool {
 /// only the spans that changed. Under replication that is the newest
 /// segment and the memtable, so a dashboard's grouped query re-reads a
 /// fraction of the table instead of all of it.
+///
+/// The whole folds it makes are left in `keep`, however it ends.
 #[allow(clippy::too_many_lines)]
 fn try_grouped_segment_fold(
     input: &mut PullOperator,
@@ -3568,6 +3570,7 @@ fn try_grouped_segment_fold(
     memory: &MemoryTracker,
     collation: Collation,
     key_collations: &[Collation],
+    keep: &mut Vec<(GroupedFoldKey, Vec<Vec<Value>>)>,
 ) -> Result<Option<Vec<Vec<Value>>>, ExecError> {
     if group_by.is_empty() || aggregates.is_empty() {
         return Ok(None);
@@ -3607,8 +3610,10 @@ fn try_grouped_segment_fold(
     }
 
     // What the parts reserve goes with this tracker when the fold is given
-    // up, and is handed to the statement when it is not.
-    let scratch = memory.bounded_worker();
+    // up, and is handed to the statement when it is not. It begins at what
+    // the statement holds, under the statement's limit: a part spills where
+    // it would have without the attempt.
+    let scratch = memory.clone();
     // A segment's rows are aggregated a batch at a time and the finished
     // groups merged, because one batch of a whole segment is past the
     // executor's row target. The merge is exact here for the same reason
@@ -3670,9 +3675,6 @@ fn try_grouped_segment_fold(
     };
 
     let mut merged: Option<Vec<Vec<Value>>> = None;
-    // Folds to keep once the attempt has succeeded: those of one that is
-    // given up are of no use to the next, which is given up too.
-    let mut keep = Vec::new();
     let mut reused = 0_usize;
     for span in &fold.spans {
         // Everything that decides the answer goes in the key. The span's
@@ -3779,14 +3781,20 @@ fn try_grouped_segment_fold(
         ));
     }
     charge_finished(&rows, scratch, memory)?;
-    if !keep.is_empty() {
-        let mut cache = GROUPED_SEGMENT_FOLDS.lock().expect("grouped fold cache");
-        for (key, folded) in keep {
-            make_room_for_one(&mut cache, GROUPED_FOLD_MAX_ENTRIES);
-            cache.insert(key, folded);
-        }
-    }
     Ok(Some(rows))
+}
+
+/// Puts the whole folds an attempt made into the cache, for the next one to
+/// go on from where this one ended.
+fn keep_segment_folds(folds: Vec<(GroupedFoldKey, Vec<Vec<Value>>)>) {
+    if folds.is_empty() {
+        return;
+    }
+    let mut cache = GROUPED_SEGMENT_FOLDS.lock().expect("grouped fold cache");
+    for (key, folded) in folds {
+        make_room_for_one(&mut cache, GROUPED_FOLD_MAX_ENTRIES);
+        cache.insert(key, folded);
+    }
 }
 
 /// Hands what an attempt's parts reserved in `scratch` over to `memory`, as
@@ -3797,7 +3805,7 @@ fn charge_finished(
     memory: &MemoryTracker,
 ) -> Result<(), ExecError> {
     let payload = super::two_pass::SettledRows::payload_of(rows);
-    let held = scratch.used();
+    let held = scratch.used().saturating_sub(memory.used());
     scratch.reserve(payload.saturating_sub(held))?;
     memory.adopt(scratch);
     memory.release(held.saturating_sub(payload));
@@ -3869,7 +3877,7 @@ fn extend_settled_answer(
         expected_types: delta.types.clone(),
         charged: 0,
     };
-    let scratch = memory.bounded_worker();
+    let scratch = memory.clone();
     let inserted = build_hash_aggregate_scan(
         &mut one_shot,
         group_by,
@@ -4264,14 +4272,29 @@ pub(super) fn build_hash_aggregate(
     // after the settled memo, which answers an unchanged table outright,
     // and before the general path, which reads every row.
     let segment_fold = unless_given_up(|| {
-        try_grouped_segment_fold(
+        let mut keep = Vec::new();
+        let folded = try_grouped_segment_fold(
             input,
             group_by,
             aggregates,
             memory,
             collation,
             key_collations,
-        )
+            &mut keep,
+        );
+        // A fold that does not fit the statement does not fit the next one
+        // either, and its parts would be held for nothing. One that ended
+        // at a time limit, say, goes on from them the next time.
+        if !matches!(
+            folded,
+            Err(ExecError::MemoryLimitExceeded {
+                scope: super::MemoryScope::Query,
+                ..
+            })
+        ) {
+            keep_segment_folds(keep);
+        }
+        folded
     })?;
     if let Some(rows) = segment_fold {
         if let Some(key) = &memo_key {

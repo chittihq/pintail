@@ -336,7 +336,11 @@ fn inserted_since_the_memo() -> Notes {
 /// process of its own, whatever runs the tests.
 #[test]
 fn a_full_server_is_waited_for_once() {
-    for test in ["it_is_waited_for", "its_refusal_ends_the_statement"] {
+    for test in [
+        "it_is_waited_for",
+        "its_refusal_ends_the_statement",
+        "a_time_limit_met_in_the_wait_keeps_the_folds",
+    ] {
         let output = std::process::Command::new(std::env::current_exe().expect("this test"))
             .args([
                 "--exact",
@@ -428,4 +432,85 @@ fn an_attempt_that_is_given_up_leaves_no_warnings() {
         (50 + 5_000),
         "one warning for each row with an even tag"
     );
+}
+
+/// A run that ends at its time limit leaves the folds it finished, so that
+/// the next one goes on from them.
+#[test]
+#[ignore = "run by a_full_server_is_waited_for_once"]
+fn a_time_limit_met_in_the_wait_keeps_the_folds() {
+    let segments = [0..100, 200..300, 400..500, 600..700];
+    let mut notes = Notes::new(&segments, 8);
+    notes.write(1_000..11_000);
+    shared_memory_budget().set_limit(SERVER);
+    // Room for the segments and not for the rows outside them, for which
+    // the statement waits until its time is up.
+    let other = MemoryTracker::new(PLENTY);
+    other.reserve(SERVER - MIB).expect("it fits");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let sql = "SELECT tag, COUNT(*), SUM(id) FROM notes GROUP BY tag";
+    let (answer, counters) = notes.answer_by(Some(deadline), sql, 128 * MIB);
+    assert!(
+        matches!(answer, Err(ExecError::QueryTimedOut)),
+        "it was to wait: {:?}",
+        answer.map(|answer| answer.len())
+    );
+    assert_eq!(counters.grouped_spans_folded, segments.len() as u64);
+    drop(other);
+    let (answer, counters) = notes.answer_to(sql, 128 * MIB);
+    assert_eq!(answer.len(), 10_400);
+    assert_eq!(counters.grouped_spans_reused, segments.len() as u64);
+}
+
+/// The fold cannot read a small segment that holds a deleted row, and leaves
+/// the table to the general path. The segments before it stay folded.
+#[test]
+fn a_segment_the_fold_cannot_read_leaves_the_others_folded() {
+    let mut notes = Notes::new(&[0..100, 200..300, 400..500], 100);
+    notes.write(600..700);
+    notes.version += 1;
+    notes.held.remove(&650);
+    notes
+        .table
+        .ingest(vec![StoredRow::new(
+            PrimaryKey::new(vec![KeyPart::UInt64(650)]).expect("key"),
+            vec![
+                Value::UInt64(650),
+                Value::Int64(0),
+                Value::Utf8(String::new()),
+            ],
+            notes.version,
+            true,
+        )])
+        .expect("delete");
+    notes.table.flush().expect("flush");
+    for (run, reused) in [(0, 0), (1, 3)] {
+        notes.write(1_000 + run..1_001 + run);
+        let (answer, counters) = notes.answer(PLENTY);
+        assert_same(&answer, &notes.expected(), &format!("run {run}"));
+        assert_eq!(counters.grouped_spans_reused, reused, "run {run}");
+        assert_eq!(counters.grouped_spans_folded, 4 - reused, "run {run}");
+    }
+}
+
+/// What the statement holds already counts against its limit and does not
+/// make the limit smaller: the parts spill where they did without an
+/// attempt.
+#[test]
+fn a_fold_beside_rows_the_statement_holds_is_not_given_up() {
+    let settled = 0..100;
+    let mut notes = Notes::new(&[settled], 3_000);
+    let (answer, _) = notes.answer(PLENTY);
+    assert_same(&answer, &notes.expected(), "before the writes");
+    notes.write(1_000..3_000);
+    // The join holds its right side when it comes to the left one.
+    let side = "SELECT tag, COUNT(*) n, MAX(body) body FROM notes";
+    let sql = format!(
+        "SELECT a.* FROM ({side} GROUP BY tag) a \
+         JOIN ({side} WHERE id >= 0 GROUP BY tag) b ON a.tag = b.tag AND a.n = b.n"
+    );
+    let (answer, counters) = notes.answer_to(&sql, 28 * MIB);
+    assert_same(&answer, &notes.expected(), "beside the other side");
+    assert_eq!(counters.partial_folds_given_up, 0, "nothing was given up");
+    assert_eq!(counters.grouped_spans_folded, 1, "the fold was tried");
 }
