@@ -1299,8 +1299,8 @@ impl MetaStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        DoubtedServer, LogPlace, Owed, PlaceRead, SourceMark, marks_at_key, position, read_owed,
-        written,
+        DoubtedServer, LogPlace, Owed, PlaceRead, SourceMark, later_marks_at_key, marks_at_key,
+        position, read_owed, written,
     };
     use crate::MetaStore;
 
@@ -1623,6 +1623,32 @@ mod tests {
                 .expect("a mark");
             assert_eq!(mirror.owed(), [expected]);
             assert_eq!(metadata.log_place("db").expect("read").is_some(), !moved);
+        }
+    }
+
+    /// The position moves with the marks, and no place is said for it, as where a
+    /// source is read by file and offset for a while.
+    #[test]
+    fn a_place_is_that_of_the_position_or_none() {
+        for (moves, stays) in [
+            ("gtid_set = gtid_set", true),
+            ("binlog_pos = binlog_pos + 1", false),
+            ("binlog_file = 'bin.000099'", false),
+        ] {
+            let mirror = Mirror::new();
+            let metadata = &mirror.metadata;
+            mirror.copies("a");
+            assert!(metadata.log_place("db").expect("read").is_some());
+            metadata
+                .connection
+                .execute(&format!("UPDATE checkpoints SET {moves}"), [])
+                .expect("it moves on");
+            let at = position(&metadata.connection, "db").expect("read");
+            for key in [marks_at_key("db"), later_marks_at_key("db")] {
+                metadata.set_setting(&key, &at).expect("with the marks");
+            }
+            let place = metadata.log_place("db").expect("read");
+            assert_eq!(place.is_some(), stays, "{moves}");
         }
     }
 
