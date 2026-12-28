@@ -1022,16 +1022,27 @@ stays readable as a list of things to fix.
 - A source that was seen under another mode costs one full copy each time the mode comes
   back to `ON`, whether or not something was written meanwhile. The steps of a change
   are one time, however long they take, if `ON` is not seen in between; a mode that goes
-  away during the copy costs one more. Nothing is copied while the mode is not `ON`,
-  where release 0.1.9 copies everything at each look.
+  away during the copy costs one more. While the mode is not `ON` nothing is copied for
+  that, where release 0.1.9 copies everything at each look. A forced snapshot, or the
+  copy of one table, is made all the same, and the mode counts as seen then.
 - Where several servers answer at one address and one of them was seen under another
   mode, that is one full copy from each that answers afterwards, until that one has been
   copied itself: a switch to another one and back costs two. A server that stays without
   `ON` costs one at each change of server, also while it lags behind, for which release
-  0.1.9 only waits. After a copy of everything for any other reason, the other servers
-  are copied again as well when they answer. One look at a server that has nothing to do
-  with the source is enough for that, as by a wrong address: a new replica looks the
-  same.
+  0.1.9 only waits. After a copy of everything for any other reason, from another server
+  than the one that was seen, the rest are copied again as well when they answer. One
+  look at a server that has nothing to do with the source is enough for that, as by a
+  wrong address: a new replica looks the same.
+- A copy has what the server has that it is taken from. A replica can lack rows that
+  were written without a GTID, and for good: one with `ON` stops at the first of them,
+  with error 1782 or 13122 of MySQL, and one that reads by GTIDs goes past those that
+  the source has purged from its log by then, without an error. If such a replica
+  answers at the address of the source, and a copy is made from it for a mode that was
+  seen, the rows that it lacks go from the mirror too, although they were here before.
+  No GTID tells of that, so nothing is said, and they can stay away when the other
+  server answers again. Release 0.1.9 makes no copy there and can keep them. Compare the
+  rows of a replica before it answers at that address, and take a forced snapshot from
+  the right server if one that lacks rows has answered.
 - A log file that holds transactions with and without a GTID, as a replica writes it
   under a permissive mode, can cost one full copy more. The log of Pintail gives the
   reason of each.
@@ -1061,16 +1072,21 @@ stays readable as a list of things to fix.
   a new log file between two looks, as in earlier releases: whether that is still the
   same log is asked on a second one. A stream that sees the new file begin goes on.
 - An account with a `max_user_connections` of 1 to 15 gets no look at the log for
-  transactions without a GTID, and no question before a copy: they could take the
-  connection that the stream itself needs at a new log file. Give it 16 or more, or no
-  limit. Pintail needs up to 8 at one time then. The others are for streams that it has
-  closed and that the source still counts for up to a minute, behind a proxy that does
-  not close the other side, and for a second database that is read by the same account.
-  The limit is all that is asked: what other programs hold on the account is not known.
+  transactions without a GTID, and no question before a copy, but for one short look at
+  when the log file was begun: they could take the connection that the stream itself
+  needs at a new log file. Give it 16 or more, or no limit: with 16 a mirror goes on at
+  each new log file where the source closes a connection as Pintail does. Pintail needs
+  up to 8 at one time at a new log file, and up to 9 for a copy of several tables. The
+  others are for streams that it has closed and that the source still counts, and for a
+  second database that is read by the same account. The limit is all that is asked: what
+  other programs hold on the account is not known.
 - With a limit of 2 a mirror stops at a new log file if another failure was on record
   just then, and stays so until the limit is raised. Behind a proxy that does not close
-  the other side, the streams that were closed use up a limit of 2 to 4 as well. Both
-  are so in release 0.1.9.
+  the other side, the source counts the streams that were closed for up to a minute, and
+  not even a limit of 16 is enough where new log files follow each other quickly and
+  much of the log was left unread: the looks fail with error 1226 until enough of them
+  have ended. Give an account behind such a proxy no limit. Both are so in release
+  0.1.9.
 - Behind a proxy that leads the second connection to another server than the stream,
   with the same `server_id`, a transaction without a GTID in the log of that one costs
   a copy of the source. The rows are right.
