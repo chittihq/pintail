@@ -971,9 +971,10 @@ impl MetaStore {
         self.set_source_mark(SourceMark::UnnamedOn, database_id, stored.as_deref())
     }
 
-    /// Puts `server` among them. Where another one was copied from since, that
-    /// stays so: servers that answer in turn, one of them for hours without
-    /// `gtid_mode = ON`, would cost a copy each time another one does.
+    /// Puts `server` among them, as it was seen now. Whatever was copied before is from
+    /// before that: what it wrote meanwhile can be at any other one by now. So servers
+    /// that answer in turn, one of them for hours without `gtid_mode = ON`, cost a copy
+    /// each time another one does. Release 0.1.9 copies at each look at that one.
     ///
     /// # Errors
     ///
@@ -981,8 +982,9 @@ impl MetaStore {
     pub fn owe_for_server(&self, database_id: &str, server: &str) -> Result<()> {
         self.change_owed(database_id, |servers| {
             if let Some(known) = servers.iter_mut().find(|known| known.server == server) {
-                let was_copied = known.settled_by.contains(&known.server);
-                known.since |= known.copying.is_some() || was_copied;
+                let own = known.server.clone();
+                known.settled_by.retain(|by| *by == own);
+                known.since |= known.copying.is_some() || !known.settled_by.is_empty();
             } else {
                 servers.push(Owed {
                     server: server.to_owned(),
@@ -1058,6 +1060,10 @@ impl MetaStore {
                 let in_turn = std::mem::take(&mut known.in_turn);
                 if copied == known.server {
                     known.settled_by.clear();
+                } else if std::mem::take(&mut known.since) {
+                    // Seen after that copy was begun: it does not have what followed.
+                    known.settled_by.clear();
+                    continue;
                 } else {
                     // The rows are the other one's now.
                     known
@@ -1442,6 +1448,35 @@ mod tests {
             "{:?}",
             mirror.owed()
         );
+    }
+
+    /// Each time that a server is seen so it is owed for again, at any that answers, and
+    /// however often it is seen before another one does, that is one copy.
+    #[test]
+    fn a_server_that_is_seen_again_is_owed_for_again() {
+        let mirror = Mirror::new();
+        let metadata = &mirror.metadata;
+        let counts = |server: &str| {
+            let owed = metadata.servers_owed_for("db").expect("read");
+            owed.iter().any(|owed| owed.counts_at(server))
+        };
+        for _ in 0..3 {
+            for _ in 0..3 {
+                metadata.owe_for_server("db", "a").expect("owed");
+            }
+            assert!(counts("a") && counts("b"));
+            mirror.copies("b");
+            assert!(counts("a") && !counts("b"), "{:?}", mirror.owed());
+        }
+        mirror.copies("a");
+        assert!(!counts("a") && !counts("b"));
+        // While everything is copied from another one, and that is cut short.
+        mirror.begins("b");
+        mirror.is_whole("one");
+        metadata.owe_for_server("db", "a").expect("owed");
+        mirror.is_whole("two");
+        mirror.settles();
+        assert!(counts("a") && counts("b"), "{:?}", mirror.owed());
     }
 
     fn doubted(server: &str) -> DoubtedServer {

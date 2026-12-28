@@ -4780,6 +4780,52 @@ async fn a_copy_from_one_server_settles_nothing_at_a_third_one() {
     }
 }
 
+/// A server is seen without `gtid_mode = ON` again after everything was copied from
+/// another one, and what it writes by then comes to that one as well. Its log does not
+/// tell of it, so each time that costs a copy, and no more than one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_server_that_is_seen_again_is_owed_for_again() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("INSERT INTO line VALUES (1);");
+    mirror.cycle().await;
+    let second = second_server(&mirror, "(1)");
+    let executed = mirror.source("SELECT REPLACE(@@GLOBAL.gtid_executed, '\\n', '');");
+    let lacks = format!(
+        "SELECT REPLACE(GTID_SUBTRACT('{}', @@GLOBAL.gtid_executed), '\\n', '');",
+        executed.trim()
+    );
+    let lacks = second.query_batch(&lacks).expect("what it lacks");
+    second
+        .query_batch(&format!("SET GLOBAL gtid_purged = '+{}';", lacks.trim()))
+        .expect("it has them");
+    let first = mirror.pool.clone();
+    let there = super::source_pool(Opts::from_url(&second.dsn()).expect("DSN"));
+    let mut rows = vec!["1".to_owned()];
+    for id in 20..23 {
+        mirror.source(&format!(
+            "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE; \
+             INSERT INTO line VALUES ({id});"
+        ));
+        mirror.pool = first.clone();
+        for look in 0..2 {
+            assert_eq!(mirror.looks().await, (false, true), "{id}: {look}");
+        }
+        second
+            .query_batch(&format!(
+                "SET sql_log_bin = 0; INSERT INTO line VALUES ({id});"
+            ))
+            .expect("it comes there, and is not in the log");
+        rows.push(id.to_string());
+        mirror.pool = there.clone();
+        for look in 0..3 {
+            let looked = mirror.looks().await;
+            assert_eq!(mirror.mirrored("line"), rows, "{id}: {look}, {looked:?}");
+            assert_eq!(looked, (look == 0, false), "{id}: {look}");
+        }
+    }
+}
+
 /// The offset of a copy stays what it is while nothing is written: with that of
 /// the beginning of the file, a log that lost its end would pass for whole.
 #[tokio::test(flavor = "multi_thread")]
