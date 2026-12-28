@@ -834,6 +834,74 @@ pub(crate) async fn opens_in_time(
     Ok(opened)
 }
 
+/// The connection of a look on which a server sends its log, and which nobody reads any
+/// more once the look is over. The server would send all that is left, and keep the file
+/// from being purged for as long: behind a proxy it does not see that the connection was
+/// closed. So it is ended by its number, on another connection, however the look ends.
+pub(crate) struct Sender {
+    source: Option<Source>,
+    number: u64,
+}
+
+impl Sender {
+    /// Asked on the `connection` itself, before the log is: a proxy greets with a number
+    /// of its own.
+    pub(crate) async fn of(
+        source: &Source,
+        connection: &mut Conn,
+    ) -> Result<Self, mysql_async::Error> {
+        let number = connection.query_first("SELECT CONNECTION_ID()").await?;
+        // A number says nothing at a server that cannot be told from another.
+        let is_told = source.server.is_some() && number.is_some();
+        Ok(Self {
+            source: is_told.then(|| source.again()),
+            number: number.unwrap_or_default(),
+        })
+    }
+
+    /// The server has sent everything, or refused to.
+    pub(crate) fn has_ended(mut self) {
+        self.source = None;
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        const WITHIN: Duration = Duration::from_secs(5);
+        let (Some(source), number) = (self.source.take(), self.number) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let ended = tokio::time::timeout(WITHIN, end_the_sender(&source, number)).await;
+            if !matches!(ended, Ok(Ok(()))) {
+                pintail_log::log_debug!(
+                    "cdc the source may still send its log on connection {number}, which a \
+                     look has left: {ended:?}"
+                );
+            }
+        });
+    }
+}
+
+/// Ends connection `number` of `source`, if that sends a log to this account. An account
+/// can have the right to end what others do.
+async fn end_the_sender(source: &Source, number: u64) -> Result<(), mysql_async::Error> {
+    let mut connection = source.connection_for_a_log().await?;
+    let sends: Option<u64> = connection
+        .query_first(format!(
+            "SELECT ID FROM information_schema.PROCESSLIST WHERE ID = {number} \
+             AND USER = SUBSTRING_INDEX(USER(), '@', 1) AND COMMAND LIKE 'Binlog Dump%'"
+        ))
+        .await?;
+    if sends == Some(number) {
+        connection.query_drop(format!("KILL {number}")).await?;
+    }
+    connection.disconnect().await
+}
+
 /// [`open_log`], of the `server` that `source` leads to.
 pub(crate) async fn open_log_of(
     source: &Source,
@@ -853,7 +921,8 @@ pub(crate) async fn open_log_of(
         refused: None,
     };
     let read = async {
-        let connection = source.connection_for_a_log().await?;
+        let mut connection = source.connection_for_a_log().await?;
+        let sender = Sender::of(source, &mut connection).await?;
         let mut stream = connection.get_binlog_stream(request).await?;
         // Up to the first event at the place: where that is in the middle of
         // one, the server finds out only when it reads it.
@@ -863,7 +932,7 @@ pub(crate) async fn open_log_of(
                 // The one that opens a stream is made up by the server that
                 // sends the log. Any after that leads to the next file, and
                 // may carry the number of the server that wrote it.
-                ROTATE_EVENT if opened.head.is_some() => break,
+                ROTATE_EVENT if opened.head.is_some() => return Ok(None),
                 ROTATE_EVENT => {
                     let sends = event.header().server_id();
                     if let Some(answers) = server.id
@@ -880,9 +949,10 @@ pub(crate) async fn open_log_of(
                         sent_by: server.name.clone(),
                     });
                 }
-                _ => break,
+                _ => return Ok(None),
             }
         }
+        sender.has_ended();
         Ok(None)
     };
     match tokio::time::timeout(OPENS_WITHIN, read).await {

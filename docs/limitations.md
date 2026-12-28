@@ -1086,8 +1086,13 @@ stays readable as a list of things to fix.
   server answers in between. A file that is not dated, or that the mirror had
   not read before, takes nothing back by file and offset.
   While the question is open, each look asks for the older files that were read
-  there from their first byte. Behind a proxy that goes on taking what nobody
-  reads, that can keep such a file from being purged for up to a minute.
+  there from their first byte.
+- A source goes on sending its log for up to a minute where Pintail has closed the
+  connection and a proxy between them does not close the other side, and keeps the
+  file from being purged meanwhile. That is so for the stream itself, where much of
+  the log was left, as in earlier releases. The connection of a shorter look at the
+  log is ended by a `KILL` of its own number, unless the source does not say who it is
+  or allows the account no second connection.
 - The question also comes, with nothing lost, where a log was started over and
   has come to a file of the same number as one that was read, begun at another time,
   after the mirror has followed the new log from a file whose number it had not met.

@@ -241,13 +241,15 @@ pub(crate) async fn scan(
     let request = request
         .with_filename(from.file.as_bytes())
         .with_pos(from.position);
-    let connection = source.connection_for_a_log().await?;
+    let mut connection = source.connection_for_a_log().await?;
+    let sender = guard::Sender::of(source, &mut connection).await?;
     let mut stream = crate::dump(connection, request).await?;
     let mut opened = false;
     while let Some(event) = stream.next().await {
         let event = match event {
             Ok(event) => event,
             Err(MysqlError::Server(said)) if said.code == 1236 => {
+                sender.has_ended();
                 return Ok(if is_of_a_nameless(&said.message) {
                     Scan::Nameless(MysqlError::Server(said))
                 } else {
@@ -279,6 +281,7 @@ pub(crate) async fn scan(
         }
     }
     // It ends before that file.
+    sender.has_ended();
     Ok(Scan::Unknown)
 }
 

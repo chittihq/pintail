@@ -7100,3 +7100,111 @@ async fn a_reset_source_is_asked_about_whatever_is_found_in_its_log() {
         mirror.assert_exact("line");
     }
 }
+
+/// A proxy that does not tell a server that a client is gone, and reads no more of what
+/// that sends.
+fn behind_a_proxy_that_holds_on(port: u16) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let here = listener.local_addr().expect("an address").port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for client in listener.incoming() {
+            let (Ok(client), Ok(server)) =
+                (client, std::net::TcpStream::connect(("127.0.0.1", port)))
+            else {
+                return;
+            };
+            held.push(server.try_clone().expect("the same"));
+            let ways = [
+                (client.try_clone(), server.try_clone()),
+                (Ok(server), Ok(client)),
+            ];
+            for (from, to) in ways {
+                let (mut from, mut to) = (from.expect("the same"), to.expect("the same"));
+                std::thread::spawn(move || {
+                    let _ended = std::io::copy(&mut from, &mut to);
+                });
+            }
+        }
+    });
+    here
+}
+
+/// The log goes on for forty megabytes after what a look asks for, and a proxy is
+/// between. Nobody reads that: a server that went on sending it would keep the file
+/// from being purged.
+async fn has_no_reader_after(mirror: &mut Mirror, looked: Option<(bool, bool)>, case: &str) {
+    mirror.source("CREATE DATABASE beside; CREATE TABLE beside.wide (v LONGBLOB);");
+    for _ in 0..40 {
+        mirror.source("INSERT INTO beside.wide VALUES (REPEAT('x', 1000000));");
+    }
+    let port = behind_a_proxy_that_holds_on(mirror.mysql.port);
+    let direct = mirror.mysql.dsn();
+    let dsn = direct.replace(&format!(":{}/", mirror.mysql.port), &format!(":{port}/"));
+    assert_ne!(dsn, direct);
+    mirror.pool = super::source_pool(Opts::from_url(&dsn).expect("DSN"));
+    if let Some(looked) = looked {
+        assert_eq!(mirror.looks().await, looked, "{case}");
+    } else {
+        let path = &mirror.metadata_path;
+        let admitted =
+            pintail_cdc::admit(&mirror.pool, path, DATABASE_ID, "app", None, (1, true)).await;
+        assert!(matches!(admitted, Ok(pintail_cdc::Admission::Passes(_))));
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let readers = mirror.source(
+        "SELECT id, command, state FROM information_schema.processlist \
+         WHERE command LIKE 'Binlog%';",
+    );
+    assert_eq!(readers.trim(), "", "{case}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_look_leaves_no_reader_at_the_source() {
+    for before_a_copy in [true, false] {
+        let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.write(1..4);
+        mirror.cycle().await;
+        mirror.cycle().await;
+        if !before_a_copy {
+            mirror.source("FLUSH BINARY LOGS;");
+        }
+        let looked = (!before_a_copy).then_some((false, false));
+        has_no_reader_after(&mut mirror, looked, "8.4").await;
+    }
+}
+
+/// While somebody is asked, the older files are looked at from their first byte.
+async fn an_open_question_leaves_no_reader(image: &str) {
+    let source = source_by_offset(image);
+    let mut mirror = Mirror::on(source, "CREATE TABLE line (id INT PRIMARY KEY);").await;
+    for id in 1..4 {
+        mirror.write(id..id + 1);
+        mirror.cycle().await;
+    }
+    // Its files are told apart by the second in which they began.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    mirror.source("RESET MASTER;");
+    mirror.write(1000..1020);
+    assert_eq!(mirror.looks().await, (false, true), "{image}");
+    has_no_reader_after(&mut mirror, Some((false, true)), image).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:5.7 image"]
+async fn an_open_question_leaves_no_reader_on_5_7() {
+    an_open_question_leaves_no_reader("mysql:5.7").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.0 image"]
+async fn an_open_question_leaves_no_reader_on_8_0() {
+    an_open_question_leaves_no_reader("mysql:8.0").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mariadb:11 image"]
+async fn an_open_question_leaves_no_reader_on_mariadb() {
+    an_open_question_leaves_no_reader("mariadb:11").await;
+}
