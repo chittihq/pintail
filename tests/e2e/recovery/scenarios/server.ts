@@ -1,5 +1,5 @@
 import { docker } from '../../lib'
-import { Source, until, type Context, type Scenario } from '../harness'
+import { purgeTo, Source, until, type Context, type Scenario } from '../harness'
 import { Subject, withSubject, type Run, type Status } from '../subject'
 
 const promise = 'crates/pintail-cdc/src/guard.rs: another server behind the same database is followed if it holds the same data, and otherwise nothing here is replaced before an operator says so'
@@ -796,8 +796,8 @@ const backAgain = (ctx: Context, how: 'server' | 'purges' | 'drop') => pair(ctx,
     } else {
       const purge = async () => {
         await statement(primary, 'FLUSH BINARY LOGS')
-        const [logs] = await primary.root.query({ sql: 'SHOW BINARY LOGS', rowsAsArray: true })
-        await statement(primary, `PURGE BINARY LOGS TO '${(logs as unknown[][]).at(-1)![0]}'`)
+        const rows = async (sql: string) => (await primary.root.query({ sql, rowsAsArray: true }))[0] as unknown[][]
+        await purgeTo(await lastFile(primary), { sql: sql => statement(primary, sql), rows })
       }
       // A replica that reads a log keeps it from being purged.
       await promote(replica)

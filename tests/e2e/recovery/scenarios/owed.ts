@@ -1,4 +1,4 @@
-import { Source, until, type Context, type Scenario } from '../harness'
+import { Source, purgeTo, until, type Context, type Scenario } from '../harness'
 import { PAGE, Subject, withSubject, type Status } from '../subject'
 
 const promise = 'crates/pintail-api/src/snapshot.rs: a copy that is owed ends in the rows of its source, whatever happens meanwhile'
@@ -88,7 +88,7 @@ async function purgeRecovery(ctx: Context, subject: Subject, at: 'probe' | 'page
   if (change) await subject.sql(change)
   await subject.sql('FLUSH BINARY LOGS; FLUSH BINARY LOGS')
   const [[file]] = await subject.rows('SHOW BINARY LOG STATUS')
-  await subject.sql(`PURGE BINARY LOGS TO '${file}'`)
+  await purgeTo(String(file), subject)
   const wanted = at === 'page' ? pagesOf(subject) : PROBE
   let held = false, release = () => {}
   const gate = new Promise<void>(resolve => { release = resolve })

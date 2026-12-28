@@ -1,5 +1,5 @@
 import mysql from 'mysql2/promise'
-import { until, type Context, type Scenario } from '../harness'
+import { purgeTo, until, type Context, type Scenario } from '../harness'
 import { Subject, withSubject, type Key } from '../subject'
 
 const promise = 'crates/pintail-cdc/src/lib.rs: what a table\'s own copy already holds is not applied again, and nothing later is left out'
@@ -38,7 +38,7 @@ async function behindTheStream(ctx: Context, key: Key, before: string, after: st
 const purge = async (subject: Subject) => {
   await subject.sql('FLUSH BINARY LOGS; FLUSH BINARY LOGS')
   const [[file]] = await subject.rows('SHOW BINARY LOG STATUS')
-  await subject.sql(`PURGE BINARY LOGS TO '${file}'`)
+  await purgeTo(String(file), subject)
 }
 const probe = (subject: Subject) => subject.api(`${subject.path}/probe`)
 /** Two whole tables that get new names, one without a key, and a third whose name can be given away. */

@@ -69,6 +69,18 @@ export function operatorApi<T>(ctx: Context, path: string, options?: ApiOptions)
   if (ctx.scenario.area !== 'operator') throw new Error('operator API requires operator scenario')
   return rawApis.get(ctx)!<T>(path, options)
 }
+/**
+ * Purges all of a source's log before `file`. A server leaves a file that somebody
+ * still reads, and all after it, and says so in a warning only: what the scenario
+ * takes away would still be there.
+ */
+export async function purgeTo(file: string, on: { sql(statement: string): Promise<unknown>; rows(statement: string): Promise<unknown[][]> }): Promise<void> {
+  await on.sql(`PURGE BINARY LOGS TO '${file}'`)
+  const left = (await on.rows('SHOW BINARY LOGS')).map(row => String(row[0]))
+  if (left[0] === file) return
+  const readers = await on.rows("SELECT id, command, state FROM information_schema.processlist WHERE command LIKE 'Binlog%'")
+  throw new Error(`the purge to ${file} left ${left.join()}, read by ${readers.map(row => row.join(' ')).join() || 'nobody'}`)
+}
 export async function until(label: string, predicate: () => Promise<boolean>, timeout = 180_000): Promise<void> {
   const deadline = Date.now() + timeout
   let last = ''

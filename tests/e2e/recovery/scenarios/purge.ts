@@ -1,5 +1,5 @@
 import mysql from 'mysql2/promise'
-import { until, type Context, type Scenario } from '../harness'
+import { purgeTo, until, type Context, type Scenario } from '../harness'
 
 /** docs/limitations.md:327 and supervisor.rs:48: CDC purge recovery: once per invocation, from a fresh source snapshot. */
 export async function purgeWhileDown(ctx: Context) {
@@ -9,7 +9,7 @@ export async function purgeWhileDown(ctx: Context) {
   await until('committed writes beyond captured position', async () => ctx.commits >= before + 10)
   await ctx.sql('FLUSH BINARY LOGS; FLUSH BINARY LOGS')
   const file = String((await ctx.rows('SHOW BINARY LOG STATUS'))[0][0])
-  await ctx.sql(`PURGE BINARY LOGS TO '${file}'`)
+  await purgeTo(file, ctx)
   const retained = await ctx.rows('SHOW BINARY LOGS')
   ctx.check('purge:required-file-is-gone', !retained.some(row => row[0] === old.binlog_file))
 }
