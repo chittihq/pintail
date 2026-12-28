@@ -2278,6 +2278,12 @@ async fn run_cdc_inner(
         } else {
             Ok(false)
         };
+        // It was asked for its mode, and has said it now.
+        if stream_error.as_ref().is_some_and(is_of_the_mode)
+            && let Some(server) = &stream_called
+        {
+            metadata.owe_for_server(database_id, server)?;
+        }
         close_source(source, options.stream_stall).await;
         if let Some(why) = other_log {
             guard::doubt_by_log(&metadata, database_id, stream_called.as_deref(), why)?;

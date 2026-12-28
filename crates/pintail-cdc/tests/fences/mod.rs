@@ -4826,6 +4826,54 @@ async fn a_server_that_is_seen_again_is_owed_for_again() {
     }
 }
 
+/// The mode goes away between the question for it and the request for the log, and the
+/// server refuses that. It has said its mode so. What it writes until it is `ON` again
+/// is copied, where no look can find it: the account has too few connections for one,
+/// or the file is gone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_refusal_for_the_mode_is_owed_for() {
+    for is_limited in [true, false] {
+        let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.source("INSERT INTO line VALUES (1);");
+        mirror.cycle().await;
+        if is_limited {
+            mirror.limit(15);
+        }
+        let here = mirror.pool.clone();
+        mirror.pool = mirror.between(
+            |run| {
+                run("SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = OFF_PERMISSIVE;");
+            },
+            |_| {},
+        );
+        let refused = mirror.follows().await;
+        assert!(
+            matches!(&refused, Err(CdcError::Mysql(error)) if error.to_string().contains("GTID_MODE")),
+            "{refused:?}"
+        );
+        mirror.source(
+            "INSERT INTO line VALUES (20); \
+             SET GLOBAL gtid_mode = ON_PERMISSIVE; SET GLOBAL gtid_mode = ON; FLUSH BINARY LOGS;",
+        );
+        if !is_limited {
+            let last = file_number(&mirror);
+            mirror.source(&format!("PURGE BINARY LOGS TO 'mysql-bin.{last:06}';"));
+        }
+        mirror.pool = here;
+        for look in 0..3 {
+            let looked = mirror.looks().await;
+            let rows = mirror.mirrored("line");
+            assert_eq!(
+                rows,
+                ["1", "20"],
+                "limited {is_limited}, {look}: {looked:?}"
+            );
+            assert_eq!(looked, (look == 0, false), "limited {is_limited}: {look}");
+        }
+    }
+}
+
 /// The offset of a copy stays what it is while nothing is written: with that of
 /// the beginning of the file, a log that lost its end would pass for whole.
 #[tokio::test(flavor = "multi_thread")]
