@@ -7472,7 +7472,7 @@ async fn a_look_that_is_refused_ends_nothing() {
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn an_account_with_few_connections_goes_on_at_a_new_file() {
     let mut said = Vec::new();
-    for (limit, on_record) in [(2, false), (2, true), (3, true), (7, true), (8, true)] {
+    for (limit, on_record) in [(2, false), (2, true), (3, true), (15, true), (16, true)] {
         let mut mirror = Mirror::of(
             "CREATE DATABASE beside; CREATE TABLE beside.wide (v LONGBLOB); \
              CREATE TABLE line (id INT PRIMARY KEY);",
@@ -7511,8 +7511,8 @@ async fn an_account_with_few_connections_goes_on_at_a_new_file() {
         (2, false, goes_on(0)),
         (2, true, (None, 0)),
         (3, true, goes_on(0)),
-        (7, true, goes_on(0)),
-        (8, true, goes_on(1)),
+        (15, true, goes_on(0)),
+        (16, true, goes_on(1)),
     ];
     assert_eq!(said, expected);
 }

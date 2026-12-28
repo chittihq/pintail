@@ -834,12 +834,16 @@ pub(crate) async fn opens_in_time(
     Ok(opened)
 }
 
-/// The connections of the account that a server can count at one time while a stream
-/// opens a new file: the stream; the one that asks for the end of the log where a failure
+/// The connections that an account needs before anything is asked that release 0.1.9 does
+/// not ask. Of its own, a server can count eight at one time while a stream opens a new
+/// file: the stream; the one that asks for the end of the log where a failure
 /// is on record; a look and the one that ends it; the first one of
 /// [`is_another_history`], which can be counted for a moment longer, and the one it asks
-/// on next; and what it opens of the log, with the one that ends that.
-const HELD_AT_ONCE: u32 = 8;
+/// on next; and what it opens of the log, with the one that ends that. Nobody can ask how
+/// many are taken by then. So there is as much again: for streams of before that were
+/// closed and are counted for up to a minute, behind a proxy that does not close the other
+/// side, and for a second database that is read by the same account.
+const ROOM_FOR_MORE: u32 = 16;
 
 /// Whether the account of `connection` may have as many connections as that. Release
 /// 0.1.9 needs fewer, so nothing that it does not ask is asked where there are fewer:
@@ -848,7 +852,7 @@ pub(crate) async fn has_room(connection: &mut Conn) -> bool {
     let limit = connection
         .query_first::<u32, _>("SELECT @@SESSION.max_user_connections")
         .await;
-    matches!(limit, Ok(Some(0 | HELD_AT_ONCE..)))
+    matches!(limit, Ok(Some(0 | ROOM_FOR_MORE..)))
 }
 
 /// The connection of a look on which a server sends its log, and which nobody reads any
