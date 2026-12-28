@@ -7213,3 +7213,22 @@ async fn an_open_question_leaves_no_reader_on_8_0() {
 async fn an_open_question_leaves_no_reader_on_mariadb() {
     an_open_question_leaves_no_reader("mariadb:11").await;
 }
+
+/// The same, more files back than are kept, and the account may not ask for the files
+/// of the log. The last one that was read is there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_stream_that_begins_before_all_known_files_asks_nothing() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    mirror.cycle().await;
+    for id in 4..10 {
+        mirror.write(id..id + 1);
+        mirror.source("FLUSH BINARY LOGS;");
+    }
+    mirror.cycle_dying_before_its_checkpoint().await;
+    mirror.revoke("REPLICATION CLIENT");
+    assert_eq!(mirror.looks().await, (false, false));
+    mirror.assert_exact("line");
+}

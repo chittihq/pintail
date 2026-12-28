@@ -1666,8 +1666,9 @@ pub(crate) async fn numbers_again(
     // there then, and began when it did: a log that was started over comes to
     // the same name again.
     let files = server.files().await?;
-    let mut files = files.iter();
-    if !files.any(|(file, _)| file.eq_ignore_ascii_case(&last.file)) {
+    // An account that may not ask for them is told of none, and that says nothing.
+    let is_last = |(file, _): &(String, u64)| file.eq_ignore_ascii_case(&last.file);
+    if !files.is_empty() && !files.iter().any(is_last) {
         return Ok(true);
     }
     let opened = server.opens(&last.file, 4).await?;

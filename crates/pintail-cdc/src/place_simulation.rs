@@ -285,8 +285,9 @@ enum End {
     Copied,
     Asked,
     Waits,
-    /// It ends in an error each time.
-    Fails,
+    /// It ends in an error each time. Whether the log has the last file that was read,
+    /// as it was: then there is nothing to be asked.
+    Fails(bool),
 }
 
 /// A mirror of release 0.1.9.
@@ -399,7 +400,13 @@ impl Before {
             };
             if let Some(further) = further {
                 match self.is_gone(server, last.as_ref(), further) {
-                    None => return End::Fails,
+                    None => {
+                        let is_there = last.is_some_and(|last| {
+                            let file = server.file(&last.file);
+                            file.is_some_and(|file| file.begun == last.begun)
+                        });
+                        return End::Fails(is_there);
+                    }
                     Some(true) => {
                         self.is_told_at_once = index == 0;
                         return End::Asked;
@@ -1698,7 +1705,7 @@ impl Simulation {
         });
         match (self.asked, old) {
             // Before a copy that the other one makes.
-            (Some(true), _) | (Some(false), End::Asked | End::Fails) => {}
+            (Some(true), _) | (Some(false), End::Asked | End::Fails(false)) => {}
             (Some(false), _) => self.fail(&format!("a question 0.1.9 does not ask: {old:?}")),
             (None, End::Asked) => self.fail("0.1.9 asks, and this one goes on"),
             (None, End::CaughtUp) if !caught_up && !self.has_changed => {
