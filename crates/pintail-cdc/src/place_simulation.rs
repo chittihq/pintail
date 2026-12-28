@@ -313,8 +313,13 @@ struct Bill {
     /// The rows have come from another server since that payment, by the server that
     /// answers and the one that was seen.
     is_void: [[bool; 3]; 3],
-    /// The server of a copy that has not come to its end.
+    /// The same where that is certain: a copy for another reason has come to its end. A
+    /// payment that can have ended may be copied for, and only this has to be.
+    is_ended: [[bool; 3]; 3],
+    /// The server of a copy that has not come to its end, and whether that copy ends what
+    /// is paid at the others once it has.
     open: Option<usize>,
+    ends_others: bool,
     /// How many copies there were by [`Sight`], and last those for such an end.
     copies: [usize; SIGHTS.len() + 1],
 }
@@ -340,6 +345,8 @@ impl Bill {
 
     /// A copy from `id` is begun. Whether it is owed for, if that is what it is for.
     fn begins(&mut self, id: usize, is_for_a_sight: bool) -> bool {
+        let goes_on = self.open.is_none() || self.ends_others;
+        self.ends_others = goes_on && !is_for_a_sight && !self.can_be_owed_at(id);
         self.has_a_table_from(id);
         let paid = self.paid[id].iter();
         let new = self.seen.iter().zip(paid).position(|(seen, paid)| {
@@ -360,16 +367,51 @@ impl Bill {
         by.is_some() || !is_for_a_sight
     }
 
+    /// A stream is to be opened, and every table is whole. A copy that was cut has come to
+    /// its end then, if all of them are from its server: a table that another one has given
+    /// before that ends it instead.
+    fn has_every_table(&mut self) -> bool {
+        let open = self.open;
+        if let Some(id) = open {
+            self.is_whole(id);
+        }
+        open.is_some()
+    }
+
+    /// Whether a server was seen since that was paid where `id` answers.
+    fn is_new_at(&self, id: usize) -> bool {
+        let mut paid = self.seen.iter().zip(&self.paid[id]);
+        paid.any(|(seen, paid)| seen.iter().zip(paid).any(|(seen, paid)| seen > paid))
+    }
+
+    /// Whether the rules have everything copied where `id` answers, for certain.
+    fn is_owed_at(&self, id: usize) -> bool {
+        self.is_new_at(id) || self.is_ended[id].contains(&true)
+    }
+
+    fn can_be_owed_at(&self, id: usize) -> bool {
+        self.is_new_at(id) || self.is_void[id].contains(&true)
+    }
+
     fn is_whole(&mut self, id: usize) {
         self.open = None;
         self.paid[id] = self.begun;
+        if std::mem::take(&mut self.ends_others) {
+            for at in (0..3).filter(|at| *at != id) {
+                for (of, is_ended) in self.is_ended[at].iter_mut().enumerate() {
+                    *is_ended |= self.paid[at].iter().any(|paid| paid[of] > 0);
+                }
+            }
+        }
         self.is_void[id] = [false; 3];
+        self.is_ended[id] = [false; 3];
         // It has all that it wrote itself.
         for at in 0..3 {
             for (paid, begun) in self.paid[at].iter_mut().zip(&self.begun) {
                 paid[id] = begun[id];
             }
             self.is_void[at][id] = false;
+            self.is_ended[at][id] = false;
         }
     }
 }
@@ -391,6 +433,18 @@ struct Resets {
     missing: [usize; 2],
 }
 
+/// Why nobody saw a row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Nobody {
+    /// The connection was led to another server first, or the look could not be made.
+    Looked,
+    /// The log was gone before anybody looked.
+    HadTheLog,
+    /// It is on a server whose log is in question, which 0.1.9 copied without one: the
+    /// status asks an operator, whichever server answers, and nobody has answered.
+    Answered,
+}
+
 /// What was written without a name and nobody saw: see `docs/limitations.md`. Each of
 /// these is a fact about the row, and none is that it is missing.
 #[derive(Default)]
@@ -403,6 +457,8 @@ struct Unseen {
     left: BTreeSet<u32>,
     /// Those in the log of a server when a look at it could not be made or told nothing.
     failed: BTreeSet<u32>,
+    /// Those whose log was started over or reset before anybody had looked at it.
+    gone: BTreeSet<u32>,
     /// Those that 0.1.9 gets in a look that begins with all that this one has, and that
     /// did not come here in the same look nor since.
     given: BTreeSet<u32>,
@@ -413,13 +469,20 @@ struct Unseen {
 }
 
 impl Unseen {
-    fn has(&self, row: u32, told: &BTreeSet<u32>) -> bool {
-        self.nameless.contains(&row)
-            && !told.contains(&row)
-            && !self.read.contains(&row)
-            && (self.left.contains(&row) || self.failed.contains(&row))
-            && !self.given.contains(&row)
-            && !self.came.contains(&row)
+    /// Which of the two it is, by the facts. Not where anybody could have seen it, and
+    /// not where 0.1.9 gets it from the same state.
+    fn has(&self, row: u32, told: &BTreeSet<u32>) -> Option<Nobody> {
+        let was_seen = told.contains(&row)
+            || self.read.contains(&row)
+            || self.given.contains(&row)
+            || self.came.contains(&row);
+        if was_seen || !self.nameless.contains(&row) {
+            None
+        } else if self.left.contains(&row) || self.failed.contains(&row) {
+            Some(Nobody::Looked)
+        } else {
+            self.gone.contains(&row).then_some(Nobody::HadTheLog)
+        }
     }
 
     fn is_read(&mut self, file: &File) {
@@ -656,8 +719,10 @@ struct Simulation {
     stood_at: Option<usize>,
     /// Somebody has everything copied from this server.
     is_ordered: bool,
-    /// What the server had not of all rows there were when everything was copied from it.
+    /// What the server had not of all rows there were when everything was copied from it,
+    /// and the same for each table when that was copied last.
     lacked: BTreeSet<u32>,
+    lacked_in: [BTreeSet<u32>; TABLES.len()],
     /// How many of them 0.1.9 has kept by itself: see `docs/limitations.md`.
     kept_alone: usize,
     is_apart: bool,
@@ -780,6 +845,7 @@ impl Simulation {
             stood_at: None,
             is_ordered: false,
             lacked: BTreeSet::new(),
+            lacked_in: Default::default(),
             kept_alone: 0,
             is_apart: true,
             copied: Vec::new(),
@@ -948,12 +1014,20 @@ impl Simulation {
         }
     }
 
+    /// What it holds without a name is in no log of that server any more.
+    fn loses_its_log(&mut self, id: usize) {
+        let events = self.servers[id].files.iter().flat_map(|file| &file.events);
+        let nameless = events.filter(|event| event.name.is_none());
+        self.unseen.gone.extend(nameless.map(|event| event.row));
+    }
+
     /// The log is started over, at any number or under another name, and the
     /// server told of the history it had.
     fn start_over(&mut self, id: usize) {
         self.is_plain = false;
         let (base, number) = self.anew(id);
         self.tell(|| format!("the log of {id} is started over"));
+        self.loses_its_log(id);
         let server = &mut self.servers[id];
         server.in_flight = None;
         server.files.clear();
@@ -972,6 +1046,7 @@ impl Simulation {
         }
         self.is_plain = false;
         self.resets.at[id] = Some(self.row);
+        self.loses_its_log(id);
         let (base, number) = self.anew(id);
         let server = &mut self.servers[id];
         let own = server.named.iter().filter(|((of, _), _)| *of == id);
@@ -1023,29 +1098,37 @@ impl Simulation {
         self.next_file();
     }
 
-    /// Another server gets what this one has. By their names, or, where it
-    /// takes such too, all transactions. One with `ON` stops at the first
-    /// without a name, and gets nothing after it until its mode is another.
-    /// Measured on two MySQL 8.4: error 1782 there, and the named row after it did not come.
-    /// One that is out of the log by then is passed over: measured with `AUTO_POSITION`, where
-    /// the replica reports no error and has the named row after it.
+    /// Another server gets what this one has. One that takes transactions without a name
+    /// gets all of them. One with `ON` reads by their names: from the last file before
+    /// which it has all that is named, and up to the first without a name from there on.
+    /// Measured on MySQL 8.0 and 8.4 with `AUTO_POSITION`: those in the files before that
+    /// one, purged or not, are passed over without an error, and at one from there on it
+    /// stops with error 13114.
     fn replicate(&mut self, to: usize) {
         let from = self.led_to;
         let same = self.servers[from].history == self.servers[to].history;
         self.servers[from].in_flight = None;
-        let files = self.servers[from].files.iter().filter(|_| same);
+        let has = self.servers[to].executed.clone();
+        let files = &self.servers[from].files;
+        // Where there is none, what it needs was purged.
+        let first = match self.servers[to].mode {
+            ON => files.iter().rposition(|file| file.before.is_subset(&has)),
+            _ => Some(0),
+        };
+        let first = first.filter(|_| same).unwrap_or(files.len());
+        let files = files.iter().skip(first);
         let events = files.flat_map(|file| &file.events).cloned();
         for event in events.collect::<Vec<_>>() {
             let server = &self.servers[to];
             let has = event
                 .name
                 .is_some_and(|name| server.executed.contains(&name));
-            if has || server.rows.contains(&event.row) {
-                continue;
-            }
             if event.name.is_none() && server.mode == ON {
                 self.tell(|| format!("{to} stops at row {}, which has no name", event.row));
                 return;
+            }
+            if has || server.rows.contains(&event.row) {
+                continue;
             }
             let length = self.length();
             self.servers[to].log(event.name, event.row, length);
@@ -1082,6 +1165,12 @@ impl Simulation {
             .max(to.next);
     }
 
+    fn is_told_of_what_came(&mut self, id: usize) {
+        if self.is_seen[id] {
+            self.is_told_of(id);
+        }
+    }
+
     fn leads_to(&mut self, to: usize) {
         if to != self.led_to {
             self.unseen.left.extend(&self.unseen.nameless);
@@ -1092,6 +1181,7 @@ impl Simulation {
     fn switch(&mut self) {
         let to = (self.led_to + 1 + self.rng.index(2)) % 3;
         self.replicate(to);
+        self.is_told_of_what_came(to);
         self.leads_to(to);
         self.tell(|| format!("led to {to}"));
     }
@@ -1105,6 +1195,7 @@ impl Simulation {
         let turn = if self.rng.chance(50) { 2 } else { 3 };
         for next in 1..turn {
             self.replicate((first + next) % 3);
+            self.is_told_of_what_came((first + next) % 3);
         }
         for next in 1..turn {
             // What the last ones brought is with the first ones too.
@@ -1113,6 +1204,7 @@ impl Simulation {
                 let other = (first + other) % 3;
                 if other != self.led_to {
                     self.replicate(other);
+                    self.is_told_of_what_came(other);
                 }
             }
         }
@@ -1392,6 +1484,9 @@ impl Simulation {
 
     /// One of the tables is whole, with the rows that were `visible`.
     fn has_copied(&mut self, table: usize, visible: &BTreeSet<u32>) {
+        self.lacked_in[table] = (1..=self.row)
+            .filter(|row| table_of(*row) == table && !visible.contains(row))
+            .collect();
         self.rows.retain(|row| table_of(*row) != table);
         let rows = visible.iter().filter(|row| table_of(**row) == table);
         self.rows.extend(rows);
@@ -1460,7 +1555,14 @@ impl Simulation {
         self.is_seen[id] = server.mode != ON;
         self.promised
             .extend(server.nameless.difference(&self.passed));
-        self.resets.told.extend(&server.nameless);
+        self.is_told_of(id);
+    }
+
+    /// A sight tells of all that the server has and that was ever written without a name:
+    /// a row can be there still, and in its log no more.
+    fn is_told_of(&mut self, id: usize) {
+        let there = &self.unseen.nameless & &self.servers[id].rows;
+        self.resets.told.extend(there);
     }
 
     /// The mode is read at each opening, whatever else it is waited for.
@@ -1486,18 +1588,22 @@ impl Simulation {
 
     /// The history of the server is judged by the file it opened. Says why it is
     /// another one, and somebody has to be asked.
-    fn is_another(&mut self, head: &LogHead, first: bool) -> Result<Option<String>, Ended> {
+    fn is_another(
+        &mut self,
+        head: &LogHead,
+        first: bool,
+        applied: &MysqlGtidSet,
+    ) -> Result<Option<String>, Ended> {
         let said = lineage::log_opened_by_name(&self.metadata, DATABASE, head.clone(), first);
         let Some(doubted) = said.expect("the heads") else {
             return Ok(None);
         };
-        let applied = self.applied();
         let mut server = self.server().clone();
         // It has no connection left to be asked on.
         if server.full {
             return Err(Ended::Off);
         }
-        let another = guard::numbers_again(&mut server, &applied, &doubted);
+        let another = guard::numbers_again(&mut server, applied, &doubted);
         let another = self.runtime.block_on(another).expect("it is asked");
         self.tell(|| format!("{another} is what comes of {doubted:?} after {applied}"));
         if another {
@@ -1508,6 +1614,7 @@ impl Simulation {
     }
 
     /// One cycle. `Ok(true)` where it ends caught up.
+    #[allow(clippy::too_many_lines)] // one look, in the order of its steps
     fn look(&mut self) -> Result<bool, Ended> {
         let id = self.led_to;
         self.tell(|| {
@@ -1575,6 +1682,10 @@ impl Simulation {
             return Ok(false);
         }
         self.tick()?;
+        if self.unfinished().is_empty() && self.bill.has_every_table() {
+            // Each part of it is from one server.
+            self.lacked = self.lacked_in.iter().flatten().copied().collect();
+        }
         let stand = Stand::of(&self.metadata, DATABASE, SERVERS[id], &position.file)
             .expect("where it stands");
         if !set(&self.server().purged).minus(&applied).is_empty() {
@@ -1705,7 +1816,9 @@ impl Simulation {
             self.or_rest(position, &mut durable)?;
             let mut head = self.server().head_of(file);
             head.begun += u32::from(self.is_split && begins);
-            if let Some(why) = self.is_another(&head, begins)? {
+            // By all that was read, stored or not, as `is_another_history` is asked.
+            let read = position.gtid_set.clone().expect("by name");
+            if let Some(why) = self.is_another(&head, begins, &read)? {
                 self.stores_the_batch(position, &mut durable);
                 return self.asks(why, false).map(|()| false);
             }
@@ -1984,6 +2097,7 @@ impl Simulation {
             self.has_what_was_seen();
             if self.unfinished().is_empty() {
                 self.has_read();
+                self.lacks_nothing_that_is_owed();
                 self.lacks_nothing_that_is_there_alone();
             }
             self.tell(|| "caught up".to_owned());
@@ -2011,7 +2125,11 @@ impl Simulation {
 
     /// This one copies everything, and that is another copy unless it goes on with one.
     fn counts(&mut self, why: Why) {
-        if !self.bill.begins(self.led_to, why == Why::Seen) {
+        // To meet a transaction without a name is a sight too. One that is owed here pays
+        // for that, whatever else it is made for: servers in turn are copied once each.
+        let is_for_a_sight =
+            matches!(why, Why::Seen | Why::Nameless(_)) || self.bill.is_owed_at(self.led_to);
+        if !self.bill.begins(self.led_to, is_for_a_sight) {
             self.fail("a copy once too often for a server that was seen");
         }
         if why == Why::Seen && self.server().mode != ON {
@@ -2062,7 +2180,7 @@ impl Simulation {
 
     /// Neither a sight nor a look tells of it, if it has no name.
     fn is_untold(&self, row: u32) -> bool {
-        let is_nameless = self.server().nameless.contains(&row);
+        let is_nameless = self.unseen.nameless.contains(&row);
         let is_looked_for = self.stood_at == Some(self.led_to);
         !(is_nameless && (is_looked_for || self.resets.told.contains(&row)))
     }
@@ -2079,6 +2197,36 @@ impl Simulation {
         }
     }
 
+    /// A sight told of a row, the server that answers has it, and the rules have
+    /// everything copied there: it is here then, whatever 0.1.9 has.
+    fn lacks_nothing_that_is_owed(&mut self) {
+        if !self.bill.is_owed_at(self.led_to) {
+            return;
+        }
+        let told = &self.unseen.nameless & &self.resets.told;
+        let missing = &(&self.server().visible() & &told) - &self.rows;
+        if !missing.is_empty() {
+            self.fail(&format!(
+                "owed here by the rules, and not copied: {missing:?}"
+            ));
+        }
+    }
+
+    fn why_nobody(&self, row: u32) -> Option<Nobody> {
+        let unseen = self.unseen.has(row, &self.resets.told);
+        unseen.or_else(|| self.is_asked_for(row).then_some(Nobody::Answered))
+    }
+
+    /// Whether the status asks about a server that has the row, while another answers.
+    fn is_asked_for(&self, row: u32) -> bool {
+        let shown = crate::SourceWait::shown(&self.metadata, DATABASE).expect("the status");
+        let asked = shown.filter(|wait| wait.aside && wait.doubt.is_some());
+        asked.is_some_and(|wait| {
+            let id = SERVERS.iter().position(|name| *name == wait.server);
+            id.is_some_and(|id| id != self.led_to && self.servers[id].rows.contains(&row))
+        })
+    }
+
     /// 0.1.9 has no row by itself that is not here, but one that a server lacked from
     /// which everything was copied since.
     fn lacks_nothing_that_is_there_alone(&mut self) {
@@ -2087,12 +2235,28 @@ impl Simulation {
         };
         let visible = self.servers[self.led_to].visible();
         let lost = &(&visible & &alone.rows) - &self.rows;
-        let mut more = &lost - &self.lacked;
+        // A sight told of it, this server has it, and it was to be copied here.
+        let is_owed = self.bill.is_owed_at(self.led_to);
+        let mut more = lost.clone();
+        more.retain(|row| {
+            let is_told = self.unseen.nameless.contains(row) && self.resets.told.contains(row);
+            !self.lacked.contains(row) || is_owed && is_told
+        });
         let mut left = more.len();
         more.retain(|row| !self.is_of_a_reset(*row));
         self.resets.missing[0] += left - more.len();
         left = more.len();
-        more.retain(|row| !self.unseen.has(*row, &self.resets.told));
+        let nobody = more.iter().filter_map(|row| self.why_nobody(*row));
+        let nobody = nobody.collect::<Vec<_>>();
+        if !nobody.is_empty() {
+            let known = NOBODY_SAW.iter().find(|(seed, _, _)| *seed == self.seed);
+            if known.is_none_or(|(_, why, _)| nobody.iter().any(|nobody| nobody != why)) {
+                self.fail(&format!(
+                    "0.1.9 has a row that nobody saw, not known: {nobody:?}"
+                ));
+            }
+        }
+        more.retain(|row| self.why_nobody(*row).is_none());
         self.unseen.missing += left - more.len();
         left = more.len();
         more.retain(|row| !self.resets.unread.iter().any(|unread| unread.contains(row)));
@@ -2291,14 +2455,67 @@ fn number(name: &str, default: u64) -> u64 {
     given.and_then(|raw| raw.parse().ok()).unwrap_or(default)
 }
 
-/// In how many sequences of one run 0.1.9 can have a row that nobody saw. Two of those
-/// that were red once are such.
-const UNSEEN_AT_MOST: usize = 4;
+/// The sequences in which 0.1.9 has a row by itself that nobody saw, each read by its
+/// events. Any other one fails, whatever the facts say: they go in part by what this
+/// version did.
+const NOBODY_SAW: [(u64, Nobody, &str); 11] = [
+    (
+        3_503_900,
+        Nobody::Looked,
+        "a switch; 0.1.9 was behind a reset",
+    ),
+    (
+        9_003_502,
+        Nobody::Looked,
+        "no second connection for the look",
+    ),
+    (6_000_862, Nobody::Looked, "a switch before the next look"),
+    (
+        220_202_526,
+        Nobody::Looked,
+        "the file it was in was purged before the look",
+    ),
+    (
+        250_500_417,
+        Nobody::Looked,
+        "the log started over, and a switch",
+    ),
+    (
+        250_607_452,
+        Nobody::Looked,
+        "the log started over, and a switch",
+    ),
+    (
+        260_102_869,
+        Nobody::Looked,
+        "no second connection for the look",
+    ),
+    (
+        260_503_899,
+        Nobody::HadTheLog,
+        "the log started over after the only switch",
+    ),
+    (
+        240_801_421,
+        Nobody::Answered,
+        "asked before a copy, and then another server answers",
+    ),
+    (
+        260_304_102,
+        Nobody::Answered,
+        "asked before a copy, and then another server answers",
+    ),
+    (
+        9_003_791,
+        Nobody::Answered,
+        "asked before a copy, and then another server answers",
+    ),
+];
 
 /// Each was red once, the first nine by what the simulation itself demanded, and the
 /// last two where a debt was planted to be paid at the first file of a stream, and where
 /// a list of files that is not shown was taken for an answer.
-const WERE_RED: [u64; 45] = [
+const WERE_RED: [u64; 60] = [
     40_522_032,
     40_713_616,
     70_509_770,
@@ -2356,6 +2573,26 @@ const WERE_RED: [u64; 45] = [
     // A debt that is forgotten after a reset that nobody noticed.
     2_102_375,
     2_956,
+    // What nobody saw, and a question that is open while another server answers.
+    220_202_526,
+    250_500_417,
+    250_607_452,
+    260_102_869,
+    260_503_899,
+    240_801_421,
+    260_304_102,
+    // What this one had read was taken for what it had stored.
+    230_403_247,
+    241_102_897,
+    251_100_137,
+    // A copy that was brought to its end table by table, and one for a row without a name.
+    7_135,
+    2_105_141,
+    // A copy that another server has to be made from again, by the rules alone, and a
+    // payment that is made too early or outlives its end.
+    2_952,
+    3_000_072,
+    2_100_029,
 ];
 
 fn add(sum: &mut [usize], one: &[usize]) {
@@ -2368,32 +2605,43 @@ fn add(sum: &mut [usize], one: &[usize]) {
 /// facts is taken away by itself.
 #[test]
 fn a_row_is_unseen_by_all_of_the_facts_and_no_fewer() {
+    type Change = fn(&mut Unseen);
     const ROW: u32 = 7;
-    let row = || BTreeSet::from([ROW]);
-    let unseen = || Unseen {
-        nameless: row(),
-        left: row(),
-        ..Unseen::default()
-    };
-    let nothing = BTreeSet::new();
-    assert!(unseen().has(ROW, &nothing), "written, and then a switch");
-    let failed = Unseen {
-        left: BTreeSet::new(),
-        failed: row(),
-        ..unseen()
-    };
-    assert!(failed.has(ROW, &nothing), "a look that failed");
-    assert!(!unseen().has(ROW, &row()), "a sight told of it");
-    let without = |change: fn(&mut Unseen)| {
-        let mut unseen = unseen();
+    let has = |change: Change, told: &[u32]| {
+        let mut unseen = Unseen::default();
+        unseen.nameless.insert(ROW);
         change(&mut unseen);
-        unseen.has(ROW, &BTreeSet::new())
+        unseen.has(ROW, &told.iter().copied().collect())
     };
-    assert!(!without(|row| row.nameless.clear()), "it has a GTID");
-    assert!(!without(|row| row.left.clear()), "no switch, no failure");
-    assert!(!without(|row| row.read.extend([ROW])), "its file was read");
-    assert!(!without(|row| row.given.extend([ROW])), "0.1.9 gets it");
-    assert!(!without(|row| row.came.extend([ROW])), "it was here");
+    let is_left = |row: &mut Unseen| row.left.extend([ROW]);
+    assert_eq!(has(is_left, &[]), Some(Nobody::Looked));
+    assert_eq!(
+        has(|row| row.failed.extend([ROW]), &[]),
+        Some(Nobody::Looked)
+    );
+    assert_eq!(
+        has(|row| row.gone.extend([ROW]), &[]),
+        Some(Nobody::HadTheLog)
+    );
+    assert_eq!(has(is_left, &[ROW]), None, "a sight told of it");
+    assert_eq!(has(|_| {}, &[]), None, "nothing kept anybody from it");
+    let taken: [(Change, &str); 4] = [
+        (|row| row.nameless.clear(), "it has a GTID"),
+        (|row| row.read.extend([ROW]), "its file was read"),
+        (
+            |row| row.given.extend([ROW]),
+            "0.1.9 gets it from the same state",
+        ),
+        (|row| row.came.extend([ROW]), "it was here"),
+    ];
+    for (change, why) in taken {
+        let mut unseen = Unseen::default();
+        unseen.nameless.insert(ROW);
+        unseen.left.insert(ROW);
+        unseen.gone.insert(ROW);
+        change(&mut unseen);
+        assert_eq!(unseen.has(ROW, &BTreeSet::new()), None, "{why}");
+    }
 }
 
 #[test]
@@ -2416,22 +2664,13 @@ fn nothing_is_worse_than_in_0_1_9() {
     let mut by_sight = [0; SIGHTS.len() + 1];
     let mut of_a_reset = [0; 2];
     let mut sum = [0; 6];
-    let mut unseen = Vec::new();
     let once_red = WERE_RED.into_iter().map(|seed| (seed, 90));
     for (seed, steps) in once_red.chain(seeds.map(|seed| (seed, steps))) {
         let mut simulation = Simulation::new(seed, false);
         add(&mut sum, &simulation.run(steps));
         add(&mut by_sight, &simulation.bill.copies);
         add(&mut of_a_reset, &simulation.resets.missing);
-        if simulation.unseen.missing > 0 {
-            println!("0.1.9 has rows that nobody saw: seed {seed}");
-            unseen.push(seed);
-        }
     }
-    assert!(
-        unseen.len() <= UNSEEN_AT_MOST,
-        "each of them has to be read, whether a copy that is owed was left out: {unseen:?}"
-    );
     let [copies, more, questions, needless, alone, kept] = sum;
     let last = ["the rows came from another server"];
     for (copies, sight) in by_sight.iter().zip(SIGHTS.iter().chain(&last)) {
