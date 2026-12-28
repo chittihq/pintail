@@ -7232,3 +7232,84 @@ async fn a_stream_that_begins_before_all_known_files_asks_nothing() {
     assert_eq!(mirror.looks().await, (false, false));
     mirror.assert_exact("line");
 }
+
+/// What a mirror does at its source, by way of a relay: how many streams it has open
+/// that wait for more, and the most it had when a copy read `line`.
+#[derive(Default)]
+struct Streams {
+    open: usize,
+    while_copying: Option<usize>,
+}
+
+fn counts_streams(port: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Streams>>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let here = listener.local_addr().expect("an address").port();
+    let streams = std::sync::Arc::<std::sync::Mutex<Streams>>::default();
+    let counted = std::sync::Arc::clone(&streams);
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.expect("a client");
+            let mut server = std::net::TcpStream::connect(("127.0.0.1", port)).expect("a server");
+            let (mut back, mut there) = (
+                server.try_clone().expect("the same"),
+                client.try_clone().expect("the same"),
+            );
+            std::thread::spawn(move || {
+                let _ended = std::io::copy(&mut back, &mut there);
+                let _closed = there.shutdown(std::net::Shutdown::Both);
+            });
+            let counted = std::sync::Arc::clone(&counted);
+            std::thread::spawn(move || {
+                let (mut buffer, mut is_stream) = ([0; 65536], false);
+                while let Ok(read @ 1..) = client.read(&mut buffer) {
+                    let sent = &buffer[..read];
+                    let mut counted = counted.lock().expect("no panic");
+                    // The command by the names of transactions, without the flag that
+                    // ends it with the log.
+                    if !is_stream && sent.get(3..5) == Some(&[0, 0x1e]) && sent[5] & 1 == 0 {
+                        is_stream = true;
+                        counted.open += 1;
+                    }
+                    let text = String::from_utf8_lossy(sent);
+                    if text.contains("SELECT") && text.contains("`line`") {
+                        counted.while_copying = counted.while_copying.max(Some(counted.open));
+                    }
+                    drop(counted);
+                    if server.write_all(sent).is_err() {
+                        break;
+                    }
+                }
+                if is_stream {
+                    counted.lock().expect("no panic").open -= 1;
+                }
+                let _closed = server.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    (here, streams)
+}
+
+/// A look finds a transaction without a GTID, and everything is copied. The stream it
+/// was beside is not kept open meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn no_stream_is_open_while_everything_is_copied() {
+    let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    mirror.cycle().await;
+    mirror.source(
+        "SET GLOBAL gtid_mode = ON_PERMISSIVE; SET gtid_next = 'ANONYMOUS'; \
+         INSERT INTO line VALUES (900); SET gtid_next = 'AUTOMATIC'; \
+         SET GLOBAL gtid_mode = ON; FLUSH BINARY LOGS;",
+    );
+    let (port, streams) = counts_streams(mirror.mysql.port);
+    let direct = mirror.mysql.dsn();
+    let dsn = direct.replace(&format!(":{}/", mirror.mysql.port), &format!(":{port}/"));
+    mirror.pool = super::source_pool(Opts::from_url(&dsn).expect("DSN"));
+    assert_eq!(mirror.follows().await.expect("a cycle"), (true, false));
+    mirror.assert_exact("line");
+    assert_eq!(streams.lock().expect("no panic").while_copying, Some(0));
+}

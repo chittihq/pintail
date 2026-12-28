@@ -2268,6 +2268,8 @@ async fn run_cdc_inner(
         } else {
             flush!();
         }
+        // Not kept open while the source is asked, or for as long as a copy takes.
+        drop(stream);
         // It has such a transaction, whoever answers next.
         let refused = stream_error.as_ref().is_some_and(is_of_a_nameless);
         let unnamed = if refused {
@@ -2281,11 +2283,9 @@ async fn run_cdc_inner(
         close_source(source, options.stream_stall).await;
         if let Some(why) = other_log {
             guard::doubt_by_log(&metadata, database_id, stream_called.as_deref(), why)?;
-            drop(stream);
             stand_still!();
         }
         if let Some(error) = lost {
-            drop(stream);
             position = recover!(error);
             pending = PendingTransaction::default();
             reconnect_attempts = 0;
