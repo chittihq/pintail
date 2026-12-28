@@ -5983,6 +5983,7 @@ async fn open_by_name(
 ) -> Result<(Begun, Option<SourceLogEnd>), CdcError> {
     let ends = log_end_on(&mut connection).await;
     let ends = ends.map(|ends| ends.seen_from(position));
+    let has_room = guard::has_room(&mut connection).await;
     // By the names alone: from the last file on before which nothing that has one
     // is missing here, and all of that file. At the place the server would pass over
     // what is missing before it.
@@ -6006,6 +6007,7 @@ async fn open_by_name(
             let from = way.from.as_ref();
             if let Some((begins, from)) = begins.as_deref().zip(from)
                 && place::is_before(&from.file, begins)
+                && has_room
             {
                 let to = (position, begins);
                 let look = async || place::scan(source, server, from, to).await;
@@ -6016,7 +6018,7 @@ async fn open_by_name(
             // The mode is ON by now, so it was before that file ends.
             begun.until = match (&ends, begins) {
                 (Some(ends), _) if owes => Some(ends.file.clone()),
-                (None, Some(begins)) if owes => {
+                (None, Some(begins)) if owes && has_room => {
                     let last = place::last_file(source, server, &begins).await;
                     last.ok().flatten()
                 }

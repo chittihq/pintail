@@ -834,6 +834,23 @@ pub(crate) async fn opens_in_time(
     Ok(opened)
 }
 
+/// The connections of the account that a server can count at one time while a stream
+/// opens a new file: the stream; the one that asks for the end of the log where a failure
+/// is on record; a look and the one that ends it; the first one of
+/// [`is_another_history`], which can be counted for a moment longer, and the one it asks
+/// on next; and what it opens of the log, with the one that ends that.
+const HELD_AT_ONCE: u32 = 8;
+
+/// Whether the account of `connection` may have as many connections as that. Release
+/// 0.1.9 needs fewer, so nothing that it does not ask is asked where there are fewer:
+/// it would take the place of what has to be asked. Nor where the server does not say.
+pub(crate) async fn has_room(connection: &mut Conn) -> bool {
+    let limit = connection
+        .query_first::<u32, _>("SELECT @@SESSION.max_user_connections")
+        .await;
+    matches!(limit, Ok(Some(0 | HELD_AT_ONCE..)))
+}
+
 /// The connection of a look on which a server sends its log, and which nobody reads any
 /// more once the look is over. The server would send all that is left, and keep the file
 /// from being purged for as long: behind a proxy it does not see that the connection was
@@ -845,14 +862,14 @@ pub(crate) struct Sender {
 
 impl Sender {
     /// Asked on the `connection` itself, before the log is: a proxy greets with a number
-    /// of its own.
+    /// of its own. An account that [`has_room`] for nothing more gets no second one.
     pub(crate) async fn of(
         source: &Source,
         connection: &mut Conn,
     ) -> Result<Self, mysql_async::Error> {
         let number = connection.query_first("SELECT CONNECTION_ID()").await?;
         // A number says nothing at a server that cannot be told from another.
-        let is_told = source.server.is_some() && number.is_some();
+        let is_told = source.server.is_some() && number.is_some() && has_room(connection).await;
         Ok(Self {
             source: is_told.then(|| source.again()),
             number: number.unwrap_or_default(),
@@ -1131,10 +1148,11 @@ pub(crate) async fn ask(
             if polled && said.upstream.received.is_none() {
                 said.upstream = upstream(connection).await?;
             }
+            let has_room = copies && has_room(connection).await;
             if !polled && let Some(name) = &said.server.name {
                 let mut asked = Asked::new(connection, &said.server);
                 let goes_on = known.doubt_of(said.name()).is_none() || said.taken_back;
-                if copies && goes_on && known.lacks(&said).is_empty() {
+                if copies && goes_on && known.lacks(&said).is_empty() && has_room {
                     said.another = Box::pin(another_history(&mut asked, known, name)).await;
                 }
             }

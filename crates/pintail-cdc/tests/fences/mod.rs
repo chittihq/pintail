@@ -7348,3 +7348,53 @@ async fn a_look_that_is_refused_ends_nothing() {
         "what would end it"
     );
 }
+
+/// The source begins a new file between two streams, and the account may have a few
+/// connections. The look at the file before has none of them where it could take the
+/// place of what the stream needs. A proxy that keeps the other side open is between, so
+/// that the source counts each for as long as it can.
+#[tokio::test]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn an_account_with_few_connections_goes_on_at_a_new_file() {
+    let mut said = Vec::new();
+    for (limit, on_record) in [(2, false), (2, true), (3, true), (7, true), (8, true)] {
+        let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+        mirror.write(1..4);
+        mirror.cycle().await;
+        mirror.cycle().await;
+        mirror.source("CREATE DATABASE beside; CREATE TABLE beside.wide (v LONGBLOB);");
+        mirror.source("SET GLOBAL log_output = 'TABLE'; SET GLOBAL general_log = ON;");
+        mirror.limit(limit);
+        let port = behind_a_proxy_that_holds_on(mirror.mysql.port);
+        let direct = mirror.mysql.dsn();
+        let dsn = direct.replace(&format!(":{}/", mirror.mysql.port), &format!(":{port}/"));
+        mirror.source("FLUSH BINARY LOGS;");
+        for _ in 0..20 {
+            mirror.source("INSERT INTO beside.wide VALUES (REPEAT('x', 1000000));");
+        }
+        mirror.write(4..6);
+        if on_record {
+            let metadata = mirror.metadata();
+            let failed = metadata.fail_database_job(DATABASE_ID, "a failure", NOW);
+            failed.expect("recorded");
+        }
+        mirror.pool = super::source_pool(Opts::from_url(&dsn).expect("DSN"));
+        let looked = mirror.follows().await.map_err(|error| error.to_string());
+        let by_name = mirror.source(
+            "SELECT COUNT(*) FROM mysql.general_log \
+             WHERE user_host LIKE 'pintail%' AND command_type = 'Binlog Dump GTID';",
+        );
+        // The stream is one of them.
+        let looks = by_name.trim().parse::<u32>().expect("a number") - 1;
+        said.push((limit, on_record, looked, looks));
+    }
+    let expected = [
+        (2, false, 0),
+        (2, true, 0),
+        (3, true, 0),
+        (7, true, 0),
+        (8, true, 1),
+    ]
+    .map(|(limit, on_record, looks)| (limit, on_record, Ok((false, false)), looks));
+    assert_eq!(said, expected);
+}

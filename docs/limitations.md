@@ -1050,6 +1050,10 @@ stays readable as a list of things to fix.
 - An account that has one connection and no more is not read on after the source began
   a new log file between two looks, as in earlier releases: whether that is still the
   same log is asked on a second one. A stream that sees the new file begin goes on.
+- An account with a `max_user_connections` of 1 to 7 gets no look at the log for
+  transactions without a GTID, and no question before a copy: they could take the
+  connection that the stream itself needs at a new log file. The limit is read on the
+  connection of the stream. What other programs hold on the same account is not counted.
 - Behind a proxy that leads the second connection to another server than the stream,
   with the same `server_id`, a transaction without a GTID in the log of that one costs
   a copy of the source. The rows are right.
