@@ -95,6 +95,14 @@ its `gtid_mode` was changed.
   that there were none, everything is copied once, with the reason in the log.
   The database read as caught up without them. Releases 0.1.6 to 0.1.9 have the
   fault, and an upgrade does not bring such rows back.
+- A `GROUP BY` with very many groups over a table that is being written no longer
+  leaves groups out or answers too small a count, sum or maximum for them.
+  Without a `WHERE`, such a statement adds up the parts of a table one by one,
+  and what a part had to put on disk was missing from the answer, without an
+  error, also in later runs of the statement. With the default memory limit and
+  3 million rows it was seen from 30,000 groups on where a text is shown per
+  group, such as `MAX(name)`, and from 100,000 on otherwise; fewer were not ruled
+  out. Releases 0.1.2 to 0.1.9 have the fault.
 - `t.from` in a select list no longer takes the parentheses off a later item:
   `SELECT t.from, (t.a + 1) * 2 FROM t` answered `t.a + 1 * 2`. A column named
   like another clause word (`t.limit`) could have a later part of the `FROM`
