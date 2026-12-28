@@ -1018,14 +1018,17 @@ stays readable as a list of things to fix.
   polled. Under polling the copy of a single table is refused for as long, if
   the account lacks `REPLICATION CLIENT`.
 - A transaction that was written without a GTID costs one copy of everything once
-  `gtid_mode` is `ON` again, where the mirror finds it in the log. So does a source
-  that was seen under another mode, if its log cannot be read from where the mirror
-  stood by then: because that file was purged, the log was started over or renamed,
-  or another server answers. One copy settles that. A switch back to the first server
-  can cost one more, and so can a log file that holds transactions of both kinds, as
-  a replica writes it under a permissive mode. One look at a server that has nothing
-  to do with the source is enough for that, as by a wrong address, as a new replica
-  looks the same. The log of Pintail gives the reason each time.
+  `gtid_mode` is `ON` again, where the mirror finds it in the log.
+- A source that was seen under another mode costs one full copy each time the mode
+  comes back to `ON`, whether or not something was written meanwhile. The steps of a
+  change are one time, however long they take, if `ON` is not seen in between; a mode
+  that goes away during the copy costs one more. Release 0.1.9 copies everything at each
+  look for as long as the mode is not `ON`. It is one copy for each server that answers
+  afterwards, so a switch to another one and back costs two. A log file that holds
+  transactions of both kinds, as a replica writes it under a permissive mode, can cost
+  one more. One look at a server that has nothing to do with the source is enough for
+  that, as by a wrong address, as a new replica looks the same. The log of Pintail gives
+  the reason each time.
 - Such a transaction is missed without a word where the mirror did not see the mode
   and could not find it in the log, as in releases 0.1.6 to 0.1.9: in a file that was
   purged, removed or cut short before the mirror looked, or that the source cannot
@@ -1036,8 +1039,10 @@ stays readable as a list of things to fix.
   place, if the file is gone by then. Servers that answer in turn at one address, with
   rows that not all of them have and that were written without a GTID, are copied once
   each and no more: a row that only some of them have can be missing while one of those
-  answers. Take a forced snapshot then. An upgrade does not bring back what an earlier
-  release has missed.
+  answers, where release 0.1.9 can have kept it. A table that was copied by itself from
+  a server without such a row lacks it at the others too, as in release 0.1.9. Take a
+  forced snapshot then. An upgrade does not bring back what an earlier release has
+  missed.
 - Where the source goes on in a later log file, the files in between are looked
   through for such a transaction once, on a second connection, for up to 15 seconds or
   half of the stall limit of the stream, whichever is less. What is written meanwhile

@@ -989,7 +989,7 @@ async fn run_cdc_inner(
         // What a table's copy holds is measured against the source's log,
         // once that is known to be this mirror's.
         let end_at_open;
-        let (first_event, mut until);
+        let first_event;
         // Where a statement of the log is looked up: at the server that sent it.
         let source;
         macro_rules! settle_fences {
@@ -1066,7 +1066,6 @@ async fn run_cdc_inner(
             Ok(Some((begun, server, end, from))) => {
                 let stream = begun.stream;
                 first_event = begun.first;
-                until = begun.until;
                 way = begun.way;
                 source = from;
                 end_at_open = end;
@@ -2228,7 +2227,6 @@ async fn run_cdc_inner(
                     if position.opened(read, before, first) {
                         logged_position = position.pos;
                     }
-                    pay_what_is_owed(&metadata, database_id, &mut position, &mut until)?;
                     // Only now is it known whose log this is.
                     if !std::mem::replace(&mut log_known, true) {
                         settle_fences!();
@@ -5807,9 +5805,6 @@ struct Begun {
     first: ReadAlready,
     /// How it goes on from where the mirror stood, for a stream by the names.
     way: Option<place::Way>,
-    /// The last file of the log when a server was asked that something is owed for:
-    /// see [`pay_what_is_owed`].
-    until: Option<String>,
 }
 
 impl Begun {
@@ -5919,7 +5914,6 @@ async fn open_stream(
             stream: dump(connection, position.request(server_id, blocking)?).await?,
             first: ReadAlready::new(),
             way: None,
-            until: None,
         };
         return Ok(Some((begun, said.server, end, source)));
     };
@@ -5991,23 +5985,19 @@ async fn open_by_name(
         stream: dump_that_waits(connection, position.request(server_id, blocking)?).await?,
         first: ReadAlready::new(),
         way: None,
-        until: None,
     };
-    let owes = stand.owes();
     let mut way = place::Way {
         from: stand.from(),
         found: place::Scan::Unknown,
-        owes,
-        owed_elsewhere: stand.owed_elsewhere(),
+        owed: stand.owed(),
     };
     let server = &said.server;
-    if way.from.is_some() && way.owed_elsewhere.is_none() {
+    if way.from.is_some() && way.owed.is_none() && has_room {
         let looks = async {
             let begins = begun.begins_in(server.id).await;
             let from = way.from.as_ref();
             if let Some((begins, from)) = begins.as_deref().zip(from)
                 && place::is_before(&from.file, begins)
-                && has_room
             {
                 let to = (position, begins);
                 let look = async || place::scan(source, server, from, to).await;
@@ -6015,15 +6005,6 @@ async fn open_by_name(
                     way.found = found;
                 }
             }
-            // The mode is ON by now, so it was before that file ends.
-            begun.until = match (&ends, begins) {
-                (Some(ends), _) if owes => Some(ends.file.clone()),
-                (None, Some(begins)) if owes && has_room => {
-                    let last = place::last_file(source, server, &begins).await;
-                    last.ok().flatten()
-                }
-                _ => None,
-            };
         };
         let _in_time = tokio::time::timeout_at(looks_until, Box::pin(looks)).await;
     }
@@ -7930,26 +7911,6 @@ fn flush_batch(
     };
     *batch = ApplyBatch::default();
     Ok(flushed)
-}
-
-/// The stream has opened a file. Everything before it was read. What the
-/// server had executed when it was in the last file `until` is not ahead of the
-/// place any more, and from there on it names every transaction again: what was
-/// owed for it is paid.
-fn pay_what_is_owed(
-    metadata: &MetaStore,
-    database_id: &str,
-    position: &mut StreamPosition,
-    until: &mut Option<String>,
-) -> Result<(), CdcError> {
-    if until
-        .take_if(|until| place::has_come_to(&position.file, until))
-        .is_some()
-    {
-        let server = position.sent_by.as_deref().unwrap_or_default();
-        metadata.read_what_was_owed(database_id, server)?;
-    }
-    Ok(())
 }
 
 /// The place that `checkpoint` stands for, for a stream by the names of

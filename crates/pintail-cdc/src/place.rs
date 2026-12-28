@@ -21,14 +21,10 @@
 //!
 //! Two things are kept for that. The place is one record, of a server, a file,
 //! how that began and the offset, and is written with the position or not at
-//! all. And a server that was seen in such a mode is owed for: what it wrote
-//! then has to be read from the place in its own log. Where that cannot be done
-//! everything is copied, once.
-//!
-//! What another server was seen to write without a name could be here only by
-//! its log, which is read from the place, or by a copy. So it matters where
-//! there is no place, until everything was copied from the server that answers,
-//! or from the one that wrote it: see [`Owed::counts_at`].
+//! all. And a server that was seen in such a mode is owed for: everything is
+//! copied once the mode is `ON` again, from whichever server answers then, and
+//! nothing else settles that. No look can: the place moves on without what was
+//! passed over before the server was seen. See [`Owed::counts_at`].
 
 use std::time::SystemTime;
 
@@ -86,26 +82,15 @@ impl Stand {
         })
     }
 
-    /// Whether this server was seen without `gtid_mode = ON`, and its log not
-    /// read past that.
-    pub(crate) fn owes(&self) -> bool {
-        let mut owed = self.owed.iter();
-        owed.any(|owed| owed.server == self.server && owed.is_unread())
-    }
-
-    /// Why everything has to be copied where there is no place in the log of
-    /// the server.
-    pub(crate) fn owed_elsewhere(&self) -> Option<String> {
-        if self.place.is_some() {
-            return None;
-        }
+    /// Why everything has to be copied: a server was seen without `gtid_mode = ON`.
+    pub(crate) fn owed(&self) -> Option<String> {
         let owed = self.owed.iter();
         let owed = owed.filter(|owed| owed.counts_at(&self.server));
         let owed = owed.map(|owed| owed.server.as_str()).collect::<Vec<_>>();
         (!owed.is_empty()).then(|| {
             format!(
                 "server {} did not have gtid_mode = ON for a while, and what it wrote without a \
-                 GTID cannot be told: this mirror has no place in the log of server {}, which \
+                 GTID can be missing here: everything is copied once from server {}, which \
                  answers now",
                 owed.join(" and "),
                 self.server
@@ -132,10 +117,8 @@ pub(crate) struct Way {
     pub(crate) from: Option<LogPlace>,
     /// What a look beside the stream has found on it.
     pub(crate) found: Scan,
-    /// See [`Stand::owes`].
-    pub(crate) owes: bool,
-    /// See [`Stand::owed_elsewhere`].
-    pub(crate) owed_elsewhere: Option<String>,
+    /// See [`Stand::owed`].
+    pub(crate) owed: Option<String>,
 }
 
 /// What follows for a stream that has opened its first file.
@@ -152,10 +135,9 @@ pub(crate) enum Follows {
 
 impl Way {
     /// For a stream whose first file is `opened`. Nothing a look can meet with counts
-    /// but a transaction without a name. Only a server that was seen in a mode in
-    /// which it writes such is copied for want of a look.
+    /// but a transaction without a name.
     pub(crate) fn leads_to(self, opened: &LogHead) -> Follows {
-        if let Some(why) = self.owed_elsewhere {
+        if let Some(why) = self.owed {
             return Follows::Lost(why);
         }
         let Some(from) = self.from else {
@@ -168,12 +150,6 @@ impl Way {
         match self.found {
             Scan::Nameless(error) => Follows::Nameless(error),
             Scan::Nothing => Follows::GoesOn,
-            Scan::Unknown if self.owes => Follows::Lost(format!(
-                "server {} did not have gtid_mode = ON for a while, and what it wrote without a \
-                 GTID after {}:{}, where this mirror stands, cannot be told: its log goes on in {}, \
-                 and could not be looked through",
-                from.server, from.file, from.position, opened.file
-            )),
             // It begins before that, and sends all that follows.
             Scan::Unknown if is_before(&opened.file, &from.file) => Follows::GoesOn,
             Scan::Unknown => Follows::Unseen(from),
@@ -189,12 +165,6 @@ pub(crate) fn dated(head: &LogHead) -> Option<(u32, u32)> {
 /// Whether the log goes on after `file` where it goes on in `begins`.
 pub(crate) fn is_before(file: &str, begins: &str) -> bool {
     log_base_name(file) == log_base_name(begins) && log_order(file, 0) < log_order(begins, 0)
-}
-
-/// Whether a log that is read up to the beginning of `file` was read up to that
-/// of `until`.
-pub(crate) fn has_come_to(file: &str, until: &str) -> bool {
-    log_base_name(file) == log_base_name(until) && log_order(file, 0) >= log_order(until, 0)
 }
 
 /// The file a stream begins in, by its first event.
@@ -362,27 +332,20 @@ mod tests {
             server: 1,
             sent_by: Some("a".to_owned()),
         };
-        for (file, begun, found, owes, follows) in [
-            ("bin.000005", 70, Scan::Unknown, false, "goes on"),
-            ("bin.000005", 70, Scan::Unknown, true, "goes on"),
-            ("bin.000006", 80, Scan::Nothing, false, "goes on"),
-            ("bin.000006", 80, Scan::Nothing, true, "goes on"),
-            ("bin.000006", 80, nameless(), false, "nameless"),
-            ("bin.000006", 80, nameless(), true, "nameless"),
-            ("bin.000006", 80, Scan::Unknown, false, "unseen"),
-            ("bin.000006", 80, Scan::Unknown, true, "lost"),
+        for (file, begun, found, follows) in [
+            ("bin.000005", 70, Scan::Unknown, "goes on"),
+            ("bin.000006", 80, Scan::Nothing, "goes on"),
+            ("bin.000006", 80, nameless(), "nameless"),
+            ("bin.000006", 80, Scan::Unknown, "unseen"),
             // Begun again, renamed, and some files back.
-            ("bin.000005", 71, Scan::Unknown, false, "unseen"),
-            ("bin.000005", 71, Scan::Unknown, true, "lost"),
-            ("log.000001", 80, Scan::Unknown, false, "unseen"),
-            ("log.000001", 80, Scan::Unknown, true, "lost"),
-            ("bin.000004", 60, Scan::Unknown, false, "goes on"),
+            ("bin.000005", 71, Scan::Unknown, "unseen"),
+            ("log.000001", 80, Scan::Unknown, "unseen"),
+            ("bin.000004", 60, Scan::Unknown, "goes on"),
         ] {
             let way = Way {
                 from: Some(place()),
                 found,
-                owes,
-                owed_elsewhere: None,
+                owed: None,
             };
             let said = match way.leads_to(&opened(file, begun)) {
                 Follows::GoesOn => "goes on",
@@ -390,16 +353,22 @@ mod tests {
                 Follows::Nameless(_) => "nameless",
                 Follows::Lost(_) => "lost",
             };
-            assert_eq!(said, follows, "{file} {begun} {owes}");
+            assert_eq!(said, follows, "{file} {begun}");
         }
-        let nowhere = Way {
-            from: None,
-            found: Scan::Unknown,
-            owes: false,
-            owed_elsewhere: Some("why".to_owned()),
-        };
-        let follows = nowhere.leads_to(&opened("bin.000005", 70));
-        assert!(matches!(follows, Follows::Lost(why) if why == "why"));
+        // Whatever was found, and wherever it begins.
+        for (from, found, file) in [
+            (None, Scan::Unknown, "bin.000005"),
+            (Some(place()), Scan::Unknown, "bin.000005"),
+            (Some(place()), Scan::Nothing, "bin.000006"),
+            (Some(place()), nameless(), "bin.000006"),
+        ] {
+            let owed = Some("why".to_owned());
+            let follows = Way { from, found, owed }.leads_to(&opened(file, 70));
+            assert!(
+                matches!(follows, Follows::Lost(why) if why == "why"),
+                "{file}"
+            );
+        }
     }
 
     #[test]
@@ -428,9 +397,10 @@ mod tests {
                 since,
                 ..Owed::default()
             };
-            let nowhere = stand(None, std::slice::from_ref(&owed));
-            assert_eq!(nowhere.owed_elsewhere().is_some(), copies, "{owed:?}");
-            assert_eq!(stand(Some(place()), &[owed]).owed_elsewhere(), None);
+            for place in [None, Some(place())] {
+                let owed = stand(place, std::slice::from_ref(&owed)).owed();
+                assert_eq!(owed.is_some(), copies, "{owed:?}");
+            }
         }
     }
 

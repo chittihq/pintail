@@ -4169,12 +4169,14 @@ async fn transactions_without_a_name_in_files_of_their_own_are_not_stepped_over(
         assert!(recopied(&mirror).await, "{image}: after a copy");
         mirror.assert_exact("line");
 
-        // A copy among them that nothing was written after, and one of an
-        // account that cannot say how far it had got.
+        // A copy among them that nothing was written after costs one more once the
+        // mode is back: it does not say that. The other is of an account that cannot
+        // say how far it had got.
         mirror.source(&format!("{down} INSERT INTO line VALUES (6);"));
         mirror.copy_everything_again().await;
         mirror.source(&format!("{up} INSERT INTO line VALUES (7);"));
-        assert!(!recopied(&mirror).await, "{image}: nothing was missed");
+        assert!(recopied(&mirror).await, "{image}: the mode is back");
+        assert!(!recopied(&mirror).await, "{image}: once is enough");
         mirror.assert_exact("line");
         mirror.revoke("REPLICATION CLIENT");
         mirror.source(down);
@@ -4206,11 +4208,12 @@ async fn logs_that_are_numbered_anew_cost_nothing() {
     }
 }
 
-/// An account that may not ask where the log ends pays a debt too, by reading
-/// the log to its last file. The next server costs no copy then.
+/// A source was seen without `gtid_mode = ON`, and wrote nothing then. That costs one
+/// copy once the mode is back, also where the log can be read from the place, and
+/// whatever the account may ask for.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
-async fn a_debt_is_paid_without_the_right_to_ask_for_the_end() {
+async fn a_mode_that_was_seen_costs_one_copy() {
     let mut mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
     mirror.source("INSERT INTO line VALUES (1);");
     mirror.cycle().await;
@@ -4227,11 +4230,15 @@ async fn a_debt_is_paid_without_the_right_to_ask_for_the_end() {
     drop(result);
     assert_eq!(owed(&mirror).len(), 1);
     mirror.source("SET GLOBAL gtid_mode = ON; INSERT INTO line VALUES (2);");
-    let result = mirror.try_cycle_with(true).await.expect("catch-up");
-    assert!(!result.recopied);
-    drop(result);
-    assert!(owed(&mirror).is_empty());
-    mirror.assert_exact("line");
+    for look in 0..3 {
+        assert_eq!(mirror.looks().await, (look == 0, false), "{look}");
+        mirror.assert_exact("line");
+    }
+    assert!(
+        owed(&mirror)
+            .iter()
+            .all(|owed| !owed.counts_at(&owed.server))
+    );
 }
 
 /// The mode is taken down while a stream is open, which goes on until it comes
@@ -4626,16 +4633,20 @@ async fn a_reset_source_is_asked_about_before_a_copy() {
     }
 }
 
-/// A copy of everything is cut short when it has copied one table, and the
-/// other is repaired from another server, which lacks what the first one wrote
-/// without a name. That is owed still. Repaired from the first one it is not.
+/// A copy of everything comes to its end without one of the tables, which is repaired
+/// from another server, or everything is begun anew there. That one lacks what the first
+/// one wrote without a name.
+///
+/// What a copy has settled stays so. A table that comes from the other server by itself
+/// lacks the row then, at the first one as well, until it is copied again: a known loss,
+/// which 0.1.9 has too. It was brought by one more copy of everything before.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the configured Docker host and mysql:8.4 image"]
 async fn what_is_owed_outlives_a_copy_that_was_cut_short() {
     let line = "CREATE TABLE kept (id INT PRIMARY KEY); CREATE TABLE line (id INT PRIMARY KEY);";
     for (case, copies) in [
-        ("repaired from another one", true),
-        ("whole, and repaired from another one", true),
+        ("left out, and repaired from another one", false),
+        ("whole, and repaired from another one", false),
         ("begun anew at another one", true),
         (
             "seen after a whole one, and repaired from another one",
@@ -4694,7 +4705,13 @@ async fn what_is_owed_outlives_a_copy_that_was_cut_short() {
         for look in 0..2 {
             let expected = (copies && look == 0, false);
             let looked = mirror.looks().await;
-            assert_eq!(mirror.mirrored("line"), ["1", "20"], "{case}: {look}");
+            let from_there = case.starts_with("whole") || case.starts_with("left out");
+            let rows = if from_there {
+                vec!["1"]
+            } else {
+                vec!["1", "20"]
+            };
+            assert_eq!(mirror.mirrored("line"), rows, "{case}: {look}");
             assert_eq!(looked, expected, "{case}: {look}");
         }
     }

@@ -133,8 +133,6 @@ pub struct Owed {
     pub copying: Option<String>,
     /// It was seen so again after it was copied from.
     pub since: bool,
-    /// A table by itself was copied from it since.
-    pub in_part: bool,
     /// The copy is made for nothing but what is owed. Two servers that each
     /// wrote so and answer in turn would be copied in a circle, if either copy
     /// had the other one owed for again.
@@ -142,8 +140,8 @@ pub struct Owed {
 }
 
 impl Owed {
-    /// Whether what the server wrote without a GTID may be missing here, and
-    /// not be shown, where `server` answers and its log was not read before.
+    /// Whether what the server wrote without a GTID may be missing here where
+    /// `server` answers. Everything is copied from that one then.
     #[must_use]
     pub fn counts_at(&self, server: &str) -> bool {
         let own = self.server == server;
@@ -154,12 +152,6 @@ impl Owed {
         let has_it_all = by(&self.server) && !self.since;
         let is_like_it = !own && by(server);
         !has_it_all && !is_like_it
-    }
-
-    /// Whether the log of the server itself has yet to be read past that.
-    #[must_use]
-    pub fn is_unread(&self) -> bool {
-        self.copying.is_none() && (self.since || !self.settled_by.contains(&self.server))
     }
 }
 
@@ -243,11 +235,10 @@ impl LogPlace {
 fn written(servers: &[Owed]) -> Option<String> {
     let servers = servers.iter().map(|owed| {
         format!(
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {}",
             owed.server,
             owed.copying.as_deref().unwrap_or("-"),
             if owed.since { "again" } else { "-" },
-            if owed.in_part { "part" } else { "-" },
             if owed.in_turn { "turn" } else { "-" },
             owed.settled_by.join(",")
         )
@@ -256,11 +247,10 @@ fn written(servers: &[Owed]) -> Option<String> {
 }
 
 fn read_owed(stored: &str) -> Option<Owed> {
-    let mut parts = stored.splitn(6, ' ');
+    let mut parts = stored.splitn(5, ' ');
     let server = parts.next().filter(|server| !server.is_empty())?.to_owned();
     let copying = parts.next()?;
     let since = parts.next()? == "again";
-    let in_part = parts.next()? == "part";
     let in_turn = parts.next()? == "turn";
     let settled_by = parts.next()?.split(',').filter(|name| !name.is_empty());
     Some(Owed {
@@ -268,7 +258,6 @@ fn read_owed(stored: &str) -> Option<Owed> {
         settled_by: settled_by.map(str::to_owned).collect(),
         copying: (copying != "-").then(|| copying.to_owned()),
         since,
-        in_part,
         in_turn,
     })
 }
@@ -280,10 +269,8 @@ pub(crate) fn begun_from(
     server: Option<&str>,
 ) -> Result<Option<String>> {
     let mut servers = metadata.servers_owed_for(database_id)?;
-    let place = metadata.log_place(database_id)?;
-    let has_place = place.is_some_and(|place| Some(place.server.as_str()) == server);
     let owes = |known: &Owed| server.is_some_and(|server| known.counts_at(server));
-    let in_turn = !has_place && servers.iter().any(owes);
+    let in_turn = servers.iter().any(owes);
     for known in &mut servers {
         // One that was cut short is begun again for the same as before, from
         // whichever server.
@@ -994,38 +981,13 @@ impl MetaStore {
     pub fn owe_for_server(&self, database_id: &str, server: &str) -> Result<()> {
         self.change_owed(database_id, |servers| {
             if let Some(known) = servers.iter_mut().find(|known| known.server == server) {
-                known.since |= known.copying.is_some() || !known.is_unread();
+                let was_copied = known.settled_by.contains(&known.server);
+                known.since |= known.copying.is_some() || was_copied;
             } else {
                 servers.push(Owed {
                     server: server.to_owned(),
                     ..Owed::default()
                 });
-            }
-        })
-    }
-
-    /// The log of `server` was read past the time it was seen so.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the settings cannot be read or written.
-    pub fn read_what_was_owed(&self, database_id: &str, server: &str) -> Result<()> {
-        self.change_owed(database_id, |servers| {
-            let Some(at) = servers.iter().position(|known| known.server == server) else {
-                return;
-            };
-            let known = &mut servers[at];
-            if known.copying.is_some() {
-                return;
-            }
-            // What was copied from it is here by that alone, and can go with
-            // the next copy of a table.
-            if known.in_part || known.settled_by.iter().any(|by| by == server) {
-                known.settled_by = vec![server.to_owned()];
-                known.since = false;
-                known.in_part = false;
-            } else {
-                servers.remove(at);
             }
         })
     }
@@ -1081,9 +1043,8 @@ impl MetaStore {
     /// The same when a copy of everything has come to its end, whether or not
     /// it had to leave a table without its rows, as it does with a keyless one
     /// where the global read lock is not to be had. Such a table is copied by
-    /// itself later, which has owed again what it cannot settle: see
-    /// [`Self::a_table_is_copied_from`]. To wait for it would cost a copy of
-    /// everything each time another server answers.
+    /// itself later. To wait for it would cost a copy of everything each time
+    /// another server answers.
     ///
     /// # Errors
     ///
@@ -1104,16 +1065,17 @@ impl MetaStore {
                         .retain(|by| *by != copied && (in_turn || *by != known.server));
                 }
                 known.settled_by.push(copied);
-                known.in_part = false;
             }
         })
     }
 
     /// A table of the database is about to be copied from `server` by itself,
-    /// `unnamed` being whether that one is without `gtid_mode = ON`. What it
-    /// wrote then is in that table and not in the others, or the table is from
-    /// before it: that is owed for first, as the place in another server's log
-    /// says nothing of it.
+    /// `unnamed` being whether that one is without `gtid_mode = ON`: that is owed
+    /// for then, as what it wrote so is in that table and not in the others.
+    ///
+    /// What is settled stays so, and what is owed is not settled by one table. Only
+    /// where that table is the rest of a copy of everything from another server, that
+    /// copy settles nothing any more.
     ///
     /// # Errors
     ///
@@ -1122,48 +1084,20 @@ impl MetaStore {
         if unnamed {
             self.owe_for_server(database_id, server)?;
         }
-        self.a_table_is_copied_from(database_id, server)
-    }
-
-    /// A table of the database is about to be copied from `server` by itself.
-    /// Where the others are from another one, not all of what was written there
-    /// without a GTID is here any more, and what is settled by that is owed
-    /// again. No place in its log says otherwise.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the settings cannot be read or written.
-    pub fn a_table_is_copied_from(&self, database_id: &str, server: &str) -> Result<()> {
-        let mut servers = self.servers_owed_for(database_id)?;
-        let mixed = servers
-            .iter()
-            .any(|known| known.copying.as_deref().is_some_and(|from| from != server));
-        for known in &mut servers {
-            known.in_part |= known.server == server;
-            if mixed {
-                known.copying = None;
-                known.in_turn = false;
-                known.settled_by.clear();
-                known.since = false;
-            } else if known.copying.is_none() {
-                known.settled_by.retain(|by| by == server);
-                known.since &= known.settled_by.contains(&known.server);
+        self.change_owed(database_id, |servers| {
+            let from_another = |known: &Owed| {
+                let copied = known.copying.as_deref();
+                copied.is_some_and(|copied| copied != server)
+            };
+            if servers.iter().any(from_another) {
+                for known in servers {
+                    *known = Owed {
+                        server: std::mem::take(&mut known.server),
+                        ..Owed::default()
+                    };
+                }
             }
-        }
-        // What a copy brought of a transaction without a GTID goes with the
-        // table, and is before the place. Whether the server that wrote it was
-        // seen so before that copy or after it makes no difference. Where
-        // nothing is owed the place stays: without it, and without a copy, what
-        // comes after it would not be told of either.
-        let place = self.log_place(database_id)?.map(|place| place.server);
-        let says_nothing = place.is_some_and(|place| {
-            place != server && servers.iter().any(|known| known.counts_at(&place))
-        });
-        // Before the debt: without a place it counts whatever becomes of this.
-        if says_nothing {
-            self.set_source_mark(SourceMark::Place, database_id, None)?;
-        }
-        self.change_owed(database_id, |before| *before = servers)
+        })
     }
 
     /// Whether the database is polled at the moment. A position in a log that
@@ -1407,19 +1341,13 @@ mod tests {
         mirror.is_whole("one");
         mirror.settles();
         assert_eq!(mirror.owed(), ["a:[] from a"]);
-        // The log from there on says nothing of what was written before.
-        mirror
-            .metadata
-            .read_what_was_owed("db", "a")
-            .expect("not paid");
-        assert_eq!(mirror.owed(), ["a:[] from a"]);
         mirror.is_whole("two");
         mirror.settles();
         assert_eq!(mirror.owed(), ["a:[a]"]);
     }
 
     /// One table cannot be copied for now. The end of the copy settles what is
-    /// owed all the same, and the table owes again when it comes from elsewhere.
+    /// owed all the same, and so it stays when that table comes from elsewhere.
     #[test]
     fn a_copy_that_leaves_a_table_out_settles_what_is_owed() {
         let mirror = Mirror::new();
@@ -1429,59 +1357,57 @@ mod tests {
         mirror.is_whole("one");
         metadata.settle_after_a_copy("db").expect("the end");
         assert_eq!(mirror.owed(), ["a:[b]"]);
-        metadata.a_table_is_copied_from("db", "c").expect("noted");
-        assert_eq!(mirror.owed(), ["a:[]"]);
+        metadata
+            .a_table_comes_from("db", "c", false)
+            .expect("noted");
+        assert_eq!(mirror.owed(), ["a:[b]"]);
     }
 
     #[test]
     fn the_rest_of_a_copy_from_another_server_settles_nothing() {
         let mirror = Mirror::new();
-        mirror.metadata.owe_for_server("db", "a").expect("owed");
+        let metadata = &mirror.metadata;
+        metadata.owe_for_server("db", "a").expect("owed");
         mirror.begins("a");
         mirror.is_whole("one");
-        mirror
-            .metadata
-            .a_table_is_copied_from("db", "b")
+        metadata
+            .a_table_comes_from("db", "b", false)
             .expect("noted");
         mirror.is_whole("two");
         mirror.settles();
         assert_eq!(mirror.owed(), ["a:[]"]);
-        assert_eq!(mirror.metadata.log_place("db").expect("read"), None);
-        // And after a whole one that single table comes from elsewhere.
-        mirror.copies("a");
-        assert_eq!(mirror.owed(), ["a:[a]"]);
-        mirror
-            .metadata
-            .a_table_is_copied_from("db", "a")
-            .expect("noted");
-        assert_eq!(mirror.owed(), ["a:[a]"]);
-        assert!(mirror.metadata.log_place("db").expect("read").is_some());
-        mirror
-            .metadata
-            .a_table_is_copied_from("db", "b")
-            .expect("noted");
-        assert_eq!(mirror.owed(), ["a:[]"]);
-        assert_eq!(mirror.metadata.log_place("db").expect("read"), None);
     }
 
-    /// What `a` wrote so is in the table that comes from it, and the place in
-    /// the log of `b` tells of what comes after.
+    /// Once everything was copied, a table by itself neither settles nor opens what is
+    /// owed, whichever server it comes from. One without `gtid_mode = ON` is owed for.
     #[test]
-    fn a_place_stays_where_nothing_is_owed() {
-        let mirror = Mirror::new();
-        let metadata = &mirror.metadata;
-        metadata.owe_for_server("db", "a").expect("owed");
-        mirror.copies("a");
-        let mut place = metadata.log_place("db").expect("read").expect("a place");
-        place.server = "b".to_owned();
-        metadata
-            .set_source_mark(SourceMark::Place, "db", Some(&place.encoded()))
-            .expect("the place");
-        metadata.a_table_is_copied_from("db", "a").expect("noted");
-        assert_eq!(metadata.log_place("db").expect("read"), Some(place));
-        metadata.a_table_is_copied_from("db", "c").expect("noted");
-        assert_eq!(mirror.owed(), ["a:[]"]);
-        assert_eq!(metadata.log_place("db").expect("read"), None);
+    fn a_table_by_itself_leaves_what_is_owed_as_it_is() {
+        for from in ["a", "b"] {
+            let mirror = Mirror::new();
+            let metadata = &mirror.metadata;
+            mirror.copies("a");
+            let place = metadata.log_place("db").expect("read");
+            metadata.owe_for_server("db", "a").expect("owed");
+            metadata
+                .a_table_comes_from("db", from, false)
+                .expect("noted");
+            assert_eq!(mirror.owed(), ["a:[]"], "open, from {from}");
+            mirror.copies("a");
+            metadata
+                .a_table_comes_from("db", from, false)
+                .expect("noted");
+            assert_eq!(mirror.owed(), ["a:[a]"], "settled, from {from}");
+            metadata
+                .a_table_comes_from("db", from, true)
+                .expect("noted");
+            let owed = if from == "a" {
+                vec!["a:[a] again"]
+            } else {
+                vec!["a:[a]", "b:[]"]
+            };
+            assert_eq!(mirror.owed(), owed, "from {from}, without the mode");
+            assert_eq!(metadata.log_place("db").expect("read"), place);
+        }
     }
 
     /// Each of three servers was seen so. They cost one copy each, and a copy
@@ -1516,23 +1442,6 @@ mod tests {
             "{:?}",
             mirror.owed()
         );
-    }
-
-    #[test]
-    fn what_is_read_from_the_log_is_paid() {
-        let mirror = Mirror::new();
-        let metadata = &mirror.metadata;
-        metadata.owe_for_server("db", "a").expect("owed");
-        metadata.read_what_was_owed("db", "a").expect("paid");
-        assert!(mirror.owed().is_empty());
-        mirror.metadata.owe_for_server("db", "a").expect("owed");
-        mirror.copies("a");
-        // Seen so again, and its log read past that: its rows are still here by
-        // the copy.
-        metadata.owe_for_server("db", "a").expect("owed");
-        assert_eq!(mirror.owed(), ["a:[a] again"]);
-        metadata.read_what_was_owed("db", "a").expect("paid");
-        assert_eq!(mirror.owed(), ["a:[a]"]);
     }
 
     fn doubted(server: &str) -> DoubtedServer {
@@ -1664,7 +1573,6 @@ mod tests {
                 settled_by: vec!["a".to_owned(), "b".to_owned()],
                 copying: Some("c".to_owned()),
                 since: true,
-                in_part: true,
                 in_turn: true,
             },
         ];
