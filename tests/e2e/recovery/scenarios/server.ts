@@ -366,8 +366,9 @@ async function standsStill(subject: Subject, seconds: number) {
 
 /**
  * While the source does not give every transaction a GTID the mirror waits and
- * says for what, and copies nothing. It goes on by itself, after one copy if
- * something was written without one.
+ * says for what, and copies nothing. It goes on by itself, after one copy:
+ * whether something was written without a GTID meanwhile, nobody can tell. The
+ * cycles after it copy nothing more.
  */
 const waitsForMode = (ctx: Context, mode: 'ON_PERMISSIVE' | 'OFF_PERMISSIVE' | 'OFF') => alone(ctx, async (subject, source) => {
   const steps = ['ON_PERMISSIVE', 'OFF_PERMISSIVE', 'OFF'], to = steps.slice(0, steps.indexOf(mode) + 1)
@@ -390,11 +391,14 @@ const waitsForMode = (ctx: Context, mode: 'ON_PERMISSIVE' | 'OFF_PERMISSIVE' | '
     wrong.push(...await exact(subject, `named-again-${nameless}`, 90_000))
     await subject.sql(round(nameless ? 3 : 2))
     wrong.push(...await exact(subject, `written-after-${nameless}`))
+    const cycles = () => ctx.logLines(/pintail cdc start db=/).length, seen = cycles()
+    await until('ten more cycles', async () => cycles() >= seen + 10, 120_000)
+    wrong.push(...await exact(subject, `ten-cycles-after-${nameless}`))
     taken.push(await copied())
   }
+  ctx.check('server:another-mode-costs-one-copy', taken.every(copies => copies.length === 1 && /did not have gtid_mode = ON/.test(copies[0])), JSON.stringify(taken))
   ctx.check('server:it-waits-for-the-mode', !faults.length, faults.join(' || '))
   ctx.check('server:the-wait-ends-by-itself', !wrong.length, wrong.join(' || '))
-  ctx.check('server:it-copies-for-nameless-writes-alone', taken[0].length === 0 && taken[1].length === 1, JSON.stringify(taken))
   await subject.prove()
 })
 /** A database that is added meanwhile has its first copy, and waits from there. */
