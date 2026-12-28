@@ -104,7 +104,7 @@ impl ApiState {
         database: &DatabaseRecord,
         confirmed: Option<&str>,
     ) -> Result<Source, NoSource> {
-        self.admitted_with(database, confirmed, 1).await
+        self.admitted_with(database, confirmed, (1, false)).await
     }
 
     /// The same for a copy of `tables`, which had better have its connections
@@ -116,14 +116,15 @@ impl ApiState {
         tables: usize,
     ) -> Result<Source, NoSource> {
         let connections = pintail_snapshot::copy_connections(tables);
-        self.admitted_with(database, confirmed, connections).await
+        self.admitted_with(database, confirmed, (connections, true))
+            .await
     }
 
     async fn admitted_with(
         &self,
         database: &DatabaseRecord,
         confirmed: Option<&str>,
-        connections: usize,
+        (connections, copies): (usize, bool),
     ) -> Result<Source, NoSource> {
         let failed = |message: String| {
             NoSource::Failed(CopyFailure {
@@ -144,7 +145,7 @@ impl ApiState {
             let pool = crate::dsn::source_pool(&dsn).await.map_err(failed)?;
             let admission = {
                 let (id, name) = (&database.id, &database.name);
-                pintail_cdc::admit(&pool, &path, id, name, confirmed, connections).await
+                pintail_cdc::admit(&pool, &path, id, name, confirmed, (connections, copies)).await
             };
             let _ = pool.disconnect().await;
             Ok(admission)

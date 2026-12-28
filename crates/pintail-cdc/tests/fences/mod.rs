@@ -3762,7 +3762,7 @@ async fn a_switch_to_polling_does_not_answer_for_the_source() {
         .expect("ahead of the source");
     let admit = async |confirmed: Option<&'static str>| {
         let (pool, path) = (&mirror.pool, &mirror.metadata_path);
-        pintail_cdc::admit(pool, path, DATABASE_ID, "app", confirmed, 1).await
+        pintail_cdc::admit(pool, path, DATABASE_ID, "app", confirmed, (1, true)).await
     };
     for mode in ["cdc", "polling"] {
         metadata
@@ -4946,7 +4946,7 @@ async fn a_look_that_is_refused_says_nothing_against_a_source() {
         DATABASE_ID,
         "app",
         None,
-        1,
+        (1, true),
     );
     if matches!(admitted.await, Ok(pintail_cdc::Admission::Stands(_))) || wait(&mirror).is_some() {
         doubted.push(format!("a table is to be read: {:?}", wait(&mirror)));
@@ -5598,7 +5598,8 @@ impl Mirror {
         };
         mode("polling");
         let path = &self.metadata_path;
-        let admitted = pintail_cdc::admit(&self.pool, path, DATABASE_ID, "app", None, 1).await;
+        let admitted =
+            pintail_cdc::admit(&self.pool, path, DATABASE_ID, "app", None, (1, true)).await;
         mode("cdc");
         matches!(admitted, Ok(pintail_cdc::Admission::Stands(_)))
     }

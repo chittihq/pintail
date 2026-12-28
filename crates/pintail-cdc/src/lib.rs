@@ -2406,7 +2406,7 @@ impl AutoResnapshotContext<'_> {
             self.database_id,
             &self.report.database,
             None,
-            copy_connections(usize::MAX),
+            (copy_connections(usize::MAX), true),
         )))
         .await?;
         let Admission::Passes(source) = admission else {
@@ -5878,7 +5878,7 @@ async fn open_stream(
     // of the server that sends it, which may be another behind a proxy.
     let known = guard::Known::of(metadata, database_id)?;
     let purpose = guard::Purpose::Stream;
-    let (said, answer) = guard::ask(&mut connection, &known, database, purpose).await?;
+    let (said, answer) = guard::ask(&mut connection, &known, database, purpose, false).await?;
     guard::note(metadata, database_id, &known, &said, &answer)?;
     let source = guard::bound(connection.opts(), said.server.called.clone());
     *asked = Some(source.again());

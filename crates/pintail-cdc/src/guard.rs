@@ -979,7 +979,8 @@ async fn look_at_the_files(
     }
 }
 
-/// Asks the server on `connection`, and says what follows from the answer.
+/// Asks the server on `connection`, and says what follows from the answer. Its log is
+/// asked only where it `copies`: see [`another_history`].
 ///
 /// # Errors
 ///
@@ -989,6 +990,7 @@ pub(crate) async fn ask(
     known: &Known,
     database: &str,
     purpose: Purpose,
+    copies: bool,
 ) -> Result<(Said, Answer), CdcError> {
     let mut said = Said {
         server: server_identity(connection).await,
@@ -1054,7 +1056,7 @@ pub(crate) async fn ask(
             if !polled && let Some(name) = &said.server.name {
                 let mut asked = Asked::new(connection, &said.server);
                 let goes_on = known.doubt_of(said.name()).is_none() || said.taken_back;
-                if purpose == Purpose::Tables && goes_on && known.lacks(&said).is_empty() {
+                if copies && goes_on && known.lacks(&said).is_empty() {
                     said.another = Box::pin(another_history(&mut asked, known, name)).await;
                 }
             }
@@ -1546,7 +1548,7 @@ pub(crate) async fn another_history(
     // from being purged for as long. It can refuse the offset before it has said that.
     let position = placed.map_or(4, |at| at.position);
     let mut opened = server.opens(&read.file, position).await.ok()?;
-    if opened.head.is_none() && opened.is_refused_there() {
+    if opened.head.is_none() && opened.is_refused_there() && !opened.lacks_the_file() {
         opened = server.opens(&read.file, 4).await.ok()?;
     }
     let opened = opened.head?;
@@ -1798,12 +1800,13 @@ pub async fn admit(
     database_id: &str,
     database: &str,
     confirmed: Option<&str>,
-    connections: usize,
+    (connections, copies): (usize, bool),
 ) -> Result<Admission, CdcError> {
     // No handle of the control plane is held while the server is asked.
     let mut known = Known::of(&MetaStore::open(metadata_path)?, database_id)?;
     let mut connection = pintail_probe::connect(pool).await?;
-    let (mut said, mut answer) = ask(&mut connection, &known, database, Purpose::Tables).await?;
+    let (mut said, mut answer) =
+        ask(&mut connection, &known, database, Purpose::Tables, copies).await?;
     // Behind a balancer the next connection may lead to a server that is
     // known. The one in question is noted, and keeps nobody from polling that.
     let mut held = Vec::new();
@@ -1820,7 +1823,7 @@ pub async fn admit(
         let next = pool.get_conn().await?;
         held.push(std::mem::replace(&mut connection, next));
         known = Known::of(&MetaStore::open(metadata_path)?, database_id)?;
-        (said, answer) = ask(&mut connection, &known, database, Purpose::Tables).await?;
+        (said, answer) = ask(&mut connection, &known, database, Purpose::Tables, copies).await?;
     }
     drop(held);
     if let Some(confirmed) = confirmed {
@@ -2539,7 +2542,10 @@ mod tests {
                         server: 7,
                         sent_by: None,
                     }),
-                    refused: (!is_there).then(|| "position > file size".to_owned()),
+                    refused: (!is_there).then(|| match self.end {
+                        0 => "Could not find first log file name in the index".to_owned(),
+                        _ => "position > file size".to_owned(),
+                    }),
                 })
             }
             async fn files(&mut self) -> Result<Vec<(String, u64)>, CdcError> {
@@ -2559,8 +2565,10 @@ mod tests {
             .build()
             .expect("a runtime");
         let mut mirror = known(Some(B), after(&format!("{B}:1-100")));
-        // The same file, another one that is long enough, and one that is not.
+        // The file is gone, the same, another one that is long enough, and one that is
+        // not.
         for (begun, end, asked, asks) in [
+            (50, 0, vec![900], false),
             (60, 5000, vec![900], false),
             (50, 5000, vec![900], true),
             (50, 400, vec![900, 4], true),
