@@ -379,18 +379,52 @@ impl Bill {
 struct Resets {
     /// How many rows there were by then. Not after a copy of everything from it.
     at: [Option<u32>; 3],
-    /// The same for 0.1.9 by itself, and what it had read of that server by then.
-    at_alone: [Option<(u32, String)>; 3],
-    /// The rows of such servers that it got by a copy from another one while it had read
-    /// nothing of them since the reset: it copied as it was behind that, and nothing told
-    /// of them.
-    behind: BTreeSet<u32>,
+    /// What was written without a name by the time that its server was seen so, or later
+    /// while it was. That is told of for good, wherever this one stands and whatever it
+    /// has copied since: none of this excuses it.
+    told: BTreeSet<u32>,
     /// What the server had named and this one had not read, which the reset took out of
     /// the log.
     unread: [BTreeSet<u32>; 3],
     /// How many rows are missing here for that: those that were written after it, see
-    /// `is_of_a_reset`, those of 0.1.9 alone, and those that were unread.
-    missing: [usize; 3],
+    /// `is_of_a_reset`, and those that were unread.
+    missing: [usize; 2],
+}
+
+/// What was written without a name and nobody saw: see `docs/limitations.md`. Each of
+/// these is a fact about the row, and none is that it is missing.
+#[derive(Default)]
+struct Unseen {
+    /// Every row that was written without a name.
+    nameless: BTreeSet<u32>,
+    /// The rows of each file that a look went through or a stream opened, all of them.
+    read: BTreeSet<u32>,
+    /// Those written before the connection was led to another server.
+    left: BTreeSet<u32>,
+    /// Those in the log of a server when a look at it could not be made or told nothing.
+    failed: BTreeSet<u32>,
+    /// Those that 0.1.9 gets in a look that begins with all that this one has, and that
+    /// did not come here in the same look nor since.
+    given: BTreeSet<u32>,
+    /// Those that were here once: they were seen.
+    came: BTreeSet<u32>,
+    /// How many times a row was missing here for that.
+    missing: usize,
+}
+
+impl Unseen {
+    fn has(&self, row: u32, told: &BTreeSet<u32>) -> bool {
+        self.nameless.contains(&row)
+            && !told.contains(&row)
+            && !self.read.contains(&row)
+            && (self.left.contains(&row) || self.failed.contains(&row))
+            && !self.given.contains(&row)
+            && !self.came.contains(&row)
+    }
+
+    fn is_read(&mut self, file: &File) {
+        self.read.extend(file.events.iter().map(|event| event.row));
+    }
 }
 
 /// How a look came to its end.
@@ -607,6 +641,7 @@ struct Simulation {
     /// What the copies for a mode that was seen are held to.
     bill: Bill,
     resets: Resets,
+    unseen: Unseen,
     /// The row that is stored, and whose position is not yet.
     unrecorded: Option<u32>,
     /// Which server wrote each row.
@@ -736,6 +771,7 @@ impl Simulation {
             alone_copies: 0,
             bill: Bill::default(),
             resets: Resets::default(),
+            unseen: Unseen::default(),
             unrecorded: None,
             written_by: vec![0],
             by_cause: [0; 4],
@@ -836,8 +872,12 @@ impl Simulation {
         let name = named.then_some((server.id, server.next));
         server.next += u64::from(named);
         server.log(name, row, length);
+        if !named {
+            self.unseen.nameless.insert(row);
+        }
         if self.is_seen[self.led_to] && !named {
             self.promised.insert(row);
+            self.resets.told.insert(row);
         }
         self.tell(|| format!("row {row} on {} as {name:?}", self.led_to));
     }
@@ -932,8 +972,6 @@ impl Simulation {
         }
         self.is_plain = false;
         self.resets.at[id] = Some(self.row);
-        let read = self.alone.as_ref().map(|alone| has_read_of(alone, id));
-        self.resets.at_alone[id] = read.map(|read| (self.row, read));
         let (base, number) = self.anew(id);
         let server = &mut self.servers[id];
         let own = server.named.iter().filter(|((of, _), _)| *of == id);
@@ -989,6 +1027,8 @@ impl Simulation {
     /// takes such too, all transactions. One with `ON` stops at the first
     /// without a name, and gets nothing after it until its mode is another.
     /// Measured on two MySQL 8.4: error 1782 there, and the named row after it did not come.
+    /// One that is out of the log by then is passed over: measured with `AUTO_POSITION`, where
+    /// the replica reports no error and has the named row after it.
     fn replicate(&mut self, to: usize) {
         let from = self.led_to;
         let same = self.servers[from].history == self.servers[to].history;
@@ -1042,10 +1082,17 @@ impl Simulation {
             .max(to.next);
     }
 
+    fn leads_to(&mut self, to: usize) {
+        if to != self.led_to {
+            self.unseen.left.extend(&self.unseen.nameless);
+        }
+        self.led_to = to;
+    }
+
     fn switch(&mut self) {
         let to = (self.led_to + 1 + self.rng.index(2)) % 3;
         self.replicate(to);
-        self.led_to = to;
+        self.leads_to(to);
         self.tell(|| format!("led to {to}"));
     }
 
@@ -1061,7 +1108,7 @@ impl Simulation {
         }
         for next in 1..turn {
             // What the last ones brought is with the first ones too.
-            self.led_to = (first + next) % 3;
+            self.leads_to((first + next) % 3);
             for other in 0..turn {
                 let other = (first + other) % 3;
                 if other != self.led_to {
@@ -1073,7 +1120,7 @@ impl Simulation {
         // comes by itself is another reason to copy.
         self.busy = Some(self.rng.chance(30));
         for next in 0..4 * turn {
-            self.led_to = (first + next) % 3;
+            self.leads_to((first + next) % 3);
             if next % 3 >= turn {
                 continue;
             }
@@ -1413,6 +1460,7 @@ impl Simulation {
         self.is_seen[id] = server.mode != ON;
         self.promised
             .extend(server.nameless.difference(&self.passed));
+        self.resets.told.extend(&server.nameless);
     }
 
     /// The mode is read at each opening, whatever else it is waited for.
@@ -1595,7 +1643,7 @@ impl Simulation {
     /// What is found from `from` on up to the file that the stream `begins` in,
     /// in the log as it is by now, and in which row.
     fn scans(&mut self, from: &LogPlace, begins: &str) -> (Scan, Option<u32>) {
-        let server = self.server();
+        let server = self.servers[self.led_to].clone();
         let there = server.files.iter().position(|file| {
             file.name() == from.file
                 && (file.begun, server.number()) == from.begun
@@ -1610,6 +1658,7 @@ impl Simulation {
             if !place::is_before(&file.name(), begins) {
                 return (Scan::Nothing, None);
             }
+            self.unseen.is_read(file);
             let mut events = file.events.iter();
             let from = if Some(index) == there {
                 from.position
@@ -1661,11 +1710,14 @@ impl Simulation {
                 return self.asks(why, false).map(|()| false);
             }
             self.opened = index - first + 1;
+            self.unseen.is_read(file);
             guard::passed(&self.metadata, DATABASE, Some(SERVERS[id])).expect("it passed");
             match way.take().map(|way| way.leads_to(&head)) {
                 None | Some(Follows::GoesOn) => {}
                 Some(Follows::Unseen(from)) => {
                     self.tell(|| format!("nobody knows what is after {from:?}"));
+                    let there = self.servers[id].nameless.clone();
+                    self.unseen.failed.extend(there);
                 }
                 Some(Follows::Nameless(_)) => {
                     let row = found.expect("it was found");
@@ -1856,12 +1908,21 @@ impl Simulation {
         self.is_plain &= !self.is_split;
         self.is_cloned |= self.is_split;
         let alone = (self.alone.clone(), self.is_alone_asked, self.alone_copies);
+        let stood = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
+        let is_all = stood.is_some() && self.unfinished().is_empty();
+        let same = is_all.then(|| self.as_this_one());
         self.goes_on_alone(&server);
         let was_alone_copying = self.is_alone_copying;
         let was_apart = self.is_apart;
         let was_asked = !self.is_answerable();
         let ended = self.look();
         self.ends(matches!(ended, Err(Ended::Crash)));
+        if let Some(mut same) = same.filter(|_| ended.is_ok()) {
+            let _ends = same.looks(&server, self.is_split, None);
+            self.unseen.given.extend(&same.rows);
+        }
+        self.unseen.given.retain(|row| !self.rows.contains(row));
+        self.unseen.came.extend(&self.rows);
         let stands = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
         if ended.is_err() && (stands.is_none() || self.copied.is_empty()) {
             // Cut at the same place. A copy that has recorded its place goes on from there.
@@ -1931,7 +1992,6 @@ impl Simulation {
     }
 
     fn goes_on_alone(&mut self, server: &Server) {
-        let is_behind = self.is_alone_behind();
         self.is_alone_copying = self.alone.is_none();
         let alone = self.alone.get_or_insert_with(|| {
             let mut alone = Before::default();
@@ -1944,18 +2004,6 @@ impl Simulation {
             self.is_alone_copying = ended == End::Copied;
         }
         self.alone_copies += usize::from(self.is_alone_copying);
-        if self.is_alone_copying {
-            self.resets.at_alone[self.led_to] = None;
-            let rows = server.visible();
-            let rows = rows.into_iter().filter(|row| {
-                let id = self.written_by[*row as usize];
-                let is_after = is_behind[id].is_some_and(|last| *row > last);
-                // Whether a look had to bring it is told by where this one stands now.
-                id != self.led_to && is_after && self.is_untold(*row)
-            });
-            let rows = rows.collect::<Vec<_>>();
-            self.resets.behind.extend(rows);
-        }
         if self.is_alone_asked {
             self.is_no_secret(self.led_to);
         }
@@ -1999,7 +2047,6 @@ impl Simulation {
     /// Somebody is asked about this server by either one.
     fn is_no_secret(&mut self, id: usize) {
         self.resets.at[id] = None;
-        self.resets.at_alone[id] = None;
         self.resets.unread[id].clear();
     }
 
@@ -2017,18 +2064,7 @@ impl Simulation {
     fn is_untold(&self, row: u32) -> bool {
         let is_nameless = self.server().nameless.contains(&row);
         let is_looked_for = self.stood_at == Some(self.led_to);
-        !(is_nameless && (is_looked_for || self.promised.contains(&row)))
-    }
-
-    /// Of which servers 0.1.9 by itself has read nothing since they were reset, by its own
-    /// position, and how many rows there were then. One table that it has copied since is
-    /// not the log.
-    fn is_alone_behind(&mut self) -> [Option<u32>; 3] {
-        for (id, at) in self.resets.at_alone.iter_mut().enumerate() {
-            let read = self.alone.as_ref().map(|alone| has_read_of(alone, id));
-            at.take_if(|(_, before)| read.as_ref() != Some(before));
-        }
-        std::array::from_fn(|id| self.resets.at_alone[id].as_ref().map(|(last, _)| *last))
+        !(is_nameless && (is_looked_for || self.resets.told.contains(&row)))
     }
 
     /// Another server that has it by its name was read to the end: it could have come
@@ -2056,12 +2092,11 @@ impl Simulation {
         more.retain(|row| !self.is_of_a_reset(*row));
         self.resets.missing[0] += left - more.len();
         left = more.len();
-        let behind = &self.resets.behind - &self.promised;
-        more.retain(|row| !behind.contains(row));
-        self.resets.missing[1] += left - more.len();
+        more.retain(|row| !self.unseen.has(*row, &self.resets.told));
+        self.unseen.missing += left - more.len();
         left = more.len();
         more.retain(|row| !self.resets.unread.iter().any(|unread| unread.contains(row)));
-        self.resets.missing[2] += left - more.len();
+        self.resets.missing[1] += left - more.len();
         if !more.is_empty() {
             self.fail(&format!("0.1.9 by itself has the rows {more:?}"));
         }
@@ -2088,17 +2123,22 @@ impl Simulation {
         }
     }
 
-    fn makes_them_alike(&mut self) {
+    /// 0.1.9 as it goes on with all that this one has.
+    fn as_this_one(&self) -> Before {
         let heads = self.metadata.source_mark(SourceMark::LogHeads, DATABASE);
         let heads = heads.expect("the heads").unwrap_or("{}".to_owned());
         let heads = serde_json::from_str::<serde_json::Value>(&heads).expect("the heads");
-        self.before = Before {
+        Before {
             applied: self.applied(),
             rows: self.rows.clone(),
             heads: serde_json::from_value(heads["heads"].clone()).unwrap_or_default(),
             proven: heads["proven"].as_bool().unwrap_or_default(),
             is_told_at_once: false,
-        };
+        }
+    }
+
+    fn makes_them_alike(&mut self) {
+        self.before = self.as_this_one();
         self.is_apart = false;
     }
 
@@ -2251,10 +2291,14 @@ fn number(name: &str, default: u64) -> u64 {
     given.and_then(|raw| raw.parse().ok()).unwrap_or(default)
 }
 
+/// In how many sequences of one run 0.1.9 can have a row that nobody saw. Two of those
+/// that were red once are such.
+const UNSEEN_AT_MOST: usize = 4;
+
 /// Each was red once, the first nine by what the simulation itself demanded, and the
 /// last two where a debt was planted to be paid at the first file of a stream, and where
 /// a list of files that is not shown was taken for an answer.
-const WERE_RED: [u64; 33] = [
+const WERE_RED: [u64; 45] = [
     40_522_032,
     40_713_616,
     70_509_770,
@@ -2295,17 +2339,61 @@ const WERE_RED: [u64; 33] = [
     2_802_459,
     // A payment that is recorded for the wrong server.
     1_817,
+    3_500_006,
+    // What nobody saw: a look that could not be made, and two switches.
+    9_003_502,
+    6_000_862,
+    9_003_791,
+    // A server that lacks what this one had copied from another.
+    1_001_857,
+    // A row that is stored, and not its position.
+    2_102_740,
+    4_200_171,
+    9_010_708,
+    // A question before a copy for a file that is gone, and for one of the same date.
+    2_801_842,
+    3_500_349,
+    // A debt that is forgotten after a reset that nobody noticed.
+    2_102_375,
+    2_956,
 ];
-
-/// What 0.1.9 counts as read of what the server has numbered.
-fn has_read_of(alone: &Before, id: usize) -> String {
-    alone.applied.numbered_by(SERVERS[id], true).to_string()
-}
 
 fn add(sum: &mut [usize], one: &[usize]) {
     for (sum, one) in sum.iter_mut().zip(one) {
         *sum += one;
     }
+}
+
+/// No sequence has a row that 0.1.9 got and whose file a look had read, so each of the
+/// facts is taken away by itself.
+#[test]
+fn a_row_is_unseen_by_all_of_the_facts_and_no_fewer() {
+    const ROW: u32 = 7;
+    let row = || BTreeSet::from([ROW]);
+    let unseen = || Unseen {
+        nameless: row(),
+        left: row(),
+        ..Unseen::default()
+    };
+    let nothing = BTreeSet::new();
+    assert!(unseen().has(ROW, &nothing), "written, and then a switch");
+    let failed = Unseen {
+        left: BTreeSet::new(),
+        failed: row(),
+        ..unseen()
+    };
+    assert!(failed.has(ROW, &nothing), "a look that failed");
+    assert!(!unseen().has(ROW, &row()), "a sight told of it");
+    let without = |change: fn(&mut Unseen)| {
+        let mut unseen = unseen();
+        change(&mut unseen);
+        unseen.has(ROW, &BTreeSet::new())
+    };
+    assert!(!without(|row| row.nameless.clear()), "it has a GTID");
+    assert!(!without(|row| row.left.clear()), "no switch, no failure");
+    assert!(!without(|row| row.read.extend([ROW])), "its file was read");
+    assert!(!without(|row| row.given.extend([ROW])), "0.1.9 gets it");
+    assert!(!without(|row| row.came.extend([ROW])), "it was here");
 }
 
 #[test]
@@ -2318,37 +2406,39 @@ fn nothing_is_worse_than_in_0_1_9() {
         let compared = simulation.by_cause.iter().sum::<usize>();
         println!(
             "{copies} copies, {compared} of them against {alone} of 0.1.9 by itself, and {kept} \
-             rows it has kept; for a sight {:?}, of a reset {:?}",
-            simulation.bill.copies, simulation.resets.missing
+             rows it has kept; for a sight {:?}, of a reset {:?}, unseen {}",
+            simulation.bill.copies, simulation.resets.missing, simulation.unseen.missing
         );
         return;
     }
-    for seed in WERE_RED {
-        Simulation::new(seed, false).run(90);
-    }
     let base = number("PINTAIL_PLACE_SIM_SEED_BASE", 1);
+    let seeds = base..base + number("PINTAIL_PLACE_SIM_SEEDS", 60);
     let mut by_sight = [0; SIGHTS.len() + 1];
-    let mut of_a_reset = [0; 3];
+    let mut of_a_reset = [0; 2];
     let mut sum = [0; 6];
-    for seed in base..base + number("PINTAIL_PLACE_SIM_SEEDS", 60) {
+    let mut unseen = Vec::new();
+    let once_red = WERE_RED.into_iter().map(|seed| (seed, 90));
+    for (seed, steps) in once_red.chain(seeds.map(|seed| (seed, steps))) {
         let mut simulation = Simulation::new(seed, false);
         add(&mut sum, &simulation.run(steps));
         add(&mut by_sight, &simulation.bill.copies);
         add(&mut of_a_reset, &simulation.resets.missing);
-        if simulation.resets.missing[1] > 0 {
-            println!("0.1.9 has rows as it is not past a reset: seed {seed}");
+        if simulation.unseen.missing > 0 {
+            println!("0.1.9 has rows that nobody saw: seed {seed}");
+            unseen.push(seed);
         }
     }
+    assert!(
+        unseen.len() <= UNSEEN_AT_MOST,
+        "each of them has to be read, whether a copy that is owed was left out: {unseen:?}"
+    );
     let [copies, more, questions, needless, alone, kept] = sum;
     let last = ["the rows came from another server"];
     for (copies, sight) in by_sight.iter().zip(SIGHTS.iter().chain(&last)) {
         println!("{copies} copies for a mode that was seen: {sight}");
     }
-    let [after, behind, unread] = of_a_reset;
-    println!(
-        "{after} rows after a reset that neither noticed, {behind} that 0.1.9 has as it is not past \
-         one, {unread} that it took away unread"
-    );
+    let [after, unread] = of_a_reset;
+    println!("{after} rows after a reset that neither noticed, {unread} that it took away unread");
     println!(
         "{copies} copies, {more} of them where 0.1.9 makes none, and {alone} of 0.1.9 by itself, \
          {questions} questions, {needless} of them needless, {kept} times a row that only some \
