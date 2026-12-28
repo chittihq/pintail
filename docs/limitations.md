@@ -1054,6 +1054,10 @@ stays readable as a list of things to fix.
   transactions without a GTID, and no question before a copy: they could take the
   connection that the stream itself needs at a new log file. The limit is read on the
   connection of the stream. What other programs hold on the same account is not counted.
+  With a limit of 2 a mirror stops at a new log file if another failure was on record
+  just then, and stays so until the limit is raised, as in release 0.1.9. Behind a proxy
+  that does not close the other side, the streams that were closed use up a limit of 2 to
+  4 as well, as in release 0.1.9: give the account 8 or more.
 - Behind a proxy that leads the second connection to another server than the stream,
   with the same `server_id`, a transaction without a GTID in the log of that one costs
   a copy of the source. The rows are right.
