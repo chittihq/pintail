@@ -37,15 +37,10 @@ export class FaultProxy {
   /** To any of them, instead of by turns. */
   random = false
   private turn = 0
-  /** How often a connection went to another of them than the one before it. */
-  changes = 0
-  private last?: string
   private server = createServer(client => {
     if (this.blocked) { client.destroy(); return }
     const next = this.random ? Math.floor(Math.random() * this.among.length) : (this.turn + Math.floor(this.turn++ / 6)) % this.among.length
     const { host, port } = this.among.length ? this.among[next] : { host: this.host, port: this.port }
-    if (this.last !== undefined && this.last !== `${host}:${port}`) this.changes++
-    this.last = `${host}:${port}`
     const upstream = createConnection({ host, port })
     this.sockets.add(client); this.sockets.add(upstream)
     let paced = false

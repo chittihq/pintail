@@ -56,6 +56,12 @@ async function copies(subject: Subject) {
   }
 }
 
+/** Until the mirror has looked ten times more: a copy that is made again and again shows by then. */
+async function tenMoreCycles(ctx: Context) {
+  const cycles = () => ctx.logLines(/pintail cdc start db=/).length, seen = cycles()
+  await until('ten more cycles', async () => cycles() >= seen + 10, 120_000)
+}
+
 /** A primary and its replica, both of the scenario's own, and a mirror that is level with the primary. */
 async function pair(ctx: Context, body: (subject: Subject, primary: Source, replica: Source) => Promise<void>) {
   const primary = new Source(), replica = new Source(false, ['--server-id=954'])
@@ -376,6 +382,7 @@ const waitsForMode = (ctx: Context, mode: 'ON_PERMISSIVE' | 'OFF_PERMISSIVE' | '
   const wrong: string[] = [], faults: string[] = [], taken: string[][] = []
   for (const nameless of [false, true]) {
     const copied = await copies(subject)
+    const full = () => ctx.logLines(/cdc\.resnapshot db=/), before = full().length
     await throughModes(source, ...to)
     await until('it waits', async () => Boolean((await subject.status()).replication.waiting_for_source), 30_000)
     if (nameless) await statement(source, `SET gtid_next='${mode === 'ON_PERMISSIVE' ? 'ANONYMOUS' : 'AUTOMATIC'}'; INSERT INTO ${subject.schema}.a_side VALUES(20000,1,'nameless'); SET gtid_next='AUTOMATIC'`)
@@ -384,15 +391,15 @@ const waitsForMode = (ctx: Context, mode: 'ON_PERMISSIVE' | 'OFF_PERMISSIVE' | '
     if (!stood.message.includes(`gtid_mode = ${mode}.`) || !/gtid_mode is ON/.test(stood.message) || !/polling/.test(stood.message)) faults.push(`says: ${stood.message}`)
     const { waiting_for_source: wait } = (await subject.status()).replication
     if (wait?.needs_confirmation || wait?.confirm) faults.push('asks for a confirmation')
-    if (nameless) { await ctx.restart(); faults.push(...(await standsStill(subject, 5)).faults) }
-    const early = await copied()
+    // The log starts over with the process.
+    const early = full().slice(before)
+    if (nameless) { await ctx.restart(); faults.push(...(await standsStill(subject, 5)).faults); early.push(...full()) }
     if (early.length) faults.push(`copied while it waited: ${early.join(', ')}`)
     await throughModes(source, ...back)
     wrong.push(...await exact(subject, `named-again-${nameless}`, 90_000))
     await subject.sql(round(nameless ? 3 : 2))
     wrong.push(...await exact(subject, `written-after-${nameless}`))
-    const cycles = () => ctx.logLines(/pintail cdc start db=/).length, seen = cycles()
-    await until('ten more cycles', async () => cycles() >= seen + 10, 120_000)
+    await tenMoreCycles(ctx)
     wrong.push(...await exact(subject, `ten-cycles-after-${nameless}`))
     taken.push(await copied())
   }
@@ -423,6 +430,9 @@ async function addedInMode(ctx: Context) {
       const wrong = await exact(subject, 'named-again', 90_000)
       await subject.sql(plain(2))
       wrong.push(...await exact(subject, 'written-after'))
+      await tenMoreCycles(ctx)
+      const taken = ctx.logLines(/cdc\.resnapshot db=/)
+      ctx.check('server:an-added-database-is-copied-once-more', taken.length === 1 && /did not have gtid_mode = ON/.test(taken[0]), taken.join(', '))
       ctx.check('server:an-added-database-goes-on', !wrong.length, wrong.join(' || '))
       await subject.prove()
     })
@@ -439,6 +449,7 @@ const modeThenFailover = (ctx: Context) => pair(ctx, async (subject, primary, re
   await subject.follow(replica)
   await subject.sql(round(2))
   const wrong = await exact(subject, 'on-the-other-server', 90_000)
+  await tenMoreCycles(ctx)
   const taken = await copied()
   ctx.check('server:a-switch-after-another-mode-copies', taken.length === 1 && /did not have gtid_mode = ON/.test(taken[0]), taken.join(', '))
   ctx.check('server:a-switch-after-another-mode-loses-nothing', !wrong.length, wrong.join(' || '))
@@ -484,8 +495,8 @@ const namelessAfterASwitch = (ctx: Context) => pair(ctx, async (subject, primary
  * for as long as an operator likes. The mirror waits where that one answers, and copies nothing. Where
  * the other one does, it goes on after one copy: the first can have written something without a GTID since
  * it was asked last. While the same one answers, nothing more is copied. Where each connection goes to
- * another one, no more is copied than the server changed. Release 0.1.9 copied 185 times here in
- * one run, and this one 32 to 42 times in four.
+ * another one there is no saying how often the server changed for the mirror: the rows alone are
+ * compared there. Release 0.1.9 copied 185 times here in one run, and this one 32 to 42 times in four.
  */
 const modeInTurn = (ctx: Context) => pair(ctx, async (subject, primary, replica) => {
   await level(primary, replica)
@@ -494,18 +505,18 @@ const modeInTurn = (ctx: Context) => pair(ctx, async (subject, primary, replica)
   await statement(primary, `SET GLOBAL gtid_purged='+${setUp}'`)
   const wrong = await exact(subject, 'landed')
   const full = () => subject.ctx.logLines(/cdc\.resnapshot db=/).length
-  const tooMany: string[] = []
-  const costs = async (what: string, most: () => number, body: () => Promise<void>) => {
+  const others: string[] = []
+  const costs = async (what: string, copies: number, body: () => Promise<void>) => {
     const before = full()
     await body()
-    if (full() - before > most()) tooMany.push(`${what}: ${full() - before} copies, and ${most()} at most`)
+    if (full() - before !== copies) others.push(`${what}: ${full() - before} copies, and not ${copies}`)
   }
   await throughModes(primary, 'ON_PERMISSIVE')
   let row = 30_000
   // By turns: first the one that is not ON, then the other, each of them twice.
   for (let n = 0; n < 8; n++) {
     const isDown = n % 2 === 0
-    for (const again of [false, true]) await costs(`turn ${n}${again ? ', once more' : ''}`, () => isDown || again ? 0 : 1, async () => {
+    for (const again of [false, true]) await costs(`turn ${n}${again ? ', once more' : ''}`, isDown || again ? 0 : 1, async () => {
       subject.proxy.among = [isDown ? primary : replica]
       subject.proxy.cut(); subject.proxy.restore()
       await subject.sql(`INSERT INTO a_side VALUES(${row++},${n},'in-turn')`)
@@ -514,32 +525,29 @@ const modeInTurn = (ctx: Context) => pair(ctx, async (subject, primary, replica)
     })
   }
   // Any of them for each connection.
-  const changed = subject.proxy.changes
-  await costs('any for each connection', () => subject.proxy.changes - changed, async () => {
-    subject.proxy.among = [primary, replica]
-    for (let n = 0; n < 8; n++) {
-      subject.proxy.cut(); subject.proxy.restore()
-      await subject.sql(`INSERT INTO a_side VALUES(${row++},${n},'in-turn')`)
-      await Bun.sleep(5_000)
-    }
-  })
+  subject.proxy.among = [primary, replica]
+  for (let n = 0; n < 8; n++) {
+    subject.proxy.cut(); subject.proxy.restore()
+    await subject.sql(`INSERT INTO a_side VALUES(${row++},${n},'in-turn')`)
+    await Bun.sleep(5_000)
+  }
   // The one that is ON answers last, and what is owed for the other one is copied there.
   subject.proxy.among = [replica]
   subject.proxy.cut(); subject.proxy.restore()
   await level(primary, replica)
   wrong.push(...await exact(subject, 'the-other-one-last', 90_000))
-  await Bun.sleep(5_000)
+  await tenMoreCycles(ctx)
   const early = full()
   subject.proxy.among = [primary, replica]
   await throughModes(primary, 'ON')
   await subject.sql("INSERT INTO a_side VALUES(30100,1,'both-on')")
   await level(primary, replica)
   wrong.push(...await exact(subject, 'both-on', 90_000))
-  await Bun.sleep(20_000)
+  await tenMoreCycles(ctx)
   ctx.check('server:servers-in-turn-lose-nothing', !wrong.length, wrong.join(' || '))
-  ctx.check('server:a-mode-on-its-way-beside-another-costs-one-copy-for-each-change', !tooMany.length, tooMany.join(', '))
-  ctx.check('server:and-one-when-it-is-back', full() <= early + 1, `${full() - early} copies`)
-  console.log(`in turn: ${full()} full copies, ${subject.proxy.changes} changes of the server`)
+  ctx.check('server:a-mode-on-its-way-beside-another-costs-one-copy-for-each-change', !others.length, others.join(', '))
+  ctx.check('server:and-one-when-it-is-back', full() === early + 1, `${full() - early} copies`)
+  console.log(`in turn: ${full()} full copies`)
   await subject.prove()
 })
 
@@ -560,6 +568,7 @@ const waitEndsBadly = (ctx: Context, how: 'cut' | 'mode') => alone(ctx, async (s
   const wrong = await exact(subject, 'named-again', 90_000)
   await subject.sql(round(2))
   wrong.push(...await exact(subject, 'written-after'))
+  await tenMoreCycles(ctx)
   const taken = await copied()
   ctx.check('server:a-stream-that-fails-costs-no-second-copy', taken.length === 1 && /did not have gtid_mode = ON/.test(taken[0]), taken.join(', '))
   ctx.check('server:the-wait-ends-by-itself', !wrong.length, wrong.join(' || '))
