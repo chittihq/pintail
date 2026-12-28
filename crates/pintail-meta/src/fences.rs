@@ -1065,10 +1065,9 @@ impl MetaStore {
                     known.settled_by.clear();
                     continue;
                 } else {
-                    // The rows are the other one's now.
-                    known
-                        .settled_by
-                        .retain(|by| *by != copied && (in_turn || *by != known.server));
+                    // The rows are the other one's now, and nobody else's. Only servers
+                    // that are copied for this in turn would be copied in a circle so.
+                    known.settled_by.retain(|by| in_turn && *by != copied);
                 }
                 known.settled_by.push(copied);
             }
@@ -1448,6 +1447,27 @@ mod tests {
             "{:?}",
             mirror.owed()
         );
+    }
+
+    /// What one server wrote so has come to a third one, and not to the second. Both were
+    /// copied from for it. Then everything is copied from the second one for another
+    /// reason: the row is not here any more, and the third one is copied from again.
+    #[test]
+    fn a_copy_for_another_reason_ends_what_a_third_server_has_settled() {
+        let mirror = Mirror::new();
+        let counts = |server: &str| {
+            let owed = mirror.metadata.servers_owed_for("db").expect("read");
+            owed.iter().any(|owed| owed.counts_at(server))
+        };
+        mirror.metadata.owe_for_server("db", "a").expect("owed");
+        mirror.copies("b");
+        mirror.copies("c");
+        assert!(!counts("b") && !counts("c"), "{:?}", mirror.owed());
+        mirror.copies("b");
+        assert!(!counts("b") && counts("c"), "{:?}", mirror.owed());
+        // That one is for what is owed, and the two do not end each other's.
+        mirror.copies("c");
+        assert!(!counts("b") && !counts("c"), "{:?}", mirror.owed());
     }
 
     /// Each time that a server is seen so it is owed for again, at any that answers, and
