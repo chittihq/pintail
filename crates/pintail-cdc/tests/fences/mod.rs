@@ -7313,3 +7313,38 @@ async fn no_stream_is_open_while_everything_is_copied() {
     mirror.assert_exact("line");
     assert_eq!(streams.lock().expect("no panic").while_copying, Some(0));
 }
+
+/// The source refuses to open a file that it does not have. Nothing is sent, and there
+/// is nothing to be ended.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the configured Docker host and mysql:8.4 image"]
+async fn a_look_that_is_refused_ends_nothing() {
+    let mirror = Mirror::of("CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.write(1..4);
+    mirror.cycle().await;
+    mirror.cycle().await;
+    let stands = file_number(&mirror) + 1;
+    mirror.source(&format!(
+        "FLUSH BINARY LOGS; PURGE BINARY LOGS TO 'mysql-bin.{stands:06}'; \
+         SET GLOBAL log_output = 'TABLE'; SET GLOBAL general_log = ON;"
+    ));
+    let path = &mirror.metadata_path;
+    let admitted =
+        pintail_cdc::admit(&mirror.pool, path, DATABASE_ID, "app", None, (1, true)).await;
+    assert!(matches!(admitted, Ok(pintail_cdc::Admission::Passes(_))));
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let count = |of: &str| {
+        mirror
+            .source(&format!(
+                "SELECT COUNT(*) FROM mysql.general_log WHERE user_host LIKE 'pintail%' AND {of};"
+            ))
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(count("command_type LIKE 'Binlog Dump%'"), "1", "the look");
+    assert_eq!(
+        count("argument LIKE '%PROCESSLIST%'"),
+        "0",
+        "what would end it"
+    );
+}

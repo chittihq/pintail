@@ -927,7 +927,15 @@ pub(crate) async fn open_log_of(
         // Up to the first event at the place: where that is in the middle of
         // one, the server finds out only when it reads it.
         while let Some(event) = stream.next().await {
-            let event = event?;
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => {
+                    if matches!(&error, MysqlError::Server(said) if said.code == 1236) {
+                        sender.has_ended();
+                    }
+                    return Err(error);
+                }
+            };
             match event.header().event_type_raw() {
                 // The one that opens a stream is made up by the server that
                 // sends the log. Any after that leads to the next file, and
