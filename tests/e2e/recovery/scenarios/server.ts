@@ -512,7 +512,7 @@ const modeInTurn = (ctx: Context) => pair(ctx, async (subject, primary, replica)
   await subject.prove()
 })
 
-/** The wait is over, and the stream fails before it begins: that says nothing of what was written, and is tried again. */
+/** The wait is over, and the stream fails before it begins. The one copy for the other mode is made all the same, and no second one. */
 const waitEndsBadly = (ctx: Context, how: 'cut' | 'mode') => alone(ctx, async (subject, source) => {
   const copied = await copies(subject)
   const waits = async () => Boolean((await subject.status()).replication.waiting_for_source)
@@ -530,7 +530,7 @@ const waitEndsBadly = (ctx: Context, how: 'cut' | 'mode') => alone(ctx, async (s
   await subject.sql(round(2))
   wrong.push(...await exact(subject, 'written-after'))
   const taken = await copied()
-  ctx.check('server:a-stream-that-fails-is-no-proof', !taken.length, taken.join(', '))
+  ctx.check('server:a-stream-that-fails-costs-no-second-copy', taken.length === 1 && /did not have gtid_mode = ON/.test(taken[0]), taken.join(', '))
   ctx.check('server:the-wait-ends-by-itself', !wrong.length, wrong.join(' || '))
   await subject.prove()
 })
@@ -2142,14 +2142,14 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-failover-after-deletes', area: 'operator', long: true, promise, run: afterDeletes },
   ...(['own-file', 'own-file-then-named', 'same-file', 'through-off', 'then-started-over', 'while-running', 'long-while-running'] as const).map(how => (
     { slug: `server-nameless-${how}`, area: 'operator' as const, long: how !== 'own-file', promise, run: (ctx: Context) => nameless(ctx, how) })),
-  { slug: 'server-mode-on-permissive', area: 'operator', long: true, promise, run: ctx => waitsForMode(ctx, 'ON_PERMISSIVE') },
+  { slug: 'server-mode-on-permissive', area: 'operator', promise, run: ctx => waitsForMode(ctx, 'ON_PERMISSIVE') },
   { slug: 'server-mode-off-permissive', area: 'operator', promise, run: ctx => waitsForMode(ctx, 'OFF_PERMISSIVE') },
-  { slug: 'server-mode-off', area: 'operator', long: true, promise, run: ctx => waitsForMode(ctx, 'OFF') },
+  { slug: 'server-mode-off', area: 'operator', promise, run: ctx => waitsForMode(ctx, 'OFF') },
   { slug: 'server-mode-added-meanwhile', area: 'operator', promise, run: addedInMode },
-  { slug: 'server-mode-then-failover', area: 'operator', long: true, promise, run: modeThenFailover },
-  { slug: 'server-mode-back-then-cut', area: 'operator', long: true, promise, run: ctx => waitEndsBadly(ctx, 'cut') },
-  { slug: 'server-mode-back-and-down', area: 'operator', long: true, promise, run: ctx => waitEndsBadly(ctx, 'mode') },
-  { slug: 'server-mode-in-turn', area: 'operator', long: true, promise, run: modeInTurn },
+  { slug: 'server-mode-then-failover', area: 'operator', promise, run: modeThenFailover },
+  { slug: 'server-mode-back-then-cut', area: 'operator', promise, run: ctx => waitEndsBadly(ctx, 'cut') },
+  { slug: 'server-mode-back-and-down', area: 'operator', promise, run: ctx => waitEndsBadly(ctx, 'mode') },
+  { slug: 'server-mode-in-turn', area: 'operator', promise, run: modeInTurn },
   { slug: 'renumbered-binlogs-quiet-table', area: 'operator', long: true, promise: 'crates/pintail-cdc/src/fence.rs: a fence goes once the checkpoint has passed it', run: quietAcrossAFailover },
   { slug: 'server-nameless-after-a-switch', area: 'operator', long: true, promise, run: namelessAfterASwitch },
   { slug: 'server-at-rest-followed', area: 'operator', promise, run: ctx => atRest(ctx, 'followed') },
