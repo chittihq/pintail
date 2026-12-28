@@ -45,6 +45,14 @@ stays readable as a list of things to fix.
   clients that each joined four tables of 1.5 million rows of about 200 bytes,
   a server with 4 GB and the default limits ran out of memory in 6 of 8 runs.
   With 16 it did not, and refused some of the statements.
+- One join can end a server with 4 GB, whatever the memory limit is, where a
+  row with a long text matches thousands of rows and that text is selected or
+  is the argument of `MIN`, `MAX` or `ANY_VALUE`: each match takes a copy of the
+  text before the limit is asked. A row with 1 MB of text and 4,096 matches took
+  about 4 GB.
+- `SELECT DISTINCT` over long texts can take well over the memory limit before
+  it is refused. Many such statements at once can use up the memory of the
+  server: 32 at a time ended one with 4 GB.
 - The text `EXECUTE` makes of a prepared statement and its variables is held
   more than once while the statement runs, and only making it counts against
   the memory limits. Several connections that execute with variables of tens
