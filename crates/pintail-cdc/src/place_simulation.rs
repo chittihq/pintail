@@ -34,7 +34,6 @@ use crate::{
     gtid::MysqlGtidSet,
     guard::{self, Known, Opened, Tells},
     lineage::{self, LogHead},
-    pay_what_is_owed,
     place::{self, Follows, Scan, Stand, Way},
 };
 
@@ -376,8 +375,17 @@ impl Before {
         is_split: bool,
         cut: Option<(usize, &MysqlGtidSet)>,
     ) -> End {
-        if server.mode != ON || !self.applied.minus(&server.committed()).is_empty() {
+        if !self.applied.minus(&server.committed()).is_empty() {
             return End::Waits;
+        }
+        // The server refuses the stream, and that costs a copy at each look: seen on
+        // 0.1.9 itself against MySQL 8.4, in four cycles of four with ON_PERMISSIVE and
+        // with OFF_PERMISSIVE, each of which copied everything and ended in an error.
+        if server.mode != ON {
+            if cut.is_none() {
+                self.copies(server);
+            }
+            return End::Copied;
         }
         if !set(&server.purged).minus(&self.applied).is_empty() {
             if cut.is_none() {
@@ -473,6 +481,17 @@ struct Simulation {
     /// The mirror of 0.1.9, and whether it is to be made like this one, which was
     /// copied since.
     before: Before,
+    /// The same by itself: it is never made like this one, but copied where an operator
+    /// has everything copied. `None` before its first copy.
+    alone: Option<Before>,
+    is_alone_asked: bool,
+    /// It copies in this look: at the same moment where this one does so too.
+    is_alone_copying: bool,
+    alone_copies: usize,
+    /// What the server had not of all rows there were when everything was copied from it.
+    lacked: BTreeSet<u32>,
+    /// How many of them 0.1.9 has kept by itself: see `docs/limitations.md`.
+    kept_alone: usize,
     is_apart: bool,
     /// Why this look has copied, and whether it asked, and that before a copy.
     copied: Vec<Why>,
@@ -499,6 +518,8 @@ struct Simulation {
     seen: [u32; 3],
     whole: [u32; 3],
     repaired: u32,
+    /// And when a copy of everything was begun last.
+    begun: u32,
     /// What the server had written without a name when it was seen, or while it was.
     promised: BTreeSet<u32>,
     /// What it had when the mirror had caught up last, and stood behind that.
@@ -575,6 +596,12 @@ impl Simulation {
             histories: 0,
             taken: 0,
             before: Before::default(),
+            alone: None,
+            is_alone_asked: false,
+            is_alone_copying: false,
+            alone_copies: 0,
+            lacked: BTreeSet::new(),
+            kept_alone: 0,
             is_apart: true,
             copied: Vec::new(),
             asked: None,
@@ -590,6 +617,7 @@ impl Simulation {
             seen: [0; 3],
             whole: [0; 3],
             repaired: 0,
+            begun: 0,
             promised: BTreeSet::new(),
             passed: BTreeSet::new(),
             is_seen: [false; 3],
@@ -906,8 +934,17 @@ impl Simulation {
 
     /// The marks an earlier release does not know are not there after it.
     fn as_an_earlier_release_leaves_it(&mut self) {
+        // All that is owed is owed again then.
+        let owed = self.metadata.servers_owed_for(DATABASE).expect("read");
         for mark in [SourceMark::Place, SourceMark::UnnamedOn] {
             self.mark(mark, None);
+        }
+        // Which costs one copy.
+        self.now += u32::from(!owed.is_empty());
+        self.begun = self.now;
+        for known in owed {
+            let again = self.metadata.owe_for_server(DATABASE, &known.server);
+            again.expect("a debt");
         }
         self.is_plain = false;
         self.tell(|| "the place was not recorded".to_owned());
@@ -1054,7 +1091,7 @@ impl Simulation {
         let id = self.led_to;
         if why == Why::Seen {
             let since = self.whole[id];
-            let mut news = self.seen.iter().chain(&self.whole).chain([&self.repaired]);
+            let mut news = self.seen.iter().chain(&self.whole).chain([&self.begun]);
             if news.all(|new| *new <= since) || self.seen == [0; 3] {
                 self.fail("a copy for a server that was not seen since the last one");
             }
@@ -1067,7 +1104,7 @@ impl Simulation {
         self.taken = self.server().history;
         self.is_cloned = self.is_split;
         self.now += 1;
-        self.repaired = self.now;
+        (self.repaired, self.begun) = (self.now, self.now);
         if let Why::Nameless(row) = why {
             self.refused.insert((id, row));
         }
@@ -1093,6 +1130,7 @@ impl Simulation {
                 self.write(true);
             }
         }
+        self.goes_on_alone_meanwhile();
         let server = self.server();
         let (file, position) = (server.last().clone(), server.last().end());
         let (executed, visible) = (server.committed(), server.visible());
@@ -1139,6 +1177,12 @@ impl Simulation {
         self.copies += 1;
         self.now += 1;
         self.whole[id] = self.now;
+        self.lacked = (1..=self.row)
+            .filter(|row| !visible.contains(row))
+            .collect();
+        if !deferred {
+            self.is_level();
+        }
         if unnamed {
             self.sees(id);
         }
@@ -1190,6 +1234,11 @@ impl Simulation {
         let rows = &mut self.before.rows;
         rows.retain(|row| table_of(*row) != table);
         rows.extend(visible.iter().filter(|row| table_of(**row) == table));
+        if let Some(alone) = &mut self.alone {
+            alone.rows.retain(|row| table_of(*row) != table);
+            let copied = visible.iter().filter(|row| table_of(**row) == table);
+            alone.rows.extend(copied);
+        }
         self.tick()
     }
 
@@ -1265,6 +1314,8 @@ impl Simulation {
                 return Ok(false);
             }
             // A forced snapshot that names it.
+            (self.alone, self.is_alone_asked) = (None, false);
+            self.goes_on_alone(&self.server().clone());
             self.copies_everything(Why::Rest)?;
             return self.look();
         }
@@ -1311,7 +1362,9 @@ impl Simulation {
         let stand = Stand::of(&self.metadata, DATABASE, SERVERS[id], &position.file)
             .expect("where it stands");
         if !set(&self.server().purged).minus(&applied).is_empty() {
-            return self.recovers(Why::Needed);
+            // It was purged while this one waited for the mode, and 0.1.9 has copied it.
+            let is_owed = stand.owed().is_some();
+            return self.recovers(if is_owed { Why::Seen } else { Why::Needed });
         }
         // The model's part of the dump: the newest file before which it had
         // nothing that is not here.
@@ -1330,25 +1383,22 @@ impl Simulation {
         let mut way = Way {
             from: stand.from(),
             found: Scan::Unknown,
-            owes: stand.owes(),
-            owed_elsewhere: stand.owed_elsewhere(),
+            owed: stand.owed(),
         };
         // Whether there is a second connection to be had, and time.
         let room = self.is_steady || self.rng.chance(80);
         let begins = files[first].name();
-        if let Some(from) = way.from.clone().filter(|_| room)
+        if let Some(from) = way.from.clone().filter(|_| room && way.owed.is_none())
             && place::is_before(&from.file, &begins)
         {
             (way.found, row) = self.scans(&from, &begins);
             self.found = row;
         }
-        let mut until = way.owes.then(|| files.last().expect("a file").name());
-        until.take_if(|_| !as_it_was.rights && !room);
         // The stream sends the log it has opened.
         if changes {
             self.later = Some(std::mem::replace(&mut self.servers[id], as_it_was));
         }
-        let ended = self.read(&mut position, (first, way, row), &mut until);
+        let ended = self.read(&mut position, (first, way, row));
         self.is_later();
         // What it wrote since is for the next look.
         ended.map(|ended| ended && !self.has_changed)
@@ -1416,7 +1466,6 @@ impl Simulation {
         &mut self,
         position: &mut StreamPosition,
         (first, way, found): (usize, Way, Option<u32>),
-        until: &mut Option<String>,
     ) -> Result<bool, Ended> {
         let id = self.led_to;
         let at_first = self.applied();
@@ -1461,7 +1510,6 @@ impl Simulation {
             }
             let before = durable.place.clone().filter(|_| begins);
             position.opened(head, before.as_ref(), begins);
-            pay_what_is_owed(&self.metadata, DATABASE, position, until).expect("paid");
             self.or_rest(position, &mut durable)?;
             for event in &file.events {
                 let Some((server, number)) = event.name else {
@@ -1631,10 +1679,21 @@ impl Simulation {
         self.is_split = !self.is_steady && self.rng.chance(4);
         self.is_plain &= !self.is_split;
         self.is_cloned |= self.is_split;
+        let alone = (self.alone.clone(), self.is_alone_asked, self.alone_copies);
+        self.goes_on_alone(&server);
         let was_apart = self.is_apart;
         let was_asked = !self.is_answerable();
         let ended = self.look();
         self.ends(matches!(ended, Err(Ended::Crash)));
+        let stands = self.metadata.snapshot_checkpoint(DATABASE).expect("read");
+        if ended.is_err() && (stands.is_none() || self.copied.is_empty()) {
+            // Cut at the same place. A copy that has recorded its place goes on from there.
+            (self.alone, self.is_alone_asked, self.alone_copies) = alone;
+            let applied = stands.map(|_| self.applied()).unwrap_or_default();
+            if let Some(alone) = &mut self.alone {
+                let _ends = alone.looks(&server, self.is_split, Some((self.opened, &applied)));
+            }
+        }
         let by_the_first_file = self.asked == Some(false) && self.opened == 0;
         let is_all = self.copied.is_empty() && self.repaired == repaired;
         if by_the_first_file && is_all && self.kept() != kept {
@@ -1668,9 +1727,52 @@ impl Simulation {
                 self.fail("a look has found a row, and it is not here");
             }
             self.has_what_was_seen();
+            if self.unfinished().is_empty() {
+                self.lacks_nothing_that_is_there_alone();
+            }
             self.tell(|| "caught up".to_owned());
         }
         matches!(ended, Ok(true))
+    }
+
+    fn goes_on_alone(&mut self, server: &Server) {
+        self.is_alone_copying = self.alone.is_none();
+        let alone = self.alone.get_or_insert_with(|| {
+            let mut alone = Before::default();
+            alone.copies(server);
+            alone
+        });
+        if !self.is_alone_copying && !self.is_alone_asked {
+            let ended = alone.looks(server, self.is_split, None);
+            self.is_alone_asked = ended == End::Asked;
+            self.is_alone_copying = ended == End::Copied;
+        }
+        self.alone_copies += usize::from(self.is_alone_copying);
+    }
+
+    /// What was written since the look began is there for the other one as well.
+    fn goes_on_alone_meanwhile(&mut self) {
+        let now = self.servers[self.led_to].clone();
+        if std::mem::take(&mut self.is_alone_copying) {
+            self.alone.get_or_insert_default().copies(&now);
+        } else if self.alone.is_some() {
+            self.goes_on_alone(&now);
+        }
+    }
+
+    /// 0.1.9 has no row by itself that is not here, but one that a server lacked from
+    /// which everything was copied since.
+    fn lacks_nothing_that_is_there_alone(&mut self) {
+        let Some(alone) = self.alone.as_ref().filter(|_| !self.is_alone_asked) else {
+            return;
+        };
+        let visible = self.servers[self.led_to].visible();
+        let lost = &(&visible & &alone.rows) - &self.rows;
+        let more = &lost - &self.lacked;
+        if !more.is_empty() {
+            self.fail(&format!("0.1.9 by itself has the rows {more:?}"));
+        }
+        self.kept_alone += lost.len();
     }
 
     /// This one has copied everything. The other one does so too, or there is a fact
@@ -1727,6 +1829,12 @@ impl Simulation {
                 self.asked
             )
         });
+        if server.mode != ON {
+            // It has copied everything, and this one waits with that. They are compared
+            // again once this one has caught up; until then the one that is by itself is.
+            self.is_apart = true;
+            return;
+        }
         match (self.asked, old) {
             // Before a copy that the other one makes.
             (Some(true), _) | (Some(false), End::Asked | End::Fails(false)) => {}
@@ -1762,6 +1870,11 @@ impl Simulation {
         if self.is_plain && is_whole && missing.any(|row| !self.rows.contains(row)) {
             self.fail("what the server was seen to write without a GTID is missing");
         }
+        self.is_level();
+    }
+
+    /// The mirror has what the server has: it caught up, or was copied to the end.
+    fn is_level(&mut self) {
         let nameless = &self.servers[self.led_to].nameless;
         self.promised.retain(|row| !nameless.contains(row));
         self.passed.extend(nameless);
@@ -1779,7 +1892,7 @@ impl Simulation {
         self.tell(|| "its commit hangs".to_owned());
     }
 
-    fn run(&mut self, steps: usize) -> [usize; 4] {
+    fn run(&mut self, steps: usize) -> [usize; 6] {
         self.is_managed = self.rng.chance(40);
         if self.reads_in_batches {
             let rights = self.rng.chance(50);
@@ -1828,7 +1941,15 @@ impl Simulation {
         for _ in 0..3 {
             let _ends = self.ends_well();
         }
-        [self.copies, self.more, self.questions, self.needless]
+        let (alone, kept) = (self.alone_copies, self.kept_alone);
+        [
+            self.copies,
+            self.more,
+            self.questions,
+            self.needless,
+            alone,
+            kept,
+        ]
     }
 }
 
@@ -1840,7 +1961,7 @@ fn number(name: &str, default: u64) -> u64 {
 /// Each was red once, the first nine by what the simulation itself demanded, and the
 /// last two where a debt was planted to be paid at the first file of a stream, and where
 /// a list of files that is not shown was taken for an answer.
-const WERE_RED: [u64; 14] = [
+const WERE_RED: [u64; 20] = [
     40_522_032,
     40_713_616,
     70_509_770,
@@ -1855,6 +1976,13 @@ const WERE_RED: [u64; 14] = [
     50_505_774,
     2_103_099,
     4_200_347,
+    // The mode was seen, and what was written before that was missing.
+    70_312_151,
+    70_500_939,
+    90_202_944,
+    90_419_838,
+    110_509_597,
+    110_704_389,
 ];
 
 #[test]
@@ -1862,20 +1990,23 @@ fn nothing_is_worse_than_in_0_1_9() {
     let steps = usize::try_from(number("PINTAIL_PLACE_SIM_STEPS", 60)).expect("steps");
     let one = number("PINTAIL_PLACE_SIM_SEED", 0);
     if one > 0 {
-        Simulation::new(one, true).run(steps);
+        let [copies, _, _, _, alone, kept] = Simulation::new(one, true).run(steps);
+        println!("{copies} copies, 0.1.9 by itself {alone}, and {kept} rows it has kept");
         return;
     }
     for seed in WERE_RED {
         Simulation::new(seed, false).run(90);
     }
     let base = number("PINTAIL_PLACE_SIM_SEED_BASE", 1);
-    let [copies, more, questions, needless] = (base..base + number("PINTAIL_PLACE_SIM_SEEDS", 60))
+    let [copies, more, questions, needless, alone, kept] = (base..base
+        + number("PINTAIL_PLACE_SIM_SEEDS", 60))
         .map(|seed| Simulation::new(seed, false).run(steps))
-        .fold([0; 4], |sum, one| {
+        .fold([0; 6], |sum, one| {
             std::array::from_fn(|at| sum[at] + one[at])
         });
     println!(
-        "{copies} copies, {more} of them more than 0.1.9 makes, {questions} questions, {needless} \
-         of them needless"
+        "{copies} copies, {more} of them where 0.1.9 makes none, and {alone} of 0.1.9 by itself, \
+         {questions} questions, {needless} of them needless, {kept} times a row that only some \
+         servers have and 0.1.9 has kept"
     );
 }
