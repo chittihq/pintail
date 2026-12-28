@@ -491,8 +491,9 @@ struct Simulation {
     promised: BTreeSet<u32>,
     /// What it had when the mirror had caught up last, and stood behind that.
     passed: BTreeSet<u32>,
-    is_seen: bool,
-    /// Nothing but writes, modes, files and purges, of one server.
+    is_seen: [bool; 3],
+    /// Nothing but writes, modes, files, purges and switches, of servers that keep
+    /// their logs.
     is_plain: bool,
     /// The last copy came to its end without the rows of the table that has no
     /// key, and whether that one cannot be read for now, and any copy can.
@@ -577,7 +578,7 @@ impl Simulation {
             repaired: 0,
             promised: BTreeSet::new(),
             passed: BTreeSet::new(),
-            is_seen: false,
+            is_seen: [false; 3],
             is_plain: true,
             deferred: false,
             busy: None,
@@ -649,7 +650,7 @@ impl Simulation {
         let name = named.then_some((server.id, server.next));
         server.next += u64::from(named);
         server.log(name, row, length);
-        if self.is_seen && !named {
+        if self.is_seen[self.led_to] && !named {
             self.promised.insert(row);
         }
         self.tell(|| format!("row {row} on {} as {name:?}", self.led_to));
@@ -672,7 +673,7 @@ impl Simulation {
             return;
         }
         server.mode = to;
-        self.is_seen &= to != ON;
+        self.is_seen[self.led_to] &= to != ON;
         self.tell(|| format!("gtid_mode = {} on {}", MODES[to], self.led_to));
         self.next_file();
     }
@@ -795,7 +796,6 @@ impl Simulation {
     /// Another server gets what this one has. By their names, or, where it
     /// takes such too, all transactions.
     fn replicate(&mut self, to: usize) {
-        self.is_plain = false;
         let from = self.led_to;
         let same = self.servers[from].history == self.servers[to].history;
         self.servers[from].in_flight = None;
@@ -854,6 +854,8 @@ impl Simulation {
     /// Several servers answer at the address, in turn, and nobody writes. Each
     /// can have something the others lack, and more is not to be copied.
     fn answer_in_turn(&mut self) {
+        // What only some of them have can be missing: see `docs/limitations.md`.
+        self.is_plain = false;
         let first = self.led_to;
         let turn = if self.rng.chance(50) { 2 } else { 3 };
         for next in 1..turn {
@@ -1189,7 +1191,7 @@ impl Simulation {
         self.now += 1;
         self.seen[id] = self.now;
         let server = &self.servers[id];
-        self.is_seen = server.mode != ON;
+        self.is_seen[id] = server.mode != ON;
         self.promised
             .extend(server.nameless.difference(&self.passed));
     }
@@ -1679,8 +1681,13 @@ impl Simulation {
         let stood = self.before.clone();
         let old = self.before.looks(server, self.is_split, None);
         if self.asked == Some(true) {
-            // It has not copied, and the other one waits for that.
+            // It stops before a copy, and the other one goes as far, with the files that
+            // were opened up to there: it has kept those as well.
             self.before = stood;
+            let applied = self.applied();
+            let _ends = self
+                .before
+                .looks(server, self.is_split, Some((self.opened, &applied)));
         }
         self.tell(|| {
             let (heads, proven) = (&self.before.heads, self.before.proven);
@@ -1724,8 +1731,9 @@ impl Simulation {
         if self.is_plain && is_whole && missing.any(|row| !self.rows.contains(row)) {
             self.fail("what the server was seen to write without a GTID is missing");
         }
-        self.promised.clear();
-        self.passed.clone_from(&self.servers[self.led_to].nameless);
+        let nameless = &self.servers[self.led_to].nameless;
+        self.promised.retain(|row| !nameless.contains(row));
+        self.passed.extend(nameless);
     }
 
     /// The last transaction is in the log, and its commit has yet to end.
@@ -1792,6 +1800,22 @@ fn number(name: &str, default: u64) -> u64 {
     given.and_then(|raw| raw.parse().ok()).unwrap_or(default)
 }
 
+/// Each was red once, the first nine by what the simulation itself demanded.
+const WERE_RED: [u64; 12] = [
+    40_522_032,
+    40_713_616,
+    70_509_770,
+    70_717_261,
+    90_521_722,
+    90_623_303,
+    110_323_424,
+    110_606_496,
+    110_713_964,
+    30_605_730,
+    33_003_072,
+    50_505_774,
+];
+
 #[test]
 fn nothing_is_worse_than_in_0_1_9() {
     let steps = usize::try_from(number("PINTAIL_PLACE_SIM_STEPS", 60)).expect("steps");
@@ -1799,6 +1823,9 @@ fn nothing_is_worse_than_in_0_1_9() {
     if one > 0 {
         Simulation::new(one, true).run(steps);
         return;
+    }
+    for seed in WERE_RED {
+        Simulation::new(seed, false).run(90);
     }
     let base = number("PINTAIL_PLACE_SIM_SEED_BASE", 1);
     let [copies, more, questions, needless] = (base..base + number("PINTAIL_PLACE_SIM_SEEDS", 60))
