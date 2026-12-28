@@ -1024,11 +1024,14 @@ stays readable as a list of things to fix.
   change are one time, however long they take, if `ON` is not seen in between; a mode
   that goes away during the copy costs one more. Release 0.1.9 copies everything at each
   look for as long as the mode is not `ON`. It is one copy for each server that answers
-  afterwards, so a switch to another one and back costs two. A log file that holds
-  transactions of both kinds, as a replica writes it under a permissive mode, can cost
-  one more. One look at a server that has nothing to do with the source is enough for
-  that, as by a wrong address, as a new replica looks the same. The log of Pintail gives
-  the reason each time.
+  afterwards, so a switch to another one and back costs two. Behind an address with a
+  server that stays without `ON`, each change of server costs one full copy. That holds
+  for a server that lags behind as well, for which release 0.1.9 only waits. Where
+  everything was copied from another server since, for whatever reason, the way back to
+  the first one costs a copy again. A log file that holds transactions of both kinds, as
+  a replica writes it under a permissive mode, can cost one more. One look at a server
+  that has nothing to do with the source is enough for that, as by a wrong address, as a
+  new replica looks the same. The log of Pintail gives the reason each time.
 - Such a transaction is missed without a word where the mirror did not see the mode
   and could not find it in the log, as in releases 0.1.6 to 0.1.9: in a file that was
   purged, removed or cut short before the mirror looked, or that the source cannot
