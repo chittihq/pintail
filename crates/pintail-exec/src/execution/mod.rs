@@ -3064,14 +3064,31 @@ impl MemoryTracker {
         }
     }
 
-    /// Takes over what `attempt`, a clone of this tracker, holds beyond what
-    /// it began with. This tracker has reserved nothing in the meantime, and
-    /// the clone has its limit, so that it fits.
+    /// What this clone of `origin` has reserved on top of what it began with.
+    ///
+    /// Its debt to the process-wide budget where it has one, for that starts
+    /// at nothing. `used` starts at what `origin` holds, and parallel parts
+    /// that give back more than they took bring it below that.
+    pub(super) fn reserved_on_top_of(&self, origin: &Self) -> usize {
+        if self.charges_shared {
+            self.shared_charged
+                .load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            self.used().saturating_sub(origin.used())
+        }
+    }
+
+    /// Takes over what `attempt`, a clone of this tracker, has reserved on
+    /// top of what it began with.
     pub(super) fn adopt(&self, attempt: Self) {
-        let used = attempt.used();
-        self.used.store(used, std::sync::atomic::Ordering::Relaxed);
-        self.peak
-            .fetch_max(used, std::sync::atomic::Ordering::Relaxed);
+        let on_top = attempt.reserved_on_top_of(self);
+        let before = self
+            .used
+            .fetch_add(on_top, std::sync::atomic::Ordering::Relaxed);
+        self.peak.fetch_max(
+            attempt.peak().max(before.saturating_add(on_top)),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.shared_charged.fetch_add(
             attempt
                 .shared_charged
@@ -9570,6 +9587,77 @@ mod tests {
 
         let (outcome, ()) = rayon::join(|| parent.unbounded_worker().check_interruption(), || ());
         assert!(matches!(outcome, Err(super::ExecError::QueryCancelled)));
+    }
+
+    /// Parallel parts of an attempt that each measure what they reserved on
+    /// the tracker they share count each other's bytes, and give back more
+    /// than they took.
+    #[test]
+    fn an_attempt_that_gave_back_too_much_hands_over_what_it_holds() {
+        const HELD: usize = 20_000;
+        let _serial = super::budget_serial::Serial::acquire();
+        let budget = super::shared_memory_budget();
+        let limit = budget.limit();
+        budget.set_limit(1 << 30);
+        let before = budget.used();
+        let rows = vec![vec![Value::Utf8("x".repeat(100))]; 80];
+        let payload = super::two_pass::SettledRows::payload_of(&rows);
+        assert!(payload > 7_000);
+
+        // What the attempt has reserved when it ends: less than its rows
+        // need, more than they need, and nothing.
+        for kept in [6_000, payload + 6_000, 0] {
+            let memory = super::MemoryTracker::new(1 << 20);
+            memory.reserve(HELD).expect("held");
+            let attempt = memory.clone();
+            attempt.reserve(30_000).expect("a part");
+            attempt.release(36_000);
+            attempt.reserve(kept).expect("the next part");
+            assert_eq!(budget.used(), before + HELD + kept);
+            let peak = attempt.peak();
+            super::aggregate::charge_finished(&rows, attempt, &memory).expect("room");
+
+            assert_eq!(memory.used(), HELD + payload, "{kept} kept");
+            assert_eq!(budget.used(), before + HELD + payload, "{kept} kept");
+            assert_eq!(
+                memory
+                    .shared_charged
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                HELD + payload,
+                "{kept} kept"
+            );
+            assert_eq!(memory.peak(), peak.max(HELD + payload.max(kept)));
+            memory.release(payload);
+            memory.release(HELD);
+            assert_eq!((memory.used(), budget.used()), (0, before));
+        }
+
+        // The rows and what the statement holds are more than its limit,
+        // though the attempt's own count has room for them.
+        let memory = super::MemoryTracker::new(HELD + payload - 1);
+        memory.reserve(HELD).expect("held");
+        let attempt = memory.clone();
+        attempt.reserve(5_000).expect("a part");
+        attempt.release(11_000);
+        assert!(matches!(
+            super::aggregate::charge_finished(&rows, attempt, &memory),
+            Err(super::ExecError::MemoryLimitExceeded {
+                scope: super::MemoryScope::Query,
+                ..
+            })
+        ));
+        assert_eq!((memory.used(), budget.used()), (HELD, before + HELD));
+        drop(memory);
+        assert_eq!(budget.used(), before);
+
+        // A tracker without a debt to the budget has only what it uses.
+        let memory = super::MemoryTracker::new(usize::MAX).unbounded_worker();
+        memory.reserve(HELD).expect("held");
+        let attempt = memory.clone();
+        attempt.reserve(6_000).expect("a part");
+        super::aggregate::charge_finished(&rows, attempt, &memory).expect("room");
+        assert_eq!((memory.used(), budget.used()), (HELD + payload, before));
+        budget.set_limit(limit);
     }
 
     #[test]

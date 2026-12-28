@@ -3799,13 +3799,21 @@ fn keep_segment_folds(folds: Vec<(GroupedFoldKey, Vec<Vec<Value>>)>) {
 
 /// Hands what an attempt's parts reserved in `scratch` over to `memory`, as
 /// the charge of `rows`, its answer.
-fn charge_finished(
+pub(super) fn charge_finished(
     rows: &[Vec<Value>],
     scratch: MemoryTracker,
     memory: &MemoryTracker,
 ) -> Result<(), ExecError> {
     let payload = super::two_pass::SettledRows::payload_of(rows);
-    let held = scratch.used().saturating_sub(memory.used());
+    let held = scratch.reserved_on_top_of(memory);
+    if payload > memory.remaining() {
+        return Err(ExecError::MemoryLimitExceeded {
+            used: memory.used(),
+            requested: payload,
+            limit: memory.limit(),
+            scope: super::MemoryScope::Query,
+        });
+    }
     scratch.reserve(payload.saturating_sub(held))?;
     memory.adopt(scratch);
     memory.release(held.saturating_sub(payload));
