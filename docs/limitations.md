@@ -1019,53 +1019,58 @@ stays readable as a list of things to fix.
   the account lacks `REPLICATION CLIENT`.
 - A transaction that was written without a GTID costs one copy of everything once
   `gtid_mode` is `ON` again, where the mirror finds it in the log.
-- A source that was seen under another mode costs one full copy each time the mode
-  comes back to `ON`, whether or not something was written meanwhile. The steps of a
-  change are one time, however long they take, if `ON` is not seen in between; a mode
-  that goes away during the copy costs one more. Release 0.1.9 copies everything at each
-  look for as long as the mode is not `ON`. It is one copy for each server that answers
-  afterwards, so a switch to another one and back costs two. Behind an address with a
-  server that stays without `ON`, each change of server costs one full copy. That holds
-  for a server that lags behind as well, for which release 0.1.9 only waits. Where
-  everything was copied from another server since, for whatever reason, the way back to
-  the first one costs a copy again. A log file that holds transactions of both kinds, as
-  a replica writes it under a permissive mode, can cost one more. One look at a server
-  that has nothing to do with the source is enough for that, as by a wrong address, as a
-  new replica looks the same. The log of Pintail gives the reason each time.
-- Such a transaction is missed without a word where the mirror did not see the mode
-  and could not find it in the log, as in releases 0.1.6 to 0.1.9: in a file that was
-  purged, removed or cut short before the mirror looked, or that the source cannot
-  open; before `RESET BINARY LOGS` or a change of the log's base name; on another
-  server before a switch to it; between a copy by an account that lacks
-  `REPLICATION CLIENT`, or one that could not ask the log when its file was begun, and
-  the first change after it; or before the first start of a release that keeps the
-  place, if the file is gone by then. Servers that answer in turn at one address, with
-  rows that not all of them have and that were written without a GTID, are copied once
-  each and no more: a row that only some of them have can be missing while one of those
-  answers, where release 0.1.9 can have kept it. A table that was copied by itself from
-  a server without such a row lacks it at the others too, as in release 0.1.9. Take a
-  forced snapshot then. An upgrade does not bring back what an earlier release has
-  missed.
-- Where the source goes on in a later log file, the files in between are looked
-  through for such a transaction once, on a second connection, for up to 15 seconds or
-  half of the stall limit of the stream, whichever is less. What is written meanwhile
-  arrives after that. Where the look cannot be made or does not get through, for
-  whatever reason, the mirror goes on without it, as earlier releases do. A source that
-  purges each log file as soon as nobody reads it, as managed servers do, or an account
-  or a proxy that never allows a second connection, does not get it. The log of Pintail
-  warns of that once a day at most, and again after a restart: take a forced snapshot
-  if `gtid_mode` was not `ON` lately.
+- A source that was seen under another mode costs one full copy each time the mode comes
+  back to `ON`, whether or not something was written meanwhile. The steps of a change
+  are one time, however long they take, if `ON` is not seen in between; a mode that goes
+  away during the copy costs one more. Nothing is copied while the mode is not `ON`,
+  where release 0.1.9 copies everything at each look.
+- Where several servers answer at one address and one of them was seen under another
+  mode, that is one full copy from each that answers afterwards, until that one has been
+  copied itself: a switch to another one and back costs two. A server that stays without
+  `ON` costs one at each change of server, also while it lags behind, for which release
+  0.1.9 only waits. After a copy of everything for any other reason, the other servers
+  are copied again as well when they answer. One look at a server that has nothing to do
+  with the source is enough for that, as by a wrong address: a new replica looks the
+  same.
+- A log file that holds transactions with and without a GTID, as a replica writes it
+  under a permissive mode, can cost one full copy more. The log of Pintail gives the
+  reason of each.
+- A transaction without a GTID is missed without a word where the mirror did not see the
+  mode and could not find it in the log, as in releases 0.1.6 to 0.1.9: in a file that
+  was purged, removed or cut short before the mirror looked, or that the source cannot
+  open; before `RESET BINARY LOGS` or a change of the log's base name; on another server
+  before a switch to it; between a copy by an account that lacks `REPLICATION CLIENT`,
+  or one that could not ask the log when its file was begun, and the first change after
+  it; or before the first start of a release that keeps the place, if the file is gone
+  by then. Servers that answer in turn at one address, with rows that not all of them
+  have and that were written without a GTID, are copied once each for it and no more: a
+  row that only some of them have can be missing while one of those answers, where
+  release 0.1.9 can have kept it. A table that was copied by itself from a server
+  without such a row lacks it at the others too, as in release 0.1.9. Take a forced
+  snapshot then. An upgrade does not bring back what an earlier release has missed.
+- Where the source goes on in a later log file, the files in between are looked through
+  for such a transaction once, on a second connection, for up to 15 seconds or half of
+  the stall limit of the stream, whichever is less. What is written meanwhile arrives
+  after that. Where the look cannot be made or does not get through, for whatever
+  reason, the mirror goes on without it, as earlier releases do. A source that purges
+  each log file as soon as nobody reads it, as managed servers do, an account with few
+  connections, as below, or a proxy that never allows a second one does not get it. The
+  log of Pintail warns of that once a day at most, and again after a restart: take a
+  forced snapshot if `gtid_mode` was not `ON` lately.
 - An account that has one connection and no more is not read on after the source began
   a new log file between two looks, as in earlier releases: whether that is still the
   same log is asked on a second one. A stream that sees the new file begin goes on.
-- An account with a `max_user_connections` of 1 to 7 gets no look at the log for
+- An account with a `max_user_connections` of 1 to 15 gets no look at the log for
   transactions without a GTID, and no question before a copy: they could take the
-  connection that the stream itself needs at a new log file. The limit is read on the
-  connection of the stream. What other programs hold on the same account is not counted.
-  With a limit of 2 a mirror stops at a new log file if another failure was on record
-  just then, and stays so until the limit is raised, as in release 0.1.9. Behind a proxy
-  that does not close the other side, the streams that were closed use up a limit of 2 to
-  4 as well, as in release 0.1.9: give the account 8 or more.
+  connection that the stream itself needs at a new log file. Give it 16 or more, or no
+  limit. Pintail needs up to 8 at one time then. The others are for streams that it has
+  closed and that the source still counts for up to a minute, behind a proxy that does
+  not close the other side, and for a second database that is read by the same account.
+  The limit is all that is asked: what other programs hold on the account is not known.
+- With a limit of 2 a mirror stops at a new log file if another failure was on record
+  just then, and stays so until the limit is raised. Behind a proxy that does not close
+  the other side, the streams that were closed use up a limit of 2 to 4 as well. Both
+  are so in release 0.1.9.
 - Behind a proxy that leads the second connection to another server than the stream,
   with the same `server_id`, a transaction without a GTID in the log of that one costs
   a copy of the source. The rows are right.
@@ -1104,34 +1109,35 @@ stays readable as a list of things to fix.
   While the question is open, each look asks for the older files that were read
   there from their first byte.
 - A source goes on sending its log for up to a minute where Pintail has closed the
-  connection and a proxy between them does not close the other side, and keeps the
-  file from being purged meanwhile. That is so for the stream itself, where much of
-  the log was left, as in earlier releases. The connection of a shorter look at the
-  log is ended by a `KILL` of its own number, unless the source does not say who it is
-  or allows the account no second connection.
+  connection and a proxy between them does not close the other side, and keeps the file
+  from being purged meanwhile. That is so for the stream itself, where much of the log
+  was left, as in earlier releases. The connection of a shorter look at the log is ended
+  by a `KILL` of its own number, unless the source does not say who it is or the account
+  has a `max_user_connections` of 1 to 15.
 - The question also comes, with nothing lost, where a log was started over and
   has come to a file of the same number as one that was read, begun at another time,
   after the mirror has followed the new log from a file whose number it had not met.
-- Where the source cannot open the last file of its log, nothing is read and
-  nothing is copied until it can. The tables keep the rows they have, and the
-  error is in the status of the database: release 0.1.9 could copy everything at
-  every look instead. A new log file ends that at the cost of one copy, but not on MariaDB, which does
-  not list its files while it cannot open one of them: there the file has to be
-  readable again, or be purged.
+- Where the source cannot open the last file of its log, nothing is read and nothing is
+  copied until it can. The tables keep the rows they have, and the error is in the
+  status of the database: release 0.1.9 could copy everything at every look instead. A
+  new log file ends that at the cost of one copy, but not on MariaDB, which does not
+  list its files while it cannot open one of them: there the file has to be readable
+  again, or be purged.
 - A copy of everything that a restart of Pintail cut short begins anew with the
   server of that name, without a look at its log. If the source was reset
   between the two, and has kept its name, it is copied without a question.
-- Going back to release 0.1.9 and then forward again costs one copy of everything
-  where a server was ever seen under another `gtid_mode`, as 0.1.9 does not say
-  what it copied, and from where. An open question about a source is asked again
-  only if its log still shows the reason. If 0.1.9 copied a single table meanwhile
-  and then read nothing, that copy is not noticed, and the table can lack what was
-  written elsewhere without a GTID.
-- When one table is copied by itself, and another server answers than the others
-  were copied from, everything may be copied again at the next look: where one
-  of the servers was ever seen under another `gtid_mode`, the table may lack what
-  was written there without a GTID. What a server wrote so that was never seen
-  under another mode is missing from such a table without a word.
+- Going back to release 0.1.9 and then forward again costs one copy of everything from
+  each server that answers then, where one was ever seen under another `gtid_mode`, as
+  0.1.9 does not say what it copied, and from where. An open question about a source is
+  asked again only if its log still shows the reason. If 0.1.9 copied a single table
+  meanwhile and then read nothing, that copy is not noticed, and the table can lack what
+  was written elsewhere without a GTID.
+- When one table is copied by itself, and another server answers than the others were
+  copied from, the table has what that server has. What another one wrote without a GTID
+  can be missing from it, whether or not that one was seen under another `gtid_mode`,
+  and it stays so until everything is copied again, as in release 0.1.9. Take a forced
+  snapshot then. A full copy that was still to come for such a server is made all the
+  same.
 - A DSN whose `pool_max` is not larger than the number of copy workers (four,
   or `PINTAIL_SNAPSHOT_WORKERS`, or the tables copied if those are fewer) must
   not be used: the copy waits for a connection without end, and it can hold the
