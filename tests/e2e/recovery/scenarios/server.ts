@@ -304,6 +304,41 @@ const ordinaryUpgrade = (ctx: Context) => alone(ctx, async (subject, source) => 
   await subject.prove()
 })
 
+/**
+ * The log is looked at in two cases. Right before a copy it is asked whose it is, and
+ * where a source has begun a new file, what was written before without a GTID.
+ */
+const looksAtTheLogInTwoCases = (ctx: Context) => alone(ctx, async (subject, source) => {
+  const { proxy } = subject
+  const cycles = async (n: number) => {
+    const before = ctx.logLines(/pintail cdc start db=/).length
+    await until(`${n} cycles`, async () => ctx.logLines(/pintail cdc start db=/).length >= before + n, 120_000)
+  }
+  const asked: string[] = []
+  let n = 2
+  const step = async (what: string, act: () => Promise<unknown>, most = 0, least = 0) => {
+    proxy.looks = 0
+    await act()
+    await subject.sql(round(n++))
+    const wrong = await exact(subject, what)
+    await cycles(3)
+    if (wrong.length) throw new Error(wrong.join())
+    subject.notes.push(`${what}: ${proxy.looks} looks`)
+    if (proxy.looks > most || proxy.looks < least) asked.push(`${what}: ${proxy.looks} instead of ${least} to ${most}`)
+  }
+  await step('upgrade', () => ctx.upgrade())
+  await step('start', () => ctx.restart())
+  await step('20 cycles', () => cycles(20))
+  await step('probe', () => subject.api(`${subject.path}/probe`))
+  await step('reconcile', () => subject.ask('/tables/a_side/reconcile'))
+  await step('resync', () => subject.ask('/tables/a_side/resync'), 1, 1)
+  await step('5 new files', async () => { for (let file = 0; file < 5; file++) { await statement(source, 'FLUSH BINARY LOGS'); await cycles(3) } }, 5)
+  await step('at rest after them', () => cycles(20))
+  console.log(subject.notes.join(', '))
+  ctx.check('server:the-log-is-looked-at-in-two-cases', !asked.length, asked.join(', '))
+  await subject.prove()
+})
+
 /** What the mirror serves, by a number that every row and change of `round` moves. */
 const served = async (subject: Subject) => JSON.stringify(await subject.replicaRows('SELECT COUNT(*),SUM(seq),MAX(id) FROM a_side'))
 /** Watches a mirror that has to stand still: what it claimed, served and said meanwhile. */
@@ -2122,6 +2157,7 @@ export const serverScenarios: Scenario[] = [
   { slug: 'server-other-mariadb', area: 'operator', long: true, promise, run: ctx => byPosition(ctx, 'mariadb:11.4') },
   ...!process.env.PINTAIL_RECOVERY_EARLIER ? [] : [
     { slug: 'server-up-at-rest', area: 'operator' as const, earlier: true, long: true, promise, run: (ctx: Context) => atRest(ctx, 'earlier') },
+    { slug: 'server-up-looks-at-the-log-in-two-cases', area: 'operator' as const, earlier: true, long: true, promise, run: looksAtTheLogInTwoCases },
     { slug: 'server-up-ordinary', area: 'operator' as const, earlier: true, long: true, promise, run: ordinaryUpgrade },
     { slug: 'server-up-after-deletes', area: 'operator' as const, earlier: true, long: true, promise, run: deletesThenUp },
     { slug: 'server-back-and-up', area: 'operator' as const, long: true, promise, run: goneBackAndUp },

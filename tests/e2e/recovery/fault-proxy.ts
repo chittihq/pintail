@@ -19,6 +19,8 @@ export class FaultProxy {
   streamPace?: number
   /** Binary log streams opened since the pace was set. */
   streams = 0
+  /** Short looks at the log, which end with it. */
+  looks = 0
   /** While set, a stream that opens gets nothing until it resolves: the mirror stands still, its queries do not. */
   streamGate?: Promise<void>
   /** Streams that wait at the gate, or did. */
@@ -71,7 +73,7 @@ export class FaultProxy {
             } else if (packet[0] === 0x12 && !(packet.readUInt16LE(5) & 1) || packet[0] === 0x1e && !(packet.readUInt16LE(1) & 1)) {
               if (this.streamPace) { paced = true; this.streams++ }
               if (this.streamGate) { this.heldStreams++; await this.streamGate }
-            }
+            } else if (packet[0] === 0x12 || packet[0] === 0x1e) this.looks++
           }
           if (sql !== undefined) {
             for (const name of this.hidden) if (packet.includes(name)) packet.write('x'.repeat(name.length), packet.indexOf(name))
