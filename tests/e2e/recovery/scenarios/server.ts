@@ -305,8 +305,10 @@ const ordinaryUpgrade = (ctx: Context) => alone(ctx, async (subject, source) => 
 })
 
 /**
- * The log is looked at in two cases. Right before a copy it is asked whose it is, and
- * where a source has begun a new file, what was written before without a GTID.
+ * The log is looked at in two cases. Right before a copy it is asked at an offset whose
+ * it is. Where a source has begun a new file, what was written before without a GTID is
+ * looked for by the names of the transactions, once, and the file before is opened at an
+ * offset to tell whose log it is, as in 0.1.9.
  */
 const looksAtTheLogInTwoCases = (ctx: Context) => alone(ctx, async (subject, source) => {
   const { proxy } = subject
@@ -316,25 +318,27 @@ const looksAtTheLogInTwoCases = (ctx: Context) => alone(ctx, async (subject, sou
   }
   const asked: string[] = []
   let n = 2
-  const step = async (what: string, act: () => Promise<unknown>, most = 0, least = 0) => {
-    proxy.looks = 0
+  const step = async (what: string, act: () => Promise<unknown>, byName = [0, 0], byOffset = [0, 0]) => {
+    proxy.looks = { byName: 0, byOffset: 0 }
     await act()
     await subject.sql(round(n++))
     const wrong = await exact(subject, what)
     await cycles(3)
     if (wrong.length) throw new Error(wrong.join())
-    subject.notes.push(`${what}: ${proxy.looks} looks`)
-    if (proxy.looks > most || proxy.looks < least) asked.push(`${what}: ${proxy.looks} instead of ${least} to ${most}`)
+    const { looks } = proxy
+    const said = `${what}: ${looks.byName} by name, ${looks.byOffset} at an offset`
+    subject.notes.push(said)
+    if (([[looks.byName, byName], [looks.byOffset, byOffset]] as [number, number[]][]).some(([n, [least, most]]) => n < least || n > most)) asked.push(said)
   }
   await step('upgrade', () => ctx.upgrade())
   await step('start', () => ctx.restart())
   await step('20 cycles', () => cycles(20))
   await step('probe', () => subject.api(`${subject.path}/probe`))
   await step('reconcile', () => subject.ask('/tables/a_side/reconcile'))
-  await step('resync', () => subject.ask('/tables/a_side/resync'), 1, 1)
-  await step('5 new files', async () => { for (let file = 0; file < 5; file++) { await statement(source, 'FLUSH BINARY LOGS'); await cycles(3) } }, 5)
+  await step('resync', () => subject.ask('/tables/a_side/resync'), [0, 0], [1, 1])
+  await step('5 new files', async () => { for (let file = 0; file < 5; file++) { await statement(source, 'FLUSH BINARY LOGS'); await cycles(3) } }, [0, 5], [0, 5])
   await step('at rest after them', () => cycles(20))
-  console.log(subject.notes.join(', '))
+  await step('a new file between two streams', async () => { await ctx.stop(); await statement(source, 'FLUSH BINARY LOGS'); await ctx.start() }, [1, 1], [0, 1])
   ctx.check('server:the-log-is-looked-at-in-two-cases', !asked.length, asked.join(', '))
   await subject.prove()
 })
