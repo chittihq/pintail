@@ -1033,16 +1033,20 @@ stays readable as a list of things to fix.
   than the one that was seen, the rest are copied again as well when they answer. One
   look at a server that has nothing to do with the source is enough for that, as by a
   wrong address: a new replica looks the same.
-- A copy has what the server has that it is taken from. A replica can lack rows that
-  were written without a GTID, and for good: one with `ON` stops at the first of them,
-  with error 1782 or 13122 of MySQL, and one that reads by GTIDs goes past those that
-  the source has purged from its log by then, without an error. If such a replica
-  answers at the address of the source, and a copy is made from it for a mode that was
-  seen, the rows that it lacks go from the mirror too, although they were here before.
-  No GTID tells of that, so nothing is said, and they can stay away when the other
-  server answers again. Release 0.1.9 makes no copy there and can keep them. Compare the
-  rows of a replica before it answers at that address, and take a forced snapshot from
-  the right server if one that lacks rows has answered.
+- A copy has what the server has that it is taken from, and a replica can lack rows that
+  were written without a GTID, for good and without an error. One that reads by GTIDs,
+  with `SOURCE_AUTO_POSITION = 1`, begins in the last file of the log before which it
+  has every GTID: what stands without a GTID in the files before that one is passed
+  over, whether or not they were purged. Only where the file it begins in, or a later
+  one, has such a transaction does it stop, with error 13114 on MySQL 8.0 and 8.4. If a
+  replica that lacks such rows answers at the address of the source, and a copy is made
+  from it for a mode that was seen, the rows go from the mirror too, although they were
+  here before. No GTID tells of that, so nothing is said, and they can stay away when
+  the other server answers again. Release 0.1.9 can keep them. A forced snapshot from
+  the right server alone does not help where the replica was seen without `ON` as well:
+  it is copied from again when it answers next, and the rows go again. First repair the
+  replica or take it out of the address, then see that `gtid_mode` is `ON` on the right
+  server, and then take the forced snapshot from that one.
 - A log file that holds transactions with and without a GTID, as a replica writes it
   under a permissive mode, can cost one full copy more. The log of Pintail gives the
   reason of each.
@@ -1058,7 +1062,8 @@ stays readable as a list of things to fix.
   row that only some of them have can be missing while one of those answers, where
   release 0.1.9 can have kept it. A table that was copied by itself from a server
   without such a row lacks it at the others too, as in release 0.1.9. Take a forced
-  snapshot then. An upgrade does not bring back what an earlier release has missed.
+  snapshot then, once every server at the address has the rows, as above. An upgrade
+  does not bring back what an earlier release has missed.
 - Where the source goes on in a later log file, the files in between are looked through
   for such a transaction once, on a second connection, for up to 15 seconds or half of
   the stall limit of the stream, whichever is less. What is written meanwhile arrives
@@ -1112,18 +1117,20 @@ stays readable as a list of things to fix.
   read, as in release 0.1.9: the offset is all there is to go on from. Let the source
   keep its log files for some hours, by `binlog_expire_logs_seconds` or the retention of
   the managed server.
-- Once the log of a source has raised that question, it stays open until a
-  forced snapshot that names the source answers it, or until the log takes it
-  back. The log does so only when the places that were read in it are there and
-  their files began when they did. A server that was started over and told of its
-  history again does not say so, as one that was rebuilt from another history can
-  say the same. A log that has purged those files cannot take it back
-  any more, also where the question was a mistake. That holds for a source that
-  is read by GTIDs and for one that is read by file and offset, and whichever
-  server answers in between. A file that is not dated, or that the mirror had
-  not read before, takes nothing back by file and offset.
-  While the question is open, each look asks for the older files that were read
-  there from their first byte.
+- Once the log of a source has raised that question, it stays open until a forced
+  snapshot that names the source answers it, or until the log takes it back. The log
+  does so only when the places that were read in it are there and their files began when
+  they did. A server that was started over and told of its history again does not say
+  so, as one that was rebuilt from another history can say the same. A log that has
+  purged those files cannot take it back any more, also where the question was a
+  mistake. That holds for a source that is read by GTIDs and for one that is read by
+  file and offset, and whichever server answers in between. While another one answers,
+  replication goes on with that one and the database can read as caught up; the status
+  names the server in question, and rows that were written there can be missing. If that
+  server is gone for good, only a reset of the database ends the question, which copies
+  everything again. A file that is not dated, or that the mirror had not read before,
+  takes nothing back by file and offset. While the question is open, each look asks for
+  the older files that were read there from their first byte.
 - A source goes on sending its log for up to a minute where Pintail has closed the
   connection and a proxy between them does not close the other side, and keeps the file
   from being purged meanwhile. That is so for the stream itself, where much of the log
@@ -1152,8 +1159,8 @@ stays readable as a list of things to fix.
   copied from, the table has what that server has. What another one wrote without a GTID
   can be missing from it, whether or not that one was seen under another `gtid_mode`,
   and it stays so until everything is copied again, as in release 0.1.9. Take a forced
-  snapshot then. A full copy that was still to come for such a server is made all the
-  same.
+  snapshot then, once every server at the address has the rows. A full copy that was
+  still to come for such a server is made all the same.
 - A DSN whose `pool_max` is not larger than the number of copy workers (four,
   or `PINTAIL_SNAPSHOT_WORKERS`, or the tables copied if those are fewer) must
   not be used: the copy waits for a connection without end, and it can hold the
