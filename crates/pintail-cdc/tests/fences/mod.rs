@@ -7175,10 +7175,13 @@ async fn a_look_leaves_no_reader_at_the_source() {
     }
 }
 
-/// While somebody is asked, the older files are looked at from their first byte.
+/// While somebody is asked, the file that was read is looked at where that ended. The
+/// new log has an event there as well, and much after it.
 async fn an_open_question_leaves_no_reader(image: &str) {
     let source = source_by_offset(image);
     let mut mirror = Mirror::on(source, "CREATE TABLE line (id INT PRIMARY KEY);").await;
+    mirror.source("RESET MASTER;");
+    mirror.copy_everything_again().await;
     for id in 1..4 {
         mirror.write(id..id + 1);
         mirror.cycle().await;
@@ -7186,7 +7189,9 @@ async fn an_open_question_leaves_no_reader(image: &str) {
     // Its files are told apart by the second in which they began.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     mirror.source("RESET MASTER;");
-    mirror.write(1000..1020);
+    for id in 4..9 {
+        mirror.write(id..id + 1);
+    }
     assert_eq!(mirror.looks().await, (false, true), "{image}");
     has_no_reader_after(&mut mirror, Some((false, true)), image).await;
 }
