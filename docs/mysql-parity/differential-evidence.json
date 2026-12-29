@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "commit": "38a791909fb4ff218c4612f6f08b430b5f8204eb",
-  "measuredAt": "2026-12-25T01:52:09.804Z",
+  "commit": "72850bc75e3eb36cd9a57185d9c554f3a9e54428",
+  "measuredAt": "2026-12-29T03:57:56.353Z",
   "source": "`mysql:8.4` (server 8.4.13), `binlog_row_metadata=MINIMAL`, fresh container.",
-  "ledgerSha256": "5534859de4982798fbbe0d626f4e5834f93b3baff13b102628e435ff5783aa08",
+  "ledgerSha256": "6b97dd341a4be666f1d1eca2913c3cf91ba40eed3d21c094f154f524363985b8",
   "corpusSha256": "488c43475156f9b09848661b07156be15685425dcf5863df5a6cec8abbbe375f",
   "cases": [
     {
@@ -9804,12 +9804,12 @@
   ],
   "oracle": {
     "schemaVersion": 1,
-    "commit": "821afd2e938bc94fa60581b15c7fe8f3c4bc385e",
-    "sourceCommit": "f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd",
-    "measuredAt": "2026-12-25T02:00:49.701495208+00:00",
-    "source": "MySQL 8.4.11 (mysql@sha256:0f51e63e537a1f176423fa03ef559aabe6fa4372a53160a44bc7e75da7d15364)",
-    "ledgerSha256": "e148887c60a2461e2855c84906eb2dffde379cdffe6a4d4ace4ac4068d637251",
-    "corpusSha256": "c33bb670bb7535619ae10f3c4f672b0ec8392cf3f7f2ab5cbf04eb4bb116d403",
+    "commit": "f8273ec5b59ab7d156d684f4dcc47038b408d4fd",
+    "sourceCommit": "d276017ac8d9128966491dbae08b1647d71d4137",
+    "measuredAt": "2026-12-29T04:15:14.778771208+00:00",
+    "source": "MySQL 8.4.13 (mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea)",
+    "ledgerSha256": "36a684b6201f7df462cb67143bfdbbf843857fbe4a432338d55bb01065513448",
+    "corpusSha256": "fb3a3c20dc15b14d7a9837eb53b46f4fd21ad97677ce56fd98711cf25a5c09e3",
     "cases": [
       {
         "name": "oracle:0000:arithmetic and predicates",
@@ -58310,7 +58310,59 @@
         ]
       },
       {
-        "name": "oracle:4485:operators pattern match",
+        "name": "oracle:4485:enum below a set operation",
+        "sqlSha256": "5857b4d51452f7648ccba764dbc92e2be24630ee4d686a4c6dfd5f4a6ccaa7dc",
+        "functions": [
+          "FROM"
+        ],
+        "phases": [
+          "fixed-oracle"
+        ]
+      },
+      {
+        "name": "oracle:4486:enum below a set operation",
+        "sqlSha256": "5eb26c9a784dc4a1b79af3aec9ced9804cfda9ccf651da8c1826a3fbea9634ae",
+        "functions": [
+          "COUNT",
+          "FROM"
+        ],
+        "phases": [
+          "fixed-oracle"
+        ]
+      },
+      {
+        "name": "oracle:4487:enum below a set operation",
+        "sqlSha256": "cacb77b5d064df19fda01ed954e0e68faf5464e6a39bf871228a136322b176c1",
+        "functions": [
+          "FROM",
+          "JOIN"
+        ],
+        "phases": [
+          "fixed-oracle"
+        ]
+      },
+      {
+        "name": "oracle:4488:enum below a set operation",
+        "sqlSha256": "65f4555ccbe2e623a9650cf2a0414b92afa452b8686f0d5a9147b624daa50ce8",
+        "functions": [
+          "AS"
+        ],
+        "phases": [
+          "fixed-oracle"
+        ]
+      },
+      {
+        "name": "oracle:4489:enum below a set operation",
+        "sqlSha256": "a046cd7da9e59f44d1a70161793c3166ae7552499207f1b00009cdd360b3b0ad",
+        "functions": [
+          "LATERAL"
+        ],
+        "phases": [
+          "fixed-oracle"
+        ]
+      },
+      {
+        "name": "oracle:4490:operators pattern match",
         "sqlSha256": "3a54c6bd0ec231113a78a712f24ee3c62cdcbf641675e39a14f2124af6e6361b",
         "functions": [],
         "phases": [
@@ -58318,7 +58370,7 @@
         ]
       },
       {
-        "name": "oracle:4486:operators pattern match",
+        "name": "oracle:4491:operators pattern match",
         "sqlSha256": "be00a0f05ce9183bf5a7e5314b1d72dd17312d7133bccdab4f6b7e920ed3957e",
         "functions": [],
         "phases": [
@@ -58326,7 +58378,7 @@
         ]
       },
       {
-        "name": "oracle:4487:operators pattern match",
+        "name": "oracle:4492:operators pattern match",
         "sqlSha256": "1de0410219aca5e8216c40fb23c2974dec4cda1e0db09ecc3ce68835356e1936",
         "functions": [],
         "phases": [
@@ -58334,7 +58386,7 @@
         ]
       },
       {
-        "name": "oracle:4488:operators pattern match",
+        "name": "oracle:4493:operators pattern match",
         "sqlSha256": "8ed1fbabad3b534edf2f2eb4efe21fcea5270b3a73f5b2103376e43c07232ccb",
         "functions": [],
         "phases": [
@@ -58342,7 +58394,7 @@
         ]
       },
       {
-        "name": "oracle:4489:operators pattern match",
+        "name": "oracle:4494:operators pattern match",
         "sqlSha256": "b4326850ba956fa0861d09b3e6823179d5e50ad8846465c25d6a0aa2db18f0ce",
         "functions": [],
         "phases": [
@@ -58350,7 +58402,7 @@
         ]
       },
       {
-        "name": "oracle:4490:operators pattern match",
+        "name": "oracle:4495:operators pattern match",
         "sqlSha256": "284fae73cd7e7478916cb60c317fa4e32aa1381261a0b4d456a40507cf7e7f63",
         "functions": [],
         "phases": [
@@ -58358,7 +58410,7 @@
         ]
       },
       {
-        "name": "oracle:4491:operators pattern match",
+        "name": "oracle:4496:operators pattern match",
         "sqlSha256": "cf83e5ad8959f6770bed507e9627a9d6a33f0c7d791da58fa4d273c5116d8fa5",
         "functions": [],
         "phases": [
@@ -58366,7 +58418,7 @@
         ]
       },
       {
-        "name": "oracle:4492:operators pattern match",
+        "name": "oracle:4497:operators pattern match",
         "sqlSha256": "d03c7440a6c619bfcc9acba0cecb0a37e58795a9b0a524427623bbdd8372e93b",
         "functions": [],
         "phases": [
@@ -58374,7 +58426,7 @@
         ]
       },
       {
-        "name": "oracle:4493:operators pattern match",
+        "name": "oracle:4498:operators pattern match",
         "sqlSha256": "97a6f513685d8e9e7345d5689aa55d353bcc604e825fe42184473de4dca488e7",
         "functions": [],
         "phases": [
@@ -58382,7 +58434,7 @@
         ]
       },
       {
-        "name": "oracle:4494:operators pattern match",
+        "name": "oracle:4499:operators pattern match",
         "sqlSha256": "954da93e8b5f83cd40e6edae43c25bbfab13053c960f77707ad61145e7767056",
         "functions": [],
         "phases": [
@@ -58390,7 +58442,7 @@
         ]
       },
       {
-        "name": "oracle:4495:operators pattern match",
+        "name": "oracle:4500:operators pattern match",
         "sqlSha256": "23083792cff4c4a40fb93c4721c8f2d1df173c79a563d82476078e85d0077068",
         "functions": [],
         "phases": [
@@ -58398,7 +58450,7 @@
         ]
       },
       {
-        "name": "oracle:4496:operators pattern match",
+        "name": "oracle:4501:operators pattern match",
         "sqlSha256": "d63e7203c60d61b59128794858b11ed5024bc890f7b4685ef6d316b2394b7ea2",
         "functions": [],
         "phases": [
@@ -58406,7 +58458,7 @@
         ]
       },
       {
-        "name": "oracle:4497:operators pattern match",
+        "name": "oracle:4502:operators pattern match",
         "sqlSha256": "c471d67e1c59b0fb6bf334571ce15e7a0caf5eea8621614cd1c695ec7634e0ac",
         "functions": [],
         "phases": [
@@ -58414,7 +58466,7 @@
         ]
       },
       {
-        "name": "oracle:4498:operators pattern match",
+        "name": "oracle:4503:operators pattern match",
         "sqlSha256": "6a4a38f4c5776a41b97e22ba724747d251bbdde5b3902802eb2209e3a0fafa0a",
         "functions": [],
         "phases": [
@@ -58422,7 +58474,7 @@
         ]
       },
       {
-        "name": "oracle:4499:operators pattern match",
+        "name": "oracle:4504:operators pattern match",
         "sqlSha256": "c2e1d4540df7952beb9fea9042168f98281d978eb981df08e2ec356f8ca3554f",
         "functions": [],
         "phases": [
@@ -58430,7 +58482,7 @@
         ]
       },
       {
-        "name": "oracle:4500:operators pattern match",
+        "name": "oracle:4505:operators pattern match",
         "sqlSha256": "9e41df43df8d9f53c3bfaf19c14081c3c0442898e52c71bc26e6a24501d04e3a",
         "functions": [],
         "phases": [
@@ -58438,7 +58490,7 @@
         ]
       },
       {
-        "name": "oracle:4501:operators pattern match",
+        "name": "oracle:4506:operators pattern match",
         "sqlSha256": "c085a39bf5fd1fc749786e10fb3b21ccfebe7cf84c4cd464976a56e7fe73cba2",
         "functions": [],
         "phases": [
@@ -58446,7 +58498,7 @@
         ]
       },
       {
-        "name": "oracle:4502:operators pattern match",
+        "name": "oracle:4507:operators pattern match",
         "sqlSha256": "1ca2d0761179365fbed230a22ad01f0414f0025a8009e7d7415e211b513b5500",
         "functions": [],
         "phases": [
@@ -58454,7 +58506,7 @@
         ]
       },
       {
-        "name": "oracle:4503:operators pattern match",
+        "name": "oracle:4508:operators pattern match",
         "sqlSha256": "0defb8d6dac82aa66628d7902a9dcd30584636fe51308c731a488345687ef897",
         "functions": [],
         "phases": [

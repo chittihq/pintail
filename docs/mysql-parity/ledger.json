@@ -2,19 +2,19 @@
   "schemaVersion": 2,
   "differentialRun": {
     "schemaVersion": 1,
-    "commit": "38a791909fb4ff218c4612f6f08b430b5f8204eb",
-    "measuredAt": "2026-12-25T01:52:09.804Z",
+    "commit": "72850bc75e3eb36cd9a57185d9c554f3a9e54428",
+    "measuredAt": "2026-12-29T03:57:56.353Z",
     "source": "`mysql:8.4` (server 8.4.13), `binlog_row_metadata=MINIMAL`, fresh container.",
-    "ledgerSha256": "5534859de4982798fbbe0d626f4e5834f93b3baff13b102628e435ff5783aa08",
+    "ledgerSha256": "6b97dd341a4be666f1d1eca2913c3cf91ba40eed3d21c094f154f524363985b8",
     "corpusSha256": "488c43475156f9b09848661b07156be15685425dcf5863df5a6cec8abbbe375f",
     "oracle": {
       "schemaVersion": 1,
-      "commit": "821afd2e938bc94fa60581b15c7fe8f3c4bc385e",
-      "sourceCommit": "f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd",
-      "measuredAt": "2026-12-25T02:00:49.701495208+00:00",
-      "source": "MySQL 8.4.11 (mysql@sha256:0f51e63e537a1f176423fa03ef559aabe6fa4372a53160a44bc7e75da7d15364)",
-      "ledgerSha256": "e148887c60a2461e2855c84906eb2dffde379cdffe6a4d4ace4ac4068d637251",
-      "corpusSha256": "c33bb670bb7535619ae10f3c4f672b0ec8392cf3f7f2ab5cbf04eb4bb116d403"
+      "commit": "f8273ec5b59ab7d156d684f4dcc47038b408d4fd",
+      "sourceCommit": "d276017ac8d9128966491dbae08b1647d71d4137",
+      "measuredAt": "2026-12-29T04:15:14.778771208+00:00",
+      "source": "MySQL 8.4.13 (mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea)",
+      "ledgerSha256": "36a684b6201f7df462cb67143bfdbbf843857fbe4a432338d55bb01065513448",
+      "corpusSha256": "fb3a3c20dc15b14d7a9837eb53b46f4fd21ad97677ce56fd98711cf25a5c09e3"
     }
   },
   "baseline": {
@@ -33,23 +33,23 @@
   "pintailImplementation": [
     {
       "path": "crates/pintail-sql/src/binder/mod.rs",
-      "sha256": "80632b2ef4929980bbe3f78b83ee1fbafba65dbd19750fa6d5abb98302bb337f"
+      "sha256": "b7ce170dc8c29a587fcf6ff1168739629349e340a326e2b9b16f1de91876a71b"
     },
     {
       "path": "crates/pintail-sql/src/binder/function.rs",
-      "sha256": "cd2f59f999b0bb647161b9aee9c965807a1bffe9d7fe2f1a38bb4c4eecd72c5f"
+      "sha256": "d67c9d15452c6d46e240096a1bae9105a9e45ab5828d0f3da79b7fff9029c428"
     },
     {
       "path": "crates/pintail-sql/src/lib.rs",
-      "sha256": "2e282be7f4575ddf695e46169e665ea312de94ced26b694d31f9b9c2e0e12542"
+      "sha256": "a3a39c39cf5779827945b8bdb4383ed0d91ee2dea9d5cf997aadd2f79012e509"
     },
     {
       "path": "crates/pintail-wire/src/server.rs",
-      "sha256": "44a38703229c4e32b80b402367b42ac0c500af32b25cb4492d7e56c419c55227"
+      "sha256": "fc8ecf15073b7cc322982b4d6280386fd84228fb166a878b533fa470cb67a136"
     },
     {
       "path": "crates/pintail-write/src/engine.rs",
-      "sha256": "f155413ee0ab64f3ae3ea82d675ee9099e85ca3f10cd35f90eda8c178c03af75"
+      "sha256": "486d3856b9718f7c1f16668992ff85316f551c36ce7bf4895d3f4bdf383d4c53"
     }
   ],
   "verification": "Static review plus linked historical MySQL differential cases; no new run or full semantic certification",
@@ -166,7 +166,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1106",
-        "tests/sqllogic/tests/mysql_oracle.rs:2505",
+        "tests/sqllogic/tests/mysql_oracle.rs:2523",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:171"
       ],
       "verification": "historical-differential-cases",
@@ -219,7 +219,7 @@
         "shared binder path"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4754",
+        "tests/sqllogic/tests/mysql_oracle.rs:4772",
         "tests/sqllogic/tests/support/oracle_calendar.rs:559",
         "tests/sqllogic/tests/support/oracle_operators.rs:236"
       ],
@@ -268,7 +268,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:257",
-        "tests/sqllogic/tests/mysql_oracle.rs:2709",
+        "tests/sqllogic/tests/mysql_oracle.rs:2727",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:523",
         "tests/sqllogic/tests/support/oracle_calendar.rs:646"
       ],
@@ -383,7 +383,7 @@
         "crates/pintail-exec/tests/integration/declared_values.rs:325",
         "crates/pintail-exec/tests/integration/negative_zero_extremes.rs:109",
         "crates/pintail-exec/tests/integration/text_key_lookup.rs:619",
-        "tests/sqllogic/tests/mysql_oracle.rs:3143"
+        "tests/sqllogic/tests/mysql_oracle.rs:3161"
       ],
       "verification": "historical-differential-cases",
       "note": "Pintail models this through aggregate binding; MySQL uses it to suppress grouping checks. Verify both grouped and ungrouped expressions and row selection.",
@@ -426,8 +426,8 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:639",
-        "tests/sqllogic/tests/mysql_oracle.rs:4538",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:411"
+        "tests/sqllogic/tests/mysql_oracle.rs:4556",
+        "tests/sqllogic/tests/support/oracle_prepared.rs:460"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -469,7 +469,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1105",
-        "tests/sqllogic/tests/mysql_oracle.rs:2505"
+        "tests/sqllogic/tests/mysql_oracle.rs:2523"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle over literals. Domain edges, NULL propagation over stored columns and result metadata have not had the full acceptance pass.",
@@ -654,7 +654,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1107",
-        "tests/sqllogic/tests/mysql_oracle.rs:2506"
+        "tests/sqllogic/tests/mysql_oracle.rs:2524"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle over literals. Domain edges, NULL propagation over stored columns and result metadata have not had the full acceptance pass.",
@@ -697,7 +697,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1109",
-        "tests/sqllogic/tests/mysql_oracle.rs:2506"
+        "tests/sqllogic/tests/mysql_oracle.rs:2524"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle over literals. Domain edges, NULL propagation over stored columns and result metadata have not had the full acceptance pass.",
@@ -899,7 +899,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:473",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1299",
-        "tests/sqllogic/tests/mysql_oracle.rs:2493"
+        "tests/sqllogic/tests/mysql_oracle.rs:2511"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -942,7 +942,7 @@
         "if args.len() == 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5077"
+        "tests/sqllogic/tests/mysql_oracle.rs:5095"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -980,7 +980,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8081"
+        "crates/pintail-sql/src/binder/mod.rs:8206"
       ],
       "binderGuards": [
         "any arity"
@@ -989,7 +989,7 @@
         "crates/pintail-exec/tests/integration/aggregate_path_survey.rs:192",
         "crates/pintail-exec/tests/integration/binary_bit_aggregates.rs:95",
         "crates/pintail-exec/tests/integration/observation_folds.rs:162",
-        "tests/sqllogic/tests/mysql_oracle.rs:3127"
+        "tests/sqllogic/tests/mysql_oracle.rs:3145"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -1038,7 +1038,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/binary_bit_aggregates.rs:146",
-        "tests/sqllogic/tests/mysql_oracle.rs:5650",
+        "tests/sqllogic/tests/mysql_oracle.rs:5668",
         "tests/sqllogic/tests/support/oracle_column_types.rs:75",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:172"
       ],
@@ -1077,14 +1077,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1133"
+        "crates/pintail-sql/src/binder/function.rs:1158"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4687",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:410"
+        "tests/sqllogic/tests/mysql_oracle.rs:4705",
+        "tests/sqllogic/tests/support/oracle_prepared.rs:459"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -1123,7 +1123,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8082"
+        "crates/pintail-sql/src/binder/mod.rs:8207"
       ],
       "binderGuards": [
         "any arity"
@@ -1170,7 +1170,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8083"
+        "crates/pintail-sql/src/binder/mod.rs:8208"
       ],
       "binderGuards": [
         "any arity"
@@ -1179,7 +1179,7 @@
         "crates/pintail-exec/tests/integration/aggregate_path_survey.rs:194",
         "crates/pintail-exec/tests/integration/binary_bit_aggregates.rs:95",
         "crates/pintail-exec/tests/integration/observation_folds.rs:164",
-        "tests/sqllogic/tests/mysql_oracle.rs:3127"
+        "tests/sqllogic/tests/mysql_oracle.rs:3145"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -1786,9 +1786,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:659",
-        "tests/sqllogic/tests/mysql_oracle.rs:3405",
+        "tests/sqllogic/tests/mysql_oracle.rs:3423",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:173",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:431"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:480"
       ],
       "verification": "historical-differential-cases",
       "note": "Implemented numeric paths retain exact-decimal behavior, with documented result-metadata differences and precision/scale limits. A value-only comparison is insufficient.",
@@ -1832,7 +1832,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/decimal_internal_digits.rs:173",
-        "tests/sqllogic/tests/mysql_oracle.rs:1212"
+        "tests/sqllogic/tests/mysql_oracle.rs:1230"
       ],
       "verification": "historical-differential-cases",
       "note": "Implemented numeric paths retain exact-decimal behavior, with documented result-metadata differences and precision/scale limits. A value-only comparison is insufficient.",
@@ -1903,7 +1903,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:746",
         "crates/pintail-exec/tests/integration/outer_set_subquery.rs:573",
-        "tests/sqllogic/tests/mysql_oracle.rs:1213",
+        "tests/sqllogic/tests/mysql_oracle.rs:1231",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:3"
       ],
       "verification": "historical-differential-cases",
@@ -1956,7 +1956,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:427",
-        "tests/sqllogic/tests/mysql_oracle.rs:3043",
+        "tests/sqllogic/tests/mysql_oracle.rs:3061",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:398",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:174"
       ],
@@ -2001,7 +2001,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:1211"
+        "tests/sqllogic/tests/mysql_oracle.rs:1229"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -2396,7 +2396,7 @@
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2317"
+        "tests/sqllogic/tests/mysql_oracle.rs:2335"
       ],
       "verification": "historical-differential-cases",
       "note": "Answers for expressions whose collation rule is modelled and refuses the rest by name; the refused forms are listed in docs/limitations.md.",
@@ -2990,7 +2990,7 @@
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2313"
+        "tests/sqllogic/tests/mysql_oracle.rs:2331"
       ],
       "verification": "historical-differential-cases",
       "note": "Answers for expressions whose collation rule is modelled and refuses the rest by name; the refused forms are listed in docs/limitations.md.",
@@ -3393,7 +3393,7 @@
         "crates/pintail-exec/tests/integration/per_row_lanes.rs:358",
         "crates/pintail-exec/tests/integration/text_extreme_folds.rs:5",
         "crates/pintail-exec/tests/integration/text_key_lookup.rs:388",
-        "tests/sqllogic/tests/mysql_oracle.rs:2309"
+        "tests/sqllogic/tests/mysql_oracle.rs:2327"
       ],
       "verification": "historical-differential-cases",
       "note": "Answers for expressions whose collation rule is modelled and refuses the rest by name; the refused forms are listed in docs/limitations.md.",
@@ -3692,7 +3692,7 @@
         "crates/pintail-exec/tests/integration/connection_collation_scan.rs:196",
         "crates/pintail-exec/tests/integration/counted_join_pairs.rs:814",
         "crates/pintail-exec/tests/integration/declared_values.rs:301",
-        "crates/pintail-exec/tests/integration/dense_group_kernels.rs:128"
+        "crates/pintail-exec/tests/integration/deep_statements.rs:139"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -3746,7 +3746,7 @@
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1307",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:124",
         "crates/pintail-exec/tests/integration/wide_row_checksum.rs:3",
-        "tests/sqllogic/tests/mysql_oracle.rs:2005"
+        "tests/sqllogic/tests/mysql_oracle.rs:2023"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -3823,7 +3823,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:751",
-        "tests/sqllogic/tests/mysql_oracle.rs:3243"
+        "tests/sqllogic/tests/mysql_oracle.rs:3261"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -3968,7 +3968,7 @@
       "binderGuards": [],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:635",
-        "tests/sqllogic/tests/mysql_oracle.rs:973",
+        "tests/sqllogic/tests/mysql_oracle.rs:991",
         "tests/sqllogic/tests/support/oracle_json_review.rs:275",
         "tests/sqllogic/tests/support/oracle_operators.rs:544"
       ],
@@ -4092,7 +4092,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1627",
         "crates/pintail-exec/tests/integration/row_path_text_cost.rs:56",
-        "tests/sqllogic/tests/mysql_oracle.rs:2980",
+        "tests/sqllogic/tests/mysql_oracle.rs:2998",
         "tests/sqllogic/tests/support/oracle_calendar.rs:705"
       ],
       "verification": "historical-differential-cases",
@@ -4135,7 +4135,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1103",
-        "tests/sqllogic/tests/mysql_oracle.rs:2505"
+        "tests/sqllogic/tests/mysql_oracle.rs:2523"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle over literals. Domain edges, NULL propagation over stored columns and result metadata have not had the full acceptance pass.",
@@ -4178,7 +4178,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1113",
-        "tests/sqllogic/tests/mysql_oracle.rs:6975"
+        "tests/sqllogic/tests/mysql_oracle.rs:6993"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle over literals. Domain edges, NULL propagation over stored columns and result metadata have not had the full acceptance pass.",
@@ -4890,13 +4890,14 @@
         "oracle:4426:outer aggregate subqueries",
         "oracle:4428:outer aggregate subqueries",
         "oracle:4448:exists over several columns",
-        "oracle:4482:truth of time values"
+        "oracle:4482:truth of time values",
+        "oracle:4486:enum below a set operation"
       ],
       "status": "implemented-unverified",
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:2287"
+        "crates/pintail-sql/src/binder/mod.rs:2391"
       ],
       "binderGuards": [
         "any arity"
@@ -4950,7 +4951,7 @@
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:472",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:336",
         "crates/pintail-exec/tests/integration/wide_row_checksum.rs:3",
-        "tests/sqllogic/tests/mysql_oracle.rs:2489"
+        "tests/sqllogic/tests/mysql_oracle.rs:2507"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -4995,7 +4996,7 @@
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4801"
+        "tests/sqllogic/tests/mysql_oracle.rs:4819"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a window function and compared with MySQL in the fixed oracle. Frames, peers under ties, NULL ordering and wire metadata have not had the full acceptance pass.",
@@ -5044,7 +5045,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/date_literal_fold.rs:2",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:2172",
-        "tests/sqllogic/tests/mysql_oracle.rs:3066",
+        "tests/sqllogic/tests/mysql_oracle.rs:3084",
         "tests/sqllogic/tests/support/oracle_calendar.rs:753"
       ],
       "verification": "historical-differential-cases",
@@ -5170,7 +5171,7 @@
         "if args.is_empty()"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:1214"
+        "tests/sqllogic/tests/mysql_oracle.rs:1232"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder arities omit MySQL fractional-precision or formatting overloads. Also verify statement-time and session-zone behavior.",
@@ -5296,7 +5297,7 @@
         "if args.is_empty()"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:1214",
+        "tests/sqllogic/tests/mysql_oracle.rs:1232",
         "tests/sqllogic/tests/support/oracle_operators.rs:210"
       ],
       "verification": "historical-differential-cases",
@@ -5476,7 +5477,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:11338"
+        "crates/pintail-sql/src/binder/mod.rs:11472"
       ],
       "binderGuards": [
         "if args.len() == 1"
@@ -5704,7 +5705,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:469",
         "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:201",
-        "tests/sqllogic/tests/mysql_oracle.rs:998",
+        "tests/sqllogic/tests/mysql_oracle.rs:1016",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:464"
       ],
       "verification": "historical-differential-cases",
@@ -5952,7 +5953,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1112"
+        "crates/pintail-sql/src/binder/function.rs:1137"
       ],
       "binderGuards": [
         "if args.len() == 2"
@@ -6315,14 +6316,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1114"
+        "crates/pintail-sql/src/binder/function.rs:1139"
       ],
       "binderGuards": [
         "if args.len() == 2"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1451",
-        "tests/sqllogic/tests/mysql_oracle.rs:1000",
+        "tests/sqllogic/tests/mysql_oracle.rs:1018",
         "tests/sqllogic/tests/support/oracle_calendar.rs:339",
         "tests/sqllogic/tests/support/oracle_lateral.rs:135"
       ],
@@ -6452,7 +6453,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1104"
+        "crates/pintail-sql/src/binder/function.rs:1129"
       ],
       "binderGuards": [
         "if args.len() == 1",
@@ -6509,7 +6510,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:447",
-        "tests/sqllogic/tests/mysql_oracle.rs:4453",
+        "tests/sqllogic/tests/mysql_oracle.rs:4471",
         "tests/sqllogic/tests/support/oracle_calendar.rs:287"
       ],
       "verification": "historical-differential-cases",
@@ -6549,16 +6550,16 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1104"
+        "crates/pintail-sql/src/binder/function.rs:1129"
       ],
       "binderGuards": [
         "if args.len() == 1"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:225",
-        "tests/sqllogic/tests/mysql_oracle.rs:1213",
+        "tests/sqllogic/tests/mysql_oracle.rs:1231",
         "tests/sqllogic/tests/support/oracle_calendar.rs:335",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:387"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:436"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -6606,7 +6607,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/counted_join_pairs.rs:811",
         "crates/pintail-exec/tests/integration/date_part_grouping.rs:134",
-        "tests/sqllogic/tests/mysql_oracle.rs:4439",
+        "tests/sqllogic/tests/mysql_oracle.rs:4457",
         "tests/sqllogic/tests/support/oracle_calendar.rs:288"
       ],
       "verification": "historical-differential-cases",
@@ -6657,7 +6658,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4440",
+        "tests/sqllogic/tests/mysql_oracle.rs:4458",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:462",
         "tests/sqllogic/tests/support/oracle_calendar.rs:290",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:176"
@@ -6739,7 +6740,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1110",
-        "tests/sqllogic/tests/mysql_oracle.rs:2506"
+        "tests/sqllogic/tests/mysql_oracle.rs:2524"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle over literals. Domain edges, NULL propagation over stored columns and result metadata have not had the full acceptance pass.",
@@ -6786,8 +6787,8 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/per_row_lanes.rs:364",
-        "tests/sqllogic/tests/mysql_oracle.rs:3829",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:510"
+        "tests/sqllogic/tests/mysql_oracle.rs:3847",
+        "tests/sqllogic/tests/support/oracle_prepared.rs:559"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -6830,7 +6831,7 @@
         "if args.len() >= 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4543"
+        "tests/sqllogic/tests/mysql_oracle.rs:4561"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -6871,7 +6872,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4497"
+        "tests/sqllogic/tests/mysql_oracle.rs:4515"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -6907,14 +6908,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1133"
+        "crates/pintail-sql/src/binder/function.rs:1158"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:245",
-        "tests/sqllogic/tests/mysql_oracle.rs:5544"
+        "tests/sqllogic/tests/mysql_oracle.rs:5562"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -6984,7 +6985,7 @@
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:194",
         "crates/pintail-exec/tests/integration/mtr_answer_drift.rs:96",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:481",
-        "tests/sqllogic/tests/mysql_oracle.rs:2794"
+        "tests/sqllogic/tests/mysql_oracle.rs:2812"
       ],
       "verification": "historical-differential-cases",
       "note": "Simple units have binding paths. Composite units/parser reachability and microseconds need explicit tests; documentation disagrees about composite EXTRACT support.",
@@ -7058,7 +7059,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:774",
         "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:242",
-        "tests/sqllogic/tests/mysql_oracle.rs:4543",
+        "tests/sqllogic/tests/mysql_oracle.rs:4561",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:177"
       ],
       "verification": "historical-differential-cases",
@@ -7103,9 +7104,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1394",
-        "tests/sqllogic/tests/mysql_oracle.rs:4532",
+        "tests/sqllogic/tests/mysql_oracle.rs:4550",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:178",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:416"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:465"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -7155,7 +7156,7 @@
       "binderGuards": [],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/declared_values.rs:357",
-        "tests/sqllogic/tests/mysql_oracle.rs:3281",
+        "tests/sqllogic/tests/mysql_oracle.rs:3299",
         "tests/sqllogic/tests/support/oracle_json_review.rs:287",
         "tests/sqllogic/tests/support/oracle_prepared.rs:195"
       ],
@@ -7207,8 +7208,8 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/decimal_internal_digits.rs:172",
         "crates/pintail-exec/tests/integration/declared_values.rs:256",
-        "crates/pintail-exec/tests/integration/draws_per_joined_row.rs:173",
-        "tests/sqllogic/tests/mysql_oracle.rs:3405"
+        "crates/pintail-exec/tests/integration/draws_per_joined_row.rs:177",
+        "tests/sqllogic/tests/mysql_oracle.rs:3423"
       ],
       "verification": "historical-differential-cases",
       "note": "Implemented numeric paths retain exact-decimal behavior, with documented result-metadata differences and precision/scale limits. A value-only comparison is insufficient.",
@@ -7362,7 +7363,7 @@
       "pintailEvidence": [],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:9167"
+        "tests/sqllogic/tests/mysql_oracle.rs:9185"
       ],
       "verification": "not-run",
       "note": "No binder name match. Check parser rewrites, dedicated syntax, wire handling and optional modules before declaring a gap.",
@@ -7404,7 +7405,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:3399"
+        "tests/sqllogic/tests/mysql_oracle.rs:3417"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -7448,7 +7449,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:454",
-        "tests/sqllogic/tests/mysql_oracle.rs:4458",
+        "tests/sqllogic/tests/mysql_oracle.rs:4476",
         "tests/sqllogic/tests/support/oracle_calendar.rs:616"
       ],
       "verification": "historical-differential-cases",
@@ -7492,7 +7493,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:547",
-        "tests/sqllogic/tests/mysql_oracle.rs:3061"
+        "tests/sqllogic/tests/mysql_oracle.rs:3079"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder arities omit MySQL fractional-precision or formatting overloads. Also verify statement-time and session-zone behavior.",
@@ -7832,7 +7833,8 @@
         "keyword argument"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:7142"
+        "crates/pintail-exec/tests/integration/set_form_names.rs:552",
+        "tests/sqllogic/tests/mysql_oracle.rs:7160"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound and compared with MySQL in the fixed oracle; the format name must be a constant.",
@@ -7920,7 +7922,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:501",
-        "tests/sqllogic/tests/mysql_oracle.rs:1628",
+        "tests/sqllogic/tests/mysql_oracle.rs:1646",
         "tests/sqllogic/tests/support/oracle_calendar.rs:504",
         "tests/sqllogic/tests/support/oracle_column_types.rs:109"
       ],
@@ -8349,7 +8351,7 @@
       "binderGuards": [],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/group_by_rollup.rs:3",
-        "tests/sqllogic/tests/mysql_oracle.rs:2510",
+        "tests/sqllogic/tests/mysql_oracle.rs:2528",
         "tests/sqllogic/tests/support/oracle_operators.rs:254"
       ],
       "verification": "historical-differential-cases",
@@ -8758,7 +8760,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1105"
+        "crates/pintail-sql/src/binder/function.rs:1130"
       ],
       "binderGuards": [
         "if args.len() == 1",
@@ -8802,7 +8804,7 @@
       "pintailEvidence": [],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:9168"
+        "tests/sqllogic/tests/mysql_oracle.rs:9186"
       ],
       "verification": "not-run",
       "note": "No binder name match. Check parser rewrites, dedicated syntax, wire handling and optional modules before declaring a gap.",
@@ -8988,7 +8990,7 @@
         "crates/pintail-exec/tests/integration/column_fold_edges.rs:72",
         "crates/pintail-exec/tests/integration/counted_join_pairs.rs:504",
         "crates/pintail-exec/tests/integration/declared_values.rs:216",
-        "crates/pintail-exec/tests/integration/draws_per_joined_row.rs:138"
+        "crates/pintail-exec/tests/integration/draws_per_joined_row.rs:142"
       ],
       "verification": "historical-differential-cases",
       "note": "Conditional evaluation exists; a documented DECIMAL branch-scale rendering difference remains.",
@@ -9180,7 +9182,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:474",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1607",
-        "tests/sqllogic/tests/mysql_oracle.rs:2494",
+        "tests/sqllogic/tests/mysql_oracle.rs:2512",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:181"
       ],
       "verification": "historical-differential-cases",
@@ -9223,7 +9225,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:475",
-        "tests/sqllogic/tests/mysql_oracle.rs:2496"
+        "tests/sqllogic/tests/mysql_oracle.rs:2514"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -9269,7 +9271,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2350"
+        "tests/sqllogic/tests/mysql_oracle.rs:2368"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -9310,7 +9312,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5617"
+        "tests/sqllogic/tests/mysql_oracle.rs:5635"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -9406,9 +9408,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:767",
-        "tests/sqllogic/tests/mysql_oracle.rs:3474",
+        "tests/sqllogic/tests/mysql_oracle.rs:3492",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:182",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:414"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:463"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -10742,9 +10744,9 @@
       ],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5778",
+        "tests/sqllogic/tests/mysql_oracle.rs:5796",
         "tests/sqllogic/tests/support/oracle_operators.rs:247",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:424"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:473"
       ],
       "verification": "historical-differential-cases",
       "note": "The INTERVAL(N, N1, ...) comparison function, compared with MySQL in the fixed oracle; docs/limitations.md records its difference over long unordered lists.",
@@ -10814,13 +10816,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9826"
+        "crates/pintail-sql/src/binder/mod.rs:9960"
       ],
       "binderGuards": [
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2348",
+        "tests/sqllogic/tests/mysql_oracle.rs:2366",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:50"
       ],
       "verification": "historical-differential-cases",
@@ -10854,13 +10856,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9827"
+        "crates/pintail-sql/src/binder/mod.rs:9961"
       ],
       "binderGuards": [
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2350",
+        "tests/sqllogic/tests/mysql_oracle.rs:2368",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:184"
       ],
       "verification": "historical-differential-cases",
@@ -10894,13 +10896,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9828"
+        "crates/pintail-sql/src/binder/mod.rs:9962"
       ],
       "binderGuards": [
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2351",
+        "tests/sqllogic/tests/mysql_oracle.rs:2369",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:185"
       ],
       "verification": "historical-differential-cases",
@@ -10936,13 +10938,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9829"
+        "crates/pintail-sql/src/binder/mod.rs:9963"
       ],
       "binderGuards": [
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2349",
+        "tests/sqllogic/tests/mysql_oracle.rs:2367",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:186"
       ],
       "verification": "historical-differential-cases",
@@ -11018,13 +11020,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9830"
+        "crates/pintail-sql/src/binder/mod.rs:9964"
       ],
       "binderGuards": [
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2352",
+        "tests/sqllogic/tests/mysql_oracle.rs:2370",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:187",
         "tests/sqllogic/tests/support/oracle_operators.rs:218"
       ],
@@ -11096,15 +11098,15 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9825"
+        "crates/pintail-sql/src/binder/mod.rs:9959"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2371",
+        "tests/sqllogic/tests/mysql_oracle.rs:2389",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:47",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:425"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:474"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -11166,7 +11168,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/lateral_derived_table.rs:386",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:140",
-        "tests/sqllogic/tests/mysql_oracle.rs:3969",
+        "tests/sqllogic/tests/mysql_oracle.rs:3987",
         "tests/sqllogic/tests/support/oracle_json_review.rs:244"
       ],
       "verification": "historical-differential-cases",
@@ -11211,7 +11213,7 @@
         "if args.len() >= 3 && args.len() % 2 == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5189"
+        "tests/sqllogic/tests/mysql_oracle.rs:5207"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound and compared with MySQL in the fixed oracle. A DECIMAL written into a document loses trailing zeros, as docs/limitations.md records for the JSON modification family.",
@@ -11253,7 +11255,7 @@
         "if args.len() >= 3 && args.len() % 2 == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5200"
+        "tests/sqllogic/tests/mysql_oracle.rs:5218"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound and compared with MySQL in the fixed oracle. A DECIMAL written into a document loses trailing zeros, as docs/limitations.md records for the JSON modification family.",
@@ -11302,7 +11304,7 @@
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:3445",
+        "tests/sqllogic/tests/mysql_oracle.rs:3463",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:392"
       ],
       "verification": "historical-differential-cases",
@@ -11349,13 +11351,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9831"
+        "crates/pintail-sql/src/binder/mod.rs:9965"
       ],
       "binderGuards": [
         "if matches!(args.len(), 2 | 3)"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:1983",
+        "tests/sqllogic/tests/mysql_oracle.rs:2001",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:189",
         "tests/sqllogic/tests/support/oracle_operators.rs:509"
       ],
@@ -11397,14 +11399,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9832"
+        "crates/pintail-sql/src/binder/mod.rs:9966"
       ],
       "binderGuards": [
         "if args.len() >= 3"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:373",
-        "tests/sqllogic/tests/mysql_oracle.rs:2393",
+        "tests/sqllogic/tests/mysql_oracle.rs:2411",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:190",
         "tests/sqllogic/tests/support/oracle_operators.rs:473"
       ],
@@ -11449,7 +11451,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:431",
-        "tests/sqllogic/tests/mysql_oracle.rs:2476",
+        "tests/sqllogic/tests/mysql_oracle.rs:2494",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:191"
       ],
       "verification": "historical-differential-cases",
@@ -11632,7 +11634,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:404",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:145",
-        "tests/sqllogic/tests/mysql_oracle.rs:2459"
+        "tests/sqllogic/tests/mysql_oracle.rs:2477"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -11677,7 +11679,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:396",
-        "tests/sqllogic/tests/mysql_oracle.rs:3221"
+        "tests/sqllogic/tests/mysql_oracle.rs:3239"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -11743,7 +11745,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/per_row_lanes.rs:327",
         "crates/pintail-exec/tests/integration/projection_error_order.rs:100",
-        "tests/sqllogic/tests/mysql_oracle.rs:1984",
+        "tests/sqllogic/tests/mysql_oracle.rs:2002",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:547"
       ],
       "verification": "historical-differential-cases",
@@ -11785,7 +11787,7 @@
         "if args.len() >= 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5211"
+        "tests/sqllogic/tests/mysql_oracle.rs:5229"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound and compared with MySQL in the fixed oracle. A DECIMAL written into a document loses trailing zeros, as docs/limitations.md records for the JSON modification family.",
@@ -11831,7 +11833,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:428",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:150",
-        "tests/sqllogic/tests/mysql_oracle.rs:2468"
+        "tests/sqllogic/tests/mysql_oracle.rs:2486"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -11874,7 +11876,7 @@
         "if args.len() >= 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5211"
+        "tests/sqllogic/tests/mysql_oracle.rs:5229"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound and compared with MySQL in the fixed oracle. A DECIMAL written into a document loses trailing zeros, as docs/limitations.md records for the JSON modification family.",
@@ -11932,7 +11934,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:238",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:140",
-        "tests/sqllogic/tests/mysql_oracle.rs:3964",
+        "tests/sqllogic/tests/mysql_oracle.rs:3982",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:568"
       ],
       "verification": "historical-differential-cases",
@@ -11977,7 +11979,7 @@
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:3441"
+        "tests/sqllogic/tests/mysql_oracle.rs:3459"
       ],
       "verification": "historical-differential-cases",
       "note": "JSON identity is implemented, but typed members, numeric scale, temporal formatting and some comparison contexts remain restricted. Reconcile conflicting older documentation using the code and oracle.",
@@ -12014,14 +12016,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9833"
+        "crates/pintail-sql/src/binder/mod.rs:9967"
       ],
       "binderGuards": [
         "if args.len() == 2"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:433",
-        "tests/sqllogic/tests/mysql_oracle.rs:2393",
+        "tests/sqllogic/tests/mysql_oracle.rs:2411",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:193",
         "tests/sqllogic/tests/support/oracle_operators.rs:514"
       ],
@@ -12066,7 +12068,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:459",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:150",
-        "tests/sqllogic/tests/mysql_oracle.rs:2477"
+        "tests/sqllogic/tests/mysql_oracle.rs:2495"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -12110,7 +12112,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:432",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:157",
-        "tests/sqllogic/tests/mysql_oracle.rs:2477"
+        "tests/sqllogic/tests/mysql_oracle.rs:2495"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -12152,7 +12154,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:406",
-        "tests/sqllogic/tests/mysql_oracle.rs:2461"
+        "tests/sqllogic/tests/mysql_oracle.rs:2479"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -12196,7 +12198,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:405",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:145",
-        "tests/sqllogic/tests/mysql_oracle.rs:2460"
+        "tests/sqllogic/tests/mysql_oracle.rs:2478"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -12308,7 +12310,7 @@
         "if matches!(args.len(), 3 | 4)"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:3424",
+        "tests/sqllogic/tests/mysql_oracle.rs:3442",
         "tests/sqllogic/tests/support/oracle_operators.rs:514"
       ],
       "verification": "historical-differential-cases",
@@ -12354,7 +12356,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:402",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:145",
-        "tests/sqllogic/tests/mysql_oracle.rs:2457"
+        "tests/sqllogic/tests/mysql_oracle.rs:2475"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -12583,8 +12585,8 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_table.rs:236",
         "crates/pintail-exec/tests/integration/lateral_derived_table.rs:386",
-        "tests/sqllogic/tests/mysql_oracle.rs:8987",
-        "tests/sqllogic/tests/support/oracle_json_review.rs:207"
+        "crates/pintail-exec/tests/integration/set_form_names.rs:409",
+        "tests/sqllogic/tests/mysql_oracle.rs:9005"
       ],
       "verification": "historical-differential-cases",
       "note": "A table factor evaluated per outer row, compared with MySQL in the fixed oracle: ordinality, nested paths, EXISTS PATH, ON EMPTY and ON ERROR. The column types it accepts and the remaining differences are listed in docs/limitations.md.",
@@ -12648,7 +12650,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:1701",
+        "tests/sqllogic/tests/mysql_oracle.rs:1719",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:544",
         "tests/sqllogic/tests/support/oracle_json_table.rs:79",
         "tests/sqllogic/tests/support/oracle_operators.rs:199"
@@ -12724,7 +12726,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:138",
         "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:236",
-        "tests/sqllogic/tests/mysql_oracle.rs:1662"
+        "tests/sqllogic/tests/mysql_oracle.rs:1680"
       ],
       "verification": "historical-differential-cases",
       "note": "Direct projections have specialized wire metadata; wrapping or deriving the expression can lose it.",
@@ -12764,13 +12766,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9834"
+        "crates/pintail-sql/src/binder/mod.rs:9968"
       ],
       "binderGuards": [
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2267",
+        "tests/sqllogic/tests/mysql_oracle.rs:2285",
         "tests/sqllogic/tests/support/oracle_json_review.rs:218",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:48"
       ],
@@ -12819,7 +12821,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:389",
-        "tests/sqllogic/tests/mysql_oracle.rs:3433"
+        "tests/sqllogic/tests/mysql_oracle.rs:3451"
       ],
       "verification": "historical-differential-cases",
       "note": "JSON identity is implemented, but typed members, numeric scale, temporal formatting and some comparison contexts remain restricted. Reconcile conflicting older documentation using the code and oracle.",
@@ -12876,7 +12878,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/declared_values.rs:357",
         "crates/pintail-exec/tests/integration/per_row_lanes.rs:365",
-        "tests/sqllogic/tests/mysql_oracle.rs:3259",
+        "tests/sqllogic/tests/mysql_oracle.rs:3277",
         "tests/sqllogic/tests/support/oracle_prepared.rs:169"
       ],
       "verification": "historical-differential-cases",
@@ -12935,7 +12937,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:988",
-        "tests/sqllogic/tests/mysql_oracle.rs:4453",
+        "tests/sqllogic/tests/mysql_oracle.rs:4471",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:463",
         "tests/sqllogic/tests/support/oracle_calendar.rs:337"
       ],
@@ -13016,7 +13018,7 @@
       ],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:3282",
+        "tests/sqllogic/tests/mysql_oracle.rs:3300",
         "tests/sqllogic/tests/support/oracle_prepared.rs:196"
       ],
       "verification": "historical-differential-cases",
@@ -13059,7 +13061,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:1211",
+        "tests/sqllogic/tests/mysql_oracle.rs:1229",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:587"
       ],
       "verification": "historical-differential-cases",
@@ -13109,7 +13111,7 @@
       ],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2015",
+        "tests/sqllogic/tests/mysql_oracle.rs:2033",
         "tests/sqllogic/tests/support/oracle_prepared.rs:170"
       ],
       "verification": "historical-differential-cases",
@@ -13157,7 +13159,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/fanout_join_aggregates.rs:265",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:502",
-        "tests/sqllogic/tests/mysql_oracle.rs:1629",
+        "tests/sqllogic/tests/mysql_oracle.rs:1647",
         "tests/sqllogic/tests/support/oracle_json_review.rs:72"
       ],
       "verification": "historical-differential-cases",
@@ -13308,7 +13310,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/group_by_rollup.rs:270",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:150",
-        "tests/sqllogic/tests/mysql_oracle.rs:971",
+        "tests/sqllogic/tests/mysql_oracle.rs:989",
         "tests/sqllogic/tests/support/oracle_operators.rs:402"
       ],
       "verification": "historical-differential-cases",
@@ -13385,8 +13387,8 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/dictionary_text.rs:153",
         "crates/pintail-exec/tests/integration/filter_kernels.rs:142",
-        "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:195",
-        "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:192"
+        "crates/pintail-exec/tests/integration/join_probe_rounds.rs:355",
+        "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:195"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -13523,7 +13525,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4502"
+        "tests/sqllogic/tests/mysql_oracle.rs:4520"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -13786,9 +13788,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:415",
-        "tests/sqllogic/tests/mysql_oracle.rs:972",
+        "tests/sqllogic/tests/mysql_oracle.rs:990",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:196",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:413"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:462"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -13830,7 +13832,7 @@
         "if args.len() == 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4502"
+        "tests/sqllogic/tests/mysql_oracle.rs:4520"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -13871,7 +13873,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4503"
+        "tests/sqllogic/tests/mysql_oracle.rs:4521"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -13912,7 +13914,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4502"
+        "tests/sqllogic/tests/mysql_oracle.rs:4520"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -14162,7 +14164,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4670"
+        "tests/sqllogic/tests/mysql_oracle.rs:4688"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -14198,13 +14200,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1133"
+        "crates/pintail-sql/src/binder/function.rs:1158"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5805"
+        "tests/sqllogic/tests/mysql_oracle.rs:5823"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -14247,7 +14249,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:530",
-        "tests/sqllogic/tests/mysql_oracle.rs:4464"
+        "tests/sqllogic/tests/mysql_oracle.rs:4482"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -14298,7 +14300,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:725",
-        "tests/sqllogic/tests/mysql_oracle.rs:3249",
+        "tests/sqllogic/tests/mysql_oracle.rs:3267",
         "tests/sqllogic/tests/support/oracle_operators.rs:392"
       ],
       "verification": "historical-differential-cases",
@@ -14606,7 +14608,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:2287"
+        "crates/pintail-sql/src/binder/mod.rs:2391"
       ],
       "binderGuards": [
         "any arity"
@@ -14979,7 +14981,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:472",
         "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:240",
-        "tests/sqllogic/tests/mysql_oracle.rs:2477",
+        "tests/sqllogic/tests/mysql_oracle.rs:2495",
         "tests/sqllogic/tests/support/oracle_operators.rs:458"
       ],
       "verification": "historical-differential-cases",
@@ -15019,14 +15021,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1108"
+        "crates/pintail-sql/src/binder/function.rs:1133"
       ],
       "binderGuards": [
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4775",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:398"
+        "tests/sqllogic/tests/mysql_oracle.rs:4793",
+        "tests/sqllogic/tests/support/oracle_prepared.rs:447"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -15078,7 +15080,7 @@
         "if matches!(args.len(), 2 | 3)"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4681",
+        "tests/sqllogic/tests/mysql_oracle.rs:4699",
         "tests/sqllogic/tests/support/oracle_operators.rs:241"
       ],
       "verification": "historical-differential-cases",
@@ -15294,7 +15296,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:2287"
+        "crates/pintail-sql/src/binder/mod.rs:2391"
       ],
       "binderGuards": [
         "any arity"
@@ -15343,7 +15345,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1106"
+        "crates/pintail-sql/src/binder/function.rs:1131"
       ],
       "binderGuards": [
         "if args.len() == 1",
@@ -15399,10 +15401,10 @@
         "if args.len() == 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4507",
+        "crates/pintail-exec/tests/integration/out_of_range_diagnostics.rs:144",
+        "tests/sqllogic/tests/mysql_oracle.rs:4525",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:202",
-        "tests/sqllogic/tests/support/oracle_operators.rs:135",
-        "tests/sqllogic/tests/support/oracle_physical.rs:158"
+        "tests/sqllogic/tests/support/oracle_operators.rs:135"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -15546,7 +15548,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1103"
+        "crates/pintail-sql/src/binder/function.rs:1128"
       ],
       "binderGuards": [
         "if args.len() == 1",
@@ -15602,7 +15604,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:448",
-        "tests/sqllogic/tests/mysql_oracle.rs:4454",
+        "tests/sqllogic/tests/mysql_oracle.rs:4472",
         "tests/sqllogic/tests/support/oracle_calendar.rs:291"
       ],
       "verification": "historical-differential-cases",
@@ -15827,7 +15829,7 @@
       ],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4817",
+        "tests/sqllogic/tests/mysql_oracle.rs:4835",
         "tests/sqllogic/tests/support/oracle_prepared.rs:196"
       ],
       "verification": "historical-differential-cases",
@@ -15869,8 +15871,8 @@
       ],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:3275",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:511"
+        "tests/sqllogic/tests/mysql_oracle.rs:3293",
+        "tests/sqllogic/tests/support/oracle_prepared.rs:560"
       ],
       "verification": "historical-differential-cases",
       "note": "Dedicated window dispatch exists and is missed by the older name extractor. Literal argument restrictions and explicit NULL treatment need MySQL comparison.",
@@ -16014,7 +16016,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9930"
+        "crates/pintail-sql/src/binder/mod.rs:10064"
       ],
       "binderGuards": [
         "if args.len() == 2"
@@ -16022,7 +16024,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/declared_values.rs:224",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1528",
-        "tests/sqllogic/tests/mysql_oracle.rs:987",
+        "tests/sqllogic/tests/mysql_oracle.rs:1005",
         "tests/sqllogic/tests/support/oracle_calendar.rs:504"
       ],
       "verification": "historical-differential-cases",
@@ -16066,7 +16068,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:473",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1300",
-        "tests/sqllogic/tests/mysql_oracle.rs:2493"
+        "tests/sqllogic/tests/mysql_oracle.rs:2511"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -16107,7 +16109,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4687",
+        "tests/sqllogic/tests/mysql_oracle.rs:4705",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:204"
       ],
       "verification": "historical-differential-cases",
@@ -16150,8 +16152,8 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:638",
-        "tests/sqllogic/tests/mysql_oracle.rs:4538",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:412"
+        "tests/sqllogic/tests/mysql_oracle.rs:4556",
+        "tests/sqllogic/tests/support/oracle_prepared.rs:461"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -16195,7 +16197,7 @@
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4801"
+        "tests/sqllogic/tests/mysql_oracle.rs:4819"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a window function and compared with MySQL in the fixed oracle. Frames, peers under ties, NULL ordering and wire metadata have not had the full acceptance pass.",
@@ -16237,9 +16239,9 @@
         "if args.len() == 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:7092",
+        "tests/sqllogic/tests/mysql_oracle.rs:7110",
         "tests/sqllogic/tests/support/oracle_calendar.rs:714",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:405"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:454"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -16281,9 +16283,9 @@
         "if args.len() == 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:7093",
+        "tests/sqllogic/tests/mysql_oracle.rs:7111",
         "tests/sqllogic/tests/support/oracle_calendar.rs:714",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:406"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:455"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -16325,7 +16327,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1317",
-        "tests/sqllogic/tests/mysql_oracle.rs:2506"
+        "tests/sqllogic/tests/mysql_oracle.rs:2524"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -16361,7 +16363,7 @@
       ],
       "binderGuards": [],
       "testOccurrences": [
-        "crates/pintail-exec/tests/integration/counted_join_pairs.rs:1030",
+        "crates/pintail-exec/tests/integration/counted_join_pairs.rs:1032",
         "crates/pintail-exec/tests/integration/spatial_parity.rs:26",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:52"
       ],
@@ -16529,7 +16531,7 @@
         "if args.len() == 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4497"
+        "tests/sqllogic/tests/mysql_oracle.rs:4515"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -16642,9 +16644,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:226",
-        "tests/sqllogic/tests/mysql_oracle.rs:4439",
+        "tests/sqllogic/tests/mysql_oracle.rs:4457",
         "tests/sqllogic/tests/support/oracle_calendar.rs:336",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:394"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:443"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -16681,13 +16683,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1133"
+        "crates/pintail-sql/src/binder/function.rs:1158"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5797"
+        "tests/sqllogic/tests/mysql_oracle.rs:5815"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -16729,7 +16731,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1111",
-        "tests/sqllogic/tests/mysql_oracle.rs:2507"
+        "tests/sqllogic/tests/mysql_oracle.rs:2525"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle over literals. Domain edges, NULL propagation over stored columns and result metadata have not had the full acceptance pass.",
@@ -16867,9 +16869,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/per_row_lanes.rs:362",
-        "tests/sqllogic/tests/mysql_oracle.rs:3829",
+        "tests/sqllogic/tests/mysql_oracle.rs:3847",
         "tests/sqllogic/tests/support/oracle_calendar.rs:809",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:509"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:558"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -16924,9 +16926,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1818",
-        "tests/sqllogic/tests/mysql_oracle.rs:2688",
+        "tests/sqllogic/tests/mysql_oracle.rs:2706",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:205",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:418"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:467"
       ],
       "verification": "historical-differential-cases",
       "note": "Rust regex subset differs from ICU; lookaround/backreferences and longer positional overloads are restricted. REGEXP_LIKE supports match_type.",
@@ -17004,7 +17006,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1169",
         "crates/pintail-exec/tests/integration/regex_backtracking_budget.rs:101",
-        "tests/sqllogic/tests/mysql_oracle.rs:3479",
+        "tests/sqllogic/tests/mysql_oracle.rs:3497",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:206"
       ],
       "verification": "historical-differential-cases",
@@ -17070,7 +17072,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1819",
-        "tests/sqllogic/tests/mysql_oracle.rs:2690"
+        "tests/sqllogic/tests/mysql_oracle.rs:2708"
       ],
       "verification": "historical-differential-cases",
       "note": "Rust regex subset differs from ICU; lookaround/backreferences and longer positional overloads are restricted. REGEXP_LIKE supports match_type.",
@@ -17130,7 +17132,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1817",
-        "tests/sqllogic/tests/mysql_oracle.rs:2689"
+        "tests/sqllogic/tests/mysql_oracle.rs:2707"
       ],
       "verification": "historical-differential-cases",
       "note": "Rust regex subset differs from ICU; lookaround/backreferences and longer positional overloads are restricted. REGEXP_LIKE supports match_type.",
@@ -17292,10 +17294,10 @@
         "if args.len() == 2"
       ],
       "testOccurrences": [
-        "crates/pintail-exec/tests/integration/counted_join_pairs.rs:1064",
-        "crates/pintail-exec/tests/integration/json_table.rs:576",
-        "crates/pintail-exec/tests/integration/lateral_derived_table.rs:28",
-        "crates/pintail-exec/tests/integration/mixed_collation_grouping.rs:408"
+        "crates/pintail-exec/tests/integration/counted_join_pairs.rs:1066",
+        "crates/pintail-exec/tests/integration/deep_statements.rs:213",
+        "crates/pintail-exec/tests/integration/join_probe_rounds.rs:356",
+        "crates/pintail-exec/tests/integration/json_table.rs:576"
       ],
       "verification": "historical-differential-cases",
       "note": "Result is capped at 4096 bytes; MySQL uses its packet-size limit. Test multi-byte length, padding and oversize errors.",
@@ -17435,7 +17437,7 @@
         "crates/pintail-exec/tests/integration/block_skip_bench.rs:227",
         "crates/pintail-exec/tests/integration/counted_join_pairs.rs:823",
         "crates/pintail-exec/tests/integration/decimal_average_exactness.rs:379",
-        "crates/pintail-exec/tests/integration/distinct_unit_keys.rs:265"
+        "crates/pintail-exec/tests/integration/deep_statements.rs:185"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -17480,7 +17482,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/per_row_lanes.rs:260",
         "crates/pintail-exec/tests/integration/selection_cost.rs:227",
-        "tests/sqllogic/tests/mysql_oracle.rs:4527"
+        "tests/sqllogic/tests/mysql_oracle.rs:4545"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -17620,7 +17622,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:151",
-        "tests/sqllogic/tests/mysql_oracle.rs:972",
+        "tests/sqllogic/tests/mysql_oracle.rs:990",
         "tests/sqllogic/tests/support/oracle_operators.rs:402"
       ],
       "verification": "historical-differential-cases",
@@ -17789,7 +17791,7 @@
       "binderGuards": [],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/subquery_join_survey.rs:470",
-        "tests/sqllogic/tests/mysql_oracle.rs:9249",
+        "tests/sqllogic/tests/mysql_oracle.rs:9267",
         "tests/sqllogic/tests/support/oracle_calendar.rs:229"
       ],
       "verification": "not-run",
@@ -17919,9 +17921,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:771",
+        "crates/pintail-exec/tests/integration/outer_set_subquery.rs:771",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:108",
-        "tests/sqllogic/tests/mysql_oracle.rs:2004",
-        "tests/sqllogic/tests/support/oracle_boundaries.rs:408"
+        "tests/sqllogic/tests/mysql_oracle.rs:2022"
       ],
       "verification": "historical-differential-cases",
       "note": "Result is capped at 4096 bytes; MySQL uses its packet-size limit. Test multi-byte length, padding and oversize errors.",
@@ -17965,7 +17967,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4670"
+        "tests/sqllogic/tests/mysql_oracle.rs:4688"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -18053,7 +18055,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:202",
-        "tests/sqllogic/tests/mysql_oracle.rs:3330",
+        "tests/sqllogic/tests/mysql_oracle.rs:3348",
         "tests/sqllogic/tests/support/oracle_operators.rs:392"
       ],
       "verification": "historical-differential-cases",
@@ -18093,7 +18095,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1107"
+        "crates/pintail-sql/src/binder/function.rs:1132"
       ],
       "binderGuards": [
         "if args.len() == 1",
@@ -18103,7 +18105,7 @@
         "crates/pintail-exec/tests/integration/fused_fold_rounds.rs:523",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:227",
         "crates/pintail-exec/tests/integration/per_row_lanes.rs:288",
-        "tests/sqllogic/tests/mysql_oracle.rs:3057"
+        "tests/sqllogic/tests/mysql_oracle.rs:3075"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -18228,7 +18230,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:471",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:641",
-        "tests/sqllogic/tests/mysql_oracle.rs:2487",
+        "tests/sqllogic/tests/mysql_oracle.rs:2505",
         "tests/sqllogic/tests/support/oracle_operators.rs:231"
       ],
       "verification": "historical-differential-cases",
@@ -18271,7 +18273,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:471",
-        "tests/sqllogic/tests/mysql_oracle.rs:2487"
+        "tests/sqllogic/tests/mysql_oracle.rs:2505"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -18314,9 +18316,9 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4492",
+        "tests/sqllogic/tests/mysql_oracle.rs:4510",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:208",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:429"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:478"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -18358,7 +18360,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1102",
-        "tests/sqllogic/tests/mysql_oracle.rs:2505"
+        "tests/sqllogic/tests/mysql_oracle.rs:2523"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle over literals. Domain edges, NULL propagation over stored columns and result metadata have not had the full acceptance pass.",
@@ -18394,8 +18396,8 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/fused_fold_interrupts.rs:372",
         "crates/pintail-exec/tests/integration/recreated_table_lookup.rs:128",
-        "crates/pintail-exec/tests/memory_calibration.rs:166",
-        "tests/sqllogic/tests/mysql_oracle.rs:218"
+        "crates/pintail-exec/tests/integration/spilled_group_folds.rs:372",
+        "crates/pintail-exec/tests/memory_calibration.rs:166"
       ],
       "verification": "not-run",
       "note": "No binder name match. Check parser rewrites, dedicated syntax, wire handling and optional modules before declaring a gap.",
@@ -18439,7 +18441,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1097",
         "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:248",
-        "tests/sqllogic/tests/mysql_oracle.rs:2504"
+        "tests/sqllogic/tests/mysql_oracle.rs:2522"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle, including the SOUNDS LIKE spelling. Non-ASCII letters and result metadata have not had the full acceptance pass.",
@@ -18518,7 +18520,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:869",
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:101",
-        "tests/sqllogic/tests/mysql_oracle.rs:2003"
+        "tests/sqllogic/tests/mysql_oracle.rs:2021"
       ],
       "verification": "historical-differential-cases",
       "note": "Result is capped at 4096 bytes; MySQL uses its packet-size limit. Test multi-byte length, padding and oversize errors.",
@@ -18562,7 +18564,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/column_fold_edges.rs:368",
-        "tests/sqllogic/tests/mysql_oracle.rs:4497",
+        "tests/sqllogic/tests/mysql_oracle.rs:4515",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:209"
       ],
       "verification": "historical-differential-cases",
@@ -21931,14 +21933,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8077"
+        "crates/pintail-sql/src/binder/mod.rs:8202"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1496",
-        "tests/sqllogic/tests/mysql_oracle.rs:3108"
+        "tests/sqllogic/tests/mysql_oracle.rs:3126"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -21973,7 +21975,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8077"
+        "crates/pintail-sql/src/binder/mod.rs:8202"
       ],
       "binderGuards": [
         "any arity"
@@ -22021,14 +22023,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8077"
+        "crates/pintail-sql/src/binder/mod.rs:8202"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/column_fold_edges.rs:345",
-        "tests/sqllogic/tests/mysql_oracle.rs:3107"
+        "tests/sqllogic/tests/mysql_oracle.rs:3125"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -22065,13 +22067,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8078"
+        "crates/pintail-sql/src/binder/mod.rs:8203"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:3107"
+        "tests/sqllogic/tests/mysql_oracle.rs:3125"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -22116,7 +22118,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mtr_answer_drift.rs:121",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:849",
-        "tests/sqllogic/tests/mysql_oracle.rs:4470"
+        "tests/sqllogic/tests/mysql_oracle.rs:4488"
       ],
       "verification": "historical-differential-cases",
       "note": "Literal/dynamic formats have different rejection and metadata behavior. Time-only formats and week/year reconstruction remain documented gaps.",
@@ -22160,15 +22162,15 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:9841"
+        "crates/pintail-sql/src/binder/mod.rs:9975"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:2393",
+        "tests/sqllogic/tests/mysql_oracle.rs:2411",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:49",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:417"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:466"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -22217,7 +22219,7 @@
         "shared binder path"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4754",
+        "tests/sqllogic/tests/mysql_oracle.rs:4772",
         "tests/sqllogic/tests/support/oracle_calendar.rs:560",
         "tests/sqllogic/tests/support/oracle_operators.rs:236"
       ],
@@ -22263,7 +22265,7 @@
         "if matches!(args.len(), 2 | 3)"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:1210",
+        "tests/sqllogic/tests/mysql_oracle.rs:1228",
         "tests/sqllogic/tests/support/oracle_operators.rs:402"
       ],
       "verification": "historical-differential-cases",
@@ -22429,7 +22431,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:132",
         "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:191",
-        "tests/sqllogic/tests/mysql_oracle.rs:970",
+        "tests/sqllogic/tests/mysql_oracle.rs:988",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:404"
       ],
       "verification": "historical-differential-cases",
@@ -22474,7 +22476,7 @@
         "if args.len() == 3"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:3235"
+        "tests/sqllogic/tests/mysql_oracle.rs:3253"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -22564,7 +22566,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:266",
-        "tests/sqllogic/tests/mysql_oracle.rs:7064",
+        "tests/sqllogic/tests/mysql_oracle.rs:7082",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:524",
         "tests/sqllogic/tests/support/oracle_calendar.rs:647"
       ],
@@ -22913,7 +22915,7 @@
         "if args.is_empty()"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:7040",
+        "tests/sqllogic/tests/mysql_oracle.rs:7058",
         "tests/sqllogic/tests/support/oracle_operators.rs:210"
       ],
       "verification": "historical-differential-cases",
@@ -22988,7 +22990,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1104",
-        "tests/sqllogic/tests/mysql_oracle.rs:2505"
+        "tests/sqllogic/tests/mysql_oracle.rs:2523"
       ],
       "verification": "historical-differential-cases",
       "note": "Bound as a scalar function and compared with MySQL in the fixed oracle over literals. Domain edges, NULL propagation over stored columns and result metadata have not had the full acceptance pass.",
@@ -23080,14 +23082,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:5221"
+        "crates/pintail-sql/src/binder/mod.rs:5335"
       ],
       "binderGuards": [
         "if args.len() == 1"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:486",
-        "tests/sqllogic/tests/mysql_oracle.rs:3171",
+        "tests/sqllogic/tests/mysql_oracle.rs:3189",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:3",
         "tests/sqllogic/tests/support/oracle_calendar.rs:694"
       ],
@@ -23172,13 +23174,13 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1113"
+        "crates/pintail-sql/src/binder/function.rs:1138"
       ],
       "binderGuards": [
         "if args.len() == 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:7070",
+        "tests/sqllogic/tests/mysql_oracle.rs:7088",
         "tests/sqllogic/tests/support/oracle_calendar.rs:630"
       ],
       "verification": "historical-differential-cases",
@@ -23275,7 +23277,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:479",
         "crates/pintail-exec/tests/integration/per_row_lanes.rs:287",
-        "tests/sqllogic/tests/mysql_oracle.rs:4459",
+        "tests/sqllogic/tests/mysql_oracle.rs:4477",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:519"
       ],
       "verification": "historical-differential-cases",
@@ -23373,7 +23375,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:727",
-        "tests/sqllogic/tests/mysql_oracle.rs:4974",
+        "tests/sqllogic/tests/mysql_oracle.rs:4992",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:525",
         "tests/sqllogic/tests/support/oracle_calendar.rs:694"
       ],
@@ -23477,7 +23479,8 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:2207",
-        "tests/sqllogic/tests/mysql_oracle.rs:2741",
+        "crates/pintail-exec/tests/integration/set_form_names.rs:304",
+        "tests/sqllogic/tests/mysql_oracle.rs:2759",
         "tests/sqllogic/tests/support/oracle_calendar.rs:561"
       ],
       "verification": "historical-differential-cases",
@@ -23548,9 +23551,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:2209",
-        "tests/sqllogic/tests/mysql_oracle.rs:2742",
-        "tests/sqllogic/tests/support/oracle_boundaries.rs:468",
-        "tests/sqllogic/tests/support/oracle_calendar.rs:562"
+        "crates/pintail-exec/tests/integration/set_form_names.rs:303",
+        "tests/sqllogic/tests/mysql_oracle.rs:2760",
+        "tests/sqllogic/tests/support/oracle_boundaries.rs:468"
       ],
       "verification": "historical-differential-cases",
       "note": "Simple units have binding paths. Composite units/parser reachability and microseconds need explicit tests; documentation disagrees about composite EXTRACT support.",
@@ -23593,7 +23596,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/string_packet_limit.rs:135",
-        "tests/sqllogic/tests/mysql_oracle.rs:3324"
+        "tests/sqllogic/tests/mysql_oracle.rs:3342"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -23642,9 +23645,9 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:453",
-        "tests/sqllogic/tests/mysql_oracle.rs:4458",
-        "tests/sqllogic/tests/support/oracle_calendar.rs:292",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:399"
+        "crates/pintail-exec/tests/integration/out_of_range_diagnostics.rs:160",
+        "tests/sqllogic/tests/mysql_oracle.rs:4476",
+        "tests/sqllogic/tests/support/oracle_calendar.rs:292"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -23689,9 +23692,9 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5490",
+        "tests/sqllogic/tests/mysql_oracle.rs:5508",
         "tests/sqllogic/tests/support/oracle_calendar.rs:338",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:400"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:449"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -23834,7 +23837,7 @@
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:190",
         "crates/pintail-exec/tests/integration/pairs_fixture.rs:107",
-        "tests/sqllogic/tests/mysql_oracle.rs:647",
+        "tests/sqllogic/tests/mysql_oracle.rs:659",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:412"
       ],
       "verification": "historical-differential-cases",
@@ -23934,7 +23937,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:1211",
+        "tests/sqllogic/tests/mysql_oracle.rs:1229",
         "tests/sqllogic/tests/support/oracle_boundaries.rs:587"
       ],
       "verification": "historical-differential-cases",
@@ -24043,7 +24046,7 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4538"
+        "tests/sqllogic/tests/mysql_oracle.rs:4556"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -24092,16 +24095,16 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1115"
+        "crates/pintail-sql/src/binder/function.rs:1140"
       ],
       "binderGuards": [
         "if args.len() <= 1"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:560",
-        "tests/sqllogic/tests/mysql_oracle.rs:3061",
+        "tests/sqllogic/tests/mysql_oracle.rs:3079",
         "tests/sqllogic/tests/support/oracle_calendar.rs:489",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:401"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:450"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -24242,8 +24245,8 @@
       "binderGuards": [],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/key_lookup_join.rs:60",
-        "tests/sqllogic/tests/mysql_oracle.rs:9069",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:1124",
+        "tests/sqllogic/tests/mysql_oracle.rs:9087",
+        "tests/sqllogic/tests/support/oracle_prepared.rs:1175",
         "tests/sqllogic/tests/support/oracle_transport.rs:90"
       ],
       "verification": "not-run",
@@ -24386,7 +24389,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:2174",
-        "tests/sqllogic/tests/mysql_oracle.rs:7039",
+        "tests/sqllogic/tests/mysql_oracle.rs:7057",
         "tests/sqllogic/tests/support/oracle_operators.rs:210"
       ],
       "verification": "historical-differential-cases",
@@ -24433,7 +24436,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/json_bin_collation.rs:502",
-        "tests/sqllogic/tests/mysql_oracle.rs:6904",
+        "tests/sqllogic/tests/mysql_oracle.rs:6922",
         "tests/sqllogic/tests/support/oracle_operators.rs:218"
       ],
       "verification": "historical-differential-cases",
@@ -24479,7 +24482,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/counted_join_pairs.rs:497",
-        "tests/sqllogic/tests/mysql_oracle.rs:6989",
+        "tests/sqllogic/tests/mysql_oracle.rs:7007",
         "tests/sqllogic/tests/support/oracle_operators.rs:220"
       ],
       "verification": "historical-differential-cases",
@@ -24525,7 +24528,7 @@
         "if args.len() == 2"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:5065",
+        "tests/sqllogic/tests/mysql_oracle.rs:5083",
         "tests/sqllogic/tests/support/oracle_operators.rs:218"
       ],
       "verification": "historical-differential-cases",
@@ -24632,14 +24635,14 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8079"
+        "crates/pintail-sql/src/binder/mod.rs:8204"
       ],
       "binderGuards": [
         "any arity"
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/column_fold_edges.rs:345",
-        "tests/sqllogic/tests/mysql_oracle.rs:3108"
+        "tests/sqllogic/tests/mysql_oracle.rs:3126"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -24676,7 +24679,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8080"
+        "crates/pintail-sql/src/binder/mod.rs:8205"
       ],
       "binderGuards": [
         "any arity"
@@ -24685,7 +24688,7 @@
         "crates/pintail-exec/tests/integration/column_fold_edges.rs:344",
         "crates/pintail-exec/tests/integration/distinct_unit_keys.rs:554",
         "crates/pintail-exec/tests/integration/observation_folds.rs:159",
-        "tests/sqllogic/tests/mysql_oracle.rs:3108"
+        "tests/sqllogic/tests/mysql_oracle.rs:3126"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -24721,7 +24724,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/mod.rs:8079"
+        "crates/pintail-sql/src/binder/mod.rs:8204"
       ],
       "binderGuards": [
         "any arity"
@@ -24730,7 +24733,7 @@
         "crates/pintail-exec/tests/integration/aggregate_path_survey.rs:196",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:1498",
         "crates/pintail-exec/tests/integration/observation_folds.rs:161",
-        "tests/sqllogic/tests/mysql_oracle.rs:3108"
+        "tests/sqllogic/tests/mysql_oracle.rs:3126"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -24766,9 +24769,9 @@
       ],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:726",
-        "tests/sqllogic/tests/support/oracle_operators.rs:708",
-        "tests/sqllogic/tests/support/oracle_transport.rs:377",
+        "tests/sqllogic/tests/mysql_oracle.rs:739",
+        "tests/sqllogic/tests/support/oracle_operators.rs:719",
+        "tests/sqllogic/tests/support/oracle_transport.rs:428",
         "tests/sqllogic/tests/support/oracle_versions.rs:46"
       ],
       "verification": "not-run",
@@ -24875,7 +24878,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:228",
-        "tests/sqllogic/tests/mysql_oracle.rs:4440",
+        "tests/sqllogic/tests/mysql_oracle.rs:4458",
         "tests/sqllogic/tests/support/oracle_calendar.rs:284",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:223"
       ],
@@ -24922,10 +24925,10 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4439",
+        "tests/sqllogic/tests/mysql_oracle.rs:4457",
         "tests/sqllogic/tests/support/oracle_calendar.rs:289",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:224",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:390"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:439"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -24969,10 +24972,10 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4441",
+        "tests/sqllogic/tests/mysql_oracle.rs:4459",
         "tests/sqllogic/tests/support/oracle_calendar.rs:286",
         "tests/sqllogic/tests/support/oracle_json_truth.rs:225",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:392"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:441"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -25230,7 +25233,7 @@
       ],
       "testOccurrences": [
         "crates/pintail-exec/tests/integration/scalar_fallback_cost.rs:247",
-        "tests/sqllogic/tests/mysql_oracle.rs:7233"
+        "tests/sqllogic/tests/mysql_oracle.rs:7251"
       ],
       "verification": "historical-differential-cases",
       "note": "Returns MySQL's weight bytes for the four replicated collations, their utf8mb3 namesakes and byte strings; every other collation and non-string argument is refused (docs/limitations.md).",
@@ -25382,7 +25385,7 @@
       "scope": "triage",
       "priority": "P2",
       "pintailEvidence": [
-        "crates/pintail-sql/src/binder/function.rs:1102"
+        "crates/pintail-sql/src/binder/function.rs:1127"
       ],
       "binderGuards": [
         "if args.len() == 1",
@@ -25392,7 +25395,7 @@
         "crates/pintail-exec/tests/integration/fused_computed_projection.rs:215",
         "crates/pintail-exec/tests/integration/fused_fold_rounds.rs:357",
         "crates/pintail-exec/tests/integration/mysql_scalar_parity.rs:231",
-        "crates/pintail-exec/tests/integration/packed_lane_folds.rs:314"
+        "crates/pintail-exec/tests/integration/out_of_range_diagnostics.rs:160"
       ],
       "verification": "historical-differential-cases",
       "note": "Binder dispatch found; validate overloads, semantics, errors, metadata and execution paths.",
@@ -25460,9 +25463,9 @@
         "if args.len() == 1"
       ],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:4452",
+        "tests/sqllogic/tests/mysql_oracle.rs:4470",
         "tests/sqllogic/tests/support/oracle_calendar.rs:285",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:393"
+        "tests/sqllogic/tests/support/oracle_prepared.rs:442"
       ],
       "verification": "historical-differential-cases",
       "note": "WEEK mode is a literal 0..7; YEARWEEK has only one-argument dispatch. Check default_week_format and dynamic/explicit mode overloads.",
@@ -26713,8 +26716,9 @@
       ],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:629",
-        "tests/sqllogic/tests/support/oracle_prepared.rs:1209"
+        "tests/sqllogic/tests/mysql_oracle.rs:641",
+        "tests/sqllogic/tests/support/oracle_prepared.rs:1260",
+        "tests/sqllogic/tests/support/oracle_transport.rs:392"
       ],
       "verification": "historical-differential-cases",
       "note": "Implemented family has type, collation, numeric, regex or JSON restrictions. Compare both literal and column paths, including metadata and errors.",
@@ -28283,7 +28287,8 @@
         "oracle:4463:json path operands",
         "oracle:4466:json path operands",
         "oracle:4468:json path operands",
-        "oracle:4483:truth of time values"
+        "oracle:4483:truth of time values",
+        "oracle:4487:enum below a set operation"
       ],
       "status": "implemented-unverified",
       "scope": "analytics",
@@ -29181,7 +29186,8 @@
         "oracle:4446:exists over several columns",
         "oracle:4447:exists over several columns",
         "oracle:4448:exists over several columns",
-        "oracle:4467:json path operands"
+        "oracle:4467:json path operands",
+        "oracle:4485:enum below a set operation"
       ],
       "status": "implemented-unverified",
       "scope": "analytics",
@@ -30393,8 +30399,8 @@
         "oracle:4465:json path operands",
         "oracle:4467:json path operands",
         "oracle:4468:json path operands",
-        "oracle:4499:operators pattern match",
-        "oracle:4500:operators pattern match"
+        "oracle:4504:operators pattern match",
+        "oracle:4505:operators pattern match"
       ],
       "status": "partial",
       "scope": "analytics",
@@ -30810,7 +30816,9 @@
         "oracle:4456:bare utc clocks",
         "oracle:4459:json compared with null",
         "oracle:4463:json path operands",
-        "oracle:4465:json path operands"
+        "oracle:4465:json path operands",
+        "oracle:4487:enum below a set operation",
+        "oracle:4488:enum below a set operation"
       ],
       "status": "implemented-unverified",
       "scope": "analytics",
@@ -32087,17 +32095,17 @@
         "oracle:4279:operators pattern match",
         "oracle:4280:operators pattern match",
         "oracle:4452:regexp with a null pattern",
-        "oracle:4486:operators pattern match",
-        "oracle:4488:operators pattern match",
-        "oracle:4490:operators pattern match",
+        "oracle:4491:operators pattern match",
         "oracle:4493:operators pattern match",
-        "oracle:4494:operators pattern match",
         "oracle:4495:operators pattern match",
-        "oracle:4497:operators pattern match",
+        "oracle:4498:operators pattern match",
         "oracle:4499:operators pattern match",
         "oracle:4500:operators pattern match",
         "oracle:4502:operators pattern match",
-        "oracle:4503:operators pattern match"
+        "oracle:4504:operators pattern match",
+        "oracle:4505:operators pattern match",
+        "oracle:4507:operators pattern match",
+        "oracle:4508:operators pattern match"
       ],
       "status": "partial",
       "scope": "analytics",
@@ -32643,7 +32651,8 @@
         "oracle:4427:outer aggregate subqueries",
         "oracle:4455:bare utc clocks",
         "oracle:4462:json path operands",
-        "oracle:4467:json path operands"
+        "oracle:4467:json path operands",
+        "oracle:4488:enum below a set operation"
       ],
       "status": "partial",
       "scope": "analytics",
@@ -32698,11 +32707,6 @@
         "oracle:4453:regexp with a null pattern",
         "oracle:4454:regexp with a null pattern",
         "oracle:4467:json path operands",
-        "oracle:4485:operators pattern match",
-        "oracle:4486:operators pattern match",
-        "oracle:4487:operators pattern match",
-        "oracle:4488:operators pattern match",
-        "oracle:4489:operators pattern match",
         "oracle:4490:operators pattern match",
         "oracle:4491:operators pattern match",
         "oracle:4492:operators pattern match",
@@ -32713,9 +32717,14 @@
         "oracle:4497:operators pattern match",
         "oracle:4498:operators pattern match",
         "oracle:4499:operators pattern match",
+        "oracle:4500:operators pattern match",
         "oracle:4501:operators pattern match",
         "oracle:4502:operators pattern match",
-        "oracle:4503:operators pattern match"
+        "oracle:4503:operators pattern match",
+        "oracle:4504:operators pattern match",
+        "oracle:4506:operators pattern match",
+        "oracle:4507:operators pattern match",
+        "oracle:4508:operators pattern match"
       ],
       "status": "partial",
       "scope": "analytics",
@@ -33123,7 +33132,7 @@
       ],
       "binderGuards": [],
       "testOccurrences": [
-        "tests/sqllogic/tests/mysql_oracle.rs:1961",
+        "tests/sqllogic/tests/mysql_oracle.rs:1979",
         "tests/sqllogic/tests/support/oracle_operators.rs:42"
       ],
       "verification": "historical-differential-cases",
