@@ -1,0 +1,2095 @@
+{
+ "interval_seconds": 15,
+ "busy_cpus": "logical CPUs busy since the previous sample, from /proc/stat",
+ "top": "CPU% by command over the same interval (100 is one logical CPU), the busiest first; host-agent = the cloud host's own management agents",
+ "samples": [
+  {
+   "t": "2026-12-29T09:54:46Z",
+   "busy_cpus": 0.01,
+   "load1": 0.28,
+   "top": ""
+  },
+  {
+   "t": "2026-12-29T09:55:01Z",
+   "busy_cpus": 0.01,
+   "load1": 0.22,
+   "top": ""
+  },
+  {
+   "t": "2026-12-29T09:55:16Z",
+   "busy_cpus": 1.19,
+   "load1": 0.47,
+   "top": "storage_scan_pr:44,host-agent:8,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T09:55:31Z",
+   "busy_cpus": 1.04,
+   "load1": 0.59,
+   "top": "host-agent:3,kcompactd0:1,sha256sum:1"
+  },
+  {
+   "t": "2026-12-29T09:55:46Z",
+   "busy_cpus": 1.04,
+   "load1": 0.68,
+   "top": "storage_scan_pr:6,host-agent:3,kcompactd0:1"
+  },
+  {
+   "t": "2026-12-29T09:56:01Z",
+   "busy_cpus": 1.11,
+   "load1": 0.75,
+   "top": "storage_query_p:60,containerd:1,dockerd:1,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T09:56:16Z",
+   "busy_cpus": 1.86,
+   "load1": 1.45,
+   "top": "storage_query_p:105,host-agent:60,tar:4,containerd:2"
+  },
+  {
+   "t": "2026-12-29T09:56:31Z",
+   "busy_cpus": 1.21,
+   "load1": 1.42,
+   "top": "storage_query_p:106,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T09:56:46Z",
+   "busy_cpus": 1.06,
+   "load1": 1.32,
+   "top": "storage_query_p:105"
+  },
+  {
+   "t": "2026-12-29T09:57:01Z",
+   "busy_cpus": 1.07,
+   "load1": 1.25,
+   "top": "storage_query_p:105"
+  },
+  {
+   "t": "2026-12-29T09:57:16Z",
+   "busy_cpus": 1.25,
+   "load1": 1.28,
+   "top": "storage_scan_pr:33,host-agent:7,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T09:57:31Z",
+   "busy_cpus": 1.11,
+   "load1": 1.21,
+   "top": "storage_query_p:87,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T09:57:46Z",
+   "busy_cpus": 1.08,
+   "load1": 1.17,
+   "top": "storage_query_p:105,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T09:58:01Z",
+   "busy_cpus": 1.06,
+   "load1": 1.13,
+   "top": "storage_query_p:105,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T09:58:16Z",
+   "busy_cpus": 1.26,
+   "load1": 1.1,
+   "top": "storage_query_p:105,host-agent:8,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T09:58:31Z",
+   "busy_cpus": 1.07,
+   "load1": 1.08,
+   "top": "storage_query_p:106,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T09:58:46Z",
+   "busy_cpus": 1.09,
+   "load1": 1.06,
+   "top": "storage_query_p:15,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T09:59:01Z",
+   "busy_cpus": 1.07,
+   "load1": 1.05,
+   "top": "storage_query_p:105,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T09:59:16Z",
+   "busy_cpus": 1.27,
+   "load1": 1.04,
+   "top": "storage_query_p:105,host-agent:7,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T09:59:31Z",
+   "busy_cpus": 1.07,
+   "load1": 1.03,
+   "top": "storage_query_p:106,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T09:59:46Z",
+   "busy_cpus": 1.07,
+   "load1": 1.02,
+   "top": "storage_query_p:106,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:00:01Z",
+   "busy_cpus": 1.06,
+   "load1": 1.02,
+   "top": "storage_query_p:105"
+  },
+  {
+   "t": "2026-12-29T10:00:16Z",
+   "busy_cpus": 1.28,
+   "load1": 1.09,
+   "top": "storage_query_p:53,host-agent:7,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:00:31Z",
+   "busy_cpus": 1.08,
+   "load1": 1.07,
+   "top": "storage_query_p:105"
+  },
+  {
+   "t": "2026-12-29T10:00:46Z",
+   "busy_cpus": 1.06,
+   "load1": 1.05,
+   "top": "storage_query_p:105"
+  },
+  {
+   "t": "2026-12-29T10:01:01Z",
+   "busy_cpus": 1.06,
+   "load1": 1.04,
+   "top": "storage_query_p:105"
+  },
+  {
+   "t": "2026-12-29T10:01:16Z",
+   "busy_cpus": 1.26,
+   "load1": 1.27,
+   "top": "storage_query_p:105,host-agent:7,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:01:31Z",
+   "busy_cpus": 0.91,
+   "load1": 1.21,
+   "top": "mysqld:4,host-agent:2,bun:1"
+  },
+  {
+   "t": "2026-12-29T10:01:46Z",
+   "busy_cpus": 3.64,
+   "load1": 1.41,
+   "top": "mysqld:243,bun:100,host-agent:4,docker-proxy:2"
+  },
+  {
+   "t": "2026-12-29T10:02:01Z",
+   "busy_cpus": 2.83,
+   "load1": 2.18,
+   "top": "mysqld:216,bun:53,host-agent:4,docker-proxy:1"
+  },
+  {
+   "t": "2026-12-29T10:02:16Z",
+   "busy_cpus": 3.37,
+   "load1": 1.93,
+   "top": "pintail:206,mysqld:49,host-agent:54"
+  },
+  {
+   "t": "2026-12-29T10:02:31Z",
+   "busy_cpus": 2.36,
+   "load1": 1.81,
+   "top": "mysqld:127,bun:44,host-agent:4"
+  },
+  {
+   "t": "2026-12-29T10:02:46Z",
+   "busy_cpus": 3.89,
+   "load1": 2.45,
+   "top": "mysqld:260,bun:112,host-agent:5,docker-proxy:2"
+  },
+  {
+   "t": "2026-12-29T10:03:01Z",
+   "busy_cpus": 2.74,
+   "load1": 2.4,
+   "top": "pintail:153,mysqld:106,host-agent:4,docker-proxy:3"
+  },
+  {
+   "t": "2026-12-29T10:03:16Z",
+   "busy_cpus": 2.3,
+   "load1": 2.01,
+   "top": "host-agent:57,mysqld:25,bun:5"
+  },
+  {
+   "t": "2026-12-29T10:03:31Z",
+   "busy_cpus": 4.05,
+   "load1": 3.22,
+   "top": "mysqld:266,bun:117,host-agent:6,docker-proxy:2"
+  },
+  {
+   "t": "2026-12-29T10:03:46Z",
+   "busy_cpus": 2.95,
+   "load1": 3.43,
+   "top": "mysqld:185,pintail:64,bun:32,host-agent:4"
+  },
+  {
+   "t": "2026-12-29T10:04:01Z",
+   "busy_cpus": 2.19,
+   "load1": 3.88,
+   "top": "host-agent:3,kcompactd0:2"
+  },
+  {
+   "t": "2026-12-29T10:04:16Z",
+   "busy_cpus": 3.32,
+   "load1": 3.34,
+   "top": "mysqld:178,bun:69,host-agent:41"
+  },
+  {
+   "t": "2026-12-29T10:04:31Z",
+   "busy_cpus": 4.4,
+   "load1": 3.91,
+   "top": "mysqld:277,bun:93,host-agent:5,docker-proxy:2"
+  },
+  {
+   "t": "2026-12-29T10:04:46Z",
+   "busy_cpus": 2.78,
+   "load1": 3.84,
+   "top": "pintail:201,mysqld:63,host-agent:4,docker-proxy:4"
+  },
+  {
+   "t": "2026-12-29T10:05:01Z",
+   "busy_cpus": 1.74,
+   "load1": 3.13,
+   "top": "mysqld:73,bun:22,host-agent:3,kcompactd0:1"
+  },
+  {
+   "t": "2026-12-29T10:05:16Z",
+   "busy_cpus": 4.49,
+   "load1": 3.39,
+   "top": "mysqld:259,bun:119,host-agent:41"
+  },
+  {
+   "t": "2026-12-29T10:05:31Z",
+   "busy_cpus": 3.48,
+   "load1": 3.57,
+   "top": "mysqld:159,pintail:88,bun:16,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:05:46Z",
+   "busy_cpus": 1.94,
+   "load1": 3.07,
+   "top": "pintail:124,mysqld:64,host-agent:2,docker-proxy:2"
+  },
+  {
+   "t": "2026-12-29T10:06:01Z",
+   "busy_cpus": 2.18,
+   "load1": 2.78,
+   "top": "mysqld:117,bun:42,host-agent:3,docker-proxy:1"
+  },
+  {
+   "t": "2026-12-29T10:06:16Z",
+   "busy_cpus": 4.54,
+   "load1": 3.21,
+   "top": "mysqld:272,bun:115,host-agent:36"
+  },
+  {
+   "t": "2026-12-29T10:06:31Z",
+   "busy_cpus": 3.23,
+   "load1": 3.44,
+   "top": "pintail:135,mysqld:106,host-agent:4,docker-proxy:2"
+  },
+  {
+   "t": "2026-12-29T10:06:46Z",
+   "busy_cpus": 1.68,
+   "load1": 2.89,
+   "top": "storage_scan_pr:27,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:07:01Z",
+   "busy_cpus": 1.01,
+   "load1": 2.47,
+   "top": "storage_scan_pr:19"
+  },
+  {
+   "t": "2026-12-29T10:07:16Z",
+   "busy_cpus": 1.72,
+   "load1": 2.14,
+   "top": "host-agent:51,storage_scan_pr:11,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:07:31Z",
+   "busy_cpus": 1.05,
+   "load1": 1.89,
+   "top": "storage_scan_pr:2,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:07:46Z",
+   "busy_cpus": 1.01,
+   "load1": 1.69,
+   "top": "storage_scan_pr:47"
+  },
+  {
+   "t": "2026-12-29T10:08:01Z",
+   "busy_cpus": 1.02,
+   "load1": 1.54,
+   "top": "storage_scan_pr:39"
+  },
+  {
+   "t": "2026-12-29T10:08:16Z",
+   "busy_cpus": 1.19,
+   "load1": 1.5,
+   "top": "storage_scan_pr:32,host-agent:7,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:08:31Z",
+   "busy_cpus": 1.02,
+   "load1": 1.39,
+   "top": "storage_scan_pr:23,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:08:46Z",
+   "busy_cpus": 1.01,
+   "load1": 1.3,
+   "top": "storage_scan_pr:14"
+  },
+  {
+   "t": "2026-12-29T10:09:01Z",
+   "busy_cpus": 1.01,
+   "load1": 1.23,
+   "top": "storage_scan_pr:7"
+  },
+  {
+   "t": "2026-12-29T10:09:16Z",
+   "busy_cpus": 1.22,
+   "load1": 1.26,
+   "top": "storage_scan_pr:53,host-agent:8,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:09:31Z",
+   "busy_cpus": 1.01,
+   "load1": 1.2,
+   "top": "storage_scan_pr:45"
+  },
+  {
+   "t": "2026-12-29T10:09:46Z",
+   "busy_cpus": 1.01,
+   "load1": 1.16,
+   "top": "storage_scan_pr:36"
+  },
+  {
+   "t": "2026-12-29T10:10:01Z",
+   "busy_cpus": 1.01,
+   "load1": 1.12,
+   "top": "storage_scan_pr:29"
+  },
+  {
+   "t": "2026-12-29T10:10:16Z",
+   "busy_cpus": 1.26,
+   "load1": 1.17,
+   "top": "storage_scan_pr:16,host-agent:10,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:10:31Z",
+   "busy_cpus": 1.02,
+   "load1": 1.14,
+   "top": "storage_scan_pr:8"
+  },
+  {
+   "t": "2026-12-29T10:10:46Z",
+   "busy_cpus": 1.01,
+   "load1": 1.1,
+   "top": "storage_scan_pr:54"
+  },
+  {
+   "t": "2026-12-29T10:11:01Z",
+   "busy_cpus": 1.01,
+   "load1": 1.08,
+   "top": "storage_scan_pr:40"
+  },
+  {
+   "t": "2026-12-29T10:11:16Z",
+   "busy_cpus": 1.2,
+   "load1": 1.06,
+   "top": "storage_scan_pr:32,host-agent:7,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:11:31Z",
+   "busy_cpus": 1.01,
+   "load1": 1.05,
+   "top": "storage_scan_pr:26"
+  },
+  {
+   "t": "2026-12-29T10:11:46Z",
+   "busy_cpus": 1.03,
+   "load1": 1.04,
+   "top": "storage_scan_pr:16,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:12:01Z",
+   "busy_cpus": 1.02,
+   "load1": 1.03,
+   "top": "storage_scan_pr:8,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:12:16Z",
+   "busy_cpus": 1.21,
+   "load1": 1.1,
+   "top": "storage_scan_pr:55,host-agent:8,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:12:31Z",
+   "busy_cpus": 1.01,
+   "load1": 1.08,
+   "top": "storage_scan_pr:46"
+  },
+  {
+   "t": "2026-12-29T10:12:46Z",
+   "busy_cpus": 1.01,
+   "load1": 1.06,
+   "top": "storage_scan_pr:37"
+  },
+  {
+   "t": "2026-12-29T10:13:01Z",
+   "busy_cpus": 1.02,
+   "load1": 1.05,
+   "top": "storage_scan_pr:29"
+  },
+  {
+   "t": "2026-12-29T10:13:16Z",
+   "busy_cpus": 1.15,
+   "load1": 1.04,
+   "top": "cp:10,host-agent:9,dockerd:2,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:13:31Z",
+   "busy_cpus": 1.27,
+   "load1": 1.11,
+   "top": "clickhouse-serv:79,mysqld:34,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:13:46Z",
+   "busy_cpus": 1.51,
+   "load1": 1.45,
+   "top": "pintail:65,clickhouse-serv:48,mysqld:29,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:14:01Z",
+   "busy_cpus": 2.37,
+   "load1": 1.66,
+   "top": "pintail:199,mysqld:24,host-agent:5,clickhouse-serv:4"
+  },
+  {
+   "t": "2026-12-29T10:14:16Z",
+   "busy_cpus": 2.57,
+   "load1": 1.82,
+   "top": "pintail:150,host-agent:48,mysqld:23,clickhouse-serv:5"
+  },
+  {
+   "t": "2026-12-29T10:14:31Z",
+   "busy_cpus": 3.4,
+   "load1": 2.27,
+   "top": "pintail:196,mysqld:21,host-agent:5,clickhouse-serv:4"
+  },
+  {
+   "t": "2026-12-29T10:14:46Z",
+   "busy_cpus": 2.08,
+   "load1": 2.48,
+   "top": "pintail:167,mysqld:25,host-agent:5,clickhouse-serv:5"
+  },
+  {
+   "t": "2026-12-29T10:15:01Z",
+   "busy_cpus": 2.51,
+   "load1": 2.15,
+   "top": "pintail:215,mysqld:23,host-agent:6,clickhouse-serv:4"
+  },
+  {
+   "t": "2026-12-29T10:15:16Z",
+   "busy_cpus": 2.17,
+   "load1": 2.41,
+   "top": "pintail:151,host-agent:28,mysqld:16"
+  },
+  {
+   "t": "2026-12-29T10:15:31Z",
+   "busy_cpus": 0.31,
+   "load1": 1.95,
+   "top": "pintail:24,clickhouse-serv:4,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:15:46Z",
+   "busy_cpus": 0.31,
+   "load1": 1.52,
+   "top": "pintail:27,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:16:01Z",
+   "busy_cpus": 0.28,
+   "load1": 1.18,
+   "top": "pintail:23,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:16:16Z",
+   "busy_cpus": 0.57,
+   "load1": 1.31,
+   "top": "pintail:26,host-agent:8,clickhouse-serv:3,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:16:31Z",
+   "busy_cpus": 0.28,
+   "load1": 1.02,
+   "top": "pintail:24,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:16:46Z",
+   "busy_cpus": 0.32,
+   "load1": 0.94,
+   "top": "pintail:26,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:17:01Z",
+   "busy_cpus": 0.29,
+   "load1": 0.73,
+   "top": "pintail:25,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:17:16Z",
+   "busy_cpus": 0.57,
+   "load1": 0.8,
+   "top": "pintail:26,host-agent:7,clickhouse-serv:4,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:17:31Z",
+   "busy_cpus": 0.27,
+   "load1": 0.62,
+   "top": "pintail:23,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:17:46Z",
+   "busy_cpus": 0.35,
+   "load1": 0.76,
+   "top": "pintail:29,clickhouse-serv:4,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:18:01Z",
+   "busy_cpus": 0.32,
+   "load1": 0.59,
+   "top": "pintail:26,clickhouse-serv:5,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:18:16Z",
+   "busy_cpus": 0.54,
+   "load1": 0.62,
+   "top": "pintail:24,host-agent:8,clickhouse-serv:3,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:18:31Z",
+   "busy_cpus": 0.28,
+   "load1": 0.56,
+   "top": "pintail:23,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:18:46Z",
+   "busy_cpus": 0.38,
+   "load1": 0.58,
+   "top": "pintail:29,clickhouse-serv:4,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:19:01Z",
+   "busy_cpus": 0.34,
+   "load1": 0.45,
+   "top": "pintail:29,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:19:16Z",
+   "busy_cpus": 0.56,
+   "load1": 0.59,
+   "top": "pintail:25,host-agent:8,clickhouse-serv:4,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:19:31Z",
+   "busy_cpus": 0.28,
+   "load1": 0.46,
+   "top": "pintail:24,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:19:46Z",
+   "busy_cpus": 0.33,
+   "load1": 0.43,
+   "top": "pintail:27,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:20:01Z",
+   "busy_cpus": 0.42,
+   "load1": 0.41,
+   "top": "pintail:33,clickhouse-serv:5,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:20:16Z",
+   "busy_cpus": 0.84,
+   "load1": 0.47,
+   "top": "pintail:40,host-agent:11,clickhouse-serv:4,containerd:4"
+  },
+  {
+   "t": "2026-12-29T10:20:31Z",
+   "busy_cpus": 0.53,
+   "load1": 0.44,
+   "top": "pintail:44,clickhouse-serv:7,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:20:46Z",
+   "busy_cpus": 0.46,
+   "load1": 0.42,
+   "top": "pintail:40,clickhouse-serv:4,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:21:01Z",
+   "busy_cpus": 0.49,
+   "load1": 0.33,
+   "top": "pintail:41,clickhouse-serv:5,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:21:16Z",
+   "busy_cpus": 0.78,
+   "load1": 0.32,
+   "top": "pintail:39,host-agent:11,clickhouse-serv:5,containerd:4"
+  },
+  {
+   "t": "2026-12-29T10:21:31Z",
+   "busy_cpus": 0.29,
+   "load1": 0.33,
+   "top": "pintail:23,clickhouse-serv:3,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:21:46Z",
+   "busy_cpus": 0.32,
+   "load1": 0.26,
+   "top": "pintail:27,clickhouse-serv:4,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:22:01Z",
+   "busy_cpus": 0.28,
+   "load1": 0.28,
+   "top": "pintail:24,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:22:16Z",
+   "busy_cpus": 0.57,
+   "load1": 0.22,
+   "top": "pintail:26,host-agent:8,clickhouse-serv:3,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:22:31Z",
+   "busy_cpus": 0.26,
+   "load1": 0.32,
+   "top": "pintail:21,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:22:46Z",
+   "busy_cpus": 0.16,
+   "load1": 0.31,
+   "top": "pintail:12,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:23:01Z",
+   "busy_cpus": 0.12,
+   "load1": 0.4,
+   "top": "pintail:6,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:23:16Z",
+   "busy_cpus": 0.37,
+   "load1": 0.47,
+   "top": "pintail:9,host-agent:11,clickhouse-serv:3"
+  },
+  {
+   "t": "2026-12-29T10:23:31Z",
+   "busy_cpus": 0.13,
+   "load1": 0.44,
+   "top": "pintail:9,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:23:46Z",
+   "busy_cpus": 0.09,
+   "load1": 0.34,
+   "top": "clickhouse-serv:4,pintail:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:24:01Z",
+   "busy_cpus": 0.04,
+   "load1": 0.27,
+   "top": "clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:24:16Z",
+   "busy_cpus": 0.3,
+   "load1": 0.29,
+   "top": "host-agent:8,clickhouse-serv:5,containerd:3,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:24:31Z",
+   "busy_cpus": 0.03,
+   "load1": 0.22,
+   "top": "clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:24:46Z",
+   "busy_cpus": 0.11,
+   "load1": 0.25,
+   "top": "clickhouse-serv:3,host-agent:1,dockerd:1,bun:1"
+  },
+  {
+   "t": "2026-12-29T10:25:01Z",
+   "busy_cpus": 0.1,
+   "load1": 0.27,
+   "top": "clickhouse-serv:5,pintail:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:25:16Z",
+   "busy_cpus": 0.25,
+   "load1": 0.37,
+   "top": "host-agent:7,clickhouse-serv:3,containerd:3,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:25:31Z",
+   "busy_cpus": 0.06,
+   "load1": 0.28,
+   "top": "clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:25:46Z",
+   "busy_cpus": 1.69,
+   "load1": 0.22,
+   "top": "pintail:153,bun:6,clickhouse-serv:4,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:26:01Z",
+   "busy_cpus": 5.77,
+   "load1": 1.16,
+   "top": "pintail:515,clickhouse-serv:22,bun:17,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:26:16Z",
+   "busy_cpus": 6.14,
+   "load1": 2.18,
+   "top": "pintail:517,clickhouse-serv:23,bun:15,host-agent:12"
+  },
+  {
+   "t": "2026-12-29T10:26:31Z",
+   "busy_cpus": 5.56,
+   "load1": 3.08,
+   "top": "pintail:480,clickhouse-serv:36,bun:16,host-agent:8"
+  },
+  {
+   "t": "2026-12-29T10:26:46Z",
+   "busy_cpus": 5.88,
+   "load1": 3.86,
+   "top": "pintail:529,clickhouse-serv:23,bun:16,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:27:01Z",
+   "busy_cpus": 5.78,
+   "load1": 4.78,
+   "top": "pintail:521,clickhouse-serv:21,bun:16,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:27:16Z",
+   "busy_cpus": 6.02,
+   "load1": 5.46,
+   "top": "pintail:512,clickhouse-serv:21,bun:16,host-agent:12"
+  },
+  {
+   "t": "2026-12-29T10:27:31Z",
+   "busy_cpus": 5.74,
+   "load1": 5.31,
+   "top": "pintail:495,clickhouse-serv:40,bun:16,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:27:46Z",
+   "busy_cpus": 5.83,
+   "load1": 4.8,
+   "top": "pintail:525,clickhouse-serv:22,bun:16,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:28:01Z",
+   "busy_cpus": 5.78,
+   "load1": 4.44,
+   "top": "pintail:521,clickhouse-serv:23,bun:15,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:28:16Z",
+   "busy_cpus": 5.93,
+   "load1": 5.31,
+   "top": "pintail:493,clickhouse-serv:36,bun:15,host-agent:11"
+  },
+  {
+   "t": "2026-12-29T10:28:31Z",
+   "busy_cpus": 5.94,
+   "load1": 5.41,
+   "top": "pintail:535,clickhouse-serv:21,bun:16,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:28:46Z",
+   "busy_cpus": 5.81,
+   "load1": 5.51,
+   "top": "pintail:522,clickhouse-serv:23,bun:16,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:29:01Z",
+   "busy_cpus": 7.66,
+   "load1": 7.11,
+   "top": "pintail:709,clickhouse-serv:21,bun:16,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:29:16Z",
+   "busy_cpus": 8.87,
+   "load1": 7.23,
+   "top": "pintail:800,bun:17,host-agent:15,clickhouse-serv:10"
+  },
+  {
+   "t": "2026-12-29T10:29:31Z",
+   "busy_cpus": 8.49,
+   "load1": 8.83,
+   "top": "pintail:801,bun:17,host-agent:6,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T10:29:46Z",
+   "busy_cpus": 8.49,
+   "load1": 8.86,
+   "top": "pintail:801,bun:17,host-agent:6,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T10:30:01Z",
+   "busy_cpus": 8.48,
+   "load1": 10.4,
+   "top": "pintail:801,bun:17,clickhouse-serv:9,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:30:17Z",
+   "busy_cpus": 8.85,
+   "load1": 10.82,
+   "top": "pintail:800,bun:16,host-agent:21"
+  },
+  {
+   "t": "2026-12-29T10:30:32Z",
+   "busy_cpus": 2.76,
+   "load1": 9.95,
+   "top": "clickhouse-serv:7,mysqld:6,dockerd:4,host-agent:4"
+  },
+  {
+   "t": "2026-12-29T10:30:47Z",
+   "busy_cpus": 1.61,
+   "load1": 8.11,
+   "top": "clickhouse-serv:111,mysqld:44,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:31:02Z",
+   "busy_cpus": 1.66,
+   "load1": 6.61,
+   "top": "pintail:123,mysqld:21,clickhouse-serv:13,host-agent:4"
+  },
+  {
+   "t": "2026-12-29T10:31:17Z",
+   "busy_cpus": 2.47,
+   "load1": 6.11,
+   "top": "pintail:207,mysqld:26,host-agent:6,clickhouse-serv:5"
+  },
+  {
+   "t": "2026-12-29T10:31:32Z",
+   "busy_cpus": 2.36,
+   "load1": 5.49,
+   "top": "pintail:141,mysqld:21,host-agent:16"
+  },
+  {
+   "t": "2026-12-29T10:31:47Z",
+   "busy_cpus": 2.52,
+   "load1": 4.96,
+   "top": "pintail:214,mysqld:25,host-agent:6,clickhouse-serv:4"
+  },
+  {
+   "t": "2026-12-29T10:32:02Z",
+   "busy_cpus": 2.06,
+   "load1": 4.28,
+   "top": "pintail:165,mysqld:23,host-agent:5,clickhouse-serv:5"
+  },
+  {
+   "t": "2026-12-29T10:32:17Z",
+   "busy_cpus": 3.12,
+   "load1": 4.02,
+   "top": "pintail:221,host-agent:31,mysqld:25"
+  },
+  {
+   "t": "2026-12-29T10:32:32Z",
+   "busy_cpus": 1.25,
+   "load1": 3.27,
+   "top": "pintail:102,mysqld:10,clickhouse-serv:5,host-agent:3"
+  },
+  {
+   "t": "2026-12-29T10:32:47Z",
+   "busy_cpus": 0.29,
+   "load1": 2.54,
+   "top": "pintail:25,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:33:02Z",
+   "busy_cpus": 0.3,
+   "load1": 2.05,
+   "top": "pintail:25,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:33:17Z",
+   "busy_cpus": 0.59,
+   "load1": 1.92,
+   "top": "pintail:24,host-agent:7,clickhouse-serv:4,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:33:32Z",
+   "busy_cpus": 0.31,
+   "load1": 1.49,
+   "top": "pintail:26,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:33:47Z",
+   "busy_cpus": 0.3,
+   "load1": 1.16,
+   "top": "pintail:26,clickhouse-serv:3,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:34:02Z",
+   "busy_cpus": 0.3,
+   "load1": 0.98,
+   "top": "pintail:24,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:34:17Z",
+   "busy_cpus": 0.54,
+   "load1": 0.84,
+   "top": "pintail:23,host-agent:8,clickhouse-serv:3,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:34:32Z",
+   "busy_cpus": 0.32,
+   "load1": 0.72,
+   "top": "pintail:26,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:34:47Z",
+   "busy_cpus": 0.31,
+   "load1": 0.56,
+   "top": "pintail:26,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:35:02Z",
+   "busy_cpus": 0.28,
+   "load1": 0.52,
+   "top": "pintail:23,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:35:17Z",
+   "busy_cpus": 0.54,
+   "load1": 0.56,
+   "top": "pintail:23,host-agent:10,clickhouse-serv:4"
+  },
+  {
+   "t": "2026-12-29T10:35:32Z",
+   "busy_cpus": 0.32,
+   "load1": 0.51,
+   "top": "pintail:26,clickhouse-serv:3,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:35:47Z",
+   "busy_cpus": 0.32,
+   "load1": 0.39,
+   "top": "pintail:26,clickhouse-serv:4,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:36:02Z",
+   "busy_cpus": 0.28,
+   "load1": 0.3,
+   "top": "pintail:23,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:36:17Z",
+   "busy_cpus": 0.54,
+   "load1": 0.55,
+   "top": "pintail:24,host-agent:8,clickhouse-serv:3,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:36:32Z",
+   "busy_cpus": 0.3,
+   "load1": 0.5,
+   "top": "pintail:25,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:36:47Z",
+   "busy_cpus": 0.33,
+   "load1": 0.39,
+   "top": "pintail:27,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:37:02Z",
+   "busy_cpus": 0.28,
+   "load1": 0.3,
+   "top": "pintail:23,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:37:17Z",
+   "busy_cpus": 0.56,
+   "load1": 0.3,
+   "top": "pintail:26,host-agent:7,clickhouse-serv:3,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:37:32Z",
+   "busy_cpus": 0.28,
+   "load1": 0.31,
+   "top": "pintail:23,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:37:47Z",
+   "busy_cpus": 0.32,
+   "load1": 0.24,
+   "top": "pintail:26,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:38:02Z",
+   "busy_cpus": 0.3,
+   "load1": 0.19,
+   "top": "pintail:25,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:38:17Z",
+   "busy_cpus": 0.55,
+   "load1": 0.62,
+   "top": "pintail:24,host-agent:7,clickhouse-serv:4,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:38:32Z",
+   "busy_cpus": 0.28,
+   "load1": 0.48,
+   "top": "pintail:24,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:38:47Z",
+   "busy_cpus": 0.32,
+   "load1": 0.52,
+   "top": "pintail:26,clickhouse-serv:3,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:39:02Z",
+   "busy_cpus": 0.33,
+   "load1": 0.4,
+   "top": "pintail:26,clickhouse-serv:4,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:39:17Z",
+   "busy_cpus": 0.53,
+   "load1": 0.71,
+   "top": "pintail:23,host-agent:7,clickhouse-serv:3,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:39:32Z",
+   "busy_cpus": 0.29,
+   "load1": 0.56,
+   "top": "pintail:23,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:39:47Z",
+   "busy_cpus": 0.25,
+   "load1": 0.5,
+   "top": "pintail:21,clickhouse-serv:3,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:40:02Z",
+   "busy_cpus": 0.13,
+   "load1": 0.39,
+   "top": "pintail:9,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:40:17Z",
+   "busy_cpus": 0.34,
+   "load1": 0.54,
+   "top": "host-agent:7,pintail:6,clickhouse-serv:4,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:40:32Z",
+   "busy_cpus": 0.14,
+   "load1": 0.42,
+   "top": "pintail:9,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:40:47Z",
+   "busy_cpus": 0.14,
+   "load1": 0.33,
+   "top": "pintail:9,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:41:02Z",
+   "busy_cpus": 0.04,
+   "load1": 0.25,
+   "top": "clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:41:17Z",
+   "busy_cpus": 0.26,
+   "load1": 0.28,
+   "top": "host-agent:7,clickhouse-serv:3,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:41:32Z",
+   "busy_cpus": 0.07,
+   "load1": 0.3,
+   "top": "clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:41:47Z",
+   "busy_cpus": 0.04,
+   "load1": 0.23,
+   "top": "clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:42:02Z",
+   "busy_cpus": 0.15,
+   "load1": 0.25,
+   "top": "clickhouse-serv:4,pintail:3,host-agent:1,dockerd:1"
+  },
+  {
+   "t": "2026-12-29T10:42:17Z",
+   "busy_cpus": 0.27,
+   "load1": 0.26,
+   "top": "host-agent:10,clickhouse-serv:3,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:42:32Z",
+   "busy_cpus": 0.04,
+   "load1": 0.2,
+   "top": "clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:42:47Z",
+   "busy_cpus": 0.07,
+   "load1": 0.16,
+   "top": "clickhouse-serv:6,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:43:02Z",
+   "busy_cpus": 3.15,
+   "load1": 0.76,
+   "top": "pintail:290,bun:9,host-agent:4,clickhouse-serv:4"
+  },
+  {
+   "t": "2026-12-29T10:43:17Z",
+   "busy_cpus": 5.97,
+   "load1": 1.4,
+   "top": "pintail:495,clickhouse-serv:37,bun:14,host-agent:12"
+  },
+  {
+   "t": "2026-12-29T10:43:32Z",
+   "busy_cpus": 5.94,
+   "load1": 2.09,
+   "top": "pintail:539,clickhouse-serv:20,bun:15,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:43:47Z",
+   "busy_cpus": 5.82,
+   "load1": 3.4,
+   "top": "pintail:527,clickhouse-serv:21,bun:15,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:44:02Z",
+   "busy_cpus": 5.76,
+   "load1": 3.07,
+   "top": "pintail:518,clickhouse-serv:23,bun:15,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:44:17Z",
+   "busy_cpus": 6.11,
+   "load1": 4.07,
+   "top": "pintail:510,clickhouse-serv:23,bun:17,host-agent:14"
+  },
+  {
+   "t": "2026-12-29T10:44:32Z",
+   "busy_cpus": 5.63,
+   "load1": 4.46,
+   "top": "pintail:482,clickhouse-serv:41,bun:17,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:44:47Z",
+   "busy_cpus": 5.9,
+   "load1": 5.09,
+   "top": "pintail:531,clickhouse-serv:21,bun:17,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:45:02Z",
+   "busy_cpus": 5.74,
+   "load1": 4.68,
+   "top": "pintail:515,clickhouse-serv:22,bun:16,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:45:17Z",
+   "busy_cpus": 6.19,
+   "load1": 5.32,
+   "top": "pintail:520,clickhouse-serv:23,bun:15,host-agent:13"
+  },
+  {
+   "t": "2026-12-29T10:45:32Z",
+   "busy_cpus": 5.6,
+   "load1": 6.03,
+   "top": "pintail:491,clickhouse-serv:35,bun:14,host-agent:8"
+  },
+  {
+   "t": "2026-12-29T10:45:47Z",
+   "busy_cpus": 5.89,
+   "load1": 6.47,
+   "top": "pintail:530,clickhouse-serv:23,bun:16,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:46:02Z",
+   "busy_cpus": 5.81,
+   "load1": 6.29,
+   "top": "pintail:525,clickhouse-serv:20,bun:15,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:46:17Z",
+   "busy_cpus": 8.19,
+   "load1": 7.9,
+   "top": "pintail:720,clickhouse-serv:21,bun:15,host-agent:14"
+  },
+  {
+   "t": "2026-12-29T10:46:32Z",
+   "busy_cpus": 8.51,
+   "load1": 6.94,
+   "top": "pintail:801,bun:16,clickhouse-serv:10,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:46:47Z",
+   "busy_cpus": 8.48,
+   "load1": 7.49,
+   "top": "pintail:800,bun:17,host-agent:7,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T10:47:02Z",
+   "busy_cpus": 8.51,
+   "load1": 9.68,
+   "top": "pintail:801,bun:17,clickhouse-serv:10,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T10:47:17Z",
+   "busy_cpus": 8.98,
+   "load1": 10.13,
+   "top": "pintail:801,host-agent:18,bun:17,dockerd:7"
+  },
+  {
+   "t": "2026-12-29T10:47:32Z",
+   "busy_cpus": 8.49,
+   "load1": 10.91,
+   "top": "pintail:801,bun:17,clickhouse-serv:7,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T10:47:47Z",
+   "busy_cpus": 2.55,
+   "load1": 9.8,
+   "top": "pintail:195,mysqld:42,clickhouse-serv:6,bun:4"
+  },
+  {
+   "t": "2026-12-29T10:48:02Z",
+   "busy_cpus": 0.71,
+   "load1": 7.85,
+   "top": "mysqld:62,clickhouse-serv:3,pintail:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:48:17Z",
+   "busy_cpus": 1.06,
+   "load1": 6.33,
+   "top": "mysqld:65,pintail:8,host-agent:7,clickhouse-serv:5"
+  },
+  {
+   "t": "2026-12-29T10:48:32Z",
+   "busy_cpus": 0.17,
+   "load1": 5.15,
+   "top": "mysqld:11,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:48:47Z",
+   "busy_cpus": 0.14,
+   "load1": 4.23,
+   "top": "mysqld:7,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:49:02Z",
+   "busy_cpus": 0.16,
+   "load1": 3.99,
+   "top": "mysqld:8,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:49:17Z",
+   "busy_cpus": 0.39,
+   "load1": 3.41,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:3,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T10:49:32Z",
+   "busy_cpus": 0.19,
+   "load1": 2.87,
+   "top": "mysqld:11,clickhouse-serv:5,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T10:49:47Z",
+   "busy_cpus": 0.16,
+   "load1": 2.46,
+   "top": "mysqld:11,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:50:02Z",
+   "busy_cpus": 0.15,
+   "load1": 2.13,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:50:17Z",
+   "busy_cpus": 0.4,
+   "load1": 2.2,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:4,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:50:32Z",
+   "busy_cpus": 0.17,
+   "load1": 1.94,
+   "top": "mysqld:10,clickhouse-serv:3"
+  },
+  {
+   "t": "2026-12-29T10:50:47Z",
+   "busy_cpus": 0.17,
+   "load1": 1.73,
+   "top": "mysqld:10,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:51:02Z",
+   "busy_cpus": 0.16,
+   "load1": 1.57,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:51:17Z",
+   "busy_cpus": 0.38,
+   "load1": 1.44,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:3,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:51:32Z",
+   "busy_cpus": 0.19,
+   "load1": 1.41,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:51:47Z",
+   "busy_cpus": 0.19,
+   "load1": 1.39,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:52:02Z",
+   "busy_cpus": 0.17,
+   "load1": 1.3,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:52:17Z",
+   "busy_cpus": 0.44,
+   "load1": 1.3,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:5,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:52:32Z",
+   "busy_cpus": 0.17,
+   "load1": 1.24,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:52:47Z",
+   "busy_cpus": 0.19,
+   "load1": 1.18,
+   "top": "mysqld:10,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:53:02Z",
+   "busy_cpus": 0.19,
+   "load1": 1.14,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:53:17Z",
+   "busy_cpus": 0.39,
+   "load1": 1.19,
+   "top": "mysqld:10,host-agent:7,clickhouse-serv:3,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:53:32Z",
+   "busy_cpus": 0.2,
+   "load1": 1.23,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:53:47Z",
+   "busy_cpus": 0.18,
+   "load1": 1.18,
+   "top": "mysqld:10,clickhouse-serv:3"
+  },
+  {
+   "t": "2026-12-29T10:54:02Z",
+   "busy_cpus": 0.21,
+   "load1": 1.14,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:54:17Z",
+   "busy_cpus": 0.43,
+   "load1": 1.19,
+   "top": "mysqld:11,host-agent:8,clickhouse-serv:3,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:54:32Z",
+   "busy_cpus": 0.18,
+   "load1": 1.15,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:54:47Z",
+   "busy_cpus": 0.22,
+   "load1": 1.11,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:55:02Z",
+   "busy_cpus": 0.19,
+   "load1": 1.09,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:55:17Z",
+   "busy_cpus": 0.42,
+   "load1": 1.31,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:5,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:55:32Z",
+   "busy_cpus": 0.17,
+   "load1": 1.24,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:55:47Z",
+   "busy_cpus": 0.16,
+   "load1": 1.19,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:56:02Z",
+   "busy_cpus": 0.17,
+   "load1": 1.14,
+   "top": "mysqld:10,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:56:17Z",
+   "busy_cpus": 0.4,
+   "load1": 1.11,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:3,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:56:32Z",
+   "busy_cpus": 0.2,
+   "load1": 1.09,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:56:47Z",
+   "busy_cpus": 0.2,
+   "load1": 1.07,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:57:02Z",
+   "busy_cpus": 0.18,
+   "load1": 1.05,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:57:17Z",
+   "busy_cpus": 0.44,
+   "load1": 1.12,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:5,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:57:32Z",
+   "busy_cpus": 0.17,
+   "load1": 1.09,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:57:47Z",
+   "busy_cpus": 0.2,
+   "load1": 1.07,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:58:02Z",
+   "busy_cpus": 0.18,
+   "load1": 1.06,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:58:17Z",
+   "busy_cpus": 0.42,
+   "load1": 1.12,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:3,containerd:3"
+  },
+  {
+   "t": "2026-12-29T10:58:32Z",
+   "busy_cpus": 0.2,
+   "load1": 1.09,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:58:47Z",
+   "busy_cpus": 0.18,
+   "load1": 1.07,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:59:02Z",
+   "busy_cpus": 0.19,
+   "load1": 1.06,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:59:17Z",
+   "busy_cpus": 0.42,
+   "load1": 1.04,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:3,containerd:2"
+  },
+  {
+   "t": "2026-12-29T10:59:32Z",
+   "busy_cpus": 0.17,
+   "load1": 1.03,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T10:59:47Z",
+   "busy_cpus": 0.2,
+   "load1": 1.02,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:00:02Z",
+   "busy_cpus": 0.19,
+   "load1": 1.02,
+   "top": "mysqld:11,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:00:17Z",
+   "busy_cpus": 0.43,
+   "load1": 1.09,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:4,containerd:2"
+  },
+  {
+   "t": "2026-12-29T11:00:32Z",
+   "busy_cpus": 0.19,
+   "load1": 1.07,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:00:47Z",
+   "busy_cpus": 0.2,
+   "load1": 1.06,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:01:02Z",
+   "busy_cpus": 0.2,
+   "load1": 1.04,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:01:17Z",
+   "busy_cpus": 0.42,
+   "load1": 1.19,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:3,containerd:3"
+  },
+  {
+   "t": "2026-12-29T11:01:32Z",
+   "busy_cpus": 0.19,
+   "load1": 1.15,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:01:47Z",
+   "busy_cpus": 0.19,
+   "load1": 1.11,
+   "top": "mysqld:10,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:02:02Z",
+   "busy_cpus": 0.19,
+   "load1": 1.09,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:02:17Z",
+   "busy_cpus": 0.45,
+   "load1": 1.15,
+   "top": "mysqld:11,host-agent:8,clickhouse-serv:5,containerd:3"
+  },
+  {
+   "t": "2026-12-29T11:02:32Z",
+   "busy_cpus": 0.18,
+   "load1": 1.11,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:02:47Z",
+   "busy_cpus": 0.21,
+   "load1": 1.16,
+   "top": "mysqld:10,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:03:02Z",
+   "busy_cpus": 0.17,
+   "load1": 1.13,
+   "top": "mysqld:10,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:03:17Z",
+   "busy_cpus": 0.41,
+   "load1": 1.1,
+   "top": "mysqld:10,host-agent:8,clickhouse-serv:3,containerd:3"
+  },
+  {
+   "t": "2026-12-29T11:03:32Z",
+   "busy_cpus": 0.13,
+   "load1": 0.99,
+   "top": "clickhouse-serv:5,mysqld:3,pintail:1,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:03:47Z",
+   "busy_cpus": 0.04,
+   "load1": 0.77,
+   "top": "clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:04:02Z",
+   "busy_cpus": 0.06,
+   "load1": 0.6,
+   "top": "clickhouse-serv:5,host-agent:1,pintail:1"
+  },
+  {
+   "t": "2026-12-29T11:04:17Z",
+   "busy_cpus": 0.25,
+   "load1": 0.71,
+   "top": "host-agent:7,clickhouse-serv:3,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T11:04:32Z",
+   "busy_cpus": 0.06,
+   "load1": 0.55,
+   "top": "clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:04:47Z",
+   "busy_cpus": 0.07,
+   "load1": 0.5,
+   "top": "clickhouse-serv:5,host-agent:2"
+  },
+  {
+   "t": "2026-12-29T11:05:02Z",
+   "busy_cpus": 0.04,
+   "load1": 0.39,
+   "top": "clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:05:17Z",
+   "busy_cpus": 0.28,
+   "load1": 0.38,
+   "top": "host-agent:8,clickhouse-serv:5,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T11:05:32Z",
+   "busy_cpus": 0.05,
+   "load1": 0.3,
+   "top": "clickhouse-serv:3,bun:1,host-agent:1,pintail:1"
+  },
+  {
+   "t": "2026-12-29T11:05:47Z",
+   "busy_cpus": 0.04,
+   "load1": 0.23,
+   "top": "clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:06:02Z",
+   "busy_cpus": 0.06,
+   "load1": 0.18,
+   "top": "clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:06:17Z",
+   "busy_cpus": 0.27,
+   "load1": 0.22,
+   "top": "host-agent:7,clickhouse-serv:4,containerd:3,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T11:06:32Z",
+   "busy_cpus": 0.51,
+   "load1": 0.32,
+   "top": "mysqld:41,clickhouse-serv:5,pintail:1,bun:1"
+  },
+  {
+   "t": "2026-12-29T11:06:47Z",
+   "busy_cpus": 0.71,
+   "load1": 0.47,
+   "top": "mysqld:61,clickhouse-serv:3,pintail:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:07:02Z",
+   "busy_cpus": 0.57,
+   "load1": 0.59,
+   "top": "mysqld:45,pintail:4,clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:07:17Z",
+   "busy_cpus": 0.75,
+   "load1": 0.92,
+   "top": "mysqld:37,host-agent:8,clickhouse-serv:5,pintail:3"
+  },
+  {
+   "t": "2026-12-29T11:07:32Z",
+   "busy_cpus": 0.51,
+   "load1": 0.94,
+   "top": "mysqld:38,pintail:6,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:07:47Z",
+   "busy_cpus": 0.47,
+   "load1": 0.95,
+   "top": "mysqld:38,clickhouse-serv:5,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:08:02Z",
+   "busy_cpus": 0.44,
+   "load1": 0.96,
+   "top": "mysqld:38,clickhouse-serv:3,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:08:17Z",
+   "busy_cpus": 1.04,
+   "load1": 1.21,
+   "top": "mysqld:68,pintail:8,host-agent:8,clickhouse-serv:3"
+  },
+  {
+   "t": "2026-12-29T11:08:32Z",
+   "busy_cpus": 1.92,
+   "load1": 1.17,
+   "top": "pintail:119,mysqld:58,clickhouse-serv:5,bun:3"
+  },
+  {
+   "t": "2026-12-29T11:08:47Z",
+   "busy_cpus": 5.84,
+   "load1": 1.84,
+   "top": "pintail:551,bun:13,host-agent:7,clickhouse-serv:5"
+  },
+  {
+   "t": "2026-12-29T11:09:02Z",
+   "busy_cpus": 5.9,
+   "load1": 2.99,
+   "top": "pintail:446,clickhouse-serv:122,bun:10,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:09:17Z",
+   "busy_cpus": 7.58,
+   "load1": 4.14,
+   "top": "pintail:435,clickhouse-serv:258,host-agent:15,bun:8"
+  },
+  {
+   "t": "2026-12-29T11:09:32Z",
+   "busy_cpus": 8.41,
+   "load1": 5.1,
+   "top": "pintail:801,bun:15,host-agent:6,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T11:09:47Z",
+   "busy_cpus": 8.37,
+   "load1": 7.36,
+   "top": "clickhouse-serv:434,pintail:372,bun:8,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:10:02Z",
+   "busy_cpus": 8.43,
+   "load1": 5.93,
+   "top": "pintail:680,clickhouse-serv:126,bun:14,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:10:17Z",
+   "busy_cpus": 8.87,
+   "load1": 6.35,
+   "top": "pintail:802,bun:16,host-agent:19"
+  },
+  {
+   "t": "2026-12-29T11:10:32Z",
+   "busy_cpus": 7.96,
+   "load1": 6.03,
+   "top": "clickhouse-serv:647,pintail:129,host-agent:6,bun:5"
+  },
+  {
+   "t": "2026-12-29T11:10:47Z",
+   "busy_cpus": 5.76,
+   "load1": 5.92,
+   "top": "clickhouse-serv:304,pintail:252,bun:7,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T11:11:02Z",
+   "busy_cpus": 5.92,
+   "load1": 6.61,
+   "top": "pintail:554,bun:12,clickhouse-serv:9,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T11:11:17Z",
+   "busy_cpus": 7.22,
+   "load1": 6.06,
+   "top": "clickhouse-serv:367,pintail:300,host-agent:11,bun:8"
+  },
+  {
+   "t": "2026-12-29T11:11:32Z",
+   "busy_cpus": 8.4,
+   "load1": 6.33,
+   "top": "pintail:623,clickhouse-serv:184,bun:12,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:11:47Z",
+   "busy_cpus": 8.44,
+   "load1": 7.21,
+   "top": "pintail:800,bun:14,clickhouse-serv:9,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:12:02Z",
+   "busy_cpus": 8.33,
+   "load1": 6.36,
+   "top": "clickhouse-serv:573,pintail:236,host-agent:6,bun:6"
+  },
+  {
+   "t": "2026-12-29T11:12:17Z",
+   "busy_cpus": 8.9,
+   "load1": 9.84,
+   "top": "pintail:801,host-agent:16,bun:16,clickhouse-serv:10"
+  },
+  {
+   "t": "2026-12-29T11:12:32Z",
+   "busy_cpus": 8.37,
+   "load1": 10.63,
+   "top": "pintail:787,bun:16,host-agent:7,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T11:12:47Z",
+   "busy_cpus": 5.81,
+   "load1": 9.77,
+   "top": "pintail:547,bun:12,host-agent:7,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T11:13:02Z",
+   "busy_cpus": 5.89,
+   "load1": 8.91,
+   "top": "pintail:527,clickhouse-serv:36,bun:11,host-agent:7"
+  },
+  {
+   "t": "2026-12-29T11:13:17Z",
+   "busy_cpus": 7.19,
+   "load1": 8.26,
+   "top": "clickhouse-serv:345,pintail:309,host-agent:21"
+  },
+  {
+   "t": "2026-12-29T11:13:32Z",
+   "busy_cpus": 8.46,
+   "load1": 9.22,
+   "top": "pintail:801,bun:15,clickhouse-serv:10,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:13:47Z",
+   "busy_cpus": 8.36,
+   "load1": 7.18,
+   "top": "pintail:498,clickhouse-serv:309,bun:10,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:14:02Z",
+   "busy_cpus": 8.41,
+   "load1": 10.83,
+   "top": "pintail:557,clickhouse-serv:249,bun:11,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:14:17Z",
+   "busy_cpus": 8.86,
+   "load1": 10.38,
+   "top": "pintail:801,bun:15,host-agent:15,clickhouse-serv:9"
+  },
+  {
+   "t": "2026-12-29T11:14:32Z",
+   "busy_cpus": 8.32,
+   "load1": 13.83,
+   "top": "clickhouse-serv:552,pintail:253,bun:6,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:14:47Z",
+   "busy_cpus": 5.75,
+   "load1": 13.38,
+   "top": "clickhouse-serv:391,pintail:169,host-agent:7,bun:5"
+  },
+  {
+   "t": "2026-12-29T11:15:02Z",
+   "busy_cpus": 5.81,
+   "load1": 12.19,
+   "top": "pintail:549,bun:12,host-agent:7,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T11:15:17Z",
+   "busy_cpus": 6.89,
+   "load1": 10.52,
+   "top": "pintail:382,clickhouse-serv:251,host-agent:11,bun:9"
+  },
+  {
+   "t": "2026-12-29T11:15:32Z",
+   "busy_cpus": 8.37,
+   "load1": 12.74,
+   "top": "pintail:500,clickhouse-serv:309,bun:10,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:15:47Z",
+   "busy_cpus": 8.43,
+   "load1": 11.96,
+   "top": "pintail:800,bun:14,clickhouse-serv:7,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:16:02Z",
+   "busy_cpus": 8.3,
+   "load1": 13.9,
+   "top": "clickhouse-serv:498,pintail:307,bun:7,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:16:17Z",
+   "busy_cpus": 8.91,
+   "load1": 17.04,
+   "top": "pintail:724,clickhouse-serv:88,host-agent:15,bun:14"
+  },
+  {
+   "t": "2026-12-29T11:16:32Z",
+   "busy_cpus": 8.46,
+   "load1": 16.38,
+   "top": "pintail:801,bun:16,host-agent:6,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T11:16:47Z",
+   "busy_cpus": 6.09,
+   "load1": 13.99,
+   "top": "pintail:574,bun:12,clickhouse-serv:9,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:17:02Z",
+   "busy_cpus": 5.88,
+   "load1": 11.76,
+   "top": "pintail:553,bun:12,host-agent:7,clickhouse-serv:5"
+  },
+  {
+   "t": "2026-12-29T11:17:17Z",
+   "busy_cpus": 6.65,
+   "load1": 10.15,
+   "top": "clickhouse-serv:373,pintail:243,host-agent:16"
+  },
+  {
+   "t": "2026-12-29T11:17:32Z",
+   "busy_cpus": 8.45,
+   "load1": 10.11,
+   "top": "pintail:800,bun:14,clickhouse-serv:10,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:17:47Z",
+   "busy_cpus": 8.4,
+   "load1": 10.68,
+   "top": "pintail:628,clickhouse-serv:180,bun:11,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:18:02Z",
+   "busy_cpus": 8.37,
+   "load1": 11.99,
+   "top": "pintail:429,clickhouse-serv:378,bun:10,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:18:17Z",
+   "busy_cpus": 8.86,
+   "load1": 11.09,
+   "top": "pintail:801,bun:16,host-agent:21"
+  },
+  {
+   "t": "2026-12-29T11:18:32Z",
+   "busy_cpus": 8.35,
+   "load1": 10.58,
+   "top": "clickhouse-serv:425,pintail:381,bun:9,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:18:47Z",
+   "busy_cpus": 6.13,
+   "load1": 9.13,
+   "top": "clickhouse-serv:516,pintail:83,host-agent:6,bun:4"
+  },
+  {
+   "t": "2026-12-29T11:19:02Z",
+   "busy_cpus": 5.84,
+   "load1": 8.16,
+   "top": "pintail:553,bun:12,host-agent:6,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T11:19:17Z",
+   "busy_cpus": 6.61,
+   "load1": 7.29,
+   "top": "pintail:471,clickhouse-serv:131,host-agent:12,bun:10"
+  },
+  {
+   "t": "2026-12-29T11:19:32Z",
+   "busy_cpus": 8.34,
+   "load1": 7.11,
+   "top": "clickhouse-serv:425,pintail:381,bun:7,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:19:47Z",
+   "busy_cpus": 8.41,
+   "load1": 6.29,
+   "top": "pintail:800,bun:14,host-agent:6,clickhouse-serv:6"
+  },
+  {
+   "t": "2026-12-29T11:20:02Z",
+   "busy_cpus": 8.38,
+   "load1": 6.94,
+   "top": "pintail:428,clickhouse-serv:381,bun:9,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:20:17Z",
+   "busy_cpus": 8.82,
+   "load1": 6.94,
+   "top": "pintail:602,clickhouse-serv:203,host-agent:15,bun:12"
+  },
+  {
+   "t": "2026-12-29T11:20:32Z",
+   "busy_cpus": 8.5,
+   "load1": 8.47,
+   "top": "pintail:801,bun:16,clickhouse-serv:9,host-agent:6"
+  },
+  {
+   "t": "2026-12-29T11:20:47Z",
+   "busy_cpus": 2.23,
+   "load1": 7.62,
+   "top": "pintail:204,clickhouse-serv:5,host-agent:2,docker-proxy:1"
+  },
+  {
+   "t": "2026-12-29T11:21:02Z",
+   "busy_cpus": 0.05,
+   "load1": 5.93,
+   "top": "clickhouse-serv:4,host-agent:1"
+  },
+  {
+   "t": "2026-12-29T11:21:17Z",
+   "busy_cpus": 0.3,
+   "load1": 4.7,
+   "top": "host-agent:7,clickhouse-serv:6,containerd:2,dockerd:2"
+  },
+  {
+   "t": "2026-12-29T11:21:32Z",
+   "busy_cpus": 0.06,
+   "load1": 3.73,
+   "top": "clickhouse-serv:5,host-agent:1"
+  }
+ ]
+}

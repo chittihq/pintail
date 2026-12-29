@@ -1,0 +1,53 @@
+{
+ "mysql": "8.4.13",
+ "queries": {
+  "Q1: Full table count": {
+   "equal": true,
+   "compared": "in order",
+   "rows": 1,
+   "sha256": "fc3470c0a606fa577563fed814ad9b9657554fea813da955311c023ef31ee1ba"
+  },
+  "Q2: Filtered count": {
+   "equal": true,
+   "compared": "in order",
+   "rows": 1,
+   "sha256": "ace9f9389bff190c68b88f731056d0667d25438f8b5cb75b858b0ab6623fe08b"
+  },
+  "Q3: Group by status": {
+   "equal": true,
+   "compared": "as a set of rows: every row ties on the ORDER BY key",
+   "rows": 5,
+   "sha256": "d55b5492e433a45e30c6a10fa1a66381f6855229b70b3b7dbffe39dad66df3f3"
+  },
+  "Q4: Region × status breakdown": {
+   "equal": true,
+   "compared": "in order",
+   "rows": 20,
+   "sha256": "0ce1cb666d375e9b8fc60a417eb38e88f92ca977a0298478e3ab05f1ae31095e"
+  },
+  "Q5: Monthly revenue (2023)": {
+   "equal": true,
+   "compared": "in order",
+   "rows": 12,
+   "sha256": "1b2773c2894cd467effee412571145f57beaf6f083f5187ccbf9ea6f836d3e8d"
+  },
+  "Q6: Top 10 spenders": {
+   "equal": true,
+   "compared": "in order",
+   "rows": 10,
+   "sha256": "a561392bd3b3bb4ccca38fe8d91ab92e2bb398eac2616a2ab7100d4cf931ee64"
+  },
+  "Q7: Regional analytics": {
+   "equal": true,
+   "compared": "in order",
+   "rows": 8,
+   "sha256": "df3532fb0d4a5f50d400f930575931d77485984e3f8fdc624b6eec20bb9b3eb4"
+  },
+  "Q8: Join users + orders": {
+   "equal": true,
+   "compared": "in order",
+   "rows": 8,
+   "sha256": "748d72d4c63cd45e88a04e73e059d670a140859886d8db58bcfc19024207b98d"
+  }
+ }
+}
