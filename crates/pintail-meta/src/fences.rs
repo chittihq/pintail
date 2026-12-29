@@ -1351,6 +1351,27 @@ mod tests {
         assert_eq!(mirror.owed(), ["a:[a]"]);
     }
 
+    /// A copy that somebody orders is for no debt, so it ends what others have paid:
+    /// they are copied again, whichever server was seen, unless that is the one that
+    /// was copied. That it was copied itself in between does not help.
+    #[test]
+    fn a_copy_that_was_ordered_has_the_others_copied_again() {
+        let counts_at_b = |seen: &str, before: &[&str]| {
+            let mirror = Mirror::new();
+            mirror.metadata.owe_for_server("db", seen).expect("owed");
+            for server in before {
+                mirror.copies(server);
+            }
+            mirror.copies("a");
+            let owed = mirror.metadata.servers_owed_for("db").expect("read");
+            owed[0].counts_at("b")
+        };
+        assert!(counts_at_b("b", &["b"]), "it was seen itself");
+        assert!(counts_at_b("c", &["a", "b"]), "a third one was");
+        assert!(counts_at_b("c", &["a", "b", "c"]), "and was copied since");
+        assert!(!counts_at_b("a", &["a", "b"]), "the right one alone was");
+    }
+
     /// One table cannot be copied for now. The end of the copy settles what is
     /// owed all the same, and so it stays when that table comes from elsewhere.
     #[test]

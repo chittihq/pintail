@@ -1043,10 +1043,11 @@ stays readable as a list of things to fix.
   from it for a mode that was seen, the rows go from the mirror too, although they were
   here before. No GTID tells of that, so nothing is said, and they can stay away when
   the other server answers again. Release 0.1.9 can keep them. A forced snapshot from
-  the right server alone does not help where the replica was seen without `ON` as well:
-  it is copied from again when it answers next, and the rows go again. First repair the
-  replica or take it out of the address, then see that `gtid_mode` is `ON` on the right
-  server, and then take the forced snapshot from that one.
+  the right server alone does not help where the replica, or any server but the right
+  one, was ever seen without `ON`, also if it was copied since: the replica is copied
+  from again when it answers next, and the rows go again. First repair the replica or
+  take it out of the address, then see that `gtid_mode` is `ON` on the right server, and
+  then take the forced snapshot from that one.
 - A log file that holds transactions with and without a GTID, as a replica writes it
   under a permissive mode, can cost one full copy more. The log of Pintail gives the
   reason of each.
@@ -1126,11 +1127,14 @@ stays readable as a list of things to fix.
   mistake. That holds for a source that is read by GTIDs and for one that is read by
   file and offset, and whichever server answers in between. While another one answers,
   replication goes on with that one and the database can read as caught up; the status
-  names the server in question, and rows that were written there can be missing. If that
-  server is gone for good, only a reset of the database ends the question, which copies
-  everything again. A file that is not dated, or that the mirror had not read before,
-  takes nothing back by file and offset. While the question is open, each look asks for
-  the older files that were read there from their first byte.
+  names the server in question, and rows that were written there can be missing. A
+  forced snapshot from another server does not end the question. If the server in
+  question is gone for good, only a reset of the database does, which copies everything
+  again. On MariaDB, where a server is known by its address alone, a wrong one can stay
+  named in the same way after the connection was corrected. A file that is not dated, or
+  that the mirror had not read before, takes nothing back by file and offset. While the
+  question is open, each look asks for the older files that were read there from their
+  first byte.
 - A source goes on sending its log for up to a minute where Pintail has closed the
   connection and a proxy between them does not close the other side, and keeps the file
   from being purged meanwhile. That is so for the stream itself, where much of the log
