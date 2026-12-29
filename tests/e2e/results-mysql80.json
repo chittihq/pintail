@@ -23488,7 +23488,7 @@
     "phase": "activity-history",
     "check": "activity-history:the history is in the control plane pintail reads",
     "status": "PASS",
-    "detail": "150035 sync_runs rows for db_d2d539eaf7d39cf45ab7f06bbb4a71de"
+    "detail": "150032 sync_runs rows for db_b9bd001dfe1113f2f2f399c10c7126e4"
   },
   {
     "phase": "activity-history",
@@ -23500,25 +23500,25 @@
     "phase": "activity-history",
     "check": "activity-history:scoped feed stays fast over a large history",
     "status": "PASS",
-    "detail": "p50 4ms p95 8ms over 150000 rows"
+    "detail": "p50 7ms p95 15ms over 150000 rows"
   },
   {
     "phase": "activity-history",
     "check": "activity-history:workspace feed stays fast over a large history",
     "status": "PASS",
-    "detail": "p50 4ms p95 7ms"
+    "detail": "p50 8ms p95 15ms"
   },
   {
     "phase": "activity-history",
     "check": "activity-history:25 concurrent feed reads do not pile up",
     "status": "PASS",
-    "detail": "p50 30ms p99 48ms"
+    "detail": "p50 59ms p99 83ms"
   },
   {
     "phase": "activity-history",
     "check": "activity-history:health answers while the feed is hammered",
     "status": "PASS",
-    "detail": "health p95 29ms"
+    "detail": "health p95 80ms"
   },
   {
     "phase": "activity-history",
@@ -24964,25 +24964,25 @@
     "phase": "poll-storm",
     "check": "poll-storm:no request fails under 25 open dashboards",
     "status": "PASS",
-    "detail": "0 failed of 4419"
+    "detail": "0 failed of 3407"
   },
   {
     "phase": "poll-storm",
     "check": "poll-storm:latency stays bounded",
     "status": "PASS",
-    "detail": "4419 requests: p50 7ms p99 89ms"
+    "detail": "3407 requests: p50 20ms p99 250ms"
   },
   {
     "phase": "poll-storm",
     "check": "poll-storm:health never stalls",
     "status": "PASS",
-    "detail": "health p99 39ms"
+    "detail": "health p99 260ms"
   },
   {
     "phase": "poll-storm",
     "check": "poll-storm:replication keeps pace under the storm",
     "status": "PASS",
-    "detail": "orders replica 3932 vs source 3932"
+    "detail": "orders replica 2643 vs source 2643"
   },
   {
     "phase": "poll-storm",
@@ -36793,7 +36793,7 @@
     "phase": "memory-pressure",
     "check": "memory-pressure:the process survives the storm",
     "status": "PASS",
-    "detail": "wire 240 ok, http 93 ok, dashboards 174 ok; no errors"
+    "detail": "wire 238 ok, http 85 ok, dashboards 196 ok; admission-refused×2"
   },
   {
     "phase": "memory-pressure",
@@ -36805,31 +36805,31 @@
     "phase": "memory-pressure",
     "check": "memory-pressure:work still gets done",
     "status": "PASS",
-    "detail": "wire 240 of 240, http 93"
+    "detail": "wire 238 of 240, http 85"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:wire queries are not starved by the HTTP surface",
     "status": "PASS",
-    "detail": "wire p50 390ms p99 1682ms over 240 queries"
+    "detail": "wire p50 447ms p99 1863ms over 238 queries"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:health never stalls",
     "status": "PASS",
-    "detail": "health p99 29ms over 13 samples"
+    "detail": "health p99 63ms over 16 samples"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:the process stays inside its ceiling",
     "status": "PASS",
-    "detail": "peak RSS 175MB with a 256MB budget"
+    "detail": "peak RSS 173MB with a 256MB budget"
   },
   {
     "phase": "memory-pressure",
     "check": "memory-pressure:the replica catches up after the storm",
     "status": "PASS",
-    "detail": "big 201300 vs source 201300"
+    "detail": "big 201600 vs source 201600"
   },
   {
     "phase": "memory-pressure",
@@ -38304,13 +38304,13 @@
     "phase": "reconcile-memory",
     "check": "reconcile-memory:reconciliation converges the replica on the source",
     "status": "PASS",
-    "detail": "child 1800000 vs source 1800000 after 9.9s"
+    "detail": "child 1800000 vs source 1800000 after 18.0s"
   },
   {
     "phase": "reconcile-memory",
     "check": "reconcile-memory:reconciliation is bounded in memory",
     "status": "PASS",
-    "detail": "RSS 76MB before, peak 439MB during (margin 768MB)"
+    "detail": "RSS 77MB before, peak 449MB during (margin 768MB)"
   },
   {
     "phase": "reconcile-memory",
