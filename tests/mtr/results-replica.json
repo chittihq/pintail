@@ -5,19 +5,19 @@
   "ref": "99960bf74fa919347e4f4e3ca47672f333d6e91f",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd",
+    "sourceCommit": "d276017ac8d9128966491dbae08b1647d71d4137",
     "sourceDirty": false,
     "binarySha256": "6 shard builds of the same commit"
   },
-  "artifacts": "validate-out/mtr/runs/my2f0n8t-71987",
-  "measuredAt": "2026-12-25T03:12:46.260Z",
+  "artifacts": "validate-out/mtr/runs/my8an49w-22482",
+  "measuredAt": "2026-12-29T05:56:53.747Z",
   "stalls": [],
   "totals": {
-    "exact": 14502,
-    "compared": 14796,
-    "queries": 20405,
+    "exact": 14510,
+    "compared": 14804,
+    "queries": 20406,
     "replayed": 23119,
-    "notCompared": 8323
+    "notCompared": 8315
   },
   "results": [
     {
@@ -2536,7 +2536,7 @@
         "exact": 1,
         "mismatch": 1,
         "name-mismatch": 0,
-        "pintail-error": 0,
+        "pintail-error": 2,
         "mysql-error": 0,
         "tainted": 0,
         "setup": 1168,
@@ -2546,10 +2546,12 @@
         "skipped": 0,
         "volatile": 0,
         "replica-lag": 0,
-        "replica-unsettled": 2,
+        "replica-unsettled": 0,
         "session-diverged": 0
       },
-      "errorClasses": {}
+      "errorClasses": {
+        "Error: unsupported expression: comparing text across collations ujis_bin, ujis_japanese_ci": 2
+      }
     },
     {
       "file": "ctype_unicode900",
@@ -5685,7 +5687,7 @@
       "statements": 464,
       "counts": {
         "exact": 1,
-        "mismatch": 0,
+        "mismatch": 1,
         "name-mismatch": 0,
         "pintail-error": 0,
         "mysql-error": 6,
@@ -5698,12 +5700,11 @@
         "volatile": 21,
         "replica-lag": 0,
         "replica-unsettled": 0,
-        "session-diverged": 1
+        "session-diverged": 0
       },
       "errorClasses": {
         "SESSION: Error: unknown column @@global.partial_revokes": 1,
-        "SESSION: Error: unknown column @@global.log_bin_trust_function_creators": 1,
-        "SESSION: Error: replica is not ready: table t1 cannot be read: schema fingerprint mismatch: expecte": 1
+        "SESSION: Error: unknown column @@global.log_bin_trust_function_creators": 1
       }
     },
     {
@@ -5800,10 +5801,10 @@
       "file": "group_by",
       "statements": 1235,
       "counts": {
-        "exact": 236,
+        "exact": 243,
         "mismatch": 6,
         "name-mismatch": 0,
-        "pintail-error": 49,
+        "pintail-error": 42,
         "mysql-error": 13,
         "tainted": 0,
         "setup": 610,
@@ -5823,21 +5824,18 @@
         "Error: invalid ORDER BY expression b": 1,
         "Error: invalid ORDER BY expression t2.a": 1,
         "Error: invalid use of group function: SUM(t1.b)": 5,
-        "Error: unknown column t1.b": 3,
-        "Error: unknown column t1.a": 4,
         "Error: unsupported table expression: t1 IGNORE INDEX FOR ORDER BY (PRIMARY, i2)": 1,
         "Error: unknown column c": 5,
+        "Error: unknown column t1.a": 1,
         "Error: unknown column aa": 2,
         "Error: query engine failed: physical input is missing t1.a": 3,
         "Error: invalid use of group function: AVG(t1.b)": 1,
         "Error: ambiguous ORDER BY output v1": 1,
-        "Error: unknown column a": 1,
         "Error: invalid use of group function: COUNT(a)": 1,
         "Error: invalid use of group function: COUNT(t1.a)": 1,
         "Error: unknown table mtr_group_by.view_AA": 1,
-        "Error: unknown column t_outer.b": 1,
         "Error: unknown column s": 1,
-        "Error: query engine failed: invalid physical plan: unresolved subquery reached expression ": 1,
+        "Error: query engine failed: invalid physical plan: unresolved subquery reached expression ": 2,
         "Error: invalid use of group function: SUM(t1.a)": 1,
         "Error: invalid use of group function: SUM(a)": 2,
         "Error: unsupported expression: f1(_)": 2,
@@ -8123,11 +8121,11 @@
         "pintail-error": 0,
         "mysql-error": 1,
         "tainted": 0,
-        "setup": 64,
+        "setup": 63,
         "setup-rejected": 0,
         "unsupported-setup": 6,
         "session": 15,
-        "skipped": 8,
+        "skipped": 9,
         "volatile": 14,
         "replica-lag": 0,
         "replica-unsettled": 0,
@@ -11320,17 +11318,17 @@
       "file": "select_safe",
       "statements": 150,
       "counts": {
-        "exact": 8,
+        "exact": 7,
         "mismatch": 4,
         "name-mismatch": 0,
         "pintail-error": 8,
-        "mysql-error": 0,
+        "mysql-error": 1,
         "tainted": 0,
-        "setup": 57,
+        "setup": 56,
         "setup-rejected": 0,
         "unsupported-setup": 0,
         "session": 37,
-        "skipped": 24,
+        "skipped": 25,
         "volatile": 12,
         "replica-lag": 0,
         "replica-unsettled": 0,
@@ -12033,7 +12031,7 @@
       "errorClasses": {
         "Error: unknown table mtr_subquery_bugs.v1": 2,
         "Error: query engine failed: invalid physical plan: unresolved subquery reached expression ": 1,
-        "Error: unknown column a": 1,
+        "Error: invalid use of group function: MIN(a)": 1,
         "Error: sql parser error: Expected: ), found: ROW at Line: _, Column: _": 1,
         "SESSION: Error: unknown column @@optimizer_switch": 1,
         "Error: unsupported query clause: SELECT /*+ JOIN_SUFFIX(t1, t2) */ * FROM v1 WHERE v1.id I": 1
@@ -14315,7 +14313,7 @@
         "Error: unsupported expression: @v := @v := sum(_)": 1,
         "Error: unsupported literal: @": 1,
         "Error: unsupported literal: @endswithspace": 1,
-        "SESSION: Error: Subquery returns more than _ row": 2
+        "SESSION: Error: unknown table mtr_user_var.t1": 2
       }
     },
     {
@@ -14702,10 +14700,10 @@
       "file": "window_functions_bugs",
       "statements": 217,
       "counts": {
-        "exact": 40,
+        "exact": 41,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 12,
+        "pintail-error": 11,
         "mysql-error": 4,
         "tainted": 0,
         "setup": 132,
@@ -14723,7 +14721,6 @@
         "Error: invalid use of group function: BIT_OR(_)": 1,
         "Error: unsupported query clause: GROUP BY f1 WITH ROLLUP": 4,
         "SESSION: Error: Variable _ can_FALSE'": 2,
-        "Error: unknown column a": 1,
         "Error: unsupported query clause: GROUP BY t1.a WITH ROLLUP": 1,
         "Error: unsupported query clause: GROUP BY pk WITH ROLLUP": 1,
         "Error: unsupported expression: LEAD(a, _, _) OVER (ORDER BY b)": 1,
@@ -14825,8 +14822,8 @@
       "file": "window_jsonaggs",
       "statements": 93,
       "counts": {
-        "exact": 14,
-        "mismatch": 1,
+        "exact": 15,
+        "mismatch": 0,
         "name-mismatch": 0,
         "pintail-error": 33,
         "mysql-error": 0,
