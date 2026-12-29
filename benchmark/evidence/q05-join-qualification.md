@@ -5,7 +5,391 @@ memoization disabled. This is a warm-cache result for the deterministic
 TPC-H-derived fixture, not a one-second promise for arbitrary joins or larger
 scale factors. The separate eight-query fixture contains 20,000,000 rows.
 
-## 0.1.9 release requalification
+## 0.1.10 release requalification
+
+This evidence was re-run for the 0.1.10 stable release. The baseline is the
+previous stable release, tag `v0.1.9` (tag object
+`b5e4e49cbdcfe1ddde077167ed290303b4cfe4c3`, commit
+`f5df6a8371fc5944b9431ab535436bb8c3d56006`). The candidate is the 0.1.10
+release tree (`d276017ac8d9128966491dbae08b1647d71d4137`); the commits after
+it change evidence and docs only. Both releases contain the Q05 join change
+this file first qualified, so this pair measures what every engine change
+between the two releases did to it. It does not isolate any single commit.
+
+**Result: no query is slower by the rule**: not Q05 or the other TPC-H
+queries, not Q1 to Q8 of the 20M benchmark, and not `COUNT(*)` at 1 to 16
+clients. **Planning a statement costs 3 to 16 microseconds more** in 0.1.10;
+see *Planning time*. Three readings of a single pass were slower and did not
+repeat. They are given below beside the pass that contradicts them.
+
+Both TPC-H executables are plain release builds (not profile-guided) from
+clean detached checkouts, each with its own target directory and the same
+prebuilt dashboard, built with rustc 1.99.0, which both trees pin. Their
+SHA-256 digests are `0a03b90b…` for the baseline and `f8370f78…` for the
+candidate. The raw reports record them in full.
+
+### Configuration and host
+
+**These numbers are not comparable with the 0.1.9 tables below.** Everything
+ran on one 16-vCPU cloud host (31 GiB of RAM, `/dev/kvm` present). The host
+names its processor only "AMD EPYC"; `/proc/cpuinfo` gives cpu family 26,
+model 68. Compare the two arms only within each table. The Pintail server of
+the TPC-H part ran as a native process and the harness MySQL 8.4 source in a
+container beside it, one workload after another.
+
+Limits, buffer pool, fixture, queries and the wait for background work are
+those of the 0.1.9 study: a 4 GiB query-memory ceiling, a 4 GiB
+`innodb_buffer_pool_size`, 16 GiB and 32 GiB of spill for the matched
+comparison and the default 1 GiB and 8 GiB for the target, and before every
+replay three consecutive 10-second windows with at most 0.5 s of server CPU
+and no segment or manifest file changed. Both arms met that after 40 s at
+every start.
+
+One SF1 replica (8,660,779 rows, 6,000,749 of them line items) was created
+with the baseline executable, and each arm ran on a copy of its own. Every
+measurement was made twice in both arms: the four queries in the order
+baseline, candidate, baseline, candidate, the target twice on the baseline and
+then twice on the candidate.
+
+**Other guests of the machine took part of the host's time, and that moved
+the figures of both releases.** The host was chosen because it lost at most
+0.4% in a test before the study, and it did not stay that quiet. Averages over
+the parts of the study, from the whole-host
+[load samples](q05-join-qualification/rel-0.1.10-host-load.json) taken every
+15 seconds, with the largest sample in brackets: TPC-H 0.4% (2.6%), first
+alternating run 1.5% (13%), second 0.6% (3.6%), first concurrency run 4.8%
+(38%), second 0.9% (7.7%), first harness pair 3.8% (20%), reversed pair 1.6%
+(20%). The host's own processes used 14% of one logical CPU on average during
+the TPC-H part. Many other hosts were refused before anything was measured on
+them, because their processor was another one or other guests took more of
+their time.
+
+### Measured TPC-H results (retained replica)
+
+Medians of three runs after one warmup, in ms:
+
+| Query | v0.1.9 | 0.1.10 | v0.1.9 again | 0.1.10 again |
+|---|---:|---:|---:|---:|
+| q01-pricing-summary | 131.44 | 104.96 | 163.45 | 110.03 |
+| q03-shipping-priority | 56.65 | 58.06 | 97.76 | 60.77 |
+| q05-local-supplier-volume | 144.91 | 222.93 | 207.35 | 231.88 |
+| q10-returned-item-reporting | 185.78 | 248.15 | 273.08 | 265.98 |
+
+All 24 answers of the first pass and all 24 of the second matched MySQL
+exactly, with identical answer and SQL hashes in both arms. **In the first
+pass Q05 read slower in 0.1.10, 223 against 145 ms, and the three samples of
+the two arms do not overlap** (196 to 231 against 129 to 154 ms). In the second
+pass they do (214 to 255 against 181 to 300 ms). Over both passes the samples
+overlap on every query, so by the rule no change is claimed for any. The
+target below, with sixty samples of Q05 in all, does not show the difference.
+
+Q05 with the default spill limits, fifteen samples after two warmups, all
+exact (answer SHA-256 `917d70a3…`, the same as the original study's):
+
+| Q05, fifteen samples | Median ms | p95 ms |
+|---|---:|---:|
+| 0.1.10, target of record | **222.94** | **384.10** |
+| 0.1.10, repeated | 225.92 | 354.57 |
+| v0.1.9 | 251.16 | 381.54 |
+| v0.1.9, repeated | 221.26 | 353.72 |
+
+Every sample is far under one second, and the medians of the two releases do
+not differ by more than those of v0.1.9 alone.
+
+The `EXPLAIN ANALYZE` profiles are the same in both arms: 37 of 37 fact
+segments read, 1,588 of 2,784 fact blocks decoded, 170,678 fact rows emitted,
+6,869 joined rows, 5 output rows, no spill. The segment format did not change
+between the releases and neither arm rewrote its copy.
+
+The raw reports are the
+[baseline](q05-join-qualification/rel-0.1.10-tpch-baseline.json),
+[candidate](q05-join-qualification/rel-0.1.10-tpch-candidate.json),
+[repeated baseline](q05-join-qualification/rel-0.1.10-tpch-baseline-repeat.json)
+and
+[repeated candidate](q05-join-qualification/rel-0.1.10-tpch-candidate-repeat.json)
+four-query replays, and the target on
+[the candidate](q05-join-qualification/rel-0.1.10-q05-target.json)
+([repeated](q05-join-qualification/rel-0.1.10-q05-target-repeat.json)) and
+[the baseline](q05-join-qualification/rel-0.1.10-q05-target-baseline.json)
+([repeated](q05-join-qualification/rel-0.1.10-q05-target-baseline-repeat.json)).
+
+### 20M comparison
+
+These figures come from the same host. Each engine container was limited to
+eight CPUs and 8 GiB, and Pintail's query-memory ceiling was 4 GiB. The two
+images are what each tree's own Dockerfile builds by default, both
+profile-guided and compiled with rustc 1.97.1.
+
+#### Alternating rounds on merged tables
+
+This is the comparison of record, made as for 0.1.9. Four servers ran side by
+side, **two of each release**, each on a replica it had copied itself from the
+same MySQL source, with settled-result memoization disabled. All four had
+merged their fact table to the same 107 segments, and no count changed during
+the rounds. In each of 16 rounds every query ran on each server in turn, two
+warmups and fifteen samples over HTTP and the same over the MySQL protocol;
+the order of the servers rotated every round. The second run followed about 80
+minutes after the first. The first server of 0.1.10 had by then copied its
+replica anew from the source, because of the setup of the third release tree
+described under *Clients*.
+
+A round ratio is 0.1.10 over 0.1.9, each the mean of its two servers' medians.
+The rule is that of the 0.1.9 study. A query counts as slower when the median
+of its round ratios is above 1.10 and 0.1.10 is slower in at least three
+quarters of the rounds. A smaller difference is claimed only when, in both
+runs, all four ratios between single servers of the two releases lie on one
+side of 1 and further from it than the ratios between two servers of the same
+release.
+
+| Query (HTTP) | v0.1.9 median ms | 0.1.10 median ms | Median of round ratios | Rounds slower | Second run: ratio | Rounds slower | Same release, two servers (both runs) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.58 | 0.58 | 1.01 | 8 of 16 | 1.04 | 11 of 16 | 0.96–1.09 |
+| Q2: Filtered count | 2.28 | 2.27 | 1.01 | 8 of 16 | 1.03 | 9 of 16 | 0.95–1.04 |
+| Q3: Group by status | 9.85 | 9.90 | 0.98 | 7 of 16 | 0.96 | 3 of 16 | 0.96–1.07 |
+| Q4: Region × status breakdown | 14.93 | 14.65 | 0.99 | 7 of 16 | 1.02 | 10 of 16 | 0.99–1.06 |
+| Q5: Monthly revenue (2023) | 13.25 | 13.54 | 1.01 | 9 of 16 | 0.98 | 4 of 16 | 0.97–1.00 |
+| Q6: Top 10 spenders | 22.89 | 23.06 | 1.01 | 9 of 16 | 1.04 | 8 of 16 | 0.99–1.04 |
+| Q7: Regional analytics | 39.04 | 40.26 | 1.01 | 9 of 16 | 1.02 | 9 of 16 | 0.94–1.02 |
+| Q8: Join users + orders | 16.75 | 16.79 | 1.01 | 10 of 16 | 0.98 | 7 of 16 | 0.97–1.01 |
+
+**No query is slower by the rule in either run, and no smaller difference is
+claimed for any.** Over both runs the HTTP ratios lie between 0.955 and 1.042.
+Over the MySQL protocol they lie between 0.96 and 1.05 in the first run and
+between 0.97 and 1.08 in the second. The 1.08 is Q6, slower in 12 of 16
+rounds and below the limit of 1.10; in the first run it reads 0.99, slower in
+8 of 16.
+
+At 16 concurrent clients on the mixed workload the servers of 0.1.9 completed
+199 to 282 queries per second and those of 0.1.10 189 to 290, without errors.
+All answers were equal between the servers before the rounds began.
+
+The raw samples are in
+[the first run](q05-join-qualification/rel-0.1.10-alternating-a.jsonl) and
+[the second](q05-join-qualification/rel-0.1.10-alternating-b.jsonl).
+
+#### Clients
+
+The concurrency track of `benchmark/run.ts` ran on the same four servers in
+alternation: 5 s a block, memo disabled, the order rotated every round.
+Queries per second, medians of the rounds; two servers per release:
+
+| Workload | Clients | v0.1.9 | 0.1.10 | Median of round ratios | Rounds lower |
+|---|---:|---:|---:|---:|---:|
+| `COUNT(*) AS cnt`, first run | 1 | 1,722 / 1,773 | 1,539 / 1,532 | 0.96 | 5 of 8 |
+| | 4 | 3,418 / 3,698 | 3,754 / 3,792 | 1.02 | 4 of 8 |
+| | 8 | 5,505 / 5,169 | 5,958 / 4,920 | 1.04 | 2 of 8 |
+| | 16 | 6,575 / 6,625 | 5,295 / 6,334 | **0.89** | 6 of 8 |
+| `COUNT(*) AS cnt`, second run | 1 | 1,880 / 1,885 | 1,828 / 1,860 | 0.99 | 11 of 20 |
+| | 8 | 6,103 / 5,753 | 6,230 / 6,265 | 1.06 | 4 of 20 |
+| | 16 | 7,467 / 7,112 | 7,396 / 7,429 | **1.00** | 11 of 20 |
+| Mixed Q2–Q8, first run only | 1 | 43.9 / 43.2 | 41.4 / 44.1 | 0.99 | 4 of 8 |
+| | 4 | 59.5 / 59.8 | 73.1 / 69.0 | 1.10 | 2 of 8 |
+| | 8 | 128.1 / 121.0 | 122.1 / 107.4 | 0.97 | 5 of 8 |
+| | 16 | 214.6 / 187.7 | 186.0 / 208.4 | 1.02 | 2 of 8 |
+
+**The two releases are level on `COUNT(*)` at 16 clients.** In the first run
+0.1.10 completed 11% fewer. Other guests took between 0.3% and 16% of the
+host's time in the rounds of that run, and the figures of both releases followed
+it: at 16 clients a block that lost at most 1.4% completed 6,900 to 7,700 queries
+per second, and one that lost 14% or more between 1,800 and 3,600.
+
+The run was therefore repeated, with a rule written down after the first run
+and before the second: exactly 20 rounds; a round counts at a client count when
+each of its blocks lost at most 2.0%; slower means a median ratio below 0.909
+and 0.1.10 lower in three quarters of the counted rounds. The table gives all
+20 rounds. In the counted ones the ratio is 0.98 with one client (18 rounds,
+lower in 11), 1.07 with 8 (11 rounds, lower in 2) and 0.99 with 16 (11 rounds,
+lower in 7; 7,739 and 7,469 queries per second on the servers of v0.1.9, 7,565
+and 7,587 on those of 0.1.10). There were no errors.
+
+A fifth server ran in the second run, built from a tree between the two
+releases (`0dd551f0`), to name the change if there had been a loss. It
+completed 1,834, 6,158 and 7,234 queries per second. A first attempt to add it
+ended before any measurement: it had been given a copy of another server's
+replica, both used the same server id at the source, and one lost its stream.
+It then copied a replica of its own, and so did the first server of 0.1.10.
+
+The raw samples are in
+[the first run](q05-join-qualification/rel-0.1.10-clients.jsonl) and
+[the second](q05-join-qualification/rel-0.1.10-clients-third-arm.jsonl).
+
+#### Spellings of `COUNT(*)`
+
+The 0.1.9 study found that the speed of this statement over HTTP depends on
+its spelling. The same ten spellings on the same four servers, eight rounds,
+in queries per second at 16 clients:
+
+| Statement | v0.1.9 | 0.1.10 | Ratio |
+|---|---:|---:|---:|
+| `COUNT(*) AS cntx` | 7,204 | 7,348 | 1.02 |
+| `COUNT(*) AS n` | 7,264 | 7,515 | 1.03 |
+| `COUNT(*) AS total` | 7,008 | 7,252 | 1.03 |
+| `COUNT(*) cnt` | 7,240 | 7,496 | 1.04 |
+| `COUNT(*) AS rows_in_all` | 8,029 | 8,330 | 1.04 |
+| `COUNT(*) AS c` | 7,103 | 7,394 | 1.04 |
+| `COUNT(*) AS cnt` | 7,119 | 7,508 | 1.05 |
+| `COUNT(*)` | 8,775 | 9,293 | 1.06 |
+| `count(*)` | 6,988 | 7,428 | 1.06 |
+| `COUNT(*) AS order_count` | 6,834 | 7,464 | 1.09 |
+| **Mean of the ten** | **7,356** | **7,703** | **1.05** |
+| `SELECT 1`, for comparison | 7,630 | 7,879 | 1.03 |
+
+0.1.10 completes more on every spelling, 4.7% more on average, and the
+benchmark's own spelling is not behind the others as it was in 0.1.9's study.
+`SELECT 1` gains 3.3%. With one client the mean of the ten medians is the same
+in both releases (ratio 1.00). The samples are in the
+[spelling report](q05-join-qualification/rel-0.1.10-count-spellings.json).
+
+#### Planning time
+
+The time of an `EXPLAIN` over the MySQL protocol, measured as in the 0.1.9
+study: 10,000 runs a server and pass, every text different so that no kept
+plan answers, on the profile-guided binaries, two servers per release, two
+passes. Medians in microseconds, both servers:
+
+| Statement | First pass v0.1.9 | First pass 0.1.10 | Second pass v0.1.9 | Second pass 0.1.10 |
+|---|---:|---:|---:|---:|
+| `SELECT COUNT(*)` | 52.5 / 54.0 | 56.1 / 53.8 | 49.0 / 49.7 | 53.5 / 51.0 |
+| `SELECT COUNT(*)`, executed | 95.3 / 93.8 | 100.7 / 102.2 | 82.8 / 84.4 | 92.8 / 89.5 |
+| no `ORDER BY` | 58.8 / 60.2 | 59.4 / 61.6 | 51.6 / 53.9 | 53.4 / 57.0 |
+| `ORDER BY` alias | 65.8 / 66.9 | 68.6 / 69.7 | 58.6 / 58.7 | 61.6 / 62.2 |
+| `ORDER BY` qualified name | 71.5 / 68.0 | 71.4 / 71.5 | 60.8 / 59.5 | 60.8 / 65.5 |
+| `ORDER BY` position | 65.1 / 67.6 | 67.3 / 68.1 | 53.9 / 56.9 | 59.1 / 61.9 |
+| grouped join, no `ORDER BY` | 97.6 / 96.5 | 100.4 / 104.5 | 79.5 / 80.1 | 88.9 / 89.7 |
+| grouped join, `ORDER BY` alias | 109.3 / 107.6 | 110.7 / 115.9 | 88.7 / 95.1 | 101.8 / 101.0 |
+| grouped join, `ORDER BY` qualified name | 111.0 / 104.9 | 116.6 / 113.2 | 88.7 / 94.7 | 94.1 / 99.8 |
+| grouped join, `ORDER BY` position | 105.5 / 105.3 | 118.0 / 114.2 | 87.1 / 91.7 | 100.3 / 100.4 |
+| `GROUP BY YEAR(d)`, no `ORDER BY` | 71.4 / 68.2 | 72.8 / 72.1 | 56.8 / 58.2 | 62.3 / 64.0 |
+| `GROUP BY YEAR(d) ORDER BY YEAR(d)` | 83.9 / 79.1 | 86.8 / 84.9 | 67.3 / 71.9 | 72.3 / 74.7 |
+| six keys, no `ORDER BY` | 101.7 / 98.1 | 100.3 / 98.1 | 85.6 / 85.7 | 90.5 / 88.8 |
+| six keys, eight `ORDER BY` terms | 134.9 / 135.0 | 141.3 / 143.9 | 112.5 / 117.8 | 128.3 / 134.2 |
+
+**0.1.10 takes longer to plan.** On four statements the difference is clear of
+that between two servers of one release in both passes:
+
+- `SELECT COUNT(*)`, executed: 7 and 8 µs more (7% and 9%)
+- `ORDER BY` alias: 3 and 3 µs (4% and 6%)
+- grouped join, `ORDER BY` position: 11 and 11 µs (10% and 12%)
+- six keys, eight `ORDER BY` terms: 8 and 16 µs (6% and 14%)
+
+On four more both servers of 0.1.10 are slower than both of v0.1.9 in both
+passes, by less than that condition asks for. On the other six it does not hold
+in both. The cause was not looked for. Next to queries that take milliseconds
+none of this is measurable, and the spellings above do not show it. The blocks
+and the full texts are in the
+[planning report](q05-join-qualification/rel-0.1.10-planning.json).
+
+#### Grouped queries over a table being written
+
+0.1.10 changed how a grouped query folds the rows of a table that is being
+written. On the same four servers, a writer inserted one row and updated
+another at the source, over and over with 50 ms in between. Each query ran on each server in
+turn, two warmups and nine samples, for 16 rounds. "Rows" returns the groups,
+"counted" counts them and adds up their sums in an outer query. Medians in ms,
+two servers per release:
+
+| Query | v0.1.9 | 0.1.10 | Median of round ratios | Rounds slower |
+|---|---:|---:|---:|---:|
+| 10,000 groups, rows | 22.9 / 24.1 | 23.5 / 23.2 | 1.00 | 8 of 16 |
+| 10,000 groups, counted | 16.5 / 16.9 | 16.8 / 16.3 | 1.00 | 7 of 16 |
+| 100,000 groups, rows | 32.0 / 32.6 | 31.3 / 31.1 | 0.99 | 7 of 16 |
+| 100,000 groups, counted | 26.8 / 25.0 | 25.3 / 25.3 | 1.01 | 9 of 16 |
+
+No change is claimed. Before the writer began and after it had stopped, once
+every replica held the source's rows, the answers of all four servers were
+compared with MySQL's and were equal. Over HTTP a query returns at most 10,000
+rows, so the 100,000 groups were compared by their number and sums and not row
+by row. The counted queries saw every group while the table was written.
+v0.1.9 can leave groups out when a part of such a fold outgrows the memory of
+the statement. That did not happen here, where a statement may use 4 GiB, so
+this measurement does not test the correction. The samples and comparisons are
+in the [report](q05-join-qualification/rel-0.1.10-written-table.jsonl).
+
+#### The two harness pairs
+
+`bun run benchmark/run.ts` ran four times: baseline, candidate, then candidate,
+baseline. Medians of the memo-disabled engine track in ms, fifteen samples
+after two warmups:
+
+| Query | First pair v0.1.9 | First pair 0.1.10 | Change | Reversed pair v0.1.9 | Reversed pair 0.1.10 | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1: Full table count | 0.94 | 0.81 | −13.8% | 0.80 | 0.54 | −32.5% |
+| Q2: Filtered count | 2.36 | 2.91 | +23.3% | 2.26 | 2.20 | −2.6% |
+| Q3: Group by status | 12.70 | 23.38 | +84.1% | 11.68 | 11.15 | −4.5% |
+| Q4: Region × status breakdown | 15.84 | 45.53 | +187.4% | 23.98 | 11.77 | −50.9% |
+| Q5: Monthly revenue (2023) | 9.05 | 25.08 | +177.1% | 11.04 | 9.23 | −16.4% |
+| Q6: Top 10 spenders | 31.75 | 53.18 | +67.5% | 23.83 | 26.44 | +10.9% |
+| Q7: Regional analytics | 31.87 | 66.71 | +109.3% | 35.75 | 27.79 | −22.3% |
+| Q8: Join users + orders | 21.12 | 23.31 | +10.4% | 17.86 | 14.20 | −20.5% |
+
+**The two pairs contradict each other.** In the first, 0.1.10 is slower on
+seven of eight queries, by up to 187%; in the reversed pair it is faster on
+seven of eight. ClickHouse, whose image, data and settings did not change, was
+10% to 89% slower beside 0.1.10 in the first pair, and other guests took 6.4%
+of the host's time on average during that run, 20% at most, against 2.2%
+during the run of v0.1.9. The first pair therefore says nothing about the
+releases. The alternating rounds, where both meet the same moments, decide.
+Q1 on its own completed 3,872 queries per second at 16 clients in 0.1.10 in the
+first pair and 5,716 in the second, against 6,009 and 6,639 in v0.1.9; the 20
+alternating rounds above do not show that loss.
+
+The fact table was not merged here: it had 194 to 200 segments in all four
+runs. Every canonical and novel query matched MySQL, the harness gate passed,
+and both engines reported zero concurrency errors at every client count. The
+harness PASS covers exact answers and its memo-dashboard speed threshold; it
+is not a cross-revision regression gate.
+
+MySQL's reference was measured once on this host before, by a separate run of
+the baseline harness, **while builds and loading ran beside it**. Its answers
+are what counts; MySQL's times in these four reports, and the speedups over
+MySQL computed from them, are not a fair measurement and are not used. The four
+checkouts differed from their commits in that one file only, under the
+dirty-tree override.
+
+The raw reports are the
+[first baseline](q05-join-qualification/rel-0.1.10-eight-query-baseline.json),
+[first candidate](q05-join-qualification/rel-0.1.10-eight-query-candidate.json),
+[second candidate](q05-join-qualification/rel-0.1.10-eight-query-candidate-repeat.json)
+and
+[second baseline](q05-join-qualification/rel-0.1.10-eight-query-baseline-repeat.json)
+runs.
+
+### Release gate
+
+The release's validation run is separate; it was not repeated here. On the
+candidate commit its oracle stage matched all 4,509 fixed-corpus queries
+against MySQL 8.4.13, and its E2E stages record 8,479 checks passed with 0
+failed, 4 documented-gap warnings and 49 skipped against both MySQL 8.4 and
+8.0.
+
+### Deviations from the original procedure
+
+- The pair is release against release, not one change's parent against that
+  change.
+- Everything ran on one 16-vCPU, 31 GiB cloud host with a local docker daemon.
+  The 20M benchmark still limits each engine container to eight CPUs and 8 GiB.
+- The retained replica was built by a copy of the setup half of
+  `benchmark/run-tpch.ts`, kept outside the repository, with the candidate
+  tree's `seed.ts`, as for 0.1.9. The builds ran while the replica and the
+  20M servers were prepared, and nothing was measured then except MySQL's
+  reference.
+- `benchmark/replay-tpch.ts`, `benchmark/run.ts`, the queries and the MySQL
+  driver are the same in both trees. The replays ran the candidate tree's
+  copy.
+- The first alternating run came before the TPC-H part instead of after it, and
+  the source of the TPC-H part stood paused meanwhile.
+- The alternating rounds, the clients, the spellings, the planning times and
+  the written table were driven by scripts outside the repository, with the
+  harness's queries and container limits.
+- The clients and the written table are additions. The clients were added
+  because a separate benchmark run on another host had read few queries per
+  second for `COUNT(*)`, the written table because 0.1.10 changed that path.
+
+## Historical: 0.1.9 release requalification (superseded)
+
+This section records the requalification for the 0.1.9 release, before the
+0.1.10 requalification above. Its numbers describe those revisions and hosts
+only.
 
 This evidence was re-run for the 0.1.9 stable release. The baseline is the
 previous stable release, tag `v0.1.8` (tag object
