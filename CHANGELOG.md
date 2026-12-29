@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-29
+
+The full stable gate ran on it: the release candidate stages, the recovery
+suite, the 20M-row benchmark, TPC-H and acceptance, then freshness and
+acceptance again on the banked tree. Benchmark, TPC-H and acceptance figures
+were measured on 16-vCPU hosts; the harness caps each engine at 8 CPUs and
+8 GB.
+
 The metadata schema stays at version 26 and the segment format at version 8,
 so this version and 0.1.9 open each other's directories. An older one started
 again has its own faults again.
@@ -32,6 +40,8 @@ its `gtid_mode` was changed.
   to free memory. A client that looks for 1317 to notice a time-out has to look
   for 3024.
 - A join of more than 61 tables is refused with error 1116, as in MySQL.
+- Planning a statement whose text is new takes 3 to 16 microseconds longer than in
+  0.1.9.
 - `+`, `-` and `*` with one unsigned side are declared `BIGINT UNSIGNED`, as in
   MySQL, and a result below zero is refused with error 1690 where it is a column
   of the result: `u - 5`, `5 - u`, `COUNT(*) - u`, `MAX(u) - 500` and `u * -1`

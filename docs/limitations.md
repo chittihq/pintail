@@ -1644,6 +1644,11 @@ stays readable as a list of things to fix.
   manifest.
 - Restore is side-by-side and detached. It does not recover or expose the
   encrypted source DSN and never overwrites an active replica.
+- A copied data directory must not follow the source while the original does.
+  In containers both can register at MySQL under the same server id. MySQL then
+  ends one of the two streams with error 1236, and the server that loses its
+  stream copies its whole database again. The other can lose its own when that
+  one connects again. Adding the database anew on the second server avoids it.
 - With 4 GB of memory and many concurrent clients, statements can time out or
   be refused while a backlog is merged. Memory used by queries and log replay
   is not fully counted against the query budget.
