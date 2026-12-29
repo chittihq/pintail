@@ -267,8 +267,13 @@ impl Fixture {
 /// `work` on a pool of one thread, where every probe is serial. The fixture
 /// is built there too: a table store cannot be shared across threads.
 fn on_one_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    on_threads(1, work)
+}
+
+/// `work` on a pool of `threads`, however many cores the host has.
+fn on_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
     rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
+        .num_threads(threads)
         .build()
         .expect("pool")
         .install(work)
@@ -305,6 +310,12 @@ fn a_round_on_the_pool_answers_as_the_serial_probe_does() {
 /// goes on from there: the same rows in the same order.
 #[test]
 fn a_round_without_room_for_its_output_answers_the_same() {
+    // A round is as wide as the pool. On the four cores of a small host it
+    // has room enough, and none is cut.
+    on_threads(16, rounds_without_room_answer_the_same);
+}
+
+fn rounds_without_room_answer_the_same() {
     use std::hash::{Hash, Hasher};
     let fixture = Fixture::new(48_000);
     let answer = |megabytes: usize| {
