@@ -291,8 +291,8 @@ clients there, and the same build about 7,400 on a quiet host. A second
 measurement, on a host whose load was watched, did not finish: MySQL was still
 waiting for the disk after 90 minutes. So this table cannot be compared line by
 line with those of earlier releases. Measured in alternation on one host, 0.1.10
-is as fast as 0.1.9: the eight queries are within 2% over HTTP, and `COUNT(*)`
-at 16 clients is level. MySQL suffers most from the disk: its data does not fit
+is no slower than 0.1.9 on any of the eight queries: over two runs each is within 4%
+over HTTP, and `COUNT(*)` at 16 clients is level. MySQL suffers most from the disk: its data does not fit
 its buffer pool, and the two queries that read the whole table through an index
 waited for many minutes each. Take its column as the cost of that disk and not
 as a measure of MySQL.
