@@ -26911,127 +26911,157 @@
       "status": "PASS"
     },
     {
-      "name": "4485:operators pattern match",
+      "name": "4485:enum below a set operation",
       "ordered": true,
-      "sql": "SELECT 'abc' REGEXP 'ABC', 'abc' REGEXP '^a.c$', 'abc' REGEXP 'b|z'",
+      "sql": "SELECT x FROM (SELECT status AS x FROM (SELECT status FROM (SELECT status, id FROM orders WHERE id > 1) i) j UNION ALL SELECT name FROM users) d ORDER BY x",
       "status": "PASS"
     },
     {
-      "name": "4486:operators pattern match",
+      "name": "4486:enum below a set operation",
       "ordered": true,
-      "sql": "SELECT 'abc' NOT REGEXP 'd', 'a.c' REGEXP 'a\\\\.c', 'abc' REGEXP 'a\\\\.c'",
+      "sql": "SELECT x, COUNT(*) FROM (SELECT s AS x FROM (SELECT status AS s, COUNT(*) AS n FROM orders GROUP BY status) i UNION SELECT name FROM users) d GROUP BY x ORDER BY x",
       "status": "PASS"
     },
     {
-      "name": "4487:operators pattern match",
+      "name": "4487:enum below a set operation",
       "ordered": true,
-      "sql": "SELECT 'abc' REGEXP '[[:alpha:]]+', '123' REGEXP '^[0-9]{3}$', 'ab' REGEXP '^(ab)+$'",
+      "sql": "SELECT x, x < 'q' FROM (SELECT d.status AS x FROM users u JOIN (SELECT status, user_id FROM orders UNION ALL SELECT status, user_id FROM orders) d ON d.user_id = u.id UNION SELECT u.name FROM users u) e ORDER BY x DESC",
       "status": "PASS"
     },
     {
-      "name": "4488:operators pattern match",
+      "name": "4488:enum below a set operation",
       "ordered": true,
-      "sql": "SELECT '' REGEXP '^$', NULL REGEXP 'a', NULL NOT REGEXP 'a'",
+      "sql": "WITH RECURSIVE r AS (SELECT status AS x, 0 AS n FROM orders UNION ALL SELECT x, n + 1 FROM r WHERE n < 1) SELECT x, n FROM r ORDER BY x, n",
       "status": "PASS"
     },
     {
-      "name": "4489:operators pattern match",
+      "name": "4489:enum below a set operation",
       "ordered": true,
-      "sql": "SELECT 'aXb' REGEXP 'a[[:upper:]]b', 'é' REGEXP 'e', 'É' REGEXP 'é'",
+      "sql": "SELECT o.id, l.x FROM orders o, LATERAL (SELECT o.status AS x UNION ALL SELECT o.status) l ORDER BY l.x, o.id",
       "status": "PASS"
     },
     {
       "name": "4490:operators pattern match",
       "ordered": true,
-      "sql": "SELECT 'abc' RLIKE 'c$', 'abc' NOT RLIKE '^b', 'a+b' REGEXP 'a\\\\+b'",
+      "sql": "SELECT 'abc' REGEXP 'ABC', 'abc' REGEXP '^a.c$', 'abc' REGEXP 'b|z'",
       "status": "PASS"
     },
     {
       "name": "4491:operators pattern match",
       "ordered": true,
-      "sql": "SELECT 'ab' REGEXP 'a{0}b', 'abab' REGEXP '(ab){2}', 'foo.bar' REGEXP '\\\\w+\\\\.\\\\w+'",
+      "sql": "SELECT 'abc' NOT REGEXP 'd', 'a.c' REGEXP 'a\\\\.c', 'abc' REGEXP 'a\\\\.c'",
       "status": "PASS"
     },
     {
       "name": "4492:operators pattern match",
       "ordered": true,
-      "sql": "SELECT '2024-01-15' REGEXP '^\\\\d{4}-\\\\d{2}-\\\\d{2}$', 'abc' REGEXP '\\\\bab', 123 REGEXP '^1'",
+      "sql": "SELECT 'abc' REGEXP '[[:alpha:]]+', '123' REGEXP '^[0-9]{3}$', 'ab' REGEXP '^(ab)+$'",
       "status": "PASS"
     },
     {
       "name": "4493:operators pattern match",
       "ordered": true,
-      "sql": "SELECT 1.5 REGEXP '5$', 'a' REGEXP 'a|', 'ab' NOT REGEXP '^a$'",
+      "sql": "SELECT '' REGEXP '^$', NULL REGEXP 'a', NULL NOT REGEXP 'a'",
       "status": "PASS"
     },
     {
       "name": "4494:operators pattern match",
       "ordered": true,
-      "sql": "SELECT id, name REGEXP '^event-0[1-5]$', name NOT REGEXP '[02468]$', note REGEXP '^a' FROM events ORDER BY id",
+      "sql": "SELECT 'aXb' REGEXP 'a[[:upper:]]b', 'é' REGEXP 'e', 'É' REGEXP 'é'",
       "status": "PASS"
     },
     {
       "name": "4495:operators pattern match",
       "ordered": true,
-      "sql": "SELECT id, note REGEXP 'A$', note NOT REGEXP 'eta', note RLIKE 'l.h' FROM events ORDER BY id",
+      "sql": "SELECT 'abc' RLIKE 'c$', 'abc' NOT RLIKE '^b', 'a+b' REGEXP 'a\\\\+b'",
       "status": "PASS"
     },
     {
       "name": "4496:operators pattern match",
       "ordered": true,
-      "sql": "SELECT id, tag REGEXP '^red$', tag REGEXP ' $', label REGEXP 'ger$' FROM events ORDER BY id",
+      "sql": "SELECT 'ab' REGEXP 'a{0}b', 'abab' REGEXP '(ab){2}', 'foo.bar' REGEXP '\\\\w+\\\\.\\\\w+'",
       "status": "PASS"
     },
     {
       "name": "4497:operators pattern match",
       "ordered": true,
-      "sql": "SELECT id, label REGEXP '^.$', label NOT REGEXP '[a-z]' FROM events ORDER BY id",
+      "sql": "SELECT '2024-01-15' REGEXP '^\\\\d{4}-\\\\d{2}-\\\\d{2}$', 'abc' REGEXP '\\\\bab', 123 REGEXP '^1'",
       "status": "PASS"
     },
     {
       "name": "4498:operators pattern match",
       "ordered": true,
-      "sql": "SELECT id, total REGEXP '^[0-9]+\\\\.[05]0$', placed_at REGEXP '^2024', status REGEXP 'ed$' FROM orders ORDER BY id",
+      "sql": "SELECT 1.5 REGEXP '5$', 'a' REGEXP 'a|', 'ab' NOT REGEXP '^a$'",
       "status": "PASS"
     },
     {
       "name": "4499:operators pattern match",
       "ordered": true,
-      "sql": "SELECT id, status NOT REGEXP '^p', user_id REGEXP '^[1-3]$', (meta->>'$.tags[0]') REGEXP '^p' FROM orders ORDER BY id",
+      "sql": "SELECT id, name REGEXP '^event-0[1-5]$', name NOT REGEXP '[02468]$', note REGEXP '^a' FROM events ORDER BY id",
       "status": "PASS"
     },
     {
       "name": "4500:operators pattern match",
       "ordered": true,
-      "sql": "SELECT id, (meta->>'$.tags[0]') NOT REGEXP 'u' FROM orders ORDER BY id",
+      "sql": "SELECT id, note REGEXP 'A$', note NOT REGEXP 'eta', note RLIKE 'l.h' FROM events ORDER BY id",
       "status": "PASS"
     },
     {
       "name": "4501:operators pattern match",
       "ordered": true,
-      "sql": "SELECT id, txt REGEXP '^$', txt REGEXP '\\\\t', txt REGEXP '^a\\\\s' FROM bounds ORDER BY id",
+      "sql": "SELECT id, tag REGEXP '^red$', tag REGEXP ' $', label REGEXP 'ger$' FROM events ORDER BY id",
       "status": "PASS"
     },
     {
       "name": "4502:operators pattern match",
       "ordered": true,
-      "sql": "SELECT id, fixed REGEXP '^a$', fixed NOT REGEXP ' ', n REGEXP '^-' FROM bounds ORDER BY id",
+      "sql": "SELECT id, label REGEXP '^.$', label NOT REGEXP '[a-z]' FROM events ORDER BY id",
       "status": "PASS"
     },
     {
       "name": "4503:operators pattern match",
+      "ordered": true,
+      "sql": "SELECT id, total REGEXP '^[0-9]+\\\\.[05]0$', placed_at REGEXP '^2024', status REGEXP 'ed$' FROM orders ORDER BY id",
+      "status": "PASS"
+    },
+    {
+      "name": "4504:operators pattern match",
+      "ordered": true,
+      "sql": "SELECT id, status NOT REGEXP '^p', user_id REGEXP '^[1-3]$', (meta->>'$.tags[0]') REGEXP '^p' FROM orders ORDER BY id",
+      "status": "PASS"
+    },
+    {
+      "name": "4505:operators pattern match",
+      "ordered": true,
+      "sql": "SELECT id, (meta->>'$.tags[0]') NOT REGEXP 'u' FROM orders ORDER BY id",
+      "status": "PASS"
+    },
+    {
+      "name": "4506:operators pattern match",
+      "ordered": true,
+      "sql": "SELECT id, txt REGEXP '^$', txt REGEXP '\\\\t', txt REGEXP '^a\\\\s' FROM bounds ORDER BY id",
+      "status": "PASS"
+    },
+    {
+      "name": "4507:operators pattern match",
+      "ordered": true,
+      "sql": "SELECT id, fixed REGEXP '^a$', fixed NOT REGEXP ' ', n REGEXP '^-' FROM bounds ORDER BY id",
+      "status": "PASS"
+    },
+    {
+      "name": "4508:operators pattern match",
       "ordered": true,
       "sql": "SELECT id, day REGEXP '-02-29$', u NOT REGEXP '^[0-9]+$', frac RLIKE '5$' FROM bounds ORDER BY id",
       "status": "PASS"
     }
   ],
   "cleanTree": true,
-  "commit": "f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd",
+  "commit": "d276017ac8d9128966491dbae08b1647d71d4137",
   "comparator": "typed NULL and bytes; approximate types on both sides only: tolerance 16 * f64::EPSILON * max(1, abs(actual), abs(expected)); ordered rows compared in order, otherwise as bags",
-  "corpusSha256": "c33bb670bb7535619ae10f3c4f672b0ec8392cf3f7f2ab5cbf04eb4bb116d403",
-  "expectedCases": 4504,
-  "measuredAt": "2026-12-25T02:00:49.701495208+00:00",
+  "corpusSha256": "fb3a3c20dc15b14d7a9837eb53b46f4fd21ad97677ce56fd98711cf25a5c09e3",
+  "expectedCases": 4509,
+  "measuredAt": "2026-12-29T04:15:14.778771208+00:00",
   "schemaVersion": 1,
-  "source": "MySQL 8.4.11 (mysql@sha256:0f51e63e537a1f176423fa03ef559aabe6fa4372a53160a44bc7e75da7d15364)",
+  "source": "MySQL 8.4.13 (mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea)",
   "verdict": "PASS"
 }
