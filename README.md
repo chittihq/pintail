@@ -208,14 +208,14 @@ and joined shapes.
 
 | Query | MySQL | Pintail (no memo) | CH RMT+FINAL | vs CH |
 |---|---:|---:|---:|---:|
-| Full table count | 835 ms | 0.6 ms | 4.7 ms | 7.83× |
-| Filtered count | 539 ms | 2.6 ms | 13 ms | 4.96× |
-| Group by status | 36,590 ms | 12 ms | 42 ms | 3.45× |
-| Region × status breakdown | 10,461 ms | 17 ms | 73 ms | 4.35× |
-| Monthly revenue (2023) | 5,978 ms | 23 ms | 34 ms | 1.45× |
-| Top 10 spenders | 1,167,063 ms | 31 ms | 66 ms | 2.16× |
-| Regional analytics | 116,307 ms | 69 ms | 89 ms | 1.30× |
-| Join users + orders | 2,207,656 ms | 20 ms | 148 ms | 7.57× |
+| Full table count | 942 ms | 3.3 ms | 12 ms | 3.73× |
+| Filtered count | 469 ms | 8 ms | 20 ms | 2.44× |
+| Group by status | 41,610 ms | 24 ms | 58 ms | 2.42× |
+| Region × status breakdown | 13,238 ms | 28 ms | 107 ms | 3.79× |
+| Monthly revenue (2023) | 7,246 ms | 22 ms | 34 ms | 1.53× |
+| Top 10 spenders | 1,453,031 ms | 50 ms | 163 ms | 3.24× |
+| Regional analytics | 83,502 ms | 101 ms | 119 ms | 1.18× |
+| Join users + orders | 1,449,158 ms | 35 ms | 234 ms | 6.73× |
 
 **Repeated queries — memo hit vs execution.** Pintail keeps an exact-result
 memo for aggregates over a settled snapshot, invalidated by any ingest, so
@@ -228,14 +228,14 @@ after ingestion.
 
 | Query | MySQL | Pintail (memo) | CH RMT+FINAL |
 |---|---:|---:|---:|
-| Full table count | 835 ms | 3.5 ms | 15 ms |
-| Filtered count | 539 ms | 1.6 ms | 18 ms |
-| Group by status | 36,590 ms | 2.8 ms | 53 ms |
-| Region × status breakdown | 10,461 ms | 2.3 ms | 112 ms |
-| Monthly revenue (2023) | 5,978 ms | 1.8 ms | 40 ms |
-| Top 10 spenders | 1,167,063 ms | 1.7 ms | 123 ms |
-| Regional analytics | 116,307 ms | 1.9 ms | 114 ms |
-| Join users + orders | 2,207,656 ms | 2 ms | 189 ms |
+| Full table count | 942 ms | 0.8 ms | 5.9 ms |
+| Filtered count | 469 ms | 1.1 ms | 15 ms |
+| Group by status | 41,610 ms | 1.6 ms | 48 ms |
+| Region × status breakdown | 13,238 ms | 1.2 ms | 97 ms |
+| Monthly revenue (2023) | 7,246 ms | 1.7 ms | 34 ms |
+| Top 10 spenders | 1,453,031 ms | 1.5 ms | 118 ms |
+| Regional analytics | 83,502 ms | 0.8 ms | 84 ms |
+| Join users + orders | 1,449,158 ms | 0.7 ms | 129 ms |
 
 **Novel queries — memo-cold constants.** Distinct predicate variants the
 memo has never seen, run once per engine with no warmup, so neither the
@@ -244,10 +244,10 @@ engine-speed question above.
 
 | Query | MySQL | Pintail | CH RMT+FINAL | vs CH |
 |---|---:|---:|---:|---:|
-| Filtered count, novel constant | 1,173 ms | 6.2 ms | 51 ms | 8.24× |
-| Group by region (novel group column) | 11,131 ms | 51 ms | 76 ms | 1.50× |
-| Monthly revenue, novel year | 13,089 ms | 21 ms | 40 ms | 1.92× |
-| Regional analytics, novel range | 93,252 ms | 52 ms | 69 ms | 1.32× |
+| Filtered count, novel constant | 697 ms | 1.1 ms | 31 ms | 27.73× |
+| Group by region (novel group column) | 15,229 ms | 23 ms | 56 ms | 2.45× |
+| Monthly revenue, novel year | 19,042 ms | 23 ms | 40 ms | 1.71× |
+| Regional analytics, novel range | 105,026 ms | 67 ms | 114 ms | 1.70× |
 
 **Concurrency — mixed Q2–Q8.** Simultaneous clients, each call taking the
 next of Q2 through Q8 in turn, against both engines executing (memo off,
@@ -256,10 +256,10 @@ together show whether an engine holds its latency while it adds throughput.
 
 | Clients | Pintail /s | Pintail p95 | CH /s | CH p95 |
 |---:|---:|---:|---:|---:|
-| 1 | 24.9 | 110 ms | 8.3 | 278 ms |
-| 4 | 43.8 | 212 ms | 7.4 | 1058 ms |
-| 8 | 47.9 | 365 ms | 6.2 | 2751 ms |
-| 16 | 94.2 | 375 ms | 5.1 | 7468 ms |
+| 1 | 22.2 | 103 ms | 8.7 | 239 ms |
+| 4 | 30.1 | 289 ms | 5.8 | 1296 ms |
+| 8 | 48.9 | 348 ms | 5.1 | 2978 ms |
+| 16 | 79.5 | 445 ms | 4.8 | 8022 ms |
 
 ClickHouse is measured in both configurations: plain `MergeTree` for its
 raw-speed ceiling, and `ReplacingMergeTree` read with `final = 1`, which is
@@ -274,29 +274,28 @@ them with:
 
 Caveats worth stating plainly: one synthetic dataset and eight query shapes,
 on a shared host, measured as
-`warm: 2 warmup + 15 measured; cold: 5 distinct memo-cold variants; MySQL baseline reused from 2026-12-25T02:32:34.035Z`. Enough to characterise these
+`warm: 2 warmup + 15 measured; cold: 5 distinct memo-cold variants; MySQL baseline reused from 2026-12-29T05:52:18.070Z`. Enough to characterise these
 queries and not enough to support a general claim about either engine. MySQL
 runs with a 1 GB buffer pool, so its column is a baseline being escaped
 rather than a tuned competitor.
 
-<sub>Generated from `benchmark/results.json` (2026-12-25T02:35:45.922Z) by
+<sub>Generated from `benchmark/results.json` (2026-12-29T05:55:45.512Z) by
 `benchmark/render-readme-table.ts` — do not edit by hand.</sub>
 
 <!-- benchmark:end -->
 
-The 0.1.9 figures come from a 16-vCPU AMD Ryzen 9 9950X cloud host and those
-of 0.1.8 from an AMD EPYC one, so the two releases' tables cannot be compared
-line by line. Both engines completed far fewer concurrent queries on this
-host than on the last one. Measured in alternation on one steady host, 0.1.9
-was slower on one of the eight queries: `COUNT(*)` over HTTP takes about
-0.05 ms longer in the spelling this benchmark uses, and completed 18 to 25%
-fewer queries per second at 16 clients. Over ten spellings of it the
-difference averages 1.3%, and over the MySQL protocol there is none. The
-mixed queries at 8 and 16 clients read 5 to 7% lower in some runs and level
-in others, which is not settled. MySQL suffers most: its data does not fit
-its buffer pool, and the two queries that read the whole table through an
-index waited for the disk for many minutes each. Take its column as the cost
-of that disk and not as a measure of MySQL.
+The 0.1.10 figures come from a 16-vCPU cloud host that other machines on the
+same hardware most likely slowed down: its load was not recorded, and both
+engines were slow on it. Pintail completed 789 `COUNT(*)` per second at 16
+clients there, and the same build about 7,400 on a quiet host. A second
+measurement, on a host whose load was watched, did not finish: MySQL was still
+waiting for the disk after 90 minutes. So this table cannot be compared line by
+line with those of earlier releases. Measured in alternation on one host, 0.1.10
+is as fast as 0.1.9: the eight queries are within 2% over HTTP, and `COUNT(*)`
+at 16 clients is level. MySQL suffers most from the disk: its data does not fit
+its buffer pool, and the two queries that read the whole table through an index
+waited for many minutes each. Take its column as the cost of that disk and not
+as a measure of MySQL.
 
 A 30-minute CDC soak that streams 5,500 changes per second while
 continuously checking the copy stays identical is recorded in
