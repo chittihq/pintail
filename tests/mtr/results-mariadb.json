@@ -5,19 +5,19 @@
   "ref": "170b1d70737be6f134448f51713cdc1ae215b420",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd",
+    "sourceCommit": "d276017ac8d9128966491dbae08b1647d71d4137",
     "sourceDirty": false,
-    "binarySha256": "9e609b4337c81b26727d132278ccf208bd0700a6823be4efd0abccffcc5cbcfd"
+    "binarySha256": "6d8823d515ac3a08213cdb14a203a81e4badac2d459adc42661dbb09d7432913"
   },
-  "artifacts": "validate-out/mtr/runs/my2dqm3c-102040",
-  "measuredAt": "2026-12-25T02:53:03.172Z",
+  "artifacts": "validate-out/mtr/runs/my86mnkz-119993",
+  "measuredAt": "2026-12-29T04:15:53.825Z",
   "stalls": [],
   "totals": {
     "exact": 9887,
-    "compared": 10035,
+    "compared": 10036,
     "queries": 24004,
     "replayed": 30174,
-    "notCompared": 20139
+    "notCompared": 20138
   },
   "results": [
     {
@@ -4749,8 +4749,8 @@
       "file": "delete_use_source_engines",
       "statements": 1104,
       "counts": {
-        "exact": 21,
-        "mismatch": 3,
+        "exact": 20,
+        "mismatch": 4,
         "name-mismatch": 0,
         "pintail-error": 3,
         "mysql-error": 24,
@@ -5459,11 +5459,12 @@
       "errorClasses": {
         "PREPARED: Error: sql parser error: Expected: end of statement, found: _ at Line: _, Column: _": 2,
         "PREPARED: Error: Unknown prepared statement handler (s1)": 3,
-        "PREPARED: Error: unsupported EXPLAIN statement: EXPLAIN SELECT _ FROM t1__14 WHERE _ > ALL(SELECT t1": 4,
+        "PREPARED: Error: unsupported expression: _ > ALL(SELECT t1__14.f1 FROM t1__14 RIGHT OUTER JOIN t1__1": 2,
+        "PREPARED: Error: unsupported expression: _ > ALL(SELECT t1__14.f1 FROM t1__14 JOIN t1__14 a ON (MATC": 2,
         "PREPARED: Error: sql parser error: Expected: end of statement, found: SUBSTRING at Line: _, Column: ": 1,
         "PREPARED: Error: Unknown prepared statement handler (s)": 1,
         "SESSION: Error: unknown column @@optimizer_switch": 1,
-        "PREPARED: Error: unsupported EXPLAIN statement: EXPLAIN DELETE t2__9 FROM t1__19, t2__9 WHERE t2__9.": 2
+        "PREPARED: Error: unsupported statement: DELETE t2__9 FROM t1__19, t2__9 WHERE t2__9.b IN (SELECT _ U": 2
       }
     },
     {
@@ -5537,7 +5538,7 @@
       "errorClasses": {
         "DDL: Error: sql parser error: Expected: end of statement, found: partition at Line: _, Column: ": 2,
         "INSERT: Error: column _ is AUTO_INCREMENT; a local table needs its value supplied": 1,
-        "PREPARED: Error: unsupported EXPLAIN statement: EXPLAIN INSERT INTO t1__12 SELECT * FROM t2__5": 1
+        "PREPARED: Error: unsupported statement: INSERT INTO t1__12 SELECT * FROM t2__5": 1
       }
     },
     {
@@ -13845,10 +13846,10 @@
       "file": "subselect4",
       "statements": 1013,
       "counts": {
-        "exact": 146,
+        "exact": 147,
         "mismatch": 1,
         "name-mismatch": 0,
-        "pintail-error": 10,
+        "pintail-error": 9,
         "mysql-error": 2,
         "tainted": 29,
         "setup": 416,
@@ -13875,7 +13876,6 @@
         "DDL: Error: Invalid default value for _": 1,
         "Error: unsupported subquery: SELECT * FROM t1__50": 1,
         "Error: unsupported subquery: SELECT * FROM t2__46": 1,
-        "Error: unknown column t1o.b": 1,
         "PREPARED: Error: Unknown prepared statement handler (stmt)": 6
       }
     },
@@ -13936,7 +13936,7 @@
       },
       "errorClasses": {
         "DDL: Error: column option DEFAULT (_) is not supported on a local table": 1,
-        "PREPARED: Error: unsupported EXPLAIN statement: EXPLAIN SELECT a, a IN (SELECT a FROM v2__1 WHERE a ": 6
+        "PREPARED: Error: unknown table mtr_subselect_elimination.v2__1": 6
       }
     },
     {
@@ -14509,8 +14509,7 @@
       },
       "errorClasses": {
         "SESSION: Error: unknown column @@optimizer_switch": 17,
-        "PREPARED: Error: unsupported EXPLAIN statement: EXPLAIN SELECT * FROM t1__1 WHERE (a1, a2) IN (SELEC": 2,
-        "PREPARED: Error: unknown table mtr_subselect_sj_mat.t2i_c__1": 2,
+        "PREPARED: Error: unknown table mtr_subselect_sj_mat.t2i_c__1": 4,
         "Error: unsupported subquery: SELECT * FROM t2__1 WHERE b2 > _": 1,
         "INSERT: Error: Table _ doesn't exist": 1,
         "INSERT: Error: only literal values are supported in INSERT, got _": 14,

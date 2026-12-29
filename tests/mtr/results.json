@@ -5,19 +5,19 @@
   "ref": "99960bf74fa919347e4f4e3ca47672f333d6e91f",
   "mysqlVersion": "8.4.11",
   "provenance": {
-    "sourceCommit": "f2997d9d15587ae85bb2865cfcdbde07a1e4e7cd",
+    "sourceCommit": "d276017ac8d9128966491dbae08b1647d71d4137",
     "sourceDirty": false,
-    "binarySha256": "9e609b4337c81b26727d132278ccf208bd0700a6823be4efd0abccffcc5cbcfd"
+    "binarySha256": "6d8823d515ac3a08213cdb14a203a81e4badac2d459adc42661dbb09d7432913"
   },
-  "artifacts": "validate-out/mtr/runs/my2dqm3b-102039",
-  "measuredAt": "2026-12-25T02:42:27.941Z",
+  "artifacts": "validate-out/mtr/runs/my86mnkz-119992",
+  "measuredAt": "2026-12-29T04:07:43.465Z",
   "stalls": [],
   "totals": {
-    "exact": 10575,
-    "compared": 10667,
+    "exact": 10578,
+    "compared": 10670,
     "queries": 20617,
     "replayed": 23119,
-    "notCompared": 12452
+    "notCompared": 12449
   },
   "results": [
     {
@@ -5985,10 +5985,10 @@
       "file": "group_by",
       "statements": 1235,
       "counts": {
-        "exact": 187,
+        "exact": 189,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 27,
+        "pintail-error": 25,
         "mysql-error": 7,
         "tainted": 86,
         "setup": 467,
@@ -6017,15 +6017,12 @@
         "INSERT: Error: only literal values are supported in INSERT, got _": 3,
         "Error: invalid use of group function: AVG(t1__52.b)": 1,
         "INSERT: Error: Column count doesn't match value count: _ columns, _ values": 1,
-        "Error: unknown column a": 1,
-        "Error: unknown column t1__79.a": 1,
         "Error: invalid use of group function: COUNT(a)": 1,
         "Error: invalid use of group function: COUNT(t1__79.a)": 1,
         "Error: query engine failed: physical input is missing t1__79.a": 1,
         "DDL: Error: column option GENERATED ALWAYS AS (_) VIRTUAL is not supported on a local table": 1,
         "Error: unknown column s": 1,
-        "Error: query engine failed: invalid physical plan: unresolved subquery reached expression ": 1,
-        "Error: unknown column t1__86.a": 1,
+        "Error: query engine failed: invalid physical plan: unresolved subquery reached expression ": 2,
         "Error: invalid use of group function: SUM(t1__86.a)": 1,
         "Error: invalid use of group function: SUM(a)": 2,
         "Error: unsupported expression: f1(_)": 2,
@@ -9797,9 +9794,9 @@
         "session-diverged": 0
       },
       "errorClasses": {
-        "PREPARED: Error: unsupported EXPLAIN statement: EXPLAIN SELECT /*+ NO_SEMIJOIN(@subq1 FIRSTMATCH, LO": 5,
-        "PREPARED: Error: unsupported EXPLAIN statement: EXPLAIN SELECT /*+ NO_SEMIJOIN(@subq1) SEMIJOIN(@sub": 2,
-        "PREPARED: Error: unsupported EXPLAIN statement: EXPLAIN SELECT /*+ SUBQUERY(@subq1 MATERIALIZATION) ": 2
+        "PREPARED: Error: unsupported query clause: SELECT /*+ NO_SEMIJOIN(@subq1 FIRSTMATCH, LOOSESCAN) NO_S": 5,
+        "PREPARED: Error: unsupported query clause: SELECT /*+ NO_SEMIJOIN(@subq1) SEMIJOIN(@subq2 LOOSESCAN)": 2,
+        "PREPARED: Error: unsupported query clause: SELECT /*+ SUBQUERY(@subq1 MATERIALIZATION) SUBQUERY(@sub": 2
       }
     },
     {
@@ -10509,8 +10506,7 @@
         "DDL: Error: Invalid default value for _": 3,
         "INSERT: Error: column _ is AUTO_INCREMENT; a local table needs its value supplied": 4,
         "Error: unsupported expression: text collation latin1_german2_ci is unsupported; supported:": 1,
-        "PREPARED: Error: unsupported EXPLAIN statement: EXPLAIN SELECT * FROM t2__6 FORCE INDEX (a) WHERE a ": 1,
-        "PREPARED: Error: unsupported table expression: t2__6 FORCE INDEX (a)": 1,
+        "PREPARED: Error: unsupported table expression: t2__6 FORCE INDEX (a)": 2,
         "Error: unsupported table expression: t1__43 FORCE INDEX (PRIMARY)": 1,
         "INSERT: Error: Column _ cannot be null": 2,
         "Error: unsupported table expression: t1__47 FORCE INDEX (primary)": 2,
@@ -12356,7 +12352,7 @@
         "Error: query engine failed: invalid physical plan: unresolved subquery reached expression ": 1,
         "PREPARED: Error: Unknown prepared statement handler (explain_stmt)": 1,
         "PREPARED: Error: Unknown prepared statement handler (stmt)": 1,
-        "Error: unknown column a__1": 1,
+        "Error: invalid use of group function: MIN(a__1)": 1,
         "Error: sql parser error: Expected: ), found: ROW at Line: _, Column: _": 1,
         "SESSION: Error: unknown column @@optimizer_switch": 1
       }
@@ -15168,10 +15164,10 @@
       "file": "window_functions_bugs",
       "statements": 217,
       "counts": {
-        "exact": 43,
+        "exact": 44,
         "mismatch": 0,
         "name-mismatch": 0,
-        "pintail-error": 7,
+        "pintail-error": 6,
         "mysql-error": 0,
         "tainted": 6,
         "setup": 110,
@@ -15189,7 +15185,6 @@
         "Error: invalid use of group function: BIT_OR(_)": 1,
         "DDL: Error: column option GENERATED ALWAYS AS (_utf8mb4 _) VIRTUAL is not supported on a local ": 1,
         "SESSION: Error: Variable _ can_FALSE'": 2,
-        "Error: unknown column a": 1,
         "DDL: Error: character set cp1251 is not supported on a local table": 1,
         "PREPARED: Error: unknown table mtr_window_functions_bugs.t__13": 2,
         "Error: unsupported query clause: GROUP BY t1__11.a WITH ROLLUP": 1,
