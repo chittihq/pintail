@@ -167,6 +167,13 @@ impl SourceWait {
         Ok(Some(wait))
     }
 
+    /// Whether it is of a server whose log was in question when it was last seen, while
+    /// the stream goes on with another one.
+    #[must_use]
+    pub const fn is_of_a_log_aside(&self) -> bool {
+        self.aside && self.by_log && !self.polled
+    }
+
     /// What an operator calls the server by to say that it is the right one.
     /// `None` where that would not help: a server without tables is taken
     /// over by a reset alone.
@@ -337,6 +344,32 @@ impl SourceWait {
             self.server
         )
     }
+
+    /// The text of a log in question, `why`, while the stream goes on with another
+    /// server: this one may not answer any more.
+    fn stays_aside(&self, formatter: &mut std::fmt::Formatter<'_>, why: &str) -> std::fmt::Result {
+        let (server, since) = (&self.server, self.since.format(SINCE));
+        write!(
+            formatter,
+            "the log of server {server} was in question when it was last seen: {why}. Nothing is \
+             read from that server since {since}. Another one has answered since, and \
+             replication goes on with that one, so rows that were written on {server} can be \
+             missing here. "
+        )?;
+        if !self.for_good {
+            write!(
+                formatter,
+                "This ends by itself if {server} answers again and its log is what it was. "
+            )?;
+        }
+        write!(
+            formatter,
+            "If {server} is the right server, start a forced snapshot that names it while it is \
+             the one that answers, which replaces every table here with what it has. If it is \
+             gone for good, or was only a wrong address, reset this database, which copies \
+             everything again."
+        )
+    }
 }
 
 impl std::fmt::Display for SourceWait {
@@ -360,6 +393,11 @@ impl std::fmt::Display for SourceWait {
         let Some(doubt) = &self.doubt else {
             return self.waits(formatter);
         };
+        if let (true, Doubt::StartedOver(why) | Doubt::AnotherServer(why)) =
+            (self.is_of_a_log_aside(), doubt)
+        {
+            return self.stays_aside(formatter, why);
+        }
         match doubt {
             Doubt::AnotherServer(why) if here == server.as_str() => write!(
                 formatter,
@@ -392,14 +430,7 @@ impl std::fmt::Display for SourceWait {
             "Nothing is read from it since {since}, and nothing here is replaced: queries are \
              answered from the rows this mirror has. "
         )?;
-        if self.aside && self.by_log {
-            write!(
-                formatter,
-                "Another server answers at this address as well, and replication goes on with that \
-                 one. Rows that were written on {server} can be missing here until this is \
-                 answered. "
-            )?;
-        } else if self.aside {
+        if self.aside {
             formatter.write_str(
                 "Another server that is known answers at this address as well, and polling goes on \
                  with that one. ",
@@ -1125,6 +1156,45 @@ mod tests {
         assert_eq!(doubt, None);
         // A server that was not asked meanwhile says nothing.
         assert_eq!(look(wait, 8, 100_000).0, None);
+    }
+
+    /// The server in question does not answer: it says when that was and what ends it,
+    /// whichever server the rows came from last and whatever the doubt is.
+    #[test]
+    fn a_log_in_question_is_told_while_another_server_goes_on() {
+        let why = || "its log went back".to_owned();
+        for doubt in [Doubt::StartedOver(why()), Doubt::AnotherServer(why())] {
+            for read_from in ["first", "second"] {
+                let from = Some(read_from.to_owned());
+                let doubt = doubt.clone();
+                let mut wait = SourceWait::in_doubt(None, "first", from, doubt, "", Utc::now());
+                wait.by_log = true;
+                assert!(!wait.is_of_a_log_aside());
+                assert!(wait.to_string().contains("Nothing is read from it since"));
+                wait.aside = true;
+                assert!(wait.is_of_a_log_aside());
+                let said = wait.to_string();
+                for part in [
+                    "the log of server first was in question when it was last seen: its log went back.",
+                    "replication goes on with that one",
+                    "written on first can be missing here",
+                    "This ends by itself if first answers again",
+                    "a forced snapshot that names it while it is the one that answers",
+                    "gone for good, or was only a wrong address, reset this database",
+                ] {
+                    assert!(said.contains(part), "{part} is not in: {said}");
+                }
+                for wrong in ["answers now", "correct it", "second"] {
+                    assert!(!said.contains(wrong), "{wrong} is in: {said}");
+                }
+                wait.for_good = true;
+                assert!(!wait.to_string().contains("by itself"));
+                // A polled server that is not known is told in another way.
+                wait.polled = true;
+                assert!(!wait.is_of_a_log_aside());
+                assert!(wait.to_string().contains("polling goes on with that one"));
+            }
+        }
     }
 
     #[test]

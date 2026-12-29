@@ -263,6 +263,9 @@ pub(crate) struct WaitingForSource {
     /// Another server answers there as well, and the database goes on with
     /// that one.
     pub aside: bool,
+    /// It is `aside` for what its log told a stream, and not as a polled server
+    /// that is not known.
+    pub log_in_question: bool,
     /// What to call the server by to say that it has the same data, which is
     /// asked of a polled database alone and copies nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -280,6 +283,7 @@ impl From<pintail_cdc::SourceWait> for WaitingForSource {
             needs_confirmation: wait.doubt.is_some(),
             confirm: wait.confirmed_by().map(str::to_owned),
             aside: wait.aside,
+            log_in_question: wait.is_of_a_log_aside(),
             same_data: wait.same_data_on().map(str::to_owned),
             message: wait.to_string(),
         }
@@ -1196,7 +1200,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let shown = status.waiting_for_source.expect("it is named");
-        assert!(shown.aside && shown.needs_confirmation && status.caught_up);
+        assert!(shown.aside && shown.log_in_question);
+        assert!(shown.needs_confirmation && status.caught_up);
         assert_eq!(shown.confirm.as_deref(), Some("first"));
         assert!(shown.since.starts_with("2026-07-30T00:00:00"));
 

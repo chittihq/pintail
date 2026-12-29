@@ -115,6 +115,9 @@ export interface ReplicationStatus {
     /// Another server answers there too, and the database goes on with that
     /// one.
     aside: boolean
+    /// It is aside for what its log told a stream, and not as a polled server
+    /// that is not known.
+    log_in_question: boolean
     /// What to call the server by to say that it has the same data, which
     /// copies nothing. Asked of a polled database alone.
     same_data?: string

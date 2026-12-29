@@ -735,8 +735,8 @@ pub(crate) fn report_failed_cycle(
 /// Publishes that nothing is taken from the source any more, or is again: a
 /// page that is open reads the state when something happens.
 fn tell_of_the_wait(state: &ApiState, database_id: &str, wait: Option<&pintail_cdc::SourceWait>) {
-    static TOLD: Mutex<BTreeMap<String, (String, bool)>> = Mutex::new(BTreeMap::new());
-    let now = wait.map(|wait| (wait.server.clone(), wait.doubt.is_some()));
+    static TOLD: Mutex<BTreeMap<String, (String, bool, bool)>> = Mutex::new(BTreeMap::new());
+    let now = wait.map(|wait| (wait.server.clone(), wait.doubt.is_some(), wait.aside));
     let mut told = TOLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2271,7 +2271,7 @@ mod tests {
     use super::{
         CycleOutcome, Duration, IncompleteTables, OUTAGES, ProbeReport, Watermark, eligible,
         leave_first_snapshots_unfinished, open_targets, report_reached_source,
-        restore_tables_after_restart, set_aside_beyond_poll_versions, superseded,
+        restore_tables_after_restart, set_aside_beyond_poll_versions, superseded, tell_of_the_wait,
     };
     use crate::test_support::Node;
     use pintail_meta::{DatabaseRecord, MetaStore};
@@ -3399,5 +3399,49 @@ mod tests {
             ..streaming_replica()
         };
         assert!(!eligible(&local));
+    }
+
+    /// A server whose log is in question stands in the way of replication, or another
+    /// one goes on beside it: each change between the two is told, and nothing twice.
+    #[tokio::test]
+    async fn a_question_is_told_again_when_another_server_goes_on() {
+        const ID: &str = "db-told";
+        let node = Node::new().await;
+        let metadata = node.metadata();
+        let now = "2026-12-24T00:00:00Z";
+        metadata
+            .upsert_database(ID, "app", b"unused", now)
+            .expect("a database");
+        metadata
+            .upsert_snapshot_checkpoint(ID, "gtid", Some(""), Some("bin.000001"), Some(4), now)
+            .expect("a position");
+        let doubted = pintail_meta::DoubtedServer {
+            server: "first".to_owned(),
+            why: "its log went back".to_owned(),
+            another: false,
+            for_good: false,
+            since: now.to_owned(),
+            read: Vec::new(),
+        };
+        metadata.doubt_server(ID, doubted).expect("a doubt");
+        let shown = pintail_cdc::SourceWait::shown(&metadata, ID).expect("read");
+        let aside = shown.expect("a question");
+        let mut stands = aside.clone();
+        stands.aside = false;
+        let mut events = node.state.subscribe().expect("events");
+        for wait in [&stands, &stands, &aside, &aside, &stands] {
+            tell_of_the_wait(&node.state, ID, Some(wait));
+        }
+        tell_of_the_wait(&node.state, ID, None);
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            told.push((event.kind, event.message));
+        }
+        let doubt = |wait: &pintail_cdc::SourceWait| {
+            ("replication.source_in_doubt".to_owned(), wait.to_string())
+        };
+        assert_eq!(told[..3], [doubt(&stands), doubt(&aside), doubt(&stands)]);
+        assert_eq!(told.len(), 4);
+        assert_eq!(told[3].0, "replication.source_known");
     }
 }

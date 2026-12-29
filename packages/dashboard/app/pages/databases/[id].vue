@@ -121,9 +121,16 @@ const confirmingSource = ref(false)
 /// is answered, and the word is not for that one.
 const confirmed = ref<string>()
 
-/// A resnapshot is also the word that a server in doubt is the right one, so
-/// it is asked for by its name then.
+/// While replication stands still, a resnapshot is also the word that the server
+/// in doubt is the right one, so it is asked for by its name. Where another one
+/// goes on, it is copied from that one, and only the button of the question
+/// names the server in question.
 function askResnapshot() {
+  if (sourceWait.value?.aside) void resnapshot()
+  else askToConfirm()
+}
+
+function askToConfirm() {
   confirmed.value = sourceWait.value?.confirm
   if (confirmed.value) confirmingSource.value = true
   else void resnapshot()
@@ -366,10 +373,10 @@ function describeTable(table: TableSummary) {
 
     <Alert v-if="sourceWait" data-testid="waiting-for-source" variant="destructive" class="mb-4">
       <AlertTriangle />
-      <AlertTitle>{{ sourceWait.aside ? 'One of the servers at this address is not known' : sourceWait.needs_confirmation ? 'Replication stopped: is this the right server?' : 'Replication stands still' }}</AlertTitle>
+      <AlertTitle>{{ sourceWait.log_in_question ? 'The log of one of the servers at this address is in question' : sourceWait.aside ? 'One of the servers at this address is not known' : sourceWait.needs_confirmation ? 'Replication stopped: is this the right server?' : 'Replication stands still' }}</AlertTitle>
       <AlertDescription>
         <p class="first-letter:uppercase">{{ sourceWait.message }}</p>
-        <Button v-if="sourceWait.confirm" variant="outline" size="sm" class="mt-2" data-testid="confirm-source-open" @click="askResnapshot">This is the right server…</Button>
+        <Button v-if="sourceWait.confirm" variant="outline" size="sm" class="mt-2" data-testid="confirm-source-open" @click="askToConfirm">This is the right server…</Button>
         <Button v-if="sourceWait.same_data" variant="outline" size="sm" class="mt-2 ml-2" data-testid="same-data" @click="askSameData">It has the same data…</Button>
       </AlertDescription>
     </Alert>
